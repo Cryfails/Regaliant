@@ -5,7 +5,7 @@
 //! that names T#s, S#s and buffers by identity (hash lookups). Prints the
 //! CPU time a command's records take, by kind, after a first round that
 //! fills the caches, and what the writer could not read. Offline: no game,
-//! no GPU.
+//! no GPU. `--gpu-data`: data-only loads left to the GPU (not read).
 
 use native::capture;
 use native::record::{Memory, Registry, View, Writer};
@@ -92,9 +92,12 @@ fn main() {
         std::process::exit(2);
     };
     let mut rounds = 5usize;
+    let mut gpu_data = false;
     while let Some(a) = args.next() {
         if a == "--rounds" {
             rounds = args.next().and_then(|v| v.parse().ok()).unwrap_or(5).max(2);
+        } else if a == "--gpu-data" {
+            gpu_data = true;
         }
     }
     let path = std::path::PathBuf::from(path);
@@ -137,7 +140,16 @@ fn main() {
     }
     println!("programs: {} distinct stages, {missing} without their code or layout", progs.len());
     // One writer per program, made once.
-    let writers: HashMap<&(u64, String, usize), Writer> = progs.iter().filter_map(|(k, p)| p.as_ref().map(|p| (k, Writer::new(&p.plan, &p.spec, &p.layout)))).collect();
+    let writers: HashMap<&(u64, String, usize), Writer> = progs
+        .iter()
+        .filter_map(|(k, p)| {
+            p.as_ref().map(|p| {
+                let mut w = Writer::new(&p.plan, &p.spec, &p.layout);
+                w.gpu_data = gpu_data;
+                (k, w)
+            })
+        })
+        .collect();
     let pages = Pages::new(&cap.memory);
     // Rounds over the frame.
     let mut reg = IdRegistry::default();

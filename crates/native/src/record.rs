@@ -79,6 +79,9 @@ pub struct Writer<'a> {
     plan: &'a Plan,
     spec: &'a Spec,
     layout: &'a Layout,
+    /// Data-only scalar loads (`Plan::load_data`) left to the program's own
+    /// loads on the GPU (the translator's `Spec::gpu_loads`): not read here.
+    pub gpu_data: bool,
     load_offsets: Vec<u32>,
     res_info: u32,
     code_base_at: u32,
@@ -101,7 +104,7 @@ pub const TABLE_LEN: u32 = tl::IMAGE_TABLE_LEN;
 
 impl<'a> Writer<'a> {
     pub fn new(plan: &'a Plan, spec: &'a Spec, layout: &'a Layout) -> Writer<'a> {
-        Writer { plan, spec, layout, load_offsets: tl::load_offsets(plan), res_info: tl::res_info_offset(plan), code_base_at: tl::code_base_offset(plan), addr_at: tl::addr_info_offset(plan) }
+        Writer { plan, spec, layout, gpu_data: false, load_offsets: tl::load_offsets(plan), res_info: tl::res_info_offset(plan), code_base_at: tl::code_base_offset(plan), addr_at: tl::addr_info_offset(plan) }
     }
 
     /// The record's size in dwords.
@@ -204,6 +207,9 @@ impl<'a> Writer<'a> {
         out[..n].copy_from_slice(&user[..n]);
         // Scalar loads (the CPU path's resolved words).
         for (i, l) in self.plan.loads.iter().enumerate() {
+            if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let at = self.load_offsets[i] as usize;
             let Some(base) = self.ptr(&l.ptr, c) else {
                 c.o.unresolved += 1;

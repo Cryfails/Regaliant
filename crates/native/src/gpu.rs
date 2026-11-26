@@ -220,6 +220,22 @@ impl Gpu {
         Ok((set0, layout))
     }
 
+    /// A descriptor set of `layout` with these storage or uniform buffers
+    /// bound (binding, type, buffer, bytes), and its pool (freed with it).
+    pub fn buffer_set(&self, layout: vk::DescriptorSetLayout, binds: &[(u32, vk::DescriptorType, vk::Buffer, u64)]) -> Result<(vk::DescriptorPool, vk::DescriptorSet), String> {
+        let sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 16 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 },
+        ];
+        let pool = vkr(unsafe { self.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }, "set pool")?;
+        let layouts = [layout];
+        let set = vkr(unsafe { self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)) }, "set")?[0];
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = binds.iter().map(|&(_, _, b, n)| [vk::DescriptorBufferInfo { buffer: b, offset: 0, range: n }]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = binds.iter().zip(&infos).map(|(&(bnd, ty, _, _), info)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(bnd).descriptor_type(ty).buffer_info(info)).collect();
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        Ok((pool, set))
+    }
+
     /// A compute pipeline from a native module, and the driver's time to make it.
     pub fn compute_pipeline(&self, spirv: &[u32], layout: vk::PipelineLayout) -> Result<(vk::Pipeline, std::time::Duration), String> {
         let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }, "shader module")?;

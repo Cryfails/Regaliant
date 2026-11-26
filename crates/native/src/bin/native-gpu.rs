@@ -5,6 +5,11 @@
 //!   shader library (native modules, `native::compile`) on one thread, with
 //!   the NVIDIA driver's disk cache off, and reports the driver's times:
 //!   the preparation's cost per program. Written to local-data/native/.
+//! - `exec-check [--every N] [--max N] [<game folder>]`: runs every Nth
+//!   distinct compute program that binds buffers only, one workgroup on
+//!   synthetic memory (`native::check`), on the GPU through its native module
+//!   and the record writer, and in the reference interpreter; compares the
+//!   memory after both. Written to local-data/native/exec-check.txt.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -17,6 +22,7 @@ fn main() {
     let cwd = std::env::current_dir().expect("current directory");
     match cmd.as_str() {
         "compile-time" => compile_time(args.collect(), &cwd),
+        "exec-check" => native::check::exec_check(args.collect(), &cwd),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
             std::process::exit(2);

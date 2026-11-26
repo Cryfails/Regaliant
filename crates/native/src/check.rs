@@ -1,0 +1,468 @@
+//! Execution checks of native modules (N3 and N4's record writer, docs/
+//! NATIVE-DESIGN.md section 5): a title compute program run on synthetic
+//! guest memory by crates/rdna's reference interpreter (`rdna::emu`,
+//! hardware semantics, independent of the translator) and on the GPU through
+//! its native module with the record [`crate::record::Writer`] writes, the
+//! memory compared afterwards.
+//!
+//! The synthetic memory fits the program's plan: every pointer chain the
+//! plan follows gets a table, every V# and global base a buffer region,
+//! data words small random values (indices and counts stay small). Programs
+//! with images, samplers or program-relative data are left out here (images
+//! need the registry's views: a later check).
+
+use crate::record::{Memory, Registry, View, Writer};
+use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use std::collections::HashMap;
+
+/// The synthetic span's guest base (front end 2's mirror base) and size.
+pub const SPAN_BASE: u64 = 0x10_0000_0000;
+pub const SPAN_BYTES: u64 = 32 << 20;
+const TABLE_BYTES: u64 = 4096;
+const BUFFER_BYTES: u64 = 64 << 10;
+
+/// A small xorshift generator (deterministic per program).
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed | 1)
+    }
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+/// Synthetic guest memory over the span.
+pub struct Synth {
+    pub mem: Vec<u8>,
+    next: u64,
+    tables: HashMap<String, u64>,
+    pub user: Vec<u32>,
+    pub rng: Rng,
+    /// Buffer regions given out: (guest base, bytes).
+    pub regions: Vec<(u64, u64)>,
+}
+
+impl Synth {
+    pub fn new(user_sgprs: u16, seed: u64) -> Synth {
+        let mut rng = Rng::new(seed);
+        let user = (0..user_sgprs).map(|_| (rng.next() & 0xFF) as u32).collect();
+        Synth { mem: vec![0; SPAN_BYTES as usize], next: SPAN_BASE + 0x1000, tables: HashMap::new(), user, rng, regions: Vec::new() }
+    }
+    fn alloc(&mut self, bytes: u64) -> Option<u64> {
+        let a = self.next;
+        if a + bytes > SPAN_BASE + SPAN_BYTES {
+            return None;
+        }
+        self.next = (a + bytes).next_multiple_of(256);
+        Some(a)
+    }
+    pub fn w32(&mut self, addr: u64, v: u32) {
+        if addr >= SPAN_BASE && addr + 4 <= SPAN_BASE + SPAN_BYTES {
+            let o = (addr - SPAN_BASE) as usize;
+            self.mem[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    pub fn r32(&self, addr: u64) -> Option<u32> {
+        (addr >= SPAN_BASE && addr + 4 <= SPAN_BASE + SPAN_BYTES).then(|| {
+            let o = (addr - SPAN_BASE) as usize;
+            u32::from_le_bytes([self.mem[o], self.mem[o + 1], self.mem[o + 2], self.mem[o + 3]])
+        })
+    }
+    /// The table a pointer chain names (made, and linked into its parent, at
+    /// first use). None for program-relative pointers.
+    fn table(&mut self, p: &Ptr) -> Option<u64> {
+        let key = format!("{p:?}");
+        if let Some(&t) = self.tables.get(&key) {
+            return Some(t);
+        }
+        let t = self.alloc(TABLE_BYTES)?;
+        // Small random data words in the table first (descriptors and
+        // pointers written later overwrite theirs).
+        for k in 0..TABLE_BYTES / 4 {
+            let v = (self.rng.next() & 0xFF) as u32;
+            self.w32(t + 4 * k, v);
+        }
+        match p {
+            Ptr::User(i) => {
+                let i = *i as usize;
+                if i + 1 >= self.user.len() {
+                    return None;
+                }
+                self.user[i] = t as u32;
+                self.user[i + 1] = (t >> 32) as u32;
+            }
+            Ptr::Mem(inner, off) => {
+                let parent = self.table(inner)?;
+                self.w32(parent + *off as u64, t as u32);
+                self.w32(parent + *off as u64 + 4, (t >> 32) as u32);
+            }
+            Ptr::Pc(_) => return None,
+        }
+        self.tables.insert(key, t);
+        Some(t)
+    }
+    /// Where a dword of this provenance lives, so a value can be put there.
+    fn put(&mut self, p: &Prov, v: u32) -> Option<()> {
+        match p {
+            Prov::User(i) => {
+                *self.user.get_mut(*i as usize)? = v;
+                Some(())
+            }
+            Prov::Mem(ptr, off) => {
+                let t = self.table(ptr)?;
+                self.w32(t + *off as u64, v);
+                Some(())
+            }
+            Prov::Const(c) => (*c == v).then_some(()),
+            _ => None,
+        }
+    }
+}
+
+/// Builds memory that fits the plan: the tables, a buffer region for each
+/// V# and global base. None when the plan has what this check leaves out.
+pub fn synthesize(plan: &Plan, user_sgprs: u16, seed: u64) -> Option<Synth> {
+    let mut s = Synth::new(user_sgprs, seed);
+    let walk = |p: &Ptr, s: &mut Synth| -> Option<()> { s.table(p).map(|_| ()) };
+    for l in &plan.loads {
+        walk(&l.ptr, &mut s)?;
+    }
+    for r in &plan.resources {
+        match r.kind {
+            ResKind::Buffer => {
+                let base = s.alloc(BUFFER_BYTES)?;
+                for k in 0..BUFFER_BYTES / 4 {
+                    let v = (s.rng.next() & 0xFFFF) as u32;
+                    s.w32(base + 4 * k, v);
+                }
+                s.regions.push((base, BUFFER_BYTES));
+                // Raw (stride 0, records in bytes, range-checked by offset),
+                // format 32_32_32_32 UINT for typed accesses' run-time decoding.
+                let v = [base as u32, (base >> 32) as u32 & 0xFFFF, BUFFER_BYTES as u32, (3 << 28) | (77 << 12) | 0xFAC];
+                for (k, p) in r.dwords.iter().take(4).enumerate() {
+                    s.put(p, v[k])?;
+                }
+            }
+            ResKind::Global => {
+                let base = s.alloc(BUFFER_BYTES)?;
+                s.regions.push((base, BUFFER_BYTES));
+                let w = [base as u32, (base >> 32) as u32];
+                for (k, p) in r.dwords.iter().take(2).enumerate() {
+                    s.put(p, w[k])?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(s)
+}
+
+/// The interpreter's view of the synthetic memory.
+pub struct EmuEnv<'a>(pub &'a mut Synth);
+impl rdna::emu::Env for EmuEnv<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        if addr >= SPAN_BASE && addr + out.len() as u64 <= SPAN_BASE + SPAN_BYTES {
+            let o = (addr - SPAN_BASE) as usize;
+            out.copy_from_slice(&self.0.mem[o..o + out.len()]);
+            true
+        } else {
+            out.fill(0);
+            false
+        }
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        if addr >= SPAN_BASE && addr + data.len() as u64 <= SPAN_BASE + SPAN_BYTES {
+            let o = (addr - SPAN_BASE) as usize;
+            self.0.mem[o..o + data.len()].copy_from_slice(data);
+        }
+    }
+    fn texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32) -> Option<[u32; 4]> {
+        None
+    }
+    fn store_texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32, _raw: [u32; 4]) {}
+}
+
+/// The record writer's view of the same memory.
+pub struct SynthMemory<'a>(pub &'a Synth);
+impl Memory for SynthMemory<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        for (k, o) in out.iter_mut().enumerate() {
+            match self.0.r32(addr + 4 * k as u64) {
+                Some(v) => *o = v,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Guest addresses in the span map linearly onto a device buffer.
+pub struct SpanRegistry {
+    pub device_base: u64,
+    pub zero: u64,
+}
+impl Registry for SpanRegistry {
+    fn image(&mut self, _t: &[u32; 8], _view: View) -> Result<u32, String> {
+        Err("images are not part of this check".into())
+    }
+    fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
+        Err("samplers are not part of this check".into())
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<u64> {
+        (addr >= SPAN_BASE && addr + size <= SPAN_BASE + SPAN_BYTES).then(|| self.device_base + (addr - SPAN_BASE))
+    }
+    fn zero_page(&self) -> u64 {
+        self.zero
+    }
+}
+
+/// How two memories after the program compare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    pub dwords: u64,
+    /// Differing dwords that are both finite floats within 16 ulps.
+    pub float_close: u64,
+    pub first: Option<u64>,
+}
+
+pub fn compare(a: &[u8], b: &[u8]) -> Diff {
+    let mut d = Diff::default();
+    for (k, (x, y)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+        if x != y {
+            let (u, v) = (u32::from_le_bytes([x[0], x[1], x[2], x[3]]), u32::from_le_bytes([y[0], y[1], y[2], y[3]]));
+            d.dwords += 1;
+            d.first.get_or_insert(SPAN_BASE + 4 * k as u64);
+            let (fu, fv) = (f32::from_bits(u), f32::from_bits(v));
+            if fu.is_finite() && fv.is_finite() && (fu.is_sign_negative() == fv.is_sign_negative()) && (u as i64 - v as i64).abs() <= 16 {
+                d.float_close += 1;
+            }
+        }
+    }
+    d
+}
+
+/// Writes the program's record for the synthetic memory.
+pub fn record(w: &Writer, s: &Synth, reg: &mut SpanRegistry, code_base: u64) -> Result<Vec<u32>, String> {
+    let mut out = vec![0u32; w.dwords()];
+    let mut mem = SynthMemory(s);
+    let o = w.write(&s.user, code_base, &mut mem, reg, &mut out)?;
+    if o.unresolved > 0 || o.unplaced > 0 {
+        return Err(format!("record: {o:?}"));
+    }
+    Ok(out)
+}
+
+/// `native-gpu exec-check`: every `--every`th distinct compute program of
+/// the library that binds buffers only, run on synthetic memory by the
+/// interpreter and on the GPU (one workgroup each), the memories compared.
+pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
+    use crate::shaderlib;
+    use ash::vk;
+    let (mut every, mut max, mut root) = (40usize, usize::MAX, None);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(40).max(1),
+            "--max" => max = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
+            _ => root = Some(std::path::PathBuf::from(a)),
+        }
+    }
+    let Some(root) = root.or_else(|| crate::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    let gpu = match crate::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("device: {}", gpu.name);
+    let (bundles, _) = shaderlib::read_game(&root);
+    let mut seen = std::collections::HashSet::new();
+    let mut progs = Vec::new();
+    for b in &bundles {
+        for p in &b.programs {
+            let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != shaderlib::Kind::Compute {
+                continue;
+            }
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let code = p.code.get(start..).unwrap_or(&[]);
+            let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+            let h = shaderlib::hash_words(&code[..end]);
+            if seen.insert(h) {
+                progs.push((b.origin.name(), h, p));
+            }
+        }
+    }
+    let mirror = gpu.buffer(SPAN_BYTES, true).expect("mirror");
+    let zero = gpu.buffer(4096, true).expect("zero page");
+    unsafe { std::ptr::write_bytes(zero.ptr, 0, 4096) };
+    let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true).expect("gds");
+    let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true).expect("watchdog");
+    let debug = gpu.buffer(4096, true).expect("debug");
+    let code_base = 0x10_0880_0000u64;
+    let mut lines = Vec::new();
+    let (mut exact, mut close, mut differ, mut tried) = (0u32, 0u32, 0u32, 0usize);
+    let mut skipped = std::collections::BTreeMap::<String, u32>::new();
+    let mut skip = |why: &str| *skipped.entry(why.to_string()).or_insert(0) += 1;
+    for (n, &(origin, h, p)) in progs.iter().enumerate() {
+        if n % every != 0 || tried >= max {
+            continue;
+        }
+        let Ok(pp) = crate::compile::prepare(p) else {
+            skip("prepare");
+            continue;
+        };
+        if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+            skip("images, samplers or plan errors");
+            continue;
+        }
+        let threads: u32 = pp.spec.cs_local_size.iter().product();
+        if threads == 0 || threads > 1024 || pp.spec.user_sgprs > 16 {
+            skip("group size or user data");
+            continue;
+        }
+        let Some(synth) = synthesize(&pp.plan, pp.spec.user_sgprs, h) else {
+            skip("memory that fits the plan");
+            continue;
+        };
+        tried += 1;
+        // The reference.
+        let obj = shaderlib::Object::parse(&p.object).unwrap();
+        let mut ref_mem = Synth { mem: synth.mem.clone(), ..Synth::new(0, 1) };
+        let launch = rdna::emu::Launch { wave64: pp.spec.wave64, local_size: pp.spec.cs_local_size, rsrc2: pp.spec.cs_rsrc2, user: synth.user.clone(), group: [0, 0, 0], lds_bytes: obj.lds_bytes(), code_base, probe: None };
+        let emu = {
+            let mut env = EmuEnv(&mut ref_mem);
+            let mut g = rdna::emu::Group::new(&pp.insts, &mut env, launch);
+            g.run(4_000_000)
+        };
+        if let Err(e) = emu {
+            skip(&format!("interpreter: {}", e.chars().take(48).collect::<String>()));
+            continue;
+        }
+        // The native module.
+        let (out, layout) = match crate::compile::compile(&pp) {
+            Ok(x) => x,
+            Err(e) => {
+                skip(&format!("compile: {e}"));
+                continue;
+            }
+        };
+        let w = Writer::new(&pp.plan, &pp.spec, &layout);
+        let mut reg = SpanRegistry { device_base: mirror.address, zero: zero.address };
+        let rec = match record(&w, &synth, &mut reg, code_base) {
+            Ok(r) => r,
+            Err(e) => {
+                skip(&e);
+                continue;
+            }
+        };
+        let recbuf = gpu.buffer(4 * rec.len() as u64, true).expect("record");
+        unsafe {
+            std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, recbuf.ptr, 4 * rec.len());
+            std::ptr::copy_nonoverlapping(synth.mem.as_ptr(), mirror.ptr, synth.mem.len());
+            std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
+            std::ptr::write_bytes(watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize);
+        }
+        let (set0l, playout) = match gpu.module_layout(&out.bindings) {
+            Ok(x) => x,
+            Err(e) => {
+                skip(&e);
+                gpu.free_buffer(recbuf);
+                continue;
+            }
+        };
+        let mut binds = Vec::new();
+        let mut bad = None;
+        for b in &out.bindings {
+            use rdna::translate::BindingKind as K;
+            match b.kind {
+                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, recbuf.buffer, recbuf.size)),
+                K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, gds.buffer, gds.size)),
+                K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, watch.buffer, watch.size)),
+                K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, debug.buffer, debug.size)),
+                K::Address(_) => {}
+                ref k => bad = Some(format!("binding {k:?}")),
+            }
+        }
+        if let Some(e) = bad {
+            skip(&e);
+            gpu.free_buffer(recbuf);
+            unsafe {
+                gpu.device.destroy_pipeline_layout(playout, None);
+                gpu.device.destroy_descriptor_set_layout(set0l, None);
+            }
+            continue;
+        }
+        let (pool, set0) = gpu.buffer_set(set0l, &binds).expect("set 0");
+        let pipe = match gpu.compute_pipeline(&out.spirv, playout) {
+            Ok((p, _)) => p,
+            Err(e) => {
+                skip(&e);
+                gpu.free_buffer(recbuf);
+                continue;
+            }
+        };
+        let heap = gpu.heap_set;
+        let r = gpu.run(|d, cb| unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set0, heap], &[]);
+            d.cmd_push_constants(cb, playout, vk::ShaderStageFlags::ALL, 0, &[0u8; 16]);
+            d.cmd_dispatch(cb, 1, 1, 1);
+        });
+        unsafe {
+            gpu.device.destroy_pipeline(pipe, None);
+            gpu.device.destroy_pipeline_layout(playout, None);
+            gpu.device.destroy_descriptor_pool(pool, None);
+            gpu.device.destroy_descriptor_set_layout(set0l, None);
+        }
+        gpu.free_buffer(recbuf);
+        if let Err(e) = r {
+            println!("{origin} {h:016x}: GPU: {e}");
+            skip("GPU error (stopped)");
+            break;
+        }
+        let wd = unsafe { *(watch.ptr as *const u32) };
+        if wd != 0 {
+            skip("the loop watchdog fired");
+            continue;
+        }
+        let gpu_mem = unsafe { std::slice::from_raw_parts(mirror.ptr, SPAN_BYTES as usize) };
+        let d = compare(gpu_mem, &ref_mem.mem);
+        let line = if d.dwords == 0 {
+            exact += 1;
+            format!("{origin} {h:016x}: {} instructions: equal", pp.insts.len())
+        } else if d.float_close == d.dwords {
+            close += 1;
+            format!("{origin} {h:016x}: {} instructions: {} dwords differ, all floats within 16 ulps", pp.insts.len(), d.dwords)
+        } else {
+            differ += 1;
+            format!("{origin} {h:016x}: {} instructions: {} dwords differ ({} float-close), first at {:#x}", pp.insts.len(), d.dwords, d.float_close, d.first.unwrap_or(0))
+        };
+        println!("{line}");
+        lines.push(line);
+    }
+    let summary = format!(
+        "exec-check on {}: {} programs run both ways: {exact} equal, {close} within float tolerance, {differ} different; left out: {}",
+        gpu.name,
+        exact + close + differ,
+        skipped.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
+    );
+    println!("{summary}");
+    let out = cwd.join("local-data").join("native");
+    if std::fs::create_dir_all(&out).is_ok() {
+        let _ = std::fs::write(out.join("exec-check.txt"), format!("{summary}\n{}\n", lines.join("\n")));
+    }
+    for b in [mirror, zero, gds, watch, debug] {
+        gpu.free_buffer(b);
+    }
+}

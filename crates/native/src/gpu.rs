@@ -145,14 +145,24 @@ impl Mirror {
         r
     }
 
-    pub fn free(self, gpu: &Gpu) {
+    pub fn free(mut self, gpu: &Gpu) {
+        self.release(gpu);
+    }
+
+    /// Frees the mirror's buffer and memory in place (nothing is bound
+    /// after it; for owners that drop it with themselves).
+    pub fn release(&mut self, gpu: &Gpu) {
         unsafe {
             let _ = gpu.device.device_wait_idle();
-            gpu.device.destroy_buffer(self.buffer, None);
-            for m in self.blocks {
+            if self.buffer != vk::Buffer::null() {
+                gpu.device.destroy_buffer(self.buffer, None);
+            }
+            for m in self.blocks.drain(..) {
                 gpu.device.free_memory(m, None);
             }
         }
+        self.buffer = vk::Buffer::null();
+        self.pending.clear();
     }
 }
 

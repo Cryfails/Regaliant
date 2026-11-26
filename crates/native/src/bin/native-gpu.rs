@@ -10,6 +10,12 @@
 //!   synthetic memory (`native::check`), on the GPU through its native module
 //!   and the record writer, and in the reference interpreter; compares the
 //!   memory after both. Written to local-data/native/exec-check.txt.
+//! - `exec-test [--every N] [--max N] [--hash <h,...>] [<game folder>]`: the
+//!   executor's GPU side (`native::exec`) on the same synthetic memory: each
+//!   program dispatched through the executor's mirror and record ring,
+//!   directly and indirectly, against the interpreter.
+//! - `mirror-test`: N1's sparse mirror, written and read back at scattered
+//!   pages.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -23,6 +29,7 @@ fn main() {
     match cmd.as_str() {
         "compile-time" => compile_time(args.collect(), &cwd),
         "exec-check" => native::check::exec_check(args.collect(), &cwd),
+        "exec-test" => native::check::exec_test(args.collect(), &cwd),
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),

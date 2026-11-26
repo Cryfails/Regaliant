@@ -917,3 +917,213 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
         gpu.free_buffer(b);
     }
 }
+
+/// Guest addresses as they are (the in-game records' form, which the
+/// executor's `place` points at its mirror): the synthetic span's.
+struct GuestSpan;
+impl Registry for GuestSpan {
+    fn image(&mut self, _t: &[u32; 8], _view: View) -> Result<u32, String> {
+        Err("images are not part of this test".into())
+    }
+    fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
+        Err("samplers are not part of this test".into())
+    }
+    fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
+        (addr >= SPAN_BASE && addr < SPAN_BASE + SPAN_BYTES).then(|| (addr, SPAN_BASE + SPAN_BYTES - addr))
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+/// `native-gpu exec-test`: the executor's GPU side (`exec::Exec`) on
+/// synthetic memory. For sampled compute programs that bind buffers only:
+/// the synthetic memory uploaded into the executor's mirror, the record
+/// written with guest addresses and placed (`Exec::place`), dispatched
+/// through the record ring, the span read back and compared with the
+/// interpreter's; then again from the same memory as an indirect dispatch
+/// whose arguments a CP write put into the mirror (it must equal the direct
+/// one). Checks the mirror's addressing, the ring's offsets, placing,
+/// uploads, CP writes, indirect dispatch and readback.
+pub fn exec_test(args: Vec<String>, cwd: &std::path::Path) {
+    use crate::exec::{Exec, Groups};
+    use crate::shaderlib;
+    let (mut every, mut max, mut root) = (40usize, usize::MAX, None);
+    let mut only: Vec<u64> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(40).max(1),
+            "--max" => max = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
+            "--hash" => only = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
+            _ => root = Some(std::path::PathBuf::from(a)),
+        }
+    }
+    let Some(root) = root.or_else(|| crate::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    let gpu = match crate::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let name = gpu.name.clone();
+    let mut ex = match Exec::new(gpu, SPAN_BASE, 32 << 30) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("native-gpu: the executor: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("executor on {name}: mirror of 32 GiB at device address {:#x}, sparse pages of {} KiB", ex.mirror.address, ex.mirror.page >> 10);
+    let (bundles, _) = shaderlib::read_game(&root);
+    let mut seen = std::collections::HashSet::new();
+    let mut progs = Vec::new();
+    for b in &bundles {
+        for p in &b.programs {
+            let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != shaderlib::Kind::Compute {
+                continue;
+            }
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let code = p.code.get(start..).unwrap_or(&[]);
+            let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+            let h = shaderlib::hash_words(&code[..end]);
+            if seen.insert(h) {
+                progs.push((b.origin.name(), h, p));
+            }
+        }
+    }
+    let code_base = 0x10_0880_0000u64;
+    let args_at = SPAN_BASE + SPAN_BYTES + 0x1000;
+    let (mut exact, mut close, mut differ, mut indirect_same, mut indirect_differ, mut tried) = (0u32, 0u32, 0u32, 0u32, 0u32, 0usize);
+    let mut skipped = std::collections::BTreeMap::<String, u32>::new();
+    let mut skip = |why: &str| *skipped.entry(why.to_string()).or_insert(0) += 1;
+    let mut back = vec![0u8; SPAN_BYTES as usize];
+    let mut back2 = vec![0u8; SPAN_BYTES as usize];
+    for (n, &(origin, h, p)) in progs.iter().enumerate() {
+        if (only.is_empty() && n % every != 0) || (!only.is_empty() && !only.contains(&h)) || tried >= max {
+            continue;
+        }
+        let Ok(pp) = crate::compile::prepare(p) else {
+            skip("prepare");
+            continue;
+        };
+        if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+            skip("images, samplers, tables or plan errors");
+            continue;
+        }
+        let threads: u32 = pp.spec.cs_local_size.iter().product();
+        if threads == 0 || threads > 1024 || pp.spec.user_sgprs > 16 {
+            skip("group size or user data");
+            continue;
+        }
+        let Some(synth) = synthesize_with(&pp.plan, Some(&pp.spec.resources), pp.spec.user_sgprs, h) else {
+            skip("memory that fits the plan");
+            continue;
+        };
+        tried += 1;
+        let obj = shaderlib::Object::parse(&p.object).unwrap();
+        let mut ref_mem = Synth { mem: synth.mem.clone(), ..Synth::new(0, 1) };
+        rdna::emu::set_flush_f32_denormals(flushes_f32(&obj));
+        let launch = rdna::emu::Launch { wave64: pp.spec.wave64, local_size: pp.spec.cs_local_size, rsrc2: pp.spec.cs_rsrc2, user: synth.user.clone(), group: [0, 0, 0], lds_bytes: obj.lds_bytes(), code_base, probe: None };
+        let emu = {
+            let mut env = EmuEnv(&mut ref_mem);
+            let mut g = rdna::emu::Group::new(&pp.insts, &mut env, launch);
+            g.run(4_000_000)
+        };
+        if let Err(e) = emu {
+            skip(&format!("interpreter: {}", e.chars().take(48).collect::<String>()));
+            continue;
+        }
+        let layout = match rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec) {
+            Ok(l) => l,
+            Err(e) => {
+                skip(&format!("layout: {e}"));
+                continue;
+            }
+        };
+        let w = Writer::new(&pp.plan, &pp.spec, &layout);
+        let mut rec = match record(&w, &synth, &mut GuestSpan, code_base) {
+            Ok(r) => r,
+            Err(e) => {
+                skip(&e);
+                continue;
+            }
+        };
+        let pipe = match ex.pipe(&pp.insts, &pp.plan, &pp.spec) {
+            Ok(p) => p,
+            Err(e) => {
+                skip(&format!("pipeline: {}", e.chars().take(60).collect::<String>()));
+                continue;
+            }
+        };
+        let run = |ex: &mut Exec, rec: &[u32], groups: Groups, out: &mut [u8]| -> Result<bool, String> {
+            ex.clear_watchdog();
+            ex.upload_many(&[(SPAN_BASE, &synth.mem)])?;
+            if let Groups::Indirect(a) = groups {
+                ex.write(a, &[1, 1, 1])?;
+            }
+            ex.dispatch(&pipe, rec, groups)?;
+            ex.read(SPAN_BASE, out)?;
+            Ok(ex.watchdog_fired())
+        };
+        let r = ex.place(&w, &pp.plan, &mut rec).and_then(|_| run(&mut ex, &rec, Groups::Direct([1, 1, 1]), &mut back));
+        match r {
+            Err(e) => {
+                println!("{origin} {h:016x}: executor: {e}");
+                skip("executor error (stopped)");
+                ex.free_pipe(pipe);
+                break;
+            }
+            Ok(true) => {
+                skip("the loop watchdog fired");
+                ex.free_pipe(pipe);
+                continue;
+            }
+            Ok(false) => {}
+        }
+        let d = compare(&back, &ref_mem.mem);
+        let mut line = if d.dwords == 0 {
+            exact += 1;
+            format!("{origin} {h:016x}: {} instructions: equal", pp.insts.len())
+        } else if d.float_close == d.dwords {
+            close += 1;
+            format!("{origin} {h:016x}: {} instructions: {} dwords within float tolerance", pp.insts.len(), d.dwords)
+        } else {
+            differ += 1;
+            format!("{origin} {h:016x}: {} instructions: {} dwords differ ({} float-close), the first at {:#x}", pp.insts.len(), d.dwords, d.float_close, d.first.unwrap_or(0))
+        };
+        match run(&mut ex, &rec, Groups::Indirect(args_at), &mut back2) {
+            Ok(false) if back2 == back => {
+                indirect_same += 1;
+                line.push_str("; indirect the same");
+            }
+            Ok(false) => {
+                indirect_differ += 1;
+                let dd = compare(&back2, &back);
+                line.push_str(&format!("; indirect differs from direct in {} dwords", dd.dwords));
+            }
+            Ok(true) => line.push_str("; indirect: the loop watchdog fired"),
+            Err(e) => line.push_str(&format!("; indirect: {e}")),
+        }
+        ex.free_pipe(pipe);
+        println!("{line}");
+    }
+    let s = ex.stats;
+    println!(
+        "exec-test on {name}: {} programs: {exact} equal, {close} within float tolerance, {differ} different; indirect the same as direct {indirect_same}, different {indirect_differ}; {} dispatches ({} indirect), {} submissions, {} ring waits, {} MiB uploaded, {} MiB read back, {} mirror pages bound; left out: {}",
+        exact + close + differ,
+        s.dispatches,
+        s.indirect,
+        s.submits,
+        s.ring_waits,
+        s.upload_bytes >> 20,
+        s.readback_bytes >> 20,
+        ex.mirror.pages,
+        skipped.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
+    );
+}

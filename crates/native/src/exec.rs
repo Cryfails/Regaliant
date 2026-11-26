@@ -1,0 +1,478 @@
+//! The native executor's GPU side (N4 on N1; docs/NATIVE-DESIGN.md 7a-7d):
+//! one device queue, the mirror of the guest span as the memory every
+//! command reads and writes by device address, a ring of command records
+//! (the SGPR data: one binding for every command, each dispatch pushing its
+//! record's dword offset), uploads through a staging ring, and the CP's
+//! writes, fills and copies done in the mirror. One command buffer is
+//! recorded at a time, with a full memory barrier at its start and before
+//! any command that follows a write, and submitted at `flush` with a
+//! timeline semaphore's next value.
+//!
+//! Its user (the in-game verify executor, `native_rt::exec`, and the offline
+//! test, `native-gpu exec-test`) writes records with guest addresses and
+//! calls [`Exec::place`] to point them at the mirror.
+
+use crate::gpu::{Buffer, Gpu, Mirror};
+use crate::record::Writer;
+use ash::vk;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// The record ring's bytes.
+pub const RING_BYTES: u64 = 64 << 20;
+/// The staging ring's bytes (uploads and readbacks).
+pub const STAGING_BYTES: u64 = 256 << 20;
+/// The largest single copy through the staging ring.
+const CHUNK: usize = 32 << 20;
+/// The zero page (out-of-range reads).
+pub const ZERO_BYTES: u64 = 64 << 10;
+
+fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e:?}"))
+}
+
+/// A compute program's pipeline for the executor (one per program, group
+/// size, RSRC2 and wave size).
+pub struct Pipe {
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    /// The translation's and the driver's time to make it.
+    pub made_in: Duration,
+}
+
+/// How a dispatch gets its groups.
+#[derive(Clone, Copy, Debug)]
+pub enum Groups {
+    Direct([u32; 3]),
+    /// Three dwords at this guest address (in the mirror).
+    Indirect(u64),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub dispatches: u64,
+    pub indirect: u64,
+    pub uploads: u64,
+    pub upload_bytes: u64,
+    pub writes: u64,
+    pub fills: u64,
+    pub copies: u64,
+    pub submits: u64,
+    /// Waits for all work because a ring wrapped.
+    pub ring_waits: u64,
+    pub readback_bytes: u64,
+}
+
+struct InFlight {
+    value: u64,
+    cb: vk::CommandBuffer,
+}
+
+pub struct Exec {
+    pub gpu: Gpu,
+    pub mirror: Mirror,
+    ring: Buffer,
+    ring_head: u64,
+    staging: Buffer,
+    st_head: u64,
+    pub zero: Buffer,
+    gds: Buffer,
+    /// The loop watchdog's flag (non-zero once a module's loop gave up).
+    pub watch: Buffer,
+    debug: Buffer,
+    pool: vk::CommandPool,
+    cb: Option<vk::CommandBuffer>,
+    /// A command since the last barrier wrote memory.
+    dirty: bool,
+    timeline: vk::Semaphore,
+    value: u64,
+    in_flight: VecDeque<InFlight>,
+    free: Vec<vk::CommandBuffer>,
+    pub stats: Stats,
+}
+
+impl Exec {
+    /// The executor on `gpu` with a mirror of guest bytes [base, base + size).
+    pub fn new(gpu: Gpu, base: u64, size: u64) -> Result<Exec, String> {
+        let mirror = gpu.mirror(base, size)?;
+        let ring = gpu.buffer(RING_BYTES, true)?;
+        let staging = gpu.buffer(STAGING_BYTES, true)?;
+        let zero = gpu.buffer(ZERO_BYTES, true)?;
+        let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true)?;
+        let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true)?;
+        let debug = gpu.buffer(4096, true)?;
+        unsafe {
+            std::ptr::write_bytes(zero.ptr, 0, ZERO_BYTES as usize);
+            std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
+            std::ptr::write_bytes(watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize);
+        }
+        let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default() })
+    }
+
+    /// The pipeline of a program for these group size, RSRC2 and wave size
+    /// (`spec` carries them): its native module and set 0 bound to the
+    /// executor's record ring and helper buffers.
+    pub fn pipe(&self, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Pipe, String> {
+        use rdna::translate::BindingKind as K;
+        let t = Instant::now();
+        let (out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+        let (set_layout, layout) = self.gpu.module_layout(&out.bindings)?;
+        let destroy = |g: &Gpu| unsafe {
+            g.device.destroy_pipeline_layout(layout, None);
+            g.device.destroy_descriptor_set_layout(set_layout, None);
+        };
+        let mut binds = Vec::new();
+        for b in &out.bindings {
+            match b.kind {
+                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring.buffer, RING_BYTES)),
+                K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
+                K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
+                K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
+                K::Address(_) => {}
+                ref k => {
+                    destroy(&self.gpu);
+                    return Err(format!("binding {k:?}"));
+                }
+            }
+        }
+        let (pool, set) = match self.gpu.buffer_set(set_layout, &binds) {
+            Ok(x) => x,
+            Err(e) => {
+                destroy(&self.gpu);
+                return Err(e);
+            }
+        };
+        match self.gpu.compute_pipeline(&out.spirv, layout) {
+            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed() }),
+            Err(e) => {
+                unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
+                destroy(&self.gpu);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn free_pipe(&self, p: Pipe) {
+        unsafe {
+            self.gpu.device.destroy_pipeline(p.pipeline, None);
+            self.gpu.device.destroy_descriptor_pool(p.pool, None);
+            self.gpu.device.destroy_pipeline_layout(p.layout, None);
+            self.gpu.device.destroy_descriptor_set_layout(p.set_layout, None);
+        }
+    }
+
+    /// Points a record written with guest addresses at the mirror: its
+    /// zero page and every buffer resource's address entry (0, or an address
+    /// outside the mirror: the zero page), claiming the pages they name.
+    /// The record writer must have had a registry that returns guest
+    /// addresses (`address(a) = a`) and zero for the zero page.
+    pub fn place(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32]) -> Result<(), String> {
+        use rdna::analysis::ResKind;
+        let zero = self.zero.address;
+        let at = w.address_entry(0) - rdna::translate::ADDR_HEADER_DWORDS as usize;
+        if at + 1 < rec.len() {
+            rec[at] = zero as u32;
+            rec[at + 1] = (zero >> 32) as u32;
+        }
+        for (r, res) in plan.resources.iter().enumerate() {
+            if !matches!(res.kind, ResKind::Buffer | ResKind::Global) {
+                continue;
+            }
+            let e = w.address_entry(r);
+            if e + 2 >= rec.len() {
+                continue;
+            }
+            let va = rec[e] as u64 | (rec[e + 1] as u64) << 32;
+            let range = rec[e + 2] as u64;
+            let dev = if va != 0 && self.mirror.contains(va, range.max(4)) {
+                self.mirror.claim(&self.gpu, va, range.max(4))?;
+                self.mirror.device_address(va)
+            } else {
+                zero
+            };
+            rec[e] = dev as u32;
+            rec[e + 1] = (dev >> 32) as u32;
+        }
+        Ok(())
+    }
+
+    /// Command buffers of completed submissions back to the free list (all
+    /// of them, waiting for the last, when `all`).
+    fn reclaim(&mut self, all: bool) -> Result<(), String> {
+        if all {
+            if let Some(last) = self.in_flight.back() {
+                let sems = [self.timeline];
+                let vals = [last.value];
+                vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the executor's work")?;
+            }
+        }
+        let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
+        while let Some(f) = self.in_flight.front() {
+            if f.value > done {
+                break;
+            }
+            let f = self.in_flight.pop_front().unwrap();
+            vkr(unsafe { self.gpu.device.reset_command_buffer(f.cb, vk::CommandBufferResetFlags::empty()) }, "reset")?;
+            self.free.push(f.cb);
+        }
+        Ok(())
+    }
+
+    fn full_barrier(&self, cb: vk::CommandBuffer) {
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
+        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+    }
+
+    /// The command buffer being recorded (begun with a full barrier: the
+    /// work of earlier submissions comes first).
+    fn cb(&mut self) -> Result<vk::CommandBuffer, String> {
+        if let Some(cb) = self.cb {
+            if self.dirty {
+                self.full_barrier(cb);
+                self.dirty = false;
+            }
+            return Ok(cb);
+        }
+        self.reclaim(false)?;
+        let cb = match self.free.pop() {
+            Some(c) => c,
+            None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
+        };
+        vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        self.full_barrier(cb);
+        self.dirty = false;
+        self.cb = Some(cb);
+        Ok(cb)
+    }
+
+    /// Submits the command buffer being recorded (the mirror's claimed pages
+    /// bound first).
+    pub fn flush(&mut self) -> Result<(), String> {
+        let Some(cb) = self.cb.take() else { return Ok(()) };
+        self.dirty = false;
+        vkr(unsafe { self.gpu.device.end_command_buffer(cb) }, "end")?;
+        self.mirror.bind(&self.gpu)?;
+        self.value += 1;
+        let vals = [self.value];
+        let sems = [self.timeline];
+        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        let cbs = [cb];
+        let si = [vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut ts)];
+        vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
+        self.in_flight.push_back(InFlight { value: self.value, cb });
+        self.stats.submits += 1;
+        Ok(())
+    }
+
+    /// Submits what is recorded and waits for all of it.
+    pub fn wait_idle(&mut self) -> Result<(), String> {
+        self.flush()?;
+        self.reclaim(true)
+    }
+
+    fn ring_alloc(&mut self, bytes: u64) -> Result<u64, String> {
+        let n = bytes.next_multiple_of(256);
+        if n > RING_BYTES {
+            return Err(format!("a record of {bytes} bytes"));
+        }
+        if self.ring_head + n > RING_BYTES {
+            // Every record in the ring belongs to work recorded or in flight: all of it first.
+            self.wait_idle()?;
+            self.stats.ring_waits += 1;
+            self.ring_head = 0;
+        }
+        let at = self.ring_head;
+        self.ring_head += n;
+        Ok(at)
+    }
+
+    fn staging_alloc(&mut self, bytes: u64) -> Result<u64, String> {
+        let n = bytes.next_multiple_of(256);
+        if self.st_head + n > STAGING_BYTES {
+            self.wait_idle()?;
+            self.stats.ring_waits += 1;
+            self.st_head = 0;
+        }
+        let at = self.st_head;
+        self.st_head += n;
+        Ok(at)
+    }
+
+    /// Copies guest bytes into the mirror: (guest address, bytes) each.
+    pub fn upload_many(&mut self, items: &[(u64, &[u8])]) -> Result<(), String> {
+        let mut any = false;
+        for &(guest, bytes) in items {
+            for (k, chunk) in bytes.chunks(CHUNK).enumerate() {
+                let g = guest + (k * CHUNK) as u64;
+                self.mirror.claim(&self.gpu, g, chunk.len() as u64)?;
+                let at = self.staging_alloc(chunk.len() as u64)?;
+                unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.staging.ptr.add(at as usize), chunk.len()) };
+                let cb = self.cb()?;
+                let copy = [vk::BufferCopy { src_offset: at, dst_offset: g - self.mirror.base, size: chunk.len() as u64 }];
+                unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, &copy) };
+                self.stats.uploads += 1;
+                self.stats.upload_bytes += chunk.len() as u64;
+                any = true;
+            }
+        }
+        // (The uploads are to disjoint pages: one barrier after them all.)
+        if any {
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Records a dispatch: `rec` (placed, `place`) into the ring, the
+    /// program's pipeline, its record's offset pushed.
+    pub fn dispatch(&mut self, pipe: &Pipe, rec: &[u32], groups: Groups) -> Result<(), String> {
+        if let Groups::Direct(g) = groups {
+            if g.contains(&0) {
+                return Ok(());
+            }
+        }
+        let at = self.ring_alloc(4 * rec.len() as u64)?;
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        if let Groups::Indirect(a) = groups {
+            if !self.mirror.contains(a, 12) {
+                return Err(format!("indirect arguments at {a:#x} outside the mirror"));
+            }
+            self.mirror.claim(&self.gpu, a, 12)?;
+        }
+        let cb = self.cb()?;
+        let d = &self.gpu.device;
+        let off = (at / 4) as u32;
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set, self.gpu.heap_set], &[]);
+            d.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &off.to_le_bytes());
+            match groups {
+                Groups::Direct(g) => d.cmd_dispatch(cb, g[0], g[1], g[2]),
+                Groups::Indirect(a) => {
+                    d.cmd_dispatch_indirect(cb, self.mirror.buffer, a - self.mirror.base);
+                    self.stats.indirect += 1;
+                }
+            }
+        }
+        self.dirty = true;
+        self.stats.dispatches += 1;
+        Ok(())
+    }
+
+    /// A CP write of dwords into the mirror.
+    pub fn write(&mut self, guest: u64, dwords: &[u32]) -> Result<(), String> {
+        if dwords.is_empty() {
+            return Ok(());
+        }
+        let n = 4 * dwords.len() as u64;
+        if guest & 3 != 0 || !self.mirror.contains(guest, n) || n > 65536 {
+            return Err(format!("a CP write of {n} bytes at {guest:#x}"));
+        }
+        self.mirror.claim(&self.gpu, guest, n)?;
+        let cb = self.cb()?;
+        let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
+        unsafe { self.gpu.device.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
+        self.dirty = true;
+        self.stats.writes += 1;
+        Ok(())
+    }
+
+    /// A fill of `bytes` (a multiple of 4) at `guest` with `value`.
+    pub fn fill(&mut self, guest: u64, bytes: u64, value: u32) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if guest & 3 != 0 || bytes & 3 != 0 || !self.mirror.contains(guest, bytes) {
+            return Err(format!("a fill of {bytes} bytes at {guest:#x}"));
+        }
+        self.mirror.claim(&self.gpu, guest, bytes)?;
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_fill_buffer(cb, self.mirror.buffer, guest - self.mirror.base, bytes, value) };
+        self.dirty = true;
+        self.stats.fills += 1;
+        Ok(())
+    }
+
+    /// A copy of `bytes` from `src` to `dst` inside the mirror (through the
+    /// staging ring when they overlap).
+    pub fn copy(&mut self, src: u64, dst: u64, bytes: u64) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if !self.mirror.contains(src, bytes) || !self.mirror.contains(dst, bytes) || bytes > CHUNK as u64 {
+            return Err(format!("a copy of {bytes} bytes from {src:#x} to {dst:#x}"));
+        }
+        self.mirror.claim(&self.gpu, src, bytes)?;
+        self.mirror.claim(&self.gpu, dst, bytes)?;
+        let (s, t) = (src - self.mirror.base, dst - self.mirror.base);
+        let overlap = s < t + bytes && t < s + bytes;
+        if overlap {
+            let at = self.staging_alloc(bytes)?;
+            let cb = self.cb()?;
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: at, size: bytes }]) };
+            self.full_barrier(cb);
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: at, dst_offset: t, size: bytes }]) };
+        } else {
+            let cb = self.cb()?;
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: t, size: bytes }]) };
+        }
+        self.dirty = true;
+        self.stats.copies += 1;
+        Ok(())
+    }
+
+    /// Reads the mirror's bytes at `guest` once all work recorded so far is
+    /// done (unbound pages read zero).
+    pub fn read(&mut self, guest: u64, out: &mut [u8]) -> Result<(), String> {
+        if !self.mirror.contains(guest, out.len() as u64) {
+            return Err(format!("a read of {} bytes at {guest:#x} outside the mirror", out.len()));
+        }
+        for (k, chunk) in out.chunks_mut(CHUNK).enumerate() {
+            let g = guest + (k * CHUNK) as u64;
+            let at = self.staging_alloc(chunk.len() as u64)?;
+            let cb = self.cb()?;
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: g - self.mirror.base, dst_offset: at, size: chunk.len() as u64 }]) };
+            self.dirty = true;
+            self.wait_idle()?;
+            unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), chunk.as_mut_ptr(), chunk.len()) };
+            self.stats.readback_bytes += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Whether a module's loop watchdog fired since the last `clear_watchdog`.
+    pub fn watchdog_fired(&self) -> bool {
+        unsafe { std::ptr::read_volatile(self.watch.ptr as *const u32) != 0 }
+    }
+
+    pub fn clear_watchdog(&self) {
+        unsafe { std::ptr::write_bytes(self.watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize) };
+    }
+}
+
+impl Drop for Exec {
+    fn drop(&mut self) {
+        let _ = self.wait_idle();
+        unsafe {
+            let d = &self.gpu.device;
+            let _ = d.device_wait_idle();
+            d.destroy_semaphore(self.timeline, None);
+            d.destroy_command_pool(self.pool, None);
+        }
+        let g = &self.gpu;
+        for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug] {
+            unsafe {
+                g.device.destroy_buffer(b.buffer, None);
+                g.device.free_memory(b.memory, None);
+            }
+        }
+        self.mirror.release(&self.gpu);
+    }
+}

@@ -17,10 +17,13 @@
 //!   guest memory rebuilt from them).
 //! - [`check`]: execution checks of native modules against the reference
 //!   interpreter on synthetic memory.
+//! - [`exec`]: the executor's GPU side (N4 on N1): the mirror, the record
+//!   ring, uploads, dispatches and the CP's writes, fills and copies.
 
 pub mod capture;
 pub mod check;
 pub mod compile;
+pub mod exec;
 pub mod gpu;
 pub mod pm4;
 pub mod record;

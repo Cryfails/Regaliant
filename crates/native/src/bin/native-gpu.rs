@@ -25,6 +25,7 @@ fn main() {
         "exec-check" => native::check::exec_check(args.collect(), &cwd),
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
+        "mirror-test" => mirror_test(),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
             std::process::exit(2);
@@ -130,6 +131,51 @@ fn gfx_compile_time(args: Vec<String>, cwd: &std::path::Path) {
         let lines: Vec<String> = rows.iter().map(|r| format!("{} {} {:.4} {}", r.0, r.1, r.2, r.3)).collect();
         let _ = std::fs::write(out.join("gfx-compile-time.txt"), format!("{summary}\n{}\n", lines.join("\n")));
     }
+}
+
+/// `mirror-test`: a mirror over the GPU span (32 GiB of guest addresses
+/// from 0x10_0000_0000), three scattered 64 KiB patterns uploaded, read back
+/// and compared; the pages and memory it took.
+fn mirror_test() {
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut m = match gpu.mirror(0x10_0000_0000, 32 << 30) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("mirror: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("mirror on {}: {} GiB, sparse pages of {} KiB, at device address {:#x}", gpu.name, m.size >> 30, m.page >> 10, m.address);
+    let mut ok = true;
+    for (k, &at) in [0x10_0000_1000u64, 0x14_2600_0000, 0x17_FFFF_0000].iter().enumerate() {
+        let bytes: Vec<u8> = (0..65536u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(k as u32 * 77) >> 13) as u8).collect();
+        if let Err(e) = m.upload(&gpu, at, &bytes) {
+            println!("upload at {at:#x}: {e}");
+            ok = false;
+            continue;
+        }
+        let mut back = vec![0u8; bytes.len()];
+        match m.read(&gpu, at, &mut back) {
+            Ok(()) if back == bytes => println!("{at:#x}: 64 KiB written and read back equal"),
+            Ok(()) => {
+                println!("{at:#x}: read back differs");
+                ok = false;
+            }
+            Err(e) => {
+                println!("read at {at:#x}: {e}");
+                ok = false;
+            }
+        }
+    }
+    println!("pages bound: {} ({} KiB of device memory blocks)", m.pages, (m.pages * m.page) >> 10);
+    m.free(&gpu);
+    println!("mirror test: {}", if ok { "passed" } else { "FAILED" });
 }
 
 fn compile_time(args: Vec<String>, cwd: &std::path::Path) {

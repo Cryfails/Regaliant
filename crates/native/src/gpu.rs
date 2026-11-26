@@ -28,6 +28,8 @@ pub struct Gpu {
     pub family: u32,
     pub name: String,
     pub subgroup_size: u32,
+    /// Sparse buffers (the mirror) are available and enabled.
+    pub sparse: bool,
     mem: vk::PhysicalDeviceMemoryProperties,
     pub heap_layout: vk::DescriptorSetLayout,
     heap_pool: vk::DescriptorPool,
@@ -37,6 +39,121 @@ pub struct Gpu {
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
+}
+
+/// The native mirror of a guest span (NATIVE-DESIGN.md N2/N5, 7b): one
+/// sparse buffer whose pages are bound to device memory at first use, so
+/// guest addresses map linearly onto device addresses (`device_address`).
+/// One thread uses it: claims add binds, `bind` submits them in one
+/// `vkQueueBindSparse` and waits.
+pub struct Mirror {
+    pub buffer: vk::Buffer,
+    /// The device address of the span's first byte.
+    pub address: u64,
+    pub base: u64,
+    pub size: u64,
+    /// The sparse page (the memory requirements' alignment).
+    pub page: u64,
+    mem_type: u32,
+    blocks: Vec<vk::DeviceMemory>,
+    /// The next free offset in the last block.
+    next: u64,
+    bound: Vec<u64>,
+    pending: Vec<vk::SparseMemoryBind>,
+    /// Pages bound so far.
+    pub pages: u64,
+}
+
+/// Device memory a mirror takes at once for its pages.
+pub const MIRROR_BLOCK: u64 = 64 << 20;
+
+impl Mirror {
+    pub fn contains(&self, guest: u64, len: u64) -> bool {
+        guest >= self.base && guest.saturating_add(len.max(1)) <= self.base + self.size
+    }
+
+    /// The device address of guest address `guest`.
+    pub fn device_address(&self, guest: u64) -> u64 {
+        self.address + (guest - self.base)
+    }
+
+    /// Claims the pages of [guest, guest + len): bound at the next `bind`.
+    pub fn claim(&mut self, gpu: &Gpu, guest: u64, len: u64) -> Result<(), String> {
+        if !self.contains(guest, len) {
+            return Err(format!("{guest:#x}+{len:#x} is outside the mirror"));
+        }
+        let (first, last) = ((guest - self.base) / self.page, (guest - self.base + len.max(1) - 1) / self.page);
+        for p in first..=last {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if self.bound[w] & (1 << b) != 0 {
+                continue;
+            }
+            if self.next + self.page > MIRROR_BLOCK {
+                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "mirror block")?;
+                self.blocks.push(m);
+                self.next = 0;
+            }
+            let memory = *self.blocks.last().unwrap();
+            self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory, memory_offset: self.next, flags: vk::SparseMemoryBindFlags::empty() });
+            self.next += self.page;
+            self.bound[w] |= 1 << b;
+            self.pages += 1;
+        }
+        Ok(())
+    }
+
+    /// Binds the claimed pages: one `vkQueueBindSparse`, waited for.
+    pub fn bind(&mut self, gpu: &Gpu) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let binds = std::mem::take(&mut self.pending);
+        let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
+        let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
+        let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
+        let r = unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }.and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
+        unsafe { gpu.device.destroy_fence(fence, None) };
+        vkr(r, "bind sparse")
+    }
+
+    /// Copies `bytes` into the mirror at guest address `guest` (its pages
+    /// claimed and bound first).
+    pub fn upload(&mut self, gpu: &Gpu, guest: u64, bytes: &[u8]) -> Result<(), String> {
+        self.claim(gpu, guest, bytes.len() as u64)?;
+        self.bind(gpu)?;
+        let staging = gpu.buffer(bytes.len() as u64, true)?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len()) };
+        let (dst, at) = (self.buffer, guest - self.base);
+        let r = gpu.run(|d, cb| unsafe { d.cmd_copy_buffer(cb, staging.buffer, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: bytes.len() as u64 }]) });
+        gpu.free_buffer(staging);
+        r
+    }
+
+    /// Reads the mirror's bytes at guest address `guest` (bound pages only).
+    pub fn read(&self, gpu: &Gpu, guest: u64, out: &mut [u8]) -> Result<(), String> {
+        if !self.contains(guest, out.len() as u64) {
+            return Err(format!("{guest:#x} is outside the mirror"));
+        }
+        let staging = gpu.buffer(out.len() as u64, true)?;
+        let (src, at) = (self.buffer, guest - self.base);
+        let r = gpu.run(|d, cb| unsafe { d.cmd_copy_buffer(cb, src, staging.buffer, &[vk::BufferCopy { src_offset: at, dst_offset: 0, size: out.len() as u64 }]) });
+        if r.is_ok() {
+            unsafe { std::ptr::copy_nonoverlapping(staging.ptr, out.as_mut_ptr(), out.len()) };
+        }
+        gpu.free_buffer(staging);
+        r
+    }
+
+    pub fn free(self, gpu: &Gpu) {
+        unsafe {
+            let _ = gpu.device.device_wait_idle();
+            gpu.device.destroy_buffer(self.buffer, None);
+            for m in self.blocks {
+                gpu.device.free_memory(m, None);
+            }
+        }
+    }
 }
 
 /// An image with its memory.
@@ -106,6 +223,8 @@ impl Gpu {
         let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have11).push_next(&mut have12).push_next(&mut have13);
         unsafe { instance.get_physical_device_features2(pick, &mut have) };
         let base = have.features;
+        // The mirror's sparse buffer: the features and a queue of this family that binds.
+        let sparse_ok = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(format!("the device lacks {what}")) };
         need(base.shader_int64, "shaderInt64")?;
         need(base.shader_storage_image_read_without_format, "shaderStorageImageReadWithoutFormat")?;
@@ -128,6 +247,8 @@ impl Gpu {
             fragment_stores_and_atomics: base.fragment_stores_and_atomics,
             vertex_pipeline_stores_and_atomics: base.vertex_pipeline_stores_and_atomics,
             geometry_shader: base.geometry_shader,
+            sparse_binding: sparse_ok as vk::Bool32,
+            sparse_residency_buffer: sparse_ok as vk::Bool32,
             sampler_anisotropy: base.sampler_anisotropy,
             depth_clamp: base.depth_clamp,
             independent_blend: base.independent_blend,
@@ -191,7 +312,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, mem, heap_layout, heap_pool, heap_set, cmd_pool })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -460,6 +581,21 @@ impl Gpu {
         let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
         let w = vk::WriteDescriptorSet::default().dst_set(self.heap_set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info);
         unsafe { self.device.update_descriptor_sets(&[w], &[]) };
+    }
+
+    /// A mirror of guest bytes [base, base + size) (sparse binding needed).
+    pub fn mirror(&self, base: u64, size: u64) -> Result<Mirror, String> {
+        if !self.sparse {
+            return Err("the device has no sparse buffers".into());
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let ci = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "mirror buffer")?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;
+        let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let pages = size.div_ceil(req.alignment);
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0 })
     }
 
     /// Records with `f`, submits and waits.

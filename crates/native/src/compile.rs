@@ -58,6 +58,22 @@ fn image_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
     ImageDim::D2
 }
 
+/// The resources' specs of a program for the native binding model: typed
+/// buffers with run-time formats, images by their instructions' dimension,
+/// float class, colour views.
+pub fn resources_for(insts: &[rdna::Inst], plan: &Plan) -> Vec<ResSpec> {
+    plan.resources
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r.kind {
+            ResKind::Buffer => ResSpec::Buffer { format: if r.formatted { FORMAT_RT } else { 0 }, dst_sel: 0 },
+            ResKind::Global => ResSpec::Global,
+            ResKind::Sampler => ResSpec::Sampler,
+            ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: image_dim(insts, plan, i), class: NumClass::Float, depth: false },
+        })
+        .collect()
+}
+
 /// The spec of a program for the native binding model.
 pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, code_base: u64) -> Result<Spec, String> {
     let stage = match kind {
@@ -69,15 +85,7 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
     let wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
     let cx = obj.cx_regs();
     let ctx = |r: u32| cx.iter().find(|&&(i, _)| i == r).map(|&(_, v)| v).unwrap_or(0);
-    let mut resources = Vec::with_capacity(plan.resources.len());
-    for (i, r) in plan.resources.iter().enumerate() {
-        resources.push(match r.kind {
-            ResKind::Buffer => ResSpec::Buffer { format: if r.formatted { FORMAT_RT } else { 0 }, dst_sel: 0 },
-            ResKind::Global => ResSpec::Global,
-            ResKind::Sampler => ResSpec::Sampler,
-            ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: image_dim(insts, plan, i), class: NumClass::Float, depth: false },
-        });
-    }
+    let resources = resources_for(insts, plan);
     let mut ps_inputs = Vec::new();
     let mut mrt = [MrtSpec::default(); 8];
     let mut ps_input_addr = 0;

@@ -64,6 +64,16 @@ pub struct Outcome {
     pub unplaced: u32,
 }
 
+/// One record's working state: the command's words, memory, the pointer
+/// chains read so far, and the counts.
+struct Ctx<'m> {
+    user: &'m [u32],
+    code_base: u64,
+    mem: &'m mut dyn Memory,
+    o: Outcome,
+    memo: Vec<(usize, Option<u64>)>,
+}
+
 /// A program's record writer: its offsets, made once.
 pub struct Writer<'a> {
     plan: &'a Plan,
@@ -99,55 +109,81 @@ impl<'a> Writer<'a> {
         self.layout.dwords as usize
     }
 
-    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64, mem: &mut dyn Memory, o: &mut Outcome) -> Option<u64> {
+    fn ptr(&self, p: &Ptr, c: &mut Ctx) -> Option<u64> {
         match p {
-            Ptr::User(i) => Some((*user.get(*i as usize)? as u64 | ((*user.get(*i as usize + 1)? as u64) << 32)) & ADDR_MASK),
-            Ptr::Pc(off) => Some(code_base + off),
+            Ptr::User(i) => Some((*c.user.get(*i as usize)? as u64 | ((*c.user.get(*i as usize + 1)? as u64) << 32)) & ADDR_MASK),
+            Ptr::Pc(off) => Some(c.code_base + off),
             Ptr::Mem(inner, off) => {
-                let base = self.ptr(inner, user, code_base, mem, o)?.checked_add(*off as u64)?;
-                let mut w = [0u32; 2];
-                if !mem.read(base, &mut w) {
-                    o.unread += 1;
-                    return None;
+                // Each chain is read once a record (the plan's chains are
+                // the same objects wherever they are used).
+                let key = p as *const Ptr as usize;
+                if let Some(&(_, v)) = c.memo.iter().find(|e| e.0 == key) {
+                    return v;
                 }
-                o.read += 2;
-                Some((w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK)
+                let v = (|| {
+                    let base = self.ptr(inner, c)?.checked_add(*off as u64)?;
+                    let mut w = [0u32; 2];
+                    if !c.mem.read(base, &mut w) {
+                        c.o.unread += 1;
+                        return None;
+                    }
+                    c.o.read += 2;
+                    Some((w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK)
+                })();
+                c.memo.push((key, v));
+                v
             }
         }
     }
 
-    fn eval(&self, p: &Prov, user: &[u32], code_base: u64, mem: &mut dyn Memory, o: &mut Outcome) -> Option<u32> {
+    fn eval(&self, p: &Prov, c: &mut Ctx) -> Option<u32> {
         match p {
-            Prov::User(i) => user.get(*i as usize).copied(),
-            Prov::Const(c) => Some(*c),
+            Prov::User(i) => c.user.get(*i as usize).copied(),
+            Prov::Const(k) => Some(*k),
             Prov::Mem(ptr, off) => {
-                let a = self.ptr(ptr, user, code_base, mem, o)?.checked_add(*off as u64)?;
+                let a = self.ptr(ptr, c)?.checked_add(*off as u64)?;
                 let mut w = [0u32];
-                if !mem.read(a, &mut w) {
-                    o.unread += 1;
+                if !c.mem.read(a, &mut w) {
+                    c.o.unread += 1;
                     return None;
                 }
-                o.read += 1;
+                c.o.read += 1;
                 Some(w[0])
             }
-            Prov::PtrLo(ptr, b) => Some((self.ptr(ptr, user, code_base, mem, o)? + *b as u64) as u32),
-            Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, user, code_base, mem, o)? + *b as u64) >> 32) as u32),
+            Prov::PtrLo(ptr, b) => Some((self.ptr(ptr, c)? + *b as u64) as u32),
+            Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, c)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => None,
         }
     }
 
     /// A descriptor's dwords, or None (counted) when one does not resolve.
-    fn descriptor<const N: usize>(&self, dwords: &[Prov], user: &[u32], code_base: u64, mem: &mut dyn Memory, o: &mut Outcome) -> Option<[u32; N]> {
+    /// Consecutive dwords behind one pointer are read as one block.
+    fn descriptor<const N: usize>(&self, dwords: &[Prov], c: &mut Ctx) -> Option<[u32; N]> {
         let mut w = [0u32; N];
         if dwords.len() < N {
-            o.unresolved += 1;
+            c.o.unresolved += 1;
             return None;
         }
+        if let Some(Prov::Mem(p0, o0)) = dwords.first() {
+            if dwords.iter().take(N).enumerate().all(|(k, d)| matches!(d, Prov::Mem(p, o) if *o == o0 + 4 * k as u32 && p == p0)) {
+                let Some(base) = self.ptr(p0, c) else {
+                    c.o.unresolved += 1;
+                    return None;
+                };
+                if !c.mem.read(base + *o0 as u64, &mut w) {
+                    c.o.unread += 1;
+                    c.o.unresolved += 1;
+                    return None;
+                }
+                c.o.read += N as u32;
+                return Some(w);
+            }
+        }
         for (k, p) in dwords.iter().take(N).enumerate() {
-            match self.eval(p, user, code_base, mem, o) {
+            match self.eval(p, c) {
                 Some(v) => w[k] = v,
                 None => {
-                    o.unresolved += 1;
+                    c.o.unresolved += 1;
                     return None;
                 }
             }
@@ -161,23 +197,24 @@ impl<'a> Writer<'a> {
         if out.len() < self.dwords() {
             return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
         }
-        let mut o = Outcome::default();
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let c = &mut c;
         out[..self.dwords()].fill(0);
         let n = user.len().min(tl::SGPR_DATA_USER as usize);
         out[..n].copy_from_slice(&user[..n]);
         // Scalar loads (the CPU path's resolved words).
         for (i, l) in self.plan.loads.iter().enumerate() {
             let at = self.load_offsets[i] as usize;
-            let Some(base) = self.ptr(&l.ptr, user, code_base, mem, &mut o) else {
-                o.unresolved += 1;
+            let Some(base) = self.ptr(&l.ptr, c) else {
+                c.o.unresolved += 1;
                 continue;
             };
             let dst = &mut out[at..at + l.dwords as usize];
-            if base.checked_add(l.offset as u64).is_some_and(|a| mem.read(a, dst)) {
-                o.read += l.dwords;
+            if base.checked_add(l.offset as u64).is_some_and(|a| c.mem.read(a, dst)) {
+                c.o.read += l.dwords;
             } else {
                 dst.fill(0);
-                o.unread += 1;
+                c.o.unread += 1;
             }
         }
         // The address block's header: the zero page (no page table).
@@ -190,7 +227,7 @@ impl<'a> Writer<'a> {
             let ai = (self.addr_at + tl::ADDR_HEADER_DWORDS + tl::ADDR_INFO_DWORDS * i as u32) as usize;
             match r.kind {
                 ResKind::Buffer => {
-                    let Some(v) = self.descriptor::<4>(&r.dwords, user, code_base, mem, &mut o) else {
+                    let Some(v) = self.descriptor::<4>(&r.dwords, c) else {
                         out[ai] = zp as u32;
                         out[ai + 1] = (zp >> 32) as u32;
                         continue;
@@ -211,7 +248,7 @@ impl<'a> Writer<'a> {
                             out[ai + 2] = range.min(avail).min(u32::MAX as u64) as u32;
                         }
                         None => {
-                            o.unplaced += 1;
+                            c.o.unplaced += 1;
                             out[ai] = zp as u32;
                             out[ai + 1] = (zp >> 32) as u32;
                         }
@@ -219,7 +256,7 @@ impl<'a> Writer<'a> {
                     out[ai + 3] = u32::MAX;
                 }
                 ResKind::Global => {
-                    let Some(w) = self.descriptor::<2>(&r.dwords, user, code_base, mem, &mut o) else { continue };
+                    let Some(w) = self.descriptor::<2>(&r.dwords, c) else { continue };
                     let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
                     let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
                     let bias = base & 3;
@@ -233,7 +270,7 @@ impl<'a> Writer<'a> {
                             out[ai + 2] = (bias + size).min(avail).min(u32::MAX as u64) as u32;
                         }
                         None => {
-                            o.unplaced += 1;
+                            c.o.unplaced += 1;
                             out[ai] = zp as u32;
                             out[ai + 1] = (zp >> 32) as u32;
                         }
@@ -252,33 +289,33 @@ impl<'a> Writer<'a> {
                     let depth = matches!(h.kind, HandleKind::Sampled { depth: true, .. });
                     let storage = !matches!(h.kind, HandleKind::Sampled { .. });
                     let mips = matches!(h.kind, HandleKind::StorageMips { .. });
-                    if let Some(t) = self.descriptor::<8>(&r.dwords, user, code_base, mem, &mut o) {
+                    if let Some(t) = self.descriptor::<8>(&r.dwords, c) {
                         out[at] = reg.image(&t, View { dim, class, depth, storage, mips })?;
                     }
                 }
                 HandleKind::Sampled3dOr2d { class, depth } => {
-                    if let Some(t) = self.descriptor::<8>(&r.dwords, user, code_base, mem, &mut o) {
+                    if let Some(t) = self.descriptor::<8>(&r.dwords, c) {
                         out[at] = reg.image(&t, View { dim: ImageDim::D3, class, depth, storage: false, mips: false })?;
                         out[at + 1] = reg.image(&t, View { dim: ImageDim::D2, class, depth, storage: false, mips: false })?;
                     }
                 }
                 HandleKind::Sampler => {
-                    if let Some(s) = self.descriptor::<4>(&r.dwords, user, code_base, mem, &mut o) {
+                    if let Some(s) = self.descriptor::<4>(&r.dwords, c) {
                         out[at] = reg.sampler(&s, false)?;
                         out[at + 1] = reg.sampler(&s, true)?;
                     }
                 }
                 HandleKind::Table { dim, class } => {
                     // The table's V# (the resource's dwords), its first entries.
-                    let Some(v) = self.descriptor::<4>(&r.dwords, user, code_base, mem, &mut o) else { continue };
+                    let Some(v) = self.descriptor::<4>(&r.dwords, c) else { continue };
                     let (base, _, _, _) = vsharp(&v);
                     for k in 0..TABLE_LEN as usize {
                         let mut t = [0u32; 8];
-                        if !mem.read(base + 32 * k as u64, &mut t) {
-                            o.unread += 1;
+                        if !c.mem.read(base + 32 * k as u64, &mut t) {
+                            c.o.unread += 1;
                             break;
                         }
-                        o.read += 8;
+                        c.o.read += 8;
                         // (An all-zero entry is no image: index 0, the heap's null view.)
                         if t.iter().any(|&w| w != 0) {
                             out[at + k] = reg.image(&t, View { dim, class, depth: false, storage: false, mips: false })?;
@@ -291,7 +328,7 @@ impl<'a> Writer<'a> {
         out[self.code_base_at as usize] = code_base as u32;
         out[self.code_base_at as usize + 1] = (code_base >> 32) as u32;
         let _ = self.spec;
-        Ok(o)
+        Ok(c.o)
     }
 }
 

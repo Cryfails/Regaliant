@@ -94,20 +94,42 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
         }
         early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
     }
-    Ok(Spec {
+    let mut s = native_spec_plain(stage);
+    s.user_sgprs = obj.user_sgprs();
+    s.user_base = kind.user_base();
+    s.code_base = code_base;
+    s.wave64 = wave64;
+    s.ps_input_addr = ps_input_addr;
+    s.ps_inputs = ps_inputs;
+    s.mrt = mrt;
+    if stage == Stage::Compute {
+        s.cs_local_size = obj.threads();
+        s.cs_rsrc2 = obj.rsrc2().unwrap_or(0);
+    }
+    s.resources = resources;
+    s.early_tests = early_tests;
+    Ok(s)
+}
+
+/// The native binding model's spec of a stage before any program's facts:
+/// structured control flow, registers as variables, buffers by device
+/// address, the SGPR data's offset in the push constants, no write marks or
+/// LOD statistics.
+pub fn native_spec_plain(stage: Stage) -> Spec {
+    Spec {
         stage,
-        user_sgprs: obj.user_sgprs(),
-        user_base: kind.user_base(),
-        code_base,
-        wave64,
-        ps_input_addr,
-        ps_inputs,
+        user_sgprs: 0,
+        user_base: 0,
+        code_base: 0,
+        wave64: true,
+        ps_input_addr: 0,
+        ps_inputs: Vec::new(),
         barycentric: true,
         bary_gs: false,
-        mrt,
-        cs_local_size: if stage == Stage::Compute { obj.threads() } else { [1, 1, 1] },
-        cs_rsrc2: if stage == Stage::Compute { obj.rsrc2().unwrap_or(0) } else { 0 },
-        resources,
+        mrt: [MrtSpec::default(); 8],
+        cs_local_size: [1, 1, 1],
+        cs_rsrc2: 0,
+        resources: Vec::new(),
         binding_base: 0,
         probe: None,
         dump: None,
@@ -119,7 +141,7 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
         mip_views: true,
         lod_stats: false,
         lod_lean: false,
-        early_tests,
+        early_tests: false,
         early_ok: false,
         per_lane: false,
         lane_votes: false,
@@ -146,8 +168,9 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
-    })
+    }
 }
+
 
 /// Decodes, analyses and specifies a program of the library.
 pub fn prepare(p: &Program) -> Result<Prepared, String> {

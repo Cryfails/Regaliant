@@ -9,9 +9,12 @@
 //!   translated once for the native binding model.
 //! - [`gpu`]: the native GPU layer's first form (N1): the device, the
 //!   bindless heap, buffers by device address, pipelines from native modules.
+//! - [`record`]: a command's SGPR data written by its program's plan (N4's
+//!   per-command work).
 
 pub mod compile;
 pub mod gpu;
+pub mod record;
 pub mod shaderlib;
 pub mod survey;
 

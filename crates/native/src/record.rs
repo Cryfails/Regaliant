@@ -1,0 +1,427 @@
+//! The command record (part of N4, docs/NATIVE-DESIGN.md): the SGPR data a
+//! native module reads, written for one command from its user data and
+//! guest memory by its program's plan. The layout is the translated one
+//! (`rdna::translate`: user data, resolved scalar loads, resource info
+//! blocks, the program's address, image tables' LOD words, the address
+//! block) followed by the native handles (`rdna::translate::native::Layout`).
+//!
+//! What the writer asks of its executor: guest memory to read ([`Memory`])
+//! and a registry ([`Registry`]) that names the native objects behind
+//! descriptors: a heap index for a T#'s view and an S#'s sampler, a device
+//! address for a guest buffer range. How the registry knows them (the
+//! engine's resources by identity, memoized) is the executor's; the writer
+//! only follows the plan.
+
+use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::translate::native::{HandleKind, Layout};
+use rdna::translate::{self as tl, ImageDim, NumClass, Spec};
+
+/// Guest memory as the writer reads it.
+pub trait Memory {
+    /// Reads `out.len()` dwords at the 4-aligned `addr`; false when any is
+    /// not readable (nothing read then).
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool;
+}
+
+/// The view of an image a handle needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct View {
+    pub dim: ImageDim,
+    pub class: NumClass,
+    pub depth: bool,
+    pub storage: bool,
+    /// `MIP_VIEWS` consecutive views, one per level from the T#'s base level.
+    pub mips: bool,
+}
+
+/// The native objects behind descriptors.
+pub trait Registry {
+    /// The heap index of the view of the image `t` describes.
+    fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String>;
+    /// The heap index of the sampler `s` describes (with depth comparison
+    /// when `compare`).
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String>;
+    /// The device address of guest bytes [addr, addr + size), if the GPU's
+    /// view of guest memory holds them.
+    fn address(&mut self, addr: u64, size: u64) -> Option<u64>;
+    /// Where out-of-range reads go (a zeroed page).
+    fn zero_page(&self) -> u64;
+}
+
+/// What writing one record met.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Dwords read from guest memory.
+    pub read: u32,
+    /// Scalar loads or descriptors whose memory was not readable (zeros
+    /// written).
+    pub unread: u32,
+    /// Descriptors or loads with a provenance the record cannot resolve.
+    pub unresolved: u32,
+    /// Buffers outside the GPU's view of guest memory (the zero page bound).
+    pub unplaced: u32,
+}
+
+/// A program's record writer: its offsets, made once.
+pub struct Writer<'a> {
+    plan: &'a Plan,
+    spec: &'a Spec,
+    layout: &'a Layout,
+    load_offsets: Vec<u32>,
+    res_info: u32,
+    code_base_at: u32,
+    addr_at: u32,
+}
+
+/// The guest address bits a pointer or descriptor base carries.
+const ADDR_MASK: u64 = (1 << 48) - 1;
+
+/// V# fields.
+fn vsharp(w: &[u32; 4]) -> (u64, u32, u32, u8) {
+    let base = w[0] as u64 | (((w[1] & 0xFFFF) as u64) << 32);
+    let stride = (w[1] >> 16) & 0x3FFF;
+    let oob = ((w[3] >> 28) & 3) as u8;
+    (base, stride, w[2], oob)
+}
+
+/// The T# table entries an image table resource binds.
+pub const TABLE_LEN: u32 = tl::IMAGE_TABLE_LEN;
+
+impl<'a> Writer<'a> {
+    pub fn new(plan: &'a Plan, spec: &'a Spec, layout: &'a Layout) -> Writer<'a> {
+        Writer { plan, spec, layout, load_offsets: tl::load_offsets(plan), res_info: tl::res_info_offset(plan), code_base_at: tl::code_base_offset(plan), addr_at: tl::addr_info_offset(plan) }
+    }
+
+    /// The record's size in dwords.
+    pub fn dwords(&self) -> usize {
+        self.layout.dwords as usize
+    }
+
+    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64, mem: &mut dyn Memory, o: &mut Outcome) -> Option<u64> {
+        match p {
+            Ptr::User(i) => Some((*user.get(*i as usize)? as u64 | ((*user.get(*i as usize + 1)? as u64) << 32)) & ADDR_MASK),
+            Ptr::Pc(off) => Some(code_base + off),
+            Ptr::Mem(inner, off) => {
+                let base = self.ptr(inner, user, code_base, mem, o)?.checked_add(*off as u64)?;
+                let mut w = [0u32; 2];
+                if !mem.read(base, &mut w) {
+                    o.unread += 1;
+                    return None;
+                }
+                o.read += 2;
+                Some((w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK)
+            }
+        }
+    }
+
+    fn eval(&self, p: &Prov, user: &[u32], code_base: u64, mem: &mut dyn Memory, o: &mut Outcome) -> Option<u32> {
+        match p {
+            Prov::User(i) => user.get(*i as usize).copied(),
+            Prov::Const(c) => Some(*c),
+            Prov::Mem(ptr, off) => {
+                let a = self.ptr(ptr, user, code_base, mem, o)?.checked_add(*off as u64)?;
+                let mut w = [0u32];
+                if !mem.read(a, &mut w) {
+                    o.unread += 1;
+                    return None;
+                }
+                o.read += 1;
+                Some(w[0])
+            }
+            Prov::PtrLo(ptr, b) => Some((self.ptr(ptr, user, code_base, mem, o)? + *b as u64) as u32),
+            Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, user, code_base, mem, o)? + *b as u64) >> 32) as u32),
+            Prov::Unknown | Prov::Table(..) => None,
+        }
+    }
+
+    /// A descriptor's dwords, or None (counted) when one does not resolve.
+    fn descriptor<const N: usize>(&self, dwords: &[Prov], user: &[u32], code_base: u64, mem: &mut dyn Memory, o: &mut Outcome) -> Option<[u32; N]> {
+        let mut w = [0u32; N];
+        if dwords.len() < N {
+            o.unresolved += 1;
+            return None;
+        }
+        for (k, p) in dwords.iter().take(N).enumerate() {
+            match self.eval(p, user, code_base, mem, o) {
+                Some(v) => w[k] = v,
+                None => {
+                    o.unresolved += 1;
+                    return None;
+                }
+            }
+        }
+        Some(w)
+    }
+
+    /// Writes the record of a command with these user data words into `out`
+    /// (`dwords()` long). `code_base`: the program's guest address.
+    pub fn write(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32]) -> Result<Outcome, String> {
+        if out.len() < self.dwords() {
+            return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
+        }
+        let mut o = Outcome::default();
+        out[..self.dwords()].fill(0);
+        let n = user.len().min(tl::SGPR_DATA_USER as usize);
+        out[..n].copy_from_slice(&user[..n]);
+        // Scalar loads (the CPU path's resolved words).
+        for (i, l) in self.plan.loads.iter().enumerate() {
+            let at = self.load_offsets[i] as usize;
+            let Some(base) = self.ptr(&l.ptr, user, code_base, mem, &mut o) else {
+                o.unresolved += 1;
+                continue;
+            };
+            let dst = &mut out[at..at + l.dwords as usize];
+            if base.checked_add(l.offset as u64).is_some_and(|a| mem.read(a, dst)) {
+                o.read += l.dwords;
+            } else {
+                dst.fill(0);
+                o.unread += 1;
+            }
+        }
+        // The address block's header: the zero page (no page table).
+        let zp = reg.zero_page();
+        out[self.addr_at as usize] = zp as u32;
+        out[self.addr_at as usize + 1] = (zp >> 32) as u32;
+        // Resources.
+        for (i, r) in self.plan.resources.iter().enumerate() {
+            let ri = (self.res_info + tl::RES_INFO_DWORDS * i as u32) as usize;
+            let ai = (self.addr_at + tl::ADDR_HEADER_DWORDS + tl::ADDR_INFO_DWORDS * i as u32) as usize;
+            match r.kind {
+                ResKind::Buffer => {
+                    let Some(v) = self.descriptor::<4>(&r.dwords, user, code_base, mem, &mut o) else {
+                        out[ai] = zp as u32;
+                        out[ai + 1] = (zp >> 32) as u32;
+                        continue;
+                    };
+                    let (base, stride, records, oob) = vsharp(&v);
+                    let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+                    let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
+                    let bias = base & 3;
+                    let range = (bias + extent).next_multiple_of(4);
+                    out[ri] = bias as u32;
+                    out[ri + 1] = stride;
+                    out[ri + 2] = extent.min(u32::MAX as u64) as u32;
+                    out[ri + 3] = limit;
+                    match reg.address(base - bias, range.max(4)) {
+                        Some(va) => {
+                            out[ai] = va as u32;
+                            out[ai + 1] = (va >> 32) as u32;
+                            out[ai + 2] = range.min(u32::MAX as u64) as u32;
+                        }
+                        None => {
+                            o.unplaced += 1;
+                            out[ai] = zp as u32;
+                            out[ai + 1] = (zp >> 32) as u32;
+                        }
+                    }
+                    out[ai + 3] = u32::MAX;
+                }
+                ResKind::Global => {
+                    let Some(w) = self.descriptor::<2>(&r.dwords, user, code_base, mem, &mut o) else { continue };
+                    let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
+                    let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
+                    let bias = base & 3;
+                    out[ri] = bias as u32;
+                    out[ri + 2] = size.min(u32::MAX as u64) as u32;
+                    out[ri + 3] = u32::MAX;
+                    match reg.address(base - bias, (bias + size).next_multiple_of(4)) {
+                        Some(va) => {
+                            out[ai] = va as u32;
+                            out[ai + 1] = (va >> 32) as u32;
+                            out[ai + 2] = (bias + size).min(u32::MAX as u64) as u32;
+                        }
+                        None => {
+                            o.unplaced += 1;
+                            out[ai] = zp as u32;
+                            out[ai + 1] = (zp >> 32) as u32;
+                        }
+                    }
+                    out[ai + 3] = u32::MAX;
+                }
+                ResKind::Image | ResKind::Sampler | ResKind::ImageTable => {}
+            }
+        }
+        // Handles.
+        for h in &self.layout.handles {
+            let r = &self.plan.resources[h.resource];
+            let at = h.at as usize;
+            match h.kind {
+                HandleKind::Sampled { dim, class, .. } | HandleKind::Storage { dim, class } | HandleKind::StorageMips { dim, class } => {
+                    let depth = matches!(h.kind, HandleKind::Sampled { depth: true, .. });
+                    let storage = !matches!(h.kind, HandleKind::Sampled { .. });
+                    let mips = matches!(h.kind, HandleKind::StorageMips { .. });
+                    if let Some(t) = self.descriptor::<8>(&r.dwords, user, code_base, mem, &mut o) {
+                        out[at] = reg.image(&t, View { dim, class, depth, storage, mips })?;
+                    }
+                }
+                HandleKind::Sampled3dOr2d { class, depth } => {
+                    if let Some(t) = self.descriptor::<8>(&r.dwords, user, code_base, mem, &mut o) {
+                        out[at] = reg.image(&t, View { dim: ImageDim::D3, class, depth, storage: false, mips: false })?;
+                        out[at + 1] = reg.image(&t, View { dim: ImageDim::D2, class, depth, storage: false, mips: false })?;
+                    }
+                }
+                HandleKind::Sampler => {
+                    if let Some(s) = self.descriptor::<4>(&r.dwords, user, code_base, mem, &mut o) {
+                        out[at] = reg.sampler(&s, false)?;
+                        out[at + 1] = reg.sampler(&s, true)?;
+                    }
+                }
+                HandleKind::Table { dim, class } => {
+                    // The table's V# (the resource's dwords), its first entries.
+                    let Some(v) = self.descriptor::<4>(&r.dwords, user, code_base, mem, &mut o) else { continue };
+                    let (base, _, _, _) = vsharp(&v);
+                    for k in 0..TABLE_LEN as usize {
+                        let mut t = [0u32; 8];
+                        if !mem.read(base + 32 * k as u64, &mut t) {
+                            o.unread += 1;
+                            break;
+                        }
+                        o.read += 8;
+                        // (An all-zero entry is no image: index 0, the heap's null view.)
+                        if t.iter().any(|&w| w != 0) {
+                            out[at + k] = reg.image(&t, View { dim, class, depth: false, storage: false, mips: false })?;
+                        }
+                    }
+                }
+            }
+        }
+        // The program's address (s_getpc_b64, the loop watchdog).
+        out[self.code_base_at as usize] = code_base as u32;
+        out[self.code_base_at as usize + 1] = (code_base >> 32) as u32;
+        let _ = self.spec;
+        Ok(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdna::analysis::{Resource, ScalarLoad};
+    use std::collections::HashMap;
+
+    struct Mem(HashMap<u64, u32>);
+    impl Memory for Mem {
+        fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+            for (k, o) in out.iter_mut().enumerate() {
+                match self.0.get(&(addr + 4 * k as u64)) {
+                    Some(&v) => *o = v,
+                    None => return false,
+                }
+            }
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct Reg {
+        images: Vec<([u32; 8], View)>,
+        samplers: Vec<([u32; 4], bool)>,
+    }
+    impl Registry for Reg {
+        fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+            self.images.push((*t, view));
+            Ok(100 + self.images.len() as u32)
+        }
+        fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+            self.samplers.push((*s, compare));
+            Ok(200 + self.samplers.len() as u32)
+        }
+        fn address(&mut self, addr: u64, _size: u64) -> Option<u64> {
+            (addr >= 0x10_0000_0000).then(|| 0xD000_0000_0000 + (addr - 0x10_0000_0000))
+        }
+        fn zero_page(&self) -> u64 {
+            0xD100_0000_0000
+        }
+    }
+
+    fn spec(resources: Vec<tl::ResSpec>) -> Spec {
+        let mut s = crate::compile::native_spec_plain(tl::Stage::Fragment);
+        s.resources = resources;
+        s
+    }
+
+    fn res(kind: ResKind, dwords: Vec<Prov>) -> Resource {
+        Resource { kind, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None }
+    }
+
+    /// A pixel program's plan as the analysis gives it: a table pointer in
+    /// user data 0-1, a T# at +0x20, an S# at +0x40, a V# at +0x60 and a
+    /// data load of 2 dwords at +0x80.
+    #[test]
+    fn writes_loads_buffers_and_handles() {
+        let p = Ptr::User(0);
+        let at = |o: u32| (0..8).map(|k| Prov::Mem(p.clone(), o + 4 * k)).collect::<Vec<_>>();
+        let mut plan = Plan::default();
+        plan.resources.push(res(ResKind::Image, at(0x20)));
+        plan.resources.push(res(ResKind::Sampler, at(0x40)[..4].to_vec()));
+        plan.resources.push(res(ResKind::Buffer, at(0x60)[..4].to_vec()));
+        plan.loads.push(ScalarLoad { ptr: p.clone(), offset: 0x80, dwords: 2 });
+        let spec = spec(vec![
+            tl::ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+            tl::ResSpec::Sampler,
+            tl::ResSpec::Buffer { format: 0, dst_sel: 0 },
+        ]);
+        let layout = tl::native::layout(&[], &plan, &spec).unwrap();
+        let w = Writer::new(&plan, &spec, &layout);
+        let table = 0x12_3400_0000u64;
+        let mut m = HashMap::new();
+        let t: [u32; 8] = [0x1234_5600, 0x0010_0012, 0x7FF, 0x9000_0000, 0, 0, 0, 0];
+        let s: [u32; 4] = [0x51, 0x52, 0x53, 0x54];
+        let v: [u32; 4] = [0x8000_0002, 0x0010_0013, 16, 0x3000_0000];
+        for k in 0..8 {
+            m.insert(table + 0x20 + 4 * k, t[k as usize]);
+        }
+        for k in 0..4 {
+            m.insert(table + 0x40 + 4 * k, s[k as usize]);
+            m.insert(table + 0x60 + 4 * k, v[k as usize]);
+        }
+        m.insert(table + 0x80, 7);
+        m.insert(table + 0x84, 8);
+        let mut mem = Mem(m);
+        let mut reg = Reg::default();
+        let mut out = vec![0xFFFF_FFFF; w.dwords()];
+        let user = [table as u32, (table >> 32) as u32, 99];
+        let o = w.write(&user, 0x10_0888_0000, &mut mem, &mut reg, &mut out).unwrap();
+        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0 });
+        assert_eq!(&out[..3], &user);
+        let lo = tl::load_offsets(&plan)[0] as usize;
+        assert_eq!(&out[lo..lo + 2], &[7, 8]);
+        // The buffer: base 0x13_8000_0002 (bias 2), stride 16, 16 records,
+        // raw range check (oob 3): no index limit.
+        let ri = (tl::res_info_offset(&plan) + 2 * tl::RES_INFO_DWORDS) as usize;
+        assert_eq!(&out[ri..ri + 4], &[2, 16, 256, u32::MAX]);
+        let ai = (tl::addr_info_offset(&plan) + tl::ADDR_HEADER_DWORDS + 2 * tl::ADDR_INFO_DWORDS) as usize;
+        let va = 0xD000_0000_0000u64 + (0x13_8000_0000 - 0x10_0000_0000);
+        assert_eq!(&out[ai..ai + 4], &[va as u32, (va >> 32) as u32, 260, u32::MAX]);
+        // Handles: the image's index, the sampler's two.
+        let hi = layout.handles.iter().find(|h| h.resource == 0).unwrap().at as usize;
+        let hs = layout.handles.iter().find(|h| h.resource == 1).unwrap().at as usize;
+        assert_eq!(out[hi], 101);
+        assert_eq!(&out[hs..hs + 2], &[201, 202]);
+        assert_eq!(reg.images[0].0, t);
+        assert_eq!(reg.samplers, vec![(s, false), (s, true)]);
+        // The program's address, the zero page.
+        let cb = tl::code_base_offset(&plan) as usize;
+        assert_eq!(&out[cb..cb + 2], &[0x0888_0000, 0x10]);
+        let ab = tl::addr_info_offset(&plan) as usize;
+        assert_eq!(&out[ab..ab + 2], &[0, 0xD100]);
+    }
+
+    #[test]
+    fn counts_what_it_cannot_read() {
+        let mut plan = Plan::default();
+        plan.resources.push(res(ResKind::Buffer, vec![Prov::Unknown, Prov::User(1), Prov::User(2), Prov::User(3)]));
+        plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 1 });
+        let spec = spec(vec![tl::ResSpec::Buffer { format: 0, dst_sel: 0 }]);
+        let layout = tl::native::layout(&[], &plan, &spec).unwrap();
+        let w = Writer::new(&plan, &spec, &layout);
+        let mut mem = Mem(HashMap::new());
+        let mut reg = Reg::default();
+        let mut out = vec![0; w.dwords()];
+        let o = w.write(&[0x1000, 0x10, 0, 0], 0, &mut mem, &mut reg, &mut out).unwrap();
+        assert_eq!((o.unread, o.unresolved), (1, 1));
+        // The unresolved buffer reads the zero page.
+        let ai = (tl::addr_info_offset(&plan) + tl::ADDR_HEADER_DWORDS) as usize;
+        assert_eq!(&out[ai..ai + 2], &[0, 0xD100]);
+    }
+}

@@ -56,10 +56,26 @@ struct IdRegistry {
     images: HashMap<([u32; 8], View), u32>,
     samplers: HashMap<([u32; 4], bool), u32>,
     frame_images: HashSet<[u32; 8]>,
+    /// The last T# of each image base, and for new T#s of a known base the
+    /// words that differ from it: (word, changed bits) -> count.
+    by_base: HashMap<u64, [u32; 8]>,
+    churn: HashMap<(u8, u32), u64>,
 }
 impl Registry for IdRegistry {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
         self.frame_images.insert(*t);
+        if !self.images.contains_key(&(*t, view)) {
+            let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
+            if let Some(prev) = self.by_base.get(&base) {
+                for k in 0..8 {
+                    let x = prev[k] ^ t[k];
+                    if x != 0 {
+                        *self.churn.entry((k as u8, x)).or_insert(0) += 1;
+                    }
+                }
+            }
+            self.by_base.insert(base, *t);
+        }
         let n = self.images.len() as u32;
         Ok(*self.images.entry((*t, view)).or_insert(n))
     }
@@ -268,6 +284,10 @@ fn flip(st: &mut State) {
         let sum: u64 = v.iter().map(|&x| x as u64).sum();
         let n = v.len().max(1) as f64;
         let again = st.reg.frame_images.iter().filter(|t| st.last_images.contains(*t)).count();
+        let mut churn: Vec<(&(u8, u32), &u64)> = st.reg.churn.iter().collect();
+        churn.sort_by(|a, b| b.1.cmp(a.1));
+        let churn: Vec<String> = churn.iter().take(6).map(|((w, x), n)| format!("w{w}^{x:#x} {n}")).collect();
+        crate::info!("native shadow: new T#s of known images differ in (word^bits count): {}", churn.join(", "));
         crate::info!(
             "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}",
             st.flips,

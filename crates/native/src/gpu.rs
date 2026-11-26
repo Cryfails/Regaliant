@@ -39,6 +39,27 @@ fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
 }
 
+/// An image with its memory.
+pub struct Image {
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The Vulkan format of a gfx10 unified FORMAT the checks use.
+pub fn vk_format(id: u16) -> Option<vk::Format> {
+    Some(match id {
+        1 => vk::Format::R8_UNORM,
+        22 => vk::Format::R32_SFLOAT,
+        56 => vk::Format::R8G8B8A8_UNORM,
+        71 => vk::Format::R16G16B16A16_SFLOAT,
+        77 => vk::Format::R32G32B32A32_SFLOAT,
+        _ => return None,
+    })
+}
+
 /// A buffer with its memory, device address and (host-visible) mapping.
 pub struct Buffer {
     pub buffer: vk::Buffer,
@@ -328,6 +349,117 @@ impl Gpu {
             (9, _) => F::R32G32B32A32_SFLOAT,
             _ => return None,
         })
+    }
+
+    /// A 2D image (one level, one layer) in device memory, sampled and
+    /// copied into (and storage when `storage`).
+    pub fn image_2d(&self, width: u32, height: u32, format: vk::Format, storage: bool) -> Result<Image, String> {
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        if storage {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = vkr(unsafe { self.device.create_image(&ci, None) }, "image")?;
+        let req = unsafe { self.device.get_image_memory_requirements(image) };
+        let mt = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for an image")?;
+        let memory = vkr(unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }, "image memory")?;
+        vkr(unsafe { self.device.bind_image_memory(image, memory, 0) }, "bind image")?;
+        Ok(Image { image, memory, format, width, height })
+    }
+
+    /// Copies tightly packed texels into `img` and leaves it in `layout`.
+    pub fn upload_image(&self, img: &Image, bytes: &[u8], layout: vk::ImageLayout) -> Result<(), String> {
+        let staging = self.buffer(bytes.len() as u64, true)?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len()) };
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let r = self.run(|d, cb| unsafe {
+            let to_dst = vk::ImageMemoryBarrier::default().image(img.image).subresource_range(range).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+            let copy = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: img.width, height: img.height, depth: 1 });
+            d.cmd_copy_buffer_to_image(cb, staging.buffer, img.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]);
+            let to_use = vk::ImageMemoryBarrier::default().image(img.image).subresource_range(range).old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(layout).src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[to_use]);
+        });
+        self.free_buffer(staging);
+        r
+    }
+
+    /// A 2D view of `img` in `format` with these component swizzles.
+    pub fn view_2d(&self, img: &Image, format: vk::Format, components: vk::ComponentMapping, storage: bool) -> Result<vk::ImageView, String> {
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
+        let ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(vk::ImageViewType::TYPE_2D).format(format).components(if storage { vk::ComponentMapping::default() } else { components }).subresource_range(range).push_next(&mut usage);
+        vkr(unsafe { self.device.create_image_view(&ci, None) }, "image view")
+    }
+
+    /// The sampler an S# describes (`compare`: for depth-compare instructions),
+    /// as the translated renderer reads S#s (main's `gpu::images`).
+    pub fn sampler_from(&self, s: &[u32; 4], compare: bool) -> Result<vk::Sampler, String> {
+        let b = |v: u32, lo: u32, n: u32| (v >> lo) & ((1 << n) - 1);
+        let addr = |m: u32| match m {
+            0 => vk::SamplerAddressMode::REPEAT,
+            1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            4 | 6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            _ => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        };
+        let filt = |m: u32| if m & 1 != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let mip = b(s[2], 26, 2);
+        let border = match b(s[3], 30, 2) {
+            1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        };
+        let lod_bias = ((b(s[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0;
+        let cmp = match b(s[0], 12, 3) {
+            1 => vk::CompareOp::LESS,
+            2 => vk::CompareOp::EQUAL,
+            3 => vk::CompareOp::LESS_OR_EQUAL,
+            4 => vk::CompareOp::GREATER,
+            5 => vk::CompareOp::NOT_EQUAL,
+            6 => vk::CompareOp::GREATER_OR_EQUAL,
+            7 => vk::CompareOp::ALWAYS,
+            _ => vk::CompareOp::NEVER,
+        };
+        let ci = vk::SamplerCreateInfo::default()
+            .mag_filter(filt(b(s[2], 20, 2)))
+            .min_filter(filt(b(s[2], 22, 2)))
+            .mipmap_mode(if mip == 2 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+            .address_mode_u(addr(b(s[0], 0, 3)))
+            .address_mode_v(addr(b(s[0], 3, 3)))
+            .address_mode_w(addr(b(s[0], 6, 3)))
+            .mip_lod_bias(lod_bias.clamp(-15.0, 15.0))
+            .compare_enable(compare)
+            .compare_op(cmp)
+            .min_lod(b(s[1], 0, 12) as f32 / 256.0)
+            .max_lod(b(s[1], 12, 12) as f32 / 256.0)
+            .border_color(border);
+        vkr(unsafe { self.device.create_sampler(&ci, None) }, "sampler")
+    }
+
+    /// Puts a view or sampler into the heap at `index` (`HEAP_SAMPLED`,
+    /// `HEAP_STORAGE` or `HEAP_SAMPLERS`).
+    pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
+        let (ty, layout) = match binding {
+            nabi::HEAP_SAMPLED => (vk::DescriptorType::SAMPLED_IMAGE, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            nabi::HEAP_STORAGE => (vk::DescriptorType::STORAGE_IMAGE, vk::ImageLayout::GENERAL),
+            _ => (vk::DescriptorType::SAMPLER, vk::ImageLayout::UNDEFINED),
+        };
+        let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
+        let w = vk::WriteDescriptorSet::default().dst_set(self.heap_set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info);
+        unsafe { self.device.update_descriptor_sets(&[w], &[]) };
     }
 
     /// Records with `f`, submits and waits.

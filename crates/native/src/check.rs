@@ -128,6 +128,27 @@ impl Synth {
 /// Builds memory that fits the plan: the tables, a buffer region for each
 /// V# and global base. None when the plan has what this check leaves out.
 pub fn synthesize(plan: &Plan, user_sgprs: u16, seed: u64) -> Option<Synth> {
+    synthesize_with(plan, None, user_sgprs, seed)
+}
+
+/// The synthetic texture side: 2D images of this size, 8_8_8_8 UNORM,
+/// linear rows (the reference reads them so, the GPU gets them uploaded).
+pub const TEX_W: u32 = 16;
+pub const TEX_H: u32 = 16;
+pub const TEX_FORMAT: u16 = 56;
+
+/// A T# of a linear 2D image at `base` (256-byte aligned).
+pub fn tsharp_2d(base: u64) -> [u32; 8] {
+    let (w, h) = (TEX_W - 1, TEX_H - 1);
+    [(base >> 8) as u32, ((base >> 40) as u32 & 0xFF) | ((TEX_FORMAT as u32) << 20) | ((w & 3) << 30), (w >> 2) | (h << 14), 0xFAC | (9 << 28), 0, 0, 0, 0]
+}
+
+/// An S#: clamped, point-sampled, every LOD.
+pub const SSHARP: [u32; 4] = [2 | (2 << 3) | (2 << 6), 0xFFF << 12, 0, 0];
+
+/// [`synthesize`] that also lays out sampled 2D float images and samplers
+/// when `resources` (the spec's) says what each image is.
+pub fn synthesize_with(plan: &Plan, resources: Option<&[rdna::translate::ResSpec]>, user_sgprs: u16, seed: u64) -> Option<Synth> {
     let mut s = Synth::new(user_sgprs, seed);
     let walk = |p: &Ptr, s: &mut Synth| -> Option<()> { s.table(p).map(|_| ()) };
     for l in &plan.loads {
@@ -178,6 +199,28 @@ pub fn synthesize(plan: &Plan, user_sgprs: u16, seed: u64) -> Option<Synth> {
                     s.put(p, w[k])?;
                 }
             }
+            ResKind::Image if !r.written => {
+                let i = plan.resources.iter().position(|x| std::ptr::eq(x, r))?;
+                match resources?.get(i)? {
+                    rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false } => {}
+                    _ => return None,
+                }
+                let base = s.alloc((4 * TEX_W * TEX_H) as u64)?;
+                for k in 0..(TEX_W * TEX_H) as u64 {
+                    let v = s.rng.next() as u32;
+                    s.w32(base + 4 * k, v);
+                }
+                s.regions.push((base, (4 * TEX_W * TEX_H) as u64));
+                let t = tsharp_2d(base);
+                for (k, p) in r.dwords.iter().take(8).enumerate() {
+                    s.put(p, t[k])?;
+                }
+            }
+            ResKind::Sampler if resources.is_some() => {
+                for (k, p) in r.dwords.iter().take(4).enumerate() {
+                    s.put(p, SSHARP[k])?;
+                }
+            }
             _ => return None,
         }
     }
@@ -203,8 +246,15 @@ impl rdna::emu::Env for EmuEnv<'_> {
             self.0.mem[o..o + data.len()].copy_from_slice(data);
         }
     }
-    fn texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32) -> Option<[u32; 4]> {
-        None
+    fn texel(&mut self, t: &[u32; 8], x: u32, y: u32, _z: u32, level: u32) -> Option<[u32; 4]> {
+        // The synthetic images: linear rows of 4-byte texels, one level.
+        let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
+        let w = ((t[1] >> 30) & 3 | ((t[2] & 0xFFF) << 2)) + 1;
+        let h = ((t[2] >> 14) & 0x3FFF) + 1;
+        if level != 0 || x >= w || y >= h {
+            return None;
+        }
+        self.0.r32(base + 4 * (y as u64 * w as u64 + x as u64)).map(|v| [v, 0, 0, 0])
     }
     fn store_texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32, _raw: [u32; 4]) {}
 }
@@ -243,6 +293,84 @@ impl Registry for SpanRegistry {
     }
 }
 
+/// The GPU run's registry: the span's addresses, and for each T# and S#
+/// a real image (its texels uploaded from the synthetic memory), view and
+/// sampler in the heap. Freed when dropped.
+pub struct HeapRegistry<'g> {
+    pub gpu: &'g crate::gpu::Gpu,
+    pub synth: &'g Synth,
+    pub span: SpanRegistry,
+    images: Vec<(crate::gpu::Image, ash::vk::ImageView)>,
+    by_base: HashMap<u64, u32>,
+    samplers: Vec<ash::vk::Sampler>,
+    sampler_ix: HashMap<([u32; 4], bool), u32>,
+}
+
+impl<'g> HeapRegistry<'g> {
+    pub fn new(gpu: &'g crate::gpu::Gpu, synth: &'g Synth, span: SpanRegistry) -> HeapRegistry<'g> {
+        HeapRegistry { gpu, synth, span, images: Vec::new(), by_base: HashMap::new(), samplers: Vec::new(), sampler_ix: HashMap::new() }
+    }
+}
+
+impl Drop for HeapRegistry<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            for (img, v) in self.images.drain(..) {
+                self.gpu.device.destroy_image_view(v, None);
+                self.gpu.device.destroy_image(img.image, None);
+                self.gpu.device.free_memory(img.memory, None);
+            }
+            for smp in self.samplers.drain(..) {
+                self.gpu.device.destroy_sampler(smp, None);
+            }
+        }
+    }
+}
+
+impl Registry for HeapRegistry<'_> {
+    fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        if view.storage || view.mips || view.dim != rdna::translate::ImageDim::D2 || view.depth {
+            return Err(format!("view {view:?} is not part of this check"));
+        }
+        let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
+        if let Some(&i) = self.by_base.get(&base) {
+            return Ok(i);
+        }
+        let fid = ((t[1] >> 20) & 0x1FF) as u16;
+        let fmt = crate::gpu::vk_format(fid).ok_or_else(|| format!("format {fid} is not part of this check"))?;
+        let w = ((t[1] >> 30) & 3 | ((t[2] & 0xFFF) << 2)) + 1;
+        let h = ((t[2] >> 14) & 0x3FFF) + 1;
+        let n = (4 * w * h) as usize;
+        let o = base.checked_sub(SPAN_BASE).ok_or("image outside the span")? as usize;
+        let bytes = self.synth.mem.get(o..o + n).ok_or("image outside the span")?;
+        let img = self.gpu.image_2d(w, h, fmt, false)?;
+        self.gpu.upload_image(&img, bytes, ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let v = self.gpu.view_2d(&img, fmt, ash::vk::ComponentMapping::default(), false)?;
+        let i = self.images.len() as u32;
+        self.gpu.heap_put(rdna::translate::native::HEAP_SAMPLED, i, v, ash::vk::Sampler::null());
+        self.images.push((img, v));
+        self.by_base.insert(base, i);
+        Ok(i)
+    }
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        if let Some(&i) = self.sampler_ix.get(&(*s, compare)) {
+            return Ok(i);
+        }
+        let smp = self.gpu.sampler_from(s, compare)?;
+        let i = self.samplers.len() as u32;
+        self.gpu.heap_put(rdna::translate::native::HEAP_SAMPLERS, i, ash::vk::ImageView::null(), smp);
+        self.samplers.push(smp);
+        self.sampler_ix.insert((*s, compare), i);
+        Ok(i)
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        self.span.address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        self.span.zero
+    }
+}
+
 /// Whether a compute program's float mode flushes 32-bit denormals
 /// (COMPUTE_PGM_RSRC1, SH 0x212: FLOAT_MODE [19:12], its FP32 denormal
 /// mode [5:4] 0), as the hardware then does: the reference follows it.
@@ -277,7 +405,7 @@ pub fn compare(a: &[u8], b: &[u8]) -> Diff {
 }
 
 /// Writes the program's record for the synthetic memory.
-pub fn record(w: &Writer, s: &Synth, reg: &mut SpanRegistry, code_base: u64) -> Result<Vec<u32>, String> {
+pub fn record(w: &Writer, s: &Synth, reg: &mut dyn Registry, code_base: u64) -> Result<Vec<u32>, String> {
     let mut out = vec![0u32; w.dwords()];
     let mut mem = SynthMemory(s);
     let o = w.write(&s.user, code_base, &mut mem, reg, &mut out)?;
@@ -378,12 +506,13 @@ pub fn emu_check(args: Vec<String>, cwd: &std::path::Path) {
 pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
     use crate::shaderlib;
     use ash::vk;
-    let (mut every, mut max, mut root) = (40usize, usize::MAX, None);
+    let (mut every, mut max, mut root, mut images) = (40usize, usize::MAX, None, false);
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(40).max(1),
             "--max" => max = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
+            "--images" => images = true,
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -436,8 +565,8 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
             skip("prepare");
             continue;
         };
-        if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
-            skip("images, samplers or plan errors");
+        if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global | ResKind::Image | ResKind::Sampler)) {
+            skip("image tables or plan errors");
             continue;
         }
         let threads: u32 = pp.spec.cs_local_size.iter().product();
@@ -445,8 +574,13 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
             skip("group size or user data");
             continue;
         }
-        let Some(synth) = synthesize(&pp.plan, pp.spec.user_sgprs, h) else {
-            skip("memory that fits the plan");
+        let with_images = pp.plan.resources.iter().any(|r| matches!(r.kind, ResKind::Image | ResKind::Sampler));
+        if with_images && !images {
+            skip("images or samplers (--images to include them)");
+            continue;
+        }
+        let Some(synth) = synthesize_with(&pp.plan, Some(&pp.spec.resources), pp.spec.user_sgprs, h) else {
+            skip(if with_images { "images other than sampled 2D float, or memory that fits the plan" } else { "memory that fits the plan" });
             continue;
         };
         tried += 1;
@@ -473,7 +607,7 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
             }
         };
         let w = Writer::new(&pp.plan, &pp.spec, &layout);
-        let mut reg = SpanRegistry { device_base: mirror.address, zero: zero.address };
+        let mut reg = HeapRegistry::new(&gpu, &synth, SpanRegistry { device_base: mirror.address, zero: zero.address });
         let rec = match record(&w, &synth, &mut reg, code_base) {
             Ok(r) => r,
             Err(e) => {

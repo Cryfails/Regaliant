@@ -1,0 +1,267 @@
+//! The native GPU layer's first form (N1, docs/NATIVE-DESIGN.md): a Vulkan
+//! 1.3 device with the features the native modules need, the bindless heap
+//! (descriptor set `HEAP_SET` of `rdna::translate::native`), buffers by
+//! device address, and compute pipelines made from native modules (timed:
+//! the driver's compile is the preparation's cost per program).
+//!
+//! Standard Vulkan only where it can be: descriptor indexing, buffer device
+//! addresses and timeline semaphores are core in 1.2, dynamic rendering and
+//! synchronization2 in 1.3. Optional: fragment barycentrics, NVIDIA's
+//! partitioned subgroups (modules that use them need them).
+
+use ash::vk;
+use rdna::translate::{native as nabi, BindingKind};
+
+/// Heap sizes (indices) per binding.
+pub const HEAP_SAMPLED_MAX: u32 = 1 << 16;
+pub const HEAP_STORAGE_MAX: u32 = 1 << 14;
+pub const HEAP_SAMPLERS_MAX: u32 = 1 << 11;
+/// Push-constant bytes every pipeline layout declares.
+pub const PUSH_BYTES: u32 = 128;
+
+pub struct Gpu {
+    _entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub family: u32,
+    pub name: String,
+    pub subgroup_size: u32,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    pub heap_layout: vk::DescriptorSetLayout,
+    heap_pool: vk::DescriptorPool,
+    pub heap_set: vk::DescriptorSet,
+    cmd_pool: vk::CommandPool,
+}
+
+fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e:?}"))
+}
+
+/// A buffer with its memory, device address and (host-visible) mapping.
+pub struct Buffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub address: u64,
+    pub size: u64,
+    pub ptr: *mut u8,
+}
+
+impl Gpu {
+    /// The device: the first discrete GPU with a compute and graphics queue
+    /// (else the first GPU), with the native modules' features.
+    pub fn new() -> Result<Gpu, String> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
+        let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
+        let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }, "instance")?;
+        let pdevs = vkr(unsafe { instance.enumerate_physical_devices() }, "devices")?;
+        let pick = pdevs
+            .iter()
+            .copied()
+            .max_by_key(|&p| {
+                let pr = unsafe { instance.get_physical_device_properties(p) };
+                (pr.device_type == vk::PhysicalDeviceType::DISCRETE_GPU) as u32 * 2 + (pr.api_version >= vk::API_VERSION_1_3) as u32
+            })
+            .ok_or("no Vulkan device")?;
+        let props = unsafe { instance.get_physical_device_properties(pick) };
+        if props.api_version < vk::API_VERSION_1_3 {
+            return Err("the device does not offer Vulkan 1.3".into());
+        }
+        let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pick) };
+        let family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .ok_or("no graphics and compute queue")? as u32;
+        // Features: what the device offers of what the modules use.
+        let mut s11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut s11);
+        unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
+        let subgroup_size = s11.subgroup_size;
+        let mut have11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have11).push_next(&mut have12).push_next(&mut have13);
+        unsafe { instance.get_physical_device_features2(pick, &mut have) };
+        let base = have.features;
+        let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(format!("the device lacks {what}")) };
+        need(base.shader_int64, "shaderInt64")?;
+        need(base.shader_storage_image_read_without_format, "shaderStorageImageReadWithoutFormat")?;
+        need(base.shader_storage_image_write_without_format, "shaderStorageImageWriteWithoutFormat")?;
+        need(have12.buffer_device_address, "bufferDeviceAddress")?;
+        need(have12.runtime_descriptor_array, "runtimeDescriptorArray")?;
+        need(have12.descriptor_binding_partially_bound, "descriptorBindingPartiallyBound")?;
+        need(have12.descriptor_binding_sampled_image_update_after_bind, "descriptorBindingSampledImageUpdateAfterBind")?;
+        need(have12.descriptor_binding_storage_image_update_after_bind, "descriptorBindingStorageImageUpdateAfterBind")?;
+        need(have12.timeline_semaphore, "timelineSemaphore")?;
+        need(have13.dynamic_rendering, "dynamicRendering")?;
+        need(have13.synchronization2, "synchronization2")?;
+        let features = vk::PhysicalDeviceFeatures {
+            shader_int64: vk::TRUE,
+            shader_int16: base.shader_int16,
+            image_cube_array: base.image_cube_array,
+            shader_image_gather_extended: base.shader_image_gather_extended,
+            shader_storage_image_read_without_format: vk::TRUE,
+            shader_storage_image_write_without_format: vk::TRUE,
+            fragment_stores_and_atomics: base.fragment_stores_and_atomics,
+            vertex_pipeline_stores_and_atomics: base.vertex_pipeline_stores_and_atomics,
+            geometry_shader: base.geometry_shader,
+            sampler_anisotropy: base.sampler_anisotropy,
+            depth_clamp: base.depth_clamp,
+            independent_blend: base.independent_blend,
+            shader_sampled_image_array_dynamic_indexing: base.shader_sampled_image_array_dynamic_indexing,
+            shader_storage_image_array_dynamic_indexing: base.shader_storage_image_array_dynamic_indexing,
+            ..Default::default()
+        };
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(have11.shader_draw_parameters == vk::TRUE);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .runtime_descriptor_array(true)
+            .descriptor_indexing(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_sampled_image_update_after_bind(true)
+            .descriptor_binding_storage_image_update_after_bind(true)
+            .descriptor_binding_update_unused_while_pending(have12.descriptor_binding_update_unused_while_pending == vk::TRUE)
+            .shader_sampled_image_array_non_uniform_indexing(have12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE)
+            .shader_storage_image_array_non_uniform_indexing(have12.shader_storage_image_array_non_uniform_indexing == vk::TRUE)
+            .timeline_semaphore(true)
+            .scalar_block_layout(have12.scalar_block_layout == vk::TRUE);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(have13.maintenance4 == vk::TRUE);
+        // Optional extensions the modules may use.
+        let exts = vkr(unsafe { instance.enumerate_device_extension_properties(pick) }, "device extensions")?;
+        let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
+        let mut ext_names: Vec<*const std::ffi::c_char> = Vec::new();
+        let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(true);
+        let want_bary = has_ext(ash::khr::fragment_shader_barycentric::NAME);
+        if want_bary {
+            ext_names.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
+        }
+        if has_ext(ash::nv::shader_subgroup_partitioned::NAME) {
+            ext_names.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
+        }
+        let prio = [1.0f32];
+        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+        if want_bary {
+            dinfo = dinfo.push_next(&mut bary);
+        }
+        let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
+        // The heap.
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default().binding(nabi::HEAP_SAMPLED).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(HEAP_SAMPLED_MAX).stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default().binding(nabi::HEAP_STORAGE).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(HEAP_STORAGE_MAX).stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default().binding(nabi::HEAP_SAMPLERS).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(HEAP_SAMPLERS_MAX).stage_flags(vk::ShaderStageFlags::ALL),
+        ];
+        let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 3];
+        let mut finfo = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+        let heap_layout = vkr(
+            unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut finfo), None) },
+            "heap layout",
+        )?;
+        let sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: HEAP_SAMPLED_MAX },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: HEAP_STORAGE_MAX },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: HEAP_SAMPLERS_MAX },
+        ];
+        let heap_pool = vkr(unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None) }, "heap pool")?;
+        let layouts = [heap_layout];
+        let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
+        let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, mem, heap_layout, heap_pool, heap_set, cmd_pool })
+    }
+
+    fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
+    }
+
+    /// A buffer usable as storage and by device address; host-visible and
+    /// mapped when `host`.
+    pub fn buffer(&self, size: u64, host: bool) -> Result<Buffer, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let buffer = vkr(unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None) }, "buffer")?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let want = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };
+        let mt = self.memory_type(req.memory_type_bits, want).ok_or("no memory type")?;
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let memory = vkr(unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags), None) }, "memory")?;
+        vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
+        let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let ptr = if host { vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8 } else { std::ptr::null_mut() };
+        Ok(Buffer { buffer, memory, address, size, ptr })
+    }
+
+    pub fn free_buffer(&self, b: Buffer) {
+        unsafe {
+            self.device.destroy_buffer(b.buffer, None);
+            self.device.free_memory(b.memory, None);
+        }
+    }
+
+    /// The pipeline layout of a native module: set 0 its own bindings
+    /// (storage and uniform buffers), set 1 the heap, the push constants.
+    pub fn module_layout(&self, bindings: &[rdna::translate::Binding]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), String> {
+        let mut b0 = Vec::new();
+        for b in bindings {
+            let ty = match b.kind {
+                BindingKind::SgprUniform => vk::DescriptorType::UNIFORM_BUFFER,
+                BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => vk::DescriptorType::STORAGE_BUFFER,
+                BindingKind::Address(_) => continue,
+                ref k => return Err(format!("binding {k:?} in a native module")),
+            };
+            b0.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
+        }
+        let set0 = vkr(unsafe { self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None) }, "set 0 layout")?;
+        let sets = [set0, self.heap_layout];
+        let pc = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::ALL, offset: 0, size: PUSH_BYTES }];
+        let layout = vkr(unsafe { self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None) }, "pipeline layout")?;
+        Ok((set0, layout))
+    }
+
+    /// A compute pipeline from a native module, and the driver's time to make it.
+    pub fn compute_pipeline(&self, spirv: &[u32], layout: vk::PipelineLayout) -> Result<(vk::Pipeline, std::time::Duration), String> {
+        let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }, "shader module")?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let t = std::time::Instant::now();
+        let r = unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
+        let dt = t.elapsed();
+        unsafe { self.device.destroy_shader_module(sm, None) };
+        match r {
+            Ok(v) => Ok((v[0], dt)),
+            Err((_, e)) => Err(format!("compute pipeline: {e:?}")),
+        }
+    }
+
+    /// Records with `f`, submits and waits.
+    pub fn run(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
+        let cb = vkr(unsafe { self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.cmd_pool).command_buffer_count(1)) }, "command buffer")?[0];
+        vkr(unsafe { self.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        f(&self.device, cb);
+        vkr(unsafe { self.device.end_command_buffer(cb) }, "end")?;
+        let fence = vkr(unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
+        let cbs = [cb];
+        vkr(unsafe { self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence) }, "submit")?;
+        let r = unsafe { self.device.wait_for_fences(&[fence], true, 10_000_000_000) };
+        unsafe {
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(self.cmd_pool, &cbs);
+        }
+        vkr(r, "wait")
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            self.device.destroy_descriptor_pool(self.heap_pool, None);
+            self.device.destroy_descriptor_set_layout(self.heap_layout, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

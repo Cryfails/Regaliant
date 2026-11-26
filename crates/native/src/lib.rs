@@ -7,8 +7,11 @@
 //!   compiler (N3) must serve it.
 //! - [`compile`]: the program compiler's first form (N3 v0): every program
 //!   translated once for the native binding model.
+//! - [`gpu`]: the native GPU layer's first form (N1): the device, the
+//!   bindless heap, buffers by device address, pipelines from native modules.
 
 pub mod compile;
+pub mod gpu;
 pub mod shaderlib;
 pub mod survey;
 

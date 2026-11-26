@@ -121,11 +121,28 @@ pub struct Group<'a, E: Env> {
 
 type R<T> = Result<T, String>;
 
+thread_local! {
+    static FLUSH_F32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The FP32 denormal mode of the programs this thread interprets: on, the
+/// inputs and results of 32-bit float operations that are denormal become
+/// zero of their sign, as the hardware does when a program's
+/// RSRC1.FLOAT_MODE[5:4] is 0 (the title's programs set that: FLOAT_MODE
+/// 0xC0). Off by default: denormals kept.
+pub fn set_flush_f32_denormals(on: bool) {
+    FLUSH_F32.with(|c| c.set(on));
+}
+
+fn flushed(v: f32) -> f32 {
+    if v.is_subnormal() && FLUSH_F32.with(|c| c.get()) { 0.0f32.copysign(v) } else { v }
+}
+
 fn f(x: u32) -> f32 {
-    f32::from_bits(x)
+    flushed(f32::from_bits(x))
 }
 fn u(x: f32) -> u32 {
-    x.to_bits()
+    flushed(x).to_bits()
 }
 
 fn sext(x: u32, w: u32) -> u32 {

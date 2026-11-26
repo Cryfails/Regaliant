@@ -18,6 +18,28 @@ fn main() {
     };
     let t0 = std::time::Instant::now();
     let (bundles, bad) = native::shaderlib::read_game(&root);
+    // `native-survey <game> --dump <hash>`: one program's words to
+    // local-data/native/<hash>.bin (for rdnadis; the game's data stays in local-data).
+    if let Some(h) = std::env::args().skip_while(|a| a != "--dump").nth(1).and_then(|h| u64::from_str_radix(&h, 16).ok()) {
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+                if native::shaderlib::hash_words(&code[..end]) == h {
+                    let out = cwd.join("local-data").join("native").join(format!("{h:016x}.bin"));
+                    let bytes: Vec<u8> = code[..end].iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::create_dir_all(out.parent().unwrap());
+                    std::fs::write(&out, bytes).expect("write");
+                    println!("{} ({}, {} words, rsrc1 {:#x?}): {}", b.path, o.kind().name(), end, o.sh(0x212), out.display());
+                    return;
+                }
+            }
+        }
+        println!("no program {h:016x}");
+        return;
+    }
     let read_s = t0.elapsed().as_secs_f64();
     let s = native::survey::survey_library(&bundles, bad);
     let text = native::survey::report(&s);

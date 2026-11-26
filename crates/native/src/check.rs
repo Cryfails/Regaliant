@@ -243,6 +243,13 @@ impl Registry for SpanRegistry {
     }
 }
 
+/// Whether a compute program's float mode flushes 32-bit denormals
+/// (COMPUTE_PGM_RSRC1, SH 0x212: FLOAT_MODE [19:12], its FP32 denormal
+/// mode [5:4] 0), as the hardware then does: the reference follows it.
+pub fn flushes_f32(o: &crate::shaderlib::Object) -> bool {
+    o.sh(0x212).is_some_and(|r| (r >> 12) & 0x30 == 0)
+}
+
 /// How two memories after the program compare.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Diff {
@@ -260,7 +267,8 @@ pub fn compare(a: &[u8], b: &[u8]) -> Diff {
             d.dwords += 1;
             d.first.get_or_insert(SPAN_BASE + 4 * k as u64);
             let (fu, fv) = (f32::from_bits(u), f32::from_bits(v));
-            if fu.is_finite() && fv.is_finite() && (fu.is_sign_negative() == fv.is_sign_negative()) && (u as i64 - v as i64).abs() <= 16 {
+            // (NaN against NaN: implementations write different payloads.)
+            if (fu.is_nan() && fv.is_nan()) || (fu.is_finite() && fv.is_finite() && (fu.is_sign_negative() == fv.is_sign_negative()) && (u as i64 - v as i64).abs() <= 16) {
                 d.float_close += 1;
             }
         }
@@ -342,6 +350,7 @@ pub fn emu_check(args: Vec<String>, cwd: &std::path::Path) {
                 continue;
             }
             let mut ref_mem = Synth { mem: synth.mem.clone(), ..Synth::new(0, 1) };
+            rdna::emu::set_flush_f32_denormals(flushes_f32(&o));
             let launch = rdna::emu::Launch { wave64: pp.spec.wave64, local_size: pp.spec.cs_local_size, rsrc2: pp.spec.cs_rsrc2, user: synth.user.clone(), group: [0, 0, 0], lds_bytes: o.lds_bytes(), code_base: 0x10_0880_0000, probe: None };
             let ran = {
                 let mut env = EmuEnv(&mut ref_mem);
@@ -444,6 +453,7 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
         // The reference.
         let obj = shaderlib::Object::parse(&p.object).unwrap();
         let mut ref_mem = Synth { mem: synth.mem.clone(), ..Synth::new(0, 1) };
+        rdna::emu::set_flush_f32_denormals(flushes_f32(&obj));
         let launch = rdna::emu::Launch { wave64: pp.spec.wave64, local_size: pp.spec.cs_local_size, rsrc2: pp.spec.cs_rsrc2, user: synth.user.clone(), group: [0, 0, 0], lds_bytes: obj.lds_bytes(), code_base, probe: None };
         let emu = {
             let mut env = EmuEnv(&mut ref_mem);
@@ -551,7 +561,15 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
             format!("{origin} {h:016x}: {} instructions: {} dwords differ, all floats within 16 ulps", pp.insts.len(), d.dwords)
         } else {
             differ += 1;
-            format!("{origin} {h:016x}: {} instructions: {} dwords differ ({} float-close), first at {:#x}", pp.insts.len(), d.dwords, d.float_close, d.first.unwrap_or(0))
+            let mut shown = Vec::new();
+            for (k, (x, y)) in gpu_mem.chunks_exact(4).zip(ref_mem.mem.chunks_exact(4)).enumerate() {
+                if x != y && shown.len() < 3 {
+                    let a = SPAN_BASE + 4 * k as u64;
+                    let rd = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    shown.push(format!("{a:#x}: was {:#x}, GPU {:#x}, interpreter {:#x}", synth.r32(a).unwrap_or(0), rd(x), rd(y)));
+                }
+            }
+            format!("{origin} {h:016x}: {} instructions: {} dwords differ ({} float-close): {}", pp.insts.len(), d.dwords, d.float_close, shown.join("; "))
         };
         println!("{line}");
         lines.push(line);

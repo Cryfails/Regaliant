@@ -62,7 +62,9 @@ struct IdRegistry {
     churn: HashMap<(u8, u32), u64>,
 }
 impl Registry for IdRegistry {
-    fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+    fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
+        // (Keyed by identity: the streaming feedback's bits rotate every frame.)
+        let t = &::native::record::image_identity(raw);
         self.frame_images.insert(*t);
         if !self.images.contains_key(&(*t, view)) {
             let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);

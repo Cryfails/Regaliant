@@ -50,6 +50,19 @@ pub trait Registry {
     fn zero_page(&self) -> u64;
 }
 
+/// A T#'s identity: its words without the texture streaming's feedback
+/// fields, which the title rewrites every frame for the textures it measures
+/// (word 5 bit 25 LOD_HDW_CNT_EN, word 6 bits 0-7 the counter bank: the
+/// game's 1,113 T#s a frame gave ~110 new raw keys a flip, all of them in
+/// those bits; NATIVE-FINDINGS.md 2026-11-26 ~22:30). A registry keys an
+/// image's views by this, and takes the feedback from the raw words.
+pub fn image_identity(t: &[u32; 8]) -> [u32; 8] {
+    let mut k = *t;
+    k[5] &= !(1 << 25);
+    k[6] &= !0xFF;
+    k
+}
+
 /// What writing one record met.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {

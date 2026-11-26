@@ -1,0 +1,301 @@
+//! `DS_NATIVE_SHADOW=1`: the native front end beside the translated one
+//! (docs/NATIVE.md, the first in-game step). Every submission is also
+//! walked by `native::pm4` with its own register state per queue; each draw
+//! and dispatch's stages get their program (decoded and analysed once, the
+//! native spec and layout of `native::compile`) and their command record
+//! written by `native::record` from live guest memory, through a registry
+//! that names T#s and S#s by content. Nothing is executed: the translated
+//! renderer draws the frame as usual.
+//!
+//! Every `DS_NATIVE_SHADOW_EVERY` flips (default 120) a status line gives
+//! the last frame's commands, the records' CPU a command (p50 and mean,
+//! each command's stages together), the walk's, the words read and what
+//! could not be read or resolved, the programs met and the image views and
+//! samplers named (and how many of the frame's views the frame before named
+//! too: the identities' stability across frames).
+//!
+//! Run it with front end 4's held pages off (`DS_C4=0`): a held page is
+//! no-access and the shadow reads guest memory directly. Conditional
+//! packets (COND_EXEC, the private branch) are walked whole: counts may
+//! exceed what the translated command processor executes.
+
+use ::native::pm4::{self, Command, DrawState, Regs, Space, Walk};
+use ::native::record::{Memory, Outcome, Registry, View, Writer};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW").ok().as_deref() == Some("1"))
+}
+
+fn every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_EVERY").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(120))
+}
+
+/// Guest memory read in place (the title's addresses are this process's).
+struct Guest;
+impl Memory for Guest {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        let n = 4 * out.len() as u64;
+        if addr == 0 || !crate::gpu::cp::guest_readable(addr, n) {
+            return false;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize) };
+        true
+    }
+}
+
+/// Identities by content (a lookup a descriptor: the least a registry of
+/// memoized native objects does).
+#[derive(Default)]
+struct IdRegistry {
+    images: HashMap<([u32; 8], View), u32>,
+    samplers: HashMap<([u32; 4], bool), u32>,
+    frame_images: HashSet<[u32; 8]>,
+}
+impl Registry for IdRegistry {
+    fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        self.frame_images.insert(*t);
+        let n = self.images.len() as u32;
+        Ok(*self.images.entry((*t, view)).or_insert(n))
+    }
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        let n = self.samplers.len() as u32;
+        Ok(*self.samplers.entry((*s, compare)).or_insert(n))
+    }
+    fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
+        (0x10_0000_0000..0x18_0000_0000).contains(&addr).then(|| (addr, 0x18_0000_0000 - addr))
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+/// A program as the native front end keeps it (for the session: leaked).
+struct Prog {
+    plan: rdna::analysis::Plan,
+    spec: rdna::translate::Spec,
+    layout: rdna::translate::native::Layout,
+}
+
+#[derive(Default)]
+struct Frame {
+    commands: u64,
+    draws: u64,
+    dispatches: u64,
+    packets: u64,
+    calls: u64,
+    record_ns: Vec<u32>,
+    walk_ns: u64,
+    prep_ns: u64,
+    out: Outcome,
+    new_progs: u64,
+    failed_stages: u64,
+    unread_buffers: u64,
+    bad_packets: u64,
+}
+
+#[derive(Default)]
+struct State {
+    queues: HashMap<u32, (Regs, DrawState)>,
+    progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
+    reg: IdRegistry,
+    last_images: HashSet<[u32; 8]>,
+    frame: Frame,
+    flips: u64,
+    buf: Vec<u32>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Stage kinds: 0 compute, 1 pixel, 2 NGG vertex.
+fn stage_regs(kind: u8) -> (u32, u32, u32, usize) {
+    match kind {
+        0 => (0x20C, 0x213, 0x240, 16),
+        1 => (0x008, 0x00B, 0x00C, 32),
+        _ => (0x0C8, 0x08B, 0x08C, 32),
+    }
+}
+
+fn user_count(kind: u8, rsrc2: u32) -> u16 {
+    if kind == 0 { ((rsrc2 >> 1) & 0x1F).min(16) as u16 } else { (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16 }
+}
+
+/// The program at `addr` for this stage, decoded and laid out once.
+fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'static Prog, &'static Writer<'static>)> {
+    if let Some(p) = st.progs.get(&(addr, kind, user_sgprs)) {
+        return *p;
+    }
+    let t = Instant::now();
+    let made = (|| {
+        let size = crate::hle::libs::agc::shader_code_size(addr)?;
+        if !crate::gpu::cp::guest_readable(addr, size as u64) {
+            return None;
+        }
+        let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
+        let insts = rdna::decode_program(&words).ok()?;
+        let (stage, base) = match kind {
+            0 => (rdna::translate::Stage::Compute, 0),
+            1 => (rdna::translate::Stage::Fragment, 0),
+            _ => (rdna::translate::Stage::Vertex, 8),
+        };
+        let plan = rdna::analysis::analyze(&insts, user_sgprs, base);
+        let mut spec = ::native::compile::native_spec_plain(stage);
+        spec.user_sgprs = user_sgprs;
+        spec.user_base = base;
+        spec.resources = ::native::compile::resources_for(&insts, &plan);
+        let layout = rdna::translate::native::layout(&insts, &plan, &spec).ok()?;
+        let p: &'static Prog = Box::leak(Box::new(Prog { plan, spec, layout }));
+        let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
+        Some((p, w))
+    })();
+    st.frame.prep_ns += t.elapsed().as_nanos() as u64;
+    st.frame.new_progs += 1;
+    st.progs.insert((addr, kind, user_sgprs), made);
+    made
+}
+
+/// Writes the records of a command's stages; their CPU time.
+fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
+    let mut ns = 0u64;
+    for &kind in kinds {
+        let (pgm, rsrc2_reg, user_reg, user_max) = stage_regs(kind);
+        let lo = regs.get(Space::Sh, pgm) as u64;
+        let hi = regs.get(Space::Sh, pgm + 1) as u64;
+        let addr = (lo | ((hi & 0xFF) << 32)) << 8;
+        let rsrc2 = regs.get(Space::Sh, rsrc2_reg);
+        let nuser = user_count(kind, rsrc2) as usize;
+        let Some((_, w)) = program(st, kind, addr, nuser as u16) else {
+            st.frame.failed_stages += 1;
+            continue;
+        };
+        let user: Vec<u32> = (0..nuser.min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+        let n = w.dwords();
+        if st.buf.len() < n {
+            st.buf.resize(n, 0);
+        }
+        let mut buf = std::mem::take(&mut st.buf);
+        let t = Instant::now();
+        let r = w.write(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n]);
+        ns += t.elapsed().as_nanos() as u64;
+        st.buf = buf;
+        if let Ok(o) = r {
+            let f = &mut st.frame.out;
+            f.read += o.read;
+            f.unread += o.unread;
+            f.unresolved += o.unresolved;
+            f.unplaced += o.unplaced;
+        }
+    }
+    ns
+}
+
+fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
+    if depth > 4 || addr == 0 || dwords == 0 || !crate::gpu::cp::guest_readable(addr, 4 * dwords as u64) {
+        st.frame.unread_buffers += 1;
+        return;
+    }
+    let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+    let (mut regs, mut ds) = st.queues.remove(&queue).unwrap_or_default();
+    let t0 = Instant::now();
+    let mut in_records = 0u64;
+    for p in Walk::new(words) {
+        let Ok(p) = p else {
+            st.frame.bad_packets += 1;
+            break;
+        };
+        st.frame.packets += 1;
+        let cmd = match pm4::apply(&p, &mut regs, &mut ds) {
+            Ok(c) => c,
+            Err(_) => {
+                st.frame.bad_packets += 1;
+                None
+            }
+        };
+        match cmd {
+            Some(Command::Dispatch { .. }) | Some(Command::DispatchIndirect { .. }) => {
+                st.frame.commands += 1;
+                st.frame.dispatches += 1;
+                let ns = record(st, &regs, &[0]);
+                in_records += ns;
+                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+            }
+            Some(Command::Draw { .. }) | Some(Command::DrawIndirect { .. }) => {
+                st.frame.commands += 1;
+                st.frame.draws += 1;
+                let ns = record(st, &regs, &[2, 1]);
+                in_records += ns;
+                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+            }
+            Some(Command::Call { addr, dwords }) => {
+                st.frame.calls += 1;
+                st.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                walk(st, queue, addr, dwords, depth + 1);
+                let (r, d) = st.queues.remove(&queue).unwrap_or_default();
+                regs = r;
+                ds = d;
+            }
+            Some(Command::Private { op: 1, .. }) => flip(st),
+            _ => {}
+        }
+    }
+    st.frame.walk_ns += (t0.elapsed().as_nanos() as u64).saturating_sub(in_records);
+    st.queues.insert(queue, (regs, ds));
+}
+
+fn flip(st: &mut State) {
+    st.flips += 1;
+    if st.flips % every() == 0 {
+        let f = &st.frame;
+        let mut v = f.record_ns.clone();
+        v.sort_unstable();
+        let p50 = v.get(v.len() / 2).copied().unwrap_or(0) as f64 / 1e3;
+        let sum: u64 = v.iter().map(|&x| x as u64).sum();
+        let n = v.len().max(1) as f64;
+        let again = st.reg.frame_images.iter().filter(|t| st.last_images.contains(*t)).count();
+        crate::info!(
+            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}",
+            st.flips,
+            f.commands,
+            f.draws,
+            f.dispatches,
+            f.packets,
+            f.calls,
+            p50,
+            sum as f64 / n / 1e3,
+            sum as f64 / 1e6,
+            f.walk_ns as f64 / n / 1e3,
+            f.out.read,
+            f.out.unread,
+            f.out.unresolved,
+            f.out.unplaced,
+            f.new_progs,
+            f.prep_ns as f64 / 1e6,
+            f.failed_stages,
+            f.unread_buffers,
+            f.bad_packets,
+            st.reg.frame_images.len(),
+            again,
+            st.reg.images.len(),
+            st.reg.samplers.len()
+        );
+    }
+    st.last_images = std::mem::take(&mut st.reg.frame_images);
+    st.frame = Frame::default();
+}
+
+/// `gpu::submit`'s hook: the native front end's walk of one submission.
+pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
+    let mut g = STATE.lock();
+    let st = g.get_or_insert_with(|| {
+        crate::info!("native shadow: on (the native front end walks every submission beside the translated one, executes nothing; status every {} flips)", every());
+        State::default()
+    });
+    for &(addr, dwords) in buffers {
+        walk(st, queue, addr, dwords, 0);
+    }
+}

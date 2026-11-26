@@ -13,6 +13,7 @@ mod audio;
 mod cpucheck;
 mod exception;
 mod gpu;
+mod native_rt;
 mod guestprof;
 mod heap;
 mod heapsites;
@@ -29,7 +30,6 @@ mod sections;
 mod spatial;
 mod patch;
 mod pcsettings;
-mod perfhud;
 mod jobidle;
 mod camhook;
 mod gamestep;
@@ -1323,24 +1323,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::upscale::set_choice(v);
                 Ok(())
             }
-            "fgshot" => {
-                // `fgshot <name>`: frame generation's inputs of the next present as PNGs (diagnosis).
-                gpu::upscale::framegen::shot(parts.next().unwrap_or("fg"));
-                Ok(())
-            }
-            "framegen" => {
-                // `framegen <n>`: frame generation's multiplier from now on (1 off; tests).
-                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2);
-                gpu::upscale::framegen::set_test_choice(n);
-                Ok(())
-            }
-            "viewdump" => {
-                // `viewdump <n>`: the main camera's view object for the next n title frames,
-                // written to the run folder (diagnosis: frame generation's camera constants).
-                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
-                jitter::camdump(n);
-                Ok(())
-            }
             "upjitter" => {
                 // `upjitter <x> <y>`: the upscalers' jitter scale from now on (tests).
                 let x = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
@@ -2207,7 +2189,7 @@ pub fn shutdown(code: i32) -> ! {
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`;
     // nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
-    gpu::upscale::streamline_trial_end();
+    gpu::upscale::streamline_settled("the start ended cleanly first");
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
     info!("shutdown with status {code}\n{}", thread_summary());
@@ -2293,9 +2275,7 @@ fn apply_diagnostics() -> Vec<String> {
         }
         // (Test switches stay out of the players' file: `DS_SIM_*` make the game fail on purpose,
         // and `DS_SIM_MODULE` loads the module it names; the review of 2026-11-25 evening.)
-        // (Frame generation too while it is left out of the release, 2026-12-02: `DS_FRAMEGEN*`
-        // would put it in the game, `framegen::enabled`.)
-        if k.starts_with("DS_SIM_") || k.starts_with("DS_FRAMEGEN") {
+        if k.starts_with("DS_SIM_") {
             notes.push(format!("'{k}' left (a test switch)"));
             continue;
         }
@@ -2412,14 +2392,6 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     };
     let mut cfg = parse_args();
-    // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
-    // is not there now: said, rather than the default folder taking its place in silence, where
-    // the shaders would be compiled again (issue #41). The launcher asks about it itself.
-    if let Some(why) = cfg.paths.cache_problem() {
-        eprintln!("{why}");
-        player_error(&format!("{why}\n\nPlug that drive in, or start the launcher to choose the folder again."));
-        std::process::exit(EXIT_EARLY as i32);
-    }
     // The shader preparation's self-play: its own folders, the player's shader store, no window,
     // sound or system input (before any thread starts).
     if let Some(stage) = cfg.prepare_play {
@@ -2454,8 +2426,6 @@ This happens when other software takes that range. Restart the PC and try again.
     info!("start: {}", system_line());
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
-    mem::note_address_space();
-    mem::start_commit_census();
     info!("files: {:?} layout, settings and saves in {}, logs and caches in {}", cfg.paths.layout, cfg.paths.user.display(), cfg.paths.cache.display());
     if let Some(p) = &cfg.game_problem {
         error!("game files: {}", p.replace('\n', " "));

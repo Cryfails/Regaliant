@@ -18,6 +18,8 @@ path = "src/main.rs"
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }
+# The native renderer's parts (the native line, docs/NATIVE.md): its in-game side is src/native_rt.
+native = { path = "../native", default-features = false }
 rspirv = "0.13"
 parking_lot = "0.12"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }

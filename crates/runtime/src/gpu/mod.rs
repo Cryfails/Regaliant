@@ -2273,7 +2273,6 @@ pub mod swizzle_tables;
 pub mod tiling;
 pub mod upscale;
 pub mod upmerge;
-pub mod upcomp;
 pub mod passmap;
 pub mod uiscale;
 pub mod verify;
@@ -3234,6 +3233,10 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     }
     if pm4_census_on() {
         pm4_census(queue_id, &buffers);
+    }
+    // The native line's shadow front end (`DS_NATIVE_SHADOW=1`, native_rt::shadow).
+    if crate::native_rt::shadow::on() {
+        crate::native_rt::shadow::submit(queue_id, &buffers);
     }
     kco::trigger();
     // A frame replay holds the title at the start and end of the frame it

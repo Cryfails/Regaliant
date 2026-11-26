@@ -41,9 +41,11 @@ pub trait Registry {
     /// The heap index of the sampler `s` describes (with depth comparison
     /// when `compare`).
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String>;
-    /// The device address of guest bytes [addr, addr + size), if the GPU's
-    /// view of guest memory holds them.
-    fn address(&mut self, addr: u64, size: u64) -> Option<u64>;
+    /// The device address of guest address `addr` and the bytes the GPU's
+    /// view of guest memory holds from there (`size` are wanted), if it holds
+    /// `addr`. The record's range is clamped to them: the module's accesses
+    /// past it read the zero page and write nothing.
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)>;
     /// Where out-of-range reads go (a zeroed page).
     fn zero_page(&self) -> u64;
 }
@@ -203,10 +205,10 @@ impl<'a> Writer<'a> {
                     out[ri + 2] = extent.min(u32::MAX as u64) as u32;
                     out[ri + 3] = limit;
                     match reg.address(base - bias, range.max(4)) {
-                        Some(va) => {
+                        Some((va, avail)) => {
                             out[ai] = va as u32;
                             out[ai + 1] = (va >> 32) as u32;
-                            out[ai + 2] = range.min(u32::MAX as u64) as u32;
+                            out[ai + 2] = range.min(avail).min(u32::MAX as u64) as u32;
                         }
                         None => {
                             o.unplaced += 1;
@@ -225,10 +227,10 @@ impl<'a> Writer<'a> {
                     out[ri + 2] = size.min(u32::MAX as u64) as u32;
                     out[ri + 3] = u32::MAX;
                     match reg.address(base - bias, (bias + size).next_multiple_of(4)) {
-                        Some(va) => {
+                        Some((va, avail)) => {
                             out[ai] = va as u32;
                             out[ai + 1] = (va >> 32) as u32;
-                            out[ai + 2] = (bias + size).min(u32::MAX as u64) as u32;
+                            out[ai + 2] = (bias + size).min(avail).min(u32::MAX as u64) as u32;
                         }
                         None => {
                             o.unplaced += 1;
@@ -326,8 +328,8 @@ mod tests {
             self.samplers.push((*s, compare));
             Ok(200 + self.samplers.len() as u32)
         }
-        fn address(&mut self, addr: u64, _size: u64) -> Option<u64> {
-            (addr >= 0x10_0000_0000).then(|| 0xD000_0000_0000 + (addr - 0x10_0000_0000))
+        fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
+            (addr >= 0x10_0000_0000).then(|| (0xD000_0000_0000 + (addr - 0x10_0000_0000), u64::MAX))
         }
         fn zero_page(&self) -> u64 {
             0xD100_0000_0000

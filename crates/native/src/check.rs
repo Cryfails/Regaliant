@@ -133,6 +133,15 @@ pub fn synthesize(plan: &Plan, user_sgprs: u16, seed: u64) -> Option<Synth> {
     for l in &plan.loads {
         walk(&l.ptr, &mut s)?;
     }
+    // Every descriptor's chain too, before any region is given out (a
+    // global base that is also a pointer root must find its table).
+    for r in &plan.resources {
+        for p in &r.dwords {
+            if let Prov::Mem(ptr, _) = p {
+                walk(ptr, &mut s)?;
+            }
+        }
+    }
     for r in &plan.resources {
         match r.kind {
             ResKind::Buffer => {
@@ -150,6 +159,18 @@ pub fn synthesize(plan: &Plan, user_sgprs: u16, seed: u64) -> Option<Synth> {
                 }
             }
             ResKind::Global => {
+                // A base that is also a pointer the loads follow (the same
+                // user-data pair, or the same table slot) keeps that table:
+                // the program reads its data through both.
+                let pinned = match (r.dwords.first(), r.dwords.get(1)) {
+                    (Some(Prov::User(a)), Some(Prov::User(b))) if *b == a + 1 => s.tables.get(&format!("{:?}", Ptr::User(*a))).copied(),
+                    (Some(Prov::Mem(p, o)), Some(Prov::Mem(q, o2))) if p == q && *o2 == o + 4 => s.tables.get(&format!("{:?}", Ptr::Mem(Box::new(p.clone()), *o))).copied(),
+                    _ => None,
+                };
+                if let Some(t) = pinned {
+                    s.regions.push((t, TABLE_BYTES));
+                    continue;
+                }
                 let base = s.alloc(BUFFER_BYTES)?;
                 s.regions.push((base, BUFFER_BYTES));
                 let w = [base as u32, (base >> 32) as u32];
@@ -214,8 +235,8 @@ impl Registry for SpanRegistry {
     fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
         Err("samplers are not part of this check".into())
     }
-    fn address(&mut self, addr: u64, size: u64) -> Option<u64> {
-        (addr >= SPAN_BASE && addr + size <= SPAN_BASE + SPAN_BYTES).then(|| self.device_base + (addr - SPAN_BASE))
+    fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
+        (addr >= SPAN_BASE && addr < SPAN_BASE + SPAN_BYTES).then(|| (self.device_base + (addr - SPAN_BASE), SPAN_BASE + SPAN_BYTES - addr))
     }
     fn zero_page(&self) -> u64 {
         self.zero
@@ -256,6 +277,90 @@ pub fn record(w: &Writer, s: &Synth, reg: &mut SpanRegistry, code_base: u64) -> 
         return Err(format!("record: {o:?}"));
     }
     Ok(out)
+}
+
+/// `native-gpu emu-check`: the CPU half of [`exec_check`] alone (no GPU):
+/// synthetic memory for each program, the interpreter's run and the record
+/// writer's record, counted. A check of the harness itself.
+pub fn emu_check(args: Vec<String>, cwd: &std::path::Path) {
+    use crate::shaderlib;
+    let (mut every, mut root) = (40usize, None);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(40).max(1),
+            _ => root = Some(std::path::PathBuf::from(a)),
+        }
+    }
+    let Some(root) = root.or_else(|| crate::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    let (bundles, _) = shaderlib::read_game(&root);
+    let mut seen = std::collections::HashSet::new();
+    let mut tally = std::collections::BTreeMap::<String, u32>::new();
+    let mut n = 0usize;
+    let mut steps = Vec::new();
+    for b in &bundles {
+        for p in &b.programs {
+            let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != shaderlib::Kind::Compute {
+                continue;
+            }
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let code = p.code.get(start..).unwrap_or(&[]);
+            let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+            let h = shaderlib::hash_words(&code[..end]);
+            if !seen.insert(h) {
+                continue;
+            }
+            n += 1;
+            if n % every != 0 {
+                continue;
+            }
+            let mut count = |k: String| *tally.entry(k).or_insert(0) += 1;
+            let Ok(pp) = crate::compile::prepare(p) else {
+                count("prepare".into());
+                continue;
+            };
+            if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+                count("images, samplers or plan errors".into());
+                continue;
+            }
+            let Some(synth) = synthesize(&pp.plan, pp.spec.user_sgprs, h) else {
+                count("memory that fits the plan".into());
+                continue;
+            };
+            let layout = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec).expect("layout");
+            let w = Writer::new(&pp.plan, &pp.spec, &layout);
+            let mut reg = SpanRegistry { device_base: 0xD000_0000_0000, zero: 0xD100_0000_0000 };
+            if let Err(e) = record(&w, &synth, &mut reg, 0x10_0880_0000) {
+                if tally.get("record").copied().unwrap_or(0) < 3 {
+                    println!("record failed for {h:016x}: {e}");
+                }
+                *tally.entry("record".into()).or_insert(0) += 1;
+                continue;
+            }
+            let mut ref_mem = Synth { mem: synth.mem.clone(), ..Synth::new(0, 1) };
+            let launch = rdna::emu::Launch { wave64: pp.spec.wave64, local_size: pp.spec.cs_local_size, rsrc2: pp.spec.cs_rsrc2, user: synth.user.clone(), group: [0, 0, 0], lds_bytes: o.lds_bytes(), code_base: 0x10_0880_0000, probe: None };
+            let ran = {
+                let mut env = EmuEnv(&mut ref_mem);
+                let mut g = rdna::emu::Group::new(&pp.insts, &mut env, launch);
+                g.run(4_000_000).map(|()| g.steps)
+            };
+            match ran {
+                Ok(s) => {
+                    steps.push(s);
+                    let changed = compare(&synth.mem, &ref_mem.mem).dwords;
+                    count(if changed > 0 { "ran, wrote memory".into() } else { "ran, wrote nothing".into() });
+                }
+                Err(e) => count(format!("interpreter: {}", e.chars().take(60).collect::<String>())),
+            }
+        }
+    }
+    steps.sort_unstable();
+    let med = steps.get(steps.len() / 2).copied().unwrap_or(0);
+    println!("emu-check: every {every}th of {n} compute programs: {}; interpreter steps p50 {med}", tally.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
 }
 
 /// `native-gpu exec-check`: every `--every`th distinct compute program of

@@ -23,6 +23,7 @@ fn main() {
     match cmd.as_str() {
         "compile-time" => compile_time(args.collect(), &cwd),
         "exec-check" => native::check::exec_check(args.collect(), &cwd),
+        "emu-check" => native::check::emu_check(args.collect(), &cwd),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
             std::process::exit(2);

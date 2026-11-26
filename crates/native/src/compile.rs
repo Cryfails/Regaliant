@@ -90,7 +90,9 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
         }
         let col = ctx(SPI_SHADER_COL_FORMAT);
         for (m, slot) in mrt.iter_mut().enumerate() {
-            *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class: 0 };
+            let export = ((col >> (4 * m)) & 0xF) as u8;
+            // (Integer exports go to integer targets; the 32-bit ones' class is the bound target's, float until the pipeline says.)
+            *slot = MrtSpec { export_format: export, class: match export { 7 => 2, 8 => 1, _ => 0 } };
         }
         early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
     }
@@ -108,6 +110,10 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
     }
     s.resources = resources;
     s.early_tests = early_tests;
+    // (Stages share set 0: the pixel stage's bindings start where the runtime's do.)
+    if stage == Stage::Fragment {
+        s.binding_base = 32;
+    }
     Ok(s)
 }
 

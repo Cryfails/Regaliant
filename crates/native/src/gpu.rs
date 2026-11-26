@@ -251,6 +251,85 @@ impl Gpu {
         }
     }
 
+    /// A graphics pipeline from a native vertex (NGG) and pixel module
+    /// (dynamic rendering: the colour formats per target, a depth format if
+    /// any), with the state that is not yet the title's (triangle lists, no
+    /// culling, no blending, depth tested and written, viewport and scissor
+    /// dynamic), and the driver's time to make it. The vertex stage fetches
+    /// its own vertices: no vertex input state.
+    pub fn graphics_pipeline(&self, vs: &[u32], ps: &[u32], layout: vk::PipelineLayout, colors: &[vk::Format], depth: Option<vk::Format>) -> Result<(vk::Pipeline, std::time::Duration), String> {
+        let vm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vs), None) }, "vertex module")?;
+        let pm = match unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(ps), None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.device.destroy_shader_module(vm, None) };
+                return Err(format!("pixel module: {e:?}"));
+            }
+        };
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(pm).name(c"main"),
+        ];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ds = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth.is_some()).depth_write_enable(depth.is_some()).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        let att: Vec<vk::PipelineColorBlendAttachmentState> = colors.iter().map(|_| vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)).collect();
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
+        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(colors).depth_attachment_format(depth.unwrap_or(vk::Format::UNDEFINED));
+        let info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .depth_stencil_state(&ds)
+            .color_blend_state(&cb)
+            .dynamic_state(&dy)
+            .layout(layout)
+            .push_next(&mut rendering)];
+        let t = std::time::Instant::now();
+        let r = unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) };
+        let dt = t.elapsed();
+        unsafe {
+            self.device.destroy_shader_module(vm, None);
+            self.device.destroy_shader_module(pm, None);
+        }
+        match r {
+            Ok(v) => Ok((v[0], dt)),
+            Err((_, e)) => Err(format!("graphics pipeline: {e:?}")),
+        }
+    }
+
+    /// The colour format a target of this SPI_SHADER_COL_FORMAT export
+    /// format and number class (0 float, 1 sint, 2 uint) can take.
+    pub fn export_format(export: u8, class: u8) -> Option<vk::Format> {
+        use vk::Format as F;
+        Some(match (export, class) {
+            (0, _) => return None,
+            (1, 2) => F::R32_UINT,
+            (1, 1) => F::R32_SINT,
+            (1, _) => F::R32_SFLOAT,
+            (2 | 3, 2) => F::R32G32_UINT,
+            (2 | 3, 1) => F::R32G32_SINT,
+            (2 | 3, _) => F::R32G32_SFLOAT,
+            (4, _) => F::R16G16B16A16_SFLOAT,
+            (5, _) => F::R16G16B16A16_UNORM,
+            (6, _) => F::R16G16B16A16_SNORM,
+            (7, _) => F::R16G16B16A16_UINT,
+            (8, _) => F::R16G16B16A16_SINT,
+            (9, 2) => F::R32G32B32A32_UINT,
+            (9, 1) => F::R32G32B32A32_SINT,
+            (9, _) => F::R32G32B32A32_SFLOAT,
+            _ => return None,
+        })
+    }
+
     /// Records with `f`, submits and waits.
     pub fn run(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
         let cb = vkr(unsafe { self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.cmd_pool).command_buffer_count(1)) }, "command buffer")?[0];

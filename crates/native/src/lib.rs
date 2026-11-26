@@ -1,0 +1,27 @@
+//! The native renderer's parts (docs/NATIVE.md, docs/NATIVE-DESIGN.md).
+//!
+//! - [`shaderlib`]: the game's shader library, the Bluepoint `.csdr` bundles
+//!   read whole (their programs and the Agc shader objects that describe
+//!   them).
+//! - [`survey`]: every program's binding interface, as the native program
+//!   compiler (N3) must serve it.
+
+pub mod shaderlib;
+pub mod survey;
+
+/// The game's folder as this checkout names it (`local-data/game.txt`, the
+/// first line), searched from `start` upwards.
+pub fn game_dir_from(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut d = Some(start);
+    while let Some(dir) = d {
+        let f = dir.join("local-data").join("game.txt");
+        if let Ok(s) = std::fs::read_to_string(&f) {
+            let line = s.lines().next().unwrap_or("").trim();
+            if !line.is_empty() {
+                return Some(std::path::PathBuf::from(line));
+            }
+        }
+        d = dir.parent();
+    }
+    None
+}

@@ -1,0 +1,405 @@
+//! The game's shader library: Bluepoint's `.csdr` bundles.
+//!
+//! A bundle is a small header, a table of programs and, per program, its
+//! RDNA2 code followed by its Agc shader object (the registers and tables
+//! `sceAgcCreateShader` reads). Layout as the port reads it (main's
+//! `gpu::particles::bundle_programs` and `hle::libs::agc::shader`; the facts
+//! are the port's own findings, FINDINGS-ARCHIVE.md 2026-10-17):
+//! - u32 at 0: varies by bundle; u32 at 4: the program count n (1..=64);
+//! - n entries of 20 bytes from offset 8: stage, flag, code size, object
+//!   size, and a self-relative offset (from the entry's +16) to the code;
+//!   the object follows the code.
+//!
+//! The Agc shader object (version 0x18): u32 magic "1234", u32 version, then
+//! self-relative u64 pointers (until `sceAgcCreateShader` relocates them):
+//! user data +0x08, code +0x10 (0 in the file), CX registers +0x18, SH
+//! registers +0x20, specials +0x28, input semantics +0x30, output semantics
+//! +0x38; u32 header size +0x40, shader size +0x44, ECB size +0x48, target
+//! +0x4c, input semantic count +0x50; u16 scratch +0x54, output semantic
+//! count +0x56, special sizes +0x58; u8 type +0x5a, CX count +0x5b, SH count
+//! +0x5c. Registers are (index, value) u32 pairs.
+
+/// The `.csdr` folders of the game, relative to its root, and what they hold.
+pub const ROOTS: [(&str, Origin); 3] = [
+    ("coredata/enginesupport/shaders/_ps5", Origin::Engine),
+    ("materials/!cookedshaders", Origin::Material),
+    ("particles/!cookedparticleshaders", Origin::Particle),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Origin {
+    Engine,
+    Material,
+    Particle,
+}
+
+impl Origin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Engine => "engine",
+            Origin::Material => "material",
+            Origin::Particle => "particle",
+        }
+    }
+}
+
+/// One program of a bundle.
+#[derive(Clone, Debug)]
+pub struct Program {
+    /// The bundle entry's stage word.
+    pub stage: u32,
+    /// The bundle entry's second word.
+    pub flag: u32,
+    /// The code as stored (the program may start after data: [`Object::program_offset`]).
+    pub code: Vec<u32>,
+    /// The Agc shader object (self-relative pointers as stored).
+    pub object: Vec<u8>,
+}
+
+fn rd32(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at.checked_add(4)?).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+}
+
+fn rd64(b: &[u8], at: usize) -> Option<u64> {
+    b.get(at..at.checked_add(8)?).map(|x| u64::from_le_bytes([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]))
+}
+
+fn rd16(b: &[u8], at: usize) -> Option<u16> {
+    b.get(at..at.checked_add(2)?).map(|x| u16::from_le_bytes([x[0], x[1]]))
+}
+
+/// Reads a bundle's programs. Errors name what did not fit.
+pub fn read_bundle(b: &[u8]) -> Result<Vec<Program>, String> {
+    let n = rd32(b, 4).ok_or("shorter than its header")?;
+    if n == 0 || n > 64 {
+        return Err(format!("program count {n}"));
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n as usize {
+        let e = 8 + 20 * i;
+        let (Some(stage), Some(flag), Some(size), Some(meta), Some(off)) = (rd32(b, e), rd32(b, e + 4), rd32(b, e + 8), rd32(b, e + 12), rd32(b, e + 16)) else {
+            return Err(format!("entry {i} past the end"));
+        };
+        let at = e + 16 + off as usize;
+        let code = b.get(at..at + size as usize).ok_or_else(|| format!("entry {i}: code {at:#x}+{size:#x} past the end ({:#x})", b.len()))?;
+        if size % 4 != 0 {
+            return Err(format!("entry {i}: code size {size:#x}"));
+        }
+        let oat = at + size as usize;
+        let object = b.get(oat..oat + meta as usize).ok_or_else(|| format!("entry {i}: object {oat:#x}+{meta:#x} past the end"))?.to_vec();
+        let code = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        out.push(Program { stage, flag, code, object });
+    }
+    Ok(out)
+}
+
+pub const OBJECT_MAGIC: u32 = 0x3433_3231;
+pub const OBJECT_VERSION: u32 = 0x18;
+
+/// Field offsets of the shader object.
+pub mod field {
+    pub const USER_DATA: usize = 0x08;
+    pub const CODE: usize = 0x10;
+    pub const CX_REGS: usize = 0x18;
+    pub const SH_REGS: usize = 0x20;
+    pub const SPECIALS: usize = 0x28;
+    pub const INPUT_SEMANTICS: usize = 0x30;
+    pub const OUTPUT_SEMANTICS: usize = 0x38;
+    pub const HEADER_SIZE: usize = 0x40;
+    pub const SHADER_SIZE: usize = 0x44;
+    pub const NUM_INPUT_SEMANTICS: usize = 0x50;
+    pub const SCRATCH_DW: usize = 0x54;
+    pub const NUM_OUTPUT_SEMANTICS: usize = 0x56;
+    pub const TYPE: usize = 0x5A;
+    pub const NUM_CX: usize = 0x5B;
+    pub const NUM_SH: usize = 0x5C;
+}
+
+/// The object's type byte (`TYPE`): the stage it programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Compute,
+    Pixel,
+    /// NGG primitive shader (ES/GS merged): the title's vertex stage.
+    Ngg,
+    LsHs,
+    Gs,
+    Hs,
+    Other(u8),
+}
+
+impl Kind {
+    pub fn from_type(t: u8) -> Kind {
+        match t {
+            0 => Kind::Compute,
+            1 => Kind::Pixel,
+            2 => Kind::Ngg,
+            3 => Kind::LsHs,
+            6 => Kind::Gs,
+            7 => Kind::Hs,
+            o => Kind::Other(o),
+        }
+    }
+    pub fn name(self) -> String {
+        match self {
+            Kind::Compute => "cs".into(),
+            Kind::Pixel => "ps".into(),
+            Kind::Ngg => "ngg".into(),
+            Kind::LsHs => "lshs".into(),
+            Kind::Gs => "gs".into(),
+            Kind::Hs => "hs".into(),
+            Kind::Other(o) => format!("type{o}"),
+        }
+    }
+    /// SH register (dword index from 0xB000) of the stage's program address.
+    pub fn program_register(self) -> Option<u32> {
+        Some(match self {
+            Kind::Compute => 0x20C,
+            Kind::Pixel => 0x008,
+            Kind::Ngg => 0x0C8,
+            Kind::LsHs => 0x148,
+            Kind::Gs => 0x088,
+            Kind::Hs => 0x108,
+            Kind::Other(_) => return None,
+        })
+    }
+    /// SH register of the stage's RSRC2 (user SGPR count, LDS, ...).
+    pub fn rsrc2_register(self) -> Option<u32> {
+        Some(match self {
+            Kind::Compute => 0x213,
+            Kind::Pixel => 0x00B,
+            Kind::Ngg | Kind::Gs => 0x08B,
+            Kind::LsHs | Kind::Hs => 0x14B,
+            Kind::Other(_) => return None,
+        })
+    }
+    /// SH register of the stage's first user-data dword.
+    pub fn user_data_register(self) -> Option<u32> {
+        Some(match self {
+            Kind::Compute => 0x240,
+            Kind::Pixel => 0x00C,
+            Kind::Ngg | Kind::Gs => 0x08C,
+            Kind::LsHs | Kind::Hs => 0x14C,
+            Kind::Other(_) => return None,
+        })
+    }
+    /// The SGPR that receives user-data dword 0 (merged and NGG stages put
+    /// their system values first).
+    pub fn user_base(self) -> u16 {
+        match self {
+            Kind::Ngg | Kind::LsHs | Kind::Gs | Kind::Hs => 8,
+            _ => 0,
+        }
+    }
+}
+
+/// A shader object read in place (pointers resolved against its own bytes).
+#[derive(Clone, Copy)]
+pub struct Object<'a> {
+    pub bytes: &'a [u8],
+}
+
+impl<'a> Object<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Object<'a>> {
+        (rd32(bytes, 0)? == OBJECT_MAGIC && rd32(bytes, 4)? == OBJECT_VERSION && bytes.len() >= 0x60).then_some(Object { bytes })
+    }
+    pub fn u8_at(&self, at: usize) -> Option<u8> {
+        self.bytes.get(at).copied()
+    }
+    pub fn u16_at(&self, at: usize) -> Option<u16> {
+        rd16(self.bytes, at)
+    }
+    pub fn u32_at(&self, at: usize) -> Option<u32> {
+        rd32(self.bytes, at)
+    }
+    pub fn u64_at(&self, at: usize) -> Option<u64> {
+        rd64(self.bytes, at)
+    }
+    /// The offset a self-relative pointer field at `at` names, if set.
+    pub fn ptr(&self, at: usize) -> Option<usize> {
+        let v = rd64(self.bytes, at)?;
+        if v == 0 {
+            return None;
+        }
+        let t = (at as u64).checked_add(v)?;
+        (t < self.bytes.len() as u64).then_some(t as usize)
+    }
+    pub fn kind(&self) -> Kind {
+        Kind::from_type(self.u8_at(field::TYPE).unwrap_or(0xFF))
+    }
+    fn regs(&self, ptr_field: usize, count_field: usize) -> Vec<(u32, u32)> {
+        let (Some(at), Some(n)) = (self.ptr(ptr_field), self.u8_at(count_field)) else { return Vec::new() };
+        (0..n as usize).filter_map(|i| Some((rd32(self.bytes, at + 8 * i)?, rd32(self.bytes, at + 8 * i + 4)?))).collect()
+    }
+    /// SH registers (dword index from 0xB000, value).
+    pub fn sh_regs(&self) -> Vec<(u32, u32)> {
+        self.regs(field::SH_REGS, field::NUM_SH)
+    }
+    /// Context registers (dword index from 0xA000, value).
+    pub fn cx_regs(&self) -> Vec<(u32, u32)> {
+        self.regs(field::CX_REGS, field::NUM_CX)
+    }
+    pub fn sh(&self, reg: u32) -> Option<u32> {
+        self.sh_regs().into_iter().find(|&(r, _)| r == reg).map(|(_, v)| v)
+    }
+    pub fn rsrc2(&self) -> Option<u32> {
+        self.sh(self.kind().rsrc2_register()?)
+    }
+    /// The program's byte offset in the stored code (its address register
+    /// pair, relative to the code until creation relocates it).
+    pub fn program_offset(&self) -> Option<u64> {
+        let lo_reg = self.kind().program_register()?;
+        let lo = self.sh(lo_reg)? as u64;
+        let hi = self.sh(lo_reg + 1).unwrap_or(0) as u64;
+        Some((lo << 8) | ((hi & 0xFF) << 40))
+    }
+    /// User-data dwords the stage receives (RSRC2 USER_SGPR, with the MSB of
+    /// graphics stages).
+    pub fn user_sgprs(&self) -> u16 {
+        let Some(r) = self.rsrc2() else { return 0 };
+        match self.kind() {
+            Kind::Compute => ((r >> 1) & 0x1F).min(16) as u16,
+            _ => (((r >> 1) & 0x1F) | (((r >> 27) & 1) << 5)).min(32) as u16,
+        }
+    }
+    /// Compute: the thread-group size (COMPUTE_NUM_THREAD_X/Y/Z).
+    pub fn threads(&self) -> [u32; 3] {
+        [0x207, 0x208, 0x209].map(|r| self.sh(r).map(|v| (v & 0xFFFF).max(1)).unwrap_or(1))
+    }
+    /// LDS bytes a compute workgroup allocates (RSRC2 LDS_SIZE, 128-dword units on gfx10).
+    pub fn lds_bytes(&self) -> u32 {
+        match (self.kind(), self.rsrc2()) {
+            (Kind::Compute, Some(r)) => ((r >> 15) & 0x1FF) * 512,
+            _ => 0,
+        }
+    }
+    pub fn scratch_dwords(&self) -> u16 {
+        self.u16_at(field::SCRATCH_DW).unwrap_or(0)
+    }
+    pub fn input_semantics(&self) -> u32 {
+        self.u32_at(field::NUM_INPUT_SEMANTICS).unwrap_or(0)
+    }
+    pub fn output_semantics(&self) -> u16 {
+        self.u16_at(field::NUM_OUTPUT_SEMANTICS).unwrap_or(0)
+    }
+    /// The user-data description's offset (ShaderUserData), if any.
+    pub fn user_data(&self) -> Option<usize> {
+        self.ptr(field::USER_DATA)
+    }
+}
+
+/// One `.csdr` file's programs, with where it came from.
+pub struct Bundle {
+    /// Its path relative to the game's root, with '/' separators.
+    pub path: String,
+    pub origin: Origin,
+    pub programs: Vec<Program>,
+}
+
+/// Every `.csdr` file under the game's shader roots, `_trinity` (PS5 Pro)
+/// copies left out, in a stable order. Files that do not read are returned
+/// as (path, error).
+pub fn read_game(root: &std::path::Path) -> (Vec<Bundle>, Vec<(String, String)>) {
+    let mut out = Vec::new();
+    let mut bad = Vec::new();
+    for (rel, origin) in ROOTS {
+        let mut files = Vec::new();
+        walk(&root.join(rel), &mut files);
+        files.sort();
+        for f in files {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.to_ascii_lowercase().ends_with(".csdr") || name.contains("_trinity") {
+                continue;
+            }
+            let path = f.strip_prefix(root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| read_bundle(&b)) {
+                Ok(programs) => out.push(Bundle { path, origin, programs }),
+                Err(e) => bad.push((path, e)),
+            }
+        }
+    }
+    (out, bad)
+}
+
+fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => walk(&p, out),
+            Ok(_) => out.push(p),
+            Err(_) => {}
+        }
+    }
+}
+
+/// FNV-1a over a program's words (the port's code hashes are its own; this
+/// one only names programs within the survey).
+pub fn hash_words(w: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in w {
+        for b in x.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bundle of one program built by hand: the header, one entry, code,
+    /// and an object with two SH registers.
+    fn sample() -> Vec<u8> {
+        let mut b = vec![0u8; 8 + 20];
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let code: [u32; 2] = [0xBF81_0000, 0]; // s_endpgm, padding
+        let e = 8;
+        let code_at = b.len();
+        b[e..e + 4].copy_from_slice(&0u32.to_le_bytes());
+        b[e + 8..e + 12].copy_from_slice(&8u32.to_le_bytes());
+        let mut obj = vec![0u8; 0x60];
+        obj[0..4].copy_from_slice(&OBJECT_MAGIC.to_le_bytes());
+        obj[4..8].copy_from_slice(&OBJECT_VERSION.to_le_bytes());
+        obj[field::TYPE] = 0;
+        obj[field::NUM_SH] = 2;
+        let regs_at = obj.len();
+        obj.extend_from_slice(&0x213u32.to_le_bytes());
+        obj.extend_from_slice(&((3u32 << 1) | (2 << 15)).to_le_bytes());
+        obj.extend_from_slice(&0x207u32.to_le_bytes());
+        obj.extend_from_slice(&64u32.to_le_bytes());
+        let rel = (regs_at - field::SH_REGS) as u64;
+        obj[field::SH_REGS..field::SH_REGS + 8].copy_from_slice(&rel.to_le_bytes());
+        b[e + 12..e + 16].copy_from_slice(&(obj.len() as u32).to_le_bytes());
+        b[e + 16..e + 20].copy_from_slice(&((code_at - (e + 16)) as u32).to_le_bytes());
+        for w in code {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.extend_from_slice(&obj);
+        b
+    }
+
+    #[test]
+    fn reads_a_bundle_and_its_object() {
+        let b = sample();
+        let p = read_bundle(&b).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].code, vec![0xBF81_0000, 0]);
+        let o = Object::parse(&p[0].object).unwrap();
+        assert_eq!(o.kind(), Kind::Compute);
+        assert_eq!(o.user_sgprs(), 3);
+        assert_eq!(o.threads(), [64, 1, 1]);
+        assert_eq!(o.lds_bytes(), 1024);
+    }
+
+    #[test]
+    fn refuses_what_does_not_fit() {
+        let mut b = sample();
+        b[4..8].copy_from_slice(&65u32.to_le_bytes());
+        assert!(read_bundle(&b).is_err());
+        let b = sample();
+        assert!(read_bundle(&b[..b.len() - 1]).is_err());
+    }
+}

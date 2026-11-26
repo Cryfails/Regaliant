@@ -1,0 +1,10 @@
+[package]
+name = "native"
+version = "0.1.0"
+description = "Regaliant's native renderer (docs/NATIVE.md): its parts that work from the game's files and the port's records"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rdna = { path = "../rdna" }

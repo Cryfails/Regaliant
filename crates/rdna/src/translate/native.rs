@@ -25,6 +25,102 @@ use crate::Inst;
 use rspirv::spirv::{self, Capability, Decoration, GlslStd450Op as GLOp, StorageClass, Word};
 use std::collections::BTreeSet;
 
+fn exec_consts_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("DS_EXEC_CONSTS").ok().as_deref() == Some("0"))
+}
+
+/// The constant [`exec_constant_slice`] slices at each lane, if `ins` is a
+/// move of one into EXEC: (low, high dword, 64-bit move). 0 and all lanes
+/// are the same in every lane and are left to the plain move.
+fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
+    if exec_consts_off() || ins.enc != crate::Enc::Sop1 {
+        return None;
+    }
+    let name = ins.name()?;
+    if !matches!(name, "s_mov_b64" | "s_mov_b32") || !matches!(ins.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI) {
+        return None;
+    }
+    let s = ins.ssrc0();
+    // (As the translator widens 64-bit operands: inline integers sign-extended, literals zero-extended.)
+    let (lo, hi): (u32, u32) = match s {
+        129..=192 => ((s - 128) as u32, 0),
+        193..=208 => ((-((s - 192) as i32)) as u32, u32::MAX),
+        crate::OP_LITERAL => (ins.lit?, 0),
+        _ => return None,
+    };
+    let wide = name == "s_mov_b64";
+    if (wide && ((lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX))) || (!wide && (lo == 0 || lo == u32::MAX)) {
+        return None;
+    }
+    Some((lo, hi, wide))
+}
+
+/// For the per-invocation analyses (`active::known_active`): `ins` moves a
+/// constant into EXEC that [`exec_constant_slice`] slices, so this lane's
+/// bit is not known after it.
+pub(crate) fn slices_exec_constant(ins: &Inst) -> bool {
+    sliced_constant(ins).is_some()
+}
+
+/// Per lane (EXEC holding this lane's bit in bit 0, outside wave-mask mode),
+/// `s_mov_b64 exec, <constant>` gives each lane its own bit of the
+/// hardware-layout constant (bit L for lane L) and `s_mov_b32 exec_lo|hi,
+/// <constant>` the lanes of that half theirs, the other half keeping its
+/// own: the lanes the constant leaves out stop executing, as on the
+/// hardware. Before, the constant's bit 0 stood for every lane (the
+/// instance counter added its wave's sum 64 times, NATIVE-FINDINGS.md
+/// 2026-11-26 night). True when it translated the instruction.
+/// (`DS_EXEC_CONSTS=0`: off, as before.)
+pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool> {
+    if tr.own_bit.is_some() {
+        return Ok(false);
+    }
+    let Some((lo, hi, wide)) = sliced_constant(ins) else { return Ok(false) };
+    let d = ins.sdst();
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let lane = tr.lane()?;
+    let (k32, k31, one) = (tr.u(32), tr.u(31), tr.u(1));
+    let in_hi = e(tr.b.u_greater_than_equal(bt, None, lane, k32))?;
+    let sh = e(tr.b.bitwise_and(u, None, lane, k31))?;
+    let bit_of = |tr: &mut T, word: u32| -> R<Word> {
+        let w = tr.u(word);
+        let x = e(tr.b.shift_right_logical(u, None, w, sh))?;
+        e(tr.b.bitwise_and(u, None, x, one))
+    };
+    let new_bit = if wide {
+        let bl = bit_of(tr, lo)?;
+        let bh = bit_of(tr, hi)?;
+        e(tr.b.select(u, None, in_hi, bh, bl))?
+    } else {
+        let b = bit_of(tr, lo)?;
+        let old = tr.sreg(crate::OP_EXEC_LO as u32)?;
+        let old_bit = e(tr.b.bitwise_and(u, None, old, one))?;
+        let mine = if d == crate::OP_EXEC_LO { e(tr.b.logical_not(bt, None, in_hi))? } else { in_hi };
+        e(tr.b.select(u, None, mine, b, old_bit))?
+    };
+    tr.set_sreg(crate::OP_EXEC_LO as u32, new_bit)?;
+    let z = tr.u(0);
+    tr.set_sreg(crate::OP_EXEC_HI as u32, z)?;
+    Ok(true)
+}
+
+/// Whether a program writes into EXEC a constant other than 0 and all lanes
+/// (`s_mov_b64 exec, 1`: lane 0 alone after a wave's reduction): the
+/// programs [`exec_constant_slice`] changes per lane (12 of the engine's
+/// compute programs, 7 of them translated per lane; the survey's and the
+/// inspection's name for the pattern). Forcing such single waves into
+/// lockstep and wave-mask mode instead was tried and hung the translated
+/// renderer's queues (NATIVE-TRIED.md 2026-11-26 night).
+pub fn writes_exec_constant(code: &[Inst]) -> bool {
+    code.iter().any(|i| {
+        i.enc == crate::Enc::Sop1
+            && matches!(i.name(), Some("s_mov_b64" | "s_mov_b32"))
+            && matches!(i.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI)
+            && (matches!(i.ssrc0(), 129..=192 | 194..=208) || (i.ssrc0() == crate::OP_LITERAL && i.lit.is_some_and(|l| l != 0 && l != u32::MAX)))
+    })
+}
+
 /// The heap's descriptor set.
 pub const HEAP_SET: u32 = 1;
 /// Its bindings.

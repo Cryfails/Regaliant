@@ -192,6 +192,15 @@ fn features(insts: &[rdna::Inst]) -> BTreeMap<&'static str, u32> {
         if n.contains("saveexec") || n.contains("wrexec") {
             add("exec_mask");
         }
+        // A constant other than 0 or all lanes written to EXEC (lane 0
+        // alone after a wave's reduction, say): a hardware-layout mask.
+        if i.enc == rdna::Enc::Sop1 && matches!(n, "s_mov_b64" | "s_mov_b32") && matches!(i.sdst(), 126 | 127) {
+            let s = i.ssrc0();
+            let constant = matches!(s, 129..=192 | 194..=208) || (s == rdna::OP_LITERAL && i.lit.is_some_and(|l| l != 0 && l != u32::MAX));
+            if constant {
+                add("exec_const");
+            }
+        }
     }
     f
 }

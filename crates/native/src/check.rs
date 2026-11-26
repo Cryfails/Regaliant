@@ -698,12 +698,15 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
     use crate::shaderlib;
     use ash::vk;
     let (mut every, mut max, mut root, mut images) = (40usize, usize::MAX, None, false);
+    let mut only: Vec<u64> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(40).max(1),
             "--max" => max = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             "--images" => images = true,
+            // `--hash <h>[,<h>...]`: these programs alone (every one of them).
+            "--hash" => only = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -749,7 +752,7 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
     let mut skipped = std::collections::BTreeMap::<String, u32>::new();
     let mut skip = |why: &str| *skipped.entry(why.to_string()).or_insert(0) += 1;
     for (n, &(origin, h, p)) in progs.iter().enumerate() {
-        if n % every != 0 || tried >= max {
+        if (only.is_empty() && n % every != 0) || (!only.is_empty() && !only.contains(&h)) || tried >= max {
             continue;
         }
         let Ok(pp) = crate::compile::prepare(p) else {

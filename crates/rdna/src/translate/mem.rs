@@ -2498,6 +2498,14 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     };
     let table = tr.image_tables.get(&ri).copied();
     let image = match table {
+        // The native binding model: the view the command's handle names.
+        _ if tr.native.is_some() => {
+            let entry = match table {
+                Some(pc) => Some(table_index(tr, ins, pc)?),
+                None => None,
+            };
+            super::native::load_image(tr, var, img_ty, entry)?
+        }
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
@@ -2703,6 +2711,9 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
 /// View `lod` (clamped to the views bound) of a storage image bound as one
 /// view per mip level (`BindingKind::StorageImageMips`), per invocation.
 fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word) -> R<Word> {
+    if tr.native.is_some() {
+        return super::native::mip_view(tr, var, img_ty, lod);
+    }
     let u = tr.t.u32;
     let max = tr.u(super::MIP_VIEWS - 1);
     let idx = tr.glsl2(u, GLOp::UMin, lod, max)?;
@@ -2997,7 +3008,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
     let svar = tr.sampler_var(sidx, has_c && !manual_cmp && !get_lod)?;
-    let sampler = e(tr.b.load(tr.sampler_ty, None, svar, None, []))?;
+    let sampler = if tr.native.is_some() { super::native::load_sampler(tr, svar)? } else { e(tr.b.load(tr.sampler_ty, None, svar, None, []))? };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
     if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {

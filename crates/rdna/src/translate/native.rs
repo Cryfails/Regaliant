@@ -1,89 +1,358 @@
-//! Fixes of the shared translator found by the native renderer's line of work (branch `native`,
-//! its NATIVE-FINDINGS.md), taken into main as that line wrote them. The native line's own
-//! `native.rs` holds these beside its binding model.
+//! The native renderer's binding model for translated programs (the native
+//! line, docs/NATIVE-DESIGN.md part N3; built on this translator so that its
+//! semantics and their fixes are shared with the translated renderer).
+//!
+//! [`translate_native`] translates a program as [`super::translate`] does
+//! with one difference: images and samplers are not descriptor bindings of
+//! their own but entries of one bindless heap (descriptor set [`HEAP_SET`]),
+//! picked by handles the command's SGPR data carries after the translated
+//! layout ([`Layout`]). So one module serves every command of its program,
+//! whatever textures they bind, and a command binds nothing: its executor
+//! writes the view and sampler indices into the SGPR data it writes anyway.
+//! Buffers are read through their device addresses (`Spec::addresses`,
+//! required), with formats as the spec gives them (`FORMAT_RT` for run-time
+//! formats).
+//!
+//! The heap: binding [`HEAP_SAMPLED`] sampled image views, [`HEAP_STORAGE`]
+//! storage image views, [`HEAP_SAMPLERS`] samplers, each a runtime array
+//! (descriptor indexing). Every image type a module uses is its own array
+//! variable aliasing the binding, so an index must name a view of the type
+//! [`HandleKind`] gives for that handle.
 
-use super::{e, R, T};
+use super::{e, ImageDim, ImageRes, NumClass, Output, ResSpec, Spec, IMAGE_TABLE_LEN, R, T};
+use crate::analysis::{Plan, ResKind};
 use crate::Inst;
-use rspirv::spirv::Word;
+use rspirv::spirv::{self, Capability, Decoration, GlslStd450Op as GLOp, StorageClass, Word};
+use std::collections::BTreeSet;
 
-fn exec_consts_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("DS_EXEC_CONSTS").ok().as_deref() == Some("0"))
+/// The heap's descriptor set.
+pub const HEAP_SET: u32 = 1;
+/// Its bindings.
+pub const HEAP_SAMPLED: u32 = 0;
+pub const HEAP_STORAGE: u32 = 1;
+pub const HEAP_SAMPLERS: u32 = 2;
+
+/// What a handle names (the view or sampler its index must be).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleKind {
+    /// One sampled view of the dimension the host binds (1D as 2D), class
+    /// and kind (`depth`: a depth/stencil view, for depth comparisons).
+    Sampled { dim: ImageDim, class: NumClass, depth: bool },
+    /// An `ImageDim::D3OrD2` resource: two indices, its 3D view, then its 2D
+    /// view (the module picks by the T#'s type).
+    Sampled3dOr2d { class: NumClass, depth: bool },
+    /// One storage view.
+    Storage { dim: ImageDim, class: NumClass },
+    /// [`super::MIP_VIEWS`] storage views, one per mip level from the T#'s
+    /// base level, consecutive in the heap from the handle's index.
+    StorageMips { dim: ImageDim, class: NumClass },
+    /// [`IMAGE_TABLE_LEN`] sampled views, one index each: the entries of a
+    /// T# table the program indexes at run time.
+    Table { dim: ImageDim, class: NumClass },
+    /// Two sampler indices: the S# as it is, then the same S# with depth
+    /// comparison enabled (for depth-compare instructions).
+    Sampler,
 }
 
-/// The constant [`exec_constant_slice`] slices at each lane, if `ins` is a
-/// move of one into EXEC: (low, high dword, 64-bit move). 0 and all lanes
-/// are the same in every lane and are left to the plain move.
-fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
-    if exec_consts_off() || ins.enc != crate::Enc::Sop1 {
-        return None;
+/// One resource's handle in the SGPR data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handle {
+    /// The plan's resource index.
+    pub resource: usize,
+    /// Its first dword in the SGPR data.
+    pub at: u32,
+    pub dwords: u32,
+    pub kind: HandleKind,
+}
+
+/// Where the handles are: after the translated layout's dwords
+/// ([`super::sgpr_data_dwords`]), in plan order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub handles: Vec<Handle>,
+    /// The SGPR data's dwords with the handles.
+    pub dwords: u32,
+}
+
+/// Images whose instructions select a mip level (as the translator finds them).
+fn mip_resources(code: &[Inst], plan: &Plan) -> BTreeSet<usize> {
+    code.iter().filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip"))).filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri)).collect()
+}
+
+/// The handle layout of a program translated with `spec` (its executor's
+/// guide to what to write where).
+pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
+    let mips = mip_resources(code, plan);
+    let mut at = super::sgpr_data_dwords(plan);
+    let mut handles = Vec::new();
+    for (i, r) in plan.resources.iter().enumerate() {
+        let kind = match (r.kind, spec.resources.get(i)) {
+            (ResKind::Buffer | ResKind::Global, _) => continue,
+            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => HandleKind::Sampled3dOr2d { class: *class, depth: *depth },
+            (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
+                if r.written {
+                    if spec.mip_views && mips.contains(&i) {
+                        HandleKind::StorageMips { dim: *dim, class: *class }
+                    } else {
+                        HandleKind::Storage { dim: *dim, class: *class }
+                    }
+                } else {
+                    HandleKind::Sampled { dim: *dim, class: *class, depth: *depth }
+                }
+            }
+            (ResKind::Sampler, _) => HandleKind::Sampler,
+            (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
+                if r.written {
+                    return Err(format!("image table {i} is written (storage tables unsupported)"));
+                }
+                HandleKind::Table { dim: *dim, class: *class }
+            }
+            (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
+        };
+        let dwords = match kind {
+            HandleKind::Sampled3dOr2d { .. } | HandleKind::Sampler => 2,
+            HandleKind::Table { .. } => IMAGE_TABLE_LEN,
+            _ => 1,
+        };
+        handles.push(Handle { resource: i, at, dwords, kind });
+        at += dwords;
     }
-    let name = ins.name()?;
-    if !matches!(name, "s_mov_b64" | "s_mov_b32") || !matches!(ins.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI) {
-        return None;
+    Ok(Layout { handles, dwords: at })
+}
+
+/// Translates a program for the native binding model: the module, and the
+/// handle layout its executor fills.
+pub fn translate_native(code: &[Inst], plan: &Plan, spec: &Spec) -> R<(Output, Layout)> {
+    if !spec.addresses {
+        return Err("the native binding model reads buffers through device addresses (`Spec::addresses`)".into());
     }
-    let s = ins.ssrc0();
-    // (As the translator widens 64-bit operands: inline integers sign-extended, literals zero-extended.)
-    let (lo, hi): (u32, u32) = match s {
-        129..=192 => ((s - 128) as u32, 0),
-        193..=208 => ((-((s - 192) as i32)) as u32, u32::MAX),
-        crate::OP_LITERAL => (ins.lit?, 0),
-        _ => return None,
+    if spec.lod_stats {
+        return Err("LOD statistics are not part of the native binding model yet".into());
+    }
+    let lay = layout(code, plan, spec)?;
+    let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone())))?;
+    Ok((out, lay))
+}
+
+/// The heap's variables of one module, and the resources' placeholders.
+pub(crate) struct Heap {
+    layout: Layout,
+    /// Runtime-array variables by (image type, storage).
+    arrays: crate::HashMap<(Word, bool), Word>,
+    samplers: Option<Word>,
+    /// An image resource's placeholder variable -> (its heap array, its
+    /// handle's dword).
+    images: crate::HashMap<Word, (Word, u32)>,
+    /// A sampler's placeholder -> its handle's dword (plain or compare).
+    sampler_handles: crate::HashMap<Word, u32>,
+}
+
+impl Heap {
+    pub(crate) fn new(layout: Layout) -> Heap {
+        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default() }
+    }
+    fn handle(&self, r: usize) -> R<Handle> {
+        self.layout.handles.iter().find(|h| h.resource == r).copied().ok_or_else(|| format!("resource {r} has no handle"))
+    }
+}
+
+fn heap<'a>(tr: &'a mut T) -> R<&'a mut Heap> {
+    tr.native.as_mut().ok_or_else(|| "not translating for the native binding model".to_string())
+}
+
+/// The heap array variable for images of `img_ty` (declared at first use).
+fn array_var(tr: &mut T, img_ty: Word, storage: bool) -> R<Word> {
+    if let Some(&v) = heap(tr)?.arrays.get(&(img_ty, storage)) {
+        return Ok(v);
+    }
+    tr.b.extension("SPV_EXT_descriptor_indexing");
+    tr.b.capability(Capability::RuntimeDescriptorArray);
+    let rta = tr.b.type_runtime_array(img_ty);
+    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, rta);
+    let v = tr.global_var(pt, StorageClass::UniformConstant);
+    tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(HEAP_SET)]);
+    tr.b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(if storage { HEAP_STORAGE } else { HEAP_SAMPLED })]);
+    heap(tr)?.arrays.insert((img_ty, storage), v);
+    Ok(v)
+}
+
+/// The image type the translator declares for a resource of this kind.
+fn image_type(tr: &mut T, dim: ImageDim, class: NumClass, storage: bool) -> Word {
+    let sampled_ty = match class {
+        NumClass::Float => tr.t.f32,
+        NumClass::Sint => tr.t.i32,
+        NumClass::Uint => tr.t.u32,
     };
-    let wide = name == "s_mov_b64";
-    if (wide && ((lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX))) || (!wide && (lo == 0 || lo == u32::MAX)) {
-        return None;
-    }
-    Some((lo, hi, wide))
+    let (sd, arrayed, ms) = match dim {
+        ImageDim::D1 | ImageDim::D2 => (spirv::Dim::Dim2D, 0, 0),
+        ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0, 0),
+        ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
+        ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
+        ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
+        ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 1),
+        ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, 1),
+    };
+    tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None)
 }
 
-/// For the per-invocation analyses (`active::known_active`): `ins` moves a
-/// constant into EXEC that [`exec_constant_slice`] slices, so this lane's
-/// bit is not known after it.
-pub(crate) fn slices_exec_constant(ins: &Inst) -> bool {
-    sliced_constant(ins).is_some()
+/// A placeholder for an image resource's variable, recorded with its heap
+/// array and handle dword.
+fn placeholder(tr: &mut T, img_ty: Word, storage: bool, at: u32) -> R<Word> {
+    let arr = array_var(tr, img_ty, storage)?;
+    let ph = tr.b.id();
+    heap(tr)?.images.insert(ph, (arr, at));
+    Ok(ph)
 }
 
-/// Per lane (EXEC holding this lane's bit in bit 0, outside wave-mask mode),
-/// `s_mov_b64 exec, <constant>` gives each lane its own bit of the
-/// hardware-layout constant (bit L for lane L) and `s_mov_b32 exec_lo|hi,
-/// <constant>` the lanes of that half theirs, the other half keeping its
-/// own: the lanes the constant leaves out stop executing, as on the
-/// hardware. Before, the constant's bit 0 stood for every lane: 7 of the
-/// game's compute programs translated per lane (its auto-exposure, three of
-/// its GI probes' and the virtual geometry's instance counter) ran their
-/// lane-0 step on every lane, the instance counter adding its wave's sum 64
-/// times (the native line's finding of 2026-11-26 night). True when it
-/// translated the instruction. (`DS_EXEC_CONSTS=0`: off, as before.)
-pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool> {
-    if tr.own_bit.is_some() {
+/// Declares resource `i` for the native binding model in the translator's
+/// resource loop. Returns false for resources it leaves to that loop
+/// (buffers: device addresses).
+pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
+    if matches!(kind, ResKind::Buffer | ResKind::Global) {
         return Ok(false);
     }
-    let Some((lo, hi, wide)) = sliced_constant(ins) else { return Ok(false) };
-    let d = ins.sdst();
-    let (u, bt) = (tr.t.u32, tr.t.bool_);
-    let lane = tr.lane()?;
-    let (k32, k31, one) = (tr.u(32), tr.u(31), tr.u(1));
-    let in_hi = e(tr.b.u_greater_than_equal(bt, None, lane, k32))?;
-    let sh = e(tr.b.bitwise_and(u, None, lane, k31))?;
-    let bit_of = |tr: &mut T, word: u32| -> R<Word> {
-        let w = tr.u(word);
-        let x = e(tr.b.shift_right_logical(u, None, w, sh))?;
-        e(tr.b.bitwise_and(u, None, x, one))
-    };
-    let new_bit = if wide {
-        let bl = bit_of(tr, lo)?;
-        let bh = bit_of(tr, hi)?;
-        e(tr.b.select(u, None, in_hi, bh, bl))?
-    } else {
-        let b = bit_of(tr, lo)?;
-        let old = tr.sreg(crate::OP_EXEC_LO as u32)?;
-        let old_bit = e(tr.b.bitwise_and(u, None, old, one))?;
-        let mine = if d == crate::OP_EXEC_LO { e(tr.b.logical_not(bt, None, in_hi))? } else { in_hi };
-        e(tr.b.select(u, None, mine, b, old_bit))?
-    };
-    tr.set_sreg(crate::OP_EXEC_LO as u32, new_bit)?;
-    let z = tr.u(0);
-    tr.set_sreg(crate::OP_EXEC_HI as u32, z)?;
+    let h = heap(tr)?.handle(i)?;
+    match h.kind {
+        HandleKind::Sampled3dOr2d { class, depth } => {
+            for (alt, dim) in [(false, ImageDim::D3), (true, ImageDim::D2)] {
+                let img_ty = image_type(tr, dim, class, false);
+                let ph = placeholder(tr, img_ty, false, h.at + alt as u32)?;
+                let res = ImageRes { var: ph, img_ty, dim, class, storage: false, depth, mips: false };
+                if alt {
+                    tr.image_alts.insert(i, res);
+                } else {
+                    tr.images.insert(i, res);
+                }
+            }
+        }
+        HandleKind::Sampled { dim, class, depth } => {
+            let img_ty = image_type(tr, dim, class, false);
+            let ph = placeholder(tr, img_ty, false, h.at)?;
+            tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: false, depth, mips: false });
+        }
+        HandleKind::Storage { dim, class } | HandleKind::StorageMips { dim, class } => {
+            let mips = matches!(h.kind, HandleKind::StorageMips { .. });
+            if mips {
+                tr.b.extension("SPV_EXT_descriptor_indexing");
+                tr.b.capability(Capability::ShaderNonUniform);
+                tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+            }
+            let img_ty = image_type(tr, dim, class, true);
+            let ph = placeholder(tr, img_ty, true, h.at)?;
+            tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: true, depth: false, mips });
+        }
+        HandleKind::Table { dim, class } => {
+            tr.b.extension("SPV_EXT_descriptor_indexing");
+            tr.b.capability(Capability::ShaderNonUniform);
+            tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+            let td = match dim {
+                ImageDim::D2Msaa => ImageDim::D2,
+                ImageDim::D2MsaaArray => ImageDim::D2Array,
+                d => d,
+            };
+            let img_ty = image_type(tr, td, class, false);
+            let ph = placeholder(tr, img_ty, false, h.at)?;
+            tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: false, depth: false, mips: false });
+            let pc = tr.plan.resources[i].table.ok_or("image table without its load")?;
+            tr.image_tables.insert(i, pc);
+        }
+        HandleKind::Sampler => {
+            tr.sampler_res.insert(i);
+        }
+    }
     Ok(true)
+}
+
+/// The image a resource's handle names: `entry` selects a table's entry
+/// (per invocation), `mip` a storage image's level view (per invocation).
+fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Option<Word>) -> R<Word> {
+    let (arr, at) = *heap(tr)?.images.get(&ph).ok_or("image without its heap placeholder")?;
+    let u = tr.t.u32;
+    let idx = match entry {
+        Some(k) => {
+            let base = tr.u(at);
+            let i = e(tr.b.i_add(u, None, base, k))?;
+            let i = tr.sgpr_index(i)?;
+            tr.sgpr_raw(i)?
+        }
+        None => tr.sgpr_data(at)?,
+    };
+    let non_uniform = entry.is_some() || mip.is_some();
+    let idx = match mip {
+        Some(l) => e(tr.b.i_add(u, None, idx, l))?,
+        None => idx,
+    };
+    if non_uniform {
+        tr.b.decorate(idx, Decoration::NonUniform, []);
+    }
+    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+    let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
+    if non_uniform {
+        tr.b.decorate(p, Decoration::NonUniform, []);
+    }
+    let img = e(tr.b.load(img_ty, None, p, None, []))?;
+    if non_uniform {
+        tr.b.decorate(img, Decoration::NonUniform, []);
+    }
+    Ok(img)
+}
+
+/// `mem::image_with`'s image: the resource's view (a table's entry).
+pub(crate) fn load_image(tr: &mut T, ph: Word, img_ty: Word, table_entry: Option<Word>) -> R<Word> {
+    heap_image(tr, ph, img_ty, table_entry, None)
+}
+
+/// `mem::mip_view`: level `lod` (clamped to the views made) of a storage
+/// image's per-level views.
+pub(crate) fn mip_view(tr: &mut T, ph: Word, img_ty: Word, lod: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let max = tr.u(super::MIP_VIEWS - 1);
+    let l = tr.glsl2(u, GLOp::UMin, lod, max)?;
+    heap_image(tr, ph, img_ty, None, Some(l))
+}
+
+/// `T::sampler_var` in native mode: a placeholder naming the handle's
+/// plain or compare index.
+pub(crate) fn sampler_placeholder(tr: &mut T, i: usize, compare: bool) -> R<Word> {
+    let known = if compare { tr.compare_sampler_vars.get(&i) } else { tr.samplers.get(&i) };
+    if let Some(&v) = known {
+        return Ok(v);
+    }
+    if !tr.sampler_res.contains(&i) {
+        return Err(format!("resource {i} is not a sampler"));
+    }
+    let h = heap(tr)?.handle(i)?;
+    let ph = tr.b.id();
+    heap(tr)?.sampler_handles.insert(ph, h.at + compare as u32);
+    if compare {
+        tr.compare_sampler_vars.insert(i, ph);
+    } else {
+        tr.samplers.insert(i, ph);
+    }
+    Ok(ph)
+}
+
+/// The sampler a placeholder from [`sampler_placeholder`] names.
+pub(crate) fn load_sampler(tr: &mut T, ph: Word) -> R<Word> {
+    let at = *heap(tr)?.sampler_handles.get(&ph).ok_or("sampler without its heap placeholder")?;
+    let arr = match heap(tr)?.samplers {
+        Some(v) => v,
+        None => {
+            tr.b.extension("SPV_EXT_descriptor_indexing");
+            tr.b.capability(Capability::RuntimeDescriptorArray);
+            let st = tr.sampler_ty;
+            let rta = tr.b.type_runtime_array(st);
+            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, rta);
+            let v = tr.global_var(pt, StorageClass::UniformConstant);
+            tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(HEAP_SET)]);
+            tr.b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(HEAP_SAMPLERS)]);
+            heap(tr)?.samplers = Some(v);
+            v
+        }
+    };
+    let idx = tr.sgpr_data(at)?;
+    let st = tr.sampler_ty;
+    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, st);
+    let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
+    e(tr.b.load(st, None, p, None, []))
 }

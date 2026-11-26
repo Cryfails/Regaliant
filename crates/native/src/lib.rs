@@ -5,7 +5,10 @@
 //!   them).
 //! - [`survey`]: every program's binding interface, as the native program
 //!   compiler (N3) must serve it.
+//! - [`compile`]: the program compiler's first form (N3 v0): every program
+//!   translated once for the native binding model.
 
+pub mod compile;
 pub mod shaderlib;
 pub mod survey;
 

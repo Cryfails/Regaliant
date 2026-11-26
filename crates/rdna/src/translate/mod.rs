@@ -985,6 +985,8 @@ pub(crate) struct T<'a> {
     pub sampler_res: BTreeSet<usize>,
     pub samplers: HashMap<usize, Word>,
     pub compare_sampler_vars: HashMap<usize, Word>,
+    /// The native binding model's heap (`native::translate_native`), else None.
+    pub native: Option<native::Heap>,
     pub sampler_ty: Word,
     pub bindings: Vec<Binding>,
     pub next_binding: u32,
@@ -1595,6 +1597,9 @@ impl<'a> T<'a> {
     /// The variable of sampler resource `i` for instructions with (`compare`)
     /// or without depth comparison, declared and bound at its first use.
     pub fn sampler_var(&mut self, i: usize, compare: bool) -> R<Word> {
+        if self.native.is_some() {
+            return native::sampler_placeholder(self, i, compare);
+        }
         let known = if compare { self.compare_sampler_vars.get(&i) } else { self.samplers.get(&i) };
         if let Some(&v) = known {
             return Ok(v);
@@ -2627,6 +2632,12 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    translate_mode(code, plan, spec, None)
+}
+
+/// [`translate`], or with a heap the native binding model's form
+/// ([`native::translate_native`]).
+pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<native::Heap>) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -2757,6 +2768,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
+        native,
         sampler_ty,
         bindings: Vec::new(),
         next_binding: 0,
@@ -2901,6 +2913,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         .collect();
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
+        if tr.native.is_some() && native::declare_resource(&mut tr, i, r.kind)? {
+            continue;
+        }
         match (r.kind, spec.resources.get(i)) {
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
                 // A placeholder id in place of a variable (`T::buffer_res`).

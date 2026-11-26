@@ -1,0 +1,167 @@
+//! The program compiler's first form (N3 v0, docs/NATIVE-DESIGN.md): each
+//! title program translated once for the native binding model
+//! (`rdna::translate::native`), with a spec made from the program and its
+//! shader object alone, so one module serves every command of the program.
+//!
+//! What the spec takes from where:
+//! - the stage, user-data count, wave size, compute group size and RSRC2:
+//!   the shader object's registers and the code;
+//! - pixel inputs: the object's SPI_PS_INPUT_ADDR and SPI_PS_IN_CONTROL;
+//!   the interpolant mapping is the pipeline's (made with the vertex stage),
+//!   so this first form maps input n to parameter n;
+//! - pixel outputs: the object's SPI_SHADER_COL_FORMAT, render targets of
+//!   float class (the pipeline's targets decide it later);
+//! - buffers: device addresses, typed accesses with run-time formats
+//!   (`FORMAT_RT`);
+//! - images: the dimension of the program's first instruction on each, float
+//!   class, colour views (classes and depth views the commands need come as
+//!   per-program variants later, never per command).
+
+use crate::shaderlib::{Kind, Object, Program};
+use rdna::analysis::{Plan, ResKind};
+use rdna::translate::{native, ImageDim, MrtSpec, NumClass, PsInput, ResSpec, Spec, Stage, FORMAT_RT};
+
+/// Context registers the pixel spec reads, as dword indices from 0xA000.
+const SPI_PS_INPUT_ADDR: u32 = 0x1B4;
+const SPI_PS_IN_CONTROL: u32 = 0x1B6;
+const SPI_SHADER_COL_FORMAT: u32 = 0x1C5;
+const DB_SHADER_CONTROL: u32 = 0x203;
+
+/// A program ready for its translation: decoded, analysed and specified.
+pub struct Prepared {
+    pub kind: Kind,
+    pub insts: Vec<rdna::Inst>,
+    pub plan: Plan,
+    pub spec: Spec,
+}
+
+/// The dimension the program's instructions use on image resource `r`.
+fn image_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
+    for i in insts {
+        if i.enc != rdna::Enc::Mimg {
+            continue;
+        }
+        if plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri == r) {
+            return match i.mimg_dim() {
+                0 => ImageDim::D1,
+                1 => ImageDim::D2,
+                2 => ImageDim::D3,
+                3 => ImageDim::Cube,
+                4 => ImageDim::D1Array,
+                5 => ImageDim::D2Array,
+                6 => ImageDim::D2Msaa,
+                7 => ImageDim::D2MsaaArray,
+                _ => ImageDim::D2,
+            };
+        }
+    }
+    ImageDim::D2
+}
+
+/// The spec of a program for the native binding model.
+pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, code_base: u64) -> Result<Spec, String> {
+    let stage = match kind {
+        Kind::Compute => Stage::Compute,
+        Kind::Pixel => Stage::Fragment,
+        Kind::Ngg => Stage::Vertex,
+        k => return Err(format!("stage {} is not compiled natively yet", k.name())),
+    };
+    let wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
+    let cx = obj.cx_regs();
+    let ctx = |r: u32| cx.iter().find(|&&(i, _)| i == r).map(|&(_, v)| v).unwrap_or(0);
+    let mut resources = Vec::with_capacity(plan.resources.len());
+    for (i, r) in plan.resources.iter().enumerate() {
+        resources.push(match r.kind {
+            ResKind::Buffer => ResSpec::Buffer { format: if r.formatted { FORMAT_RT } else { 0 }, dst_sel: 0 },
+            ResKind::Global => ResSpec::Global,
+            ResKind::Sampler => ResSpec::Sampler,
+            ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: image_dim(insts, plan, i), class: NumClass::Float, depth: false },
+        });
+    }
+    let mut ps_inputs = Vec::new();
+    let mut mrt = [MrtSpec::default(); 8];
+    let mut ps_input_addr = 0;
+    let mut early_tests = false;
+    if stage == Stage::Fragment {
+        ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
+        let n = (ctx(SPI_PS_IN_CONTROL) & 0x3F).min(32);
+        for k in 0..n {
+            ps_inputs.push(PsInput { param: k as u8, flat: false, default: None });
+        }
+        let col = ctx(SPI_SHADER_COL_FORMAT);
+        for (m, slot) in mrt.iter_mut().enumerate() {
+            *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class: 0 };
+        }
+        early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
+    }
+    Ok(Spec {
+        stage,
+        user_sgprs: obj.user_sgprs(),
+        user_base: kind.user_base(),
+        code_base,
+        wave64,
+        ps_input_addr,
+        ps_inputs,
+        barycentric: true,
+        bary_gs: false,
+        mrt,
+        cs_local_size: if stage == Stage::Compute { obj.threads() } else { [1, 1, 1] },
+        cs_rsrc2: if stage == Stage::Compute { obj.rsrc2().unwrap_or(0) } else { 0 },
+        resources,
+        binding_base: 0,
+        probe: None,
+        dump: None,
+        force_dispatcher: false,
+        dispatcher_for_loops: false,
+        dom_nest: false,
+        reg_vars: true,
+        lane_guards: true,
+        mip_views: true,
+        lod_stats: false,
+        lod_lean: false,
+        early_tests,
+        early_ok: false,
+        per_lane: false,
+        lane_votes: false,
+        lockstep_off: false,
+        sg_waves: false,
+        sg_appends: false,
+        known_active: true,
+        hw_bounds: true,
+        base_instance_sgpr: None,
+        sgpr_pc: Some(rdna::translate::sgpr_pc_offset(stage)),
+        addresses: true,
+        batched: false,
+        write_marks: false,
+        marks_untouched: false,
+        touch_test: false,
+        mark_twice: false,
+        touch_twice: false,
+        part_twice: false,
+        dep_loads: false,
+        marks_part: false,
+        marks_held: false,
+        sgpr_ubo: 0,
+        gpu_loads: 0,
+        gpu_res: 0,
+        pt_linear: false,
+        outlier: None,
+    })
+}
+
+/// Decodes, analyses and specifies a program of the library.
+pub fn prepare(p: &Program) -> Result<Prepared, String> {
+    let obj = Object::parse(&p.object).ok_or("no shader object")?;
+    let kind = obj.kind();
+    let start = obj.program_offset().unwrap_or(0) as usize / 4;
+    let code = p.code.get(start..).ok_or("program offset past its code")?;
+    let insts = rdna::decode_program(code).map_err(|e| e.0)?;
+    let plan = rdna::analysis::analyze(&insts, obj.user_sgprs(), kind.user_base());
+    let spec = native_spec(kind, &obj, &insts, &plan, 0)?;
+    Ok(Prepared { kind, insts, plan, spec })
+}
+
+/// Translates a prepared program for the native binding model.
+pub fn compile(p: &Prepared) -> Result<(rdna::translate::Output, native::Layout), String> {
+    native::translate_native(&p.insts, &p.plan, &p.spec)
+}

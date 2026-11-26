@@ -136,12 +136,6 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Programs (`native::shaderlib::hash_words` names) listed in `DS_NATIVE_SG_WAVES`.
-fn sg_wave_listed(hash: u64) -> bool {
-    static LIST: OnceLock<Vec<u64>> = OnceLock::new();
-    LIST.get_or_init(|| std::env::var("DS_NATIVE_SG_WAVES").unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()).contains(&hash)
-}
-
 /// Stage kinds: 0 compute, 1 pixel, 2 NGG vertex.
 fn stage_regs(kind: u8) -> (u32, u32, u32, usize) {
     match kind {
@@ -188,12 +182,6 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
             let mh = crate::gpu::shaders::hash_words(&words);
             crate::gpu::shaders::note_program(&words, &insts, mh);
             crate::gpu::shaders::apply_modes(&mut spec, mh);
-            // `DS_NATIVE_SG_WAVES=<hash>,...` (the live check's program names): subgroup
-            // waves for these (a wave's reduction and lane 0's atomic of it: per-lane
-            // EXEC reads `s_mov_b64 exec, 1` as every lane, NATIVE-FINDINGS.md 2026-11-26).
-            if sg_wave_listed(hash) {
-                spec.sg_waves = true;
-            }
         }
         let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
         let p: &'static Prog = Box::leak(Box::new(Prog { hash, insts, plan, spec, layout }));

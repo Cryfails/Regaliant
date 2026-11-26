@@ -415,6 +415,197 @@ pub fn record(w: &Writer, s: &Synth, reg: &mut dyn Registry, code_base: u64) -> 
     Ok(out)
 }
 
+/// A command's inputs copied from live guest memory (the game's) for a live
+/// check: its user data and record, the guest pages its record read, and
+/// the buffer ranges it binds with their bytes.
+pub struct LiveInputs {
+    pub user: Vec<u32>,
+    pub record: Vec<u32>,
+    /// Guest pages (4 KiB) as they were, for the interpreter.
+    pub pages: HashMap<u64, Vec<u8>>,
+    /// (resource, base, bytes) the record binds.
+    pub ranges: Vec<(usize, u64, u64)>,
+    pub code_base: u64,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+    pub lds_bytes: u32,
+    pub wave64: bool,
+}
+
+impl LiveInputs {
+    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+        let mut ok = true;
+        for (k, b) in out.iter_mut().enumerate() {
+            let a = addr + k as u64;
+            match self.pages.get(&(a >> 12)) {
+                Some(p) => *b = p[(a & 0xFFF) as usize],
+                None => {
+                    *b = 0;
+                    ok = false;
+                }
+            }
+        }
+        ok
+    }
+}
+
+/// The interpreter's memory for a live check: the copied pages, written in
+/// place (a page not copied reads zero and takes no write).
+pub struct PageEnv<'a>(pub &'a mut HashMap<u64, Vec<u8>>);
+impl rdna::emu::Env for PageEnv<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        let mut ok = true;
+        for (k, b) in out.iter_mut().enumerate() {
+            let a = addr + k as u64;
+            match self.0.get(&(a >> 12)) {
+                Some(p) => *b = p[(a & 0xFFF) as usize],
+                None => {
+                    *b = 0;
+                    ok = false;
+                }
+            }
+        }
+        ok
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        for (k, &b) in data.iter().enumerate() {
+            let a = addr + k as u64;
+            if let Some(p) = self.0.get_mut(&(a >> 12)) {
+                p[(a & 0xFFF) as usize] = b;
+            }
+        }
+    }
+    fn texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32) -> Option<[u32; 4]> {
+        None
+    }
+    fn store_texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32, _raw: [u32; 4]) {}
+}
+
+/// A native compute module's pipeline for live checks (made once per program).
+pub struct LivePipeline {
+    pub pipeline: ash::vk::Pipeline,
+    pub layout: ash::vk::PipelineLayout,
+    pub set_layout: ash::vk::DescriptorSetLayout,
+    pub bindings: Vec<rdna::translate::Binding>,
+}
+
+/// Makes a program's live-check pipeline: its native module for the
+/// dispatch's group size and RSRC2.
+pub fn live_pipeline(gpu: &crate::gpu::Gpu, insts: &[rdna::Inst], plan: &Plan, spec: &rdna::translate::Spec) -> Result<LivePipeline, String> {
+    let (out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+    let (set_layout, layout) = gpu.module_layout(&out.bindings)?;
+    let (pipeline, _) = gpu.compute_pipeline(&out.spirv, layout)?;
+    Ok(LivePipeline { pipeline, layout, set_layout, bindings: out.bindings })
+}
+
+/// Runs workgroup 0 of a dispatch both ways on copies of its live inputs:
+/// the interpreter over the copied pages, the GPU over per-range copies
+/// (the record's address entries pointed at them), and compares the ranges.
+pub fn live_check(gpu: &crate::gpu::Gpu, pipe: &LivePipeline, insts: &[rdna::Inst], w: &Writer, inp: &LiveInputs) -> Result<(Diff, String), String> {
+    use ash::vk;
+    // The interpreter.
+    let mut pages = inp.pages.clone();
+    rdna::emu::set_flush_f32_denormals((inp.rsrc1 >> 12) & 0x30 == 0);
+    let launch = rdna::emu::Launch { wave64: inp.wave64, local_size: inp.local, rsrc2: inp.rsrc2, user: inp.user.clone(), group: [0, 0, 0], lds_bytes: inp.lds_bytes, code_base: inp.code_base, probe: None };
+    {
+        let mut env = PageEnv(&mut pages);
+        let mut g = rdna::emu::Group::new(insts, &mut env, launch);
+        g.run(4_000_000).map_err(|e| format!("interpreter: {e}"))?;
+    }
+    // The GPU: each range copied into one scratch buffer.
+    let mut offs = Vec::new();
+    let mut total = 0u64;
+    for &(_, _, n) in &inp.ranges {
+        offs.push(total);
+        total = (total + n).next_multiple_of(256);
+    }
+    let scratch = gpu.buffer(total.max(256), true)?;
+    for (k, &(_, base, n)) in inp.ranges.iter().enumerate() {
+        let dst = unsafe { std::slice::from_raw_parts_mut(scratch.ptr.add(offs[k] as usize), n as usize) };
+        inp.read(base, dst);
+    }
+    let zero = gpu.buffer(4096, true)?;
+    unsafe { std::ptr::write_bytes(zero.ptr, 0, 4096) };
+    let mut rec = inp.record.clone();
+    // The record's zero page, and each range's address entry.
+    let at = w.address_entry(0) - rdna::translate::ADDR_HEADER_DWORDS as usize;
+    rec[at] = zero.address as u32;
+    rec[at + 1] = (zero.address >> 32) as u32;
+    for (k, &(r, _, n)) in inp.ranges.iter().enumerate() {
+        let e = w.address_entry(r);
+        let va = scratch.address + offs[k];
+        rec[e] = va as u32;
+        rec[e + 1] = (va >> 32) as u32;
+        rec[e + 2] = rec[e + 2].min(n as u32);
+    }
+    let recbuf = gpu.buffer(4 * rec.len() as u64, true)?;
+    unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, recbuf.ptr, 4 * rec.len()) };
+    let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true)?;
+    let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true)?;
+    let debug = gpu.buffer(4096, true)?;
+    unsafe {
+        std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
+        std::ptr::write_bytes(watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize);
+    }
+    let mut binds = Vec::new();
+    for b in &pipe.bindings {
+        use rdna::translate::BindingKind as K;
+        match b.kind {
+            K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, recbuf.buffer, recbuf.size)),
+            K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, gds.buffer, gds.size)),
+            K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, watch.buffer, watch.size)),
+            K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, debug.buffer, debug.size)),
+            _ => {}
+        }
+    }
+    let (pool, set0) = gpu.buffer_set(pipe.set_layout, &binds)?;
+    let heap = gpu.heap_set;
+    let r = gpu.run(|d, cb| unsafe {
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set0, heap], &[]);
+        d.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &[0u8; 16]);
+        d.cmd_dispatch(cb, 1, 1, 1);
+    });
+    let fired = unsafe { *(watch.ptr as *const u32) } != 0;
+    // Compare each range: the GPU's copy against the interpreter's pages.
+    let mut d = Diff::default();
+    let mut detail = Vec::new();
+    if r.is_ok() && !fired {
+        for (k, &(_, base, n)) in inp.ranges.iter().enumerate() {
+            let g = unsafe { std::slice::from_raw_parts(scratch.ptr.add(offs[k] as usize), n as usize) };
+            let mut e = vec![0u8; n as usize];
+            let probe = LiveInputs { pages: pages.clone(), user: Vec::new(), record: Vec::new(), ranges: Vec::new(), code_base: 0, rsrc1: 0, rsrc2: 0, local: [1; 3], lds_bytes: 0, wave64: true };
+            probe.read(base, &mut e);
+            let x = compare(g, &e);
+            d.dwords += x.dwords;
+            d.float_close += x.float_close;
+            if d.first.is_none() {
+                d.first = x.first.map(|a| a - SPAN_BASE + base);
+            }
+            if x.dwords > 0 && detail.len() < 3 {
+                let mut was = vec![0u8; n as usize];
+                inp.read(base, &mut was);
+                let rd = |b: &[u8], k: usize| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]);
+                for k in 0..(n as usize / 4) {
+                    if rd(g, k) != rd(&e, k) && detail.len() < 3 {
+                        detail.push(format!("{:#x}: was {:#x}, GPU {:#x}, interpreter {:#x}", base + 4 * k as u64, rd(&was, k), rd(g, k), rd(&e, k)));
+                    }
+                }
+            }
+        }
+    }
+    unsafe { gpu.device.destroy_descriptor_pool(pool, None) };
+    for b in [scratch, zero, recbuf, gds, watch, debug] {
+        gpu.free_buffer(b);
+    }
+    r?;
+    if fired {
+        return Err("the loop watchdog fired".into());
+    }
+    Ok((d, detail.join("; ")))
+}
+
 /// `native-gpu emu-check`: the CPU half of [`exec_check`] alone (no GPU):
 /// synthetic memory for each program, the interpreter's run and the record
 /// writer's record, counted. A check of the harness itself.

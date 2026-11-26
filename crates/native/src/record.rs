@@ -207,6 +207,42 @@ impl<'a> Writer<'a> {
         Some(w)
     }
 
+    /// The guest ranges the command's buffers and global bases name:
+    /// (resource, 4-aligned base, bytes), as the record binds them (checks
+    /// copy these to run the command on copies of its inputs).
+    pub fn buffer_ranges(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(usize, u64, u64)> {
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut v = Vec::new();
+        for (i, r) in self.plan.resources.iter().enumerate() {
+            match r.kind {
+                ResKind::Buffer => {
+                    if let Some(w) = self.descriptor::<4>(&r.dwords, &mut c) {
+                        let (base, stride, records, _) = vsharp(&w);
+                        let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+                        let bias = base & 3;
+                        v.push((i, base - bias, (bias + extent).next_multiple_of(4)));
+                    }
+                }
+                ResKind::Global => {
+                    if let Some(w) = self.descriptor::<2>(&r.dwords, &mut c) {
+                        let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
+                        let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
+                        let bias = base & 3;
+                        v.push((i, base - bias, (bias + size).next_multiple_of(4)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        v
+    }
+
+    /// The dword offset of resource `r`'s address entry in the record
+    /// (device address lo, hi, range, mark word).
+    pub fn address_entry(&self, r: usize) -> usize {
+        (self.addr_at + tl::ADDR_HEADER_DWORDS + tl::ADDR_INFO_DWORDS * r as u32) as usize
+    }
+
     /// Writes the record of a command with these user data words into `out`
     /// (`dwords()` long). `code_base`: the program's guest address.
     pub fn write(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32]) -> Result<Outcome, String> {

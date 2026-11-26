@@ -95,6 +95,8 @@ impl Registry for IdRegistry {
 
 /// A program as the native front end keeps it (for the session: leaked).
 struct Prog {
+    hash: u64,
+    insts: Vec<rdna::Inst>,
     plan: rdna::analysis::Plan,
     spec: rdna::translate::Spec,
     layout: rdna::translate::native::Layout,
@@ -127,6 +129,9 @@ struct State {
     flips: u64,
     buf: Vec<u32>,
     failures: u64,
+    /// Live checks taken per program, and dispatches left out of them.
+    live: HashMap<(u64, u16), u32>,
+    live_skipped: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -157,6 +162,8 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         }
         let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
         let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
+        let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(words.len());
+        let hash = ::native::shaderlib::hash_words(&words[..end]);
         let (stage, base) = match kind {
             0 => (rdna::translate::Stage::Compute, 0),
             1 => (rdna::translate::Stage::Fragment, 0),
@@ -166,9 +173,18 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         let mut spec = ::native::compile::native_spec_plain(stage);
         spec.user_sgprs = user_sgprs;
         spec.user_base = base;
+        spec.wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
         spec.resources = ::native::compile::resources_for(&insts, &plan);
+        if kind == 0 {
+            // The per-program translation modes main's runtime gives compute programs
+            // (subgroup waves, per-lane, no lockstep by its lists; per-subgroup appends for
+            // the wave-aggregated appends the translator finds), by its own hash.
+            let mh = crate::gpu::shaders::hash_words(&words);
+            crate::gpu::shaders::note_program(&words, &insts, mh);
+            crate::gpu::shaders::apply_modes(&mut spec, mh);
+        }
         let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
-        let p: &'static Prog = Box::leak(Box::new(Prog { plan, spec, layout }));
+        let p: &'static Prog = Box::leak(Box::new(Prog { hash, insts, plan, spec, layout }));
         let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
         Ok((p, w))
     })();
@@ -198,7 +214,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
         let addr = (lo | ((hi & 0xFF) << 32)) << 8;
         let rsrc2 = regs.get(Space::Sh, rsrc2_reg);
         let nuser = user_count(kind, rsrc2) as usize;
-        let Some((_, w)) = program(st, kind, addr, nuser as u16) else {
+        let Some((prog, w)) = program(st, kind, addr, nuser as u16) else {
             st.frame.failed_stages += 1;
             continue;
         };
@@ -211,6 +227,9 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
         let t = Instant::now();
         let r = w.write(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n]);
         ns += t.elapsed().as_nanos() as u64;
+        if kind == 0 && r.is_ok() && super::livecheck::on() {
+            live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
+        }
         st.buf = buf;
         if let Ok(o) = r {
             let f = &mut st.frame.out;
@@ -221,6 +240,70 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
         }
     }
     ns
+}
+
+/// A logging view of guest memory: the ranges read.
+struct Logged<'a>(&'a mut Vec<(u64, u64)>);
+impl Memory for Logged<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        let ok = Guest.read(addr, out);
+        if ok {
+            self.0.push((addr, 4 * out.len() as u64));
+        }
+        ok
+    }
+}
+
+/// The live check's copy of a dispatch's inputs (its program's first
+/// `livecheck::PER_PROGRAM` dispatches that bind buffers only).
+fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, user: &[u32], record: &[u32]) {
+    let key = (addr, user.len() as u16);
+    let taken = st.live.get(&key).copied().unwrap_or(0);
+    if taken >= super::livecheck::PER_PROGRAM {
+        return;
+    }
+    if !prog.layout.handles.is_empty() || !prog.plan.errors.is_empty() {
+        st.live.insert(key, u32::MAX);
+        st.live_skipped += 1;
+        return;
+    }
+    let ranges = w.buffer_ranges(user, addr, &mut Guest);
+    if ranges.iter().any(|r| r.2 > super::livecheck::RANGE_MAX) {
+        st.live_skipped += 1;
+        return;
+    }
+    // What the record read, through a logging view (the same words again).
+    let mut reads = Vec::new();
+    let mut scratch = vec![0u32; w.dwords()];
+    let _ = w.write(user, addr, &mut Logged(&mut reads), &mut st.reg, &mut scratch);
+    let mut pages = HashMap::new();
+    for &(a, n) in reads.iter() {
+        super::livecheck::copy_pages(&mut pages, a, n);
+    }
+    for &(_, a, n) in &ranges {
+        super::livecheck::copy_pages(&mut pages, a, n);
+    }
+    let rsrc2 = regs.get(Space::Sh, 0x213);
+    let local = [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1));
+    let mut spec = prog.spec.clone();
+    spec.cs_local_size = local;
+    spec.cs_rsrc2 = rsrc2;
+    let inputs = ::native::check::LiveInputs {
+        user: user.to_vec(),
+        record: record.to_vec(),
+        pages,
+        ranges,
+        code_base: addr,
+        rsrc1: regs.get(Space::Sh, 0x212),
+        rsrc2,
+        local,
+        lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
+        wave64: spec.wave64,
+    };
+    let job = super::livecheck::Job { addr, hash: prog.hash, insts: &prog.insts, plan: &prog.plan, spec, layout: &prog.layout, inputs };
+    if super::livecheck::submit(job) {
+        st.live.insert(key, taken + 1);
+    }
 }
 
 fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {

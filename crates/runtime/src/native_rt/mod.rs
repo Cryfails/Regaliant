@@ -1,4 +1,4 @@
-//! The native renderer's side of the runtime (the native line,
+﻿//! The native renderer's side of the runtime (the native line,
 //! docs/NATIVE.md; its parts in crates/native). Only what needs the
 //! running title lives here: the hooks that see its submissions and
 //! resources, and the in-game checks.
@@ -7,5 +7,9 @@
 //!   submission beside the translated renderer (packets, programs, the
 //!   command records from live guest memory, identities counted) without
 //!   executing anything, and reports its CPU cost a command and its coverage.
+//! - [`livecheck`]: `DS_NATIVE_LIVECHECK=1` with the shadow: compute programs'
+//!   first dispatches run on copies of their live inputs, native module
+//!   against the reference interpreter.
 
+pub mod livecheck;
 pub mod shadow;

@@ -41,6 +41,10 @@ fn main() {
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
             "--write" => write = args.next().map(std::path::PathBuf::from),
             "--only" => only = args.next(),
+            // (Read below, with its hash.)
+            "--inspect" => {
+                args.next();
+            }
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -50,6 +54,41 @@ fn main() {
     };
     let t0 = std::time::Instant::now();
     let (bundles, bad) = shaderlib::read_game(&root);
+    // `--inspect <hash>`: one program's translation: the lane model, the
+    // translator's warnings, the plan's resources and loads.
+    if let Some(h) = std::env::args().skip_while(|a| a != "--inspect").nth(1).and_then(|h| u64::from_str_radix(&h, 16).ok()) {
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+                if program_hash(&o, p) != h {
+                    continue;
+                }
+                let pp = match native::compile::prepare(p) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        println!("prepare: {e}");
+                        return;
+                    }
+                };
+                println!("{} ({}): {} instructions, wave64 {}, user {}, local {:?}, rsrc2 {:#x}", b.path, o.kind().name(), pp.insts.len(), pp.spec.wave64, pp.spec.user_sgprs, pp.spec.cs_local_size, pp.spec.cs_rsrc2);
+                println!("resources: {:?}", pp.plan.resources.iter().map(|r| (r.kind, r.written, r.atomic)).collect::<Vec<_>>());
+                println!("loads: {:?}", pp.plan.loads);
+                println!("table loads: {:?}", pp.plan.table_loads.keys().collect::<Vec<_>>());
+                match native::compile::compile(&pp) {
+                    Ok((out, lay)) => {
+                        println!("translated: {} words, lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, masked skips {}, handles {}", out.spirv.len(), out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.masked_skips, lay.handles.len());
+                        for w in &out.warnings {
+                            println!("warning: {w}");
+                        }
+                    }
+                    Err(e) => println!("translate: {e}"),
+                }
+                return;
+            }
+        }
+        println!("no program {h:016x}");
+        return;
+    }
     if !bad.is_empty() {
         eprintln!("{} files did not read", bad.len());
     }

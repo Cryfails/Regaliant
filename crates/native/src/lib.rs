@@ -11,12 +11,15 @@
 //!   bindless heap, buffers by device address, pipelines from native modules.
 //! - [`record`]: a command's SGPR data written by its program's plan (N4's
 //!   per-command work).
+//! - [`pm4`]: N4's command processor front: PM4 packets into register state
+//!   and commands.
 //! - [`check`]: execution checks of native modules against the reference
 //!   interpreter on synthetic memory.
 
 pub mod check;
 pub mod compile;
 pub mod gpu;
+pub mod pm4;
 pub mod record;
 pub mod shaderlib;
 pub mod survey;

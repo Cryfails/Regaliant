@@ -206,9 +206,11 @@ pub struct DrawState {
     pub bases: [u64; 4],
 }
 
-/// Applies one packet: register writes into `regs`, draw state into `ds`;
-/// returns the command it asks for, if any.
-pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState) -> Result<Option<Command>, String> {
+/// Applies one packet: register writes into `regs` (`read` gives the guest
+/// memory the indirect register loads name: {offset, value} pairs, as the
+/// port's Agc writers and the translated command processor use them), draw
+/// state into `ds`; returns the command it asks for, if any.
+pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Result<Option<Command>, String> {
     let w = p.payload;
     let arg = |k: usize| w.get(k).copied().ok_or_else(|| format!("{:#x} at {}: short payload", p.op, p.at));
     let set_regs = |regs: &mut Regs, s: Space| -> Result<(), String> {
@@ -235,6 +237,23 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState) -> Result<Option<C
         }
         op::SET_CONFIG_REG => {
             set_regs(regs, Space::Config)?;
+            None
+        }
+        op::LOAD_SH_REG_INDEX | op::LOAD_CONTEXT_REG_INDEX | op::LOAD_UCONFIG_REG => {
+            let space = match p.op {
+                op::LOAD_SH_REG_INDEX => Space::Sh,
+                op::LOAD_CONTEXT_REG_INDEX => Space::Context,
+                _ => Space::Uconfig,
+            };
+            let a = arg(0)? as u64 | ((arg(1)? as u64 & 0xFFFF) << 32);
+            let n = arg(2)? as usize;
+            let mut pairs = vec![0u32; 2 * n];
+            if n > 0 && !read(a, &mut pairs) {
+                return Err(format!("{:#x} at {}: register pairs at {a:#x} ({n}) not readable", p.op, p.at));
+            }
+            for k in 0..n {
+                regs.set(space, pairs[2 * k] & 0xFFFF, pairs[2 * k + 1]);
+            }
             None
         }
         op::INDEX_BASE => {
@@ -283,7 +302,7 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState) -> Result<Option<C
             (Some(&DS_MAGIC), Some(&pop)) => Some(Command::Private { op: pop, args: w[2..].to_vec() }),
             _ => None,
         },
-        op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::RELEASE_MEM | op::ACQUIRE_MEM | op::EVENT_WRITE | op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::COND_EXEC | op::COND_WRITE | op::PFP_SYNC_ME | op::REWIND | op::SET_PREDICATION | op::LOAD_SH_REG | op::LOAD_SH_REG_INDEX | op::LOAD_CONTEXT_REG | op::LOAD_CONTEXT_REG_INDEX | op::LOAD_UCONFIG_REG | op::SET_SH_REG_OFFSET => Some(Command::Effect { op: p.op, payload: w.to_vec() }),
+        op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::RELEASE_MEM | op::ACQUIRE_MEM | op::EVENT_WRITE | op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::COND_EXEC | op::COND_WRITE | op::PFP_SYNC_ME | op::REWIND | op::SET_PREDICATION | op::LOAD_SH_REG | op::LOAD_CONTEXT_REG | op::SET_SH_REG_OFFSET => Some(Command::Effect { op: p.op, payload: w.to_vec() }),
         op::CONTEXT_CONTROL | op::CLEAR_STATE | op::DRAW_INDEX_MULTI_AUTO => None,
         o => return Err(format!("opcode {o:#x} at {} is not handled", p.at)),
     })
@@ -312,7 +331,7 @@ mod tests {
         let mut ds = DrawState::default();
         let mut cmds = Vec::new();
         for p in Walk::new(&v) {
-            if let Some(c) = apply(&p.unwrap(), &mut regs, &mut ds).unwrap() {
+            if let Some(c) = apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap() {
                 cmds.push(c);
             }
         }
@@ -339,6 +358,26 @@ mod tests {
     }
 
     #[test]
+    fn loads_register_pairs_from_memory() {
+        let mut v = Vec::new();
+        pkt(&mut v, op::LOAD_SH_REG_INDEX, &[0x1000, 0x10, 2], false);
+        let (mut regs, mut ds) = (Regs::default(), DrawState::default());
+        let pairs = [0x0C8u32, 0x1234, 0x0C9, 0x10];
+        let mut read = |a: u64, out: &mut [u32]| {
+            if a == 0x10_0000_1000 && out.len() == 4 {
+                out.copy_from_slice(&pairs);
+                true
+            } else {
+                false
+            }
+        };
+        for p in Walk::new(&v) {
+            apply(&p.unwrap(), &mut regs, &mut ds, &mut read).unwrap();
+        }
+        assert_eq!((regs.get(Space::Sh, 0x0C8), regs.get(Space::Sh, 0x0C9)), (0x1234, 0x10));
+    }
+
+    #[test]
     fn indexed_draw_state() {
         let mut v = Vec::new();
         pkt(&mut v, op::INDEX_BASE, &[0x2000_0000, 0x13], false);
@@ -347,7 +386,7 @@ mod tests {
         let (mut regs, mut ds) = (Regs::default(), DrawState::default());
         let mut last = None;
         for p in Walk::new(&v) {
-            last = apply(&p.unwrap(), &mut regs, &mut ds).unwrap().or(last);
+            last = apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap().or(last);
         }
         assert_eq!(ds.index_base, 0x13_2000_0000);
         assert_eq!(ds.index_type, 1);

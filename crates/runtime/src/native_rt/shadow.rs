@@ -108,6 +108,7 @@ struct State {
     frame: Frame,
     flips: u64,
     buf: Vec<u32>,
+    failures: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -131,13 +132,13 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         return *p;
     }
     let t = Instant::now();
-    let made = (|| {
-        let size = crate::hle::libs::agc::shader_code_size(addr)?;
+    let made = (|| -> Result<(&'static Prog, &'static Writer<'static>), String> {
+        let size = crate::hle::libs::agc::shader_code_size(addr).ok_or("no shader object names this address")?;
         if !crate::gpu::cp::guest_readable(addr, size as u64) {
-            return None;
+            return Err(format!("code of {size} bytes not readable"));
         }
         let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
-        let insts = rdna::decode_program(&words).ok()?;
+        let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
         let (stage, base) = match kind {
             0 => (rdna::translate::Stage::Compute, 0),
             1 => (rdna::translate::Stage::Fragment, 0),
@@ -148,11 +149,21 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         spec.user_sgprs = user_sgprs;
         spec.user_base = base;
         spec.resources = ::native::compile::resources_for(&insts, &plan);
-        let layout = rdna::translate::native::layout(&insts, &plan, &spec).ok()?;
+        let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
         let p: &'static Prog = Box::leak(Box::new(Prog { plan, spec, layout }));
         let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
-        Some((p, w))
+        Ok((p, w))
     })();
+    let made = match made {
+        Ok(x) => Some(x),
+        Err(why) => {
+            st.failures += 1;
+            if st.failures <= 8 {
+                crate::info!("native shadow: no program for stage {kind} at {addr:#x} ({user_sgprs} user dwords): {why}");
+            }
+            None
+        }
+    };
     st.frame.prep_ns += t.elapsed().as_nanos() as u64;
     st.frame.new_progs += 1;
     st.progs.insert((addr, kind, user_sgprs), made);
@@ -209,7 +220,7 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
             break;
         };
         st.frame.packets += 1;
-        let cmd = match pm4::apply(&p, &mut regs, &mut ds) {
+        let cmd = match pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)) {
             Ok(c) => c,
             Err(_) => {
                 st.frame.bad_packets += 1;

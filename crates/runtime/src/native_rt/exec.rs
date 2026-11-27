@@ -573,6 +573,8 @@ struct Rule {
     /// Pages written since the last sync, and the writes in walk order:
     /// (first page, end page, writer: a program's hash, 0 the CP).
     written: Pages,
+    /// The bytes the frame's writes cover (guest addresses, `rewrite_held`).
+    written_bytes: Pages,
     log: Vec<(u64, u64, u64)>,
     /// Read ranges whose pages are all static and hashed (since the last
     /// sync): not walked again outside the compared frame.
@@ -652,7 +654,8 @@ struct FStats {
     held_changed: u64,
     held_refreshed: u64,
     held_late_pages: u64,
-    /// The held frame's uploads of pages its work writes, run before it.
+    /// The held frame's unwritten parts of pages its work writes, uploaded
+    /// before it.
     held_first: u64,
     /// Snapshots applied, those whose label was never seen set, the load
     /// words and upload bytes they changed (`release`).
@@ -989,24 +992,30 @@ impl Front {
             }
         }
         self.frame_read = Pages::default();
-        // (The uploads of pages the frame's work writes run before any of its work, on a queue
-        // of their own the executor steps first (the title's are 0x20 and up and the graphics
-        // ring's u32::MAX): each is its page's state before the frame's work, and a queue the
-        // title released early read a page another queue made current later in its order. In
-        // 2-1 the spawn dispatches on queue 0x20 read zeros where their arguments, written in
-        // earlier frames, sat in a page queue 0x50's work made current after its signal.)
+        // (The parts of pages the frame's work writes that none of its writes cover, uploaded
+        // again before any of its work on a queue of their own the executor steps first (the
+        // title's are 0x20 and up and the graphics ring's u32::MAX): their bytes are the same
+        // before and after the frame's work, while a page's upload comes where its first writer
+        // is, and a queue the title released early read the page before that. In 2-1 the spawn
+        // dispatches on queue 0x20 read zeros where their arguments, written in earlier frames,
+        // sat in a page queue 0x50's work wrote other parts of after its signal. The whole page
+        // there put main's later writes before readers that come first: the gate's differing
+        // pages rose by ~1,200.)
         let mut first: Vec<(u64, Vec<u8>)> = Vec::new();
-        for sub in held.iter_mut() {
-            let mut moved = 0u64;
-            for op in sub.ops.iter_mut() {
+        for sub in held.iter() {
+            for op in sub.ops.iter() {
                 if let Op::Upload(items) = op {
-                    let (keep, take): (Vec<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>) = std::mem::take(items).into_iter().partition(|(a, v)| !self.rule.written.overlaps(*a >> 12, ((*a + v.len().max(1) as u64 - 1) >> 12) + 1));
-                    moved += take.iter().map(|i| i.1.len() as u64).sum::<u64>();
-                    *items = keep;
-                    first.extend(take);
+                    for (a, v) in items {
+                        let end = *a + v.len() as u64;
+                        if v.is_empty() || !self.rule.written.overlaps(*a >> 12, ((end - 1) >> 12) + 1) {
+                            continue;
+                        }
+                        for (g0, g1) in self.rule.written_bytes.gaps(*a, end) {
+                            first.push((g0, v[(g0 - *a) as usize..(g1 - *a) as usize].to_vec()));
+                        }
+                    }
                 }
             }
-            sub.upload_bytes -= moved.min(sub.upload_bytes);
         }
         if !first.is_empty() {
             let bytes: u64 = first.iter().map(|i| i.1.len() as u64).sum();
@@ -1170,6 +1179,7 @@ impl Front {
         if write {
             // Written: the pages its own from here (each new one made current first).
             self.rule.written.add(first, end);
+            self.rule.written_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
             self.rule.log.push((first, end, writer));
             for (g0, g1) in self.rule.own.gaps(first, end) {
                 for (h0, h1) in self.rule.checked.gaps(g0, g1) {
@@ -2234,6 +2244,7 @@ impl Front {
                         }
                     }
                     self.rule.written = Pages::default();
+                    self.rule.written_bytes = Pages::default();
                     self.rule.log.clear();
                     self.rule.memo.clear();
                     self.compare_next = !compare;
@@ -2289,7 +2300,7 @@ impl Front {
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!("native exec: the last {} flips' COND_EXECs: {} walked, {} CP effects under one that the executor performs anyway (conditional rendering discards draws and dispatches only)", check_every(), self.conds, self.cond_effects);
         if s.held_records > 0 {
-            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); {} uploads of pages its work writes run before it; waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.held_first, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
+            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); {} unwritten parts of pages its work writes uploaded before it; waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.held_first, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
         }
         self.conds = 0;
         self.cond_effects = 0;

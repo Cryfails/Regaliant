@@ -2857,11 +2857,25 @@ impl Run {
             let mut b = [0u8; 12];
             if self.ex.mirror.contains(a & !3, 12) && self.ex.read(a & !3, &mut b).is_ok() {
                 let g: Vec<u64> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).collect();
-                if g[0].saturating_mul(g[1]).saturating_mul(g[2]) > 1 << 24 {
-                    self.stats.huge_groups += 1;
-                    if self.stats.huge_groups <= 16 {
-                        crate::warn!("native exec: program {:016x} at flip {}: its indirect group count at {a:#x} is {}x{}x{} in the executor's memory: left out", d.prog.hash, self.flips, g[0], g[1], g[2]);
+                let huge = g[0].saturating_mul(g[1]).saturating_mul(g[2]) > 1 << 24;
+                // (Beside it, guest memory now (main's, after the frame's flip) and the queues
+                // whose CP writes target its first dword: where a wrong count came from.)
+                let traced = super::images::traced(d.prog.hash) && self.stats.read_traces < 256;
+                if (huge && self.stats.huge_groups < 16) || traced {
+                    if traced {
+                        self.stats.read_traces += 1;
                     }
+                    let now = if readable(a & !3, 12) {
+                        let v = unsafe { std::slice::from_raw_parts((a & !3) as *const u32, 3) };
+                        format!("{:08x} {:08x} {:08x}", v[0], v[1], v[2])
+                    } else {
+                        "unreadable".to_string()
+                    };
+                    let cp = self.writers.get(&(a & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));
+                    crate::info!("native exec: program {:016x} at flip {}: its indirect group count at {a:#x} in the executor's memory [{:08x} {:08x} {:08x}], guest memory now [{now}], CP writers of it {cp}{}", d.prog.hash, self.flips, g[0], g[1], g[2], if huge { ": left out" } else { "" });
+                }
+                if huge {
+                    self.stats.huge_groups += 1;
                     return Ok(());
                 }
             }

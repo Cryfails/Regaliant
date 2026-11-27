@@ -485,8 +485,9 @@ enum Op {
     Dispatch(Box<Disp>),
     /// A CP write (labels: the executor's promises).
     Write { addr: u64, data: Vec<u32> },
-    /// `epoch`: the flips the walk had met when it met the wait.
-    Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64 },
+    /// `epoch`: the flips the walk had met when it met the wait; `walk`: the
+    /// label's value in guest memory then.
+    Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64, walk: Option<u64> },
     Fill { addr: u64, bytes: u64, value: u32 },
     /// A fast clear (`Front::fast_clears`).
     FastClear(Box<FastClearOp>),
@@ -2062,7 +2063,7 @@ impl Front {
                 let wide = opc == op::WAIT_REG_MEM64;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
                 let addr = a64(w(1), w(2));
-                self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent });
+                self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide) });
                 self.stats.waits += 1;
                 if self.exact && hold_frame() && !continuous() && snaps_on() {
                     WATCHER.get_or_init(|| {
@@ -2410,6 +2411,9 @@ struct Run {
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
     watch_last: Option<[u8; 12]>,
+    /// Label dwords the executor's CP writes set since the last check: a
+    /// label's value from before passes a wait only as the walk saw it.
+    fresh: HashSet<u64>,
     watch_lines: u64,
     stats: XStats,
 }
@@ -2451,6 +2455,11 @@ impl Run {
     }
 
     /// The value the executor's own CP writes gave a label, if they did.
+    /// Whether the executor's CP writes set the label since the last check.
+    fn is_fresh(&self, addr: u64, wide: bool) -> bool {
+        self.fresh.contains(&addr) && (!wide || self.fresh.contains(&(addr + 4)))
+    }
+
     fn wait_value(&self, addr: u64, wide: bool) -> Option<u64> {
         let lo = self.labels.get(&addr).copied();
         let hi = if wide { self.labels.get(&(addr + 4)).copied() } else { Some(0) };
@@ -2474,9 +2483,14 @@ impl Run {
     /// arrived (another queue's producer of a label first met would have been
     /// seen by then: NATIVE-DESIGN.md 7d).
     fn passes(&self, q: u32, o: &Op) -> bool {
-        let Op::Wait { addr, wide, func, reference, mask, epoch } = *o else { return true };
+        let Op::Wait { addr, wide, func, reference, mask, epoch, walk } = *o else { return true };
         let ok = |v: u64| compare(func, v & mask, reference & mask);
-        if self.wait_value(addr, wide).is_some_and(ok) {
+        // (A value from before the frame, the check's copy of main's at the frame before,
+        // passes it only when the walk found the label so too: a label the title resets
+        // between frames still held the frame before's signal, and a wait on another queue's
+        // signal passed before that queue's work ran. In 2-1 an indirect dispatch read
+        // arguments its producer had not yet written and ran the GPU for minutes.)
+        if self.wait_value(addr, wide).is_some_and(ok) && (self.is_fresh(addr, wide) || walk.is_some_and(ok)) {
             return true;
         }
         if self.cross(q, addr, wide) {
@@ -2609,6 +2623,7 @@ impl Run {
                 self.ex.order();
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
+                    self.fresh.insert(addr + 4 * k as u64);
                 }
                 if in_span(addr, 4 * data.len() as u64) {
                     self.ex.write(addr, &data)
@@ -3507,6 +3522,7 @@ impl Run {
                 labels += 1;
             }
         }
+        self.fresh.clear();
         self.guest_too.clear();
         let s = &self.stats;
         let mut cls: Vec<(String, u64)> = by_class.into_iter().collect();
@@ -3612,7 +3628,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

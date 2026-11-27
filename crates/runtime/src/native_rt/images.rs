@@ -877,7 +877,27 @@ impl Reg {
                     dw += d.dwords as u64;
                     close += d.float_close as u64;
                     if level == 0 {
-                        lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: {} of {} dwords", key.base, key.width, key.height, key.layers, key.format, key.levels, d.dwords, mine.len() / 4));
+                        // (A 10-bit output image: the mean absolute difference over its colour
+                        // channels in 8-bit units and the share of texels off by more than 4/255,
+                        // the picture's measure where noise makes most dwords differ.)
+                        let visual = if key.format == vk::Format::A2B10G10R10_UNORM_PACK32 && mine.len() == theirs.len() {
+                            let (mut sum, mut far, mut n) = (0f64, 0u64, 0u64);
+                            for (a, b) in mine.chunks_exact(4).zip(theirs.chunks_exact(4)) {
+                                let (x, y) = (u32::from_le_bytes([a[0], a[1], a[2], a[3]]), u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                                let mut worst = 0f64;
+                                for sh in [0, 10, 20] {
+                                    let dv = (((x >> sh) & 0x3FF) as f64 - ((y >> sh) & 0x3FF) as f64).abs() * 255.0 / 1023.0;
+                                    sum += dv;
+                                    worst = worst.max(dv);
+                                }
+                                far += (worst > 4.0) as u64;
+                                n += 1;
+                            }
+                            format!(" (mean {:.2}/255, {:.1}% of texels off by more than 4/255)", sum / (3 * n.max(1)) as f64, 100.0 * far as f64 / n.max(1) as f64)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: {} of {} dwords{visual}", key.base, key.width, key.height, key.layers, key.format, key.levels, d.dwords, mine.len() / 4));
                         if dump_images() && synced && self.dumped.insert(key) {
                             if let Some(dir) = crate::run_dir() {
                                 let dir = dir.join("images");

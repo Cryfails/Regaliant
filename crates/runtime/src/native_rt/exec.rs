@@ -306,6 +306,15 @@ struct Rule {
     tainted: Pages,
     /// The same of images, by base address.
     tainted_bases: HashSet<u64>,
+    /// Where taint came from: page intervals and image bases with their
+    /// origin (bit 63: a root, the left-out work's label; else the tainted
+    /// program whose output it is), each tainted program's root, the roots'
+    /// labels.
+    origins: Vec<(u64, u64, (bool, u64))>,
+    origin_bases: HashMap<u64, (bool, u64)>,
+    taint_root: HashMap<u64, u32>,
+    root_labels: Vec<String>,
+    root_ids: HashMap<String, u32>,
 }
 
 impl Rule {
@@ -652,9 +661,12 @@ impl Front {
             if why == "images, samplers or tables" {
                 *self.image_census.entry(self.cmd_owners.clone()).or_insert(0) += 1;
             }
-            self.note_skipped(prog, &ranges);
+            let origin = self.root(format!("left-out dispatches ({why}) of {:016x}", prog.hash));
+            self.note_skipped(prog, &ranges, origin);
             let (_, stored) = self.handle_bases(prog, rec);
-            self.rule.tainted_bases.extend(stored);
+            for b in stored {
+                self.taint_base(b, origin);
+            }
             return;
         }
         // (Work that reads what left-out work wrote this frame is tainted, and so is what it writes.)
@@ -669,7 +681,16 @@ impl Front {
             self.rule.tainted.overlaps(*r.start(), *r.end() + 1)
         }))) || img_read.iter().chain(&img_stored).any(|b| self.rule.tainted_bases.contains(b));
         if tainted {
-            self.rule.tainted_bases.extend(img_stored);
+            let pages: Vec<(u64, u64)> = args.map(|p| (p, p + 1)).into_iter().chain(ranges.iter().map(|&(_, base, size)| {
+                let r = page_span(base, size);
+                (*r.start(), *r.end() + 1)
+            })).collect();
+            let bases: Vec<u64> = img_read.iter().chain(&img_stored).copied().collect();
+            let origin = self.origin_of(&pages, &bases);
+            self.note_taint(prog.hash, origin);
+            for b in img_stored {
+                self.taint_base(b, (false, prog.hash));
+            }
         }
         let t_t = Instant::now();
         let mut ups = Vec::new();
@@ -685,7 +706,7 @@ impl Front {
             }
             if write && tainted && in_span(base, size) {
                 let r = page_span(base, size);
-                self.rule.tainted.add(*r.start(), *r.end() + 1);
+                self.taint_range(*r.start(), *r.end() + 1, (false, prog.hash));
             }
         }
         if let Groups::Indirect(a) = groups {
@@ -709,15 +730,77 @@ impl Front {
     }
 
     /// The writable ranges of work the executor leaves out (its pages are
-    /// reported apart at the check).
-    fn note_skipped(&mut self, prog: &Prog, ranges: &[(usize, u64, u64)]) {
+    /// reported apart at the check), with the taint's origin.
+    fn note_skipped(&mut self, prog: &Prog, ranges: &[(usize, u64, u64)], origin: (bool, u64)) {
         for &(r, base, size) in ranges {
             if !prog.plan.resources.get(r).is_some_and(|x| x.written) || !in_span(base, size) {
                 continue;
             }
             let size = size.min(RANGE_CAP);
-            self.rule.tainted.add(base >> 12, ((base + size.max(1) - 1) >> 12) + 1);
+            self.taint_range(base >> 12, ((base + size.max(1) - 1) >> 12) + 1, origin);
         }
+    }
+
+    /// A root origin of taint: left-out work, by its label.
+    fn root(&mut self, label: String) -> (bool, u64) {
+        let n = self.rule.root_labels.len() as u32;
+        let id = *self.rule.root_ids.entry(label.clone()).or_insert(n);
+        if id == n {
+            self.rule.root_labels.push(label);
+        }
+        (true, id as u64)
+    }
+
+    fn taint_range(&mut self, a: u64, b: u64, origin: (bool, u64)) {
+        self.rule.tainted.add(a, b);
+        if self.rule.origins.len() < 100_000 {
+            self.rule.origins.push((a, b, origin));
+        }
+    }
+
+    fn taint_base(&mut self, base: u64, origin: (bool, u64)) {
+        self.rule.tainted_bases.insert(base);
+        self.rule.origin_bases.entry(base).or_insert(origin);
+    }
+
+    /// The origin of the taint an input of these pages or image bases carries.
+    fn origin_of(&self, pages: &[(u64, u64)], bases: &[u64]) -> Option<(bool, u64)> {
+        for &(a, b) in pages {
+            if let Some(o) = self.rule.origins.iter().find(|o| o.0 < b && a < o.1) {
+                return Some(o.2);
+            }
+        }
+        bases.iter().find_map(|b| self.rule.origin_bases.get(b).copied())
+    }
+
+    /// A program found tainted: its root (the left-out work at the chain's start).
+    fn note_taint(&mut self, prog: u64, origin: Option<(bool, u64)>) {
+        if self.rule.taint_root.contains_key(&prog) {
+            return;
+        }
+        let root = match origin {
+            Some((true, id)) => Some(id as u32),
+            Some((false, p)) => self.rule.taint_root.get(&p).copied(),
+            None => None,
+        };
+        let root = match root {
+            Some(r) => r,
+            None => self.root("unknown".to_string()).1 as u32,
+        };
+        self.rule.taint_root.insert(prog, root);
+    }
+
+    /// The roots of the tainted programs since the last hold, counted.
+    fn taint_report(&self) -> String {
+        let mut by: HashMap<u32, (u64, u64)> = HashMap::new();
+        for (&p, &r) in &self.rule.taint_root {
+            let e = by.entry(r).or_insert((0, p));
+            e.0 += 1;
+        }
+        let mut v: Vec<(u32, (u64, u64))> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let parts: Vec<String> = v.iter().take(8).map(|(r, (n, ex))| format!("{} programs from {} (one: {ex:016x})", n, self.rule.root_labels.get(*r as usize).map_or("?", |s| s.as_str()))).collect();
+        if parts.is_empty() { "none".to_string() } else { parts.join("; ") }
     }
 
     /// The owners of the images the command's record named (before `dispatch`).
@@ -751,19 +834,23 @@ impl Front {
         } else if vs.is_none_or(|i| !stages[i].ok) || ps.is_some_and(|i| !stages[i].ok) {
             Err("stages not recorded whole")
         } else {
-            super::draws::plan(regs, ds, cmd, ps.map(|i| super::draws::mrt_mask(&stages[i].prog.insts)))
+            let writes = stages.iter().any(|s| s.prog.plan.resources.iter().any(|r| r.written));
+            super::draws::plan(regs, ds, cmd, ps.map(|i| super::draws::mrt_mask(&stages[i].prog.insts)), writes)
         };
         let plan = match plan {
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                let origin = self.root(format!("left-out draws ({why})"));
                 for s in &stages {
                     let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
-                    self.note_skipped(s.prog, &ranges);
+                    self.note_skipped(s.prog, &ranges, origin);
                     let (_, stored) = self.handle_bases(s.prog, &s.rec);
-                    self.rule.tainted_bases.extend(stored);
+                    for b in stored {
+                        self.taint_base(b, origin);
+                    }
                 }
-                self.draw_targets(regs);
+                self.draw_targets(regs, origin);
                 self.skipped_draw();
                 return;
             }
@@ -771,13 +858,21 @@ impl Front {
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
             *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
+            // (Its arguments' own origin: what left them tainted.)
+            let pages: Vec<(u64, u64)> = plan.reads.iter().map(|&(a, n)| (a >> 12, ((a + n.max(1) - 1) >> 12) + 1)).collect();
+            let o = self.origin_of(&pages, &[]);
+            let vs_hash = vs.map_or(0, |i| stages[i].prog.hash);
+            self.note_taint(vs_hash ^ 0x5EED, o);
+            let origin = self.root("left-out draws (indirect arguments from left-out work)".to_string());
             for s in &stages {
                 let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
-                self.note_skipped(s.prog, &ranges);
+                self.note_skipped(s.prog, &ranges, origin);
                 let (_, stored) = self.handle_bases(s.prog, &s.rec);
-                self.rule.tainted_bases.extend(stored);
+                for b in stored {
+                    self.taint_base(b, origin);
+                }
             }
-            self.draw_targets(regs);
+            self.draw_targets(regs, origin);
             self.skipped_draw();
             return;
         }
@@ -786,6 +881,8 @@ impl Front {
         let page_span = |base: u64, size: u64| (base >> 12)..=((base + size.min(RANGE_CAP).max(1) - 1) >> 12);
         let mut tainted = false;
         let mut stored_all = Vec::new();
+        let mut in_pages: Vec<(u64, u64)> = Vec::new();
+        let mut in_bases: Vec<u64> = Vec::new();
         for s in &stages {
             let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
             let (read, stored) = self.handle_bases(s.prog, &s.rec);
@@ -795,7 +892,17 @@ impl Front {
                     self.rule.tainted.overlaps(*r.start(), *r.end() + 1)
                 }))
                 || read.iter().chain(&stored).any(|b| self.rule.tainted_bases.contains(b));
+            in_pages.extend(ranges.iter().map(|&(_, base, size)| {
+                let r = page_span(base, size);
+                (*r.start(), *r.end() + 1)
+            }));
+            in_bases.extend(read.iter().chain(&stored));
             stored_all.extend(stored);
+        }
+        let draw_prog = ps.map_or(stages[vs.unwrap()].prog.hash, |i| stages[i].prog.hash);
+        if tainted {
+            let o = self.origin_of(&in_pages, &in_bases);
+            self.note_taint(draw_prog, o);
         }
         let mut ups = Vec::new();
         for s in &stages {
@@ -805,7 +912,7 @@ impl Front {
                 self.take(base, size, write, s.prog.hash, &mut ups);
                 if write && tainted && in_span(base, size) {
                     let r = page_span(base, size);
-                    self.rule.tainted.add(*r.start(), *r.end() + 1);
+                    self.taint_range(*r.start(), *r.end() + 1, (false, draw_prog));
                 }
             }
         }
@@ -817,14 +924,16 @@ impl Front {
         }
         self.upload(ups);
         if tainted {
-            self.rule.tainted_bases.extend(stored_all);
+            for b in stored_all {
+                self.taint_base(b, (false, draw_prog));
+            }
             for c in plan.colors.iter().flatten() {
-                self.rule.tainted_bases.insert(c.key.base);
+                self.taint_base(c.key.base, (false, draw_prog));
             }
         }
         if tainted {
             if let Some((d, _)) = &plan.depth {
-                self.rule.tainted_bases.insert(d.key.base);
+                self.taint_base(d.key.base, (false, draw_prog));
             }
         }
         let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
@@ -850,18 +959,18 @@ impl Front {
 
     /// A draw's render targets (colour targets whose format is set, the
     /// depth target): written by work the executor leaves out.
-    pub fn draw_targets(&mut self, regs: &::native::pm4::Regs) {
+    pub fn draw_targets(&mut self, regs: &::native::pm4::Regs, origin: (bool, u64)) {
         use ::native::pm4::Space;
         let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
         for n in 0..8u32 {
             if (r(0x28C70 + 0x3C * n) >> 2) & 0x1F != 0 {
                 let base = ((r(0x28C60 + 0x3C * n) as u64) << 8) | ((r(0x28E40 + 4 * n) as u64 & 0xFF) << 40);
-                self.rule.tainted_bases.insert(base);
+                self.taint_base(base, origin);
             }
         }
         if r(0x28040) & 3 != 0 {
             let base = ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40);
-            self.rule.tainted_bases.insert(base);
+            self.taint_base(base, origin);
         }
     }
 
@@ -1019,6 +1128,10 @@ impl Front {
         let main_ms = t0.elapsed().as_secs_f64() * 1e3;
         let written = self.rule.written.intervals();
         let sync = self.rule.own.intervals();
+        let taint_line = if compare { self.taint_report() } else { String::new() };
+        self.rule.origins.clear();
+        self.rule.origin_bases.clear();
+        self.rule.taint_root.clear();
         let (reply, rx) = sync_channel(1);
         let req = CheckReq { compare, written, log: self.rule.log.clone(), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), tainted_bases: std::mem::take(&mut self.rule.tainted_bases), deadline: Instant::now() + Duration::from_secs(20), reply };
         if !self.send(Msg::Check(Box::new(req))) {
@@ -1057,6 +1170,7 @@ impl Front {
             return;
         }
         self.exact = false;
+        crate::info!("native exec: the checked frame's tainted programs by the left-out work their taint started from: {taint_line}");
         let s = std::mem::take(&mut self.stats);
         let fl = check_every() as f64;
         {

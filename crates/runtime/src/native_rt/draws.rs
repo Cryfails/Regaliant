@@ -114,7 +114,9 @@ pub fn mrt_mask(insts: &[rdna::Inst]) -> u32 {
 }
 
 /// A draw's plan, or why the first slice leaves it out.
-pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>) -> Result<Plan, &'static str> {
+/// `writes_memory`: a stage writes buffers or storage images (a draw without
+/// targets then still runs, as main's attachless draws do).
+pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>, writes_memory: bool) -> Result<Plan, &'static str> {
     let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
     let (kind, count, offset, payload): (u32, u32, u32, &[u32]) = match cmd {
         Command::Draw { kind, count, offset, .. } => (*kind, *count, *offset, &[]),
@@ -131,14 +133,15 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>)
         return Err("colour modes other than normal");
     }
     let prim = regs.get(Space::Uconfig, 0x242) & 0x3F;
-    let (topology, class) = match prim {
-        1 => (vk::PrimitiveTopology::POINT_LIST, 0u8),
-        2 => (vk::PrimitiveTopology::LINE_LIST, 1),
-        3 => (vk::PrimitiveTopology::LINE_STRIP, 1),
-        4 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2),
-        5 => (vk::PrimitiveTopology::TRIANGLE_FAN, 2),
-        6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, 2),
-        7 | 0x11 => return Err("rect lists"),
+    let (topology, class, rect) = match prim {
+        1 => (vk::PrimitiveTopology::POINT_LIST, 0u8, false),
+        2 => (vk::PrimitiveTopology::LINE_LIST, 1, false),
+        3 => (vk::PrimitiveTopology::LINE_STRIP, 1, false),
+        4 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, false),
+        5 => (vk::PrimitiveTopology::TRIANGLE_FAN, 2, false),
+        6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, 2, false),
+        // (The Agc rect list and the hardware RECTLIST: a geometry stage makes the rectangles.)
+        7 | 0x11 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, true),
         _ => return Err("other primitive types"),
     };
     if r(0x28BE0) & 7 != 0 {
@@ -149,7 +152,7 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>)
     let target_mask = r(0x28238) & r(0x2823C);
     let col_format = r(0x28714);
     let mrt = ps_exports.unwrap_or(0);
-    let mut desc = GfxDesc { colors: [vk::Format::UNDEFINED; 8], depth: vk::Format::UNDEFINED, blend: [0; 8], masks: [0; 8], topology_class: class, depth_clamp: clip & (3 << 26) != 0 };
+    let mut desc = GfxDesc { colors: [vk::Format::UNDEFINED; 8], depth: vk::Format::UNDEFINED, blend: [0; 8], masks: [0; 8], topology_class: class, depth_clamp: clip & (3 << 26) != 0, rect };
     let mut colors: [Option<Surface>; 8] = [None; 8];
     let mut extent = (u32::MAX, u32::MAX);
     if cb_mode == 1 {
@@ -209,7 +212,13 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>)
         desc.depth = f;
     }
     if colors.iter().all(Option::is_none) && depth.is_none() {
-        return Err("no targets");
+        if !writes_memory {
+            return Err("no targets and no memory writes");
+        }
+        // (Attachless: the render area of the screen scissor, else the viewport's.)
+        let br = r(0x28034);
+        let (w, h) = (br & 0xFFFF, (br >> 16) & 0xFFFF);
+        extent = if w > 0 && h > 0 { (w, h) } else { ((2.0 * f32r(r(0x2843C))).abs().max(1.0) as u32, (2.0 * f32r(r(0x28444))).abs().max(1.0) as u32) };
     }
     if ps_exports.is_none() && colors.iter().any(Option::is_some) {
         return Err("no pixel stage");
@@ -238,10 +247,10 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>)
     let scissor = vk::Rect2D { offset: vk::Offset2D { x: sc.0, y: sc.1 }, extent: vk::Extent2D { width: (sc.2 - sc.0).max(0) as u32, height: (sc.3 - sc.1).max(0) as u32 } };
     let mode = r(0x28814);
     let mut cull = vk::CullModeFlags::NONE;
-    if mode & 1 != 0 {
+    if mode & 1 != 0 && !rect {
         cull |= vk::CullModeFlags::FRONT;
     }
-    if mode & 2 != 0 {
+    if mode & 2 != 0 && !rect {
         cull |= vk::CullModeFlags::BACK;
     }
     let front = if mode & 4 != 0 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };

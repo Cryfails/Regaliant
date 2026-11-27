@@ -21,6 +21,9 @@ pub struct GfxDesc {
     /// 0 points, 1 lines, 2 triangles.
     pub topology_class: u8,
     pub depth_clamp: bool,
+    /// A rect list: each triangle's three corners make a rectangle (a
+    /// geometry stage, `rdna::translate::gs::rect_list_gs`, as main's).
+    pub rect: bool,
 }
 
 pub struct GfxPipe {
@@ -170,6 +173,28 @@ impl Exec {
             }
         };
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+        let gm = if d.rect {
+            let mask = vo.param_mask | po.as_ref().map_or(0, |p| p.in_mask);
+            match module(&rdna::translate::gs::rect_list_gs(vo.param_mask, mask)) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    unsafe {
+                        dev.destroy_shader_module(vm, None);
+                        if let Some(m) = pm {
+                            dev.destroy_shader_module(m, None);
+                        }
+                        dev.destroy_descriptor_pool(pool, None);
+                    }
+                    destroy(&self.gpu);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(m) = gm {
+            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
+        }
         if let Some(m) = pm {
             stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main"));
         }
@@ -246,6 +271,9 @@ impl Exec {
         unsafe {
             dev.destroy_shader_module(vm, None);
             if let Some(m) = pm {
+                dev.destroy_shader_module(m, None);
+            }
+            if let Some(m) = gm {
                 dev.destroy_shader_module(m, None);
             }
         }

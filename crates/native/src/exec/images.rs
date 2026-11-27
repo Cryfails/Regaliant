@@ -196,6 +196,7 @@ impl Exec {
             return Err(format!("a level of {} bytes", bytes.len()));
         }
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
+        self.dirty = true;
         let cb = self.cb()?;
         let region = [Self::level_region(img, level, layer, count, at)];
         unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &region) };
@@ -210,6 +211,8 @@ impl Exec {
             return Err(format!("a level of {len} bytes"));
         }
         let at = self.staging_alloc(len)?;
+        // (After all the work recorded before it.)
+        self.dirty = true;
         let cb = self.cb()?;
         let region = [Self::level_region(img, level, layer, count, at)];
         unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };

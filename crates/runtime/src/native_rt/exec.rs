@@ -207,6 +207,9 @@ enum Op {
     Flip,
     /// Heap indices the title side's registry gave (`native_rt::images`).
     Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
+    /// The title's ordering point (a partial flush or cache event,
+    /// ACQUIRE_MEM): what came before completes first.
+    Barrier,
     /// The submission's end: its command buffer is submitted.
     End,
 }
@@ -322,6 +325,8 @@ struct FStats {
     copies: u64,
     timestamps: u64,
     other: BTreeMap<u32, u64>,
+    /// EVENT_WRITE's event types (0x100: ACQUIRE_MEM), counted.
+    events: BTreeMap<u32, u64>,
     upload_pages: u64,
     upload_bytes: u64,
     hashed: u64,
@@ -841,7 +846,11 @@ impl Front {
                     _ => *self.stats.other.entry(opc).or_insert(0) += 1,
                 }
             }
-            op::ACQUIRE_MEM | op::EVENT_WRITE => {}
+            op::ACQUIRE_MEM | op::EVENT_WRITE => {
+                self.ops.push(Op::Barrier);
+                let ev = if opc == op::EVENT_WRITE { w(0) & 0x3F } else { 0x100 };
+                *self.stats.events.entry(ev).or_insert(0) += 1;
+            }
             _ => *self.stats.other.entry(opc).or_insert(0) += 1,
         }
     }
@@ -942,7 +951,7 @@ impl Front {
         let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!(
-            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
+            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, ordering events {}, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
             check_every(),
             s.subs,
             s.dispatches,
@@ -959,6 +968,7 @@ impl Front {
             s.fills,
             s.copies,
             s.timestamps,
+            s.events.iter().map(|(k, v)| format!("{k:#x} {v}")).collect::<Vec<_>>().join(", "),
             if other.is_empty() { "none".to_string() } else { other.join(", ") },
             s.upload_pages,
             s.upload_bytes as f64 / 1048576.0 / fl,
@@ -988,6 +998,15 @@ struct XStats {
     guest_passes: u64,
     /// Dispatches left out for views or samplers that could not be made.
     no_views: u64,
+    /// The thread's time by op: uploads (and their bytes), and of
+    /// dispatches the placing of their records (the mirror's claims), the
+    /// making of their views, the recording of the dispatch.
+    t_upload: Duration,
+    upload_ops: u64,
+    t_place: Duration,
+    t_views: Duration,
+    t_record: Duration,
+    t_other: Duration,
     busy: Duration,
     lag_max: usize,
     /// The thread's time with every queue empty, and with work left that no
@@ -1159,6 +1178,12 @@ impl Run {
     }
 
     fn run_op(&mut self, q: u32, o: Op) {
+        let t0 = Instant::now();
+        let kind = match &o {
+            Op::Upload(_) => 0,
+            Op::Dispatch(_) => 1,
+            _ => 2,
+        };
         let r = match o {
             Op::Upload(v) => {
                 let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
@@ -1169,6 +1194,8 @@ impl Run {
             }
             Op::Dispatch(d) => self.dispatch(*d),
             Op::Write { addr, data } => {
+                // (RELEASE_MEM and WRITE_DATA write after the work before them.)
+                self.ex.order();
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
                 }
@@ -1178,9 +1205,23 @@ impl Run {
                     Ok(())
                 }
             }
-            Op::Fill { addr, bytes, value } => self.ex.fill(addr, bytes, value),
-            Op::Copy { src, dst, bytes } => self.ex.copy(src, dst, bytes),
-            Op::Wait { .. } => Ok(()),
+            Op::Fill { addr, bytes, value } => {
+                self.ex.order();
+                self.ex.fill(addr, bytes, value)
+            }
+            Op::Copy { src, dst, bytes } => {
+                self.ex.order();
+                self.ex.copy(src, dst, bytes)
+            }
+            // (A passed wait: what follows comes after its producer's work.)
+            Op::Wait { .. } => {
+                self.ex.order();
+                Ok(())
+            }
+            Op::Barrier => {
+                self.ex.order();
+                Ok(())
+            }
             Op::Flip => {
                 self.flips += 1;
                 Ok(())
@@ -1191,6 +1232,14 @@ impl Run {
             }
             Op::End => self.ex.flush(),
         };
+        match kind {
+            0 => {
+                self.stats.t_upload += t0.elapsed();
+                self.stats.upload_ops += 1;
+            }
+            1 => {}
+            _ => self.stats.t_other += t0.elapsed(),
+        }
         if let Err(e) = r {
             self.stats.errors += 1;
             if self.stats.errors <= 8 {
@@ -1226,14 +1275,20 @@ impl Run {
             return Ok(());
         };
         let mut rec = d.rec;
+        let t0 = Instant::now();
         self.ex.place(d.w, &d.prog.plan, &mut rec)?;
+        let t1 = Instant::now();
+        self.stats.t_place += t1 - t0;
         if !d.prog.layout.handles.is_empty() {
             if let Err(e) = self.img.prepare(&mut self.ex, &d.prog.layout, &rec, d.prog.hash) {
                 self.stats.no_views += 1;
                 return Err(format!("program {:016x}: its images: {e}", d.prog.hash));
             }
         }
+        let t2 = Instant::now();
+        self.stats.t_views += t2 - t1;
         self.ex.dispatch(pipe, &rec, d.groups)?;
+        self.stats.t_record += t2.elapsed();
         self.stats.dispatches += 1;
         Ok(())
     }
@@ -1504,11 +1559,17 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
             s.no_views,
+            s.t_place.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
+            s.t_views.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
+            s.t_record.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
+            s.t_upload.as_secs_f64() * 1e6 / s.upload_ops.max(1) as f64,
+            s.upload_ops,
+            s.t_other.as_secs_f64() * 1e3,
             s.dispatches,
             s.no_pipe,
             s.pipes,
@@ -1526,6 +1587,7 @@ impl Run {
             x.flush_ns as f64 / 1e6,
             x.binds,
             x.bind_ns as f64 / 1e6,
+            x.wait_ns as f64 / 1e6,
             x.submits,
             x.upload_bytes >> 20,
             (self.ex.mirror.pages * self.ex.mirror.page) >> 20
@@ -1547,7 +1609,9 @@ fn run(rx: Receiver<Msg>) {
             return;
         }
     };
-    crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB)", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10);
+    let mut ex = ex;
+    ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
+    crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
     let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {

@@ -69,6 +69,8 @@ pub struct Stats {
     pub readback_bytes: u64,
     /// Time in `flush` (sparse binds and the submission), and the binds.
     pub flush_ns: u64,
+    /// Time waiting for the GPU (all work done: ring wraps, reads).
+    pub wait_ns: u64,
     pub binds: u64,
     pub bind_ns: u64,
 }
@@ -101,6 +103,9 @@ pub struct Exec {
     pub stats: Stats,
     /// The memory of its images (`make_image`).
     pub images: ImageArena,
+    /// A full barrier after every dispatch (else only where `order` asks
+    /// for one: the title's own synchronization points).
+    pub serial: bool,
 }
 
 impl Exec {
@@ -121,7 +126,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -216,9 +221,11 @@ impl Exec {
     fn reclaim(&mut self, all: bool) -> Result<(), String> {
         if all {
             if let Some(last) = self.in_flight.back() {
+                let t = Instant::now();
                 let sems = [self.timeline];
                 let vals = [last.value];
                 vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the executor's work")?;
+                self.stats.wait_ns += t.elapsed().as_nanos() as u64;
             }
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
@@ -389,9 +396,19 @@ impl Exec {
                 }
             }
         }
-        self.dirty = true;
+        // (Dispatches overlap as on the console unless the title orders them: `order`.)
+        if self.serial {
+            self.dirty = true;
+        }
         self.stats.dispatches += 1;
         Ok(())
+    }
+
+    /// The work recorded so far comes before what is recorded next (a full
+    /// memory barrier before the next command): the title's partial flushes,
+    /// cache operations, label writes and passed waits.
+    pub fn order(&mut self) {
+        self.dirty = true;
     }
 
     /// A CP write of dwords into the mirror.
@@ -465,6 +482,8 @@ impl Exec {
         for (k, chunk) in out.chunks_mut(CHUNK).enumerate() {
             let g = guest + (k * CHUNK) as u64;
             let at = self.staging_alloc(chunk.len() as u64)?;
+            // (After all the work recorded before it.)
+            self.dirty = true;
             let cb = self.cb()?;
             unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: g - self.mirror.base, dst_offset: at, size: chunk.len() as u64 }]) };
             self.dirty = true;

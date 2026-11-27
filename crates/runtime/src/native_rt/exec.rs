@@ -697,13 +697,16 @@ pub struct Front {
     /// A sync hold succeeded at the last flip: the next flip's hold compares.
     compare_next: bool,
     /// A hold's reply did not come in time: the executor is behind and its
-    /// state and this side's no longer match. The next flip's hold syncs,
-    /// waiting long enough for it to catch up, and nothing is compared
-    /// before that sync succeeds (one missed reply left every later check
-    /// comparing nothing, in 2-1's arrival).
+    /// state and this side's no longer match. Nothing is held until that
+    /// reply comes (`pending`), then a sync, and nothing is compared before
+    /// a sync succeeds. (A held flip waiting on a stuck executor froze the
+    /// game: in 2-1 its GPU ran at 100% for minutes at the first checked
+    /// frame.)
     resync: bool,
-    /// The immediate sync after a missed reply (once; then the regular ones).
+    /// The sync once the missed reply came.
     resync_now: bool,
+    /// The missed reply's receiver, while it has not come.
+    pending: Option<Receiver<CheckRep>>,
     /// This frame is the compared one (since a sync): every page it names
     /// is hashed at every submission, ranges up to `EXACT_CAP`.
     exact: bool,
@@ -768,7 +771,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1080,7 +1083,8 @@ impl Front {
             match self.tx.try_send(m) {
                 Ok(()) => return true,
                 Err(TrySendError::Full(back)) => {
-                    if t0.elapsed() > FORCE_AFTER {
+                    // (Behind after a missed reply: dropped at once, the title not slowed.)
+                    if t0.elapsed() > FORCE_AFTER || self.pending.is_some() {
                         self.stats.dropped += 1;
                         if self.stats.dropped == 1 {
                             crate::warn!("native exec: the executor is behind by 4096 submissions: a submission dropped (its results diverge from here)");
@@ -2096,7 +2100,15 @@ impl Front {
         if self.exact && hold_frame() && !continuous() {
             self.release_due = true;
         }
-        if self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now) {
+        if self.resync {
+            // (Behind after a missed reply: no hold until that reply comes, then a sync.)
+            let answered = !matches!(self.pending.as_ref().map(|r| r.try_recv()), Some(Err(TryRecvError::Empty)));
+            if answered && self.pending.take().is_some() {
+                self.resync_now = true;
+                crate::info!("native exec: the missed reply came at flip {}; this flip syncs", self.flips);
+            }
+        }
+        if self.pending.is_none() && (self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
@@ -2140,8 +2152,7 @@ impl Front {
         if !self.send(Msg::Check(Box::new(req))) {
             return;
         }
-        // (Behind after a missed reply: as long as it takes the executor to catch up.)
-        let wait = if self.resync { Duration::from_secs(120) } else { Duration::from_secs(25) };
+        let wait = Duration::from_secs(25);
         match rx.recv_timeout(wait) {
             Ok(rep) => {
                 if self.resync && !compare && rep.synced {
@@ -2181,9 +2192,9 @@ impl Front {
                 }
             }
             Err(_) => {
-                crate::warn!("native exec: {} {n} at flip {}: no reply from the executor within {} s; the next flip syncs", if compare { "check" } else { "sync" }, self.flips, wait.as_secs());
+                crate::warn!("native exec: {} {n} at flip {}: no reply from the executor within {} s; nothing held until it comes, then a sync", if compare { "check" } else { "sync" }, self.flips, wait.as_secs());
                 self.resync = true;
-                self.resync_now = true;
+                self.pending = Some(rx);
                 self.compare_next = false;
                 self.exact = false;
             }
@@ -2612,7 +2623,7 @@ impl Run {
             if e.contains("DEVICE_LOST") {
                 if self.lost.is_none() {
                     self.lost = Some(self.flips);
-                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report());
+                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base);
                 }
             } else if self.stats.errors <= 8 {
                 crate::error!("native exec: queue {q:#x}: {e}");

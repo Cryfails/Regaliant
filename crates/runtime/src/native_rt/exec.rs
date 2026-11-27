@@ -933,11 +933,20 @@ impl Front {
             self.note_taint(draw_prog, o);
         }
         let mut ups = Vec::new();
+        // (The draw's read-only inputs, the first time its program draws in the checked frame,
+        // for the check's report of them: `Rule::inputs`.)
+        let first_here = self.exact && !self.rule.inputs.contains_key(&draw_prog);
+        let mut ins: Vec<(u64, u64)> = Vec::new();
+        let mut ins_unreadable = 0u64;
         for s in &stages {
             let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
             for &(r, base, size) in &ranges {
                 let write = s.prog.plan.resources.get(r).is_some_and(|x| x.written);
                 self.take(base, size, write, s.prog.hash, &mut ups);
+                if first_here && !write && in_span(base, size) {
+                    ins.push((base, size.min(16 << 20)));
+                    ins_unreadable += self.last_unreadable;
+                }
                 if write && tainted && in_span(base, size) {
                     let r = page_span(base, size);
                     self.taint_range(*r.start(), *r.end() + 1, (false, draw_prog));
@@ -946,9 +955,18 @@ impl Front {
         }
         if let Some((a, n)) = plan.indices {
             self.take(a, n, false, 0, &mut ups);
+            if first_here && in_span(a, n) {
+                ins.push((a, n.min(16 << 20)));
+            }
         }
         for &(a, n) in &plan.reads {
             self.take(a, n.min(4 << 20), false, 0, &mut ups);
+            if first_here && in_span(a, n) {
+                ins.push((a, n.min(4 << 20)));
+            }
+        }
+        if first_here {
+            self.rule.inputs.insert(draw_prog, (ins, ins_unreadable));
         }
         self.upload(ups);
         if tainted {
@@ -1645,16 +1663,21 @@ impl Run {
             Some((s, st)) => Some((self.img.target_view(&mut self.ex, s).map_err(|e| format!("depth target: {e}"))?, *st)),
             None => None,
         };
+        if let Some((s, _)) = &p.depth {
+            self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
+        }
         let targets = ::native::exec::Targets { colors, depth, extent: p.extent };
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)?;
         let writer = prec.as_ref().map_or(d.vs.0.hash, |x| x.1);
         for s in p.colors.iter().flatten() {
-            self.img.written.insert(s.key, writer);
+            let k = self.img.resolved(&s.key);
+            self.img.written.insert(k, writer);
         }
         if let Some((s, _)) = &p.depth {
             if p.dynamic.z_write {
-                self.img.written.insert(s.key, writer);
+                let k = self.img.resolved(&s.key);
+                self.img.written.insert(k, writer);
             }
         }
         self.stats.draws += 1;
@@ -1809,11 +1832,25 @@ impl Run {
         // The top differing writers' read-only inputs (their first dispatch in the frame): the
         // mirror's against guest memory's (equal when the executor read what the translated
         // renderer read, as far as nothing wrote them later in the frame).
+        // (And the writers of the images that differ most: a draw's inputs by its pixel stage's
+        // program, or its vertex stage's when it has none.)
+        let (img_rep, img_writers) = if comparing {
+            let (r, w) = self.img.compare_written(&mut self.ex, &c.tainted_bases);
+            (Some(r), w)
+        } else {
+            (None, Vec::new())
+        };
         let mut inputs_rep: Vec<String> = Vec::new();
         if comparing {
             let mut top: Vec<(u64, u64)> = by_writer.iter().map(|(h, v)| (*h, v.0)).filter(|(h, _)| *h != 0).collect();
             top.sort_by(|a, b| b.1.cmp(&a.1));
-            for (h, _) in top.into_iter().take(6) {
+            let mut hs: Vec<u64> = top.into_iter().take(6).map(|(h, _)| h).collect();
+            for h in img_writers {
+                if !hs.contains(&h) {
+                    hs.push(h);
+                }
+            }
+            for h in hs {
                 let Some((ranges, unr)) = c.inputs.get(&h) else {
                     inputs_rep.push(format!("{:08x}: no inputs kept", h >> 32));
                     continue;
@@ -1851,7 +1888,6 @@ impl Run {
                 inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords){first}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
             }
         }
-        let img_rep = if comparing { Some(self.img.compare_written(&mut self.ex, &c.tainted_bases)) } else { None };
         let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;
         // Every own page synced from guest memory, and every label the executor's CP writes.
         let mut synced = 0u64;

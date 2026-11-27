@@ -205,6 +205,30 @@ impl Exec {
         Ok(())
     }
 
+    /// Level 0 of `src` into level 0 of `dst` (the same size), `layers`
+    /// layers of `texel` bytes a texel, each through its own aspect by way of
+    /// the staging buffer: a colour image's texels into a depth image's depth
+    /// plane (no image copy joins a colour and a depth format).
+    pub fn copy_through(&mut self, src: &NImage, dst: &NImage, layers: u32, texel: u32) -> Result<(), String> {
+        let len = Self::level_bytes(src, 0, layers, texel);
+        if len > super::STAGING_BYTES {
+            return Err(format!("a copy of {len} bytes"));
+        }
+        let at = self.staging_alloc(len)?;
+        self.dirty = true;
+        let cb = self.cb()?;
+        let a = [Self::level_region(src, 0, 0, layers, at)];
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, self.staging.buffer, &a) };
+        // (The full barrier the next command buffer use records orders the two copies.)
+        self.dirty = true;
+        let cb = self.cb()?;
+        let b = [Self::level_region(dst, 0, 0, layers, at)];
+        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
+        self.dirty = true;
+        self.stats.copies += 1;
+        Ok(())
+    }
+
     /// The bytes of a level of `img` once the work recorded so far is done.
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
         if len > super::STAGING_BYTES {

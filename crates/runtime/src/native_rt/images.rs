@@ -41,6 +41,11 @@ pub struct IStats {
     pub dummies: u64,
     /// Sampled views made again over a depth surface made after them.
     pub depth_remakes: u64,
+    /// Images replaced by a larger one of the same memory (more layers or
+    /// levels than the title had shown when they were made).
+    pub superseded: u64,
+    /// Depth targets fed from a colour view's stores (`feed_depth`).
+    pub feeds: u64,
 }
 
 #[derive(Default)]
@@ -62,6 +67,51 @@ pub struct Reg {
     /// Why views could not be made, counted.
     pub why: BTreeMap<String, u64>,
     pub stats: IStats,
+    /// Images whose differing texels were written to the run's folder.
+    dumped: HashSet<ImageKey>,
+    /// The images at each base (one a class of format: `same_class`).
+    at_base: HashMap<u64, Vec<ImageKey>>,
+    /// The image each key the title gave resolved to (`resolve`).
+    alias: HashMap<ImageKey, ImageKey>,
+    /// Images a larger one replaced, kept until the end (views of them may
+    /// be in flight).
+    retired: Vec<Img>,
+    /// A count of storage bindings, the last that bound each image, and the
+    /// binding each depth image was last fed from (`feed_depth`).
+    stores: u64,
+    write_gen: HashMap<ImageKey, u64>,
+    fed: HashMap<ImageKey, u64>,
+}
+
+/// Formats one executor image of a memory serves: one depth format; colour
+/// of one texel size, block-compressed of one class or not compressed.
+fn same_class(a: vk::Format, b: vk::Format) -> bool {
+    use crate::gpu::images::is_depth;
+    if is_depth(a) || is_depth(b) {
+        return a == b;
+    }
+    let bc = |f: vk::Format| {
+        let r = f.as_raw();
+        (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&r).then(|| (r - vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()) / 2)
+    };
+    match (bc(a), bc(b)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => texel_size(a) != 0 && texel_size(a) == texel_size(b),
+        _ => false,
+    }
+}
+
+/// The programs whose images each use logs (`DS_NATIVE_EXEC_TRACE=<hash>,...`).
+pub fn traced(h: u64) -> bool {
+    static T: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE").unwrap_or_default().split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()).contains(&h)
+}
+
+/// A check writes each differing image's first level, native and
+/// translated, to the run's folder once (`DS_NATIVE_EXEC_DUMP_IMAGES=1`).
+fn dump_images() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_IMAGES").ok().as_deref() == Some("1"))
 }
 
 /// The format of `class` a view of `f` takes (the shader's image variable
@@ -133,6 +183,16 @@ fn texel_size(f: vk::Format) -> u32 {
     crate::gpu::images::texel_bytes(f)
 }
 
+/// The bytes a texel of `f` takes in a level read or written whole: a
+/// depth format's depth aspect, as main's readback gives it.
+fn unit_of(f: vk::Format) -> u32 {
+    match f {
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => 2,
+        f if crate::gpu::images::is_depth(f) => 4,
+        f => texel_size(f),
+    }
+}
+
 impl Reg {
     /// The indices the title side's registry gave since the last call.
     pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
@@ -152,17 +212,137 @@ impl Reg {
     fn image_for(&mut self, ex: &mut Exec, raw: &[u32; 8]) -> Result<ImageKey, String> {
         let t = Tsharp::decode(raw);
         let key = Images::key_of(&t).ok_or_else(|| format!("T# format {} unsupported", t.format))?;
-        if self.images.contains_key(&key) {
-            return Ok(key);
+        self.resolve(ex, &key)
+    }
+
+    /// The image of a key's memory: one image a class of format at a base
+    /// (`covering`), made when there is none. The title gives one memory
+    /// several keys (a layered surface's slices give a key each: the shadow
+    /// atlas's draws gave five, each its own image, which their readers
+    /// never saw).
+    fn resolve(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        if let Some(k) = self.alias.get(key) {
+            if self.images.contains_key(k) {
+                return Ok(*k);
+            }
         }
-        let d = ImageDesc { format: key.format, width: key.width, height: key.height, layers: key.layers, levels: key.levels, ty3d: key.ty3d, cube: key.cube };
+        let k = match self.covering(key) {
+            Some(k) => k,
+            None => self.new_image(ex, key)?,
+        };
+        self.alias.insert(*key, k);
+        Ok(k)
+    }
+
+    /// A depth target over memory a dispatch stored through a colour view of
+    /// the same base and size since the target was last fed (the title
+    /// builds its half-resolution depth with a compute shader, R32 float
+    /// storage, then depth-tests particles against it as a D32 surface):
+    /// the view's texels copied into the depth plane first, once a binding,
+    /// as main's `depth_copies` does (images here do not share memory).
+    pub fn feed_depth(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<(), String> {
+        let k = self.resolved(key);
+        let (feed, texel) = match k.format {
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (vk::Format::R32_SFLOAT, 4),
+            vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => (vk::Format::R16_UNORM, 2),
+            _ => return Ok(()),
+        };
+        if k.ty3d || !self.images.contains_key(&k) {
+            return Ok(());
+        }
+        let fed = self.fed.get(&k).copied().unwrap_or(0);
+        let wg = &self.write_gen;
+        let src = self.at_base.get(&k.base).and_then(|v| v.iter().filter(|o| !o.ty3d && o.width == k.width && o.height == k.height && same_class(o.format, feed) && wg.get(o).is_some_and(|&g| g > fed)).max_by_key(|o| wg[o]).copied());
+        let Some(src) = src else { return Ok(()) };
+        let g = self.write_gen[&src];
+        let layers = k.layers.min(src.layers).max(1);
+        let (s, d) = (&self.images[&src].n, &self.images[&k].n);
+        ex.copy_through(s, d, layers, texel)?;
+        self.fed.insert(k, g);
+        self.stats.feeds += 1;
+        Ok(())
+    }
+
+    /// The image `key` resolved to (itself when it never did).
+    pub fn resolved(&self, key: &ImageKey) -> ImageKey {
+        self.alias.get(key).copied().unwrap_or(*key)
+    }
+
+    /// The largest image at the key's base that holds it: the same size and
+    /// kind, a class of format `same_class`, enough layers and levels.
+    fn covering(&self, key: &ImageKey) -> Option<ImageKey> {
+        self.at_base.get(&key.base)?.iter().filter(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && (if key.ty3d { k.layers == key.layers } else { k.layers >= key.layers }) && k.levels >= key.levels && (!key.cube || k.cube) && same_class(k.format, key.format)).max_by_key(|k| (k.layers, k.levels)).copied()
+    }
+
+    /// A new image for `key`'s memory, as large as the title has shown that
+    /// memory (main's cache's images of it, else the registered T#s of it):
+    /// later keys of other slices or levels then find it. Images of the
+    /// memory it replaces are retired, and the views, attachments and keys
+    /// of the base are made again over the images now there.
+    fn new_image(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        let (mut layers, mut levels) = (key.layers.max(1), key.levels.max(1));
+        if !key.ty3d {
+            let fits = |k: &ImageKey| k.width == key.width && k.height == key.height && !k.ty3d && same_class(k.format, key.format);
+            let main: Vec<ImageKey> = crate::gpu::images::with(|im| im.keys_at(key.base));
+            let mut from_main = false;
+            for k in main.iter().filter(|k| fits(k)) {
+                layers = layers.max(k.layers);
+                levels = levels.max(k.levels);
+                from_main = true;
+            }
+            if !from_main {
+                for (raw, _) in self.sampled.values().chain(self.storage.values()) {
+                    let t = Tsharp::decode(raw);
+                    if t.base == key.base {
+                        if let Some(k) = Images::key_of(&t) {
+                            if fits(&k) {
+                                layers = layers.max(k.layers);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cube = key.cube || (!key.ty3d && key.width == key.height && layers >= 6);
+        let grown = ImageKey { layers, levels, cube, ..*key };
+        let d = ImageDesc { format: grown.format, width: grown.width, height: grown.height, layers, levels, ty3d: grown.ty3d, cube };
         let n = ex.make_image(&d)?;
         self.stats.images += 1;
-        self.images.insert(key, Img { n, synced: false });
-        if first_fills() && self.sync_one(ex, &key).is_ok() {
+        let base = key.base;
+        let others = self.at_base.get(&base).cloned().unwrap_or_default();
+        if !others.is_empty() {
+            for o in others.iter().filter(|o| o.width == grown.width && o.height == grown.height && o.ty3d == grown.ty3d && same_class(o.format, grown.format) && o.layers <= grown.layers && o.levels <= grown.levels) {
+                if let Some(img) = self.images.remove(o) {
+                    self.retired.push(img);
+                    self.stats.superseded += 1;
+                }
+            }
+            let images = &self.images;
+            self.at_base.get_mut(&base).unwrap().retain(|o| images.contains_key(o));
+        }
+        if !others.is_empty() || crate::gpu::images::is_depth(grown.format) {
+            // (Views of this memory made before it are made again: they read the image now here.)
+            let (sampled, storage) = (&self.sampled, &self.storage);
+            let at = |i: u32, st: u32| -> bool {
+                let raw = match st {
+                    0 => sampled.get(&i),
+                    1 => storage.get(&i),
+                    _ => None,
+                };
+                raw.is_some_and(|(r, _)| Tsharp::decode(r).base == base)
+            };
+            let before = self.made.len();
+            self.made.retain(|&(i, st), _| !at(i, st));
+            self.stats.depth_remakes += (before - self.made.len()) as u64;
+            self.att.retain(|(k, ..), _| k.base != base);
+            self.alias.retain(|_, v| v.base != base);
+        }
+        self.images.insert(grown, Img { n, synced: false });
+        self.at_base.entry(base).or_default().push(grown);
+        if first_fills() && self.sync_one(ex, &grown).is_ok() {
             self.stats.first_syncs += 1;
         }
-        Ok(key)
+        Ok(grown)
     }
 
     /// A 1x1 image of zeros and its view, for a handle whose view the image
@@ -201,13 +381,18 @@ impl Reg {
             return Err("multisampled".into());
         }
         let t = Tsharp::decode(&raw);
+        let tformat = Images::key_of(&t).map(|k| k.format).ok_or_else(|| format!("T# format {} unsupported", t.format))?;
         let key = self.image_for(ex, &raw)?;
         // (A texture over a depth surface the executor draws: its depth aspect, as main samples
         // rendered depth; the image of the T#'s own format would never see those draws.)
-        let depth_key = if storage { None } else { self.images.keys().find(|k| k.base == key.base && crate::gpu::images::is_depth(k.format) && k.width == key.width && k.height == key.height).copied() };
+        let depth_key = if storage {
+            None
+        } else {
+            self.at_base.get(&key.base).and_then(|v| v.iter().filter(|k| crate::gpu::images::is_depth(k.format) && k.width == key.width && k.height == key.height).max_by_key(|k| k.layers).copied())
+        };
         let key = depth_key.unwrap_or(key);
         let img_storage = self.images[&key].n.storage;
-        let fmt0 = if storage { storage_format(key.format) } else { key.format };
+        let fmt0 = if storage { storage_format(tformat) } else { tformat };
         let fmt = if depth_key.is_some() { key.format } else { class_format(fmt0, view.class) };
         // The view type the shader's variable has, with the T#'s layers.
         let (vt, base_layer, layers) = match view.dim {
@@ -314,7 +499,10 @@ impl Reg {
                     self.ensure_view(ex, i, true)?;
                     if let Some((raw, _)) = self.storage.get(&i) {
                         if let Some(key) = Images::key_of(&Tsharp::decode(raw)) {
-                            self.written.insert(key, writer);
+                            let k = self.resolved(&key);
+                            self.written.insert(k, writer);
+                            self.stores += 1;
+                            self.write_gen.insert(k, self.stores);
                         }
                     }
                 }
@@ -329,6 +517,33 @@ impl Reg {
                 }
             }
         }
+        if traced(writer) {
+            let mut v: Vec<String> = Vec::new();
+            for h in &layout.handles {
+                let at = h.at as usize;
+                let get = |k: usize| rec.get(at + k).copied().unwrap_or(0);
+                let (indices, storage): (Vec<u32>, bool) = match h.kind {
+                    HandleKind::Sampled { .. } => (vec![get(0)], false),
+                    HandleKind::Sampled3dOr2d { .. } => (vec![get(0), get(1)], false),
+                    HandleKind::Storage { .. } | HandleKind::StorageMips { .. } => (vec![get(0)], true),
+                    HandleKind::Table { .. } => ((0..IMAGE_TABLE_LEN as usize).map(get).collect(), false),
+                    HandleKind::Sampler => continue,
+                };
+                for i in indices.into_iter().filter(|&i| i != 0) {
+                    let raw = if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.map(|(r, _)| *r);
+                    let what = match raw.map(|r| Images::key_of(&Tsharp::decode(&r))) {
+                        Some(Some(k)) => {
+                            let held: Vec<String> = self.images.keys().filter(|o| o.base == k.base).map(|o| format!("{:?} {}x{}x{}", o.format, o.width, o.height, o.layers)).collect();
+                            format!("{:#x} {}x{}x{} {:?} ({} levels; the executor holds at that base: {})", k.base, k.width, k.height, k.layers, k.format, k.levels, held.join(", "))
+                        }
+                        Some(None) => "no key".to_string(),
+                        None => "not registered".to_string(),
+                    };
+                    v.push(format!("{} {i} at {}: {what}", if storage { "storage" } else { "sampled" }, h.at));
+                }
+            }
+            crate::info!("native exec: trace {writer:016x}: {}", v.join("; "));
+        }
         Ok(())
     }
 
@@ -338,39 +553,50 @@ impl Reg {
     pub fn sync_one(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<u64, String> {
         let Some(img) = self.images.get_mut(key) else { return Err("no such image".into()) };
         let count = if key.ty3d { 1 } else { key.layers.max(1) };
+        // (Depth formats: the depth aspect's bytes, as main's readback gives them.)
+        let unit = unit_of(key.format);
         let mut bytes = 0u64;
         for level in 0..key.levels.max(1) {
-            let r = crate::gpu::images::with(|im| im.read_level_for(key, level, 0, count));
-            let (data, main_key) = match r {
-                Ok(x) => x,
-                Err(e) => {
+            // (In pieces of layers of at most 64 MiB: the shadow atlas's 80 layers take 320,
+            // past the staging buffer.)
+            let per = Exec::level_bytes(&img.n, level, 1, unit).max(1);
+            let step = if key.ty3d { 1 } else { ((64u64 << 20) / per).clamp(1, count as u64) as u32 };
+            let mut layer = 0;
+            while layer < count {
+                let n = step.min(count - layer);
+                let r = crate::gpu::images::with(|im| im.read_level_for(key, level, layer, n));
+                let (data, main_key) = match r {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.stats.sync_failed += 1;
+                        *self.why.entry(format!("fill: {}", e.chars().take(40).collect::<String>())).or_insert(0) += 1;
+                        if self.stats.sync_failed <= 12 {
+                            crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels{}{}) not filled from main's cache: {e}; main has at that address: {}", key.base, key.width, key.height, key.layers, key.format, key.levels, if key.ty3d { ", 3D" } else { "" }, if key.cube { ", cube" } else { "" }, crate::gpu::images::with(|im| im.at_base_report(key.base)));
+                        }
+                        return Err(e);
+                    }
+                };
+                let same_layout = main_key.width == key.width && main_key.height == key.height && main_key.ty3d == key.ty3d && (key.ty3d || main_key.layers >= layer + n) && {
+                    let a = texel_size(main_key.format);
+                    let b = texel_size(key.format);
+                    a == b || (crate::gpu::images::is_depth(main_key.format) && (b == 4 || (b == 1 && key.format == vk::Format::R8_UINT) || crate::gpu::images::is_depth(key.format)))
+                };
+                let want = Exec::level_bytes(&img.n, level, n, unit);
+                if !same_layout || data.len() as u64 != want {
+                    self.stats.sync_failed += 1;
+                    *self.why.entry(format!("fill: main's image differs ({:?} {}x{}x{} for {:?} {}x{}x{})", main_key.format, main_key.width, main_key.height, main_key.layers, key.format, key.width, key.height, key.layers)).or_insert(0) += 1;
+                    return Err(format!("main holds {:?} as {main_key:?} ({} bytes for {want})", key, data.len()));
+                }
+                if let Err(e) = ex.upload_level(&img.n, level, layer, n, &data) {
                     self.stats.sync_failed += 1;
                     *self.why.entry(format!("fill: {}", e.chars().take(40).collect::<String>())).or_insert(0) += 1;
-                    if self.stats.sync_failed <= 12 {
-                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels{}{}) not filled from main's cache: {e}; main has at that address: {}", key.base, key.width, key.height, key.layers, key.format, key.levels, if key.ty3d { ", 3D" } else { "" }, if key.cube { ", cube" } else { "" }, crate::gpu::images::with(|im| im.at_base_report(key.base)));
-                    }
                     return Err(e);
                 }
-            };
-            let same_layout = main_key.width == key.width && main_key.height == key.height && main_key.ty3d == key.ty3d && (key.ty3d || main_key.layers >= count) && {
-                let a = texel_size(main_key.format);
-                let b = texel_size(key.format);
-                a == b || (crate::gpu::images::is_depth(main_key.format) && (b == 4 || (b == 1 && key.format == vk::Format::R8_UINT) || crate::gpu::images::is_depth(key.format)))
-            };
-            // (Depth formats: the depth aspect's bytes, as main's readback gives them.)
-            let unit = match key.format {
-                vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => 2,
-                f if crate::gpu::images::is_depth(f) => 4,
-                f => texel_size(f),
-            };
-            let want = Exec::level_bytes(&img.n, level, count, unit);
-            if !same_layout || data.len() as u64 != want {
-                self.stats.sync_failed += 1;
-                *self.why.entry(format!("fill: main's image differs ({:?} {}x{}x{} for {:?} {}x{}x{})", main_key.format, main_key.width, main_key.height, main_key.layers, key.format, key.width, key.height, key.layers)).or_insert(0) += 1;
-                return Err(format!("main holds {:?} as {main_key:?} ({} bytes for {want})", key, data.len()));
+                // (Each piece staged before the next.)
+                let _ = ex.wait_idle();
+                bytes += data.len() as u64;
+                layer += n;
             }
-            ex.upload_level(&img.n, level, 0, count, &data)?;
-            bytes += data.len() as u64;
         }
         img.synced = true;
         Ok(bytes)
@@ -392,18 +618,36 @@ impl Reg {
             let _ = ex.wait_idle();
         }
         self.written.clear();
+        // (Every image as main has it: none is newer than another.)
+        self.write_gen.clear();
+        self.fed.clear();
         (n, bytes, failed)
     }
 
     /// The images the executor's dispatches wrote since the last sync, each
     /// level against main's (the frame just checked): a report line.
-    pub fn compare_written(&mut self, ex: &mut Exec, tainted: &HashSet<u64>) -> String {
+    pub fn compare_written(&mut self, ex: &mut Exec, tainted: &HashSet<u64>) -> (String, Vec<u64>) {
         let (mut equal, mut differ, mut tainted_n, mut failed) = (0u64, 0u64, 0u64, 0u64);
         let mut by_writer: HashMap<u64, (u64, u64, u64, String)> = HashMap::new();
+        let mut lines: Vec<String> = Vec::new();
         let written: Vec<(ImageKey, u64)> = self.written.iter().map(|(k, w)| (*k, *w)).collect();
         for (key, writer) in written {
             if tainted.contains(&key.base) {
                 tainted_n += 1;
+                lines.push(format!("{:#x} {}x{}x{} {:?} by {writer:016x}: tainted", key.base, key.width, key.height, key.layers, key.format));
+                if dump_images() && self.dumped.insert(key) {
+                    if let (Some(img), Some(dir)) = (self.images.get(&key), crate::run_dir()) {
+                        let count = if key.ty3d { 1 } else { key.layers.max(1) };
+                        let len = Exec::level_bytes(&img.n, 0, count, unit_of(key.format));
+                        if let (Ok(mine), Ok((theirs, _))) = (ex.read_level(&img.n, 0, 0, count, len), crate::gpu::images::with(|im| im.read_level_for(&key, 0, 0, count))) {
+                            let dir = dir.join("images");
+                            let _ = std::fs::create_dir_all(&dir);
+                            let name = format!("{:x}-{:?}-{}x{}x{}-tainted", key.base, key.format, key.width, key.height, count);
+                            let _ = std::fs::write(dir.join(format!("{name}-native.bin")), &mine);
+                            let _ = std::fs::write(dir.join(format!("{name}-translated.bin")), &theirs);
+                        }
+                    }
+                }
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };
@@ -413,26 +657,52 @@ impl Reg {
             let mut first = String::new();
             let mut ok = true;
             for level in 0..key.levels.max(1) {
-                let len = Exec::level_bytes(&img.n, level, count, texel_size(key.format));
-                let mine = match ex.read_level(&img.n, level, 0, count, len) {
-                    Ok(m) => m,
-                    Err(_) => {
+                // (Read in pieces of layers of at most 64 MiB: the shadow atlas's 80 layers
+                // take 320.)
+                let unit = unit_of(key.format);
+                let per = Exec::level_bytes(&img.n, level, 1, unit).max(1);
+                let step = if key.ty3d { 1 } else { ((64u64 << 20) / per).clamp(1, count as u64) as u32 };
+                let (mut mine, mut theirs) = (Vec::new(), Vec::new());
+                let mut layer = 0;
+                while layer < count {
+                    let n = step.min(count - layer);
+                    let len = Exec::level_bytes(&img.n, level, n, unit);
+                    let Ok(a) = ex.read_level(&img.n, level, layer, n, len) else {
                         ok = false;
                         break;
+                    };
+                    match crate::gpu::images::with(|im| im.read_level_for(&key, level, layer, n)) {
+                        Ok((b, _)) if b.len() == a.len() => {
+                            mine.extend_from_slice(&a);
+                            theirs.extend_from_slice(&b);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
                     }
-                };
-                let theirs = match crate::gpu::images::with(|im| im.read_level_for(&key, level, 0, count)) {
-                    Ok((d, _)) if d.len() == mine.len() => d,
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                };
+                    layer += n;
+                }
+                if !ok {
+                    break;
+                }
                 if mine != theirs {
                     same = false;
                     let d = ::native::check::compare(&mine, &theirs);
                     dw += d.dwords as u64;
                     close += d.float_close as u64;
+                    if level == 0 {
+                        lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: {} of {} dwords", key.base, key.width, key.height, key.layers, key.format, key.levels, d.dwords, mine.len() / 4));
+                        if dump_images() && self.dumped.insert(key) {
+                            if let Some(dir) = crate::run_dir() {
+                                let dir = dir.join("images");
+                                let _ = std::fs::create_dir_all(&dir);
+                                let name = format!("{:x}-{:?}-{}x{}x{}", key.base, key.format, key.width, key.height, count);
+                                let _ = std::fs::write(dir.join(format!("{name}-native.bin")), &mine);
+                                let _ = std::fs::write(dir.join(format!("{name}-translated.bin")), &theirs);
+                            }
+                        }
+                    }
                     if first.is_empty() {
                         if let Some(i) = mine.chunks_exact(4).zip(theirs.chunks_exact(4)).position(|(a, b)| a != b) {
                             let rd = |b: &[u8]| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
@@ -447,6 +717,7 @@ impl Reg {
             }
             if same {
                 equal += 1;
+                lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: equal", key.base, key.width, key.height, key.layers, key.format, key.levels));
             } else {
                 differ += 1;
                 let e = by_writer.entry(writer).or_insert((0, 0, 0, String::new()));
@@ -461,9 +732,16 @@ impl Reg {
         let mut v: Vec<(u64, (u64, u64, u64, String))> = by_writer.into_iter().collect();
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         let top: Vec<String> = v.iter().take(6).map(|(h, (n, d, c, ex))| format!("{h:016x} {n} images, {d} dwords, {c} within float tolerance ({ex})")).collect();
-        format!(
-            "images its dispatches wrote: {equal} equal, {differ} differ, {tainted_n} written by left-out work too, {failed} not compared{}",
-            if top.is_empty() { String::new() } else { format!("; differing by last writer: {}", top.join("; ")) }
+        if !lines.is_empty() {
+            crate::info!("native exec: images written in the checked frame (level 0 where they differ): {}", lines.join("; "));
+        }
+        let writers: Vec<u64> = v.iter().map(|(h, _)| *h).take(8).collect();
+        (
+            format!(
+                "images its dispatches wrote: {equal} equal, {differ} differ, {tainted_n} written by left-out work too, {failed} not compared{}",
+                if top.is_empty() { String::new() } else { format!("; differing by last writer: {}", top.join("; ")) }
+            ),
+            writers,
         )
     }
 
@@ -472,34 +750,7 @@ impl Reg {
     /// texture's key of the same memory), else a new one filled from main's
     /// cache.
     fn target_image(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
-        if self.images.contains_key(key) {
-            return Ok(*key);
-        }
-        let tb = texel_size(key.format);
-        let depth = crate::gpu::images::is_depth(key.format);
-        if !depth {
-            if let Some(k) = self.images.keys().find(|k| k.base == key.base && k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && texel_size(k.format) == tb && !crate::gpu::images::is_depth(k.format)) {
-                return Ok(*k);
-            }
-        }
-        let d = ImageDesc { format: key.format, width: key.width, height: key.height, layers: key.layers, levels: key.levels, ty3d: key.ty3d, cube: false };
-        let n = ex.make_image(&d)?;
-        self.stats.images += 1;
-        self.images.insert(*key, Img { n, synced: false });
-        if depth {
-            // (Textures over this surface made before it are made again: their views read it now.)
-            let base = key.base;
-            let stale: Vec<u32> = self.sampled.iter().filter(|(_, (raw, _))| Tsharp::decode(raw).base == base).map(|(i, _)| *i).collect();
-            for i in stale {
-                if self.made.remove(&(i, 0)).is_some() {
-                    self.stats.depth_remakes += 1;
-                }
-            }
-        }
-        if first_fills() && self.sync_one(ex, key).is_ok() {
-            self.stats.first_syncs += 1;
-        }
-        Ok(*key)
+        self.resolve(ex, key)
     }
 
     /// The attachment view a draw's target needs.
@@ -521,9 +772,12 @@ impl Reg {
         let s = self.stats;
         let why: Vec<String> = self.why.iter().map(|(k, v)| format!("{k} {v}")).collect();
         format!(
-            "{} images ({} MiB), {} views, {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
+            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views, {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
             s.images,
             ex_bytes(self) >> 20,
+            s.superseded,
+            s.depth_remakes,
+            s.feeds,
             s.views,
             s.samplers,
             s.dummies,

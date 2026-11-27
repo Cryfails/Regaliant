@@ -6754,6 +6754,12 @@ impl Images {
         Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
     }
 
+    /// The keys of the images cached at `base` (the native executor sizes
+    /// its image of that memory by them).
+    pub fn keys_at(&self, base: u64) -> Vec<ImageKey> {
+        self.by_base.get(&base).cloned().unwrap_or_default()
+    }
+
     /// Every image at `base` (diagnosis of the image a display buffer
     /// presents): format, size, layers, GPU-written, frame of last use.
     pub fn at_base_report(&self, base: u64) -> String {

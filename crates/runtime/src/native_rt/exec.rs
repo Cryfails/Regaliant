@@ -269,6 +269,13 @@ fn watch_at() -> Option<u64> {
 }
 static WATCH_FROM: OnceLock<u64> = OnceLock::new();
 
+/// `DS_NATIVE_EXEC_SKIP=<hash>+<hash>`: programs prepared but not dispatched
+/// (`Run::dispatch`; diagnosis).
+fn skipped_prog(h: u64) -> bool {
+    static S: OnceLock<Vec<u64>> = OnceLock::new();
+    S.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SKIP").unwrap_or_default().split(['+', ',']).filter_map(|x| u64::from_str_radix(x.trim(), 16).ok()).collect()).contains(&h)
+}
+
 /// `DS_NATIVE_EXEC_PROBE=<hash>:<pc>:<register>[:s]` (hex hash and pc): the
 /// probe given to that program's translation (`Run::dispatch`).
 fn probe_spec() -> Option<(u64, u32, u32)> {
@@ -3050,6 +3057,15 @@ impl Run {
                     return Ok(());
                 }
             }
+        }
+        // (`DS_NATIVE_EXEC_SKIP=<hash>+<hash>`: those programs prepared and traced but not
+        // dispatched, their storage images read after as if they had run: what the dispatch
+        // itself changes told from what changes around it.)
+        if skipped_prog(d.prog.hash) {
+            if !d.prog.layout.handles.is_empty() {
+                self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+            }
+            return Ok(());
         }
         self.ex.when = d.cond;
         self.ex.rec_loads[0] = d.own_loads.clone();

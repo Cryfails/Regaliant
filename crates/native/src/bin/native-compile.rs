@@ -42,7 +42,7 @@ fn main() {
             "--write" => write = args.next().map(std::path::PathBuf::from),
             "--only" => only = args.next(),
             // (Read below, with its hash.)
-            "--inspect" => {
+            "--inspect" | "--probe" => {
                 args.next();
             }
             _ => root = Some(std::path::PathBuf::from(a)),
@@ -63,13 +63,23 @@ fn main() {
                 if program_hash(&o, p) != h {
                     continue;
                 }
-                let pp = match native::compile::prepare(p) {
+                let mut pp = match native::compile::prepare(p) {
                     Ok(x) => x,
                     Err(e) => {
                         println!("prepare: {e}");
                         return;
                     }
                 };
+                // (`--probe <pc>:<register>[:s]`: the translator's probe, as the executor's
+                // `DS_NATIVE_EXEC_PROBE` gives it.)
+                if let Some(pr) = std::env::args().skip_while(|a| a != "--probe").nth(1) {
+                    let f: Vec<&str> = pr.split(':').collect();
+                    if let (Some(pc), Some(reg)) = (f.first().and_then(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok()), f.get(1).and_then(|x| x.parse::<u32>().ok())) {
+                        let reg = if f.get(2) == Some(&"s") { reg | rdna::translate::PROBE_SGPR } else { reg };
+                        pp.spec.probe = Some((pc, reg));
+                        println!("probe: {pc:#x} register {reg:#x}");
+                    }
+                }
                 println!("{} ({}): {} instructions, wave64 {}, user {}, local {:?}, rsrc2 {:#x}", b.path, o.kind().name(), pp.insts.len(), pp.spec.wave64, pp.spec.user_sgprs, pp.spec.cs_local_size, pp.spec.cs_rsrc2);
                 println!("resources: {:?}", pp.plan.resources.iter().map(|r| (r.kind, r.written, r.atomic)).collect::<Vec<_>>());
                 println!("loads: {:?}", pp.plan.loads);
@@ -79,6 +89,13 @@ fn main() {
                         println!("translated: {} words, lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, masked skips {}, handles {}", out.spirv.len(), out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.masked_skips, lay.handles.len());
                         for w in &out.warnings {
                             println!("warning: {w}");
+                        }
+                        // (The module's words to local-data/native/<hash>.spv, for `rdnadis --spvdis`;
+                        // the game's data stays in local-data.)
+                        let path = cwd.join("local-data").join("native").join(format!("{h:016x}.spv"));
+                        let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        if std::fs::write(&path, bytes).is_ok() {
+                            println!("module: {}", path.display());
                         }
                     }
                     Err(e) => println!("translate: {e}"),

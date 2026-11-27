@@ -337,6 +337,13 @@ struct CheckRep {
 
 enum Msg {
     Sub(Sub),
+    /// The held frame's submissions, taken whole before any of it runs: a
+    /// wait in one on a label a later one writes is then known as the GPU's
+    /// (taken one by one, the first ran before the rest arrived and such a
+    /// wait passed on guest memory, main's later value: a compute program
+    /// wrote a view's constants for the next pass before the shadow
+    /// casters of the first cascade read them).
+    Frame(Vec<Sub>),
     Check(Box<CheckReq>),
 }
 
@@ -613,8 +620,14 @@ impl Front {
                 first.ops.insert(0, Op::Views(views, samplers));
             }
         }
-        for sub in held {
-            self.send_sub(sub);
+        let bytes: u64 = held.iter().map(|s| s.upload_bytes).sum();
+        let t0 = Instant::now();
+        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < FORCE_AFTER {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        QUEUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if !self.send(Msg::Frame(held)) {
+            QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
@@ -1189,7 +1202,9 @@ impl Front {
             // (Who wrote B's page in the frame so far: the walk's write log, 0 for the CP.)
             let bp = (b + 0xc0) >> 12;
             let bw: Vec<String> = self.rule.log.iter().enumerate().filter(|(_, (f, e, _))| *f <= bp && bp < *e).map(|(i, (_, _, w))| format!("#{i} {w:016x}")).collect();
-            crate::info!("native exec: trace depth: B's page {:#x}: own {}, its writers in the frame's log ({} entries): {}", bp << 12, self.rule.own.contains(bp), self.rule.log.len(), bw.join(", "));
+            let ol = self.own_loads(s.w, &s.user, s.code);
+            let all = s.w.load_sources(&s.user, s.code, &mut super::shadow::Guest);
+            crate::info!("native exec: trace depth: B's page {:#x}: own {}, its writers in the frame's log ({} entries): {}; the vertex stage's loads {:x?}, from the mirror {:x?}", bp << 12, self.rule.own.contains(bp), self.rule.log.len(), bw.join(", "), all, ol);
             crate::info!(
                 "native exec: trace depth: vs {:016x} user {:?}; table {t:#x}: [{}]; at +0x10 {p:#x}: its V# at +0x10 [{}]; A {a:#x}: V# at +0x10 [{}], +0x40 [{}]; B {b:#x}: +0xc0 [{}]; the record's buffer ranges: {}",
                 s.prog.hash,
@@ -2388,6 +2403,11 @@ fn run(rx: Receiver<Msg>) {
         loop {
             match rx.try_recv() {
                 Ok(Msg::Sub(s)) => r.take(s),
+                Ok(Msg::Frame(v)) => {
+                    for s in v {
+                        r.take(s);
+                    }
+                }
                 Ok(Msg::Check(c)) => check = Some(c),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -2434,6 +2454,11 @@ fn run(rx: Receiver<Msg>) {
         }
         match got {
             Ok(Msg::Sub(s)) => r.take(s),
+            Ok(Msg::Frame(v)) => {
+                for s in v {
+                    r.take(s);
+                }
+            }
             Ok(Msg::Check(c)) => check = Some(c),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,

@@ -635,7 +635,8 @@ impl Reg {
             if tainted.contains(&key.base) {
                 tainted_n += 1;
                 lines.push(format!("{:#x} {}x{}x{} {:?} by {writer:016x}: tainted", key.base, key.width, key.height, key.layers, key.format));
-                if dump_images() && self.dumped.insert(key) {
+                // (Not in the frame an image was made in: unfilled, it holds only that frame's work.)
+                if dump_images() && self.images.get(&key).is_some_and(|i| i.synced) && self.dumped.insert(key) {
                     if let (Some(img), Some(dir)) = (self.images.get(&key), crate::run_dir()) {
                         let count = if key.ty3d { 1 } else { key.layers.max(1) };
                         let len = Exec::level_bytes(&img.n, 0, count, unit_of(key.format));
@@ -651,6 +652,7 @@ impl Reg {
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };
+            let synced = img.synced;
             let count = if key.ty3d { 1 } else { key.layers.max(1) };
             let mut same = true;
             let (mut dw, mut close) = (0u64, 0u64);
@@ -693,7 +695,7 @@ impl Reg {
                     close += d.float_close as u64;
                     if level == 0 {
                         lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: {} of {} dwords", key.base, key.width, key.height, key.layers, key.format, key.levels, d.dwords, mine.len() / 4));
-                        if dump_images() && self.dumped.insert(key) {
+                        if dump_images() && synced && self.dumped.insert(key) {
                             if let Some(dir) = crate::run_dir() {
                                 let dir = dir.join("images");
                                 let _ = std::fs::create_dir_all(&dir);

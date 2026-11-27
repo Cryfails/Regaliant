@@ -349,6 +349,11 @@ pub struct Front {
     frame_ids: Vec<u8>,
     /// Unreadable pages the last `take` met.
     last_unreadable: u64,
+    /// The images the command being walked names, by owning allocator; the
+    /// left-out image dispatches counted by the set of them (a census for
+    /// stage 2: textures come from guest memory, render targets do not).
+    cmd_owners: Vec<u8>,
+    image_census: HashMap<Vec<u8>, u64>,
     dead: bool,
     stats: FStats,
 }
@@ -358,7 +363,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// A submission begins (the held check first when one is due).
@@ -597,6 +602,9 @@ impl Front {
         self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
             *self.stats.skipped.entry(why).or_insert(0) += 1;
+            if why == "images, samplers or tables" {
+                *self.image_census.entry(self.cmd_owners.clone()).or_insert(0) += 1;
+            }
             self.note_skipped(prog, &ranges);
             return;
         }
@@ -663,6 +671,14 @@ impl Front {
     pub(super) fn skipped_stage(&mut self, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64) {
         let ranges = w.buffer_ranges(user, code, &mut super::shadow::Guest);
         self.note_skipped(prog, &ranges);
+    }
+
+    /// The owners of the images the command's record named (before `dispatch`).
+    pub fn image_owners(&mut self, o: &[u8]) {
+        self.cmd_owners.clear();
+        self.cmd_owners.extend_from_slice(o);
+        self.cmd_owners.sort_unstable();
+        self.cmd_owners.dedup();
     }
 
     pub fn skipped_draw(&mut self) {
@@ -834,6 +850,21 @@ impl Front {
         self.exact = false;
         let s = std::mem::take(&mut self.stats);
         let fl = check_every() as f64;
+        {
+            let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
+            let mut v: Vec<(Vec<u8>, u64)> = std::mem::take(&mut self.image_census).into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            let total: u64 = v.iter().map(|x| x.1).sum();
+            let line: Vec<String> = v
+                .iter()
+                .take(10)
+                .map(|(k, n)| {
+                    let set: Vec<String> = k.iter().map(|o| names.get(o).cloned().filter(|x| !x.is_empty()).unwrap_or_else(|| format!("owner {o}"))).collect();
+                    format!("[{}] {n}", if set.is_empty() { "samplers or tables only".to_string() } else { set.join(" + ") })
+                })
+                .collect();
+            crate::info!("native exec: the left-out image dispatches of the last {} flips ({total}) by the allocators owning their images: {}", check_every(), line.join(", "));
+        }
         let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!(

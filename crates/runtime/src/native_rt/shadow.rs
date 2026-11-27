@@ -60,12 +60,17 @@ struct IdRegistry {
     /// words that differ from it: (word, changed bits) -> count.
     by_base: HashMap<u64, [u32; 8]>,
     churn: HashMap<(u8, u32), u64>,
+    /// The engine allocators owning the images the record being written
+    /// names (`engine::owner` of each T#'s base; the verify executor's census).
+    cmd_owners: Vec<u8>,
 }
 impl Registry for IdRegistry {
     fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
         // (Keyed by identity: the streaming feedback's bits rotate every frame.)
         let t = &::native::record::image_identity(raw);
         self.frame_images.insert(*t);
+        let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
+        self.cmd_owners.push(crate::engine::owner(base));
         if !self.images.contains_key(&(*t, view)) {
             let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
             if let Some(prev) = self.by_base.get(&base) {
@@ -233,12 +238,14 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         }
         let mut buf = std::mem::take(&mut st.buf);
         let t = Instant::now();
+        st.reg.cmd_owners.clear();
         let r = w.write(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n]);
         ns += t.elapsed().as_nanos() as u64;
         if kind == 0 && r.is_ok() && super::livecheck::on() {
             live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
         }
         if let Some(f) = st.exec.as_mut() {
+            f.image_owners(&st.reg.cmd_owners);
             match (kind, &r, cmd) {
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator),

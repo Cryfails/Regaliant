@@ -7126,9 +7126,24 @@ impl Images {
     /// whole, tightly packed (texels, blocks of compressed formats, the depth
     /// aspect of depth formats), and the key of the image read.
     pub fn read_level_for(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey), String> {
+        // (Else an image at the same base of the same size and a texel of the same size, or both
+        // depth: a render target's registers key it otherwise than this cache's surfaces.)
+        let near = |m: &Self| -> Option<ImageKey> {
+            m.by_base.get(&key.base)?.iter().copied().find(|k| {
+                k.width == key.width
+                    && k.height == key.height
+                    && k.ty3d == key.ty3d
+                    && k.levels > level
+                    && (k.ty3d || k.layers >= layer + count.max(1))
+                    && ((is_depth(k.format) && is_depth(key.format)) || (!is_depth(k.format) && !is_depth(key.format) && texel_bytes(k.format) == texel_bytes(key.format) && is_compressed(k.format) == is_compressed(key.format)) || (is_depth(k.format) && texel_bytes(key.format) == 4))
+            })
+        };
         let k = match self.lookup(key, false) {
             Some((k, _)) => k,
-            None => self.alias(key, false).ok_or("not cached")?,
+            None => match self.alias(key, false) {
+                Some(k) => k,
+                None => near(self).ok_or("not cached")?,
+            },
         };
         if level >= k.levels {
             return Err(format!("level {level} of {} levels", k.levels));

@@ -2959,6 +2959,11 @@ impl Run {
                 Ok(p) => {
                     self.stats.pipes += 1;
                     self.stats.compile += p.made_in;
+                    // (A traced program's translation: the group, its spec's modes and the ones the
+                    // translation chose.)
+                    if super::images::traced(d.prog.hash) {
+                        crate::info!("native exec: trace {:016x}: pipeline for group {:?}, wave64 {}, rsrc2 {:#x}, spec per-lane {} lockstep off {} subgroup waves {}: {}", d.prog.hash, d.local, d.wave64, d.rsrc2, spec.per_lane, spec.lockstep_off, spec.sg_waves, p.modes);
+                    }
                     Some(p)
                 }
                 Err(e) => {

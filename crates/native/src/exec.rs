@@ -46,6 +46,9 @@ pub struct Pipe {
     set: vk::DescriptorSet,
     /// The translation's and the driver's time to make it.
     pub made_in: Duration,
+    /// The modes the translation ran the program in (lockstep, wave masks,
+    /// subgroup waves, per-subgroup appends, lanes known active).
+    pub modes: String,
 }
 
 /// How a dispatch gets its groups.
@@ -190,7 +193,7 @@ impl Exec {
             }
         };
         match self.gpu.compute_pipeline(&out.spirv, layout) {
-            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed() }),
+            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active) }),
             Err(e) => {
                 unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);

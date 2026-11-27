@@ -742,7 +742,9 @@ impl Reg {
                         Some(None) => "no key".to_string(),
                         None => "not registered".to_string(),
                     };
-                    v.push(format!("{} {i} at {}: {what}", if storage { "storage" } else { "sampled" }, h.at));
+                    // (The T#'s swizzle, x y z w: 0 zero, 1 one, 4-7 its R G B A.)
+                    let sel = raw.map(|r| Tsharp::decode(&r).dst_sel).map_or(String::new(), |d| format!(", dst_sel {} {} {} {}", d & 7, (d >> 3) & 7, (d >> 6) & 7, (d >> 9) & 7));
+                    v.push(format!("{} {i} at {}: {what}{sel}", if storage { "storage" } else { "sampled" }, h.at));
                 }
             }
             crate::info!("native exec: trace {writer:016x}: {}", v.join("; "));

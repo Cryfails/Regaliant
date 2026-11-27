@@ -292,6 +292,15 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>)
     let instances = ds.instances.max(1);
     let base_vertex = r(0x28408) as i32;
     if matches!(kind, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+        // (`DS_NATIVE_EXEC_INDIRECT=0`: left out, as before; `single`: the multi-draws left out.)
+        static IND: OnceLock<String> = OnceLock::new();
+        let ind = IND.get_or_init(|| std::env::var("DS_NATIVE_EXEC_INDIRECT").unwrap_or_default());
+        if ind == "0" {
+            return Err("indirect draws (switched off)");
+        }
+        if ind == "single" && matches!(kind, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+            return Err("multi-draws (switched off)");
+        }
         let p = |i: usize| payload.get(i).copied().unwrap_or(0);
         let multi = matches!(kind, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let (vtx_loc, inst_loc, id_on) = if multi { (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & (1 << 31) != 0 && p(3) & 0xFFFF != 0) } else { (p(1) & 0xFFFF, p(1) >> 16, false) };

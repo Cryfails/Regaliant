@@ -768,6 +768,19 @@ impl Front {
                 return;
             }
         };
+        // (Indirect arguments or counts written by left-out work are not the console's: left out.)
+        if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
+            *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
+            for s in &stages {
+                let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
+                self.note_skipped(s.prog, &ranges);
+                let (_, stored) = self.handle_bases(s.prog, &s.rec);
+                self.rule.tainted_bases.extend(stored);
+            }
+            self.draw_targets(regs);
+            self.skipped_draw();
+            return;
+        }
         let t = Instant::now();
         // The memory rule and the taint, as for a dispatch, over both stages and the indices.
         let page_span = |base: u64, size: u64| (base >> 12)..=((base + size.min(RANGE_CAP).max(1) - 1) >> 12);
@@ -809,9 +822,10 @@ impl Front {
                 self.rule.tainted_bases.insert(c.key.base);
             }
         }
-        // (Depth stays a left-out write: compute reads it through images of its own format.)
-        if let Some((d, _)) = &plan.depth {
-            self.rule.tainted_bases.insert(d.key.base);
+        if tainted {
+            if let Some((d, _)) = &plan.depth {
+                self.rule.tainted_bases.insert(d.key.base);
+            }
         }
         let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
         let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan };
@@ -1489,6 +1503,11 @@ impl Run {
         let writer = prec.as_ref().map_or(d.vs.0.hash, |x| x.1);
         for s in p.colors.iter().flatten() {
             self.img.written.insert(s.key, writer);
+        }
+        if let Some((s, _)) = &p.depth {
+            if p.dynamic.z_write {
+                self.img.written.insert(s.key, writer);
+            }
         }
         self.stats.draws += 1;
         self.stats.t_draws += t0.elapsed();

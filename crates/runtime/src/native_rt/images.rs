@@ -39,6 +39,8 @@ pub struct IStats {
     pub first_syncs: u64,
     pub sync_failed: u64,
     pub dummies: u64,
+    /// Sampled views made again over a depth surface made after them.
+    pub depth_remakes: u64,
 }
 
 #[derive(Default)]
@@ -119,6 +121,14 @@ fn storage_format(f: vk::Format) -> vk::Format {
     }
 }
 
+/// New images filled from main's cache at once (`DS_NATIVE_EXEC_FIRST_FILL=1`);
+/// else at the next held sync (a fill outside a hold holds main's image
+/// cache and queue while main renders: the game crawled with draws on).
+fn first_fills() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_FIRST_FILL").ok().as_deref() == Some("1"))
+}
+
 fn texel_size(f: vk::Format) -> u32 {
     crate::gpu::images::texel_bytes(f)
 }
@@ -149,7 +159,7 @@ impl Reg {
         let n = ex.make_image(&d)?;
         self.stats.images += 1;
         self.images.insert(key, Img { n, synced: false });
-        if self.sync_one(ex, &key).is_ok() {
+        if first_fills() && self.sync_one(ex, &key).is_ok() {
             self.stats.first_syncs += 1;
         }
         Ok(key)
@@ -192,9 +202,13 @@ impl Reg {
         }
         let t = Tsharp::decode(&raw);
         let key = self.image_for(ex, &raw)?;
+        // (A texture over a depth surface the executor draws: its depth aspect, as main samples
+        // rendered depth; the image of the T#'s own format would never see those draws.)
+        let depth_key = if storage { None } else { self.images.keys().find(|k| k.base == key.base && crate::gpu::images::is_depth(k.format) && k.width == key.width && k.height == key.height).copied() };
+        let key = depth_key.unwrap_or(key);
         let img_storage = self.images[&key].n.storage;
         let fmt0 = if storage { storage_format(key.format) } else { key.format };
-        let fmt = class_format(fmt0, view.class);
+        let fmt = if depth_key.is_some() { key.format } else { class_format(fmt0, view.class) };
         // The view type the shader's variable has, with the T#'s layers.
         let (vt, base_layer, layers) = match view.dim {
             ImageDim::D3 => (vk::ImageViewType::TYPE_3D, 0, 1),
@@ -472,7 +486,17 @@ impl Reg {
         let n = ex.make_image(&d)?;
         self.stats.images += 1;
         self.images.insert(*key, Img { n, synced: false });
-        if self.sync_one(ex, key).is_ok() {
+        if depth {
+            // (Textures over this surface made before it are made again: their views read it now.)
+            let base = key.base;
+            let stale: Vec<u32> = self.sampled.iter().filter(|(_, (raw, _))| Tsharp::decode(raw).base == base).map(|(i, _)| *i).collect();
+            for i in stale {
+                if self.made.remove(&(i, 0)).is_some() {
+                    self.stats.depth_remakes += 1;
+                }
+            }
+        }
+        if first_fills() && self.sync_one(ex, key).is_ok() {
             self.stats.first_syncs += 1;
         }
         Ok(*key)

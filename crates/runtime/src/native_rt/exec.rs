@@ -18,7 +18,7 @@
 use super::shadow::Prog;
 use ::native::exec::{Exec, Groups, Pipe};
 use ::native::pm4::op;
-use ::native::record::Writer;
+use ::native::record::{View, Writer};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -28,6 +28,13 @@ use std::time::{Duration, Instant};
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC").ok().as_deref() == Some("verify"))
+}
+
+/// Stage 2: compute dispatches with images, samplers and T# tables run too
+/// (`DS_NATIVE_EXEC_IMAGES=0`: stage 1's buffers only).
+fn images_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_IMAGES").ok().as_deref() != Some("0"))
 }
 
 fn check_every() -> u64 {
@@ -198,6 +205,8 @@ enum Op {
     Fill { addr: u64, bytes: u64, value: u32 },
     Copy { src: u64, dst: u64, bytes: u64 },
     Flip,
+    /// Heap indices the title side's registry gave (`native_rt::images`).
+    Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
     /// The submission's end: its command buffer is submitted.
     End,
 }
@@ -223,6 +232,9 @@ struct CheckReq {
     /// Pages left-out work writes, or work that read such pages wrote
     /// (since the last sync).
     tainted: Pages,
+    /// Image bases left-out work wrote (render targets, storage images), or
+    /// work that read such images did.
+    tainted_bases: HashSet<u64>,
     deadline: Instant,
     reply: SyncSender<CheckRep>,
 }
@@ -268,6 +280,8 @@ struct Rule {
     inputs: HashMap<u64, (Vec<(u64, u64)>, u64)>,
     /// Pages left-out work writes, and pages work that read them wrote.
     tainted: Pages,
+    /// The same of images, by base address.
+    tainted_bases: HashSet<u64>,
 }
 
 impl Rule {
@@ -354,6 +368,8 @@ pub struct Front {
     /// stage 2: textures come from guest memory, render targets do not).
     cmd_owners: Vec<u8>,
     image_census: HashMap<Vec<u8>, u64>,
+    /// Each heap index's image base ((storage, index) -> base).
+    idx_base: HashMap<(bool, u32), u64>,
     dead: bool,
     stats: FStats,
 }
@@ -363,7 +379,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// A submission begins (the held check first when one is due).
@@ -584,7 +600,7 @@ impl Front {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {
         let t = Instant::now();
-        let why = if !prog.layout.handles.is_empty() || prog.plan.resources.iter().any(|r| !matches!(r.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global)) {
+        let why = if !images_on() && (!prog.layout.handles.is_empty() || prog.plan.resources.iter().any(|r| !matches!(r.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global))) {
             Some("images, samplers or tables")
         } else if !prog.plan.errors.is_empty() {
             Some("plan errors")
@@ -606,6 +622,8 @@ impl Front {
                 *self.image_census.entry(self.cmd_owners.clone()).or_insert(0) += 1;
             }
             self.note_skipped(prog, &ranges);
+            let (_, stored) = self.handle_bases(prog, rec);
+            self.rule.tainted_bases.extend(stored);
             return;
         }
         // (Work that reads what left-out work wrote this frame is tainted, and so is what it writes.)
@@ -614,10 +632,14 @@ impl Front {
             Groups::Indirect(a) => Some(a >> 12),
             Groups::Direct(_) => None,
         };
-        let tainted = !self.rule.tainted.is_empty() && (args.is_some_and(|p| self.rule.tainted.contains(p)) || ranges.iter().any(|&(_, base, size)| {
+        let (img_read, img_stored) = self.handle_bases(prog, rec);
+        let tainted = (!self.rule.tainted.is_empty() && (args.is_some_and(|p| self.rule.tainted.contains(p)) || ranges.iter().any(|&(_, base, size)| {
             let r = page_span(base, size);
             self.rule.tainted.overlaps(*r.start(), *r.end() + 1)
-        }));
+        }))) || img_read.iter().chain(&img_stored).any(|b| self.rule.tainted_bases.contains(b));
+        if tainted {
+            self.rule.tainted_bases.extend(img_stored);
+        }
         let t_t = Instant::now();
         let mut ups = Vec::new();
         let first_here = self.exact && !self.rule.inputs.contains_key(&prog.hash);
@@ -683,6 +705,58 @@ impl Front {
 
     pub fn skipped_draw(&mut self) {
         *self.stats.skipped.entry("draws").or_insert(0) += 1;
+    }
+
+    /// New heap indices from the title side's registry: for the executor,
+    /// and their image bases kept here (taint).
+    pub fn views(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+        for (i, t, v) in &views {
+            let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
+            self.idx_base.insert((v.storage, *i), base);
+        }
+        self.ops.push(Op::Views(views, samplers));
+    }
+
+    /// A draw's render targets (colour targets whose format is set, the
+    /// depth target): written by work the executor leaves out.
+    pub fn draw_targets(&mut self, regs: &::native::pm4::Regs) {
+        use ::native::pm4::Space;
+        let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
+        for n in 0..8u32 {
+            if (r(0x28C70 + 0x3C * n) >> 2) & 0x1F != 0 {
+                let base = ((r(0x28C60 + 0x3C * n) as u64) << 8) | ((r(0x28E40 + 4 * n) as u64 & 0xFF) << 40);
+                self.rule.tainted_bases.insert(base);
+            }
+        }
+        if r(0x28040) & 3 != 0 {
+            let base = ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40);
+            self.rule.tainted_bases.insert(base);
+        }
+    }
+
+    /// The image bases a record's handles name: (sampled or read, storage).
+    fn handle_bases(&self, prog: &Prog, rec: &[u32]) -> (Vec<u64>, Vec<u64>) {
+        use rdna::translate::native::HandleKind as H;
+        let (mut read, mut stored) = (Vec::new(), Vec::new());
+        for h in &prog.layout.handles {
+            let at = h.at as usize;
+            let idx = |k: usize| rec.get(at + k).copied().unwrap_or(0);
+            match h.kind {
+                H::Sampled { .. } => read.extend(self.idx_base.get(&(false, idx(0)))),
+                H::Sampled3dOr2d { .. } => {
+                    read.extend(self.idx_base.get(&(false, idx(0))));
+                    read.extend(self.idx_base.get(&(false, idx(1))));
+                }
+                H::Storage { .. } | H::StorageMips { .. } => stored.extend(self.idx_base.get(&(true, idx(0)))),
+                H::Table { .. } => {
+                    for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
+                        read.extend(self.idx_base.get(&(false, idx(k))));
+                    }
+                }
+                H::Sampler => {}
+            }
+        }
+        (read, stored)
     }
 
     pub fn no_program(&mut self) {
@@ -811,7 +885,7 @@ impl Front {
         let written = self.rule.written.intervals();
         let sync = self.rule.own.intervals();
         let (reply, rx) = sync_channel(1);
-        let req = CheckReq { compare, written, log: self.rule.log.clone(), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), deadline: Instant::now() + Duration::from_secs(20), reply };
+        let req = CheckReq { compare, written, log: self.rule.log.clone(), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), tainted_bases: std::mem::take(&mut self.rule.tainted_bases), deadline: Instant::now() + Duration::from_secs(20), reply };
         if !self.send(Msg::Check(Box::new(req))) {
             return;
         }
@@ -912,6 +986,8 @@ struct XStats {
     forced: u64,
     /// Waits passed on guest memory's value (the title's CPU's labels).
     guest_passes: u64,
+    /// Dispatches left out for views or samplers that could not be made.
+    no_views: u64,
     busy: Duration,
     lag_max: usize,
     /// The thread's time with every queue empty, and with work left that no
@@ -938,6 +1014,8 @@ struct Run {
     /// may satisfy them too from then on.
     guest_too: HashSet<u64>,
     pipes: HashMap<(usize, bool, [u32; 3], u32), Option<Pipe>>,
+    /// Its images, views and samplers (`native_rt::images`).
+    img: super::images::Reg,
     blocked: HashMap<u32, Instant>,
     flips: u64,
     /// Flips received (in submissions, run or not).
@@ -962,8 +1040,17 @@ impl Run {
             }
         }
         self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip)).count() as u64;
+        // (Heap indices registered as they arrive: another queue's dispatch may name them before
+        // this queue runs, and a sync drops what was not run.)
+        let mut ops = Vec::with_capacity(s.ops.len());
+        for o in s.ops {
+            match o {
+                Op::Views(v, smp) => self.img.register(v, smp),
+                o => ops.push(o),
+            }
+        }
         let q = self.queues.entry(s.queue).or_default();
-        q.extend(s.ops);
+        q.extend(ops);
         let lag: usize = self.queues.values().map(|q| q.len()).sum();
         self.stats.lag_max = self.stats.lag_max.max(lag);
     }
@@ -1098,6 +1185,10 @@ impl Run {
                 self.flips += 1;
                 Ok(())
             }
+            Op::Views(v, smp) => {
+                self.img.register(v, smp);
+                Ok(())
+            }
             Op::End => self.ex.flush(),
         };
         if let Err(e) = r {
@@ -1136,6 +1227,12 @@ impl Run {
         };
         let mut rec = d.rec;
         self.ex.place(d.w, &d.prog.plan, &mut rec)?;
+        if !d.prog.layout.handles.is_empty() {
+            if let Err(e) = self.img.prepare(&mut self.ex, &d.prog.layout, &rec, d.prog.hash) {
+                self.stats.no_views += 1;
+                return Err(format!("program {:016x}: its images: {e}", d.prog.hash));
+            }
+        }
         self.ex.dispatch(pipe, &rec, d.groups)?;
         self.stats.dispatches += 1;
         Ok(())
@@ -1330,6 +1427,7 @@ impl Run {
                 inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords){first}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
             }
         }
+        let img_rep = if comparing { Some(self.img.compare_written(&mut self.ex, &c.tainted_bases)) } else { None };
         let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;
         // Every own page synced from guest memory, and every label the executor's CP writes.
         let mut synced = 0u64;
@@ -1357,6 +1455,11 @@ impl Run {
             }
         }
         let _ = self.ex.wait_idle();
+        // Every image from main's cache (render targets and storage images never reach guest
+        // memory; textures are detiled there already).
+        let ti = Instant::now();
+        let (img_synced, img_bytes, img_failed) = self.img.sync_all(&mut self.ex);
+        let img_ms = ti.elapsed().as_secs_f64() * 1e3;
         let mut labels = 0u64;
         let addrs: Vec<u64> = self.writers.keys().copied().collect();
         for a in addrs {
@@ -1396,8 +1499,16 @@ impl Run {
             format!("synced, {dropped} ops it had not run dropped ({} pages of uploads among them)", dropped_pages.len())
         };
         let x = self.ex.stats;
+        let head = match img_rep {
+            Some(r) => format!("{head}; {r}"),
+            None => head,
+        };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            img_bytes >> 20,
+            self.img.stats.sync_failed,
+            self.img.line(),
+            s.no_views,
             s.dispatches,
             s.no_pipe,
             s.pipes,
@@ -1437,7 +1548,7 @@ fn run(rx: Receiver<Msg>) {
         }
     };
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB)", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10);
-    let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
+    let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

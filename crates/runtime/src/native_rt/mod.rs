@@ -12,8 +12,10 @@
 //!   against the reference interpreter.
 //! - [`exec`]: `DS_NATIVE_EXEC=verify` with the shadow: the native executor
 //!   runs the frame's compute work beside the translated renderer, checked
-//!   against its results at held frame ends.
+//!   against its results at held frame ends; [`images`] its images, views
+//!   and samplers (stage 2: filled from main's image cache).
 
 pub mod exec;
+pub mod images;
 pub mod livecheck;
 pub mod shadow;

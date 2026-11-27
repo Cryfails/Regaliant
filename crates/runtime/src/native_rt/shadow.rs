@@ -63,6 +63,14 @@ struct IdRegistry {
     /// The engine allocators owning the images the record being written
     /// names (`engine::owner` of each T#'s base; the verify executor's census).
     cmd_owners: Vec<u8>,
+    /// Heap indices: the next free one of the sampled and storage views and
+    /// of the samplers (0 is no image), and the assignments not yet handed
+    /// to the verify executor (index, T#, view; index, S#, compare).
+    next_sampled: u32,
+    next_storage: u32,
+    next_sampler: u32,
+    new_views: Vec<(u32, [u32; 8], View)>,
+    new_samplers: Vec<(u32, [u32; 4], bool)>,
 }
 impl Registry for IdRegistry {
     fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
@@ -83,12 +91,42 @@ impl Registry for IdRegistry {
             }
             self.by_base.insert(base, *t);
         }
-        let n = self.images.len() as u32;
-        Ok(*self.images.entry((*t, view)).or_insert(n))
+        if let Some(&i) = self.images.get(&(*t, view)) {
+            return Ok(i);
+        }
+        // An index per heap: storage mips views take `MIP_VIEWS` in a row.
+        let i = if view.storage {
+            let n = if view.mips { rdna::translate::MIP_VIEWS } else { 1 };
+            let i = self.next_storage.max(1);
+            if i + n > ::native::gpu::HEAP_STORAGE_MAX {
+                return Err("the storage view heap is full".into());
+            }
+            self.next_storage = i + n;
+            i
+        } else {
+            let i = self.next_sampled.max(1);
+            if i >= ::native::gpu::HEAP_SAMPLED_MAX {
+                return Err("the sampled view heap is full".into());
+            }
+            self.next_sampled = i + 1;
+            i
+        };
+        self.images.insert((*t, view), i);
+        self.new_views.push((i, *raw, view));
+        Ok(i)
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
-        let n = self.samplers.len() as u32;
-        Ok(*self.samplers.entry((*s, compare)).or_insert(n))
+        if let Some(&i) = self.samplers.get(&(*s, compare)) {
+            return Ok(i);
+        }
+        let i = self.next_sampler;
+        if i >= ::native::gpu::HEAP_SAMPLERS_MAX {
+            return Err("the sampler heap is full".into());
+        }
+        self.next_sampler = i + 1;
+        self.samplers.insert((*s, compare), i);
+        self.new_samplers.push((i, *s, compare));
+        Ok(i)
     }
     fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
         (0x10_0000_0000..0x18_0000_0000).contains(&addr).then(|| (addr, 0x18_0000_0000 - addr))
@@ -246,6 +284,9 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         }
         if let Some(f) = st.exec.as_mut() {
             f.image_owners(&st.reg.cmd_owners);
+            if !st.reg.new_views.is_empty() || !st.reg.new_samplers.is_empty() {
+                f.views(std::mem::take(&mut st.reg.new_views), std::mem::take(&mut st.reg.new_samplers));
+            }
             match (kind, &r, cmd) {
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator),
@@ -364,6 +405,7 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 st.frame.draws += 1;
                 if let Some(f) = st.exec.as_mut() {
                     f.skipped_draw();
+                    f.draw_targets(&regs);
                 }
                 let ns = record(st, &regs, &[2, 1], None);
                 in_records += ns;

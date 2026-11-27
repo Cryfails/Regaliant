@@ -410,6 +410,9 @@ pub struct Front {
     frame_ids: Vec<u8>,
     /// Unreadable pages the last `take` met.
     last_unreadable: u64,
+    /// Flips sent to the executor (a wait's epoch counts these: the executor
+    /// receives no flips of frames it does not run).
+    flips_sent: u64,
     /// The images the command being walked names, by owning allocator; the
     /// left-out image dispatches counted by the set of them (a census for
     /// stage 2: textures come from guest memory, render targets do not).
@@ -428,7 +431,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), dead: false, stats: FStats::default() }
     }
 
     /// A submission begins (the held check first when one is due).
@@ -1074,7 +1077,7 @@ impl Front {
                 }
                 let wide = opc == op::WAIT_REG_MEM64;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
-                self.ops.push(Op::Wait { addr: a64(w(1), w(2)), wide, func: c & 7, reference, mask, epoch: self.flips });
+                self.ops.push(Op::Wait { addr: a64(w(1), w(2)), wide, func: c & 7, reference, mask, epoch: self.flips_sent });
                 self.stats.waits += 1;
             }
             op::DMA_DATA => {
@@ -1122,6 +1125,7 @@ impl Front {
         self.flips += 1;
         if self.active() {
             self.ops.push(Op::Flip);
+            self.flips_sent += 1;
         }
         if self.flips % check_every() == 0 {
             self.check_due = Some(false);

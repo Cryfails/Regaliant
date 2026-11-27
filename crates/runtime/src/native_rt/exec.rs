@@ -269,6 +269,21 @@ fn watch_at() -> Option<u64> {
 }
 static WATCH_FROM: OnceLock<u64> = OnceLock::new();
 
+/// `DS_NATIVE_EXEC_PROBE=<hash>:<pc>:<register>[:s]` (hex hash and pc): the
+/// probe given to that program's translation (`Run::dispatch`).
+fn probe_spec() -> Option<(u64, u32, u32)> {
+    static P: OnceLock<Option<(u64, u32, u32)>> = OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_EXEC_PROBE").ok()?;
+        let f: Vec<&str> = v.split(':').collect();
+        let h = u64::from_str_radix(f.first()?.trim(), 16).ok()?;
+        let pc = u32::from_str_radix(f.get(1)?.trim().trim_start_matches("0x"), 16).ok()?;
+        let reg: u32 = f.get(2)?.trim().parse().ok()?;
+        let sgpr = f.get(3).is_some_and(|x| x.trim() == "s");
+        Some((h, pc, if sgpr { reg | rdna::translate::PROBE_SGPR } else { reg }))
+    })
+}
+
 fn readable(a: u64, n: u64) -> bool {
     crate::gpu::cp::guest_readable(a, n)
 }
@@ -2954,6 +2969,14 @@ impl Run {
             let mut spec = d.prog.spec.clone();
             spec.cs_local_size = d.local;
             spec.cs_rsrc2 = d.rsrc2;
+            // (`DS_NATIVE_EXEC_PROBE=<hash>:<pc>:<register>[:s]`: that program's stores carry the
+            // register's value after the instruction at pc, an SGPR with `:s`: the translator's
+            // probe, integer targets taking its raw bits.)
+            if let Some((h, pc, reg)) = probe_spec() {
+                if h == d.prog.hash {
+                    spec.probe = Some((pc, reg));
+                }
+            }
             spec.wave64 = d.wave64;
             let p = match self.ex.pipe(&d.prog.insts, &d.prog.plan, &spec) {
                 Ok(p) => {

@@ -876,11 +876,6 @@ impl Front {
             .collect()
     }
 
-    /// Whether this frame is the checked one (its work is compared).
-    pub fn is_exact(&self) -> bool {
-        self.exact
-    }
-
     /// A compute dispatch the shadow recorded (`rec`: guest addresses).
     #[allow(clippy::too_many_arguments)]
     /// Whether the executor runs this frame's work (`continuous`).

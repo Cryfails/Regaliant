@@ -179,54 +179,6 @@ struct State {
     live_skipped: u64,
     /// The verify executor's title side (`DS_NATIVE_EXEC=verify`, `exec`).
     exec: Option<super::exec::Front>,
-    /// The checked frame's records as the walk wrote them, written again
-    /// at its flip (`recheck`): tables and descriptors the title wrote
-    /// after it submitted them give other records then.
-    recheck: Vec<Recheck>,
-}
-
-struct Recheck {
-    w: &'static Writer<'static>,
-    user: Vec<u32>,
-    code: u64,
-    rec: Vec<u32>,
-    hash: u64,
-    kind: u8,
-}
-
-/// The checked frame's records written again at its flip, against what the
-/// walk wrote when the title submitted them (the executor ran those): how
-/// many differ, by program, with their first differing dword.
-fn recheck(st: &mut State) {
-    let list = std::mem::take(&mut st.recheck);
-    let (mut differ, mut dwords, mut failed) = (0u64, 0u64, 0u64);
-    let mut by_prog: HashMap<(u64, u8), (u64, String)> = HashMap::new();
-    let mut buf: Vec<u32> = Vec::new();
-    for r in &list {
-        buf.clear();
-        buf.resize(r.rec.len(), 0);
-        st.reg.cmd_owners.clear();
-        if r.w.write(&r.user, r.code, &mut Guest, &mut st.reg, &mut buf).is_err() {
-            failed += 1;
-            continue;
-        }
-        if buf != r.rec {
-            differ += 1;
-            let n = buf.iter().zip(&r.rec).filter(|(a, b)| a != b).count() as u64;
-            dwords += n;
-            let e = by_prog.entry((r.hash, r.kind)).or_insert((0, String::new()));
-            e.0 += 1;
-            if e.1.is_empty() {
-                if let Some(i) = buf.iter().zip(&r.rec).position(|(a, b)| a != b) {
-                    e.1 = format!("dword {i}: at the walk {:#x}, now {:#x}", r.rec[i], buf[i]);
-                }
-            }
-        }
-    }
-    let mut v: Vec<((u64, u8), (u64, String))> = by_prog.into_iter().collect();
-    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-    let top: Vec<String> = v.iter().take(10).map(|((h, k), (n, ex))| format!("{h:016x} ({}) {n} ({ex})", ["cs", "ps", "vs"][(*k).min(2) as usize])).collect();
-    crate::info!("native exec: the checked frame's records written again at its flip: {differ} of {} differ ({dwords} dwords), {failed} not written; by program: {}", list.len(), top.join("; "));
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -331,9 +283,6 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         ns += t.elapsed().as_nanos() as u64;
         if kind == 0 && r.is_ok() && super::livecheck::on() {
             live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
-        }
-        if r.is_ok() && st.exec.as_ref().is_some_and(|f| f.is_exact()) && st.recheck.len() < 40_000 {
-            st.recheck.push(Recheck { w, user: user.clone(), code: addr, rec: buf[..n].to_vec(), hash: prog.hash, kind });
         }
         if let Some(f) = st.exec.as_mut() {
             f.image_owners(&st.reg.cmd_owners);
@@ -496,9 +445,6 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                     ds = d;
                 }
                 Some(Command::Private { op: 1, .. }) => {
-                    if !st.recheck.is_empty() {
-                        recheck(st);
-                    }
                     if let Some(f) = st.exec.as_mut() {
                         f.flip();
                     }

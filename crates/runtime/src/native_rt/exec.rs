@@ -156,6 +156,17 @@ fn watch() {
     }
 }
 
+/// A wait guest memory decides (a flag the title's CPU sets, no producer
+/// the executor runs) passes only once the other queues that can run have
+/// run the work walked before it (`DS_NATIVE_EXEC_WALK_ORDER=0` off): the
+/// CPU sets such a flag after main's GPU, not the executor, is past that
+/// work (a copy kernel waiting on one overwrote a view's constant block
+/// before the executor's draws that read it had run).
+fn walk_order_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WALK_ORDER").ok().as_deref() != Some("0"))
+}
+
 fn check_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
@@ -320,6 +331,9 @@ struct Disp {
     /// The snapshot governing it and its record's load sources (`Snap`).
     snap: Option<usize>,
     loads: Vec<(u32, u64, u32)>,
+    /// A traced program's written ranges (`DS_NATIVE_EXEC_TRACE`), for the
+    /// executor's order report.
+    note: Option<Vec<(u64, u64)>>,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -397,6 +411,9 @@ enum Op {
     Fill { addr: u64, bytes: u64, value: u32 },
     /// A fast clear (`Front::fast_clears`).
     FastClear(Box<FastClearOp>),
+    /// A write or fill over [base, base + len) that may cover images'
+    /// memory, the value it stores when known (`Front::image_fills`).
+    ImageFill { base: u64, len: u64, value: Option<u32> },
     /// The work after it in its submission reads what snapshot `k` holds
     /// (`Snap`): made an Upload of it at the release.
     SnapMark(usize),
@@ -530,6 +547,8 @@ impl Rule {
 
 #[derive(Default, Clone)]
 struct FStats {
+    /// Indirect draws whose arguments `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
+    arg_traces: u64,
     /// Fast-clear ops after writes that reached metadata (`fast_clears`).
     fast_clears: u64,
     /// Draws whose stages were not recorded whole, reported (`draw_end`).
@@ -624,6 +643,9 @@ pub struct Front {
     /// Each fast-clear metadata block the draws bound and its surface
     /// (`fast_clears`; the last binding of an address wins).
     metas: BTreeMap<u64, (crate::gpu::images::ImageKey, [u32; 2])>,
+    /// The images' bases the heap's views and the draws' targets name
+    /// (`image_fills`).
+    image_bases: BTreeSet<u64>,
     /// COND_EXECs walked, and CP effects under one that the executor
     /// performs anyway (conditional rendering discards draws and
     /// dispatches only).
@@ -649,7 +671,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1271,6 +1293,7 @@ impl Front {
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
+        let wranges_note = wranges.clone();
         // (Under a wait's snapshot: what it reads, copied when the label is set.)
         let (snap, loads) = match self.snap_of.get(&self.queue).copied() {
             Some(k) => {
@@ -1286,10 +1309,11 @@ impl Front {
             }
             None => (None, Vec::new()),
         };
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code), snap, loads })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code), snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()) })));
         self.stats.dispatches += 1;
         for (b, n) in wranges {
             self.fast_clears(b, b + n, None);
+            self.image_fills(b, n, None);
         }
         self.stats.ns += t.elapsed().as_nanos() as u64;
     }
@@ -1497,6 +1521,21 @@ impl Front {
         // (`DS_NATIVE_EXEC_TRACE_DEPTH`: the first draws into that surface in a checked frame, their
         // vertex stage's user data, the pointer chains from it read by hand and the buffer ranges
         // the record resolved, to tell the record's inputs from guest memory's.)
+        // (`DS_NATIVE_EXEC_TRACE_DEPTH`: an indirect draw's arguments and counts, and the programs
+        // that wrote their pages in the frame so far; the arguments' first record as the walk sees
+        // them.)
+        if self.exact && traced_depth_bound(regs) && !plan.reads.is_empty() && self.stats.arg_traces < 40 {
+            self.stats.arg_traces += 1;
+            let vsh = stages[vs.unwrap()].prog.hash;
+            let mut parts: Vec<String> = Vec::new();
+            for &(a, n) in &plan.reads {
+                let p = a >> 12;
+                let ws: Vec<String> = self.rule.log.iter().rev().filter(|(f, e, _)| *f <= p && p < *e).take(3).map(|(_, _, w)| format!("{w:016x}")).collect();
+                let head = (0..(n.min(20) / 4)).map(|k| guest_value(a + 4 * k, false).map_or("?".to_string(), |v| format!("{v:x}"))).collect::<Vec<_>>().join(" ");
+                parts.push(format!("{a:#x}+{n:#x} [{head}] own {} written by {}", self.rule.own.contains(p), if ws.is_empty() { "none in the frame".to_string() } else { ws.join("<") }));
+            }
+            crate::info!("native exec: trace depth: indirect draw vs {vsh:016x} {:?}: {}", plan.args, parts.join("; "));
+        }
         if self.exact && traced_depth_bound(regs) && self.stats.chain_traces < 6 {
             self.stats.chain_traces += 1;
             let s = &stages[vs.unwrap()];
@@ -1614,6 +1653,7 @@ impl Front {
             if s.meta != 0 {
                 self.metas.insert(s.meta, (s.key, s.clear));
             }
+            self.image_bases.insert(s.key.base);
         }
         let src = |i: usize| (stages[i].user.clone(), stages[i].code);
         let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
@@ -1651,6 +1691,7 @@ impl Front {
         for (i, t, v) in &views {
             let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
             self.idx_base.insert((v.storage, *i), base);
+            self.image_bases.insert(base);
         }
         self.ops.push(Op::Views(views, samplers));
     }
@@ -1753,6 +1794,14 @@ impl Front {
         for (meta, key, clear, layers) in hits {
             self.ops.push(Op::FastClear(Box::new(FastClearOp { key, meta, clear, known, layers })));
             self.stats.fast_clears += 1;
+        }
+    }
+
+    /// A write or fill of [b, b + n) that reaches an image's base: an op the
+    /// executor decides on with its images (`Run::image_fill`).
+    fn image_fills(&mut self, b: u64, n: u64, value: Option<u32>) {
+        if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
+            self.ops.push(Op::ImageFill { base: b, len: n, value });
         }
     }
 
@@ -1859,6 +1908,7 @@ impl Front {
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
                         self.stats.fills += 1;
                         self.fast_clears(dst, dst + bytes, Some(src as u32));
+                        self.image_fills(dst, bytes, Some(src as u32));
                     }
                     0 | 3 if !sas && in_span(src, bytes) && bytes <= 32 << 20 => {
                         self.take(src, bytes, false, 0, &mut ups);
@@ -1867,6 +1917,7 @@ impl Front {
                         self.ops.push(Op::Copy { src, dst, bytes });
                         self.stats.copies += 1;
                         self.fast_clears(dst, dst + bytes, None);
+                        self.image_fills(dst, bytes, None);
                     }
                     _ => *self.stats.other.entry(opc).or_insert(0) += 1,
                 }
@@ -2032,6 +2083,12 @@ impl Front {
 
 #[derive(Default)]
 struct XStats {
+    /// Images cleared by zero fills or stores over their memory, and the
+    /// fills that covered one with other data or with no span known
+    /// (`image_fill`).
+    fill_clears: u64,
+    fill_not_zero: u64,
+    fill_no_span: u64,
     /// Fast clears applied, and those not: no image of the surface yet, the
     /// metadata unread, not one code, a code not interpreted (`fast_clear`).
     fc_applied: u64,
@@ -2079,6 +2136,15 @@ struct XStats {
 
 /// The executor thread's state.
 struct Run {
+    /// Each queued op's arrival order (the walk's, across queues), parallel
+    /// to `queues`, and the next one (`walk_order_on`).
+    seqs: BTreeMap<u32, VecDeque<u64>>,
+    next_seq: u64,
+    /// The executor's order of traced dispatches and draws into the traced
+    /// depth surface in the checked frame: (sequence, queue, what).
+    order: Vec<(u64, u32, String)>,
+    seq: u64,
+    cur_queue: u32,
     ex: Exec,
     queues: BTreeMap<u32, VecDeque<Op>>,
     /// Dword addresses: the values the executor's CP writes gave them.
@@ -2127,6 +2193,11 @@ impl Run {
                 o => ops.push(o),
             }
         }
+        let sq = self.seqs.entry(s.queue).or_default();
+        for _ in 0..ops.len() {
+            sq.push_back(self.next_seq);
+            self.next_seq += 1;
+        }
         let q = self.queues.entry(s.queue).or_default();
         q.extend(ops);
         let lag: usize = self.queues.values().map(|q| q.len()).sum();
@@ -2169,6 +2240,15 @@ impl Run {
         } else if self.flips_in <= epoch && !self.cpu_labels.contains(&addr) {
             return false;
         }
+        if walk_order_on() && !self.cross(q, addr, wide) {
+            if let Some(&mine) = self.seqs.get(&q).and_then(|v| v.front()) {
+                for (&q2, v) in &self.seqs {
+                    if q2 != q && v.front().is_some_and(|&s2| s2 < mine) && !self.blocked.contains_key(&q2) {
+                        return false;
+                    }
+                }
+            }
+        }
         guest_value(addr, wide).is_some_and(ok)
     }
 
@@ -2204,6 +2284,9 @@ impl Run {
                     }
                 }
                 let o = self.queues.get_mut(&q).unwrap().pop_front().unwrap();
+                if let Some(v) = self.seqs.get_mut(&q) {
+                    v.pop_front();
+                }
                 let t = Instant::now();
                 self.run_op(q, o);
                 self.stats.busy += t.elapsed();
@@ -2224,6 +2307,9 @@ impl Run {
             let g = guest_value(addr, wide);
             if g.is_some_and(|v| compare(func, v & mask, reference & mask)) {
                 self.queues.get_mut(&q).unwrap().pop_front();
+                if let Some(v) = self.seqs.get_mut(&q) {
+                    v.pop_front();
+                }
                 self.blocked.remove(&q);
                 self.guest_too.insert(addr);
                 self.stats.forced += 1;
@@ -2251,7 +2337,15 @@ impl Run {
                 QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
                 r
             }
-            Op::Dispatch(d) => self.dispatch(*d),
+            Op::Dispatch(d) => {
+                self.seq += 1;
+                self.cur_queue = q;
+                if let Some(n) = d.note.as_ref() {
+                    let w: Vec<String> = n.iter().map(|(b, s)| format!("{b:#x}+{s:#x}")).collect();
+                    self.order.push((self.seq, q, format!("{:08x} writes {}", d.prog.hash >> 32, w.join(","))));
+                }
+                self.dispatch(*d)
+            }
             Op::Write { addr, data } => {
                 // (RELEASE_MEM and WRITE_DATA write after the work before them.)
                 self.ex.order();
@@ -2281,8 +2375,15 @@ impl Run {
                 self.ex.order();
                 Ok(())
             }
-            Op::Draw(d) => self.draw(*d),
+            Op::Draw(d) => {
+                self.seq += 1;
+                if d.plan.depth.as_ref().is_some_and(|(s, _)| trace_depth() != 0 && s.key.base == trace_depth()) {
+                    self.order.push((self.seq, q, "draw".to_string()));
+                }
+                self.draw(*d)
+            }
             Op::FastClear(c) => self.fast_clear(*c),
+            Op::ImageFill { base, len, value } => self.image_fill(base, len, value),
             // (Made an Upload at the release: none reaches here.)
             Op::SnapMark(_) => Ok(()),
             Op::Flip => {
@@ -2383,6 +2484,55 @@ impl Run {
                 }
             }
             self.stats.fc_applied += 1;
+        }
+        Ok(())
+    }
+
+    /// A write or fill over [base, base + len) (`Front::image_fills`): each
+    /// of the executor's images whose guest bytes it covers (main's
+    /// `zero_filled` rule: from the image's base through its span, not a much
+    /// larger range) is cleared when what was stored is zero (a fill's value,
+    /// else the mirror's words at its start, middle and end now). The title
+    /// zero-fills the volumetric fog's density volume with a compute shader
+    /// every frame and draws fog volumes into its slices: the executor's
+    /// image kept the frame before's and the fog came out twice main's.
+    fn image_fill(&mut self, base: u64, len: u64, value: Option<u32>) -> Result<(), String> {
+        let end = base.saturating_add(len);
+        let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
+        for k in keys {
+            let span = crate::gpu::images::with(|im| im.span_of(&k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o))));
+            let Some(span) = span else {
+                self.stats.fill_no_span += 1;
+                continue;
+            };
+            if !(k.base + span <= end && len <= 2 * span + (64 << 10)) {
+                continue;
+            }
+            let zero = match value {
+                Some(v) => v == 0,
+                None => {
+                    let mut all = true;
+                    for at in [k.base, k.base + span / 2, k.base + span.saturating_sub(256)] {
+                        let mut buf = [0u8; 256];
+                        if !in_span(at, 256) || self.ex.read(at & !3, &mut buf).is_err() || buf.iter().any(|&x| x != 0) {
+                            all = false;
+                            break;
+                        }
+                    }
+                    all
+                }
+            };
+            if !zero {
+                self.stats.fill_not_zero += 1;
+                continue;
+            }
+            let img = &self.img.images[&k].n;
+            if crate::gpu::images::is_depth(k.format) {
+                self.ex.clear_image(img, Some((0.0, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+            } else {
+                self.ex.clear_image(img, None, Some(ash::vk::ClearColorValue { uint32: [0; 4] }), 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+            }
+            self.stats.fill_clears += 1;
         }
         Ok(())
     }
@@ -2594,11 +2744,46 @@ impl Run {
     /// page the executor's work wrote since the last sync against guest
     /// memory; then every page it owns and every label it writes is synced
     /// from guest memory.
+    /// The order report (`order`): traced dispatches each, draws into the
+    /// traced depth surface as runs.
+    fn order_report(&mut self) {
+        if self.order.is_empty() {
+            return;
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut run: Option<(u64, u64, u32, u64)> = None;
+        for (seq, q, what) in std::mem::take(&mut self.order) {
+            if what == "draw" {
+                run = match run {
+                    Some((a, _, rq, n)) if rq == q => Some((a, seq, rq, n + 1)),
+                    Some((a, b, rq, n)) => {
+                        out.push(format!("draws {a}..{b} on {rq:#x} ({n})"));
+                        Some((seq, seq, q, 1))
+                    }
+                    None => Some((seq, seq, q, 1)),
+                };
+                continue;
+            }
+            if let Some((a, b, rq, n)) = run.take() {
+                out.push(format!("draws {a}..{b} on {rq:#x} ({n})"));
+            }
+            out.push(format!("{seq} on {q:#x}: {what}"));
+        }
+        if let Some((a, b, rq, n)) = run {
+            out.push(format!("draws {a}..{b} on {rq:#x} ({n})"));
+        }
+        crate::info!("native exec: the checked frame's order (traced dispatches, draws into the traced depth): {}", out.join("; "));
+    }
+
     fn check(&mut self, c: CheckReq, drained: bool) -> CheckRep {
+        self.order_report();
         let t0 = Instant::now();
         let mut dropped = 0u64;
         let mut dropped_pages: Vec<u64> = Vec::new();
         if !drained {
+            for v in self.seqs.values_mut() {
+                v.clear();
+            }
             for q in self.queues.values_mut() {
                 for o in q.drain(..) {
                     if let Op::Upload(v) = &o {
@@ -2861,7 +3046,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -2878,6 +3063,9 @@ impl Run {
             s.fc_unread,
             s.fc_mixed,
             s.fc_other,
+            s.fill_clears,
+            s.fill_not_zero,
+            s.fill_no_span,
             s.t_place.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_views.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_record.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
@@ -2926,7 +3114,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
+    let mut r = Run { seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

@@ -6760,6 +6760,12 @@ impl Images {
         self.by_base.get(&base).cloned().unwrap_or_default()
     }
 
+    /// The guest bytes main's image of `key` spans (its tiled layout), when
+    /// main holds it (the native executor's zero fills, `zero_filled`'s rule).
+    pub fn span_of(&self, key: &ImageKey) -> Option<u64> {
+        self.map.get(key).map(|i| i.span)
+    }
+
     /// Every image at `base` (diagnosis of the image a display buffer
     /// presents): format, size, layers, GPU-written, frame of last use.
     pub fn at_base_report(&self, base: u64) -> String {

@@ -1,4 +1,4 @@
-﻿//! The native renderer's side of the runtime (the native line,
+//! The native renderer's side of the runtime (the native line,
 //! docs/NATIVE.md; its parts in crates/native). Only what needs the
 //! running title lives here: the hooks that see its submissions and
 //! resources, and the in-game checks.
@@ -10,6 +10,10 @@
 //! - [`livecheck`]: `DS_NATIVE_LIVECHECK=1` with the shadow: compute programs'
 //!   first dispatches run on copies of their live inputs, native module
 //!   against the reference interpreter.
+//! - [`exec`]: `DS_NATIVE_EXEC=verify` with the shadow: the native executor
+//!   runs the frame's compute work beside the translated renderer, checked
+//!   against its results at held frame ends.
 
+pub mod exec;
 pub mod livecheck;
 pub mod shadow;

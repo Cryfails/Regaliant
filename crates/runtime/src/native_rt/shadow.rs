@@ -37,7 +37,7 @@ fn every() -> u64 {
 }
 
 /// Guest memory read in place (the title's addresses are this process's).
-struct Guest;
+pub(super) struct Guest;
 impl Memory for Guest {
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
@@ -94,12 +94,12 @@ impl Registry for IdRegistry {
 }
 
 /// A program as the native front end keeps it (for the session: leaked).
-struct Prog {
-    hash: u64,
-    insts: Vec<rdna::Inst>,
-    plan: rdna::analysis::Plan,
-    spec: rdna::translate::Spec,
-    layout: rdna::translate::native::Layout,
+pub(super) struct Prog {
+    pub(super) hash: u64,
+    pub(super) insts: Vec<rdna::Inst>,
+    pub(super) plan: rdna::analysis::Plan,
+    pub(super) spec: rdna::translate::Spec,
+    pub(super) layout: rdna::translate::native::Layout,
 }
 
 #[derive(Default)]
@@ -132,6 +132,8 @@ struct State {
     /// Live checks taken per program, and dispatches left out of them.
     live: HashMap<(u64, u16), u32>,
     live_skipped: u64,
+    /// The verify executor's title side (`DS_NATIVE_EXEC=verify`, `exec`).
+    exec: Option<super::exec::Front>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -204,8 +206,9 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     made
 }
 
-/// Writes the records of a command's stages; their CPU time.
-fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
+/// Writes the records of a command's stages; their CPU time. `cmd`: the
+/// dispatch (for the verify executor).
+fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u64 {
     let mut ns = 0u64;
     for &kind in kinds {
         let (pgm, rsrc2_reg, user_reg, user_max) = stage_regs(kind);
@@ -216,6 +219,11 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
         let nuser = user_count(kind, rsrc2) as usize;
         let Some((prog, w)) = program(st, kind, addr, nuser as u16) else {
             st.frame.failed_stages += 1;
+            if kind == 0 {
+                if let Some(f) = st.exec.as_mut() {
+                    f.no_program();
+                }
+            }
             continue;
         };
         let user: Vec<u32> = (0..nuser.min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
@@ -229,6 +237,14 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8]) -> u64 {
         ns += t.elapsed().as_nanos() as u64;
         if kind == 0 && r.is_ok() && super::livecheck::on() {
             live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
+        }
+        if let Some(f) = st.exec.as_mut() {
+            match (kind, &r, cmd) {
+                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator),
+                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator),
+                (0, _, _) => f.no_program(),
+                _ => f.skipped_stage(prog, w, &user, addr),
+            }
         }
         st.buf = buf;
         if let Ok(o) = r {
@@ -329,17 +345,20 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
             }
         };
         match cmd {
-            Some(Command::Dispatch { .. }) | Some(Command::DispatchIndirect { .. }) => {
+            Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
                 st.frame.commands += 1;
                 st.frame.dispatches += 1;
-                let ns = record(st, &regs, &[0]);
+                let ns = record(st, &regs, &[0], Some(&c));
                 in_records += ns;
                 st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
             }
             Some(Command::Draw { .. }) | Some(Command::DrawIndirect { .. }) => {
                 st.frame.commands += 1;
                 st.frame.draws += 1;
-                let ns = record(st, &regs, &[2, 1]);
+                if let Some(f) = st.exec.as_mut() {
+                    f.skipped_draw();
+                }
+                let ns = record(st, &regs, &[2, 1], None);
                 in_records += ns;
                 st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
             }
@@ -351,7 +370,17 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 regs = r;
                 ds = d;
             }
-            Some(Command::Private { op: 1, .. }) => flip(st),
+            Some(Command::Private { op: 1, .. }) => {
+                if let Some(f) = st.exec.as_mut() {
+                    f.flip();
+                }
+                flip(st)
+            }
+            Some(Command::Effect { op, payload }) => {
+                if let Some(f) = st.exec.as_mut() {
+                    f.effect(op, &payload);
+                }
+            }
             _ => {}
         }
     }
@@ -411,7 +440,13 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         crate::info!("native shadow: on (the native front end walks every submission beside the translated one, executes nothing; status every {} flips)", every());
         State::default()
     });
+    if super::exec::on() {
+        st.exec.get_or_insert_with(super::exec::Front::new).begin(queue);
+    }
     for &(addr, dwords) in buffers {
         walk(st, queue, addr, dwords, 0);
+    }
+    if let Some(f) = st.exec.as_mut() {
+        f.end();
     }
 }

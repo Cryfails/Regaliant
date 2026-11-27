@@ -1,0 +1,1065 @@
+//! `DS_NATIVE_EXEC=verify` (with the shadow, `DS_NATIVE_SHADOW=1`, and front
+//! end 4's held pages off, `DS_C4=0`): the native executor beside the
+//! translated renderer, stage 1 of NATIVE-DESIGN.md 7a-7d. The shadow's walk
+//! turns each submission into ops (dispatches of programs that bind buffers
+//! only, CP writes, waits, DMA copies and fills, flips) with the memory
+//! rule's uploads ([`Rule`]); a thread of its own runs them on the native
+//! device (`native::exec`), each title queue from a cursor of its own.
+//! Nothing reaches guest memory or the title.
+//!
+//! Every `DS_NATIVE_EXEC_CHECK` flips (default 60) the title is held at two
+//! frame ends in a row while main's queues and the executor finish their
+//! work: at the first the executor's state is synced from guest memory (the
+//! pages it owns and its labels; what it had not run yet is dropped), at the
+//! second the pages its work wrote in that one frame are compared with guest
+//! memory (the translated renderer's results there: front end 2 writes every
+//! GPU write back) and synced again. A line per check (`native exec:`).
+
+use super::shadow::Prog;
+use ::native::exec::{Exec, Groups, Pipe};
+use ::native::pm4::op;
+use ::native::record::Writer;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC").ok().as_deref() == Some("verify"))
+}
+
+fn check_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
+}
+
+/// The span the executor mirrors (main's GPU span).
+const SPAN_BASE: u64 = 0x10_0000_0000;
+const SPAN_END: u64 = 0x18_0000_0000;
+const PAGE: u64 = 4096;
+/// A bound range larger than this is taken at this size by the memory rule
+/// (counted).
+const RANGE_CAP: u64 = 64 << 20;
+/// Upload bytes the executor may have queued before the title's
+/// submissions wait for it.
+const QUEUED_MAX: u64 = 1 << 30;
+/// A wait blocked this long while nothing else runs passes if guest memory
+/// satisfies it (counted).
+const FORCE_AFTER: Duration = Duration::from_secs(2);
+
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn in_span(a: u64, n: u64) -> bool {
+    a >= SPAN_BASE && a.saturating_add(n.max(1)) <= SPAN_END
+}
+
+fn readable(a: u64, n: u64) -> bool {
+    crate::gpu::cp::guest_readable(a, n)
+}
+
+/// A 64-bit hash of a guest page's contents (a change detector).
+fn page_hash(a: u64) -> u64 {
+    let w: &[u64] = unsafe { std::slice::from_raw_parts(a as *const u64, (PAGE / 8) as usize) };
+    let (mut x, mut y) = (0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4Fu64);
+    for c in w.chunks_exact(2) {
+        x = (x ^ c[0]).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+        y = (y ^ c[1]).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
+    }
+    x ^ y.rotate_left(17)
+}
+
+fn compare(func: u32, v: u64, r: u64) -> bool {
+    match func & 7 {
+        0 => true,
+        1 => v < r,
+        2 => v <= r,
+        3 => v == r,
+        4 => v != r,
+        5 => v >= r,
+        6 => v > r,
+        _ => false,
+    }
+}
+
+fn guest_value(a: u64, wide: bool) -> Option<u64> {
+    if !readable(a, if wide { 8 } else { 4 }) {
+        return None;
+    }
+    Some(unsafe { if wide { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } })
+}
+
+/// A dispatch as the executor runs it.
+struct Disp {
+    prog: &'static Prog,
+    w: &'static Writer<'static>,
+    wave64: bool,
+    local: [u32; 3],
+    rsrc2: u32,
+    rec: Vec<u32>,
+    groups: Groups,
+}
+
+enum Op {
+    /// Guest bytes copied at the submission, for the mirror.
+    Upload(Vec<(u64, Vec<u8>)>),
+    Dispatch(Box<Disp>),
+    /// A CP write (labels: the executor's promises).
+    Write { addr: u64, data: Vec<u32> },
+    /// `epoch`: the flips the walk had met when it met the wait.
+    Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64 },
+    Fill { addr: u64, bytes: u64, value: u32 },
+    Copy { src: u64, dst: u64, bytes: u64 },
+    Flip,
+    /// The submission's end: its command buffer is submitted.
+    End,
+}
+
+struct Sub {
+    queue: u32,
+    ops: Vec<Op>,
+    upload_bytes: u64,
+}
+
+struct CheckReq {
+    /// Compare the frame since the last sync (else sync only).
+    compare: bool,
+    /// Own pages written since the last sync (sorted) and their last writer.
+    written: Vec<u64>,
+    writer: HashMap<u64, u64>,
+    /// Every own page (sorted): synced from guest memory.
+    sync: Vec<u64>,
+    /// Pages left-out work writes, or work that read such pages wrote
+    /// (since the last sync).
+    tainted: HashSet<u64>,
+    deadline: Instant,
+    reply: SyncSender<CheckRep>,
+}
+
+struct CheckRep {
+    text: String,
+    /// The executor's state was synced (the next frame starts equal).
+    synced: bool,
+}
+
+enum Msg {
+    Sub(Sub),
+    Check(Box<CheckReq>),
+}
+
+/// The memory rule (NATIVE-DESIGN.md 7d): pages the executor's work writes
+/// are its own after their first upload; every other page its commands name
+/// is uploaded at the submission when its contents changed.
+#[derive(Default)]
+struct Rule {
+    own: HashSet<u64>,
+    /// Pages not owned: the hash of the mirror's copy.
+    hashes: HashMap<u64, u64>,
+    /// Pages checked in this submission.
+    checked: HashSet<u64>,
+    /// Own pages written since the last check, and their last writer
+    /// (a program's hash; 0 the CP).
+    written: HashSet<u64>,
+    writer: HashMap<u64, u64>,
+    /// Pages left-out work writes, and pages work that read them wrote.
+    tainted: HashSet<u64>,
+}
+
+#[derive(Default, Clone)]
+struct FStats {
+    subs: u64,
+    dispatches: u64,
+    skipped: BTreeMap<&'static str, u64>,
+    writes: u64,
+    waits: u64,
+    reg_waits: u64,
+    fills: u64,
+    copies: u64,
+    timestamps: u64,
+    other: BTreeMap<u32, u64>,
+    upload_pages: u64,
+    upload_bytes: u64,
+    hashed: u64,
+    capped: u64,
+    unreadable: u64,
+    dropped: u64,
+    ns: u64,
+}
+
+/// The title-side state (under the shadow's lock).
+pub struct Front {
+    tx: SyncSender<Msg>,
+    rule: Rule,
+    queue: u32,
+    ops: Vec<Op>,
+    upload_bytes: u64,
+    flips: u64,
+    /// A held check at the next submission: Some(compare).
+    check_due: Option<bool>,
+    checks: u64,
+    /// A sync hold succeeded at the last flip: the next flip's hold compares.
+    compare_next: bool,
+    dead: bool,
+    stats: FStats,
+}
+
+impl Front {
+    pub fn new() -> Front {
+        let (tx, rx) = sync_channel::<Msg>(4096);
+        std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
+        crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, dead: false, stats: FStats::default() }
+    }
+
+    /// A submission begins (the held check first when one is due).
+    pub fn begin(&mut self, queue: u32) {
+        if let Some(compare) = self.check_due.take() {
+            self.hold_check(compare);
+        }
+        self.queue = queue;
+        self.ops.clear();
+        self.upload_bytes = 0;
+        self.rule.checked.clear();
+    }
+
+    /// The submission ends: its ops go to the executor.
+    pub fn end(&mut self) {
+        if self.dead || self.ops.is_empty() {
+            self.ops.clear();
+            return;
+        }
+        self.ops.push(Op::End);
+        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
+        self.stats.subs += 1;
+        // (The executor's queued uploads bounded: the title waits for it.)
+        let t0 = Instant::now();
+        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < FORCE_AFTER {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        QUEUED_BYTES.fetch_add(sub.upload_bytes, Ordering::Relaxed);
+        let bytes = sub.upload_bytes;
+        if !self.send(Msg::Sub(sub)) {
+            QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn send(&mut self, m: Msg) -> bool {
+        let t0 = Instant::now();
+        let mut m = m;
+        loop {
+            match self.tx.try_send(m) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(back)) => {
+                    if t0.elapsed() > FORCE_AFTER {
+                        self.stats.dropped += 1;
+                        if self.stats.dropped == 1 {
+                            crate::warn!("native exec: the executor is behind by 4096 submissions: a submission dropped (its results diverge from here)");
+                        }
+                        return false;
+                    }
+                    m = back;
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    if !self.dead {
+                        crate::error!("native exec: the executor thread ended: off");
+                    }
+                    self.dead = true;
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// The memory rule for one range a command names: `ups` gets the pages
+    /// to upload now.
+    fn take(&mut self, base: u64, size: u64, write: bool, writer: u64, ups: &mut Vec<u64>) {
+        let size = if size > RANGE_CAP {
+            self.stats.capped += 1;
+            RANGE_CAP
+        } else {
+            size
+        };
+        if size == 0 || base >= SPAN_END || base + size <= SPAN_BASE {
+            return;
+        }
+        let (first, last) = (base.max(SPAN_BASE) >> 12, (base + size - 1).min(SPAN_END - 1) >> 12);
+        let whole = readable(first << 12, (last - first + 1) << 12);
+        let r = &mut self.rule;
+        for p in first..=last {
+            if r.own.contains(&p) {
+                if write {
+                    r.written.insert(p);
+                    r.writer.insert(p, writer);
+                }
+                continue;
+            }
+            if r.checked.insert(p) {
+                let a = p << 12;
+                if whole || readable(a, PAGE) {
+                    let h = page_hash(a);
+                    self.stats.hashed += PAGE;
+                    if r.hashes.get(&p) != Some(&h) {
+                        ups.push(p);
+                        r.hashes.insert(p, h);
+                    }
+                } else {
+                    self.stats.unreadable += 1;
+                }
+            }
+            if write {
+                r.own.insert(p);
+                r.hashes.remove(&p);
+                r.written.insert(p);
+                r.writer.insert(p, writer);
+            }
+        }
+    }
+
+    /// The pages in `ups` copied from guest memory into an upload op (runs
+    /// of consecutive pages together).
+    fn upload(&mut self, mut ups: Vec<u64>) {
+        if ups.is_empty() {
+            return;
+        }
+        ups.sort_unstable();
+        ups.dedup();
+        let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut k = 0;
+        while k < ups.len() {
+            let mut e = k + 1;
+            while e < ups.len() && ups[e] == ups[e - 1] + 1 && e - k < 2048 {
+                e += 1;
+            }
+            let (a, n) = (ups[k] << 12, ((e - k) as u64) << 12);
+            if readable(a, n) {
+                let mut v = vec![0u8; n as usize];
+                unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), n as usize) };
+                items.push((a, v));
+            } else {
+                for p in &ups[k..e] {
+                    let a = p << 12;
+                    if readable(a, PAGE) {
+                        let mut v = vec![0u8; PAGE as usize];
+                        unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), PAGE as usize) };
+                        items.push((a, v));
+                    }
+                }
+            }
+            k = e;
+        }
+        let bytes: u64 = items.iter().map(|i| i.1.len() as u64).sum();
+        self.stats.upload_pages += bytes / PAGE;
+        self.stats.upload_bytes += bytes;
+        self.upload_bytes += bytes;
+        self.ops.push(Op::Upload(items));
+    }
+
+    /// A compute dispatch the shadow recorded (`rec`: guest addresses).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {
+        let t = Instant::now();
+        let why = if !prog.layout.handles.is_empty() || prog.plan.resources.iter().any(|r| !matches!(r.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global)) {
+            Some("images, samplers or tables")
+        } else if !prog.plan.errors.is_empty() {
+            Some("plan errors")
+        } else if out.unresolved > 0 {
+            Some("unresolved words")
+        } else if out.unread > 0 {
+            Some("unread words")
+        } else if out.unplaced > 0 {
+            Some("buffers outside the span")
+        } else {
+            None
+        };
+        let ranges = w.buffer_ranges(user, code, &mut super::shadow::Guest);
+        if let Some(why) = why {
+            *self.stats.skipped.entry(why).or_insert(0) += 1;
+            self.note_skipped(prog, &ranges);
+            return;
+        }
+        // (Work that reads what left-out work wrote this frame is tainted, and so is what it writes.)
+        let page_span = |base: u64, size: u64| (base >> 12)..=((base + size.min(RANGE_CAP).max(1) - 1) >> 12);
+        let tainted = !self.rule.tainted.is_empty() && ranges.iter().any(|&(_, base, size)| page_span(base, size).any(|p| self.rule.tainted.contains(&p)));
+        let mut ups = Vec::new();
+        for &(r, base, size) in &ranges {
+            let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
+            self.take(base, size, write, prog.hash, &mut ups);
+            if write && tainted && in_span(base, size) {
+                for p in page_span(base, size) {
+                    self.rule.tainted.insert(p);
+                }
+            }
+        }
+        if let Groups::Indirect(a) = groups {
+            self.take(a, 12, false, 0, &mut ups);
+        }
+        self.upload(ups);
+        let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
+        let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups })));
+        self.stats.dispatches += 1;
+        self.stats.ns += t.elapsed().as_nanos() as u64;
+    }
+
+    /// The writable ranges of work the executor leaves out (its pages are
+    /// reported apart at the check).
+    fn note_skipped(&mut self, prog: &Prog, ranges: &[(usize, u64, u64)]) {
+        for &(r, base, size) in ranges {
+            if !prog.plan.resources.get(r).is_some_and(|x| x.written) || !in_span(base, size) {
+                continue;
+            }
+            let size = size.min(RANGE_CAP);
+            for p in base >> 12..=(base + size.max(1) - 1) >> 12 {
+                self.rule.tainted.insert(p);
+            }
+        }
+    }
+
+    /// A draw's stage (left out in stage 1).
+    pub(super) fn skipped_stage(&mut self, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64) {
+        let ranges = w.buffer_ranges(user, code, &mut super::shadow::Guest);
+        self.note_skipped(prog, &ranges);
+    }
+
+    pub fn skipped_draw(&mut self) {
+        *self.stats.skipped.entry("draws").or_insert(0) += 1;
+    }
+
+    pub fn no_program(&mut self) {
+        *self.stats.skipped.entry("no program").or_insert(0) += 1;
+    }
+
+    /// A label or CP data write: performed in the mirror, its values the
+    /// executor's promises; its page stays guest memory's (labels share
+    /// pages with the CPU's frame data, and waits read the promises).
+    fn cp_write(&mut self, addr: u64, data: Vec<u32>) {
+        self.ops.push(Op::Write { addr, data });
+        self.stats.writes += 1;
+    }
+
+    /// A CP effect the walk met (its packet's payload).
+    pub fn effect(&mut self, opc: u32, p: &[u32]) {
+        let w = |k: usize| p.get(k).copied().unwrap_or(0);
+        let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+        match opc {
+            op::RELEASE_MEM => {
+                let data_sel = (w(1) >> 29) & 7;
+                let a = a64(w(2) & !3, w(3));
+                let data = a64(w(4), w(5));
+                match data_sel {
+                    1 => self.cp_write(a, vec![data as u32]),
+                    2 => self.cp_write(a, vec![data as u32, (data >> 32) as u32]),
+                    3 | 4 => self.stats.timestamps += 1,
+                    _ => {}
+                }
+            }
+            op::WRITE_DATA => {
+                let c = w(0);
+                let dst = (c >> 8) & 0xF;
+                let no_incr = (c >> 16) & 1 != 0;
+                if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
+                    let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
+                    self.cp_write(a64(w(1), w(2)), vals);
+                } else {
+                    *self.stats.other.entry(opc).or_insert(0) += 1;
+                }
+            }
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
+                let c = w(0);
+                if (c >> 4) & 3 != 1 {
+                    self.stats.reg_waits += 1;
+                    return;
+                }
+                let wide = opc == op::WAIT_REG_MEM64;
+                let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
+                self.ops.push(Op::Wait { addr: a64(w(1), w(2)), wide, func: c & 7, reference, mask, epoch: self.flips });
+                self.stats.waits += 1;
+            }
+            op::DMA_DATA => {
+                let (c1, c6) = (w(0), w(5));
+                let src_sel = (c1 >> 29) & 3;
+                let dst_sel = (c1 >> 20) & 3;
+                let bytes = (c6 & 0x03FF_FFFF) as u64;
+                let (sas, das, saic, daic) = ((c6 >> 26) & 1 != 0, (c6 >> 27) & 1 != 0, (c6 >> 28) & 1 != 0, (c6 >> 29) & 1 != 0);
+                let (src, dst) = (a64(w(1), w(2)), a64(w(3), w(4)));
+                if bytes == 0 {
+                    return;
+                }
+                if dst_sel != 0 || das || daic || saic || bytes & 3 != 0 || !in_span(dst, bytes) {
+                    *self.stats.other.entry(opc).or_insert(0) += 1;
+                    return;
+                }
+                let mut ups = Vec::new();
+                match src_sel {
+                    2 => {
+                        self.take(dst, bytes, true, 0, &mut ups);
+                        self.upload(ups);
+                        self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
+                        self.stats.fills += 1;
+                    }
+                    0 | 3 if !sas && in_span(src, bytes) && bytes <= 32 << 20 => {
+                        self.take(src, bytes, false, 0, &mut ups);
+                        self.take(dst, bytes, true, 0, &mut ups);
+                        self.upload(ups);
+                        self.ops.push(Op::Copy { src, dst, bytes });
+                        self.stats.copies += 1;
+                    }
+                    _ => *self.stats.other.entry(opc).or_insert(0) += 1,
+                }
+            }
+            op::ACQUIRE_MEM | op::EVENT_WRITE => {}
+            _ => *self.stats.other.entry(opc).or_insert(0) += 1,
+        }
+    }
+
+    pub fn flip(&mut self) {
+        self.flips += 1;
+        self.ops.push(Op::Flip);
+        if self.flips % check_every() == 0 {
+            self.check_due = Some(false);
+        } else if std::mem::take(&mut self.compare_next) {
+            self.check_due = Some(true);
+        }
+    }
+
+    /// The held check (at a submission after a flip): main's queues finish,
+    /// then the executor drains, compares the frame since the last sync when
+    /// `compare`, and syncs.
+    fn hold_check(&mut self, compare: bool) {
+        if self.dead {
+            return;
+        }
+        self.checks += 1;
+        let n = self.checks;
+        let t0 = Instant::now();
+        for q in crate::gpu::queue_ids() {
+            crate::gpu::enqueue(q, Vec::new(), Some(crate::gpu::Ctl::Finish));
+        }
+        let mut idle = false;
+        while t0.elapsed() < Duration::from_secs(5) && !crate::gpu::shutting_down() {
+            if crate::gpu::queues_idle() {
+                idle = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        if !idle {
+            crate::warn!("native exec: check {n} at flip {} not taken: main's queues did not go idle within 5 s", self.flips);
+            return;
+        }
+        let main_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut written: Vec<u64> = self.rule.written.iter().copied().collect();
+        written.sort_unstable();
+        let mut sync: Vec<u64> = self.rule.own.iter().copied().collect();
+        sync.sort_unstable();
+        let (reply, rx) = sync_channel(1);
+        let req = CheckReq { compare, written, writer: std::mem::take(&mut self.rule.writer), sync, tainted: std::mem::take(&mut self.rule.tainted), deadline: Instant::now() + Duration::from_secs(20), reply };
+        if !self.send(Msg::Check(Box::new(req))) {
+            return;
+        }
+        match rx.recv_timeout(Duration::from_secs(25)) {
+            Ok(rep) => {
+                crate::info!("native exec: {} {n} at flip {} (held {:.0} ms, main's queues idle after {main_ms:.0} ms): {}", if compare { "check" } else { "sync" }, self.flips, t0.elapsed().as_secs_f64() * 1e3, rep.text);
+                if rep.synced {
+                    // Every page the executor owned now holds guest memory's bytes: owned no
+                    // more, its hash that of those bytes (a later change uploads it again).
+                    for p in std::mem::take(&mut self.rule.own) {
+                        let a = p << 12;
+                        if readable(a, PAGE) {
+                            self.rule.hashes.insert(p, page_hash(a));
+                        }
+                    }
+                    self.rule.written.clear();
+                    self.compare_next = !compare;
+                }
+            }
+            Err(_) => crate::warn!("native exec: check {n} at flip {}: no reply from the executor within 25 s", self.flips),
+        }
+        if !compare {
+            return;
+        }
+        let s = std::mem::take(&mut self.stats);
+        let fl = check_every() as f64;
+        let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
+        let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
+        crate::info!(
+            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
+            check_every(),
+            s.subs,
+            s.dispatches,
+            s.ns as f64 / 1e6 / fl,
+            if skipped.is_empty() { "none".to_string() } else { skipped.join(", ") },
+            s.writes,
+            s.waits,
+            s.reg_waits,
+            s.fills,
+            s.copies,
+            s.timestamps,
+            if other.is_empty() { "none".to_string() } else { other.join(", ") },
+            s.upload_pages,
+            s.upload_bytes as f64 / 1048576.0 / fl,
+            s.hashed as f64 / 1048576.0 / fl,
+            s.capped,
+            RANGE_CAP >> 20,
+            s.unreadable,
+            s.dropped,
+            self.rule.own.len(),
+            (self.rule.own.len() as u64 * PAGE) as f64 / 1048576.0
+        );
+    }
+}
+
+#[derive(Default)]
+struct XStats {
+    dispatches: u64,
+    no_pipe: u64,
+    pipes: u64,
+    compile: Duration,
+    errors: u64,
+    forced: u64,
+    /// Waits passed on guest memory's value (the title's CPU's labels).
+    guest_passes: u64,
+    busy: Duration,
+    lag_max: usize,
+}
+
+/// The executor thread's state.
+struct Run {
+    ex: Exec,
+    queues: BTreeMap<u32, VecDeque<Op>>,
+    /// Dword addresses: the values the executor's CP writes gave them.
+    labels: HashMap<u64, u32>,
+    /// Dword addresses: the queues whose CP writes (run or pending) target
+    /// them.
+    writers: HashMap<u64, Vec<u32>>,
+    /// Addresses whose waits a forced pass let through once: guest memory
+    /// may satisfy them too from then on.
+    guest_too: HashSet<u64>,
+    pipes: HashMap<(usize, bool, [u32; 3], u32), Option<Pipe>>,
+    blocked: HashMap<u32, Instant>,
+    flips: u64,
+    /// Flips received (in submissions, run or not).
+    flips_in: u64,
+    stats: XStats,
+}
+
+impl Run {
+    fn take(&mut self, s: Sub) {
+        for o in &s.ops {
+            if let Op::Write { addr, data } = o {
+                for k in 0..data.len() as u64 {
+                    let v = self.writers.entry(addr + 4 * k).or_default();
+                    if !v.contains(&s.queue) {
+                        v.push(s.queue);
+                    }
+                }
+            }
+        }
+        self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip)).count() as u64;
+        let q = self.queues.entry(s.queue).or_default();
+        q.extend(s.ops);
+        let lag: usize = self.queues.values().map(|q| q.len()).sum();
+        self.stats.lag_max = self.stats.lag_max.max(lag);
+    }
+
+    /// The value the executor's own CP writes gave a label, if they did.
+    fn wait_value(&self, addr: u64, wide: bool) -> Option<u64> {
+        let lo = self.labels.get(&addr).copied();
+        let hi = if wide { self.labels.get(&(addr + 4)).copied() } else { Some(0) };
+        match (lo, hi) {
+            (Some(l), Some(h)) => Some(l as u64 | (h as u64) << 32),
+            _ => None,
+        }
+    }
+
+    /// Whether another queue than `q` writes the label (its producer the
+    /// executor runs).
+    fn cross(&self, q: u32, addr: u64, wide: bool) -> bool {
+        let other = |a: u64| self.writers.get(&a).is_some_and(|v| v.iter().any(|&w| w != q));
+        other(addr) || (wide && other(addr + 4))
+    }
+
+    /// A wait passes on the executor's own value of its label; a label
+    /// another queue writes waits for that producer; one only this queue (a
+    /// later reset, say) or no queue writes is the title's CPU's, and guest
+    /// memory decides once a flip the title submitted after the wait has
+    /// arrived (another queue's producer of a label first met would have been
+    /// seen by then: NATIVE-DESIGN.md 7d).
+    fn passes(&self, q: u32, o: &Op) -> bool {
+        let Op::Wait { addr, wide, func, reference, mask, epoch } = *o else { return true };
+        let ok = |v: u64| compare(func, v & mask, reference & mask);
+        if self.wait_value(addr, wide).is_some_and(ok) {
+            return true;
+        }
+        if self.cross(q, addr, wide) {
+            if !self.guest_too.contains(&addr) {
+                return false;
+            }
+        } else if self.flips_in <= epoch {
+            return false;
+        }
+        guest_value(addr, wide).is_some_and(ok)
+    }
+
+    /// Runs every queue until each waits or is empty.
+    fn step(&mut self) -> bool {
+        let mut any = false;
+        let ids: Vec<u32> = self.queues.keys().copied().collect();
+        for q in ids {
+            loop {
+                let Some(o) = self.queues.get(&q).and_then(|v| v.front()) else { break };
+                if !self.passes(q, o) {
+                    self.blocked.entry(q).or_insert_with(Instant::now);
+                    break;
+                }
+                self.blocked.remove(&q);
+                if let Op::Wait { addr, wide, func, reference, mask, .. } = *o {
+                    if !self.wait_value(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)) {
+                        self.stats.guest_passes += 1;
+                    }
+                }
+                let o = self.queues.get_mut(&q).unwrap().pop_front().unwrap();
+                let t = Instant::now();
+                self.run_op(q, o);
+                self.stats.busy += t.elapsed();
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// A wait blocked over `FORCE_AFTER` while nothing runs passes when guest
+    /// memory satisfies it.
+    fn force(&mut self) -> bool {
+        let mut any = false;
+        let ids: Vec<u32> = self.blocked.iter().filter(|(_, t)| t.elapsed() > FORCE_AFTER).map(|(q, _)| *q).collect();
+        for q in ids {
+            let Some(Op::Wait { addr, wide, func, reference, mask, .. }) = self.queues.get(&q).and_then(|v| v.front()) else { continue };
+            let (addr, wide, func, reference, mask) = (*addr, *wide, *func, *reference, *mask);
+            let g = guest_value(addr, wide);
+            if g.is_some_and(|v| compare(func, v & mask, reference & mask)) {
+                self.queues.get_mut(&q).unwrap().pop_front();
+                self.blocked.remove(&q);
+                self.guest_too.insert(addr);
+                self.stats.forced += 1;
+                if self.stats.forced <= 8 {
+                    crate::warn!("native exec: queue {q:#x}: a wait on {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}) blocked over 2 s, own value {:?}: passes on guest memory's {:#x}", self.wait_value(addr, wide), g.unwrap_or(0));
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn run_op(&mut self, q: u32, o: Op) {
+        let r = match o {
+            Op::Upload(v) => {
+                let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
+                let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
+                let r = self.ex.upload_many(&items);
+                QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                r
+            }
+            Op::Dispatch(d) => self.dispatch(*d),
+            Op::Write { addr, data } => {
+                for (k, v) in data.iter().enumerate() {
+                    self.labels.insert(addr + 4 * k as u64, *v);
+                }
+                if in_span(addr, 4 * data.len() as u64) {
+                    self.ex.write(addr, &data)
+                } else {
+                    Ok(())
+                }
+            }
+            Op::Fill { addr, bytes, value } => self.ex.fill(addr, bytes, value),
+            Op::Copy { src, dst, bytes } => self.ex.copy(src, dst, bytes),
+            Op::Wait { .. } => Ok(()),
+            Op::Flip => {
+                self.flips += 1;
+                Ok(())
+            }
+            Op::End => self.ex.flush(),
+        };
+        if let Err(e) = r {
+            self.stats.errors += 1;
+            if self.stats.errors <= 8 {
+                crate::error!("native exec: queue {q:#x}: {e}");
+            }
+        }
+    }
+
+    fn dispatch(&mut self, d: Disp) -> Result<(), String> {
+        let key = (d.prog as *const Prog as usize, d.wave64, d.local, d.rsrc2);
+        if !self.pipes.contains_key(&key) {
+            let mut spec = d.prog.spec.clone();
+            spec.cs_local_size = d.local;
+            spec.cs_rsrc2 = d.rsrc2;
+            spec.wave64 = d.wave64;
+            let p = match self.ex.pipe(&d.prog.insts, &d.prog.plan, &spec) {
+                Ok(p) => {
+                    self.stats.pipes += 1;
+                    self.stats.compile += p.made_in;
+                    Some(p)
+                }
+                Err(e) => {
+                    if self.stats.no_pipe < 8 {
+                        crate::warn!("native exec: program {:016x} (group {:?}): no pipeline: {e}", d.prog.hash, d.local);
+                    }
+                    None
+                }
+            };
+            self.pipes.insert(key, p);
+        }
+        let Some(pipe) = self.pipes.get(&key).and_then(|p| p.as_ref()) else {
+            self.stats.no_pipe += 1;
+            return Ok(());
+        };
+        let mut rec = d.rec;
+        self.ex.place(d.w, &d.prog.plan, &mut rec)?;
+        self.ex.dispatch(pipe, &rec, d.groups)?;
+        self.stats.dispatches += 1;
+        Ok(())
+    }
+
+    fn blocked_at(&self) -> String {
+        let v: Vec<String> = self
+            .queues
+            .iter()
+            .filter_map(|(q, ops)| match ops.front() {
+                Some(Op::Wait { addr, reference, func, wide, mask, .. }) => Some(format!("queue {q:#x} on {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}, own value {:?}, guest {:?}, written by {:?})", self.wait_value(*addr, *wide), guest_value(*addr, *wide), self.writers.get(addr))),
+                _ => None,
+            })
+            .collect();
+        v.join(", ")
+    }
+
+    /// The held check (main's queues idle, the title held): with `drained`
+    /// every op the executor was given has run, else what is left is dropped
+    /// (the translated renderer ran it); a compare check then sets every
+    /// page the executor's work wrote since the last sync against guest
+    /// memory; then every page it owns and every label it writes is synced
+    /// from guest memory.
+    fn check(&mut self, c: CheckReq, drained: bool) -> CheckRep {
+        let t0 = Instant::now();
+        let mut dropped = 0u64;
+        if !drained {
+            for q in self.queues.values_mut() {
+                for o in q.drain(..) {
+                    if let Op::Upload(v) = &o {
+                        let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
+                        QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    }
+                    dropped += 1;
+                }
+            }
+            self.blocked.clear();
+        }
+        if let Err(e) = self.ex.wait_idle() {
+            return CheckRep { text: format!("not taken: {e}"), synced: false };
+        }
+        let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
+        let runs = |pages: &[u64]| -> Vec<(u64, u64)> {
+            let mut v: Vec<(u64, u64)> = Vec::new();
+            for &p in pages {
+                match v.last_mut() {
+                    Some(r) if r.0 + r.1 == p && r.1 < 2048 => r.1 += 1,
+                    _ => v.push((p, 1)),
+                }
+            }
+            v
+        };
+        let (mut equal, mut differ, mut unread, mut dwords, mut close, mut taint_equal, mut taint_differ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_writer: HashMap<u64, (u64, u64, String)> = HashMap::new();
+        let comparing = c.compare && drained;
+        if comparing {
+            for (p0, n) in runs(&c.written) {
+                let (a, bytes) = (p0 << 12, n << 12);
+                let mut mine = vec![0u8; bytes as usize];
+                if self.ex.read(a, &mut mine).is_err() {
+                    unread += n;
+                    continue;
+                }
+                for k in 0..n {
+                    let pa = a + (k << 12);
+                    if !readable(pa, PAGE) {
+                        unread += 1;
+                        continue;
+                    }
+                    let p = pa >> 12;
+                    let tainted = c.tainted.contains(&p);
+                    let g = unsafe { std::slice::from_raw_parts(pa as *const u8, PAGE as usize) };
+                    let m = &mine[(k << 12) as usize..((k + 1) << 12) as usize];
+                    if g == m {
+                        if tainted {
+                            taint_equal += 1;
+                        } else {
+                            equal += 1;
+                        }
+                        continue;
+                    }
+                    if tainted {
+                        taint_differ += 1;
+                        continue;
+                    }
+                    let d = ::native::check::compare(m, g);
+                    differ += 1;
+                    dwords += d.dwords as u64;
+                    close += d.float_close as u64;
+                    let class = names.get(&crate::engine::owner(pa)).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("owner {}", crate::engine::owner(pa)));
+                    *by_class.entry(class).or_insert(0) += 1;
+                    let wr = c.writer.get(&p).copied().unwrap_or(0);
+                    let e = by_writer.entry(wr).or_insert((0, 0, String::new()));
+                    e.0 += 1;
+                    e.1 += d.dwords as u64;
+                    if e.2.is_empty() {
+                        let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                        if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
+                            e.2 = format!("{:#x}: native {:#x}, translated {:#x}", pa + 4 * i as u64, rd(m, i), rd(g, i));
+                        }
+                    }
+                }
+            }
+        }
+        let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;
+        // Every own page synced from guest memory, and every label the executor's CP writes.
+        let mut synced = 0u64;
+        for (p0, n) in runs(&c.sync) {
+            let (a, bytes) = (p0 << 12, n << 12);
+            if readable(a, bytes) {
+                let sl = unsafe { std::slice::from_raw_parts(a as *const u8, bytes as usize) };
+                if self.ex.upload_many(&[(a, sl)]).is_ok() {
+                    synced += n;
+                }
+            } else {
+                for k in 0..n {
+                    let pa = a + (k << 12);
+                    if readable(pa, PAGE) {
+                        let sl = unsafe { std::slice::from_raw_parts(pa as *const u8, PAGE as usize) };
+                        if self.ex.upload_many(&[(pa, sl)]).is_ok() {
+                            synced += 1;
+                        }
+                    }
+                }
+            }
+            // (The uploads read guest memory while the title is held: done before the next run.)
+            if self.ex.wait_idle().is_err() {
+                break;
+            }
+        }
+        let _ = self.ex.wait_idle();
+        let mut labels = 0u64;
+        let addrs: Vec<u64> = self.writers.keys().copied().collect();
+        for a in addrs {
+            if let Some(v) = guest_value(a, false) {
+                self.labels.insert(a, v as u32);
+                labels += 1;
+            }
+        }
+        self.guest_too.clear();
+        let s = &self.stats;
+        let mut cls: Vec<(String, u64)> = by_class.into_iter().collect();
+        cls.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut wrs: Vec<(u64, (u64, u64, String))> = by_writer.into_iter().collect();
+        wrs.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let head = if comparing {
+            format!(
+                "{} pages the executor's work wrote in the frame: {equal} equal, {differ} differ ({dwords} dwords, {close} of them within float tolerance), {unread} unread; of those that read what left-out work wrote, {taint_equal} equal and {taint_differ} differ; differing by allocator: {}; by last writer (pages, dwords, the first): {}",
+                c.written.len(),
+                if cls.is_empty() { "none".to_string() } else { cls.iter().take(6).map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") },
+                if wrs.is_empty() { "none".to_string() } else { wrs.iter().take(8).map(|(h, (n, d, ex))| format!("{} {n} {d} ({ex})", if *h == 0 { "the CP".to_string() } else { format!("{h:016x}") })).collect::<Vec<_>>().join("; ") }
+            )
+        } else if c.compare {
+            format!("not compared: the executor had not run {dropped} ops at the hold ({})", self.blocked_at())
+        } else if drained {
+            "synced".to_string()
+        } else {
+            format!("synced, {dropped} ops it had not run dropped")
+        };
+        let x = self.ex.stats;
+        let text = format!(
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            s.dispatches,
+            s.no_pipe,
+            s.pipes,
+            s.compile.as_secs_f64() * 1e3,
+            s.errors,
+            s.forced,
+            s.guest_passes,
+            s.lag_max,
+            s.busy.as_secs_f64() * 1e3,
+            x.submits,
+            x.upload_bytes >> 20,
+            (self.ex.mirror.pages * self.ex.mirror.page) >> 20
+        );
+        CheckRep { text, synced: true }
+    }
+}
+
+fn run(rx: Receiver<Msg>) {
+    // The native device only after the translated renderer's (livecheck.rs).
+    let t0 = Instant::now();
+    while crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ex = match ::native::gpu::Gpu::new().and_then(|g| Exec::new(g, SPAN_BASE, SPAN_END - SPAN_BASE)) {
+        Ok(x) => x,
+        Err(e) => {
+            crate::error!("native exec: no native executor: {e}");
+            return;
+        }
+    };
+    crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB)", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10);
+    let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, stats: XStats::default() };
+    let mut check: Option<Box<CheckReq>> = None;
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Sub(s)) => r.take(s),
+                Ok(Msg::Check(c)) => check = Some(c),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        if r.step() {
+            continue;
+        }
+        let idle = r.queues.values().all(|q| q.is_empty());
+        if idle {
+            if let Some(c) = check.take() {
+                if Instant::now() < c.deadline {
+                    let reply = c.reply.clone();
+                    let rep = r.check(*c, true);
+                    let _ = reply.send(rep);
+                }
+                continue;
+            }
+            let _ = r.ex.flush();
+        } else {
+            let _ = r.ex.flush();
+            // (While a check holds the title nothing new arrives: a queue that waits
+            // a second is not going to pass, and the check drops what is left.)
+            let stuck = r.blocked.values().map(|t| t.elapsed()).min().is_some_and(|d| d > Duration::from_secs(1));
+            if check.as_ref().is_some_and(|c| stuck || Instant::now() > c.deadline - Duration::from_secs(5)) {
+                let c = check.take().unwrap();
+                if Instant::now() < c.deadline {
+                    let reply = c.reply.clone();
+                    let rep = r.check(*c, false);
+                    let _ = reply.send(rep);
+                }
+                continue;
+            }
+            if r.force() {
+                continue;
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(if idle { 20 } else { 1 })) {
+            Ok(Msg::Sub(s)) => r.take(s),
+            Ok(Msg::Check(c)) => check = Some(c),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}

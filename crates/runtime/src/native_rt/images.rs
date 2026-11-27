@@ -50,6 +50,8 @@ pub struct Reg {
     made: HashMap<(u32, u32), Result<(), String>>,
     pub images: HashMap<ImageKey, Img>,
     views: Vec<vk::ImageView>,
+    /// Attachment views by (image, format, level, layer).
+    att: HashMap<(ImageKey, i32, u32, u32), vk::ImageView>,
     made_samplers: Vec<vk::Sampler>,
     dummies: HashMap<(i32, bool, u8), (NImage, vk::ImageView)>,
     /// Images the executor's dispatches bound for storage since the last
@@ -339,9 +341,15 @@ impl Reg {
             let same_layout = main_key.width == key.width && main_key.height == key.height && main_key.ty3d == key.ty3d && (key.ty3d || main_key.layers >= count) && {
                 let a = texel_size(main_key.format);
                 let b = texel_size(key.format);
-                a == b || (crate::gpu::images::is_depth(main_key.format) && (b == 4 || (b == 1 && key.format == vk::Format::R8_UINT)))
+                a == b || (crate::gpu::images::is_depth(main_key.format) && (b == 4 || (b == 1 && key.format == vk::Format::R8_UINT) || crate::gpu::images::is_depth(key.format)))
             };
-            let want = Exec::level_bytes(&img.n, level, count, texel_size(key.format));
+            // (Depth formats: the depth aspect's bytes, as main's readback gives them.)
+            let unit = match key.format {
+                vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => 2,
+                f if crate::gpu::images::is_depth(f) => 4,
+                f => texel_size(f),
+            };
+            let want = Exec::level_bytes(&img.n, level, count, unit);
             if !same_layout || data.len() as u64 != want {
                 self.stats.sync_failed += 1;
                 *self.why.entry(format!("fill: main's image differs ({:?} {}x{}x{} for {:?} {}x{}x{})", main_key.format, main_key.width, main_key.height, main_key.layers, key.format, key.width, key.height, key.layers)).or_insert(0) += 1;
@@ -443,6 +451,46 @@ impl Reg {
             "images its dispatches wrote: {equal} equal, {differ} differ, {tainted_n} written by left-out work too, {failed} not compared{}",
             if top.is_empty() { String::new() } else { format!("; differing by last writer: {}", top.join("; ")) }
         )
+    }
+
+    /// The executor's image for a render target's key: the image of that
+    /// key, else one at the same base of the same size and texel size (a
+    /// texture's key of the same memory), else a new one filled from main's
+    /// cache.
+    fn target_image(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        if self.images.contains_key(key) {
+            return Ok(*key);
+        }
+        let tb = texel_size(key.format);
+        let depth = crate::gpu::images::is_depth(key.format);
+        if !depth {
+            if let Some(k) = self.images.keys().find(|k| k.base == key.base && k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && texel_size(k.format) == tb && !crate::gpu::images::is_depth(k.format)) {
+                return Ok(*k);
+            }
+        }
+        let d = ImageDesc { format: key.format, width: key.width, height: key.height, layers: key.layers, levels: key.levels, ty3d: key.ty3d, cube: false };
+        let n = ex.make_image(&d)?;
+        self.stats.images += 1;
+        self.images.insert(*key, Img { n, synced: false });
+        if self.sync_one(ex, key).is_ok() {
+            self.stats.first_syncs += 1;
+        }
+        Ok(*key)
+    }
+
+    /// The attachment view a draw's target needs.
+    pub fn target_view(&mut self, ex: &mut Exec, s: &super::draws::Surface) -> Result<vk::ImageView, String> {
+        let k = self.target_image(ex, &s.key)?;
+        let img = &self.images[&k];
+        let level = s.mip.min(k.levels.max(1) - 1);
+        let layer = if k.ty3d { 0 } else { s.slice.min(k.layers.max(1) - 1) };
+        let ak = (k, s.key.format.as_raw(), level, layer);
+        if let Some(v) = self.att.get(&ak) {
+            return Ok(*v);
+        }
+        let v = ex.attachment_view(&img.n, s.key.format, level, layer)?;
+        self.att.insert(ak, v);
+        Ok(v)
     }
 
     pub fn line(&self) -> String {

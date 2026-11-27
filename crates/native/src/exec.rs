@@ -15,7 +15,9 @@
 use crate::gpu::{Buffer, Gpu, Mirror};
 use crate::record::Writer;
 
+mod gfx;
 mod images;
+pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
 use std::collections::VecDeque;
@@ -57,6 +59,7 @@ pub enum Groups {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub dispatches: u64,
+    pub draws: u64,
     pub indirect: u64,
     pub uploads: u64,
     pub upload_bytes: u64,

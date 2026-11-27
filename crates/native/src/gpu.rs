@@ -283,6 +283,8 @@ impl Gpu {
             sparse_residency_buffer: sparse_ok as vk::Bool32,
             sampler_anisotropy: base.sampler_anisotropy,
             depth_clamp: base.depth_clamp,
+            multi_draw_indirect: base.multi_draw_indirect,
+            draw_indirect_first_instance: base.draw_indirect_first_instance,
             independent_blend: base.independent_blend,
             shader_sampled_image_array_dynamic_indexing: base.shader_sampled_image_array_dynamic_indexing,
             shader_storage_image_array_dynamic_indexing: base.shader_storage_image_array_dynamic_indexing,
@@ -300,6 +302,7 @@ impl Gpu {
             .shader_sampled_image_array_non_uniform_indexing(have12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE)
             .shader_storage_image_array_non_uniform_indexing(have12.shader_storage_image_array_non_uniform_indexing == vk::TRUE)
             .timeline_semaphore(true)
+            .draw_indirect_count(have12.draw_indirect_count == vk::TRUE)
             .scalar_block_layout(have12.scalar_block_layout == vk::TRUE);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(have13.maintenance4 == vk::TRUE);
         // Optional extensions the modules may use.
@@ -625,7 +628,8 @@ impl Gpu {
         if !self.sparse {
             return Err("the device has no sparse buffers".into());
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        // (Index buffers and indirect arguments are read from it too.)
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
         let ci = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "mirror buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };

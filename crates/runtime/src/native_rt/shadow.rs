@@ -291,7 +291,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator),
                 (0, _, _) => f.no_program(),
-                _ => f.skipped_stage(prog, w, &user, addr),
+                _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok()),
             }
         }
         st.buf = buf;
@@ -400,14 +400,16 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 in_records += ns;
                 st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
             }
-            Some(Command::Draw { .. }) | Some(Command::DrawIndirect { .. }) => {
+            Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
                 st.frame.commands += 1;
                 st.frame.draws += 1;
                 if let Some(f) = st.exec.as_mut() {
-                    f.skipped_draw();
-                    f.draw_targets(&regs);
+                    f.draw_begin();
                 }
                 let ns = record(st, &regs, &[2, 1], None);
+                if let Some(f) = st.exec.as_mut() {
+                    f.draw_end(&regs, &ds, &c);
+                }
                 in_records += ns;
                 st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
             }

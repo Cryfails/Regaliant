@@ -237,9 +237,11 @@ fn check_every() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
 }
 
-/// The span the executor mirrors (main's GPU span).
+/// The span the executor mirrors: main's GPU span (0x10_0000_0000 to 0x18_0000_0000) and as
+/// much again above it. Its mirror is sparse (only pages its work touches are bound): in 4-2 a
+/// compute program's buffers lay above main's span and its work was left out.
 const SPAN_BASE: u64 = 0x10_0000_0000;
-const SPAN_END: u64 = 0x18_0000_0000;
+const SPAN_END: u64 = 0x20_0000_0000;
 const PAGE: u64 = 4096;
 /// A bound range larger than this is taken at this size by the memory rule
 /// (counted), in the compared frame `EXACT_CAP`.

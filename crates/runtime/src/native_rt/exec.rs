@@ -1341,7 +1341,11 @@ impl Front {
                 } else {
                     (0, "unreadable".to_string())
                 };
-                crate::info!("native exec: trace {:016x} #{}: r{r} {base:#x}+{size:#x} {} hash {h:016x} [{head}]; the last wait before it in this submission {:x?}; queue {:#x}", prog.hash, self.traced_ranges.len(), if write { "written" } else { "read" }, last_wait, self.queue);
+                // (A read range's first page: the programs that wrote it in the frame so far, in
+                // walk order, 0 for the CP.)
+                let p0 = base >> 12;
+                let ws: Vec<String> = if write { Vec::new() } else { self.rule.log.iter().filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|(_, _, w)| format!("{:08x}", w >> 32)).collect() };
+                crate::info!("native exec: trace {:016x} #{}: r{r} {base:#x}+{size:#x} {} hash {h:016x} [{head}]; the last wait before it in this submission {:x?}; queue {:#x}; its page's writers in the frame: [{}]", prog.hash, self.traced_ranges.len(), if write { "written" } else { "read" }, last_wait, self.queue, ws.join(" "));
                 if !write {
                     self.traced_ranges.push((prog.hash, base, n, h));
                 }
@@ -2231,6 +2235,8 @@ impl Front {
 
 #[derive(Default)]
 struct XStats {
+    /// Traced dispatches whose inputs were read before they ran.
+    read_traces: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -2704,6 +2710,26 @@ impl Run {
     }
 
     fn dispatch(&mut self, d: Disp) -> Result<(), String> {
+        // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
+        // ranges as it will read them, the mirror's first words now, beside the walk's guest
+        // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
+        if std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1") && super::images::traced(d.prog.hash) && self.stats.read_traces < 64 {
+            self.stats.read_traces += 1;
+            let ranges = d.w.buffer_ranges(&d.src.0, d.src.1, &mut super::shadow::Guest);
+            let mut parts: Vec<String> = Vec::new();
+            for (r, base, size) in ranges {
+                let n = size.min(32) as usize & !3;
+                if n == 0 || !self.ex.mirror.contains(base, n as u64) {
+                    continue;
+                }
+                let mut b = vec![0u8; n];
+                if self.ex.read(base, &mut b).is_ok() {
+                    let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                    parts.push(format!("r{r} {base:#x}+{size:#x} [{}]", w.join(" ")));
+                }
+            }
+            crate::info!("native exec: trace {:016x} before it runs, the mirror: {}", d.prog.hash, parts.join("; "));
+        }
         let key = (d.prog as *const Prog as usize, d.wave64, d.local, d.rsrc2);
         if !self.pipes.contains_key(&key) {
             let mut spec = d.prog.spec.clone();

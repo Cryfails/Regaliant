@@ -7136,7 +7136,10 @@ impl Images {
         let image = self.map[&k].image;
         let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
         let (depth, base, n) = if k.ty3d { ((k.layers >> level).max(1), 0, 1) } else { (1, layer, count.max(1)) };
-        let (aspect, unit) = if is_depth(k.format) {
+        let (aspect, unit) = if key.format == vk::Format::R8_UINT && has_stencil(k.format) {
+            // (A stencil plane read as a texture: the stencil aspect, a byte a texel.)
+            (vk::ImageAspectFlags::STENCIL, 1u64)
+        } else if is_depth(k.format) {
             (vk::ImageAspectFlags::DEPTH, if matches!(k.format, vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT) { 2u64 } else { 4 })
         } else {
             (vk::ImageAspectFlags::COLOR, texel_bytes(k.format) as u64)

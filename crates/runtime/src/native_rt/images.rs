@@ -330,13 +330,16 @@ impl Reg {
                 Err(e) => {
                     self.stats.sync_failed += 1;
                     *self.why.entry(format!("fill: {}", e.chars().take(40).collect::<String>())).or_insert(0) += 1;
+                    if self.stats.sync_failed <= 12 {
+                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels{}{}) not filled from main's cache: {e}; main has at that address: {}", key.base, key.width, key.height, key.layers, key.format, key.levels, if key.ty3d { ", 3D" } else { "" }, if key.cube { ", cube" } else { "" }, crate::gpu::images::with(|im| im.at_base_report(key.base)));
+                    }
                     return Err(e);
                 }
             };
             let same_layout = main_key.width == key.width && main_key.height == key.height && main_key.ty3d == key.ty3d && (key.ty3d || main_key.layers >= count) && {
                 let a = texel_size(main_key.format);
                 let b = texel_size(key.format);
-                a == b || (crate::gpu::images::is_depth(main_key.format) && b == 4)
+                a == b || (crate::gpu::images::is_depth(main_key.format) && (b == 4 || (b == 1 && key.format == vk::Format::R8_UINT)))
             };
             let want = Exec::level_bytes(&img.n, level, count, texel_size(key.format));
             if !same_layout || data.len() as u64 != want {

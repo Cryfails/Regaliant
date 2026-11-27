@@ -40,6 +40,7 @@ pub struct IStats {
     pub released: u64,
     /// Dummy views reported (`make_view`).
     pub dummy_reports: u64,
+    pub storage_dummy_reports: u64,
     pub remade: u64,
     pub samplers: u64,
     pub failed: u64,
@@ -590,8 +591,15 @@ impl Reg {
         for k in 0..count {
             let v = if !fits || (storage && !img_storage) {
                 // (Which views fall back to a dummy and why: stores to one land nowhere.)
-                if k == 0 && self.stats.dummy_reports < 24 {
-                    self.stats.dummy_reports += 1;
+                // (Storage dummies, where stores vanish, have their own count: the sampled cube
+                // dummy of every checked frame had used up the shared one.)
+                let shown = if storage { self.stats.storage_dummy_reports < 64 } else { self.stats.dummy_reports < 24 };
+                if k == 0 && shown {
+                    if storage {
+                        self.stats.storage_dummy_reports += 1;
+                    } else {
+                        self.stats.dummy_reports += 1;
+                    }
                     crate::info!("native exec: view {i} ({}) of {:#x} {}x{}x{} {:?} made a dummy: view type {vt:?} fits {fits}, the image {}", if storage { "storage" } else { "sampled" }, key.base, key.width, key.height, key.layers, key.format, if img_storage { "takes storage" } else { "takes no storage" });
                 }
                 self.dummy(ex, vt, storage, view.class)?

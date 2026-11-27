@@ -750,6 +750,36 @@ impl Reg {
         Ok(())
     }
 
+    /// After a traced program ran (`DS_NATIVE_EXEC_TRACE_READ=1`): its storage
+    /// images' first level, the share of non-zero bytes (a store that left
+    /// zeros, or a later clear, told apart).
+    pub fn trace_after(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) {
+        if !traced(writer) || std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut v: Vec<String> = Vec::new();
+        for h in &layout.handles {
+            if !matches!(h.kind, HandleKind::Storage { .. } | HandleKind::StorageMips { .. }) {
+                continue;
+            }
+            let i = rec.get(h.at as usize).copied().unwrap_or(0);
+            let Some(raw) = self.storage.get(&i).map(|(r, _)| *r) else { continue };
+            let Some(k) = Images::key_of(&Tsharp::decode(&raw)) else { continue };
+            let rk = self.resolved(&k);
+            let Some(img) = self.images.get(&rk) else { continue };
+            let count = if rk.ty3d { 1 } else { rk.layers.max(1) };
+            let len = Exec::level_bytes(&img.n, 0, count, unit_of(rk.format));
+            if len > (128 << 20) {
+                continue;
+            }
+            if let Ok(b) = ex.read_level(&img.n, 0, 0, count, len) {
+                let nz = b.iter().filter(|&&x| x != 0).count();
+                v.push(format!("storage {i} {:#x} {}x{} {:?}: {nz} of {} bytes non-zero", rk.base, rk.width, rk.height, rk.format, b.len()));
+            }
+        }
+        crate::info!("native exec: trace {writer:016x} after it ran: {}", v.join("; "));
+    }
+
     /// Main's texels of an image's levels into the executor's image (the
     /// title held and main's queues idle, or as main has them now for a new
     /// image).

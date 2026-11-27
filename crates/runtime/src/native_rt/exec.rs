@@ -3027,6 +3027,9 @@ impl Run {
         self.ex.rec_loads[0] = d.own_loads.clone();
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.checkpoint(d.prog.hash, false);
+        if !d.prog.layout.handles.is_empty() {
+            self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+        }
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
         r?;

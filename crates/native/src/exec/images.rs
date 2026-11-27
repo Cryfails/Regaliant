@@ -307,6 +307,45 @@ impl Exec {
         Ok(out)
     }
 
+    /// The stencil aspect of `src` copied into `dst` (an R8_UINT color image of
+    /// its size and layers) through a device buffer, after the work recorded
+    /// before it: a color view's swizzle is applied by every driver, a
+    /// stencil-aspect view's is not (the tile classifier read 0 from the
+    /// second component of one in 5-2).
+    pub fn copy_stencil(&mut self, src: &NImage, dst: &NImage) -> Result<(), String> {
+        let d = &src.desc;
+        let layers = d.layers.max(1);
+        let plane = d.width as u64 * d.height as u64;
+        let len = plane * layers as u64;
+        if self.stencil_buf.as_ref().is_none_or(|b| b.size < len) {
+            if let Some(old) = self.stencil_buf.take() {
+                self.wait_idle()?;
+                unsafe {
+                    self.gpu.device.destroy_buffer(old.buffer, None);
+                    self.gpu.device.free_memory(old.memory, None);
+                }
+            }
+            self.stencil_buf = Some(self.gpu.buffer(len, false)?);
+        }
+        let buf = self.stencil_buf.as_ref().map(|b| b.buffer).unwrap_or_default();
+        let region = |l: u32, aspect: vk::ImageAspectFlags| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(l as u64 * plane)
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: l, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: d.width, height: d.height, depth: 1 })
+        };
+        let from: Vec<vk::BufferImageCopy> = (0..layers).map(|l| region(l, vk::ImageAspectFlags::STENCIL)).collect();
+        let to: Vec<vk::BufferImageCopy> = (0..layers).map(|l| region(l, vk::ImageAspectFlags::COLOR)).collect();
+        let cb = self.cb()?;
+        self.full_barrier(cb);
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, buf, &from) };
+        self.full_barrier(cb);
+        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, buf, dst.image, vk::ImageLayout::GENERAL, &to) };
+        self.full_barrier(cb);
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Puts a view or sampler into the heap (`Gpu::heap_put`).
     pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
         self.gpu.heap_put(binding, index, view, sampler);

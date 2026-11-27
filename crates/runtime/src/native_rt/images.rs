@@ -83,6 +83,9 @@ pub struct Reg {
     /// The depth-stencil image each stencil plane the draws bind belongs to
     /// (`note_stencil`), as main's `stencil_of`.
     stencil_of: HashMap<u64, ImageKey>,
+    /// Per depth image: the R8_UINT color image its stencil is copied into at
+    /// each use and sampled through (`refresh_stencil`).
+    stencil_copies: HashMap<ImageKey, NImage>,
     /// The images bound, targeted or fed since the last sync: the working
     /// set `release_unused` keeps.
     used: HashSet<ImageKey>,
@@ -321,6 +324,9 @@ impl Reg {
             for img in self.retired.drain(..) {
                 d.destroy_image(img.n.image, None);
             }
+            for (_, n) in self.stencil_copies.drain() {
+                d.destroy_image(n.image, None);
+            }
         }
         ex.images.free(&ex.gpu.device);
         ex.images.bytes = 0;
@@ -537,7 +543,11 @@ impl Reg {
                     _ => (vk::ImageViewType::TYPE_2D, t.base_array.min(dk.layers.saturating_sub(1)), 1),
                 };
                 self.used.insert(dk);
-                let v = ex.stencil_view(&self.images[&dk].n, vt, comps, base_layer, layers)?;
+                // (Its stencil copied into an R8_UINT color image at each use (`refresh_stencil`)
+                // and that one viewed: a stencil-aspect view's swizzle is not applied by every
+                // driver, and the tile classifier read 0 from the second component of one.)
+                self.ensure_stencil_copy(ex, dk)?;
+                let v = ex.image_view(&self.stencil_copies[&dk], vt, vk::Format::R8_UINT, comps, 0, 1, base_layer, layers, false)?;
                 self.views.push(v);
                 self.stats.views += 1;
                 self.stats.stencil_views += 1;
@@ -653,15 +663,49 @@ impl Reg {
 
     /// Makes what a dispatch's handles name (its record's indices) and notes
     /// the images it binds for storage as written by `writer`.
+    /// The R8_UINT color image a depth image's stencil is copied into, made on
+    /// first use (released with the images at a sync).
+    fn ensure_stencil_copy(&mut self, ex: &mut Exec, dk: ImageKey) -> Result<(), String> {
+        if self.stencil_copies.contains_key(&dk) {
+            return Ok(());
+        }
+        let d = &self.images[&dk].n.desc;
+        let desc = ImageDesc { format: vk::Format::R8_UINT, width: d.width, height: d.height, layers: d.layers.max(1), levels: 1, ty3d: false, cube: false };
+        let n = ex.make_image(&desc)?;
+        self.stencil_copies.insert(dk, n);
+        Ok(())
+    }
+
+    /// A sampled T# over a stencil plane the draws bind: the depth image's
+    /// stencil copied into its color image now, after the work before.
+    fn refresh_stencil(&mut self, ex: &mut Exec, i: u32) -> Result<(), String> {
+        if i == 0 {
+            return Ok(());
+        }
+        let Some(raw) = self.sampled.get(&i).map(|(r, _)| *r) else { return Ok(()) };
+        let t = Tsharp::decode(&raw);
+        if Images::key_of(&t).map(|k| k.format) != Some(vk::Format::R8_UINT) {
+            return Ok(());
+        }
+        let Some(dk) = self.stencil_of.get(&t.base).copied().filter(|k| self.images.contains_key(k)) else { return Ok(()) };
+        self.ensure_stencil_copy(ex, dk)?;
+        ex.copy_stencil(&self.images[&dk].n, &self.stencil_copies[&dk])
+    }
+
     pub fn prepare(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) -> Result<(), String> {
         for h in &layout.handles {
             let at = h.at as usize;
             let get = |k: usize| rec.get(at + k).copied().unwrap_or(0);
             match h.kind {
-                HandleKind::Sampled { .. } => self.ensure_view(ex, get(0), false)?,
+                HandleKind::Sampled { .. } => {
+                    self.ensure_view(ex, get(0), false)?;
+                    self.refresh_stencil(ex, get(0))?;
+                }
                 HandleKind::Sampled3dOr2d { .. } => {
                     self.ensure_view(ex, get(0), false)?;
                     self.ensure_view(ex, get(1), false)?;
+                    self.refresh_stencil(ex, get(0))?;
+                    self.refresh_stencil(ex, get(1))?;
                 }
                 HandleKind::Storage { .. } | HandleKind::StorageMips { .. } => {
                     let i = get(0);
@@ -678,6 +722,7 @@ impl Reg {
                 HandleKind::Table { .. } => {
                     for k in 0..IMAGE_TABLE_LEN as usize {
                         self.ensure_view(ex, get(k), false)?;
+                        self.refresh_stencil(ex, get(k))?;
                     }
                 }
                 HandleKind::Sampler => {

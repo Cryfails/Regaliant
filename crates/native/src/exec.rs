@@ -133,6 +133,8 @@ pub struct Exec {
     /// marker, and the markers set (`checkpoint`).
     marks: Vec<(u64, bool)>,
     marked: u64,
+    /// The device buffer stencil copies pass through (`copy_stencil`).
+    pub(crate) stencil_buf: Option<Buffer>,
 }
 
 impl Exec {
@@ -153,7 +155,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0 })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, stencil_buf: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -634,7 +636,7 @@ impl Drop for Exec {
         // (Images themselves are their owner's to destroy first; their memory goes here.)
         self.images.free(&self.gpu.device);
         let g = &self.gpu;
-        for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug] {
+        for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug].into_iter().chain(self.stencil_buf.as_ref()) {
             unsafe {
                 g.device.destroy_buffer(b.buffer, None);
                 g.device.free_memory(b.memory, None);

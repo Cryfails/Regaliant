@@ -197,6 +197,14 @@ pub enum Command {
     Private { op: u32, args: Vec<u32> },
 }
 
+/// VGT_INDEX_TYPE's dword in the UCONFIG space (from its base): the index
+/// size is a register, which the INDEX_TYPE packet and register writes
+/// (SET_UCONFIG_REG, LOAD_UCONFIG_REG's pairs) both set, as main's command
+/// processor keeps it. The title's GPU-driven scene draws set 32-bit indices
+/// through the register: read from the packet alone they were drawn as
+/// 16-bit ones.
+pub const VGT_INDEX_TYPE: u32 = 0x243;
+
 /// Draw state the packets set outside the register files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawState {
@@ -235,6 +243,10 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
         }
         op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => {
             set_regs(regs, Space::Uconfig)?;
+            let base = arg(0)? & 0xFFFF;
+            if (base..base + (w.len() as u32 - 1)).contains(&VGT_INDEX_TYPE) {
+                ds.index_type = regs.get(Space::Uconfig, VGT_INDEX_TYPE);
+            }
             None
         }
         op::SET_CONFIG_REG => {
@@ -255,6 +267,9 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
             }
             for k in 0..n {
                 regs.set(space, pairs[2 * k] & 0xFFFF, pairs[2 * k + 1]);
+                if space == Space::Uconfig && pairs[2 * k] & 0xFFFF == VGT_INDEX_TYPE {
+                    ds.index_type = pairs[2 * k + 1];
+                }
             }
             None
         }
@@ -268,6 +283,7 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
         }
         op::INDEX_TYPE => {
             ds.index_type = arg(0)?;
+            regs.set(Space::Uconfig, VGT_INDEX_TYPE, ds.index_type);
             None
         }
         op::NUM_INSTANCES => {
@@ -393,5 +409,40 @@ mod tests {
         assert_eq!(ds.index_base, 0x13_2000_0000);
         assert_eq!(ds.index_type, 1);
         assert_eq!(last, Some(Command::Draw { kind: op::DRAW_INDEX_OFFSET_2, count: 12, offset: 30, initiator: 0 }));
+    }
+
+    #[test]
+    fn index_type_register() {
+        // The register written directly, then by pairs from memory, then by the packet: the
+        // last write wins, as a register.
+        let mut v = Vec::new();
+        pkt(&mut v, op::INDEX_TYPE, &[0], false);
+        pkt(&mut v, op::SET_UCONFIG_REG, &[VGT_INDEX_TYPE - 1, 7, 1], false);
+        let (mut regs, mut ds) = (Regs::default(), DrawState::default());
+        for p in Walk::new(&v) {
+            apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap();
+        }
+        assert_eq!(ds.index_type, 1);
+        assert_eq!(regs.get(Space::Uconfig, VGT_INDEX_TYPE), 1);
+        let mut v = Vec::new();
+        pkt(&mut v, op::LOAD_UCONFIG_REG, &[0x1000, 0, 1], false);
+        let mut read = |a: u64, out: &mut [u32]| {
+            if a == 0x1000 && out.len() == 2 {
+                out.copy_from_slice(&[VGT_INDEX_TYPE, 0]);
+                true
+            } else {
+                false
+            }
+        };
+        for p in Walk::new(&v) {
+            apply(&p.unwrap(), &mut regs, &mut ds, &mut read).unwrap();
+        }
+        assert_eq!(ds.index_type, 0);
+        let mut v = Vec::new();
+        pkt(&mut v, op::INDEX_TYPE, &[1], false);
+        for p in Walk::new(&v) {
+            apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap();
+        }
+        assert_eq!((ds.index_type, regs.get(Space::Uconfig, VGT_INDEX_TYPE)), (1, 1));
     }
 }

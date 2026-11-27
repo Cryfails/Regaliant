@@ -46,10 +46,68 @@ fn continuous() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTINUOUS").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_EXEC_DEPTH_BISECT=<texels>` with `DS_NATIVE_EXEC_TRACE_DEPTH`: the
+/// checks halve the number of draws into the traced depth surface the
+/// executor runs until they find the first draw after which its depth is
+/// nearer than main's whole frame's anywhere (a draw the executor places
+/// wrong; a static scene assumed). The draw is then traced as the first ones.
+fn depth_bisect_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| trace_depth() != 0 && std::env::var("DS_NATIVE_EXEC_DEPTH_BISECT").ok().and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n > 0))
+}
+
+/// The draw into the traced depth surface (its number in the checked frame,
+/// from 1) the six draws `DS_NATIVE_EXEC_TRACE_DEPTH` traces start at
+/// (`DS_NATIVE_EXEC_TRACE_DEPTH_FROM`, default 1).
+fn trace_depth_from() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).max(1))
+}
+
+/// Which draws into the traced depth surface `DS_NATIVE_EXEC_TRACE_DEPTH`
+/// traces and dumps: of the vertex program `DS_NATIVE_EXEC_TRACE_DEPTH_VS=<hash>`
+/// only (any when unset), indirect ones only (`_INDIRECT=1`), how many a
+/// checked frame (`_COUNT`, default 6), and the dumps after how many checked
+/// frames with draws into it (`_SKIP`, default 0: the first).
+fn trace_depth_vs() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_VS").ok().and_then(|v| u64::from_str_radix(v.trim(), 16).ok()).unwrap_or(0))
+}
+
+fn trace_depth_indirect() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_INDIRECT").ok().as_deref() == Some("1"))
+}
+
+fn trace_depth_count() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_COUNT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6))
+}
+
+fn trace_depth_skip() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_SKIP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The bisection's measure: a draw count is wrong when more texels than this
+/// come out nearer than main's (`DS_NATIVE_EXEC_DEPTH_BISECT=<texels>`; 1
+/// for 100,000).
+fn bisect_texels() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("DS_NATIVE_EXEC_DEPTH_BISECT").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(n) if n > 1 => n,
+        _ => 100_000,
+    })
+}
+
+/// The draw the bisection found (its number among the checked frame's draws
+/// into the traced depth, from 1; 0 none yet).
+static BISECT_TARGET: AtomicU64 = AtomicU64::new(0);
+
 /// The depth surface whose draws the executor logs in its checked frames
 /// (`DS_NATIVE_EXEC_TRACE_DEPTH=<hex base>`; main's `DS_TRACE_DEPTH_DRAWS`
 /// logs its side).
-fn trace_depth() -> u64 {
+pub(super) fn trace_depth() -> u64 {
     static B: OnceLock<u64> = OnceLock::new();
     *B.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0))
 }
@@ -350,6 +408,9 @@ struct DrawOp {
     snap: Option<usize>,
     vs_loads: Vec<(u32, u64, u32)>,
     ps_loads: Vec<(u32, u64, u32)>,
+    /// (`DS_NATIVE_EXEC_TRACE_DEPTH`: the draw's number and its input ranges,
+    /// read from the mirror right before it runs, to the run folder.)
+    xdump: Option<(u64, Vec<(String, u64, u64)>)>,
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -555,6 +616,14 @@ struct FStats {
     whole_reports: u64,
     /// Draws whose vertex stage's chains `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
     chain_traces: u64,
+    /// Draws into the traced depth surface walked in the checked frame
+    /// (`depth_bisect_on`).
+    depth_walked: u64,
+    /// Traced dispatches whose read ranges were dumped (`DS_NATIVE_EXEC_TRACE`
+    /// with `DS_NATIVE_EXEC_TRACE_DEPTH`, the first checked frame only).
+    copy_dumps: u64,
+    /// Indexed draws into the traced depth whose inputs were dumped.
+    draw_dumps: u64,
     /// The held frames' records written again, those that came out
     /// otherwise, uploads copied again, and pages it read that changed after
     /// the walk (`rewrite_held`).
@@ -619,6 +688,15 @@ pub struct Front {
     /// This frame is the compared one (since a sync): every page it names
     /// is hashed at every submission, ranges up to `EXACT_CAP`.
     exact: bool,
+    /// The run folder's draw and copy dumps were taken (in the first checked
+    /// frame that had any: later frames' would mix with them).
+    dumps_done: bool,
+    /// The bisection's draw was traced (`depth_bisect_on`).
+    target_dumped: bool,
+    /// Checked frames with over 1,000 draws into the traced depth so far, and the
+    /// ranges their dumps wrote (each once: draws share buffers).
+    depth_frames: u64,
+    dumped: HashSet<(u64, u64)>,
     /// The engine's frame allocators (IDs, `engine::owner`): their pages are
     /// hashed at every submission in every frame.
     frame_ids: Vec<u8>,
@@ -671,7 +749,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1261,6 +1339,30 @@ impl Front {
                     self.traced_ranges.push((prog.hash, base, n, h));
                 }
             }
+            // (With `DS_NATIVE_EXEC_TRACE_DEPTH`, in the first checked frame: each traced
+            // dispatch's read ranges as the walk sees them, and a line a dispatch in copies.txt.)
+            if trace_depth() != 0 && !self.dumps_done {
+                if let Some(dir) = crate::run_dir() {
+                    let dir = dir.join("draws");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let k = self.stats.copy_dumps;
+                    let mut line = format!("{k} {:016x}", prog.hash);
+                    for &(r, base, size) in &ranges {
+                        let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
+                        line.push_str(&format!(" r{r} {base:#x}+{size:#x} {}", if write { "w" } else { "r" }));
+                        if !write && size <= (64 << 10) && readable(base, size) {
+                            let v = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) };
+                            let _ = std::fs::write(dir.join(format!("copy-{k}-r{r}-{base:x}.bin")), v);
+                        }
+                    }
+                    line.push('\n');
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("copies.txt")) {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                    self.stats.copy_dumps += 1;
+                }
+            }
         }
         let first_here = self.exact && !self.rule.inputs.contains_key(&prog.hash);
         let mut ins: Vec<(u64, u64)> = Vec::new();
@@ -1536,8 +1638,24 @@ impl Front {
             }
             crate::info!("native exec: trace depth: indirect draw vs {vsh:016x} {:?}: {}", plan.args, parts.join("; "));
         }
-        if self.exact && traced_depth_bound(regs) && self.stats.chain_traces < 6 {
-            self.stats.chain_traces += 1;
+        let mut xdump: Option<(u64, Vec<(String, u64, u64)>)> = None;
+        let mut is_target = false;
+        if self.exact && traced_depth_bound(regs) {
+            self.stats.depth_walked += 1;
+            let t = BISECT_TARGET.load(Ordering::Relaxed);
+            is_target = depth_bisect_on() && t != 0 && t == self.stats.depth_walked && !self.target_dumped;
+        }
+        let eligible = self.stats.chain_traces < trace_depth_count()
+            && self.stats.depth_walked >= trace_depth_from()
+            && (trace_depth_vs() == 0 || vs.is_some_and(|i| stages[i].prog.hash == trace_depth_vs()))
+            && (!trace_depth_indirect() || !plan.reads.is_empty());
+        if self.exact && traced_depth_bound(regs) && (eligible || is_target) {
+            if is_target {
+                self.target_dumped = true;
+                crate::info!("native exec: depth bisect: the found draw, number {} of the checked frame's into the traced depth, traced", self.stats.depth_walked);
+            } else {
+                self.stats.chain_traces += 1;
+            }
             let s = &stages[vs.unwrap()];
             let rd64 = |a: u64| -> Option<u64> { guest_value(a, true) };
             let u = |i: usize| s.user.get(i).copied().unwrap_or(0) as u64;
@@ -1549,23 +1667,32 @@ impl Front {
             let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
             let rs: Vec<String> = ranges.iter().map(|(r, base, size)| format!("r{r} {base:#x}+{size:#x}")).collect();
             // (The draw's inputs to the run's folder, for an offline transform of its vertices.)
-            if let (Some(dir), Some((ia, ib))) = (crate::run_dir(), plan.indices) {
+            if let (Some(dir), Some((ia, ib)), true) = (crate::run_dir(), plan.indices, (!self.dumps_done && self.depth_frames >= trace_depth_skip()) || is_target) {
                 let dir = dir.join("draws");
                 let _ = std::fs::create_dir_all(&dir);
-                let n = self.stats.chain_traces;
-                let put = |name: &str, a: u64, len: u64| {
-                    if len > 0 && len <= (64 << 20) && readable(a, len) {
-                        let v = unsafe { std::slice::from_raw_parts(a as *const u8, len as usize) };
-                        let _ = std::fs::write(dir.join(format!("{n}-{name}-{a:x}.bin")), v);
+                let n = if is_target || trace_depth_from() > 1 || trace_depth_vs() != 0 || trace_depth_indirect() { self.stats.depth_walked } else { self.stats.chain_traces };
+                let mut all = vec![("indices".to_string(), ia, ib)];
+                all.extend(ranges.iter().map(|(r, base, size)| (format!("r{r}"), *base, *size)));
+                all.push(("b".to_string(), b, 0x300));
+                all.extend(plan.reads.iter().enumerate().map(|(i, &(a, len))| (format!("args{i}"), a, len)));
+                // (A range another traced draw dumped already is named in the meta only; the
+                // view block each time: the executor's changes between passes.)
+                let mut list = Vec::new();
+                let mut meta = format!("vs {:016x}\nuser {:?}\nslice {slice}\nargs {:?}\ntable {t:#x}\nP {p:#x}\nA {a:#x}\nB {b:#x}\ncopies before it {}\n", s.prog.hash, &s.user, plan.args, self.stats.copy_dumps, slice = plan.depth.as_ref().map_or(0, |(d, _)| d.slice));
+                for (name, at, len) in all {
+                    meta.push_str(&format!("range {name} {at:#x} {len:#x}\n"));
+                    if name != "b" && !self.dumped.insert((at, len)) {
+                        continue;
                     }
-                };
-                put("indices", ia, ib);
-                for (r, base, size) in &ranges {
-                    put(&format!("r{r}"), *base, *size);
+                    if len > 0 && len <= (64 << 20) && readable(at, len) {
+                        let v = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+                        let _ = std::fs::write(dir.join(format!("{n}-{name}-{at:x}.bin")), v);
+                    }
+                    list.push((name, at, len));
                 }
-                put("b", b, 0x300);
-                let slice = plan.depth.as_ref().map_or(0, |(d, _)| d.slice);
-                let _ = std::fs::write(dir.join(format!("{n}-meta.txt")), format!("vs {:016x}\nuser {:?}\nslice {slice}\nargs {:?}\ntable {t:#x}\nP {p:#x}\nA {a:#x}\nB {b:#x}\n", s.prog.hash, &s.user, plan.args));
+                let _ = std::fs::write(dir.join(format!("{n}-meta.txt")), meta);
+                xdump = Some((n, list));
+                self.stats.draw_dumps += 1;
             }
             // (Who wrote B's page in the frame so far: the walk's write log, 0 for the CP.)
             let bp = (b + 0xc0) >> 12;
@@ -1675,7 +1802,7 @@ impl Front {
             }
             None => (None, Vec::new(), Vec::new()),
         };
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads };
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -2008,6 +2135,13 @@ impl Front {
                     self.rule.memo.clear();
                     self.compare_next = !compare;
                     self.exact = !compare;
+                    // (A checked frame's copy dumps stand only with its draws': a frame without
+                    // draws into the traced depth leaves none behind.)
+                    if self.exact && !self.dumps_done && trace_depth() != 0 {
+                        if let Some(dir) = crate::run_dir() {
+                            let _ = std::fs::remove_dir_all(dir.join("draws"));
+                        }
+                    }
                     self.frame_ids = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
                 }
             }
@@ -2017,6 +2151,13 @@ impl Front {
             return;
         }
         self.exact = false;
+        if self.stats.draw_dumps > 0 {
+            self.dumps_done = true;
+        }
+        // (A frame of the scene: the title screen draws into the same surface.)
+        if self.stats.depth_walked > 1000 {
+            self.depth_frames += 1;
+        }
         crate::info!("native exec: the checked frame's tainted programs by the left-out work their taint started from: {taint_line}");
         let s = std::mem::take(&mut self.stats);
         let fl = check_every() as f64;
@@ -2143,6 +2284,10 @@ struct Run {
     /// The executor's order of traced dispatches and draws into the traced
     /// depth surface in the checked frame: (sequence, queue, what).
     order: Vec<(u64, u32, String)>,
+    /// Draws into the traced depth surface run in the checked frame, and the
+    /// bisection's [low, high, limit, found] (`depth_bisect_on`).
+    depth_draws: u64,
+    bisect: [u64; 4],
     seq: u64,
     cur_queue: u32,
     ex: Exec,
@@ -2590,6 +2735,26 @@ impl Run {
     fn draw(&mut self, d: DrawOp) -> Result<(), String> {
         use std::hash::{Hash, Hasher};
         let t0 = Instant::now();
+        if depth_bisect_on() && d.plan.depth.as_ref().is_some_and(|(s, _)| s.key.base == trace_depth()) {
+            self.depth_draws += 1;
+            if self.depth_draws > self.bisect[2] {
+                return Ok(());
+            }
+        }
+        // (`DS_NATIVE_EXEC_TRACE_DEPTH`: the inputs as this draw reads them: the mirror after the
+        // work before it, `{n}-x-<name>-<address>.bin` beside the walk's.)
+        if let (Some((n, list)), Some(dir)) = (d.xdump.as_ref(), crate::run_dir()) {
+            let dir = dir.join("draws");
+            for (name, a, len) in list {
+                if *len == 0 || *len > (64 << 20) || !self.ex.mirror.contains(*a, *len) {
+                    continue;
+                }
+                let mut v = vec![0u8; *len as usize];
+                if self.ex.read(*a, &mut v).is_ok() {
+                    let _ = std::fs::write(dir.join(format!("{n}-x-{name}-{a:x}.bin")), &v);
+                }
+            }
+        }
         let p = &d.plan;
         if let Some((s, _)) = p.depth.as_ref().filter(|(s, _)| trace_depth() != 0 && s.key.base == trace_depth()) {
             let y = &p.dynamic;
@@ -2746,6 +2911,52 @@ impl Run {
     /// from guest memory.
     /// The order report (`order`): traced dispatches each, draws into the
     /// traced depth surface as runs.
+    /// One step of the depth bisection (`depth_bisect_on`) on this check's
+    /// comparison of the traced depth surface.
+    fn bisect_step(&mut self) {
+        let texels = bisect_texels();
+        let total = self.depth_draws;
+        let [mut lo, mut hi, mut limit, mut found] = self.bisect;
+        let Some((nearer, farther, zero, n)) = super::images::take_depth_measure() else {
+            crate::info!("native exec: depth bisect: the traced depth surface was not compared ({total} draws into it)");
+            return;
+        };
+        let shown = if limit == u64::MAX { "all".to_string() } else { format!("the first {limit}") };
+        let mut line = format!("{shown} of {total} draws into the traced depth: the executor's nearer than main's at {nearer} texels, farther at {farther}, main's cleared at {zero} of {n}");
+        if zero * 2 > n {
+            line.push_str("; main's cleared: not counted");
+        } else if found == 0 {
+            let bad = nearer > texels;
+            if limit == u64::MAX && total < 1000 {
+                line.push_str("; too few draws for the scene: not counted");
+            } else if limit == u64::MAX {
+                if bad {
+                    lo = 0;
+                    hi = total;
+                } else {
+                    line.push_str("; nothing to find");
+                    found = u64::MAX;
+                }
+            } else if bad {
+                hi = limit;
+            } else {
+                lo = limit;
+            }
+            if found == 0 && hi > 0 {
+                if hi - lo <= 1 {
+                    found = hi;
+                    limit = u64::MAX;
+                    BISECT_TARGET.store(hi, Ordering::Relaxed);
+                    line.push_str(&format!("; found: draw {hi} (traced in the next checked frame)"));
+                } else {
+                    limit = (lo + hi) / 2;
+                }
+            }
+        }
+        crate::info!("native exec: depth bisect: {line}; now low {lo}, high {hi}, the next limit {}", if limit == u64::MAX { "none".to_string() } else { limit.to_string() });
+        self.bisect = [lo, hi, limit, found];
+    }
+
     fn order_report(&mut self) {
         if self.order.is_empty() {
             return;
@@ -2916,6 +3127,10 @@ impl Run {
         } else {
             (None, Vec::new())
         };
+        if comparing && depth_bisect_on() {
+            self.bisect_step();
+        }
+        self.depth_draws = 0;
         let mut inputs_rep: Vec<String> = Vec::new();
         if comparing {
             let mut top: Vec<(u64, u64)> = by_writer.iter().map(|(h, v)| (*h, v.0)).filter(|(h, _)| *h != 0).collect();
@@ -3114,7 +3329,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
+    let mut r = Run { depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

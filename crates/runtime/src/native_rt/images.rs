@@ -109,6 +109,36 @@ pub fn traced(h: u64) -> bool {
 
 /// A check writes each differing image's first level, native and
 /// translated, to the run's folder once (`DS_NATIVE_EXEC_DUMP_IMAGES=1`).
+/// The traced depth surface's comparison at the last check (the executor's
+/// depth nearer than main's, farther, main's cleared, texels), for the depth
+/// bisection (`exec::depth_bisect_on`).
+static DEPTH_MEASURE: std::sync::Mutex<Option<(u64, u64, u64, u64)>> = std::sync::Mutex::new(None);
+
+pub(super) fn take_depth_measure() -> Option<(u64, u64, u64, u64)> {
+    DEPTH_MEASURE.lock().ok().and_then(|mut m| m.take())
+}
+
+/// Counts of the traced depth surface's texels (32-bit floats, reversed
+/// depth: larger is nearer): (the executor's nearer, farther, main's zero, all).
+fn depth_measure(mine: &[u8], theirs: &[u8]) -> (u64, u64, u64, u64) {
+    let (mut nearer, mut farther, mut zero, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for (a, b) in mine.chunks_exact(4).zip(theirs.chunks_exact(4)) {
+        let x = f32::from_le_bytes([a[0], a[1], a[2], a[3]]) as f64;
+        let y = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+        n += 1;
+        if y == 0.0 {
+            zero += 1;
+        }
+        let tol = 1e-4 * y.abs() + 1e-7;
+        if x > y + tol {
+            nearer += 1;
+        } else if x < y - tol {
+            farther += 1;
+        }
+    }
+    (nearer, farther, zero, n)
+}
+
 fn dump_images() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_IMAGES").ok().as_deref() == Some("1"))
@@ -687,6 +717,11 @@ impl Reg {
                 }
                 if !ok {
                     break;
+                }
+                if level == 0 && key.base == super::exec::trace_depth() && crate::gpu::images::is_depth(key.format) {
+                    if let Ok(mut m) = DEPTH_MEASURE.lock() {
+                        *m = Some(depth_measure(&mine, &theirs));
+                    }
                 }
                 if mine != theirs {
                     same = false;

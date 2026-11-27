@@ -2377,6 +2377,8 @@ struct Run {
     /// from then on and every check says so (before, the loss was only
     /// counted and the checks read as frames never drained).
     lost: Option<u64>,
+    /// A wait for its work timed out (its checkpoints reported once).
+    timed_out: bool,
     stats: XStats,
 }
 
@@ -2627,8 +2629,10 @@ impl Run {
             if e.contains("DEVICE_LOST") {
                 if self.lost.is_none() {
                     self.lost = Some(self.flips);
-                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base);
+                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report());
                 }
+            } else if e.contains("TIMEOUT") && self.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
+                crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.ex.checkpoint_report());
             } else if self.stats.errors <= 8 {
                 crate::error!("native exec: queue {q:#x}: {e}");
             }
@@ -2828,6 +2832,7 @@ impl Run {
         self.ex.when = d.cond;
         self.ex.rec_loads[0] = d.own_loads.clone();
         let r = self.ex.dispatch(pipe, &rec, d.groups);
+        self.ex.checkpoint(d.prog.hash, false);
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
         r?;
@@ -3014,6 +3019,7 @@ impl Run {
         let probe = std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1") && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
         self.ex.stencil_probe = probe;
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
+        self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
         self.ex.stencil_probe = false;
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
@@ -3503,7 +3509,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

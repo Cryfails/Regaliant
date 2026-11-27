@@ -40,6 +40,10 @@ pub struct Gpu {
     pub cond: Option<ash::ext::conditional_rendering::Device>,
     /// VK_EXT_device_fault: what the driver says about a lost device.
     pub fault: Option<ash::ext::device_fault::Device>,
+    /// VK_NV_device_diagnostic_checkpoints (`DS_NATIVE_EXEC_CHECKPOINTS=1`):
+    /// a marker after each dispatch and draw, read back when its work does
+    /// not end (`Exec::checkpoint_report`).
+    pub ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -338,6 +342,10 @@ impl Gpu {
         if want_fault {
             ext_names.push(ash::ext::device_fault::NAME.as_ptr());
         }
+        let want_ckpt = has_ext(ash::nv::device_diagnostic_checkpoints::NAME) && std::env::var("DS_NATIVE_EXEC_CHECKPOINTS").ok().as_deref() == Some("1");
+        if want_ckpt {
+            ext_names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+        }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
@@ -353,6 +361,7 @@ impl Gpu {
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
+        let ckpt = want_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
@@ -376,7 +385,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

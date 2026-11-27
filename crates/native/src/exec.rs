@@ -129,6 +129,10 @@ pub struct Exec {
     /// The next draw clears its stencil attachment's top-left 64x64 texels
     /// to 0x5A inside its rendering instance (diagnosis, set by the caller).
     pub stencil_probe: bool,
+    /// The checkpoints' ring: the program (and whether a draw) of each
+    /// marker, and the markers set (`checkpoint`).
+    marks: Vec<(u64, bool)>,
+    marked: u64,
 }
 
 impl Exec {
@@ -149,7 +153,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0 })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -290,6 +294,47 @@ impl Exec {
         self.dirty = false;
         self.cb = Some(cb);
         Ok(cb)
+    }
+
+    /// A checkpoint after the dispatch or draw just recorded (`Gpu::ckpt`):
+    /// its marker the program's place in a ring of the last 65,536.
+    pub fn checkpoint(&mut self, hash: u64, draw: bool) {
+        const RING: usize = 65536;
+        let (Some(c), Some(cb)) = (&self.gpu.ckpt, self.cb) else { return };
+        if self.marks.len() < RING {
+            self.marks.resize(RING, (0, false));
+        }
+        self.marks[self.marked as usize % RING] = (hash, draw);
+        self.marked += 1;
+        unsafe { c.cmd_set_checkpoint(cb, self.marked as usize as *const std::ffi::c_void) };
+    }
+
+    /// The last checkpoints the queue's work passed, by stage: the dispatch
+    /// or draw it had reached.
+    pub fn checkpoint_report(&self) -> String {
+        let Some(c) = &self.gpu.ckpt else { return "no checkpoints (DS_NATIVE_EXEC_CHECKPOINTS=1 sets them)".into() };
+        let n = unsafe { c.get_queue_checkpoint_data_len(self.gpu.queue) };
+        let mut out = vec![vk::CheckpointDataNV::default(); n];
+        unsafe { c.get_queue_checkpoint_data(self.gpu.queue, &mut out) };
+        let ring = self.marks.len().max(1) as u64;
+        let v: Vec<String> = out
+            .iter()
+            .map(|d| {
+                let m = d.p_checkpoint_marker as usize as u64;
+                let what = if m == 0 || m + ring <= self.marked {
+                    "unknown".to_string()
+                } else {
+                    let (h, draw) = self.marks[((m - 1) % ring) as usize];
+                    format!("{} {h:016x}", if draw { "draw" } else { "dispatch" })
+                };
+                format!("{:?}: #{m} of {} ({what})", d.stage, self.marked)
+            })
+            .collect();
+        if v.is_empty() {
+            "no checkpoint data".into()
+        } else {
+            v.join("; ")
+        }
     }
 
     /// Submits the command buffer being recorded (the mirror's claimed pages

@@ -103,6 +103,11 @@ impl Mirror {
         Ok(())
     }
 
+    /// Pages claimed and not yet bound.
+    pub fn pending_binds(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Binds the claimed pages: one `vkQueueBindSparse`, waited for.
     pub fn bind(&mut self, gpu: &Gpu) -> Result<(), String> {
         if self.pending.is_empty() {
@@ -115,6 +120,23 @@ impl Mirror {
         let r = unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }.and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
         vkr(r, "bind sparse")
+    }
+
+    /// Binds the claimed pages without waiting: the bind signals `sem` with
+    /// `value` (a timeline semaphore), and work that uses the pages waits on
+    /// it on the GPU. False when nothing was pending.
+    pub fn bind_signal(&mut self, gpu: &Gpu, sem: vk::Semaphore, value: u64) -> Result<bool, String> {
+        if self.pending.is_empty() {
+            return Ok(false);
+        }
+        let binds = std::mem::take(&mut self.pending);
+        let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
+        let sems = [sem];
+        let vals = [value];
+        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
+        vkr(unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, vk::Fence::null()) }, "bind sparse")?;
+        Ok(true)
     }
 
     /// Copies `bytes` into the mirror at guest address `guest` (its pages

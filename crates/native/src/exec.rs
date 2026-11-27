@@ -64,6 +64,10 @@ pub struct Stats {
     /// Waits for all work because a ring wrapped.
     pub ring_waits: u64,
     pub readback_bytes: u64,
+    /// Time in `flush` (sparse binds and the submission), and the binds.
+    pub flush_ns: u64,
+    pub binds: u64,
+    pub bind_ns: u64,
 }
 
 struct InFlight {
@@ -257,18 +261,37 @@ impl Exec {
     /// bound first).
     pub fn flush(&mut self) -> Result<(), String> {
         let Some(cb) = self.cb.take() else { return Ok(()) };
+        let t0 = Instant::now();
         self.dirty = false;
         vkr(unsafe { self.gpu.device.end_command_buffer(cb) }, "end")?;
-        self.mirror.bind(&self.gpu)?;
+        // (The claimed pages' bind signals the timeline; the work waits for it on the GPU,
+        // the thread does not: a waited bind drained the GPU, ~16 ms each in gameplay.)
+        let tb = Instant::now();
+        let bound = self.mirror.bind_signal(&self.gpu, self.timeline, self.value + 1)?;
+        if bound {
+            self.value += 1;
+            self.stats.binds += 1;
+            self.stats.bind_ns += tb.elapsed().as_nanos() as u64;
+        }
+        let wait_vals = [self.value];
         self.value += 1;
         let vals = [self.value];
         let sems = [self.timeline];
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
         let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        if bound {
+            ts = ts.wait_semaphore_values(&wait_vals);
+        }
         let cbs = [cb];
-        let si = [vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut ts)];
+        let mut si0 = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems);
+        if bound {
+            si0 = si0.wait_semaphores(&sems).wait_dst_stage_mask(&stages);
+        }
+        let si = [si0.push_next(&mut ts)];
         vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
         self.in_flight.push_back(InFlight { value: self.value, cb });
         self.stats.submits += 1;
+        self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
     }
 

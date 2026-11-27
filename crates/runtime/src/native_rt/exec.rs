@@ -883,6 +883,15 @@ struct XStats {
     guest_passes: u64,
     busy: Duration,
     lag_max: usize,
+    /// The thread's time with every queue empty, and with work left that no
+    /// queue could run; the times a queue began to wait, by why: another
+    /// queue's label, a CPU label before a later flip arrived, a CPU label
+    /// guest memory did not satisfy.
+    idle: Duration,
+    blocked: Duration,
+    waits_cross: u64,
+    waits_flip: u64,
+    waits_cpu: u64,
 }
 
 /// The executor thread's state.
@@ -902,6 +911,10 @@ struct Run {
     flips: u64,
     /// Flips received (in submissions, run or not).
     flips_in: u64,
+    /// Labels a wait passed on guest memory after the later flip, no other
+    /// queue writing them: the title's CPU's; their waits pass on guest
+    /// memory at once from then on (the rings of labels recur).
+    cpu_labels: HashSet<u64>,
     stats: XStats,
 }
 
@@ -957,7 +970,7 @@ impl Run {
             if !self.guest_too.contains(&addr) {
                 return false;
             }
-        } else if self.flips_in <= epoch {
+        } else if self.flips_in <= epoch && !self.cpu_labels.contains(&addr) {
             return false;
         }
         guest_value(addr, wide).is_some_and(ok)
@@ -971,13 +984,27 @@ impl Run {
             loop {
                 let Some(o) = self.queues.get(&q).and_then(|v| v.front()) else { break };
                 if !self.passes(q, o) {
-                    self.blocked.entry(q).or_insert_with(Instant::now);
+                    if !self.blocked.contains_key(&q) {
+                        if let Op::Wait { addr, wide, epoch, .. } = *o {
+                            if self.cross(q, addr, wide) {
+                                self.stats.waits_cross += 1;
+                            } else if self.flips_in <= epoch {
+                                self.stats.waits_flip += 1;
+                            } else {
+                                self.stats.waits_cpu += 1;
+                            }
+                        }
+                        self.blocked.insert(q, Instant::now());
+                    }
                     break;
                 }
                 self.blocked.remove(&q);
                 if let Op::Wait { addr, wide, func, reference, mask, .. } = *o {
                     if !self.wait_value(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)) {
                         self.stats.guest_passes += 1;
+                        if !self.cross(q, addr, wide) {
+                            self.cpu_labels.insert(addr);
+                        }
                     }
                 }
                 let o = self.queues.get_mut(&q).unwrap().pop_front().unwrap();
@@ -1339,7 +1366,7 @@ impl Run {
         };
         let x = self.ex.stats;
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             s.dispatches,
             s.no_pipe,
             s.pipes,
@@ -1349,6 +1376,14 @@ impl Run {
             s.guest_passes,
             s.lag_max,
             s.busy.as_secs_f64() * 1e3,
+            s.idle.as_secs_f64() * 1e3,
+            s.blocked.as_secs_f64() * 1e3,
+            s.waits_cross,
+            s.waits_flip,
+            s.waits_cpu,
+            x.flush_ns as f64 / 1e6,
+            x.binds,
+            x.bind_ns as f64 / 1e6,
             x.submits,
             x.upload_bytes >> 20,
             (self.ex.mirror.pages * self.ex.mirror.page) >> 20
@@ -1371,7 +1406,7 @@ fn run(rx: Receiver<Msg>) {
         }
     };
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB)", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10);
-    let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, stats: XStats::default() };
+    let mut r = Run { ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {
@@ -1414,7 +1449,14 @@ fn run(rx: Receiver<Msg>) {
                 continue;
             }
         }
-        match rx.recv_timeout(Duration::from_millis(if idle { 20 } else { 1 })) {
+        let tw = Instant::now();
+        let got = rx.recv_timeout(Duration::from_millis(if idle { 20 } else { 1 }));
+        if idle {
+            r.stats.idle += tw.elapsed();
+        } else {
+            r.stats.blocked += tw.elapsed();
+        }
+        match got {
             Ok(Msg::Sub(s)) => r.take(s),
             Ok(Msg::Check(c)) => check = Some(c),
             Err(RecvTimeoutError::Timeout) => {}

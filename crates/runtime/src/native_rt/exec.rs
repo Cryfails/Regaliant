@@ -1300,6 +1300,10 @@ impl Front {
             Some("unread words")
         } else if out.unplaced > 0 {
             Some("buffers outside the span")
+        } else if matches!(groups, Groups::Indirect(a) if !self.rule.tainted.is_empty() && self.rule.tainted.contains(a >> 12)) {
+            // (Its group count written by left-out work is not the console's: left out, as
+            // such draws are; it ran before, with whatever count the executor's memory held.)
+            Some("indirect arguments from left-out work")
         } else {
             None
         };

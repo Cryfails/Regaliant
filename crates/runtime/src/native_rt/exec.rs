@@ -1279,8 +1279,17 @@ impl Front {
             }
         }
         if tainted {
+            // (Planes it writes only: the depth plane when it writes depth, the stencil plane at
+            // its own address when it writes stencil.)
             if let Some((d, _)) = &plan.depth {
-                self.taint_base(d.key.base, (false, draw_prog));
+                if plan.dynamic.z_write {
+                    self.taint_base(d.key.base, (false, draw_prog));
+                }
+            }
+            let r = |byte: u32| regs.get(::native::pm4::Space::Context, (byte - 0x28000) / 4);
+            if plan.dynamic.s_test && (r(0x28430) | r(0x28434)) & 0x00FF_0000 != 0 {
+                let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
+                self.taint_base(stencil_base, (false, draw_prog));
             }
         }
         let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
@@ -1328,10 +1337,15 @@ impl Front {
         let (zinfo, sinfo, dctl, db_render) = (r(0x28040), r(0x28044), r(0x28800), r(0x28000));
         let z_write = zinfo & 3 != 0 && dctl & 2 != 0 && dctl & 4 != 0;
         let s_write = sinfo & 1 != 0 && dctl & 1 != 0 && (r(0x28430) | r(0x28434)) & 0x00FF_0000 != 0;
-        if (zinfo & 3 != 0 || sinfo & 1 != 0) && (z_write || s_write || db_render & 3 != 0) {
-            let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
-            let base = if zinfo & 3 != 0 { ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+        // (Each plane at its own address: a draw writing only stencil leaves the depth plane,
+        // which the depth chain reads, as the executor's work made it.)
+        if zinfo & 3 != 0 && (z_write || db_render & 1 != 0) {
+            let base = ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40);
             self.taint_base(base, origin);
+        }
+        if sinfo & 1 != 0 && (s_write || db_render & 2 != 0) {
+            let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
+            self.taint_base(stencil_base, origin);
         }
     }
 

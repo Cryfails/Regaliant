@@ -38,6 +38,8 @@ pub struct IStats {
     pub stencil_views: u64,
     /// Images released at the syncs, and made again there (`release_unused`).
     pub released: u64,
+    /// Dummy views reported (`make_view`).
+    pub dummy_reports: u64,
     pub remade: u64,
     pub samplers: u64,
     pub failed: u64,
@@ -587,6 +589,11 @@ impl Reg {
         let count = if view.mips { MIP_VIEWS } else { 1 };
         for k in 0..count {
             let v = if !fits || (storage && !img_storage) {
+                // (Which views fall back to a dummy and why: stores to one land nowhere.)
+                if k == 0 && self.stats.dummy_reports < 24 {
+                    self.stats.dummy_reports += 1;
+                    crate::info!("native exec: view {i} ({}) of {:#x} {}x{}x{} {:?} made a dummy: view type {vt:?} fits {fits}, the image {}", if storage { "storage" } else { "sampled" }, key.base, key.width, key.height, key.layers, key.format, if img_storage { "takes storage" } else { "takes no storage" });
+                }
                 self.dummy(ex, vt, storage, view.class)?
             } else {
                 let img = &self.images[&key];

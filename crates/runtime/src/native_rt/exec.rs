@@ -652,6 +652,8 @@ struct FStats {
     held_changed: u64,
     held_refreshed: u64,
     held_late_pages: u64,
+    /// The held frame's uploads of pages its work writes, run before it.
+    held_first: u64,
     /// Snapshots applied, those whose label was never seen set, the load
     /// words and upload bytes they changed (`release`).
     snaps_taken: u64,
@@ -987,6 +989,30 @@ impl Front {
             }
         }
         self.frame_read = Pages::default();
+        // (The uploads of pages the frame's work writes run before any of its work, on a queue
+        // of their own the executor steps first (the title's are 0x20 and up and the graphics
+        // ring's u32::MAX): each is its page's state before the frame's work, and a queue the
+        // title released early read a page another queue made current later in its order. In
+        // 2-1 the spawn dispatches on queue 0x20 read zeros where their arguments, written in
+        // earlier frames, sat in a page queue 0x50's work made current after its signal.)
+        let mut first: Vec<(u64, Vec<u8>)> = Vec::new();
+        for sub in held.iter_mut() {
+            let mut moved = 0u64;
+            for op in sub.ops.iter_mut() {
+                if let Op::Upload(items) = op {
+                    let (keep, take): (Vec<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>) = std::mem::take(items).into_iter().partition(|(a, v)| !self.rule.written.overlaps(*a >> 12, ((*a + v.len().max(1) as u64 - 1) >> 12) + 1));
+                    moved += take.iter().map(|i| i.1.len() as u64).sum::<u64>();
+                    *items = keep;
+                    first.extend(take);
+                }
+            }
+            sub.upload_bytes -= moved.min(sub.upload_bytes);
+        }
+        if !first.is_empty() {
+            let bytes: u64 = first.iter().map(|i| i.1.len() as u64).sum();
+            self.stats.held_first += first.len() as u64;
+            held.insert(0, Sub { queue: 0, ops: vec![Op::Upload(first)], upload_bytes: bytes });
+        }
         let late_pages = ups.len() as u64;
         let saved = std::mem::take(&mut self.ops);
         let saved_bytes = self.upload_bytes;
@@ -2263,7 +2289,7 @@ impl Front {
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!("native exec: the last {} flips' COND_EXECs: {} walked, {} CP effects under one that the executor performs anyway (conditional rendering discards draws and dispatches only)", check_every(), self.conds, self.cond_effects);
         if s.held_records > 0 {
-            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
+            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); {} uploads of pages its work writes run before it; waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.held_first, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
         }
         self.conds = 0;
         self.cond_effects = 0;

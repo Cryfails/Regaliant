@@ -274,6 +274,8 @@ struct Stage {
     code: u64,
     rec: Vec<u32>,
     ok: bool,
+    /// Why it is not recorded whole (when it is not).
+    why: String,
 }
 
 enum Op {
@@ -415,6 +417,8 @@ impl Rule {
 
 #[derive(Default, Clone)]
 struct FStats {
+    /// Draws whose stages were not recorded whole, reported (`draw_end`).
+    whole_reports: u64,
     /// Draws whose vertex stage's chains `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
     chain_traces: u64,
     /// The held frames' records written again, those that came out
@@ -1069,7 +1073,15 @@ impl Front {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stage(&mut self, kind: u8, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: Option<&::native::record::Outcome>) {
         let ok = out.is_some_and(|o| o.unresolved == 0 && o.unread == 0 && o.unplaced == 0) && prog.plan.errors.is_empty();
-        self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok });
+        let why = if ok {
+            String::new()
+        } else {
+            match out {
+                Some(o) => format!("{} unresolved, {} unread, {} unplaced, plan errors {:?}", o.unresolved, o.unread, o.unplaced, prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
+                None => format!("its record not written, plan errors {:?}", prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
+            }
+        };
+        self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok, why });
     }
 
     /// The draw's end: for the executor when the first slice takes it, else
@@ -1093,6 +1105,11 @@ impl Front {
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                if why == "stages not recorded whole" && self.exact && self.stats.whole_reports < 8 {
+                    self.stats.whole_reports += 1;
+                    let st: Vec<String> = stages.iter().filter(|s| !s.ok).map(|s| format!("{} {:016x}: {}", ["cs", "ps", "vs"][(s.kind).min(2) as usize], s.prog.hash, s.why)).collect();
+                    crate::info!("native exec: a draw left out, its stages not recorded whole: {}", st.join("; "));
+                }
                 if self.exact && traced_depth_bound(regs) {
                     let vsh = vs.map_or(0, |i| stages[i].prog.hash);
                     let psh = ps.map_or(0, |i| stages[i].prog.hash);
@@ -1300,14 +1317,25 @@ impl Front {
     pub fn draw_targets(&mut self, regs: &::native::pm4::Regs, origin: (bool, u64)) {
         use ::native::pm4::Space;
         let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
-        for n in 0..8u32 {
-            if (r(0x28C70 + 0x3C * n) >> 2) & 0x1F != 0 {
-                let base = ((r(0x28C60 + 0x3C * n) as u64) << 8) | ((r(0x28E40 + 4 * n) as u64 & 0xFF) << 40);
-                self.taint_base(base, origin);
+        // (Only what the draw can write: colour targets its write masks enable in the normal
+        // colour mode; the depth surface when it writes depth or stencil or clears them. A
+        // translucent particle tests the scene depth without writing it: tainting it took
+        // the whole depth chain out of the check.)
+        let target_mask = r(0x28238) & r(0x2823C);
+        if (r(0x28808) >> 4) & 7 == 1 {
+            for n in 0..8u32 {
+                if (target_mask >> (4 * n)) & 0xF != 0 && (r(0x28C70 + 0x3C * n) >> 2) & 0x1F != 0 {
+                    let base = ((r(0x28C60 + 0x3C * n) as u64) << 8) | ((r(0x28E40 + 4 * n) as u64 & 0xFF) << 40);
+                    self.taint_base(base, origin);
+                }
             }
         }
-        if r(0x28040) & 3 != 0 {
-            let base = ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40);
+        let (zinfo, sinfo, dctl, db_render) = (r(0x28040), r(0x28044), r(0x28800), r(0x28000));
+        let z_write = zinfo & 3 != 0 && dctl & 2 != 0 && dctl & 4 != 0;
+        let s_write = sinfo & 1 != 0 && dctl & 1 != 0 && (r(0x28430) | r(0x28434)) & 0x00FF_0000 != 0;
+        if (zinfo & 3 != 0 || sinfo & 1 != 0) && (z_write || s_write || db_render & 3 != 0) {
+            let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
+            let base = if zinfo & 3 != 0 { ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
             self.taint_base(base, origin);
         }
     }

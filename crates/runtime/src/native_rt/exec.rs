@@ -65,13 +65,20 @@ fn trace_depth_from() -> u64 {
 }
 
 /// Which draws into the traced depth surface `DS_NATIVE_EXEC_TRACE_DEPTH`
-/// traces and dumps: of the vertex program `DS_NATIVE_EXEC_TRACE_DEPTH_VS=<hash>`
+/// traces and dumps: of the vertex programs `DS_NATIVE_EXEC_TRACE_DEPTH_VS=<hash>+<hash>`
 /// only (any when unset), indirect ones only (`_INDIRECT=1`), how many a
 /// checked frame (`_COUNT`, default 6), and the dumps after how many checked
 /// frames with draws into it (`_SKIP`, default 0: the first).
-fn trace_depth_vs() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_VS").ok().and_then(|v| u64::from_str_radix(v.trim(), 16).ok()).unwrap_or(0))
+/// `DS_NATIVE_EXEC_TRACE_FILLS=1`: the order report also names each image a
+/// zero fill over its memory cleared (`Run::image_fill`), where it ran.
+fn trace_fills() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_FILLS").ok().as_deref() == Some("1"))
+}
+
+fn trace_depth_vs() -> &'static [u64] {
+    static N: OnceLock<Vec<u64>> = OnceLock::new();
+    N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH_VS").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim(), 16).ok()).collect())
 }
 
 fn trace_depth_indirect() -> bool {
@@ -1647,7 +1654,7 @@ impl Front {
         }
         let eligible = self.stats.chain_traces < trace_depth_count()
             && self.stats.depth_walked >= trace_depth_from()
-            && (trace_depth_vs() == 0 || vs.is_some_and(|i| stages[i].prog.hash == trace_depth_vs()))
+            && (trace_depth_vs().is_empty() || vs.is_some_and(|i| trace_depth_vs().contains(&stages[i].prog.hash)))
             && (!trace_depth_indirect() || !plan.reads.is_empty());
         if self.exact && traced_depth_bound(regs) && (eligible || is_target) {
             if is_target {
@@ -1670,7 +1677,7 @@ impl Front {
             if let (Some(dir), Some((ia, ib)), true) = (crate::run_dir(), plan.indices, (!self.dumps_done && self.depth_frames >= trace_depth_skip()) || is_target) {
                 let dir = dir.join("draws");
                 let _ = std::fs::create_dir_all(&dir);
-                let n = if is_target || trace_depth_from() > 1 || trace_depth_vs() != 0 || trace_depth_indirect() { self.stats.depth_walked } else { self.stats.chain_traces };
+                let n = if is_target || trace_depth_from() > 1 || !trace_depth_vs().is_empty() || trace_depth_indirect() { self.stats.depth_walked } else { self.stats.chain_traces };
                 let mut all = vec![("indices".to_string(), ia, ib)];
                 all.extend(ranges.iter().map(|(r, base, size)| (format!("r{r}"), *base, *size)));
                 all.push(("b".to_string(), b, 0x300));
@@ -2287,6 +2294,8 @@ struct Run {
     /// Draws into the traced depth surface run in the checked frame, and the
     /// bisection's [low, high, limit, found] (`depth_bisect_on`).
     depth_draws: u64,
+    /// The stencil probe ran (`DS_NATIVE_EXEC_STENCIL_PROBE`).
+    probed: bool,
     bisect: [u64; 4],
     seq: u64,
     cur_queue: u32,
@@ -2527,8 +2536,14 @@ impl Run {
                 }
                 self.draw(*d)
             }
-            Op::FastClear(c) => self.fast_clear(*c),
-            Op::ImageFill { base, len, value } => self.image_fill(base, len, value),
+            Op::FastClear(c) => {
+                self.cur_queue = q;
+                self.fast_clear(*c)
+            }
+            Op::ImageFill { base, len, value } => {
+                self.cur_queue = q;
+                self.image_fill(base, len, value)
+            }
             // (Made an Upload at the release: none reaches here.)
             Op::SnapMark(_) => Ok(()),
             Op::Flip => {
@@ -2618,6 +2633,9 @@ impl Run {
                     continue;
                 }
                 self.ex.clear_image(img, Some((f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)), None, first, count)?;
+                if trace_fills() {
+                    self.order.push((self.seq, self.cur_queue, format!("a fast clear of {:#x} {:?}: depth {} stencil {:#x}", k.base, k.format, f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)));
+                }
             } else {
                 match crate::gpu::exec::dcc_clear_color(v & 0xFF, k.format, c.clear) {
                     Ok(Some(color)) => self.ex.clear_image(img, None, Some(color), first, count)?,
@@ -2678,6 +2696,9 @@ impl Run {
                 self.ex.clear_image(img, None, Some(ash::vk::ClearColorValue { uint32: [0; 4] }), 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
             }
             self.stats.fill_clears += 1;
+            if trace_fills() {
+                self.order.push((self.seq, self.cur_queue, format!("a zero fill of {base:#x}+{len:#x} clears {:#x} {}x{}x{} {:?}", k.base, k.width, k.height, k.layers, k.format)));
+            }
         }
         Ok(())
     }
@@ -2735,6 +2756,34 @@ impl Run {
     fn draw(&mut self, d: DrawOp) -> Result<(), String> {
         use std::hash::{Hash, Hasher};
         let t0 = Instant::now();
+        // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced pixel program's
+        // draw, its depth and stencil state and the executor's stencil now.)
+        if std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1") && d.ps.as_ref().is_some_and(|x| super::images::traced(x.0.hash)) {
+            let y = &d.plan.dynamic;
+            let mut now = String::from("no depth-stencil target");
+            if let Some((s, has_s)) = d.plan.depth.as_ref() {
+                let k = self.img.resolved(&s.key);
+                now = format!("target {:#x} {:?} (stencil {has_s})", s.key.base, s.key.format);
+                if *has_s {
+                    if let Some(img) = self.img.images.get(&k).map(|r| &r.n) {
+                        match self.ex.read_stencil(img, s.mip, s.slice) {
+                            Ok(b) => {
+                                let mut hist = [0u64; 256];
+                                for &x in &b {
+                                    hist[x as usize] += 1;
+                                }
+                                let mut top: Vec<(usize, u64)> = hist.iter().copied().enumerate().filter(|&(_, n)| n > 0).collect();
+                                top.sort_by(|a, b| b.1.cmp(&a.1));
+                                let t: Vec<String> = top.iter().take(6).map(|(v, n)| format!("{v:#x}: {n}")).collect();
+                                now.push_str(&format!("; the executor's stencil now: {}", t.join(", ")));
+                            }
+                            Err(e) => now.push_str(&format!("; stencil not read: {e}")),
+                        }
+                    }
+                }
+            }
+            crate::info!("native exec: trace draw ps {:016x}: depth test {} write {} op {:?}; stencil test {} front {:?} back {:?}; {now}", d.ps.as_ref().map_or(0, |x| x.0.hash), y.z_test, y.z_write, y.z_op, y.s_test, y.stencil[0], y.stencil[1]);
+        }
         if depth_bisect_on() && d.plan.depth.as_ref().is_some_and(|(s, _)| s.key.base == trace_depth()) {
             self.depth_draws += 1;
             if self.depth_draws > self.bisect[2] {
@@ -2760,7 +2809,7 @@ impl Run {
             let y = &p.dynamic;
             let v = y.viewport;
             crate::info!(
-                "native exec: trace depth: draw vs {:016x} ps {:016x} {:?} | slice {} mip {} key {}x{}x{} {:?} | test {} write {} op {:?} bias {:?} cull {:?} front {:?} topology {:?} | viewport {} {} {} {} z [{}, {}] scissor {} {} {} {} | clamp {} rect {}",
+                "native exec: trace depth: draw vs {:016x} ps {:016x} {:?} | slice {} mip {} key {}x{}x{} {:?} | test {} write {} op {:?} bias {:?} cull {:?} front {:?} topology {:?} | viewport {} {} {} {} z [{}, {}] scissor {} {} {} {} | clamp {} rect {} | stencil {} {:?} {:?} clear {:?}",
                 d.vs.0.hash,
                 d.ps.as_ref().map_or(0, |x| x.0.hash),
                 p.args,
@@ -2788,7 +2837,11 @@ impl Run {
                 y.scissor.extent.width,
                 y.scissor.extent.height,
                 p.desc.depth_clamp,
-                p.desc.rect
+                p.desc.rect,
+                y.s_test,
+                y.stencil[0],
+                y.stencil[1],
+                p.ds_clear
             );
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2871,10 +2924,40 @@ impl Run {
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
         self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
+        // (`DS_NATIVE_EXEC_STENCIL_PROBE=1` with a traced pixel program: its first draw a checked
+        // frame clears a 64x64 corner of its stencil inside the rendering, and the stencil is read
+        // after it.)
+        let probe = std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1") && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
+        self.ex.stencil_probe = probe;
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
+        self.ex.stencil_probe = false;
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         r?;
+        if probe {
+            self.probed = true;
+            if let Some((s, _)) = p.depth.as_ref() {
+                let k = self.img.resolved(&s.key);
+                if let Some(img) = self.img.images.get(&k).map(|r| &r.n) {
+                    let line = match self.ex.read_stencil(img, s.mip, s.slice) {
+                        Ok(b) => {
+                            let w = (k.width >> s.mip).max(1) as usize;
+                            let corner = (0..64usize).flat_map(|y| (0..64usize).map(move |x| y * w + x)).filter(|&i| b.get(i) == Some(&0x5A)).count();
+                            let mut hist = [0u64; 256];
+                            for &x in &b {
+                                hist[x as usize] += 1;
+                            }
+                            let mut top: Vec<(usize, u64)> = hist.iter().copied().enumerate().filter(|&(_, n)| n > 0).collect();
+                            top.sort_by(|a, b| b.1.cmp(&a.1));
+                            let t: Vec<String> = top.iter().take(6).map(|(v, n)| format!("{v:#x}: {n}")).collect();
+                            format!("the corner's 4096 texels 0x5A at {corner}; the stencil after the draw: {}", t.join(", "))
+                        }
+                        Err(e) => format!("not read: {e}"),
+                    };
+                    crate::info!("native exec: stencil probe, ps {:016x}: {line}", prec.as_ref().map_or(0, |x| x.1));
+                }
+            }
+        }
         let writer = prec.as_ref().map_or(d.vs.0.hash, |x| x.1);
         for s in p.colors.iter().flatten() {
             let k = self.img.resolved(&s.key);
@@ -3329,7 +3412,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

@@ -126,6 +126,9 @@ pub struct Exec {
     /// the GPU before each pass, so guest memory when the walk resolves the
     /// record holds another pass's values.
     pub rec_loads: [Vec<(u32, u64, u32)>; 2],
+    /// The next draw clears its stencil attachment's top-left 64x64 texels
+    /// to 0x5A inside its rendering instance (diagnosis, set by the caller).
+    pub stencil_probe: bool,
 }
 
 impl Exec {
@@ -146,7 +149,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()] })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size

@@ -273,6 +273,31 @@ impl Exec {
         Ok(out)
     }
 
+    /// The stencil aspect of a level's layer of a depth-stencil image, a
+    /// byte a texel, once the work recorded so far is done (diagnosis).
+    pub fn read_stencil(&mut self, img: &NImage, level: u32, layer: u32) -> Result<Vec<u8>, String> {
+        let d = &img.desc;
+        let (w, h) = ((d.width >> level).max(1) as u64, (d.height >> level).max(1) as u64);
+        let len = w * h;
+        if len > super::STAGING_BYTES {
+            return Err(format!("a stencil level of {len} bytes"));
+        }
+        let at = self.staging_alloc(len)?;
+        self.dirty = true;
+        let cb = self.cb()?;
+        let region = [vk::BufferImageCopy::default()
+            .buffer_offset(at)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: level, base_array_layer: layer, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: w as u32, height: h as u32, depth: 1 })];
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
+        self.dirty = true;
+        self.wait_idle()?;
+        let mut out = vec![0u8; len as usize];
+        unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), out.as_mut_ptr(), len as usize) };
+        self.stats.readback_bytes += len;
+        Ok(out)
+    }
+
     /// Puts a view or sampler into the heap (`Gpu::heap_put`).
     pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
         self.gpu.heap_put(binding, index, view, sampler);

@@ -448,7 +448,7 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
 
 /// The context registers' clear-state values: zero, except the registers
 /// with a non-zero Agc register default (see `Cp::clear_context`).
-fn context_defaults() -> &'static [(u32, u32)] {
+pub(crate) fn context_defaults() -> &'static [(u32, u32)] {
     static DEFAULTS: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
         let mut v = Vec::new();

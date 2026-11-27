@@ -195,6 +195,9 @@ pub enum Command {
     Effect { op: u32, payload: Vec<u32> },
     /// A private NOP: the port's driver operation and its arguments.
     Private { op: u32, args: Vec<u32> },
+    /// CLEAR_STATE: the context registers back to their clear-state values
+    /// (the walker's to apply: the values are the driver's).
+    ClearState,
 }
 
 /// VGT_INDEX_TYPE's dword in the UCONFIG space (from its base): the index
@@ -321,7 +324,8 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
             _ => None,
         },
         op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::RELEASE_MEM | op::ACQUIRE_MEM | op::EVENT_WRITE | op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::COND_EXEC | op::COND_WRITE | op::PFP_SYNC_ME | op::REWIND | op::SET_PREDICATION | op::LOAD_SH_REG | op::LOAD_CONTEXT_REG | op::SET_SH_REG_OFFSET => Some(Command::Effect { op: p.op, payload: w.to_vec() }),
-        op::CONTEXT_CONTROL | op::CLEAR_STATE | op::DRAW_INDEX_MULTI_AUTO => None,
+        op::CLEAR_STATE => Some(Command::ClearState),
+        op::CONTEXT_CONTROL | op::DRAW_INDEX_MULTI_AUTO => None,
         o => return Err(format!("opcode {o:#x} at {} is not handled", p.at)),
     })
 }
@@ -409,6 +413,16 @@ mod tests {
         assert_eq!(ds.index_base, 0x13_2000_0000);
         assert_eq!(ds.index_type, 1);
         assert_eq!(last, Some(Command::Draw { kind: op::DRAW_INDEX_OFFSET_2, count: 12, offset: 30, initiator: 0 }));
+    }
+
+    #[test]
+    fn clear_state_and_private_context_ops() {
+        let mut v = Vec::new();
+        pkt(&mut v, op::CLEAR_STATE, &[0], false);
+        pkt(&mut v, op::NOP, &[DS_MAGIC, 12, 1], false);
+        let (mut regs, mut ds) = (Regs::default(), DrawState::default());
+        let cmds: Vec<Command> = Walk::new(&v).filter_map(|p| apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap()).collect();
+        assert_eq!(cmds, vec![Command::ClearState, Command::Private { op: 12, args: vec![1] }]);
     }
 
     #[test]

@@ -382,6 +382,10 @@ impl Exec {
                 let ca = vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } } };
                 d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: s.scissor, base_array_layer: 0, layer_count: 1 }]);
             }
+            if self.stencil_probe && stencil.is_some() {
+                let ca = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0x5A } } };
+                d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } }, base_array_layer: 0, layer_count: 1 }]);
+            }
             d.cmd_set_line_width(cb, 1.0);
             d.cmd_set_cull_mode(cb, s.cull);
             d.cmd_set_front_face(cb, s.front);

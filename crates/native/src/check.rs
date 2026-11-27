@@ -1222,6 +1222,38 @@ pub fn image_test() {
         println!("{line}");
         imgs.push(img);
     }
+    // A depth-stencil image: cleared to known depth and stencil, read back by aspect.
+    let d = ImageDesc { format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+    match ex.make_image(&d) {
+        Ok(img) => {
+            let r = ex.clear_image(&img, Some((0.25, 0x44)), None, 0, 1).and_then(|_| {
+                let s = ex.read_stencil(&img, 0, 0)?;
+                let z = ex.read_level(&img, 0, 0, 1, Exec::level_bytes(&img, 0, 1, 4))?;
+                Ok((s, z))
+            });
+            match r {
+                Ok((s, z)) => {
+                    let s_ok = s.len() == 64 * 32 && s.iter().all(|&b| b == 0x44);
+                    let z_ok = z.chunks_exact(4).all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0.25);
+                    println!("D32_SFLOAT_S8_UINT 64x32 cleared to 0.25 and 0x44: stencil read back {} ({} bytes, first {:?}), depth {}", if s_ok { "equal" } else { "differs" }, s.len(), &s[..4.min(s.len())], if z_ok { "equal" } else { "differs" });
+                    if s_ok && z_ok {
+                        ok += 1;
+                    } else {
+                        bad += 1;
+                    }
+                }
+                Err(e) => {
+                    println!("D32_SFLOAT_S8_UINT: {e}");
+                    bad += 1;
+                }
+            }
+            imgs.push(img);
+        }
+        Err(e) => {
+            println!("D32_SFLOAT_S8_UINT: not made: {e}");
+            bad += 1;
+        }
+    }
     let _ = ex.wait_idle();
     for i in imgs {
         unsafe { ex.gpu.device.destroy_image(i.image, None) };

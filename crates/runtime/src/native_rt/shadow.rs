@@ -162,11 +162,17 @@ struct Frame {
     failed_stages: u64,
     unread_buffers: u64,
     bad_packets: u64,
+    /// CONTEXT_STATE pops with nothing pushed.
+    ctx_pops_unmatched: u64,
 }
 
 #[derive(Default)]
 struct State {
     queues: HashMap<u32, (Regs, DrawState)>,
+    /// Each queue's context-register stack (the port's private CONTEXT_STATE
+    /// packet: 0 clear, 1 push, 2 pop, 3 push and clear), as main's command
+    /// processor keeps it (`Cp::ctx_stack`).
+    ctx_stacks: HashMap<u32, Vec<Vec<u32>>>,
     progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
     reg: IdRegistry,
     last_images: HashSet<[u32; 8]>,
@@ -372,6 +378,17 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
     }
 }
 
+/// The context registers to their clear-state values: zero, and the driver's
+/// non-zero defaults (main's `context_defaults`, as its `clear_context`).
+fn clear_context(regs: &mut Regs) {
+    regs.ctx.fill(0);
+    for &(i, v) in crate::gpu::cp::context_defaults() {
+        if let Some(x) = regs.ctx.get_mut(i as usize) {
+            *x = v;
+        }
+    }
+}
+
 fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
     let (mut addr, mut dwords) = (addr, dwords);
     let (mut regs, mut ds) = st.queues.remove(&queue).unwrap_or_default();
@@ -443,6 +460,26 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                     let (r, d) = st.queues.remove(&queue).unwrap_or_default();
                     regs = r;
                     ds = d;
+                }
+                // (The context registers a pass pushed and cleared come back when it pops them:
+                // the title sets a pass's viewport depth range inside a push, and without the pop
+                // the scene's material pass kept it and its EQUAL depth test failed everywhere.)
+                Some(Command::ClearState) => clear_context(&mut regs),
+                Some(Command::Private { op: 12, args }) => {
+                    let stack = st.ctx_stacks.entry(queue).or_default();
+                    match args.first().copied() {
+                        Some(0) => clear_context(&mut regs),
+                        Some(1) => stack.push(regs.ctx.clone()),
+                        Some(2) => match stack.pop() {
+                            Some(c) => regs.ctx = c,
+                            None => st.frame.ctx_pops_unmatched += 1,
+                        },
+                        Some(3) => {
+                            stack.push(regs.ctx.clone());
+                            clear_context(&mut regs);
+                        }
+                        _ => {}
+                    }
                 }
                 Some(Command::Private { op: 1, .. }) => {
                     if let Some(f) = st.exec.as_mut() {

@@ -104,7 +104,15 @@ fn same_class(a: vk::Format, b: vk::Format) -> bool {
 /// The programs whose images each use logs (`DS_NATIVE_EXEC_TRACE=<hash>,...`).
 pub fn traced(h: u64) -> bool {
     static T: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    T.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE").unwrap_or_default().split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()).contains(&h)
+    T.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE").unwrap_or_default().split([',', '+']).filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()).contains(&h)
+}
+
+/// Images to dump at the checks whether or not the frame wrote them
+/// (`DS_NATIVE_EXEC_DUMP_BASES=<hex base>+<hex base>...`, with
+/// `DS_NATIVE_EXEC_DUMP_IMAGES=1`): a program's inputs beside its output.
+fn dump_bases() -> &'static [u64] {
+    static B: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_BASES").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect())
 }
 
 /// The traced depth surface's comparison at the last check (the executor's
@@ -568,7 +576,23 @@ impl Reg {
                     let what = match raw.map(|r| Images::key_of(&Tsharp::decode(&r))) {
                         Some(Some(k)) => {
                             let held: Vec<String> = self.images.keys().filter(|o| o.base == k.base).map(|o| format!("{:?} {}x{}x{}", o.format, o.width, o.height, o.layers)).collect();
-                            format!("{:#x} {}x{}x{} {:?} ({} levels; the executor holds at that base: {})", k.base, k.width, k.height, k.layers, k.format, k.levels, held.join(", "))
+                            // (`DS_NATIVE_EXEC_TRACE_READ=1`: the executor's image's first level now,
+                            // before the traced program runs: its share of non-zero bytes.)
+                            let mut now = String::new();
+                            if std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1") {
+                                let rk = self.resolved(&k);
+                                if let Some(img) = self.images.get(&rk) {
+                                    let count = if rk.ty3d { 1 } else { rk.layers.max(1) };
+                                    let len = Exec::level_bytes(&img.n, 0, count, unit_of(rk.format));
+                                    if len <= (128 << 20) {
+                                        if let Ok(b) = ex.read_level(&img.n, 0, 0, count, len) {
+                                            let nz = b.iter().filter(|&&x| x != 0).count();
+                                            now = format!("; now {nz} of {} bytes non-zero in the executor's {:?} {}x{}x{}", b.len(), rk.format, rk.width, rk.height, rk.layers);
+                                        }
+                                    }
+                                }
+                            }
+                            format!("{:#x} {}x{}x{} {:?} ({} levels; the executor holds at that base: {}{now})", k.base, k.width, k.height, k.layers, k.format, k.levels, held.join(", "))
                         }
                         Some(None) => "no key".to_string(),
                         None => "not registered".to_string(),
@@ -767,6 +791,31 @@ impl Reg {
                 e.2 += close;
                 if e.3.is_empty() {
                     e.3 = format!("{:#x} {}x{}x{} {:?}: {first}", key.base, key.width, key.height, key.layers, key.format);
+                }
+            }
+        }
+        // (`DS_NATIVE_EXEC_DUMP_BASES`: every image the executor holds at those bases, once, as
+        // `<name>-input-native.bin` and `-translated.bin`.)
+        if dump_images() {
+            for &b in dump_bases() {
+                let keys: Vec<ImageKey> = self.images.keys().filter(|k| k.base == b).copied().collect();
+                for key in keys {
+                    if !self.dumped.insert(key) {
+                        continue;
+                    }
+                    let (Some(img), Some(dir)) = (self.images.get(&key), crate::run_dir()) else { continue };
+                    let count = if key.ty3d { 1 } else { key.layers.max(1) };
+                    let len = Exec::level_bytes(&img.n, 0, count, unit_of(key.format));
+                    if len > (256 << 20) {
+                        continue;
+                    }
+                    if let (Ok(mine), Ok((theirs, _))) = (ex.read_level(&img.n, 0, 0, count, len), crate::gpu::images::with(|im| im.read_level_for(&key, 0, 0, count))) {
+                        let dir = dir.join("images");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let name = format!("{:x}-{:?}-{}x{}x{}-input", key.base, key.format, key.width, key.height, count);
+                        let _ = std::fs::write(dir.join(format!("{name}-native.bin")), &mine);
+                        let _ = std::fs::write(dir.join(format!("{name}-translated.bin")), &theirs);
+                    }
                 }
             }
         }

@@ -163,6 +163,15 @@ impl Exec {
         vkr(unsafe { self.gpu.device.create_image_view(&ci, None) }, "image view")
     }
 
+    /// A sampled view of a depth-stencil image's stencil aspect (read as an
+    /// unsigned integer texture: the title samples its stencil plane).
+    pub fn stencil_view(&self, img: &NImage, view_type: vk::ImageViewType, components: vk::ComponentMapping, base_layer: u32, layers: u32) -> Result<vk::ImageView, String> {
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::STENCIL, base_mip_level: 0, level_count: 1, base_array_layer: base_layer, layer_count: layers.max(1) };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+        let ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(view_type).format(img.desc.format).components(components).subresource_range(range).push_next(&mut usage);
+        vkr(unsafe { self.gpu.device.create_image_view(&ci, None) }, "stencil view")
+    }
+
     /// The bytes of one level of `img` (layers [layer, layer + count) of a
     /// 2D image; a 3D image's level whole), tightly packed: texels, or blocks
     /// of block-compressed formats.

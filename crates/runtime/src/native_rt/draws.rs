@@ -38,6 +38,9 @@ pub struct Surface {
     /// clear values (CB_COLORn_CLEAR_WORD0/1; DB_DEPTH_CLEAR, DB_STENCIL_CLEAR).
     pub meta: u64,
     pub clear: [u32; 2],
+    /// A depth target's stencil plane (DB_STENCIL_READ_BASE; 0: none): the
+    /// title samples it as an R8_UINT texture.
+    pub stencil: u64,
 }
 
 /// The pixel stage's state-dependent spec (the translation's inputs).
@@ -181,7 +184,7 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
             extent = (extent.0.min((key.width >> mip).max(1)), extent.1.min((key.height >> mip).max(1)));
             // (DCC: INFO.DCC_ENABLE, as main's `color_surface`.)
             let meta = if info & (1 << 28) != 0 { ((reg(0x34) as u64) << 8) | ((r(0x28EA0 + 4 * n) as u64 & 0xFF) << 40) } else { 0 };
-            colors[n as usize] = Some(Surface { key, mip, slice: view & 0x1FFF, meta, clear: [reg(0x2C), reg(0x30)] });
+            colors[n as usize] = Some(Surface { key, mip, slice: view & 0x1FFF, meta, clear: [reg(0x2C), reg(0x30)], stencil: 0 });
             desc.colors[n as usize] = format;
             desc.blend[n as usize] = r(0x28780 + 4 * n);
             desc.masks[n as usize] = m as u8;
@@ -219,7 +222,7 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
         extent = (extent.0.min((key.width >> mip).max(1)), extent.1.min((key.height >> mip).max(1)));
         // (HTILE: Z_INFO.TILE_SURFACE_ENABLE.)
         let meta = if zinfo & (1 << 29) != 0 { ((r(0x28014) as u64) << 8) | ((r(0x28078) as u64 & 0xFF) << 40) } else { 0 };
-        depth = Some((Surface { key, mip, slice, meta, clear: [r(0x2802C), r(0x28028)] }, has_s));
+        depth = Some((Surface { key, mip, slice, meta, clear: [r(0x2802C), r(0x28028)], stencil: if has_s { stencil_base } else { 0 } }, has_s));
         desc.depth = f;
     }
     if colors.iter().all(Option::is_none) && depth.is_none() {

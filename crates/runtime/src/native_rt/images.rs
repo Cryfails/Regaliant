@@ -34,6 +34,8 @@ pub struct Img {
 pub struct IStats {
     pub images: u64,
     pub views: u64,
+    /// Views of depth images' stencil aspects (`note_stencil`).
+    pub stencil_views: u64,
     pub samplers: u64,
     pub failed: u64,
     pub first_syncs: u64,
@@ -73,6 +75,9 @@ pub struct Reg {
     at_base: HashMap<u64, Vec<ImageKey>>,
     /// The image each key the title gave resolved to (`resolve`).
     alias: HashMap<ImageKey, ImageKey>,
+    /// The depth-stencil image each stencil plane the draws bind belongs to
+    /// (`note_stencil`), as main's `stencil_of`.
+    stencil_of: HashMap<u64, ImageKey>,
     /// Images a larger one replaced, kept until the end (views of them may
     /// be in flight).
     retired: Vec<Img>,
@@ -305,6 +310,22 @@ impl Reg {
         Ok(())
     }
 
+    /// A depth target's stencil plane at `plane` belongs to the image of
+    /// `key`: textures there sample its stencil aspect, as main samples a
+    /// rendered stencil (an R8_UINT image of their own would never see the
+    /// draws' stencil). Views made over the plane before are made again.
+    pub fn note_stencil(&mut self, plane: u64, key: &ImageKey) {
+        let k = self.resolved(key);
+        if plane == 0 || self.stencil_of.get(&plane) == Some(&k) {
+            return;
+        }
+        self.stencil_of.insert(plane, k);
+        let stale: Vec<u32> = self.sampled.iter().filter(|(_, (raw, _))| Tsharp::decode(raw).base == plane).map(|(i, _)| *i).collect();
+        for i in stale {
+            self.made.remove(&(i, 0));
+        }
+    }
+
     /// The image `key` resolved to (itself when it never did).
     pub fn resolved(&self, key: &ImageKey) -> ImageKey {
         self.alias.get(key).copied().unwrap_or(*key)
@@ -424,6 +445,32 @@ impl Reg {
         }
         let t = Tsharp::decode(&raw);
         let tformat = Images::key_of(&t).map(|k| k.format).ok_or_else(|| format!("T# format {} unsupported", t.format))?;
+        // (A stencil plane the draws bind, sampled as R8_UINT: the depth image's stencil aspect.)
+        if !storage && tformat == vk::Format::R8_UINT {
+            if let Some(dk) = self.stencil_of.get(&t.base).copied().filter(|k| self.images.contains_key(k)) {
+                let sel = |s: u16| -> vk::ComponentSwizzle {
+                    match s & 7 {
+                        0 => vk::ComponentSwizzle::ZERO,
+                        1 => vk::ComponentSwizzle::ONE,
+                        4 => vk::ComponentSwizzle::R,
+                        5 => vk::ComponentSwizzle::G,
+                        6 => vk::ComponentSwizzle::B,
+                        _ => vk::ComponentSwizzle::A,
+                    }
+                };
+                let comps = vk::ComponentMapping { r: sel(t.dst_sel), g: sel(t.dst_sel >> 3), b: sel(t.dst_sel >> 6), a: sel(t.dst_sel >> 9) };
+                let (vt, base_layer, layers) = match view.dim {
+                    ImageDim::D2Array | ImageDim::D1Array => (vk::ImageViewType::TYPE_2D_ARRAY, 0, dk.layers.max(1)),
+                    _ => (vk::ImageViewType::TYPE_2D, t.base_array.min(dk.layers.saturating_sub(1)), 1),
+                };
+                let v = ex.stencil_view(&self.images[&dk].n, vt, comps, base_layer, layers)?;
+                self.views.push(v);
+                self.stats.views += 1;
+                self.stats.stencil_views += 1;
+                ex.heap_put(HEAP_SAMPLED, i, v, vk::Sampler::null());
+                return Ok(());
+            }
+        }
         let key = self.image_for(ex, &raw)?;
         // (A texture over a depth surface the executor draws: its depth aspect, as main samples
         // rendered depth; the image of the T#'s own format would never see those draws.)
@@ -862,13 +909,14 @@ impl Reg {
         let s = self.stats;
         let why: Vec<String> = self.why.iter().map(|(k, v)| format!("{k} {v}")).collect();
         format!(
-            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views, {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
+            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
             s.images,
             ex_bytes(self) >> 20,
             s.superseded,
             s.depth_remakes,
             s.feeds,
             s.views,
+            s.stencil_views,
             s.samplers,
             s.dummies,
             s.first_syncs,

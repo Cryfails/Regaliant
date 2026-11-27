@@ -2909,6 +2909,7 @@ impl Run {
         };
         if let Some((s, _)) = &p.depth {
             self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
+            self.img.note_stencil(s.stencil, &s.key);
         }
         let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
             let mut a = ash::vk::ImageAspectFlags::empty();

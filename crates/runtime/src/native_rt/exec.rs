@@ -19,7 +19,7 @@ use super::shadow::Prog;
 use ::native::exec::{Exec, Groups, Pipe};
 use ::native::pm4::op;
 use ::native::record::{View, Writer};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::OnceLock;
@@ -87,6 +87,73 @@ fn hold_frame() -> bool {
 fn own_loads_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_LOADS").ok().as_deref() != Some("0"))
+}
+
+/// Snapshots of the memory the work after each wait reads, taken when the
+/// waited-for label is first set in guest memory (`Snap`;
+/// `DS_NATIVE_EXEC_SNAPS=0` off), and the largest range one takes
+/// (buffers past it are taken as the flip has them: vertex data, not a
+/// pass's constants).
+fn snaps_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SNAPS").ok().as_deref() != Some("0"))
+}
+
+const SNAP_RANGE_MAX: u64 = 256 << 10;
+
+/// A wait of the held frame on a label in memory, and the pages the work
+/// after it reads (not the executor's own), copied when guest memory first
+/// satisfies the wait (`watch`). The title fills small parameter blocks
+/// after it submits the work that reads them, sets a label the work waits
+/// for, and reuses the blocks once the GPU is past them: neither the walk
+/// nor the frame's flip holds each block's value (a copy kernel's block
+/// changed by the flip, its output then main's otherwise), the moment its
+/// label is set does.
+struct Snap {
+    addr: u64,
+    wide: bool,
+    func: u32,
+    reference: u64,
+    mask: u64,
+    pages: BTreeSet<u64>,
+    copied: HashMap<u64, Box<[u8]>>,
+    done: bool,
+}
+
+static SNAPS: parking_lot::Mutex<Vec<Snap>> = parking_lot::Mutex::new(Vec::new());
+static WATCHER: OnceLock<()> = OnceLock::new();
+
+fn copy_page(p: u64) -> Option<Box<[u8]>> {
+    let a = p << 12;
+    readable(a, PAGE).then(|| {
+        let mut v = vec![0u8; PAGE as usize];
+        unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), PAGE as usize) };
+        v.into_boxed_slice()
+    })
+}
+
+/// The snapshots' watcher: polls the held frame's waited-for labels and
+/// copies what the work after each reads the moment it is set.
+fn watch() {
+    loop {
+        let mut pending = false;
+        {
+            let mut g = SNAPS.lock();
+            for s in g.iter_mut().filter(|s| !s.done) {
+                pending = true;
+                if guest_value(s.addr, s.wide).is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask)) {
+                    let pages: Vec<u64> = s.pages.iter().copied().collect();
+                    for p in pages {
+                        if let Some(b) = copy_page(p) {
+                            s.copied.insert(p, b);
+                        }
+                    }
+                    s.done = true;
+                }
+            }
+        }
+        std::thread::sleep(if pending { Duration::from_micros(20) } else { Duration::from_millis(2) });
+    }
 }
 
 fn check_every() -> u64 {
@@ -250,6 +317,9 @@ struct Disp {
     src: (Vec<u32>, u64),
     /// Its record's load words from pages the executor owns (`Exec::rec_loads`).
     own_loads: Vec<(u32, u64, u32)>,
+    /// The snapshot governing it and its record's load sources (`Snap`).
+    snap: Option<usize>,
+    loads: Vec<(u32, u64, u32)>,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -263,6 +333,9 @@ struct DrawOp {
     ps_src: Option<(Vec<u32>, u64)>,
     vs_own_loads: Vec<(u32, u64, u32)>,
     ps_own_loads: Vec<(u32, u64, u32)>,
+    snap: Option<usize>,
+    vs_loads: Vec<(u32, u64, u32)>,
+    ps_loads: Vec<(u32, u64, u32)>,
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -324,6 +397,9 @@ enum Op {
     Fill { addr: u64, bytes: u64, value: u32 },
     /// A fast clear (`Front::fast_clears`).
     FastClear(Box<FastClearOp>),
+    /// The work after it in its submission reads what snapshot `k` holds
+    /// (`Snap`): made an Upload of it at the release.
+    SnapMark(usize),
     Copy { src: u64, dst: u64, bytes: u64 },
     Flip,
     /// Heap indices the title side's registry gave (`native_rt::images`).
@@ -467,6 +543,12 @@ struct FStats {
     held_changed: u64,
     held_refreshed: u64,
     held_late_pages: u64,
+    /// Snapshots applied, those whose label was never seen set, the load
+    /// words and upload bytes they changed (`release`).
+    snaps_taken: u64,
+    snaps_missed: u64,
+    snap_words: u64,
+    snap_bytes: u64,
     subs: u64,
     dispatches: u64,
     skipped: BTreeMap<&'static str, u64>,
@@ -552,6 +634,12 @@ pub struct Front {
     held: Vec<Sub>,
     frame_read: Pages,
     release_due: bool,
+    /// The held frame made again at its flip, waiting for the check to be
+    /// sent with the heap indices its records named (`release`).
+    rewritten: bool,
+    pending_views: (Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
+    /// Each queue's latest wait's snapshot in the held frame (`SNAPS`).
+    snap_of: HashMap<u32, usize>,
     dead: bool,
     stats: FStats,
 }
@@ -561,13 +649,143 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
-    /// wait (`rewrite_held`, `send_held`).
+    /// wait to be made again (`rewrite_held`).
     pub fn release_due(&self) -> bool {
-        self.release_due && !self.held.is_empty()
+        self.release_due && !self.rewritten && !self.held.is_empty()
+    }
+
+    /// Pages of `ranges` (not the executor's own) the work after snapshot
+    /// `k`'s wait reads; copied at once when its label is set already (this
+    /// submission is not main's yet: nothing can have reused them).
+    fn snap_add(&mut self, k: usize, ranges: &[(u64, u64)]) {
+        let mut pages: Vec<u64> = Vec::new();
+        for &(a, n) in ranges {
+            if n == 0 || !in_span(a, n) {
+                continue;
+            }
+            let (p0, p1) = (a >> 12, ((a + n - 1) >> 12) + 1);
+            for (g0, g1) in self.rule.own.gaps(p0, p1) {
+                pages.extend(g0..g1);
+            }
+        }
+        let mut g = SNAPS.lock();
+        if let Some(s) = g.get_mut(k) {
+            for p in pages {
+                if s.pages.insert(p) && s.done {
+                    if let Some(b) = copy_page(p) {
+                        s.copied.insert(p, b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The held frame's views to send with it, and it waits for the check.
+    pub fn keep_views(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+        self.pending_views.0.extend(views);
+        self.pending_views.1.extend(samplers);
+        self.rewritten = true;
+    }
+
+    /// The held frame to the executor at the check (main idle: every label
+    /// its waits name set): after each wait, its snapshot uploaded and the
+    /// uploads and record load words of the work after it taken from the
+    /// snapshot; the rest as made again at the flip.
+    fn release(&mut self) {
+        let snaps = std::mem::take(&mut *SNAPS.lock());
+        self.snap_of.clear();
+        let (mut taken, mut missed, mut words, mut bytes_patched) = (0u64, 0u64, 0u64, 0u64);
+        let word = |si: usize, a: u64| -> Option<u32> {
+            let s = snaps.get(si).filter(|s| s.done)?;
+            let page = s.copied.get(&(a >> 12))?;
+            let o = (a & (PAGE - 1)) as usize;
+            (o + 4 <= page.len()).then(|| u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]))
+        };
+        let patch = |rec: &mut Vec<u32>, loads: &[(u32, u64, u32)], si: usize, words: &mut u64| {
+            for &(at, a, n) in loads {
+                for k in 0..n {
+                    if let (Some(v), Some(d)) = (word(si, a + 4 * k as u64), rec.get_mut((at + k) as usize)) {
+                        if *d != v {
+                            *d = v;
+                            *words += 1;
+                        }
+                    }
+                }
+            }
+        };
+        let mut held = std::mem::take(&mut self.held);
+        for sub in held.iter_mut() {
+            let ops = std::mem::take(&mut sub.ops);
+            let mut out = Vec::with_capacity(ops.len());
+            let mut cur: Option<usize> = None;
+            for mut o in ops {
+                match &mut o {
+                    Op::SnapMark(k) => {
+                        cur = Some(*k);
+                        match snaps.get(*k) {
+                            Some(s) if s.done => {
+                                taken += 1;
+                                let items: Vec<(u64, Vec<u8>)> = s.copied.iter().map(|(p, b)| (p << 12, b.to_vec())).collect();
+                                let bytes: u64 = items.iter().map(|i| i.1.len() as u64).sum();
+                                sub.upload_bytes += bytes;
+                                out.push(Op::Upload(items));
+                            }
+                            _ => missed += 1,
+                        }
+                        continue;
+                    }
+                    Op::Upload(items) => {
+                        if let Some(s) = cur.and_then(|k| snaps.get(k)).filter(|s| s.done) {
+                            for (a, v) in items.iter_mut() {
+                                let (a0, n) = (*a, v.len() as u64);
+                                let mut p = a0 >> 12;
+                                while p << 12 < a0 + n {
+                                    if let Some(page) = s.copied.get(&p) {
+                                        let (s0, s1) = ((p << 12).max(a0), ((p + 1) << 12).min(a0 + n));
+                                        let (from, to) = ((s0 - (p << 12)) as usize, (s0 - a0) as usize);
+                                        let len = (s1 - s0) as usize;
+                                        v[to..to + len].copy_from_slice(&page[from..from + len]);
+                                        bytes_patched += len as u64;
+                                    }
+                                    p += 1;
+                                }
+                            }
+                        }
+                    }
+                    Op::Dispatch(d) => {
+                        if let Some(si) = d.snap {
+                            let loads = std::mem::take(&mut d.loads);
+                            patch(&mut d.rec, &loads, si, &mut words);
+                        }
+                    }
+                    Op::Draw(d) => {
+                        if let Some(si) = d.snap {
+                            let vl = std::mem::take(&mut d.vs_loads);
+                            patch(&mut d.vs.2, &vl, si, &mut words);
+                            if let Some(ps) = d.ps.as_mut() {
+                                let pl = std::mem::take(&mut d.ps_loads);
+                                patch(&mut ps.2, &pl, si, &mut words);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                out.push(o);
+            }
+            sub.ops = out;
+        }
+        self.held = held;
+        self.stats.snaps_taken += taken;
+        self.stats.snaps_missed += missed;
+        self.stats.snap_words += words;
+        self.stats.snap_bytes += bytes_patched;
+        self.rewritten = false;
+        let (v, s) = std::mem::take(&mut self.pending_views);
+        self.send_held(v, s);
     }
 
     /// The held frame's records written again as the title's memory holds
@@ -684,9 +902,21 @@ impl Front {
         }
     }
 
-    /// A submission begins (the held check first when one is due).
+    /// A submission begins (the held check first when one is due; the held
+    /// frame before it, once main's queues are idle: every label it waited
+    /// for set).
     pub fn begin(&mut self, queue: u32) {
         if let Some(compare) = self.check_due.take() {
+            if self.rewritten {
+                for q in crate::gpu::queue_ids() {
+                    crate::gpu::enqueue(q, Vec::new(), Some(crate::gpu::Ctl::Finish));
+                }
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_secs(5) && !crate::gpu::shutting_down() && !crate::gpu::queues_idle() {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                self.release();
+            }
             self.hold_check(compare);
         }
         self.queue = queue;
@@ -1041,7 +1271,22 @@ impl Front {
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code) })));
+        // (Under a wait's snapshot: what it reads, copied when the label is set.)
+        let (snap, loads) = match self.snap_of.get(&self.queue).copied() {
+            Some(k) => {
+                let loads = w.load_sources(user, code, &mut super::shadow::Guest);
+                let mut sr: Vec<(u64, u64)> = loads.iter().map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
+                for &(r, base, size) in &ranges {
+                    if !prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= SNAP_RANGE_MAX {
+                        sr.push((base, size));
+                    }
+                }
+                self.snap_add(k, &sr);
+                (Some(k), loads)
+            }
+            None => (None, Vec::new()),
+        };
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code), snap, loads })));
         self.stats.dispatches += 1;
         for (b, n) in wranges {
             self.fast_clears(b, b + n, None);
@@ -1373,7 +1618,24 @@ impl Front {
         let src = |i: usize| (stages[i].user.clone(), stages[i].code);
         let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
         let ps_own_loads = ps.map_or(Vec::new(), |i| { let s = &stages[i]; self.own_loads(s.w, &s.user, s.code) });
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads };
+        let (snap, vs_loads, ps_loads) = match self.snap_of.get(&self.queue).copied() {
+            Some(k) => {
+                let loads = |i: usize| stages[i].w.load_sources(&stages[i].user, stages[i].code, &mut super::shadow::Guest);
+                let (vl, pl) = (loads(vs.unwrap()), ps.map(loads).unwrap_or_default());
+                let mut sr: Vec<(u64, u64)> = vl.iter().chain(&pl).map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
+                for s in &stages {
+                    for (r, base, size) in s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest) {
+                        if !s.prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= SNAP_RANGE_MAX {
+                            sr.push((base, size));
+                        }
+                    }
+                }
+                self.snap_add(k, &sr);
+                (Some(k), vl, pl)
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -1560,8 +1822,20 @@ impl Front {
                 }
                 let wide = opc == op::WAIT_REG_MEM64;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
-                self.ops.push(Op::Wait { addr: a64(w(1), w(2)), wide, func: c & 7, reference, mask, epoch: self.flips_sent });
+                let addr = a64(w(1), w(2));
+                self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent });
                 self.stats.waits += 1;
+                if self.exact && hold_frame() && !continuous() && snaps_on() {
+                    WATCHER.get_or_init(|| {
+                        std::thread::Builder::new().name("native-snaps".into()).spawn(watch).expect("snapshot watcher");
+                    });
+                    let mut g = SNAPS.lock();
+                    g.push(Snap { addr, wide, func: c & 7, reference, mask, pages: BTreeSet::new(), copied: HashMap::new(), done: false });
+                    let k = g.len() - 1;
+                    drop(g);
+                    self.snap_of.insert(self.queue, k);
+                    self.ops.push(Op::SnapMark(k));
+                }
             }
             op::DMA_DATA => {
                 let (c1, c6) = (w(0), w(5));
@@ -1714,7 +1988,7 @@ impl Front {
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!("native exec: the last {} flips' COND_EXECs: {} walked, {} CP effects under one that the executor performs anyway (conditional rendering discards draws and dispatches only)", check_every(), self.conds, self.cond_effects);
         if s.held_records > 0 {
-            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work)", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages);
+            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
         }
         self.conds = 0;
         self.cond_effects = 0;
@@ -2009,6 +2283,8 @@ impl Run {
             }
             Op::Draw(d) => self.draw(*d),
             Op::FastClear(c) => self.fast_clear(*c),
+            // (Made an Upload at the release: none reaches here.)
+            Op::SnapMark(_) => Ok(()),
             Op::Flip => {
                 self.flips += 1;
                 Ok(())

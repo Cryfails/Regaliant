@@ -554,7 +554,8 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             });
             let views = std::mem::take(&mut st.reg.new_views);
             let samplers = std::mem::take(&mut st.reg.new_samplers);
-            f.send_held(views, samplers);
+            // (Sent at the check, once main is idle and every wait's snapshot is taken.)
+            f.keep_views(views, samplers);
         }
     }
 }

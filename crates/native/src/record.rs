@@ -379,10 +379,24 @@ impl<'a> Writer<'a> {
                     }
                 }
                 HandleKind::Table { dim, class } => {
-                    // The table's V# (the resource's dwords), its first entries.
-                    let Some(v) = self.descriptor::<4>(&r.dwords, c) else { continue };
-                    let (base, _, _, _) = vsharp(&v);
-                    for k in 0..TABLE_LEN as usize {
+                    // The table's base: an s_buffer_load table's V# (the resource's dwords), or
+                    // for a T#-sized s_load at a run-time offset a pointer (two dwords: the base
+                    // plus the immediate offset, where the translator's index counts from;
+                    // `Resource::extent` its length when the program also reads its entries at
+                    // constant offsets).
+                    let pointer = r.dwords.len() == 2;
+                    let base = if pointer {
+                        let Some(p) = self.descriptor::<2>(&r.dwords, c) else { continue };
+                        (p[0] as u64 | ((p[1] as u64) << 32)) & ADDR_MASK
+                    } else {
+                        let Some(v) = self.descriptor::<4>(&r.dwords, c) else { continue };
+                        vsharp(&v).0
+                    };
+                    let entries = match (pointer, r.extent) {
+                        (true, Some(e)) => (e / 32).clamp(1, TABLE_LEN),
+                        _ => TABLE_LEN,
+                    } as usize;
+                    for k in 0..entries {
                         let mut t = [0u32; 8];
                         if !c.mem.read(base + 32 * k as u64, &mut t) {
                             c.o.unread += 1;
@@ -391,7 +405,13 @@ impl<'a> Writer<'a> {
                         c.o.read += 8;
                         // (An all-zero entry is no image: index 0, the heap's null view.)
                         if t.iter().any(|&w| w != 0) {
-                            out[at + k] = reg.image(&t, View { dim, class, depth: false, storage: false, mips: false })?;
+                            match reg.image(&t, View { dim, class, depth: false, storage: false, mips: false }) {
+                                Ok(i) => out[at + k] = i,
+                                // (A pointer table of unknown length: what follows its last entry is
+                                // other data.)
+                                Err(_) if pointer && r.extent.is_none() && k > 0 => break,
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }

@@ -642,9 +642,6 @@ struct FStats {
     held_changed: u64,
     held_refreshed: u64,
     held_late_pages: u64,
-    /// Uploads and changed pages of the held frame kept as the walk saw
-    /// them: pages the frame's work writes.
-    held_kept: u64,
     /// Snapshots applied, those whose label was never seen set, the load
     /// words and upload bytes they changed (`release`).
     snaps_taken: u64,
@@ -924,7 +921,7 @@ impl Front {
         }
         self.traced_ranges.clear();
         let mut held = std::mem::take(&mut self.held);
-        let (mut recs, mut changed, mut refreshed, mut kept) = (0u64, 0u64, 0u64, 0u64);
+        let (mut recs, mut changed, mut refreshed) = (0u64, 0u64, 0u64);
         let mut buf: Vec<u32> = Vec::new();
         let mut redo = |w: &'static Writer<'static>, src: &(Vec<u32>, u64), rec: &mut Vec<u32>| {
             buf.clear();
@@ -953,14 +950,6 @@ impl Front {
                     }
                     Op::Upload(items) => {
                         for (a, v) in items.iter_mut() {
-                            // (A page the frame's work writes holds main's writes from later in
-                            // the frame by now: the walk's copy is its state before the frame's
-                            // work, the one the work reads. In 2-1 a later record over an indirect
-                            // dispatch's arguments ran the executor's GPU for minutes.)
-                            if self.rule.written.overlaps(*a >> 12, ((*a + v.len().max(1) as u64 - 1) >> 12) + 1) {
-                                kept += 1;
-                                continue;
-                            }
                             if readable(*a, v.len() as u64) {
                                 unsafe { std::ptr::copy_nonoverlapping(*a as *const u8, v.as_mut_ptr(), v.len()) };
                                 refreshed += 1;
@@ -977,13 +966,6 @@ impl Front {
             for (g0, g1) in self.rule.own.gaps(p0, p1) {
                 for p in g0..g1 {
                     let a = p << 12;
-                    // (Nor a page the frame's work writes: main's later writes are in it.)
-                    if self.rule.written.contains(p) {
-                        if self.rule.hashes.get(&p) != Some(&page_hash(a)) {
-                            kept += 1;
-                        }
-                        continue;
-                    }
                     if readable(a, PAGE) {
                         let h = page_hash(a);
                         if self.rule.hashes.get(&p) != Some(&h) {
@@ -1015,7 +997,6 @@ impl Front {
         self.stats.held_changed += changed;
         self.stats.held_refreshed += refreshed;
         self.stats.held_late_pages += late_pages;
-        self.stats.held_kept += kept;
     }
 
     /// The held frame to the executor, after the heap indices its records
@@ -2272,7 +2253,7 @@ impl Front {
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!("native exec: the last {} flips' COND_EXECs: {} walked, {} CP effects under one that the executor performs anyway (conditional rendering discards draws and dispatches only)", check_every(), self.conds, self.cond_effects);
         if s.held_records > 0 {
-            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); {} uploads and changed pages kept as the walk saw them (pages the frame's work writes); waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.held_kept, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
+            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
         }
         self.conds = 0;
         self.cond_effects = 0;

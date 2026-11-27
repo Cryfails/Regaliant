@@ -331,7 +331,14 @@ impl Exec {
             }
             self.mirror.claim(&self.gpu, a, max as u64 * stride as u64)?;
         }
+        if let Some(a) = self.when {
+            if self.mirror.contains(a & !3, 4) {
+                self.mirror.claim(&self.gpu, a & !3, 4)?;
+            }
+        }
         let cb = self.cb()?;
+        // (Begun outside the rendering instance, ended after it.)
+        let begun = self.begin_when(cb)?;
         let d = &self.gpu.device;
         let colors: Vec<vk::RenderingAttachmentInfo> = t
             .colors
@@ -410,6 +417,7 @@ impl Exec {
             }
             d.cmd_end_rendering(cb);
         }
+        self.end_when(cb, begun);
         if self.serial {
             self.dirty = true;
         }

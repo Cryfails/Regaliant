@@ -76,6 +76,8 @@ pub struct Stats {
     pub wait_ns: u64,
     pub binds: u64,
     pub bind_ns: u64,
+    /// Dispatches and draws recorded under a COND_EXEC's condition.
+    pub conditional: u64,
 }
 
 struct InFlight {
@@ -109,6 +111,9 @@ pub struct Exec {
     /// A full barrier after every dispatch (else only where `order` asks
     /// for one: the title's own synchronization points).
     pub serial: bool,
+    /// The guest word the next dispatch or draw is conditional on (the CP's
+    /// COND_EXEC: discarded when it holds zero), set by the caller.
+    pub when: Option<u64>,
 }
 
 impl Exec {
@@ -129,7 +134,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -370,6 +375,29 @@ impl Exec {
 
     /// Records a dispatch: `rec` (placed, `place`) into the ring, the
     /// program's pipeline, its record's offset pushed.
+    /// Begins conditional rendering on the word at `when` (the CP's
+    /// COND_EXEC: the work recorded until `end_when` is discarded when the
+    /// mirror holds zero there); false without the extension or the word.
+    fn begin_when(&mut self, cb: vk::CommandBuffer) -> Result<bool, String> {
+        let Some(a) = self.when else { return Ok(false) };
+        let Some(c) = self.gpu.cond.as_ref() else { return Ok(false) };
+        if a & 3 != 0 || !self.mirror.contains(a, 4) {
+            return Ok(false);
+        }
+        let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(self.mirror.buffer).offset(a - self.mirror.base);
+        unsafe { (c.fp().cmd_begin_conditional_rendering_ext)(cb, &info) };
+        self.stats.conditional += 1;
+        Ok(true)
+    }
+
+    fn end_when(&self, cb: vk::CommandBuffer, begun: bool) {
+        if begun {
+            if let Some(c) = self.gpu.cond.as_ref() {
+                unsafe { (c.fp().cmd_end_conditional_rendering_ext)(cb) };
+            }
+        }
+    }
+
     pub fn dispatch(&mut self, pipe: &Pipe, rec: &[u32], groups: Groups) -> Result<(), String> {
         if let Groups::Direct(g) = groups {
             if g.contains(&0) {
@@ -384,7 +412,13 @@ impl Exec {
             }
             self.mirror.claim(&self.gpu, a, 12)?;
         }
+        if let Some(a) = self.when {
+            if self.mirror.contains(a & !3, 4) {
+                self.mirror.claim(&self.gpu, a & !3, 4)?;
+            }
+        }
         let cb = self.cb()?;
+        let begun = self.begin_when(cb)?;
         let d = &self.gpu.device;
         let off = (at / 4) as u32;
         unsafe {
@@ -399,6 +433,7 @@ impl Exec {
                 }
             }
         }
+        self.end_when(cb, begun);
         // (Dispatches overlap as on the console unless the title orders them: `order`.)
         if self.serial {
             self.dirty = true;

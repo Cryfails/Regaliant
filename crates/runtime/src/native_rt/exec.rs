@@ -46,6 +46,42 @@ fn continuous() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTINUOUS").ok().as_deref() == Some("1"))
 }
 
+/// The depth surface whose draws the executor logs in its checked frames
+/// (`DS_NATIVE_EXEC_TRACE_DEPTH=<hex base>`; main's `DS_TRACE_DEPTH_DRAWS`
+/// logs its side).
+fn trace_depth() -> u64 {
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DEPTH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0))
+}
+
+/// The depth surface's base the registers bind (as main's `depth_surface`), when it is
+/// `trace_depth`'s.
+fn traced_depth_bound(regs: &::native::pm4::Regs) -> bool {
+    let want = trace_depth();
+    if want == 0 {
+        return false;
+    }
+    let r = |byte: u32| regs.get(::native::pm4::Space::Context, (byte - 0x28000) / 4);
+    let (zinfo, sinfo) = (r(0x28040), r(0x28044));
+    if zinfo & 3 == 0 && sinfo & 1 == 0 {
+        return false;
+    }
+    let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
+    let base = if zinfo & 3 != 0 { ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    base == want
+}
+
+/// The checked frame's submissions are held on the title side until its
+/// flip, and their records and uploads made again then
+/// (`DS_NATIVE_EXEC_HOLD_FRAME=0` turns it off): the title writes constants
+/// and tables after it submits the work that reads them (a tenth of a
+/// checked frame's records came out otherwise at its flip, the shadow
+/// cascades' matrices among them), and main reads them when it runs the work.
+fn hold_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_HOLD_FRAME").ok().as_deref() != Some("0"))
+}
+
 fn check_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
@@ -201,6 +237,10 @@ struct Disp {
     rsrc2: u32,
     rec: Vec<u32>,
     groups: Groups,
+    /// The COND_EXEC word it runs under (`Front::cond`).
+    cond: Option<u64>,
+    /// Its record's source: the user SGPRs and the program's address.
+    src: (Vec<u32>, u64),
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -209,6 +249,9 @@ struct DrawOp {
     vs: (&'static Prog, &'static Writer<'static>, Vec<u32>),
     ps: Option<(&'static Prog, &'static Writer<'static>, Vec<u32>)>,
     plan: super::draws::Plan,
+    cond: Option<u64>,
+    vs_src: (Vec<u32>, u64),
+    ps_src: Option<(Vec<u32>, u64)>,
 }
 
 /// A draw stage the walk recorded (for the draw it belongs to).
@@ -354,6 +397,13 @@ impl Rule {
 
 #[derive(Default, Clone)]
 struct FStats {
+    /// The held frames' records written again, those that came out
+    /// otherwise, uploads copied again, and pages it read that changed after
+    /// the walk (`rewrite_held`).
+    held_records: u64,
+    held_changed: u64,
+    held_refreshed: u64,
+    held_late_pages: u64,
     subs: u64,
     dispatches: u64,
     skipped: BTreeMap<&'static str, u64>,
@@ -422,6 +472,18 @@ pub struct Front {
     idx_base: HashMap<(bool, u32), u64>,
     /// The stages of the draw being walked.
     stages: Vec<Stage>,
+    /// The COND_EXEC word the packets being walked run under (`cond`).
+    cond: Option<u64>,
+    /// COND_EXECs walked, and CP effects under one that the executor
+    /// performs anyway (conditional rendering discards draws and
+    /// dispatches only).
+    conds: u64,
+    cond_effects: u64,
+    /// The checked frame's submissions until its flip (`hold_frame`), the
+    /// pages it read, and whether its flip was walked.
+    held: Vec<Sub>,
+    frame_read: Pages,
+    release_due: bool,
     dead: bool,
     stats: FStats,
 }
@@ -431,7 +493,116 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, dead: false, stats: FStats::default() }
+    }
+
+    /// Whether the checked frame's flip was walked and its held submissions
+    /// wait (`rewrite_held`, `send_held`).
+    pub fn release_due(&self) -> bool {
+        self.release_due && !self.held.is_empty()
+    }
+
+    /// The held frame's records written again as the title's memory holds
+    /// them now (`rewrite`: the shadow's writer, true when written), its
+    /// uploads copied again, and the pages it read that changed since put
+    /// before its work.
+    pub fn rewrite_held(&mut self, mut rewrite: impl FnMut(&'static Writer<'static>, &[u32], u64, &mut [u32]) -> bool) {
+        let mut held = std::mem::take(&mut self.held);
+        let (mut recs, mut changed, mut refreshed) = (0u64, 0u64, 0u64);
+        let mut buf: Vec<u32> = Vec::new();
+        let mut redo = |w: &'static Writer<'static>, src: &(Vec<u32>, u64), rec: &mut Vec<u32>| {
+            buf.clear();
+            buf.extend_from_slice(rec);
+            recs += 1;
+            if rewrite(w, &src.0, src.1, &mut buf) && buf != *rec {
+                rec.clear();
+                rec.extend_from_slice(&buf);
+                changed += 1;
+            }
+        };
+        for sub in held.iter_mut() {
+            for op in sub.ops.iter_mut() {
+                match op {
+                    Op::Dispatch(d) => {
+                        let (w, src) = (d.w, d.src.clone());
+                        redo(w, &src, &mut d.rec);
+                    }
+                    Op::Draw(d) => {
+                        let (w, src) = (d.vs.1, d.vs_src.clone());
+                        redo(w, &src, &mut d.vs.2);
+                        if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.clone()) {
+                            let w = ps.1;
+                            redo(w, &src, &mut ps.2);
+                        }
+                    }
+                    Op::Upload(items) => {
+                        for (a, v) in items.iter_mut() {
+                            if readable(*a, v.len() as u64) {
+                                unsafe { std::ptr::copy_nonoverlapping(*a as *const u8, v.as_mut_ptr(), v.len()) };
+                                refreshed += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (Pages it read that changed after the walk hashed them, not its own.)
+        let mut ups: Vec<u64> = Vec::new();
+        for (p0, p1) in self.frame_read.intervals() {
+            for (g0, g1) in self.rule.own.gaps(p0, p1) {
+                for p in g0..g1 {
+                    let a = p << 12;
+                    if readable(a, PAGE) {
+                        let h = page_hash(a);
+                        if self.rule.hashes.get(&p) != Some(&h) {
+                            ups.push(p);
+                            self.rule.set_hash(p, h);
+                        }
+                    }
+                }
+            }
+        }
+        self.frame_read = Pages::default();
+        let late_pages = ups.len() as u64;
+        let saved = std::mem::take(&mut self.ops);
+        let saved_bytes = self.upload_bytes;
+        self.upload(ups);
+        let late: Vec<(u64, Vec<u8>)> = std::mem::replace(&mut self.ops, saved).into_iter().flat_map(|o| if let Op::Upload(v) = o { v } else { Vec::new() }).collect();
+        self.upload_bytes = saved_bytes;
+        // (Each queue's first held submission takes them first.)
+        let mut seen: HashSet<u32> = HashSet::new();
+        for sub in held.iter_mut() {
+            if !late.is_empty() && seen.insert(sub.queue) {
+                let bytes: u64 = late.iter().map(|i| i.1.len() as u64).sum();
+                sub.ops.insert(0, Op::Upload(late.clone()));
+                sub.upload_bytes += bytes;
+            }
+        }
+        self.held = held;
+        self.stats.held_records += recs;
+        self.stats.held_changed += changed;
+        self.stats.held_refreshed += refreshed;
+        self.stats.held_late_pages += late_pages;
+    }
+
+    /// The held frame to the executor, after the heap indices its records
+    /// written again named.
+    pub fn send_held(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
+        self.release_due = false;
+        let mut held = std::mem::take(&mut self.held);
+        if !views.is_empty() || !samplers.is_empty() {
+            for (i, t, v) in &views {
+                let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
+                self.idx_base.insert((v.storage, *i), base);
+            }
+            if let Some(first) = held.first_mut() {
+                first.ops.insert(0, Op::Views(views, samplers));
+            }
+        }
+        for sub in held {
+            self.send_sub(sub);
+        }
     }
 
     /// A submission begins (the held check first when one is due).
@@ -454,6 +625,14 @@ impl Front {
         self.ops.push(Op::End);
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
         self.stats.subs += 1;
+        if self.exact && hold_frame() && !continuous() {
+            self.held.push(sub);
+            return;
+        }
+        self.send_sub(sub);
+    }
+
+    fn send_sub(&mut self, sub: Sub) {
         // (The executor's queued uploads bounded: the title waits for it.)
         let t0 = Instant::now();
         while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < FORCE_AFTER {
@@ -602,6 +781,9 @@ impl Front {
                 p += 1;
             }
             self.rule.checked.add(g0, g1);
+            if exact {
+                self.frame_read.add(g0, g1);
+            }
         }
         if all_kept {
             self.rule.memo.insert(key);
@@ -646,6 +828,11 @@ impl Front {
         self.stats.upload_bytes += bytes;
         self.upload_bytes += bytes;
         self.ops.push(Op::Upload(items));
+    }
+
+    /// Whether this frame is the checked one (its work is compared).
+    pub fn is_exact(&self) -> bool {
+        self.exact
     }
 
     /// A compute dispatch the shadow recorded (`rec`: guest addresses).
@@ -744,7 +931,7 @@ impl Front {
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code) })));
         self.stats.dispatches += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
     }
@@ -864,6 +1051,11 @@ impl Front {
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                if self.exact && traced_depth_bound(regs) {
+                    let vsh = vs.map_or(0, |i| stages[i].prog.hash);
+                    let psh = ps.map_or(0, |i| stages[i].prog.hash);
+                    crate::info!("native exec: trace depth: draw left out ({why}): vs {vsh:016x} ps {psh:016x}");
+                }
                 // (A draw that writes nothing taints nothing.)
                 if matches!(why, "no targets and no memory writes" | "rasterization killed") {
                     self.skipped_draw();
@@ -886,6 +1078,9 @@ impl Front {
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
             *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
+            if traced_depth_bound(regs) {
+                crate::info!("native exec: trace depth: draw left out (indirect arguments from left-out work): vs {:016x}", vs.map_or(0, |i| stages[i].prog.hash));
+            }
             // (Its arguments' own origin: what left them tainted.)
             let pages: Vec<(u64, u64)> = plan.reads.iter().map(|&(a, n)| (a >> 12, ((a + n.max(1) - 1) >> 12) + 1)).collect();
             let o = self.origin_of(&pages, &[]);
@@ -983,7 +1178,8 @@ impl Front {
             }
         }
         let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan };
+        let src = |i: usize| (stages[i].user.clone(), stages[i].code);
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src) };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -1058,9 +1254,30 @@ impl Front {
     }
 
     /// A CP effect the walk met (its packet's payload).
+    /// The packets walked from here run under the COND_EXEC word at `a`
+    /// (None: no longer): the CP skips them when it holds zero, which the
+    /// executor reads from its mirror when it runs them (conditional
+    /// rendering), as main reads guest memory when it runs them.
+    pub fn cond(&mut self, a: Option<u64>) {
+        self.cond = a.map(|x| x & !3);
+        if a.is_some() {
+            self.conds += 1;
+        }
+        if let (Some(x), true) = (self.cond, self.active()) {
+            if in_span(x, 4) {
+                let mut ups = Vec::new();
+                self.take(x, 4, false, 0, &mut ups);
+                self.upload(ups);
+            }
+        }
+    }
+
     pub fn effect(&mut self, opc: u32, p: &[u32]) {
         if !self.active() {
             return;
+        }
+        if self.cond.is_some() {
+            self.cond_effects += 1;
         }
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
@@ -1144,6 +1361,9 @@ impl Front {
         if self.active() {
             self.ops.push(Op::Flip);
             self.flips_sent += 1;
+        }
+        if self.exact && hold_frame() && !continuous() {
+            self.release_due = true;
         }
         if self.flips % check_every() == 0 {
             self.check_due = Some(false);
@@ -1242,6 +1462,12 @@ impl Front {
         }
         let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
+        crate::info!("native exec: the last {} flips' COND_EXECs: {} walked, {} CP effects under one that the executor performs anyway (conditional rendering discards draws and dispatches only)", check_every(), self.conds, self.cond_effects);
+        if s.held_records > 0 {
+            crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work)", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages);
+        }
+        self.conds = 0;
+        self.cond_effects = 0;
         crate::info!(
             "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, ordering events {}, other effects: {}; draws for the executor {}, left out: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
             check_every(),
@@ -1590,7 +1816,10 @@ impl Run {
         }
         let t2 = Instant::now();
         self.stats.t_views += t2 - t1;
-        self.ex.dispatch(pipe, &rec, d.groups)?;
+        self.ex.when = d.cond;
+        let r = self.ex.dispatch(pipe, &rec, d.groups);
+        self.ex.when = None;
+        r?;
         self.stats.t_record += t2.elapsed();
         self.stats.dispatches += 1;
         Ok(())
@@ -1600,6 +1829,41 @@ impl Run {
         use std::hash::{Hash, Hasher};
         let t0 = Instant::now();
         let p = &d.plan;
+        if let Some((s, _)) = p.depth.as_ref().filter(|(s, _)| trace_depth() != 0 && s.key.base == trace_depth()) {
+            let y = &p.dynamic;
+            let v = y.viewport;
+            crate::info!(
+                "native exec: trace depth: draw vs {:016x} ps {:016x} {:?} | slice {} mip {} key {}x{}x{} {:?} | test {} write {} op {:?} bias {:?} cull {:?} front {:?} topology {:?} | viewport {} {} {} {} z [{}, {}] scissor {} {} {} {} | clamp {} rect {}",
+                d.vs.0.hash,
+                d.ps.as_ref().map_or(0, |x| x.0.hash),
+                p.args,
+                s.slice,
+                s.mip,
+                s.key.width,
+                s.key.height,
+                s.key.layers,
+                s.key.format,
+                y.z_test,
+                y.z_write,
+                y.z_op,
+                y.bias,
+                y.cull,
+                y.front,
+                y.topology,
+                v.x,
+                v.y,
+                v.width,
+                v.height,
+                v.min_depth,
+                v.max_depth,
+                y.scissor.offset.x,
+                y.scissor.offset.y,
+                y.scissor.extent.width,
+                y.scissor.extent.height,
+                p.desc.depth_clamp,
+                p.desc.rect
+            );
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (d.vs.0 as *const Prog as usize).hash(&mut h);
         d.ps.as_ref().map(|x| x.0 as *const Prog as usize).hash(&mut h);
@@ -1668,7 +1932,10 @@ impl Run {
         }
         let targets = ::native::exec::Targets { colors, depth, extent: p.extent };
         let pipe = self.gfx[&key].as_ref().unwrap();
-        self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)?;
+        self.ex.when = d.cond;
+        let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
+        self.ex.when = None;
+        r?;
         let writer = prec.as_ref().map_or(d.vs.0.hash, |x| x.1);
         for s in p.colors.iter().flatten() {
             let k = self.img.resolved(&s.key);
@@ -1970,7 +2237,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -1980,6 +2247,7 @@ impl Run {
             s.gfx_failed,
             s.draws_no_pipe,
             s.t_draws.as_secs_f64() * 1e6 / s.draws.max(1) as f64,
+            x.conditional,
             s.t_place.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_views.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_record.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,

@@ -35,6 +35,9 @@ pub struct Gpu {
     heap_pool: vk::DescriptorPool,
     pub heap_set: vk::DescriptorSet,
     cmd_pool: vk::CommandPool,
+    /// VK_EXT_conditional_rendering (the CP's COND_EXEC: draws and
+    /// dispatches discarded when a word of the mirror is zero).
+    pub cond: Option<ash::ext::conditional_rendering::Device>,
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -317,13 +320,22 @@ impl Gpu {
         if has_ext(ash::nv::shader_subgroup_partitioned::NAME) {
             ext_names.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
         }
+        let mut condf = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
+        let want_cond = has_ext(ash::ext::conditional_rendering::NAME);
+        if want_cond {
+            ext_names.push(ash::ext::conditional_rendering::NAME.as_ptr());
+        }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         if want_bary {
             dinfo = dinfo.push_next(&mut bary);
         }
+        if want_cond {
+            dinfo = dinfo.push_next(&mut condf);
+        }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
@@ -347,7 +359,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -629,7 +641,11 @@ impl Gpu {
             return Err("the device has no sparse buffers".into());
         }
         // (Index buffers and indirect arguments are read from it too.)
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        // (And COND_EXEC's words: conditional rendering reads them.)
+        if self.cond.is_some() {
+            usage |= vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT;
+        }
         let ci = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "mirror buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };

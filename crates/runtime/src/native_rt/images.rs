@@ -36,6 +36,9 @@ pub struct IStats {
     pub views: u64,
     /// Views of depth images' stencil aspects (`note_stencil`).
     pub stencil_views: u64,
+    /// Images released at the syncs, and made again there (`release_unused`).
+    pub released: u64,
+    pub remade: u64,
     pub samplers: u64,
     pub failed: u64,
     pub first_syncs: u64,
@@ -78,6 +81,9 @@ pub struct Reg {
     /// The depth-stencil image each stencil plane the draws bind belongs to
     /// (`note_stencil`), as main's `stencil_of`.
     stencil_of: HashMap<u64, ImageKey>,
+    /// The images bound, targeted or fed since the last sync: the working
+    /// set `release_unused` keeps.
+    used: HashSet<ImageKey>,
     /// Images a larger one replaced, kept until the end (views of them may
     /// be in flight).
     retired: Vec<Img>,
@@ -268,9 +274,10 @@ impl Reg {
     /// atlas's draws gave five, each its own image, which their readers
     /// never saw).
     fn resolve(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
-        if let Some(k) = self.alias.get(key) {
-            if self.images.contains_key(k) {
-                return Ok(*k);
+        if let Some(k) = self.alias.get(key).copied() {
+            if self.images.contains_key(&k) {
+                self.used.insert(k);
+                return Ok(k);
             }
         }
         let k = match self.covering(key) {
@@ -278,7 +285,69 @@ impl Reg {
             None => self.new_image(ex, key)?,
         };
         self.alias.insert(*key, k);
+        self.used.insert(k);
         Ok(k)
+    }
+
+    /// At a held sync (the executor idle, main's queues idle): every image,
+    /// view, attachment view and dummy released and the memory they took
+    /// freed, then the images the frames since the last sync bound made
+    /// again and filled from main's cache, the state a sync gives them. The
+    /// executor's memory stays its working set instead of every image it
+    /// ever made: ~6 GB after a tour, and main's own front end then ran out
+    /// of video memory and its frames were damaged.
+    /// (`DS_NATIVE_EXEC_KEEP_IMAGES=1`: every image kept and synced, as
+    /// before.)
+    pub fn release_unused(&mut self, ex: &mut Exec) -> (u64, u64, u64) {
+        let keep: Vec<ImageKey> = self.used.drain().filter(|k| self.images.contains_key(k)).collect();
+        let released = self.images.len() as u64;
+        unsafe {
+            let d = &ex.gpu.device;
+            for v in self.views.drain(..) {
+                d.destroy_image_view(v, None);
+            }
+            for (_, v) in self.att.drain() {
+                d.destroy_image_view(v, None);
+            }
+            for (_, (n, v)) in self.dummies.drain() {
+                d.destroy_image_view(v, None);
+                d.destroy_image(n.image, None);
+            }
+            for (_, img) in self.images.drain() {
+                d.destroy_image(img.n.image, None);
+            }
+            for img in self.retired.drain(..) {
+                d.destroy_image(img.n.image, None);
+            }
+        }
+        ex.images.free(&ex.gpu.device);
+        ex.images.bytes = 0;
+        // (Samplers stay: views are made again as handles bind them.)
+        self.made.retain(|&(_, kind), _| kind == 2);
+        self.at_base.clear();
+        self.alias.clear();
+        self.written.clear();
+        self.write_gen.clear();
+        self.fed.clear();
+        self.stats.released += released;
+        let (mut n, mut bytes, mut failed) = (0u64, 0u64, 0u64);
+        for k in keep {
+            match self.resolve(ex, &k).and_then(|rk| self.sync_one(ex, &rk)) {
+                Ok(b) => {
+                    n += 1;
+                    bytes += b;
+                }
+                Err(_) => failed += 1,
+            }
+            let _ = ex.wait_idle();
+        }
+        self.stats.remade += n;
+        // (The next frames' own working set.)
+        self.used.clear();
+        self.written.clear();
+        self.write_gen.clear();
+        self.fed.clear();
+        (n, bytes, failed)
     }
 
     /// A depth target over memory a dispatch stored through a colour view of
@@ -302,6 +371,8 @@ impl Reg {
         let src = self.at_base.get(&k.base).and_then(|v| v.iter().filter(|o| !o.ty3d && o.width == k.width && o.height == k.height && same_class(o.format, feed) && wg.get(o).is_some_and(|&g| g > fed)).max_by_key(|o| wg[o]).copied());
         let Some(src) = src else { return Ok(()) };
         let g = self.write_gen[&src];
+        self.used.insert(src);
+        self.used.insert(k);
         let layers = k.layers.min(src.layers).max(1);
         let (s, d) = (&self.images[&src].n, &self.images[&k].n);
         ex.copy_through(s, d, layers, texel)?;
@@ -463,6 +534,7 @@ impl Reg {
                     ImageDim::D2Array | ImageDim::D1Array => (vk::ImageViewType::TYPE_2D_ARRAY, 0, dk.layers.max(1)),
                     _ => (vk::ImageViewType::TYPE_2D, t.base_array.min(dk.layers.saturating_sub(1)), 1),
                 };
+                self.used.insert(dk);
                 let v = ex.stencil_view(&self.images[&dk].n, vt, comps, base_layer, layers)?;
                 self.views.push(v);
                 self.stats.views += 1;
@@ -480,6 +552,7 @@ impl Reg {
             self.at_base.get(&key.base).and_then(|v| v.iter().filter(|k| crate::gpu::images::is_depth(k.format) && k.width == key.width && k.height == key.height).max_by_key(|k| k.layers).copied())
         };
         let key = depth_key.unwrap_or(key);
+        self.used.insert(key);
         let img_storage = self.images[&key].n.storage;
         let fmt0 = if storage { storage_format(tformat) } else { tformat };
         let fmt = if depth_key.is_some() { key.format } else { class_format(fmt0, view.class) };
@@ -909,7 +982,7 @@ impl Reg {
         let s = self.stats;
         let why: Vec<String> = self.why.iter().map(|(k, v)| format!("{k} {v}")).collect();
         format!(
-            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
+            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} images released at the syncs and {} made again, {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
             s.images,
             ex_bytes(self) >> 20,
             s.superseded,
@@ -917,6 +990,8 @@ impl Reg {
             s.feeds,
             s.views,
             s.stencil_views,
+            s.released,
+            s.remade,
             s.samplers,
             s.dummies,
             s.first_syncs,

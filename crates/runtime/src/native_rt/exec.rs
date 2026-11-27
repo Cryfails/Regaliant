@@ -3298,7 +3298,11 @@ impl Run {
             self.img.written.clear();
             (0, 0, 0)
         } else {
-            self.img.sync_all(&mut self.ex)
+            if std::env::var("DS_NATIVE_EXEC_KEEP_IMAGES").ok().as_deref() == Some("1") {
+                self.img.sync_all(&mut self.ex)
+            } else {
+                self.img.release_unused(&mut self.ex)
+            }
         };
         let img_ms = ti.elapsed().as_secs_f64() * 1e3;
         let mut labels = 0u64;

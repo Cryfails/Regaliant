@@ -351,6 +351,11 @@ impl Gpu {
         (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
     }
 
+    /// A device-local memory type among `bits`.
+    pub fn device_memory_type(&self, bits: u32) -> Option<u32> {
+        self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
     /// A buffer usable as storage and by device address; host-visible and
     /// mapped when `host`.
     pub fn buffer(&self, size: u64, host: bool) -> Result<Buffer, String> {

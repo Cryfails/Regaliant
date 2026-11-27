@@ -14,6 +14,9 @@
 
 use crate::gpu::{Buffer, Gpu, Mirror};
 use crate::record::Writer;
+
+mod images;
+pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -96,6 +99,8 @@ pub struct Exec {
     in_flight: VecDeque<InFlight>,
     free: Vec<vk::CommandBuffer>,
     pub stats: Stats,
+    /// The memory of its images (`make_image`).
+    pub images: ImageArena,
 }
 
 impl Exec {
@@ -116,7 +121,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -489,6 +494,8 @@ impl Drop for Exec {
             d.destroy_semaphore(self.timeline, None);
             d.destroy_command_pool(self.pool, None);
         }
+        // (Images themselves are their owner's to destroy first; their memory goes here.)
+        self.images.free(&self.gpu.device);
         let g = &self.gpu;
         for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug] {
             unsafe {

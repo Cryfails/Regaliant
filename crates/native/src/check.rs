@@ -1127,3 +1127,104 @@ pub fn exec_test(args: Vec<String>, cwd: &std::path::Path) {
         skipped.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
     );
 }
+
+/// `native-gpu image-test`: the executor's images (`Exec::make_image`):
+/// for several formats, levels, layers and a 3D image, each level written
+/// with a pattern through the staging ring and read back equal; and a view
+/// of each put into the heap.
+pub fn image_test() {
+    use crate::exec::{Exec, ImageDesc};
+    use ash::vk;
+    let gpu = match crate::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let name = gpu.name.clone();
+    let mut ex = match Exec::new(gpu, SPAN_BASE, 1 << 30) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("native-gpu: the executor: {e}");
+            std::process::exit(1);
+        }
+    };
+    // (format, texel bytes, width, height, layers, levels, 3D, cube)
+    let cases: &[(vk::Format, u32, u32, u32, u32, u32, bool, bool)] = &[
+        (vk::Format::R8G8B8A8_UNORM, 4, 64, 48, 1, 4, false, false),
+        (vk::Format::R32_SFLOAT, 4, 37, 19, 3, 2, false, false),
+        (vk::Format::R16G16B16A16_SFLOAT, 8, 32, 32, 6, 3, false, true),
+        (vk::Format::BC1_RGBA_UNORM_BLOCK, 0, 64, 64, 1, 3, false, false),
+        (vk::Format::BC7_UNORM_BLOCK, 0, 40, 24, 2, 2, false, false),
+        (vk::Format::R8_UNORM, 1, 16, 16, 8, 2, true, false),
+        (vk::Format::D32_SFLOAT, 4, 64, 32, 1, 1, false, false),
+    ];
+    let (mut ok, mut bad) = (0u32, 0u32);
+    let mut imgs = Vec::new();
+    for (k, &(format, tb, w, h, layers, levels, ty3d, cube)) in cases.iter().enumerate() {
+        let d = ImageDesc { format, width: w, height: h, layers, levels, ty3d, cube };
+        let img = match ex.make_image(&d) {
+            Ok(i) => i,
+            Err(e) => {
+                println!("{format:?}: not made: {e}");
+                bad += 1;
+                continue;
+            }
+        };
+        let mut line = format!("{format:?} {w}x{h}x{layers} {levels} levels{}{}, storage {}:", if ty3d { " 3D" } else { "" }, if cube { " cube" } else { "" }, img.storage);
+        let count = if ty3d { 1 } else { layers };
+        let mut all = true;
+        for level in 0..levels {
+            let n = Exec::level_bytes(&img, level, count, tb);
+            let mut bytes = vec![0u8; n as usize];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i as u32).wrapping_mul(2654435761).wrapping_add((k as u32) << 8 | level) as u8;
+            }
+            // (Depth: floats in [0, 1]: a D32 copy keeps them as they are.)
+            if format == vk::Format::D32_SFLOAT {
+                for (i, c) in bytes.chunks_exact_mut(4).enumerate() {
+                    c.copy_from_slice(&((i % 1000) as f32 / 1000.0).to_le_bytes());
+                }
+            }
+            let back = ex.upload_level(&img, level, 0, count, &bytes).and_then(|_| ex.read_level(&img, level, 0, count, n));
+            match back {
+                Ok(b) if b == bytes => line.push_str(&format!(" level {level} ({n} bytes) equal;")),
+                Ok(b) => {
+                    all = false;
+                    let first = b.iter().zip(&bytes).position(|(x, y)| x != y).unwrap_or(0);
+                    line.push_str(&format!(" level {level} differs from byte {first};"));
+                }
+                Err(e) => {
+                    all = false;
+                    line.push_str(&format!(" level {level}: {e};"));
+                }
+            }
+        }
+        // A view of it in the heap (sampled; storage where it is).
+        let vt = if ty3d { vk::ImageViewType::TYPE_3D } else if cube { vk::ImageViewType::CUBE } else if layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+        let vfmt = if crate::exec::block_of(format).is_some() || format == vk::Format::D32_SFLOAT { format } else { format };
+        match ex.image_view(&img, vt, vfmt, vk::ComponentMapping::default(), 0, levels, 0, if ty3d { 1 } else { layers }, false) {
+            Ok(v) => {
+                ex.heap_put(rdna::translate::native::HEAP_SAMPLED, 1 + k as u32, v, vk::Sampler::null());
+                line.push_str(" sampled view in the heap;");
+            }
+            Err(e) => {
+                all = false;
+                line.push_str(&format!(" view: {e};"));
+            }
+        }
+        if all {
+            ok += 1;
+        } else {
+            bad += 1;
+        }
+        println!("{line}");
+        imgs.push(img);
+    }
+    let _ = ex.wait_idle();
+    for i in imgs {
+        unsafe { ex.gpu.device.destroy_image(i.image, None) };
+    }
+    println!("image-test on {name}: {ok} images round-tripped equal, {bad} not; {} MiB of image memory", ex.images.bytes >> 20);
+}

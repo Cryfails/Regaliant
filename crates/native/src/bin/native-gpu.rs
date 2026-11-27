@@ -16,6 +16,8 @@
 //!   directly and indirectly, against the interpreter.
 //! - `mirror-test`: N1's sparse mirror, written and read back at scattered
 //!   pages.
+//! - `image-test`: the executor's images: several formats, levels, layers
+//!   and a 3D image written level by level and read back.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -30,6 +32,7 @@ fn main() {
         "compile-time" => compile_time(args.collect(), &cwd),
         "exec-check" => native::check::exec_check(args.collect(), &cwd),
         "exec-test" => native::check::exec_test(args.collect(), &cwd),
+        "image-test" => native::check::image_test(),
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),

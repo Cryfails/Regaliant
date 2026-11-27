@@ -1,0 +1,228 @@
+//! The executor's images (stage 2, docs/NATIVE-DESIGN.md 7e): device images
+//! in GENERAL layout (as the translated renderer keeps its own), their memory
+//! taken from blocks of device memory a few at a time (thousands of images
+//! would exhaust the driver's allocation count one by one), views for the
+//! bindless heap, and texel copies in and out through the executor's staging
+//! ring. What an image is (its format, size, levels, layers) is the caller's:
+//! the in-game executor takes it from main's image cache's keys, so that a
+//! native image and the translated renderer's image of the same T# hold the
+//! same texels in the same layout.
+
+use super::{vkr, Exec};
+use ash::vk;
+
+/// Device memory blocks images are placed in (each image whole in one).
+const IMAGE_BLOCK: u64 = 256 << 20;
+
+/// What a native image is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageDesc {
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    /// Array layers (cube faces included), or the depth of a 3D image.
+    pub layers: u32,
+    pub levels: u32,
+    pub ty3d: bool,
+    pub cube: bool,
+}
+
+/// An image on the executor's device.
+pub struct NImage {
+    pub image: vk::Image,
+    pub desc: ImageDesc,
+    /// The aspect its copies and views use (depth for depth formats).
+    pub aspect: vk::ImageAspectFlags,
+    pub storage: bool,
+    pub bytes: u64,
+}
+
+/// Image memory: blocks per memory type, each filled from its start.
+#[derive(Default)]
+pub struct ImageArena {
+    blocks: Vec<(u32, vk::DeviceMemory, u64)>,
+    pub bytes: u64,
+}
+
+impl ImageArena {
+    pub fn free(&mut self, d: &ash::Device) {
+        for (_, m, _) in self.blocks.drain(..) {
+            unsafe { d.free_memory(m, None) };
+        }
+    }
+}
+
+fn is_depth(f: vk::Format) -> bool {
+    matches!(f, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT)
+}
+
+/// Block-compressed formats: (block width, height, bytes).
+pub fn block_of(f: vk::Format) -> Option<(u32, u32, u32)> {
+    use vk::Format as F;
+    match f {
+        F::BC1_RGB_UNORM_BLOCK | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => Some((4, 4, 8)),
+        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK | F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK | F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK | F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => Some((4, 4, 16)),
+        _ => None,
+    }
+}
+
+impl Exec {
+    /// A device image of `d` (all its levels and layers), in GENERAL layout
+    /// once the work recorded next runs: sampled and copied, storage where
+    /// the device allows it for the format (its views may differ:
+    /// MUTABLE_FORMAT with EXTENDED_USAGE, as the translated renderer's).
+    pub fn make_image(&mut self, d: &ImageDesc) -> Result<NImage, String> {
+        let depth = is_depth(d.format);
+        let block = block_of(d.format).is_some();
+        let mut flags = if depth { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
+        if d.cube && d.layers % 6 == 0 && !d.ty3d {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        let (ty, extent, layers) = if d.ty3d {
+            (vk::ImageType::TYPE_3D, vk::Extent3D { width: d.width, height: d.height, depth: d.layers.max(1) }, 1)
+        } else {
+            (vk::ImageType::TYPE_2D, vk::Extent3D { width: d.width, height: d.height, depth: 1 }, d.layers.max(1))
+        };
+        let base_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let wants: Vec<vk::ImageUsageFlags> = if depth {
+            vec![base_usage | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, base_usage]
+        } else if block {
+            vec![base_usage]
+        } else {
+            vec![base_usage | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT, base_usage | vk::ImageUsageFlags::STORAGE, base_usage]
+        };
+        // (The first usage the device takes for this format and shape.)
+        let mut usage = None;
+        for u in wants {
+            let ok = unsafe { self.gpu.instance.get_physical_device_image_format_properties(self.gpu.pdev, d.format, ty, vk::ImageTiling::OPTIMAL, u, flags) };
+            if ok.is_ok() {
+                usage = Some(u);
+                break;
+            }
+        }
+        let usage = usage.ok_or_else(|| format!("no usage the device offers for {:?} {}x{}x{} ({} levels)", d.format, d.width, d.height, d.layers, d.levels))?;
+        let ci = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(ty)
+            .format(d.format)
+            .extent(extent)
+            .mip_levels(d.levels.max(1))
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "image")?;
+        let req = unsafe { self.gpu.device.get_image_memory_requirements(image) };
+        let placed = (|| -> Result<(), String> {
+            let mt = self.gpu.device_memory_type(req.memory_type_bits).ok_or("no device memory type for an image")?;
+            let need = req.size;
+            let at = self.images.blocks.iter_mut().rev().find(|b| b.0 == mt && b.2.next_multiple_of(req.alignment) + need <= IMAGE_BLOCK.max(need));
+            let (memory, offset) = match at {
+                Some(b) => {
+                    let o = b.2.next_multiple_of(req.alignment);
+                    b.2 = o + need;
+                    (b.1, o)
+                }
+                None => {
+                    let size = IMAGE_BLOCK.max(need);
+                    let m = vkr(unsafe { self.gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt), None) }, "image memory")?;
+                    self.images.blocks.push((mt, m, need));
+                    (m, 0)
+                }
+            };
+            vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, offset) }, "bind image")
+        })();
+        if let Err(e) = placed {
+            unsafe { self.gpu.device.destroy_image(image, None) };
+            return Err(e);
+        }
+        self.images.bytes += req.size;
+        let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        // Into GENERAL before any use (the barrier recorded in the next work).
+        let full = if d.format == vk::Format::D32_SFLOAT_S8_UINT || d.format == vk::Format::D24_UNORM_S8_UINT || d.format == vk::Format::D16_UNORM_S8_UINT { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { aspect };
+        let range = vk::ImageSubresourceRange { aspect_mask: full, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+        let cb = self.cb()?;
+        let b = [vk::ImageMemoryBarrier::default()
+            .image(image)
+            .subresource_range(range)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
+        self.dirty = true;
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size })
+    }
+
+    /// A view of `img` (`storage`: a storage view, else sampled).
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_view(&self, img: &NImage, view_type: vk::ImageViewType, format: vk::Format, components: vk::ComponentMapping, base_level: u32, levels: u32, base_layer: u32, layers: u32, storage: bool) -> Result<vk::ImageView, String> {
+        let range = vk::ImageSubresourceRange { aspect_mask: img.aspect, base_mip_level: base_level, level_count: levels.max(1), base_array_layer: base_layer, layer_count: layers.max(1) };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
+        let ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(view_type).format(format).components(if storage { vk::ComponentMapping::default() } else { components }).subresource_range(range).push_next(&mut usage);
+        vkr(unsafe { self.gpu.device.create_image_view(&ci, None) }, "image view")
+    }
+
+    /// The bytes of one level of `img` (layers [layer, layer + count) of a
+    /// 2D image; a 3D image's level whole), tightly packed: texels, or blocks
+    /// of block-compressed formats.
+    pub fn level_bytes(img: &NImage, level: u32, count: u32, texel_bytes: u32) -> u64 {
+        let d = &img.desc;
+        let (w, h) = ((d.width >> level).max(1) as u64, (d.height >> level).max(1) as u64);
+        let z = if d.ty3d { (d.layers >> level).max(1) as u64 } else { count.max(1) as u64 };
+        match block_of(d.format) {
+            Some((bw, bh, bb)) => w.div_ceil(bw as u64) * h.div_ceil(bh as u64) * bb as u64 * z,
+            None => w * h * texel_bytes as u64 * z,
+        }
+    }
+
+    fn level_region(img: &NImage, level: u32, layer: u32, count: u32, buffer_offset: u64) -> vk::BufferImageCopy {
+        let d = &img.desc;
+        let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
+        let (depth, base, n) = if d.ty3d { ((d.layers >> level).max(1), 0, 1) } else { (1, layer, count.max(1)) };
+        vk::BufferImageCopy::default()
+            .buffer_offset(buffer_offset)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: img.aspect, mip_level: level, base_array_layer: base, layer_count: n })
+            .image_extent(vk::Extent3D { width: w, height: h, depth })
+    }
+
+    /// Copies `bytes` (as `level_bytes` lays them out) into a level of `img`.
+    pub fn upload_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let at = self.staging_alloc(bytes.len() as u64)?;
+        if bytes.len() as u64 > super::STAGING_BYTES {
+            return Err(format!("a level of {} bytes", bytes.len()));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
+        let cb = self.cb()?;
+        let region = [Self::level_region(img, level, layer, count, at)];
+        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &region) };
+        self.dirty = true;
+        self.stats.upload_bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// The bytes of a level of `img` once the work recorded so far is done.
+    pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
+        if len > super::STAGING_BYTES {
+            return Err(format!("a level of {len} bytes"));
+        }
+        let at = self.staging_alloc(len)?;
+        let cb = self.cb()?;
+        let region = [Self::level_region(img, level, layer, count, at)];
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
+        self.dirty = true;
+        self.wait_idle()?;
+        let mut out = vec![0u8; len as usize];
+        unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), out.as_mut_ptr(), len as usize) };
+        self.stats.readback_bytes += len;
+        Ok(out)
+    }
+
+    /// Puts a view or sampler into the heap (`Gpu::heap_put`).
+    pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
+        self.gpu.heap_put(binding, index, view, sampler);
+    }
+}

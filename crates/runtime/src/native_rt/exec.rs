@@ -265,6 +265,41 @@ struct DrawOp {
     ps_own_loads: Vec<(u32, u64, u32)>,
 }
 
+/// A write that reached a surface's fast-clear metadata: the surface, its
+/// metadata and clear values, the value the write stored when known (a
+/// fill's), the layers reached (0: the whole image).
+struct FastClearOp {
+    key: crate::gpu::images::ImageKey,
+    meta: u64,
+    clear: [u32; 2],
+    known: Option<u32>,
+    layers: u128,
+}
+
+/// A 64-bit FNV-1a hash of dwords (diagnosis).
+fn fnv(v: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in v {
+        h ^= *w as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// The layers of a layered surface (metadata at `meta`, `per` bytes a layer)
+/// whose metadata starts inside [b, e) (`fill`: with its first dword inside),
+/// a bit a layer (main's `layers_reached`).
+fn layers_reached(meta: u64, per: u64, layers: u32, b: u64, e: u64, fill: bool) -> u128 {
+    let mut mask = 0u128;
+    for j in 0..layers.min(128) {
+        let at = meta + j as u64 * per;
+        if at >= b && at < e && (!fill || at + 4 <= e) {
+            mask |= 1u128 << j;
+        }
+    }
+    mask
+}
+
 /// A draw stage the walk recorded (for the draw it belongs to).
 struct Stage {
     kind: u8,
@@ -287,6 +322,8 @@ enum Op {
     /// `epoch`: the flips the walk had met when it met the wait.
     Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64 },
     Fill { addr: u64, bytes: u64, value: u32 },
+    /// A fast clear (`Front::fast_clears`).
+    FastClear(Box<FastClearOp>),
     Copy { src: u64, dst: u64, bytes: u64 },
     Flip,
     /// Heap indices the title side's registry gave (`native_rt::images`).
@@ -417,6 +454,8 @@ impl Rule {
 
 #[derive(Default, Clone)]
 struct FStats {
+    /// Fast-clear ops after writes that reached metadata (`fast_clears`).
+    fast_clears: u64,
     /// Draws whose stages were not recorded whole, reported (`draw_end`).
     whole_reports: u64,
     /// Draws whose vertex stage's chains `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
@@ -498,6 +537,11 @@ pub struct Front {
     stages: Vec<Stage>,
     /// The COND_EXEC word the packets being walked run under (`cond`).
     cond: Option<u64>,
+    /// Traced programs' read ranges and their hashes at the walk (`DS_NATIVE_EXEC_TRACE`).
+    traced_ranges: Vec<(u64, u64, u64, u64)>,
+    /// Each fast-clear metadata block the draws bound and its surface
+    /// (`fast_clears`; the last binding of an address wins).
+    metas: BTreeMap<u64, (crate::gpu::images::ImageKey, [u32; 2])>,
     /// COND_EXECs walked, and CP effects under one that the executor
     /// performs anyway (conditional rendering discards draws and
     /// dispatches only).
@@ -517,7 +561,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -531,6 +575,11 @@ impl Front {
     /// uploads copied again, and the pages it read that changed since put
     /// before its work.
     pub fn rewrite_held(&mut self, mut rewrite: impl FnMut(&'static Writer<'static>, &[u32], u64, &mut [u32]) -> bool) {
+        for (i, &(h, base, n, before)) in self.traced_ranges.iter().enumerate() {
+            let now = if readable(base, n) { fnv(unsafe { std::slice::from_raw_parts(base as *const u32, (n / 4) as usize) }) } else { 0 };
+            crate::info!("native exec: trace {h:016x} #{i}: {base:#x}+{n:#x} at the flip {}", if now == before { "the same" } else { "changed" });
+        }
+        self.traced_ranges.clear();
         let mut held = std::mem::take(&mut self.held);
         let (mut recs, mut changed, mut refreshed) = (0u64, 0u64, 0u64);
         let mut buf: Vec<u32> = Vec::new();
@@ -942,6 +991,25 @@ impl Front {
         }
         let t_t = Instant::now();
         let mut ups = Vec::new();
+        // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's ranges and their bytes now, again at
+        // the release, and the last wait before it on its queue.)
+        if self.exact && super::images::traced(prog.hash) {
+            let last_wait = self.ops.iter().rev().find_map(|o| if let Op::Wait { addr, reference, .. } = o { Some((*addr, *reference)) } else { None });
+            for &(r, base, size) in &ranges {
+                let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
+                let n = size.min(4096);
+                let (h, head) = if readable(base, n) {
+                    let v = unsafe { std::slice::from_raw_parts(base as *const u32, (n / 4) as usize) };
+                    (fnv(v), v.iter().take(6).map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "))
+                } else {
+                    (0, "unreadable".to_string())
+                };
+                crate::info!("native exec: trace {:016x} #{}: r{r} {base:#x}+{size:#x} {} hash {h:016x} [{head}]; the last wait before it in this submission {:x?}; queue {:#x}", prog.hash, self.traced_ranges.len(), if write { "written" } else { "read" }, last_wait, self.queue);
+                if !write {
+                    self.traced_ranges.push((prog.hash, base, n, h));
+                }
+            }
+        }
         let first_here = self.exact && !self.rule.inputs.contains_key(&prog.hash);
         let mut ins: Vec<(u64, u64)> = Vec::new();
         let mut ins_unreadable = 0u64;
@@ -972,8 +1040,12 @@ impl Front {
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
+        let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code) })));
         self.stats.dispatches += 1;
+        for (b, n) in wranges {
+            self.fast_clears(b, b + n, None);
+        }
         self.stats.ns += t.elapsed().as_nanos() as u64;
     }
 
@@ -1293,6 +1365,11 @@ impl Front {
             }
         }
         let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
+        for s in plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)) {
+            if s.meta != 0 {
+                self.metas.insert(s.meta, (s.key, s.clear));
+            }
+        }
         let src = |i: usize| (stages[i].user.clone(), stages[i].code);
         let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
         let ps_own_loads = ps.map_or(Vec::new(), |i| { let s = &stages[i]; self.own_loads(s.w, &s.user, s.code) });
@@ -1381,9 +1458,47 @@ impl Front {
     /// A label or CP data write: performed in the mirror, its values the
     /// executor's promises; its page stays guest memory's (labels share
     /// pages with the CPU's frame data, and waits read the promises).
+    /// The fast clears a write of [b, e) makes (main's `meta_reach`, without
+    /// its sharing of a block between images): an op after the write for
+    /// each surface whose metadata it reaches (`known`: a fill's value; a
+    /// fill must cover a block's first dword).
+    fn fast_clears(&mut self, b: u64, e: u64, known: Option<u32>) {
+        if self.metas.is_empty() || e <= b {
+            return;
+        }
+        let fill = known.is_some();
+        let mut hits: Vec<(u64, crate::gpu::images::ImageKey, [u32; 2], u128)> = Vec::new();
+        for (&m, &(k, c)) in self.metas.range(..b).rev().take(8) {
+            if let Some(per) = crate::gpu::images::meta_layer_bytes(&k) {
+                let mask = layers_reached(m, per, k.layers, b, e, fill);
+                if mask != 0 {
+                    hits.push((m, k, c, mask));
+                }
+            }
+        }
+        for (&m, &(k, c)) in self.metas.range(b..e) {
+            match crate::gpu::images::meta_layer_bytes(&k) {
+                Some(per) => {
+                    let mask = layers_reached(m, per, k.layers, b, e, fill);
+                    if mask != 0 {
+                        hits.push((m, k, c, mask));
+                    }
+                }
+                None if !fill || m + 4 <= e => hits.push((m, k, c, 0)),
+                None => {}
+            }
+        }
+        for (meta, key, clear, layers) in hits {
+            self.ops.push(Op::FastClear(Box::new(FastClearOp { key, meta, clear, known, layers })));
+            self.stats.fast_clears += 1;
+        }
+    }
+
     fn cp_write(&mut self, addr: u64, data: Vec<u32>) {
+        let (first, n) = (data.first().copied(), data.len() as u64);
         self.ops.push(Op::Write { addr, data });
         self.stats.writes += 1;
+        self.fast_clears(addr, addr + 4 * n, first);
     }
 
     /// A CP effect the walk met (its packet's payload).
@@ -1469,6 +1584,7 @@ impl Front {
                         self.upload(ups);
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
                         self.stats.fills += 1;
+                        self.fast_clears(dst, dst + bytes, Some(src as u32));
                     }
                     0 | 3 if !sas && in_span(src, bytes) && bytes <= 32 << 20 => {
                         self.take(src, bytes, false, 0, &mut ups);
@@ -1476,6 +1592,7 @@ impl Front {
                         self.upload(ups);
                         self.ops.push(Op::Copy { src, dst, bytes });
                         self.stats.copies += 1;
+                        self.fast_clears(dst, dst + bytes, None);
                     }
                     _ => *self.stats.other.entry(opc).or_insert(0) += 1,
                 }
@@ -1641,6 +1758,13 @@ impl Front {
 
 #[derive(Default)]
 struct XStats {
+    /// Fast clears applied, and those not: no image of the surface yet, the
+    /// metadata unread, not one code, a code not interpreted (`fast_clear`).
+    fc_applied: u64,
+    fc_no_image: u64,
+    fc_unread: u64,
+    fc_mixed: u64,
+    fc_other: u64,
     dispatches: u64,
     no_pipe: u64,
     pipes: u64,
@@ -1884,6 +2008,7 @@ impl Run {
                 Ok(())
             }
             Op::Draw(d) => self.draw(*d),
+            Op::FastClear(c) => self.fast_clear(*c),
             Op::Flip => {
                 self.flips += 1;
                 Ok(())
@@ -1908,6 +2033,82 @@ impl Run {
                 crate::error!("native exec: queue {q:#x}: {e}");
             }
         }
+    }
+
+    /// A fast clear (`Front::fast_clears`): the executor's image of the
+    /// surface cleared as main clears it at its next use, to the value the
+    /// fill stored, else to what the metadata's first words hold in the
+    /// mirror now (one code throughout): HTILE 0 clears depth and stencil
+    /// to the surface's clear values and all ones leaves it; a DCC code
+    /// gives a colour (main's `dcc_clear_color`). A layered depth surface's
+    /// runs of layers are cleared alone, each by its own first block.
+    fn fast_clear(&mut self, c: FastClearOp) -> Result<(), String> {
+        let k = self.img.resolved(&c.key);
+        if !self.img.images.contains_key(&k) {
+            self.stats.fc_no_image += 1;
+            return Ok(());
+        }
+        let mut runs: Vec<(u64, u32, u32)> = Vec::new();
+        match (c.layers, crate::gpu::images::meta_layer_bytes(&c.key)) {
+            (0, _) | (_, None) => runs.push((c.meta, 0, ash::vk::REMAINING_ARRAY_LAYERS)),
+            (mask, Some(per)) => {
+                let top = c.key.layers.min(128);
+                let mut j = 0u32;
+                while j < top {
+                    if mask >> j & 1 == 0 {
+                        j += 1;
+                        continue;
+                    }
+                    let s = j;
+                    while j < top && mask >> j & 1 == 1 {
+                        j += 1;
+                    }
+                    runs.push((c.meta + s as u64 * per, s, j - s));
+                }
+            }
+        }
+        for (meta, first, count) in runs {
+            let v = match c.known {
+                Some(v) => v,
+                None => {
+                    let mut buf = [0u8; 64];
+                    if !in_span(meta, 64) || self.ex.read(meta, &mut buf).is_err() {
+                        self.stats.fc_unread += 1;
+                        continue;
+                    }
+                    let words: Vec<u32> = buf.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    match crate::gpu::images::uniform_word(&words) {
+                        Some(v) => v,
+                        None => {
+                            self.stats.fc_mixed += 1;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let img = &self.img.images[&k].n;
+            if crate::gpu::images::is_depth(k.format) {
+                if v == u32::MAX {
+                    continue;
+                }
+                if v != 0 {
+                    self.stats.fc_other += 1;
+                    continue;
+                }
+                self.ex.clear_image(img, Some((f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)), None, first, count)?;
+            } else {
+                match crate::gpu::exec::dcc_clear_color(v & 0xFF, k.format, c.clear) {
+                    Ok(Some(color)) => self.ex.clear_image(img, None, Some(color), first, count)?,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        self.stats.fc_other += 1;
+                        continue;
+                    }
+                }
+            }
+            self.stats.fc_applied += 1;
+        }
+        Ok(())
     }
 
     fn dispatch(&mut self, d: Disp) -> Result<(), String> {
@@ -2065,7 +2266,17 @@ impl Run {
         if let Some((s, _)) = &p.depth {
             self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
         }
-        let targets = ::native::exec::Targets { colors, depth, extent: p.extent };
+        let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
+            let mut a = ash::vk::ImageAspectFlags::empty();
+            if z {
+                a |= ash::vk::ImageAspectFlags::DEPTH;
+            }
+            if s {
+                a |= ash::vk::ImageAspectFlags::STENCIL;
+            }
+            (a, d, st)
+        });
+        let targets = ::native::exec::Targets { colors, depth, extent: p.extent, ds_clear };
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
         self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
@@ -2079,7 +2290,7 @@ impl Run {
             self.img.written.insert(k, writer);
         }
         if let Some((s, _)) = &p.depth {
-            if p.dynamic.z_write {
+            if p.dynamic.z_write || p.ds_clear.is_some() {
                 let k = self.img.resolved(&s.key);
                 self.img.written.insert(k, writer);
             }
@@ -2374,7 +2585,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -2386,6 +2597,11 @@ impl Run {
             s.t_draws.as_secs_f64() * 1e6 / s.draws.max(1) as f64,
             x.conditional,
             x.ring_loads,
+            s.fc_applied,
+            s.fc_no_image,
+            s.fc_unread,
+            s.fc_mixed,
+            s.fc_other,
             s.t_place.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_views.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_record.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,

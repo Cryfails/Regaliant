@@ -34,6 +34,10 @@ pub struct Surface {
     pub key: ImageKey,
     pub mip: u32,
     pub slice: u32,
+    /// Its fast-clear metadata (DCC of colour, HTILE of depth; 0: none) and
+    /// clear values (CB_COLORn_CLEAR_WORD0/1; DB_DEPTH_CLEAR, DB_STENCIL_CLEAR).
+    pub meta: u64,
+    pub clear: [u32; 2],
 }
 
 /// The pixel stage's state-dependent spec (the translation's inputs).
@@ -76,6 +80,8 @@ pub struct Plan {
     /// The vertex stage's user SGPR that takes the start instance (an
     /// indirect draw's: from gl_BaseInstance).
     pub base_instance: Option<u16>,
+    /// A DB_RENDER_CONTROL clear: (depth, stencil, their values).
+    pub ds_clear: Option<(bool, bool, f32, u32)>,
 }
 
 fn f32r(v: u32) -> f32 {
@@ -173,7 +179,9 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
             let key = ImageKey { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers: (a3 & 0x1FFF) + 1, levels: (a2 >> 28) + 1, ty3d: (a3 >> 24) & 3 == 2, cube: false };
             let mip = (view >> 26) & 0xF;
             extent = (extent.0.min((key.width >> mip).max(1)), extent.1.min((key.height >> mip).max(1)));
-            colors[n as usize] = Some(Surface { key, mip, slice: view & 0x1FFF });
+            // (DCC: INFO.DCC_ENABLE, as main's `color_surface`.)
+            let meta = if info & (1 << 28) != 0 { ((reg(0x34) as u64) << 8) | ((r(0x28EA0 + 4 * n) as u64 & 0xFF) << 40) } else { 0 };
+            colors[n as usize] = Some(Surface { key, mip, slice: view & 0x1FFF, meta, clear: [reg(0x2C), reg(0x30)] });
             desc.colors[n as usize] = format;
             desc.blend[n as usize] = r(0x28780 + 4 * n);
             desc.masks[n as usize] = m as u8;
@@ -193,11 +201,12 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
     let z_test = has_z && dctl & 2 != 0;
     let z_write = z_test && dctl & 4 != 0;
     let s_test = has_s && dctl & 1 != 0;
-    if (has_z && db_render & 1 != 0) || (has_s && db_render & 2 != 0) {
-        return Err("depth and stencil clears");
-    }
+    // (DB_RENDER_CONTROL's clears: the depth and stencil cleared over the draw's scissor, as main
+    // does.)
+    let (clear_z, clear_s) = (has_z && db_render & 1 != 0, has_s && db_render & 2 != 0);
+    let ds_clear = (clear_z || clear_s).then(|| (clear_z, clear_s, f32r(r(0x2802C)), r(0x28028) & 0xFF));
     let mut depth = None;
-    if z_test || s_test {
+    if z_test || s_test || clear_z || clear_s {
         let f = dformat.unwrap();
         let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
         let base = if zinfo & 3 != 0 { ((r(0x28048) as u64) << 8) | ((r(0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
@@ -208,7 +217,9 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
         let key = ImageKey { base, format: f, width: (size & 0x3FFF) + 1, height: ((size >> 16) & 0x3FFF) + 1, layers: slice_max.max(slice) + 1, levels: ((zinfo >> 16) & 0xF) + 1, ty3d: false, cube: false };
         let mip = (view >> 26) & 0xF;
         extent = (extent.0.min((key.width >> mip).max(1)), extent.1.min((key.height >> mip).max(1)));
-        depth = Some((Surface { key, mip, slice }, has_s));
+        // (HTILE: Z_INFO.TILE_SURFACE_ENABLE.)
+        let meta = if zinfo & (1 << 29) != 0 { ((r(0x28014) as u64) << 8) | ((r(0x28078) as u64 & 0xFF) << 40) } else { 0 };
+        depth = Some((Surface { key, mip, slice, meta, clear: [r(0x2802C), r(0x28028)] }, has_s));
         desc.depth = f;
     }
     if colors.iter().all(Option::is_none) && depth.is_none() {
@@ -355,7 +366,7 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
             (None, None)
         };
         let args = DrawArgs::Indirect { args: args_at, max, stride, count: count_at, index };
-        return Ok(Plan { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, args, indices, reads, base_instance });
+        return Ok(Plan { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, args, indices, reads, base_instance, ds_clear });
     }
     let (args, indices) = if kind == op::DRAW_INDEX_AUTO {
         (DrawArgs::Direct { count, instances, first_vertex: base_vertex as u32, first_instance: 0 }, None)
@@ -371,5 +382,5 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
         }
         (DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance: 0 }, Some((index, count as u64 * bytes)))
     };
-    Ok(Plan { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, args, indices, reads: Vec::new(), base_instance: None })
+    Ok(Plan { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, args, indices, reads: Vec::new(), base_instance: None, ds_clear })
 }

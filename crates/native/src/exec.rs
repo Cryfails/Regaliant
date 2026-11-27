@@ -80,6 +80,8 @@ pub struct Stats {
     pub conditional: u64,
     /// Record words copied from the mirror before their command (`rec_loads`).
     pub ring_loads: u64,
+    /// Images cleared (`clear_image`).
+    pub clears: u64,
 }
 
 struct InFlight {

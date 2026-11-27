@@ -62,6 +62,10 @@ pub struct Targets {
     pub colors: [Option<vk::ImageView>; 8],
     pub depth: Option<(vk::ImageView, bool)>,
     pub extent: (u32, u32),
+    /// A DB_RENDER_CONTROL clear: the aspects, depth and stencil values,
+    /// cleared over the draw's scissor (with no colour target, nothing else
+    /// is drawn).
+    pub ds_clear: Option<(vk::ImageAspectFlags, f32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -365,6 +369,7 @@ impl Exec {
         }
         let push = [(at_v / 4) as u32, (at_p / 4) as u32];
         let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
         unsafe {
             d.cmd_begin_rendering(cb, &ri);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
@@ -372,6 +377,11 @@ impl Exec {
             d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push_bytes);
             d.cmd_set_viewport(cb, 0, &[s.viewport]);
             d.cmd_set_scissor(cb, 0, &[s.scissor]);
+            // (As main does it: the attachment cleared over the scissor.)
+            if let Some((aspect, depth, stencil)) = t.ds_clear {
+                let ca = vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } } };
+                d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: s.scissor, base_array_layer: 0, layer_count: 1 }]);
+            }
             d.cmd_set_line_width(cb, 1.0);
             d.cmd_set_cull_mode(cb, s.cull);
             d.cmd_set_front_face(cb, s.front);
@@ -398,6 +408,7 @@ impl Exec {
             }
             d.cmd_set_blend_constants(cb, &s.blend_constants);
             match args {
+                _ if clear_only => {}
                 DrawArgs::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
                 DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
                     d.cmd_bind_index_buffer(cb, self.mirror.buffer, index - self.mirror.base, ty);

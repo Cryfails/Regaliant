@@ -229,6 +229,31 @@ impl Exec {
         Ok(())
     }
 
+    /// Clears layers [first, first + count) of `img` (every level): a depth
+    /// image's depth and stencil to `depth`, else its colour to `color` (the
+    /// title's fast clears).
+    pub fn clear_image(&mut self, img: &NImage, depth: Option<(f32, u32)>, color: Option<vk::ClearColorValue>, first: u32, count: u32) -> Result<(), String> {
+        self.dirty = true;
+        let cb = self.cb()?;
+        let f = img.desc.format;
+        let aspect = match depth {
+            Some(_) if matches!(f, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            Some(_) => vk::ImageAspectFlags::DEPTH,
+            None => vk::ImageAspectFlags::COLOR,
+        };
+        let range = [vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: first, layer_count: count }];
+        unsafe {
+            match (depth, color) {
+                (Some((d, s)), _) => self.gpu.device.cmd_clear_depth_stencil_image(cb, img.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: d, stencil: s }, &range),
+                (None, Some(c)) => self.gpu.device.cmd_clear_color_image(cb, img.image, vk::ImageLayout::GENERAL, &c, &range),
+                _ => {}
+            }
+        }
+        self.dirty = true;
+        self.stats.clears += 1;
+        Ok(())
+    }
+
     /// The bytes of a level of `img` once the work recorded so far is done.
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
         if len > super::STAGING_BYTES {

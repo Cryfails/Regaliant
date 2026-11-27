@@ -37,6 +37,15 @@ fn images_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_IMAGES").ok().as_deref() != Some("0"))
 }
 
+/// The executor runs every frame (`DS_NATIVE_EXEC_CONTINUOUS=1`); else only
+/// the checked frame, between a held sync and its check: every sync resets
+/// its state, so the frames between were work only (with draws it rendered
+/// the whole scene beside main on one GPU and fell behind).
+fn continuous() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTINUOUS").ok().as_deref() == Some("1"))
+}
+
 fn check_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
@@ -638,7 +647,15 @@ impl Front {
 
     /// A compute dispatch the shadow recorded (`rec`: guest addresses).
     #[allow(clippy::too_many_arguments)]
+    /// Whether the executor runs this frame's work (`continuous`).
+    fn active(&self) -> bool {
+        self.exact || continuous()
+    }
+
     pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {
+        if !self.active() {
+            return;
+        }
         let t = Instant::now();
         let why = if !images_on() && (!prog.layout.handles.is_empty() || prog.plan.resources.iter().any(|r| !matches!(r.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global))) {
             Some("images, samplers or tables")
@@ -827,6 +844,9 @@ impl Front {
     /// left out (its writes and targets taint what reads them).
     pub fn draw_end(&mut self, regs: &::native::pm4::Regs, ds: &::native::pm4::DrawState, cmd: &::native::pm4::Command) {
         let stages = std::mem::take(&mut self.stages);
+        if !self.active() {
+            return;
+        }
         let vs = stages.iter().position(|s| s.kind == 2);
         let ps = stages.iter().position(|s| s.kind == 1);
         let plan = if !super::draws::on() {
@@ -841,6 +861,11 @@ impl Front {
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                // (A draw that writes nothing taints nothing.)
+                if matches!(why, "no targets and no memory writes" | "rasterization killed") {
+                    self.skipped_draw();
+                    return;
+                }
                 let origin = self.root(format!("left-out draws ({why})"));
                 for s in &stages {
                     let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
@@ -1013,6 +1038,9 @@ impl Front {
 
     /// A CP effect the walk met (its packet's payload).
     pub fn effect(&mut self, opc: u32, p: &[u32]) {
+        if !self.active() {
+            return;
+        }
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
         match opc {
@@ -1092,7 +1120,9 @@ impl Front {
 
     pub fn flip(&mut self) {
         self.flips += 1;
-        self.ops.push(Op::Flip);
+        if self.active() {
+            self.ops.push(Op::Flip);
+        }
         if self.flips % check_every() == 0 {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
@@ -1847,8 +1877,14 @@ impl Run {
         let _ = self.ex.wait_idle();
         // Every image from main's cache (render targets and storage images never reach guest
         // memory; textures are detiled there already).
+        // (At a check the next sync fills them again before the next checked frame.)
         let ti = Instant::now();
-        let (img_synced, img_bytes, img_failed) = self.img.sync_all(&mut self.ex);
+        let (img_synced, img_bytes, img_failed) = if c.compare && !continuous() {
+            self.img.written.clear();
+            (0, 0, 0)
+        } else {
+            self.img.sync_all(&mut self.ex)
+        };
         let img_ms = ti.elapsed().as_secs_f64() * 1e3;
         let mut labels = 0u64;
         let addrs: Vec<u64> = self.writers.keys().copied().collect();

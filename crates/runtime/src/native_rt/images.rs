@@ -107,8 +107,6 @@ pub fn traced(h: u64) -> bool {
     T.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE").unwrap_or_default().split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()).contains(&h)
 }
 
-/// A check writes each differing image's first level, native and
-/// translated, to the run's folder once (`DS_NATIVE_EXEC_DUMP_IMAGES=1`).
 /// The traced depth surface's comparison at the last check (the executor's
 /// depth nearer than main's, farther, main's cleared, texels), for the depth
 /// bisection (`exec::depth_bisect_on`).
@@ -139,9 +137,15 @@ fn depth_measure(mine: &[u8], theirs: &[u8]) -> (u64, u64, u64, u64) {
     (nearer, farther, zero, n)
 }
 
+/// A check writes each differing image's first level, native and
+/// translated, to the run's folder once (`DS_NATIVE_EXEC_DUMP_IMAGES=1`),
+/// from the flip `DS_NATIVE_EXEC_DUMP_FROM` on (default 0: the loading
+/// screens' checks find the scene's surfaces cleared).
 fn dump_images() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_IMAGES").ok().as_deref() == Some("1"))
+        && crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) >= *FROM.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// The format of `class` a view of `f` takes (the shader's image variable

@@ -1376,6 +1376,23 @@ impl Front {
                     self.traced_ranges.push((prog.hash, base, n, h));
                 }
             }
+            // (Its group count: direct, or the indirect arguments as guest memory holds them
+            // now and their page's writers in the frame so far, 0 for the CP.)
+            let g = match groups {
+                Groups::Direct(g) => format!("direct {g:?}"),
+                Groups::Indirect(a) => {
+                    let words = if readable(a & !3, 12) {
+                        let v = unsafe { std::slice::from_raw_parts((a & !3) as *const u32, 3) };
+                        format!("{:08x} {:08x} {:08x}", v[0], v[1], v[2])
+                    } else {
+                        "unreadable".to_string()
+                    };
+                    let p0 = a >> 12;
+                    let ws: Vec<String> = self.rule.log.iter().filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|(_, _, w)| format!("{:08x}", w >> 32)).collect();
+                    format!("indirect at {a:#x}, guest memory now [{words}]; its page's writers in the frame: [{}]", ws.join(" "))
+                }
+            };
+            crate::info!("native exec: trace {:016x} groups: {g}", prog.hash);
             // (With `DS_NATIVE_EXEC_TRACE_DEPTH`, in the first checked frame: each traced
             // dispatch's read ranges as the walk sees them, and a line a dispatch in copies.txt.)
             if trace_depth() != 0 && !self.dumps_done {
@@ -2282,6 +2299,9 @@ impl Front {
 struct XStats {
     /// Traced dispatches whose inputs were read before they ran.
     read_traces: u64,
+    /// Indirect dispatches left out for a group count past 2^24 in the
+    /// executor's memory.
+    huge_groups: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -2829,6 +2849,23 @@ impl Run {
         }
         let t2 = Instant::now();
         self.stats.t_views += t2 - t1;
+        // (An indirect dispatch's group count as the executor's memory holds it: past 2^24
+        // groups it is not the console's work. In 2-1 such a dispatch ran the executor's GPU
+        // for minutes and its device was then often lost: left out and said, the rest of the
+        // frame run.)
+        if let Groups::Indirect(a) = d.groups {
+            let mut b = [0u8; 12];
+            if self.ex.mirror.contains(a & !3, 12) && self.ex.read(a & !3, &mut b).is_ok() {
+                let g: Vec<u64> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).collect();
+                if g[0].saturating_mul(g[1]).saturating_mul(g[2]) > 1 << 24 {
+                    self.stats.huge_groups += 1;
+                    if self.stats.huge_groups <= 16 {
+                        crate::warn!("native exec: program {:016x} at flip {}: its indirect group count at {a:#x} is {}x{}x{} in the executor's memory: left out", d.prog.hash, self.flips, g[0], g[1], g[2]);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         self.ex.when = d.cond;
         self.ex.rec_loads[0] = d.own_loads.clone();
         let r = self.ex.dispatch(pipe, &rec, d.groups);
@@ -3441,7 +3478,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -3472,6 +3509,7 @@ impl Run {
             s.pipes,
             s.compile.as_secs_f64() * 1e3,
             s.errors,
+            s.huge_groups,
             s.forced,
             s.guest_passes,
             s.lag_max,

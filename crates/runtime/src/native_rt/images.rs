@@ -741,7 +741,20 @@ impl Reg {
                                     if len <= (128 << 20) {
                                         if let Ok(b) = ex.read_level(&img.n, 0, 0, count, len) {
                                             let nz = b.iter().filter(|&&x| x != 0).count();
-                                            now = format!("; now {nz} of {} bytes non-zero in the executor's {:?} {}x{}x{}", b.len(), rk.format, rk.width, rk.height, rk.layers);
+                                            // (Beside main's level 0 of the same image, up to 64 MB: the
+                                            // bytes that differ, and the layers holding them.)
+                                            let theirs = if len <= (64 << 20) { crate::gpu::images::with(|im| im.read_level_for(&rk, 0, 0, count)).ok() } else { None };
+                                            let cmp = match theirs {
+                                                Some((t, _)) if t.len() == b.len() => {
+                                                    let per = (b.len() / count.max(1) as usize).max(1);
+                                                    let differ = b.iter().zip(&t).filter(|(x, y)| x != y).count();
+                                                    let layers: Vec<String> = (0..count as usize).filter(|&l| b[l * per..(l + 1) * per] != t[l * per..(l + 1) * per]).take(12).map(|l| l.to_string()).collect();
+                                                    format!(", {differ} bytes unlike main's (layers {})", layers.join(" "))
+                                                }
+                                                Some((t, _)) => format!(", main's {} bytes", t.len()),
+                                                None => String::new(),
+                                            };
+                                            now = format!("; now {nz} of {} bytes non-zero in the executor's {:?} {}x{}x{}{cmp}", b.len(), rk.format, rk.width, rk.height, rk.layers);
                                         }
                                     }
                                 }

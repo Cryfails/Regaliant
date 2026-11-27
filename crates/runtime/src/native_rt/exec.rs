@@ -633,6 +633,8 @@ struct FStats {
     copy_dumps: u64,
     /// Indexed draws into the traced depth whose inputs were dumped.
     draw_dumps: u64,
+    /// Traced dispatches left out for buffers outside the span, reported.
+    span_reports: u64,
     /// The held frames' records written again, those that came out
     /// otherwise, uploads copied again, and pages it read that changed after
     /// the walk (`rewrite_held`).
@@ -694,6 +696,14 @@ pub struct Front {
     checks: u64,
     /// A sync hold succeeded at the last flip: the next flip's hold compares.
     compare_next: bool,
+    /// A hold's reply did not come in time: the executor is behind and its
+    /// state and this side's no longer match. The next flip's hold syncs,
+    /// waiting long enough for it to catch up, and nothing is compared
+    /// before that sync succeeds (one missed reply left every later check
+    /// comparing nothing, in 2-1's arrival).
+    resync: bool,
+    /// The immediate sync after a missed reply (once; then the regular ones).
+    resync_now: bool,
     /// This frame is the compared one (since a sync): every page it names
     /// is hashed at every submission, ranges up to `EXACT_CAP`.
     exact: bool,
@@ -758,7 +768,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1296,6 +1306,12 @@ impl Front {
             *self.stats.skipped.entry(why).or_insert(0) += 1;
             if why == "images, samplers or tables" {
                 *self.image_census.entry(self.cmd_owners.clone()).or_insert(0) += 1;
+            }
+            // (A traced program left out for its buffers: the ranges outside the span.)
+            if why == "buffers outside the span" && super::images::traced(prog.hash) && self.stats.span_reports < 8 {
+                self.stats.span_reports += 1;
+                let outside: Vec<String> = ranges.iter().filter(|&&(_, b, n)| !in_span(b, n.max(1))).map(|(r, b, n)| format!("r{r} {b:#x}+{n:#x}")).collect();
+                crate::info!("native exec: trace {:016x} left out for its buffers: {} (the span {SPAN_BASE:#x}..{SPAN_END:#x})", prog.hash, if outside.is_empty() { "none of its ranges outside (a pointer's assumed extent past the end?)".to_string() } else { outside.join(", ") });
             }
             let origin = self.root(format!("left-out dispatches ({why}) of {:016x}", prog.hash));
             self.note_skipped(prog, &ranges, origin);
@@ -2080,7 +2096,7 @@ impl Front {
         if self.exact && hold_frame() && !continuous() {
             self.release_due = true;
         }
-        if self.flips % check_every() == 0 {
+        if self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now) {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
@@ -2124,8 +2140,14 @@ impl Front {
         if !self.send(Msg::Check(Box::new(req))) {
             return;
         }
-        match rx.recv_timeout(Duration::from_secs(25)) {
+        // (Behind after a missed reply: as long as it takes the executor to catch up.)
+        let wait = if self.resync { Duration::from_secs(120) } else { Duration::from_secs(25) };
+        match rx.recv_timeout(wait) {
             Ok(rep) => {
+                if self.resync && !compare && rep.synced {
+                    self.resync = false;
+                    crate::info!("native exec: sync {n} at flip {}: the executor caught up; checks go on", self.flips);
+                }
                 crate::info!("native exec: {} {n} at flip {} (held {:.0} ms, main's queues idle after {main_ms:.0} ms): {}", if compare { "check" } else { "sync" }, self.flips, t0.elapsed().as_secs_f64() * 1e3, rep.text);
                 for p in &rep.dropped_pages {
                     self.rule.forget(*p);
@@ -2158,7 +2180,13 @@ impl Front {
                     self.frame_ids = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
                 }
             }
-            Err(_) => crate::warn!("native exec: check {n} at flip {}: no reply from the executor within 25 s", self.flips),
+            Err(_) => {
+                crate::warn!("native exec: {} {n} at flip {}: no reply from the executor within {} s; the next flip syncs", if compare { "check" } else { "sync" }, self.flips, wait.as_secs());
+                self.resync = true;
+                self.resync_now = true;
+                self.compare_next = false;
+                self.exact = false;
+            }
         }
         if !compare {
             return;
@@ -2330,11 +2358,18 @@ struct Run {
     /// queue writing them: the title's CPU's; their waits pass on guest
     /// memory at once from then on (the rings of labels recur).
     cpu_labels: HashSet<u64>,
+    /// The flip at which the executor's device was lost: its work dropped
+    /// from then on and every check says so (before, the loss was only
+    /// counted and the checks read as frames never drained).
+    lost: Option<u64>,
     stats: XStats,
 }
 
 impl Run {
     fn take(&mut self, s: Sub) {
+        if self.lost.is_some() {
+            return;
+        }
         for o in &s.ops {
             if let Op::Write { addr, data } = o {
                 for k in 0..data.len() as u64 {
@@ -2574,7 +2609,12 @@ impl Run {
         }
         if let Err(e) = r {
             self.stats.errors += 1;
-            if self.stats.errors <= 8 {
+            if e.contains("DEVICE_LOST") {
+                if self.lost.is_none() {
+                    self.lost = Some(self.flips);
+                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report());
+                }
+            } else if self.stats.errors <= 8 {
                 crate::error!("native exec: queue {q:#x}: {e}");
             }
         }
@@ -3099,6 +3139,9 @@ impl Run {
     }
 
     fn check(&mut self, c: CheckReq, drained: bool) -> CheckRep {
+        if let Some(f) = self.lost {
+            return CheckRep { text: format!("the executor's device was lost at flip {f}: nothing compared"), synced: false, dropped_pages: Vec::new() };
+        }
         self.order_report();
         let t0 = Instant::now();
         let mut dropped = 0u64;
@@ -3445,7 +3488,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {
@@ -3461,7 +3504,12 @@ fn run(rx: Receiver<Msg>) {
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        if r.step() {
+        if r.lost.is_some() {
+            // (Its device lost: what is queued is dropped, nothing runs again.)
+            r.queues.values_mut().for_each(|q| q.clear());
+            r.seqs.values_mut().for_each(|q| q.clear());
+            r.blocked.clear();
+        } else if r.step() {
             continue;
         }
         let idle = r.queues.values().all(|q| q.is_empty());

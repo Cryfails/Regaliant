@@ -38,6 +38,8 @@ pub struct Gpu {
     /// VK_EXT_conditional_rendering (the CP's COND_EXEC: draws and
     /// dispatches discarded when a word of the mirror is zero).
     pub cond: Option<ash::ext::conditional_rendering::Device>,
+    /// VK_EXT_device_fault: what the driver says about a lost device.
+    pub fault: Option<ash::ext::device_fault::Device>,
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -325,6 +327,17 @@ impl Gpu {
         if want_cond {
             ext_names.push(ash::ext::conditional_rendering::NAME.as_ptr());
         }
+        // (A lost device's fault report, where the driver gives one.)
+        let mut faultf = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        let want_fault = has_ext(ash::ext::device_fault::NAME) && {
+            let mut q = vk::PhysicalDeviceFaultFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            q.device_fault == vk::TRUE
+        };
+        if want_fault {
+            ext_names.push(ash::ext::device_fault::NAME.as_ptr());
+        }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
@@ -334,8 +347,12 @@ impl Gpu {
         if want_cond {
             dinfo = dinfo.push_next(&mut condf);
         }
+        if want_fault {
+            dinfo = dinfo.push_next(&mut faultf);
+        }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
+        let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
@@ -359,7 +376,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -670,6 +687,34 @@ impl Gpu {
             self.device.free_command_buffers(self.cmd_pool, &cbs);
         }
         vkr(r, "wait")
+    }
+}
+
+impl Gpu {
+    /// What the driver says about the lost device (VK_EXT_device_fault): its
+    /// description, the faulting addresses and the vendor's codes.
+    pub fn fault_report(&self) -> String {
+        let Some(f) = &self.fault else { return "no fault report (VK_EXT_device_fault unavailable)".into() };
+        let get = f.fp().get_device_fault_info_ext;
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        let r = unsafe { get(self.device.handle(), &mut counts, std::ptr::null_mut()) };
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return format!("no fault report ({r:?})");
+        }
+        let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        counts.vendor_binary_size = 0;
+        let mut info = vk::DeviceFaultInfoEXT::default();
+        info.p_address_infos = addrs.as_mut_ptr();
+        info.p_vendor_infos = vendors.as_mut_ptr();
+        let r = unsafe { get(self.device.handle(), &mut counts, &mut info) };
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return format!("no fault report ({r:?})");
+        }
+        let text = |c: &[std::ffi::c_char]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
+        let a: Vec<String> = addrs.iter().take(counts.address_info_count as usize).map(|a| format!("{:?} {:#x} (within {:#x})", a.address_type, a.reported_address, a.address_precision)).collect();
+        let v: Vec<String> = vendors.iter().take(counts.vendor_info_count as usize).map(|v| format!("\"{}\" code {:#x} data {:#x}", text(&v.description), v.vendor_fault_code, v.vendor_fault_data)).collect();
+        format!("\"{}\"; addresses: {}; vendor: {}", text(&info.description), if a.is_empty() { "none".to_string() } else { a.join(", ") }, if v.is_empty() { "none".to_string() } else { v.join(", ") })
     }
 }
 

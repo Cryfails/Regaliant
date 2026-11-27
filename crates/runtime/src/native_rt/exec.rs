@@ -2417,6 +2417,8 @@ struct Run {
     watch_lines: u64,
     /// Each queue's last passed wait, how it passed (the guard's line).
     last_wait: HashMap<u32, String>,
+    /// Queued CP writes by dword address: (walk sequence, queue) (`passes`).
+    pending_writes: HashMap<u64, BTreeSet<(u64, u32)>>,
     stats: XStats,
 }
 
@@ -2446,7 +2448,12 @@ impl Run {
             }
         }
         let sq = self.seqs.entry(s.queue).or_default();
-        for _ in 0..ops.len() {
+        for o in &ops {
+            if let Op::Write { addr, data } = o {
+                for k in 0..data.len() as u64 {
+                    self.pending_writes.entry(addr + 4 * k).or_default().insert((self.next_seq, s.queue));
+                }
+            }
             sq.push_back(self.next_seq);
             self.next_seq += 1;
         }
@@ -2487,6 +2494,17 @@ impl Run {
     fn passes(&self, q: u32, o: &Op) -> bool {
         let Op::Wait { addr, wide, func, reference, mask, epoch, walk } = *o else { return true };
         let ok = |v: u64| compare(func, v & mask, reference & mask);
+        // (A CP write to its label still queued on another queue and earlier in the walk's
+        // order is its producer's signal, given before the title submitted this wait (main
+        // had often run it by then, so the walk's value passes too): it passes only after that
+        // write. In 2-1 the spawn dispatch on queue 0x20 passed its wait on the frame before's
+        // value and read indirect arguments whose producer on queue 0x50 had not run.)
+        if let Some(&mine) = self.seqs.get(&q).and_then(|v| v.front()) {
+            let earlier = |a: u64| self.pending_writes.get(&a).is_some_and(|set| set.iter().take_while(|&&(s, _)| s < mine).any(|&(_, q2)| q2 != q));
+            if earlier(addr) || (wide && earlier(addr + 4)) {
+                return false;
+            }
+        }
         // (A value from before the frame, the check's copy of main's at the frame before,
         // passes it only when the walk found the label so too: a label the title resets
         // between frames still held the frame before's signal, and a wait on another queue's
@@ -2551,8 +2569,16 @@ impl Run {
                     }
                 }
                 let o = self.queues.get_mut(&q).unwrap().pop_front().unwrap();
-                if let Some(v) = self.seqs.get_mut(&q) {
-                    v.pop_front();
+                let seq = self.seqs.get_mut(&q).and_then(|v| v.pop_front());
+                if let (Op::Write { addr, data }, Some(s)) = (&o, seq) {
+                    for k in 0..data.len() as u64 {
+                        if let Some(set) = self.pending_writes.get_mut(&(addr + 4 * k)) {
+                            set.remove(&(s, q));
+                            if set.is_empty() {
+                                self.pending_writes.remove(&(addr + 4 * k));
+                            }
+                        }
+                    }
                 }
                 let t = Instant::now();
                 self.run_op(q, o);
@@ -3296,6 +3322,7 @@ impl Run {
             for v in self.seqs.values_mut() {
                 v.clear();
             }
+            self.pending_writes.clear();
             for q in self.queues.values_mut() {
                 for o in q.drain(..) {
                     if let Op::Upload(v) = &o {
@@ -3636,7 +3663,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {
@@ -3656,6 +3683,7 @@ fn run(rx: Receiver<Msg>) {
             // (Its device lost: what is queued is dropped, nothing runs again.)
             r.queues.values_mut().for_each(|q| q.clear());
             r.seqs.values_mut().for_each(|q| q.clear());
+            r.pending_writes.clear();
             r.blocked.clear();
         } else if r.step() {
             continue;

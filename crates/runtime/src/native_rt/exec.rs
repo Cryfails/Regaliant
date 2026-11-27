@@ -97,6 +97,55 @@ fn guest_value(a: u64, wide: bool) -> Option<u64> {
     Some(unsafe { if wide { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } })
 }
 
+/// Pages as merged intervals [start, end) (the taint of left-out work's
+/// writable ranges: thousands of draws a frame name large ranges).
+#[derive(Default, Clone)]
+struct Pages(BTreeMap<u64, u64>);
+
+impl Pages {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds pages [a, b).
+    fn add(&mut self, mut a: u64, mut b: u64) {
+        if a >= b {
+            return;
+        }
+        // Merge with the interval that starts at or before `a` and reaches it, then every one
+        // starting inside [a, b].
+        if let Some((&s, &e)) = self.0.range(..=a).next_back() {
+            if e >= a {
+                if e >= b {
+                    return;
+                }
+                a = s;
+                self.0.remove(&s);
+            }
+        }
+        let inside: Vec<(u64, u64)> = self.0.range(a..=b).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in inside {
+            b = b.max(e);
+            self.0.remove(&s);
+        }
+        self.0.insert(a, b);
+    }
+
+    /// Whether any page of [a, b) is in the set.
+    fn overlaps(&self, a: u64, b: u64) -> bool {
+        if let Some((_, &e)) = self.0.range(..=a).next_back() {
+            if e > a {
+                return true;
+            }
+        }
+        self.0.range(a..b).next().is_some()
+    }
+
+    fn contains(&self, p: u64) -> bool {
+        self.overlaps(p, p + 1)
+    }
+}
+
 /// A dispatch as the executor runs it.
 struct Disp {
     prog: &'static Prog,
@@ -143,7 +192,7 @@ struct CheckReq {
     sync: Vec<u64>,
     /// Pages left-out work writes, or work that read such pages wrote
     /// (since the last sync).
-    tainted: HashSet<u64>,
+    tainted: Pages,
     deadline: Instant,
     reply: SyncSender<CheckRep>,
 }
@@ -187,7 +236,7 @@ struct Rule {
     /// and the pages of them that were unreadable.
     inputs: HashMap<u64, (Vec<(u64, u64)>, u64)>,
     /// Pages left-out work writes, and pages work that read them wrote.
-    tainted: HashSet<u64>,
+    tainted: Pages,
 }
 
 impl Rule {
@@ -234,6 +283,13 @@ struct FStats {
     unreadable: u64,
     dropped: u64,
     ns: u64,
+    /// Of `ns`: the descriptors' ranges, the rule's walk, the copies; pages
+    /// the walk visited for writable and read-only ranges.
+    ns_ranges: u64,
+    ns_take: u64,
+    ns_upload: u64,
+    walked_w: u64,
+    walked_r: u64,
 }
 
 /// The title-side state (under the shadow's lock).
@@ -374,6 +430,11 @@ impl Front {
             let pp = p;
             p += 1;
             let p = pp;
+            if write {
+                self.stats.walked_w += 1;
+            } else {
+                self.stats.walked_r += 1;
+            }
             if r.own.contains(&p) {
                 if write {
                     r.written.insert(p);
@@ -483,7 +544,9 @@ impl Front {
         } else {
             None
         };
+        let t_r = Instant::now();
         let ranges = w.buffer_ranges(user, code, &mut super::shadow::Guest);
+        self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
             *self.stats.skipped.entry(why).or_insert(0) += 1;
             self.note_skipped(prog, &ranges);
@@ -495,7 +558,11 @@ impl Front {
             Groups::Indirect(a) => Some(a >> 12),
             Groups::Direct(_) => None,
         };
-        let tainted = !self.rule.tainted.is_empty() && (args.is_some_and(|p| self.rule.tainted.contains(&p)) || ranges.iter().any(|&(_, base, size)| page_span(base, size).any(|p| self.rule.tainted.contains(&p))));
+        let tainted = !self.rule.tainted.is_empty() && (args.is_some_and(|p| self.rule.tainted.contains(p)) || ranges.iter().any(|&(_, base, size)| {
+            let r = page_span(base, size);
+            self.rule.tainted.overlaps(*r.start(), *r.end() + 1)
+        }));
+        let t_t = Instant::now();
         let mut ups = Vec::new();
         let first_here = self.exact && !self.rule.inputs.contains_key(&prog.hash);
         let mut ins: Vec<(u64, u64)> = Vec::new();
@@ -508,9 +575,8 @@ impl Front {
                 ins_unreadable += self.last_unreadable;
             }
             if write && tainted && in_span(base, size) {
-                for p in page_span(base, size) {
-                    self.rule.tainted.insert(p);
-                }
+                let r = page_span(base, size);
+                self.rule.tainted.add(*r.start(), *r.end() + 1);
             }
         }
         if let Groups::Indirect(a) = groups {
@@ -522,7 +588,10 @@ impl Front {
         if first_here {
             self.rule.inputs.insert(prog.hash, (ins, ins_unreadable));
         }
+        self.stats.ns_take += t_t.elapsed().as_nanos() as u64;
+        let t_u = Instant::now();
         self.upload(ups);
+        self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups })));
@@ -538,9 +607,7 @@ impl Front {
                 continue;
             }
             let size = size.min(RANGE_CAP);
-            for p in base >> 12..=(base + size.max(1) - 1) >> 12 {
-                self.rule.tainted.insert(p);
-            }
+            self.rule.tainted.add(base >> 12, ((base + size.max(1) - 1) >> 12) + 1);
         }
     }
 
@@ -719,11 +786,16 @@ impl Front {
         let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!(
-            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
+            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
             check_every(),
             s.subs,
             s.dispatches,
             s.ns as f64 / 1e6 / fl,
+            s.ns_ranges as f64 / 1e6 / fl,
+            s.ns_take as f64 / 1e6 / fl,
+            s.ns_upload as f64 / 1e6 / fl,
+            s.walked_w as f64 / fl,
+            s.walked_r as f64 / fl,
             if skipped.is_empty() { "none".to_string() } else { skipped.join(", ") },
             s.writes,
             s.waits,
@@ -1011,6 +1083,9 @@ impl Run {
         let (mut unchanged, mut permuted) = (0u64, 0u64);
         let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_writer: HashMap<u64, (u64, u64, String)> = HashMap::new();
+        // Per writer: dwords within float tolerance, and its differing pages' dwords both ways.
+        let mut writer_close: HashMap<u64, u64> = HashMap::new();
+        let mut writer_words: HashMap<u64, (Vec<u32>, Vec<u32>)> = HashMap::new();
         let comparing = c.compare && drained;
         if comparing {
             for (p0, n) in runs(&c.written) {
@@ -1027,7 +1102,7 @@ impl Run {
                         continue;
                     }
                     let p = pa >> 12;
-                    let tainted = c.tainted.contains(&p);
+                    let tainted = c.tainted.contains(p);
                     let g = unsafe { std::slice::from_raw_parts(pa as *const u8, PAGE as usize) };
                     let m = &mine[(k << 12) as usize..((k + 1) << 12) as usize];
                     if g == m {
@@ -1064,6 +1139,12 @@ impl Run {
                     let class = names.get(&crate::engine::owner(pa)).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("owner {}", crate::engine::owner(pa)));
                     *by_class.entry(class).or_insert(0) += 1;
                     let wr = c.writer.get(&p).copied().unwrap_or(0);
+                    *writer_close.entry(wr).or_insert(0) += d.float_close as u64;
+                    let ww = writer_words.entry(wr).or_default();
+                    if ww.0.len() < 4 << 20 {
+                        ww.0.extend_from_slice(&sm);
+                        ww.1.extend_from_slice(&sg);
+                    }
                     let e = by_writer.entry(wr).or_insert((0, 0, String::new()));
                     e.0 += 1;
                     e.1 += d.dwords as u64;
@@ -1163,12 +1244,22 @@ impl Run {
         cls.sort_by(|a, b| b.1.cmp(&a.1));
         let mut wrs: Vec<(u64, (u64, u64, String))> = by_writer.into_iter().collect();
         wrs.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        // (A writer whose differing pages hold the same dwords both ways, across pages: an
+        // order of atomics or appends.)
+        let permuted_writers: HashSet<u64> = writer_words
+            .into_iter()
+            .filter_map(|(h, (mut a, mut b))| {
+                a.sort_unstable();
+                b.sort_unstable();
+                (a == b).then_some(h)
+            })
+            .collect();
         let head = if comparing {
             format!(
                 "{} pages the executor's work wrote in the frame: {equal} equal, {differ} differ ({dwords} dwords, {close} of them within float tolerance), {permuted} the same dwords in another order, {unchanged} not changed by the executor since the sync, {unread} unread; of those that read what left-out work wrote, {taint_equal} equal and {taint_differ} differ; differing by allocator: {}; by last writer (pages, dwords, the first): {}",
                 c.written.len(),
                 if cls.is_empty() { "none".to_string() } else { cls.iter().take(6).map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") },
-                if wrs.is_empty() { "none".to_string() } else { wrs.iter().take(8).map(|(h, (n, d, ex))| format!("{} {n} {d} ({ex})", if *h == 0 { "the CP".to_string() } else { format!("{h:016x}") })).collect::<Vec<_>>().join("; ") }
+                if wrs.is_empty() { "none".to_string() } else { wrs.iter().take(8).map(|(h, (n, d, ex))| format!("{} {n} {d}, {} within float tolerance{} ({ex})", if *h == 0 { "the CP".to_string() } else { format!("{h:016x}") }, writer_close.get(h).copied().unwrap_or(0), if permuted_writers.contains(h) { ", a permutation across its pages" } else { "" })).collect::<Vec<_>>().join("; ") }
             ) + &if inputs_rep.is_empty() { String::new() } else { format!("; their first dispatch's read-only inputs, mirror against guest memory: {}", inputs_rep.join("; ")) }
         } else if c.compare {
             format!("not compared: the executor had not run {dropped} ops at the hold ({})", self.blocked_at())
@@ -1260,5 +1351,32 @@ fn run(rx: Receiver<Msg>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pages;
+
+    #[test]
+    fn page_intervals_merge_and_answer() {
+        let mut p = Pages::default();
+        p.add(10, 20);
+        p.add(30, 40);
+        assert!(p.contains(10) && p.contains(19) && !p.contains(20) && !p.contains(9));
+        assert!(p.overlaps(15, 35) && p.overlaps(0, 11) && !p.overlaps(20, 30) && !p.overlaps(40, 50));
+        // Joining, inside and spanning additions.
+        p.add(20, 30);
+        assert_eq!(p.0.len(), 1);
+        assert_eq!(p.0.get(&10), Some(&40));
+        p.add(12, 18);
+        assert_eq!(p.0.len(), 1);
+        p.add(5, 60);
+        assert_eq!(p.0.len(), 1);
+        assert_eq!(p.0.get(&5), Some(&60));
+        p.add(70, 71);
+        p.add(65, 72);
+        assert_eq!(p.0.get(&65), Some(&72));
+        assert!(p.contains(70) && !p.contains(64) && !p.contains(72));
     }
 }

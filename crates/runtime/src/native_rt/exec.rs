@@ -2310,8 +2310,10 @@ struct XStats {
     /// Traced dispatches whose inputs were read before they ran.
     read_traces: u64,
     /// Indirect dispatches left out for a group count past 2^24 in the
-    /// executor's memory.
+    /// executor's memory, and traced ones whose count differed from guest
+    /// memory's when they ran.
     huge_groups: u64,
+    args_unlike: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -2959,17 +2961,21 @@ impl Run {
                 let huge = g[0].saturating_mul(g[1]).saturating_mul(g[2]) > 1 << 24;
                 // (Beside it, guest memory now (main's, after the frame's flip) and the queues
                 // whose CP writes target its first dword: where a wrong count came from.)
-                let traced = super::images::traced(d.prog.hash) && self.stats.read_traces < 256;
-                if (huge && self.stats.huge_groups < 16) || traced {
+                // (A traced program's count unlike guest memory's now is counted and its first
+                // 32 said whatever the trace's budget: an early read finds zeros as often as a
+                // stale record.)
+                let guest: Option<Vec<u64>> = readable(a & !3, 12).then(|| unsafe { std::slice::from_raw_parts((a & !3) as *const u32, 3) }.iter().map(|&w| w as u64).collect());
+                let is_traced = super::images::traced(d.prog.hash);
+                let unlike = is_traced && guest.as_ref().is_some_and(|v| *v != g);
+                if unlike {
+                    self.stats.args_unlike += 1;
+                }
+                let traced = is_traced && self.stats.read_traces < 256;
+                if (huge && self.stats.huge_groups < 16) || traced || (unlike && self.stats.args_unlike <= 32) {
                     if traced {
                         self.stats.read_traces += 1;
                     }
-                    let now = if readable(a & !3, 12) {
-                        let v = unsafe { std::slice::from_raw_parts((a & !3) as *const u32, 3) };
-                        format!("{:08x} {:08x} {:08x}", v[0], v[1], v[2])
-                    } else {
-                        "unreadable".to_string()
-                    };
+                    let now = guest.as_ref().map_or("unreadable".to_string(), |v| format!("{:08x} {:08x} {:08x}", v[0], v[1], v[2]));
                     let cp = self.writers.get(&(a & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));
                     let lw = self.last_wait.get(&self.cur_queue).cloned().unwrap_or_else(|| "none".to_string());
                     crate::info!("native exec: program {:016x} at flip {} on queue {:#x}: its indirect group count at {a:#x} in the executor's memory [{:08x} {:08x} {:08x}], guest memory now [{now}], CP writers of it {cp}; its queue's last wait passed: {lw}{}", d.prog.hash, self.flips, self.cur_queue, g[0], g[1], g[2], if huge { ": left out" } else { "" });
@@ -3594,7 +3600,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -3626,6 +3632,7 @@ impl Run {
             s.compile.as_secs_f64() * 1e3,
             s.errors,
             s.huge_groups,
+            s.args_unlike,
             s.forced,
             s.guest_passes,
             s.lag_max,

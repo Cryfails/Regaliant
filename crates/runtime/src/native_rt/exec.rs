@@ -144,6 +144,36 @@ impl Pages {
     fn contains(&self, p: u64) -> bool {
         self.overlaps(p, p + 1)
     }
+
+    /// The parts of [a, b) not in the set, in order.
+    fn gaps(&self, a: u64, b: u64) -> Vec<(u64, u64)> {
+        let mut v = Vec::new();
+        let mut x = a;
+        if let Some((_, &e)) = self.0.range(..=a).next_back() {
+            x = x.max(e);
+        }
+        for (&s, &e) in self.0.range(a..b) {
+            if s > x {
+                v.push((x, s));
+            }
+            x = x.max(e);
+            if x >= b {
+                break;
+            }
+        }
+        if x < b {
+            v.push((x, b));
+        }
+        v
+    }
+
+    fn intervals(&self) -> Vec<(u64, u64)> {
+        self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+
+    fn count(&self) -> u64 {
+        self.0.iter().map(|(&s, &e)| e - s).sum()
+    }
 }
 
 /// A dispatch as the executor runs it.
@@ -181,15 +211,15 @@ struct Sub {
 struct CheckReq {
     /// Compare the frame since the last sync (else sync only).
     compare: bool,
-    /// Own pages written since the last sync (sorted) and their last writer.
-    written: Vec<u64>,
-    writer: HashMap<u64, u64>,
-    history: HashMap<u64, Vec<u64>>,
+    /// Pages written since the last sync (intervals) and the writes in walk
+    /// order (first page, end page, writer).
+    written: Vec<(u64, u64)>,
+    log: Vec<(u64, u64, u64)>,
     inputs: HashMap<u64, (Vec<(u64, u64)>, u64)>,
     /// The hash each page had when the last sync wrote it.
     synced: HashMap<u64, u64>,
-    /// Every own page (sorted): synced from guest memory.
-    sync: Vec<u64>,
+    /// Every own page (intervals): synced from guest memory.
+    sync: Vec<(u64, u64)>,
     /// Pages left-out work writes, or work that read such pages wrote
     /// (since the last sync).
     tainted: Pages,
@@ -201,6 +231,9 @@ struct CheckRep {
     text: String,
     /// The executor's state was synced (the next frame starts equal).
     synced: bool,
+    /// Pages whose uploads it dropped (not run at the hold): the title
+    /// side's hashes of them no longer describe the mirror.
+    dropped_pages: Vec<u64>,
 }
 
 enum Msg {
@@ -213,23 +246,21 @@ enum Msg {
 /// is uploaded at the submission when its contents changed.
 #[derive(Default)]
 struct Rule {
-    own: HashSet<u64>,
-    /// Pages not owned: the hash of the mirror's copy.
+    own: Pages,
+    /// Pages not owned: the hash of the mirror's copy (0: unreadable).
     hashes: HashMap<u64, u64>,
-    /// Pages checked in this submission.
-    checked: HashSet<u64>,
-    /// Own pages written since the last check, and their last writer
-    /// (a program's hash; 0 the CP).
-    written: HashSet<u64>,
-    writer: HashMap<u64, u64>,
-    /// Own pages' writers since the last sync, in order (up to 4).
-    history: HashMap<u64, Vec<u64>>,
+    /// Pages checked in this submission (intervals: many of its commands
+    /// name the same large ranges).
+    checked: Pages,
+    /// Pages written since the last sync, and the writes in walk order:
+    /// (first page, end page, writer: a program's hash, 0 the CP).
+    written: Pages,
+    log: Vec<(u64, u64, u64)>,
     /// Read ranges whose pages are all static and hashed (since the last
     /// sync): not walked again outside the compared frame.
     memo: HashSet<(u64, u64)>,
-    /// Per MiB: its pages with a hash; MiBs whose 256 pages all have one.
-    mib_count: HashMap<u64, u16>,
-    mib_full: HashSet<u64>,
+    /// Per MiB: a bit for each of its pages that is hashed or owned.
+    known: HashMap<u64, [u64; 4]>,
     /// The hash of each page the last sync wrote into the mirror.
     synced: HashMap<u64, u64>,
     /// The compared frame: each program's first dispatch's read-only ranges
@@ -240,23 +271,28 @@ struct Rule {
 }
 
 impl Rule {
+    /// A page that was neither hashed nor owned now is one of them.
+    fn note_known(&mut self, p: u64) {
+        let b = self.known.entry(p >> 8).or_insert([0; 4]);
+        b[((p >> 6) & 3) as usize] |= 1 << (p & 63);
+    }
+
+    /// The hash of a page not owned (a new page counted).
     fn set_hash(&mut self, p: u64, h: u64) {
         if self.hashes.insert(p, h).is_none() {
-            let c = self.mib_count.entry(p >> 8).or_insert(0);
-            *c += 1;
-            if *c == 256 {
-                self.mib_full.insert(p >> 8);
-            }
+            self.note_known(p);
         }
     }
 
-    fn drop_hash(&mut self, p: u64) {
+    /// A page whose copy in the mirror is not known any more (its upload
+    /// dropped): hashed again and uploaded at its next use.
+    fn forget(&mut self, p: u64) {
         if self.hashes.remove(&p).is_some() {
-            if let Some(c) = self.mib_count.get_mut(&(p >> 8)) {
-                *c = c.saturating_sub(1);
+            if let Some(b) = self.known.get_mut(&(p >> 8)) {
+                b[((p >> 6) & 3) as usize] &= !(1 << (p & 63));
             }
-            self.mib_full.remove(&(p >> 8));
         }
+        self.memo.clear();
     }
 }
 
@@ -333,7 +369,7 @@ impl Front {
         self.queue = queue;
         self.ops.clear();
         self.upload_bytes = 0;
-        self.rule.checked.clear();
+        self.rule.checked = Pages::default();
     }
 
     /// The submission ends: its ops go to the executor.
@@ -407,83 +443,95 @@ impl Front {
         if size == 0 || base >= SPAN_END || base + size <= SPAN_BASE {
             return;
         }
-        let (first, last) = (base.max(SPAN_BASE) >> 12, (base + size - 1).min(SPAN_END - 1) >> 12);
-        let whole = readable(first << 12, (last - first + 1) << 12);
+        let (first, end) = (base.max(SPAN_BASE) >> 12, ((base + size - 1).min(SPAN_END - 1) >> 12) + 1);
+        let whole = readable(first << 12, (end - first) << 12);
         let exact = self.exact;
-        let mut mib = u64::MAX;
-        let mut framed = true;
-        let mut all_kept = !exact && !write;
         let mut unreadable = 0u64;
-        let r = &mut self.rule;
-        let mut p = first;
-        while p <= last {
-            // (A whole MiB of the engine's other allocators, every page of it hashed and none
-            // owned, is not walked outside the compared frame.)
-            if !exact && !write && p & 0xFF == 0 && p + 0xFF <= last && r.mib_full.contains(&(p >> 8)) {
-                let o = crate::engine::owner(p << 12);
-                if o != 0 && !self.frame_ids.contains(&o) {
-                    self.stats.kept += 256;
-                    p += 256;
-                    continue;
-                }
-            }
-            let pp = p;
-            p += 1;
-            let p = pp;
-            if write {
-                self.stats.walked_w += 1;
-            } else {
-                self.stats.walked_r += 1;
-            }
-            if r.own.contains(&p) {
-                if write {
-                    r.written.insert(p);
-                    r.writer.insert(p, writer);
-                    let h = r.history.entry(p).or_default();
-                    if h.last() != Some(&writer) && h.len() < 4 {
-                        h.push(writer);
+        if write {
+            // Written: the pages its own from here (each new one made current first).
+            self.rule.written.add(first, end);
+            self.rule.log.push((first, end, writer));
+            for (g0, g1) in self.rule.own.gaps(first, end) {
+                for (h0, h1) in self.rule.checked.gaps(g0, g1) {
+                    for p in h0..h1 {
+                        self.stats.walked_w += 1;
+                        let a = p << 12;
+                        if whole || readable(a, PAGE) {
+                            let h = page_hash(a);
+                            self.stats.hashed += PAGE;
+                            if self.rule.hashes.get(&p) != Some(&h) {
+                                ups.push(p);
+                            }
+                        } else {
+                            self.stats.unreadable += 1;
+                            unreadable += 1;
+                        }
                     }
                 }
-                continue;
+                self.rule.checked.add(g0, g1);
+                for p in g0..g1 {
+                    if self.rule.hashes.remove(&p).is_none() {
+                        self.rule.note_known(p);
+                    }
+                }
+                self.rule.own.add(g0, g1);
             }
-            if !exact && r.hashes.contains_key(&p) {
+            self.last_unreadable = unreadable;
+            return;
+        }
+        // Read: the pages it does not own; outside the compared frame the pages of the
+        // engine's other allocators that are hashed already are left as they are (a bit
+        // per page, a map of them per MiB).
+        let mut all_kept = !exact;
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (o0, o1) in self.rule.own.gaps(first, end) {
+            spans.extend(self.rule.checked.gaps(o0, o1));
+        }
+        for (g0, g1) in spans {
+            let mut p = g0;
+            let mut mib = u64::MAX;
+            let mut framed = true;
+            let mut bits = [0u64; 4];
+            while p < g1 {
                 if p >> 8 != mib {
                     mib = p >> 8;
                     let o = crate::engine::owner(p << 12);
                     framed = o == 0 || self.frame_ids.contains(&o);
+                    bits = self.rule.known.get(&mib).copied().unwrap_or([0; 4]);
+                    if !exact && !framed && bits == [u64::MAX; 4] {
+                        let stop = ((mib + 1) << 8).min(g1);
+                        self.stats.kept += stop - p;
+                        p = stop;
+                        continue;
+                    }
                 }
-                if !framed && !write {
+                if !exact && !framed && bits[((p >> 6) & 3) as usize] >> (p & 63) & 1 != 0 {
                     self.stats.kept += 1;
+                    p += 1;
                     continue;
                 }
-            }
-            all_kept = false;
-            if r.checked.insert(p) {
+                self.stats.walked_r += 1;
+                all_kept = false;
                 let a = p << 12;
                 if whole || readable(a, PAGE) {
                     let h = page_hash(a);
                     self.stats.hashed += PAGE;
-                    if r.hashes.get(&p) != Some(&h) {
+                    if self.rule.hashes.get(&p) != Some(&h) {
                         ups.push(p);
-                        r.set_hash(p, h);
+                        self.rule.set_hash(p, h);
                     }
                 } else {
                     self.stats.unreadable += 1;
                     unreadable += 1;
                     // (0: unreadable; a later readable hash differs and uploads it.)
-                    r.set_hash(p, 0);
+                    self.rule.set_hash(p, 0);
                 }
+                p += 1;
             }
-            if write {
-                r.own.insert(p);
-                r.drop_hash(p);
-                r.written.insert(p);
-                r.writer.insert(p, writer);
-                r.history.insert(p, vec![writer]);
-            }
+            self.rule.checked.add(g0, g1);
         }
         if all_kept {
-            r.memo.insert(key);
+            self.rule.memo.insert(key);
         }
         self.last_unreadable = unreadable;
     }
@@ -744,31 +792,34 @@ impl Front {
             return;
         }
         let main_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let mut written: Vec<u64> = self.rule.written.iter().copied().collect();
-        written.sort_unstable();
-        let mut sync: Vec<u64> = self.rule.own.iter().copied().collect();
-        sync.sort_unstable();
+        let written = self.rule.written.intervals();
+        let sync = self.rule.own.intervals();
         let (reply, rx) = sync_channel(1);
-        let req = CheckReq { compare, written, writer: std::mem::take(&mut self.rule.writer), history: std::mem::take(&mut self.rule.history), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), deadline: Instant::now() + Duration::from_secs(20), reply };
+        let req = CheckReq { compare, written, log: self.rule.log.clone(), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), deadline: Instant::now() + Duration::from_secs(20), reply };
         if !self.send(Msg::Check(Box::new(req))) {
             return;
         }
         match rx.recv_timeout(Duration::from_secs(25)) {
             Ok(rep) => {
                 crate::info!("native exec: {} {n} at flip {} (held {:.0} ms, main's queues idle after {main_ms:.0} ms): {}", if compare { "check" } else { "sync" }, self.flips, t0.elapsed().as_secs_f64() * 1e3, rep.text);
+                for p in &rep.dropped_pages {
+                    self.rule.forget(*p);
+                }
                 if rep.synced {
                     // Every page the executor owned now holds guest memory's bytes: owned no
                     // more, its hash that of those bytes (a later change uploads it again).
+                    // (Owned pages become hashed ones: their count per MiB stays.)
                     self.rule.synced.clear();
-                    for p in std::mem::take(&mut self.rule.own) {
-                        let a = p << 12;
-                        if readable(a, PAGE) {
-                            let h = page_hash(a);
-                            self.rule.set_hash(p, h);
+                    for (s0, e0) in std::mem::take(&mut self.rule.own).intervals() {
+                        for p in s0..e0 {
+                            let a = p << 12;
+                            let h = if readable(a, PAGE) { page_hash(a) } else { 0 };
+                            self.rule.hashes.insert(p, h);
                             self.rule.synced.insert(p, h);
                         }
                     }
-                    self.rule.written.clear();
+                    self.rule.written = Pages::default();
+                    self.rule.log.clear();
                     self.rule.memo.clear();
                     self.compare_next = !compare;
                     self.exact = !compare;
@@ -814,8 +865,8 @@ impl Front {
             s.kept_ranges,
             s.unreadable,
             s.dropped,
-            self.rule.own.len(),
-            (self.rule.own.len() as u64 * PAGE) as f64 / 1048576.0
+            self.rule.own.count(),
+            (self.rule.own.count() * PAGE) as f64 / 1048576.0
         );
     }
 }
@@ -1053,12 +1104,16 @@ impl Run {
     fn check(&mut self, c: CheckReq, drained: bool) -> CheckRep {
         let t0 = Instant::now();
         let mut dropped = 0u64;
+        let mut dropped_pages: Vec<u64> = Vec::new();
         if !drained {
             for q in self.queues.values_mut() {
                 for o in q.drain(..) {
                     if let Op::Upload(v) = &o {
                         let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
                         QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        for (a, b) in v {
+                            dropped_pages.extend((a >> 12)..((a + b.len() as u64) >> 12));
+                        }
                     }
                     dropped += 1;
                 }
@@ -1066,15 +1121,28 @@ impl Run {
             self.blocked.clear();
         }
         if let Err(e) = self.ex.wait_idle() {
-            return CheckRep { text: format!("not taken: {e}"), synced: false };
+            return CheckRep { text: format!("not taken: {e}"), synced: false, dropped_pages };
         }
         let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
-        let runs = |pages: &[u64]| -> Vec<(u64, u64)> {
+        // (Intervals as runs of at most 2048 pages: first page, pages.)
+        let runs = |iv: &[(u64, u64)]| -> Vec<(u64, u64)> {
             let mut v: Vec<(u64, u64)> = Vec::new();
-            for &p in pages {
-                match v.last_mut() {
-                    Some(r) if r.0 + r.1 == p && r.1 < 2048 => r.1 += 1,
-                    _ => v.push((p, 1)),
+            for &(a, b) in iv {
+                let mut x = a;
+                while x < b {
+                    let n = (b - x).min(2048);
+                    v.push((x, n));
+                    x += n;
+                }
+            }
+            v
+        };
+        // A page's writers in walk order (consecutive repeats once) from the log.
+        let writers_of = |p: u64| -> Vec<u64> {
+            let mut v: Vec<u64> = Vec::new();
+            for &(a, b, w) in &c.log {
+                if a <= p && p < b && v.last() != Some(&w) {
+                    v.push(w);
                 }
             }
             v
@@ -1138,7 +1206,8 @@ impl Run {
                     close += d.float_close as u64;
                     let class = names.get(&crate::engine::owner(pa)).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("owner {}", crate::engine::owner(pa)));
                     *by_class.entry(class).or_insert(0) += 1;
-                    let wr = c.writer.get(&p).copied().unwrap_or(0);
+                    let hist = writers_of(p);
+                    let wr = hist.last().copied().unwrap_or(0);
                     *writer_close.entry(wr).or_insert(0) += d.float_close as u64;
                     let ww = writer_words.entry(wr).or_default();
                     if ww.0.len() < 4 << 20 {
@@ -1151,7 +1220,7 @@ impl Run {
                     if e.2.is_empty() {
                         let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
                         if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
-                            let hist: Vec<String> = c.history.get(&p).map(|v| v.iter().map(|h| if *h == 0 { "CP".to_string() } else { format!("{:08x}", h >> 32) }).collect()).unwrap_or_default();
+                            let hist: Vec<String> = hist.iter().rev().take(4).rev().map(|h| if *h == 0 { "CP".to_string() } else { format!("{:08x}", h >> 32) }).collect();
                             e.2 = format!("{:#x}: native {:#x}, translated {:#x}, {} of the page's dwords differ, writers {}", pa + 4 * i as u64, rd(m, i), rd(g, i), d.dwords, hist.join(">"));
                         }
                     }
@@ -1257,7 +1326,7 @@ impl Run {
         let head = if comparing {
             format!(
                 "{} pages the executor's work wrote in the frame: {equal} equal, {differ} differ ({dwords} dwords, {close} of them within float tolerance), {permuted} the same dwords in another order, {unchanged} not changed by the executor since the sync, {unread} unread; of those that read what left-out work wrote, {taint_equal} equal and {taint_differ} differ; differing by allocator: {}; by last writer (pages, dwords, the first): {}",
-                c.written.len(),
+                c.written.iter().map(|&(a, b)| b - a).sum::<u64>(),
                 if cls.is_empty() { "none".to_string() } else { cls.iter().take(6).map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") },
                 if wrs.is_empty() { "none".to_string() } else { wrs.iter().take(8).map(|(h, (n, d, ex))| format!("{} {n} {d}, {} within float tolerance{} ({ex})", if *h == 0 { "the CP".to_string() } else { format!("{h:016x}") }, writer_close.get(h).copied().unwrap_or(0), if permuted_writers.contains(h) { ", a permutation across its pages" } else { "" })).collect::<Vec<_>>().join("; ") }
             ) + &if inputs_rep.is_empty() { String::new() } else { format!("; their first dispatch's read-only inputs, mirror against guest memory: {}", inputs_rep.join("; ")) }
@@ -1266,7 +1335,7 @@ impl Run {
         } else if drained {
             "synced".to_string()
         } else {
-            format!("synced, {dropped} ops it had not run dropped")
+            format!("synced, {dropped} ops it had not run dropped ({} pages of uploads among them)", dropped_pages.len())
         };
         let x = self.ex.stats;
         let text = format!(
@@ -1284,7 +1353,7 @@ impl Run {
             x.upload_bytes >> 20,
             (self.ex.mirror.pages * self.ex.mirror.page) >> 20
         );
-        CheckRep { text, synced: true }
+        CheckRep { text, synced: true, dropped_pages }
     }
 }
 
@@ -1378,5 +1447,21 @@ mod tests {
         p.add(65, 72);
         assert_eq!(p.0.get(&65), Some(&72));
         assert!(p.contains(70) && !p.contains(64) && !p.contains(72));
+    }
+
+    #[test]
+    fn page_interval_gaps() {
+        let mut p = Pages::default();
+        assert_eq!(p.gaps(0, 10), vec![(0, 10)]);
+        p.add(10, 20);
+        p.add(30, 40);
+        assert_eq!(p.gaps(0, 50), vec![(0, 10), (20, 30), (40, 50)]);
+        assert_eq!(p.gaps(12, 18), vec![]);
+        assert_eq!(p.gaps(15, 35), vec![(20, 30)]);
+        assert_eq!(p.gaps(10, 30), vec![(20, 30)]);
+        assert_eq!(p.gaps(5, 10), vec![(5, 10)]);
+        assert_eq!(p.gaps(40, 41), vec![(40, 41)]);
+        assert_eq!(p.count(), 20);
+        assert_eq!(p.intervals(), vec![(10, 20), (30, 40)]);
     }
 }

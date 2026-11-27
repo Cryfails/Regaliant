@@ -269,6 +269,27 @@ fn watch_at() -> Option<u64> {
 }
 static WATCH_FROM: OnceLock<u64> = OnceLock::new();
 
+/// A pipeline key's part for its images' classes: two bits each, in handle order.
+fn class_key(classes: &[(usize, rdna::translate::NumClass)]) -> u64 {
+    classes.iter().enumerate().fold(0u64, |a, (k, &(_, c))| {
+        let b = match c {
+            rdna::translate::NumClass::Float => 0u64,
+            rdna::translate::NumClass::Uint => 1,
+            rdna::translate::NumClass::Sint => 2,
+        };
+        a ^ (b << (2 * (k % 32))) ^ ((k as u64 >> 5) << 62)
+    })
+}
+
+/// A spec's image resources given the classes their views have.
+fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::translate::NumClass)]) {
+    for &(r, c) in classes {
+        if let Some(rdna::translate::ResSpec::Image { class, .. }) = spec.resources.get_mut(r) {
+            *class = c;
+        }
+    }
+}
+
 /// `DS_NATIVE_EXEC_SKIP=<hash>+<hash>`: programs prepared but not dispatched
 /// (`Run::dispatch`; diagnosis).
 fn skipped_prog(h: u64) -> bool {
@@ -2451,7 +2472,7 @@ struct Run {
     /// Addresses whose waits a forced pass let through once: guest memory
     /// may satisfy them too from then on.
     guest_too: HashSet<u64>,
-    pipes: HashMap<(usize, bool, [u32; 3], u32), Option<Pipe>>,
+    pipes: HashMap<(usize, bool, [u32; 3], u32, u64), Option<Pipe>>,
     /// Its images, views and samplers (`native_rt::images`).
     img: super::images::Reg,
     /// Graphics pipelines by their key's hash.
@@ -2795,6 +2816,27 @@ impl Run {
         }
     }
 
+    /// The classes of a program's image resources as the views its record names
+    /// have them (the T#s' own, `IdRegistry::image`): a table takes its first
+    /// entry's.
+    fn image_classes(&self, layout: &rdna::translate::native::Layout, rec: &[u32]) -> Vec<(usize, rdna::translate::NumClass)> {
+        use rdna::translate::native::HandleKind as H;
+        layout
+            .handles
+            .iter()
+            .filter_map(|h| {
+                let idx = |k: usize| rec.get(h.at as usize + k).copied().unwrap_or(0);
+                let c = match h.kind {
+                    H::Sampled { .. } | H::Sampled3dOr2d { .. } => self.img.view_class(idx(0), false),
+                    H::Storage { .. } | H::StorageMips { .. } => self.img.view_class(idx(0), true),
+                    H::Table { .. } => (0..rdna::translate::IMAGE_TABLE_LEN as usize).find_map(|k| self.img.view_class(idx(k), false)),
+                    H::Sampler => None,
+                }?;
+                Some((h.resource, c))
+            })
+            .collect()
+    }
+
     /// The watched address's three dwords in the executor's memory after an
     /// op that can write memory: a change logged with the op, beside guest
     /// memory now (`DS_NATIVE_EXEC_WATCH`).
@@ -2971,11 +3013,15 @@ impl Run {
             }
             crate::info!("native exec: trace {:016x} before it runs, the mirror: {}", d.prog.hash, parts.join("; "));
         }
-        let key = (d.prog as *const Prog as usize, d.wave64, d.local, d.rsrc2);
+        // (The classes its images' views have, the T#s' own: the module typed by them, a
+        // pipeline per signature.)
+        let classes = self.image_classes(&d.prog.layout, &d.rec);
+        let key = (d.prog as *const Prog as usize, d.wave64, d.local, d.rsrc2, class_key(&classes));
         if !self.pipes.contains_key(&key) {
             let mut spec = d.prog.spec.clone();
             spec.cs_local_size = d.local;
             spec.cs_rsrc2 = d.rsrc2;
+            apply_classes(&mut spec, &classes);
             // (`DS_NATIVE_EXEC_PROBE=<hash>:<pc>:<register>[:s]`: that program's stores carry the
             // register's value after the instruction at pc, an SGPR with `:s`: the translator's
             // probe, integer targets taking its raw bits.)
@@ -3173,7 +3219,11 @@ impl Run {
                 p.ds_clear
             );
         }
+        let vclasses = self.image_classes(&d.vs.0.layout, &d.vs.2);
+        let pclasses = d.ps.as_ref().map(|x| self.image_classes(&x.0.layout, &x.2)).unwrap_or_default();
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        class_key(&vclasses).hash(&mut h);
+        class_key(&pclasses).hash(&mut h);
         (d.vs.0 as *const Prog as usize).hash(&mut h);
         d.ps.as_ref().map(|x| x.0 as *const Prog as usize).hash(&mut h);
         p.desc.hash(&mut h);
@@ -3183,11 +3233,13 @@ impl Run {
         let key = h.finish();
         if !self.gfx.contains_key(&key) {
             let mut vspec = d.vs.0.spec.clone();
+            apply_classes(&mut vspec, &vclasses);
             vspec.wave64 = p.vs_wave64;
             vspec.base_instance_sgpr = p.base_instance.map(|k| 8 + k);
             let mut pspec = d.ps.as_ref().map(|x| x.0.spec.clone());
             if let Some(s) = pspec.as_mut() {
                 p.ps.apply(s);
+                apply_classes(s, &pclasses);
             }
             let r = self.ex.gfx_pipe((&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc);
             let pipe = match r {

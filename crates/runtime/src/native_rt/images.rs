@@ -217,6 +217,17 @@ fn class_format(f: vk::Format, class: NumClass) -> vk::Format {
 }
 
 /// Storage views cannot be sRGB (main's `storage_format`).
+/// A format's numeric class: integer formats are read and written as
+/// integers (`IdRegistry::image`).
+pub(super) fn natural_class(f: vk::Format) -> NumClass {
+    use vk::Format as F;
+    match f {
+        F::R8_UINT | F::R8G8_UINT | F::R8G8B8A8_UINT | F::R16_UINT | F::R16G16_UINT | F::R16G16B16A16_UINT | F::R32_UINT | F::R32G32_UINT | F::R32G32B32A32_UINT | F::A2B10G10R10_UINT_PACK32 => NumClass::Uint,
+        F::R8_SINT | F::R8G8_SINT | F::R8G8B8A8_SINT | F::R16_SINT | F::R16G16_SINT | F::R16G16B16A16_SINT | F::R32_SINT | F::R32G32_SINT | F::R32G32B32A32_SINT => NumClass::Sint,
+        _ => NumClass::Float,
+    }
+}
+
 fn storage_format(f: vk::Format) -> vk::Format {
     match f {
         vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
@@ -619,6 +630,14 @@ impl Reg {
             ex.heap_put(binding, i + k, v, vk::Sampler::null());
         }
         Ok(())
+    }
+
+    /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).
+    pub fn view_class(&self, i: u32, storage: bool) -> Option<NumClass> {
+        if i == 0 {
+            return None;
+        }
+        if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.map(|(_, v)| v.class)
     }
 
     fn ensure_view(&mut self, ex: &mut Exec, i: u32, storage: bool) -> Result<(), String> {

@@ -74,6 +74,13 @@ struct IdRegistry {
 }
 impl Registry for IdRegistry {
     fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
+        // (The view's class the T#'s own, an integer image read and written as one; the
+        // executor types the modules by it (`exec::Run::image_classes`). The fixed float class
+        // made an R8_UINT storage image R8_UNORM, and the tile counts stored into it zeros.)
+        let mut view = view;
+        if let Some(k) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(raw)) {
+            view.class = super::images::natural_class(k.format);
+        }
         // (Keyed by identity: the streaming feedback's bits rotate every frame.)
         let t = &::native::record::image_identity(raw);
         self.frame_images.insert(*t);

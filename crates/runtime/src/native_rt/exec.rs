@@ -2415,6 +2415,8 @@ struct Run {
     /// label's value from before passes a wait only as the walk saw it.
     fresh: HashSet<u64>,
     watch_lines: u64,
+    /// Each queue's last passed wait, how it passed (the guard's line).
+    last_wait: HashMap<u32, String>,
     stats: XStats,
 }
 
@@ -2535,7 +2537,12 @@ impl Run {
                     break;
                 }
                 self.blocked.remove(&q);
-                if let Op::Wait { addr, wide, func, reference, mask, .. } = *o {
+                if let Op::Wait { addr, wide, func, reference, mask, walk, .. } = *o {
+                    // (How it passed, for the guard's line: the label, its reference, the
+                    // executor's value, set in this frame, the walk's value, another queue's
+                    // label, guest memory now.)
+                    let how = format!("{addr:#x} func {func} ref {reference:#x}: own {:x?}{}, walk {:x?}, {}, guest now {:x?}", self.wait_value(addr, wide), if self.is_fresh(addr, wide) { " (this frame's)" } else { "" }, walk, if self.cross(q, addr, wide) { "another queue's" } else { "no other queue's" }, guest_value(addr, wide));
+                    self.last_wait.insert(q, how);
                     if !self.wait_value(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)) {
                         self.stats.guest_passes += 1;
                         if !self.cross(q, addr, wide) {
@@ -2938,7 +2945,8 @@ impl Run {
                         "unreadable".to_string()
                     };
                     let cp = self.writers.get(&(a & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));
-                    crate::info!("native exec: program {:016x} at flip {}: its indirect group count at {a:#x} in the executor's memory [{:08x} {:08x} {:08x}], guest memory now [{now}], CP writers of it {cp}{}", d.prog.hash, self.flips, g[0], g[1], g[2], if huge { ": left out" } else { "" });
+                    let lw = self.last_wait.get(&self.cur_queue).cloned().unwrap_or_else(|| "none".to_string());
+                    crate::info!("native exec: program {:016x} at flip {} on queue {:#x}: its indirect group count at {a:#x} in the executor's memory [{:08x} {:08x} {:08x}], guest memory now [{now}], CP writers of it {cp}; its queue's last wait passed: {lw}{}", d.prog.hash, self.flips, self.cur_queue, g[0], g[1], g[2], if huge { ": left out" } else { "" });
                 }
                 if huge {
                     self.stats.huge_groups += 1;
@@ -3628,7 +3636,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

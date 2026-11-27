@@ -44,6 +44,11 @@ pub struct Gpu {
     /// a marker after each dispatch and draw, read back when its work does
     /// not end (`Exec::checkpoint_report`).
     pub ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
+    /// without one, and whether pipelines were made since it was saved.
+    pub pcache: vk::PipelineCache,
+    pcache_path: Option<std::path::PathBuf>,
+    pub pcache_dirty: std::sync::atomic::AtomicBool,
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -385,7 +390,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -462,7 +467,8 @@ impl Gpu {
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let t = std::time::Instant::now();
-        let r = unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
+        let r = unsafe { self.device.create_compute_pipelines(self.pcache, &info, None) };
+        self.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         let dt = t.elapsed();
         unsafe { self.device.destroy_shader_module(sm, None) };
         match r {
@@ -514,7 +520,8 @@ impl Gpu {
             .layout(layout)
             .push_next(&mut rendering)];
         let t = std::time::Instant::now();
-        let r = unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) };
+        let r = unsafe { self.device.create_graphics_pipelines(self.pcache, &info, None) };
+        self.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         let dt = t.elapsed();
         unsafe {
             self.device.destroy_shader_module(vm, None);
@@ -700,6 +707,35 @@ impl Gpu {
 }
 
 impl Gpu {
+    /// A pipeline cache kept at `path`: its last contents given to the driver
+    /// (which takes nothing from another driver's or device's data), saved by
+    /// `save_pipeline_cache`. Returns the bytes read.
+    pub fn load_pipeline_cache(&mut self, path: std::path::PathBuf) -> usize {
+        let data = std::fs::read(&path).unwrap_or_default();
+        let make = |d: &[u8]| unsafe { self.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) };
+        let Ok(c) = make(&data).or_else(|_| make(&[])) else { return 0 };
+        if self.pcache != vk::PipelineCache::null() {
+            unsafe { self.device.destroy_pipeline_cache(self.pcache, None) };
+        }
+        self.pcache = c;
+        self.pcache_path = Some(path);
+        data.len()
+    }
+
+    /// The pipeline cache written to its file when pipelines were made since
+    /// (through a file beside it renamed over it): the bytes written.
+    pub fn save_pipeline_cache(&self) -> Option<usize> {
+        let path = self.pcache_path.as_ref()?;
+        if !self.pcache_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let data = unsafe { self.device.get_pipeline_cache_data(self.pcache) }.ok()?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &data).ok()?;
+        std::fs::rename(&tmp, path).ok()?;
+        Some(data.len())
+    }
+
     /// What the driver says about the lost device (VK_EXT_device_fault): its
     /// description, the faulting addresses and the vendor's codes.
     pub fn fault_report(&self) -> String {
@@ -731,6 +767,10 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            let _ = self.save_pipeline_cache();
+            if self.pcache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(self.pcache, None);
+            }
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_descriptor_pool(self.heap_pool, None);
             self.device.destroy_descriptor_set_layout(self.heap_layout, None);

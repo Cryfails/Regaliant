@@ -271,7 +271,8 @@ impl Exec {
             .dynamic_state(&dy)
             .layout(layout)
             .push_next(&mut rendering)];
-        let r = unsafe { dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) };
+        let r = unsafe { dev.create_graphics_pipelines(self.gpu.pcache, &info, None) };
+        self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             dev.destroy_shader_module(vm, None);
             if let Some(m) = pm {

@@ -3697,7 +3697,15 @@ fn run(rx: Receiver<Msg>) {
     while crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let ex = match ::native::gpu::Gpu::new().and_then(|g| Exec::new(g, SPAN_BASE, SPAN_END - SPAN_BASE)) {
+    let ex = match ::native::gpu::Gpu::new().and_then(|mut g| {
+        // (Its pipelines kept in a file in the checkout's local-data, never a player's folder: a
+        // new area's first checked frame made ~125 of them in 136 s after a driver update.)
+        if crate::paths().root.is_some() {
+            let n = g.load_pipeline_cache(crate::paths().cache.join("native-pipelines.bin"));
+            crate::info!("native exec: the pipeline cache: {n} bytes read");
+        }
+        Exec::new(g, SPAN_BASE, SPAN_END - SPAN_BASE)
+    }) {
         Ok(x) => x,
         Err(e) => {
             crate::error!("native exec: no native executor: {e}");
@@ -3739,6 +3747,10 @@ fn run(rx: Receiver<Msg>) {
                     let reply = c.reply.clone();
                     let rep = r.check(*c, true);
                     let _ = reply.send(rep);
+                }
+                // (After the reply: pipelines made since saved to the cache's file.)
+                if let Some(n) = r.ex.gpu.save_pipeline_cache() {
+                    crate::info!("native exec: the pipeline cache saved ({n} bytes)");
                 }
                 continue;
             }

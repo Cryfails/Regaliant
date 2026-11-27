@@ -260,6 +260,15 @@ fn in_span(a: u64, n: u64) -> bool {
     a >= SPAN_BASE && a.saturating_add(n.max(1)) <= SPAN_END
 }
 
+/// A guest address whose dwords in the executor's memory are read after every
+/// op that can write memory, from the title's flip `DS_NATIVE_EXEC_WATCH_FROM`
+/// on (`DS_NATIVE_EXEC_WATCH=<hex address>`; `Run::watch`).
+fn watch_at() -> Option<u64> {
+    static W: OnceLock<Option<u64>> = OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+}
+static WATCH_FROM: OnceLock<u64> = OnceLock::new();
+
 fn readable(a: u64, n: u64) -> bool {
     crate::gpu::cp::guest_readable(a, n)
 }
@@ -2399,6 +2408,9 @@ struct Run {
     lost: Option<u64>,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
+    /// The watched address's last dwords and the lines logged (`watch`).
+    watch_last: Option<[u8; 12]>,
+    watch_lines: u64,
     stats: XStats,
 }
 
@@ -2558,6 +2570,18 @@ impl Run {
 
     fn run_op(&mut self, q: u32, o: Op) {
         let t0 = Instant::now();
+        // (`DS_NATIVE_EXEC_WATCH`: what this op is, when it can write memory.)
+        let watched = watch_at().and_then(|_| match &o {
+            Op::Dispatch(d) => Some(format!("dispatch {:016x}", d.prog.hash)),
+            Op::Draw(d) => Some(format!("draw vs {:016x} ps {:016x}", d.vs.0.hash, d.ps.as_ref().map_or(0, |p| p.0.hash))),
+            Op::Upload(v) => Some(format!("an upload of {} ranges", v.len())),
+            Op::Write { addr, .. } => Some(format!("a CP write at {addr:#x}")),
+            Op::Fill { addr, bytes, .. } => Some(format!("a fill {addr:#x}+{bytes:#x}")),
+            Op::Copy { src, dst, bytes } => Some(format!("a copy {src:#x} to {dst:#x}+{bytes:#x}")),
+            Op::ImageFill { base, len, .. } => Some(format!("an image fill {base:#x}+{len:#x}")),
+            Op::FastClear(_) => Some("a fast clear".to_string()),
+            _ => None,
+        });
         let kind = match &o {
             Op::Upload(_) => 0,
             Op::Dispatch(_) => 1,
@@ -2657,6 +2681,33 @@ impl Run {
                 crate::error!("native exec: queue {q:#x}: {e}");
             }
         }
+        if let (Some(what), Some(wa)) = (watched, watch_at()) {
+            self.watch(wa, q, &what);
+        }
+    }
+
+    /// The watched address's three dwords in the executor's memory after an
+    /// op that can write memory: a change logged with the op, beside guest
+    /// memory now (`DS_NATIVE_EXEC_WATCH`).
+    fn watch(&mut self, wa: u64, q: u32, what: &str) {
+        let from = *WATCH_FROM.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WATCH_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        if self.watch_lines >= 400 || crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) < from || !self.ex.mirror.contains(wa & !3, 12) {
+            return;
+        }
+        let mut b = [0u8; 12];
+        if self.ex.read(wa & !3, &mut b).is_err() || self.watch_last == Some(b) {
+            return;
+        }
+        self.watch_lines += 1;
+        self.watch_last = Some(b);
+        let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        let guest = if readable(wa & !3, 12) {
+            let v = unsafe { std::slice::from_raw_parts((wa & !3) as *const u32, 3) };
+            format!("{:08x} {:08x} {:08x}", v[0], v[1], v[2])
+        } else {
+            "unreadable".to_string()
+        };
+        crate::info!("native exec: watch {wa:#x}: [{}] after {what} on queue {q:#x} at flip {} (guest memory now [{guest}])", w.join(" "), self.flips);
     }
 
     /// A fast clear (`Front::fast_clears`): the executor's image of the
@@ -3561,7 +3612,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {

@@ -152,6 +152,8 @@ struct Frame {
     dispatches: u64,
     packets: u64,
     calls: u64,
+    /// Chained buffers followed (INDIRECT_BUFFER with the chain bit).
+    chains: u64,
     record_ns: Vec<u32>,
     walk_ns: u64,
     prep_ns: u64,
@@ -422,92 +424,113 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
 }
 
 fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
-    if depth > 4 || addr == 0 || dwords == 0 || !crate::gpu::cp::guest_readable(addr, 4 * dwords as u64) {
-        st.frame.unread_buffers += 1;
-        return;
-    }
-    let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+    let (mut addr, mut dwords) = (addr, dwords);
     let (mut regs, mut ds) = st.queues.remove(&queue).unwrap_or_default();
     let t0 = Instant::now();
     let mut in_records = 0u64;
-    // (The dword the packets a COND_EXEC governs end before: the executor's ops of them run
-    // under its word.)
-    let mut cond_end: Option<usize> = None;
-    for p in Walk::new(words) {
-        let Ok(p) = p else {
-            st.frame.bad_packets += 1;
+    // (Chained buffers: the CP goes on in the next one and runs nothing after the chain in
+    // this one, as main's `Flow::Chain`; what follows there is old data. Walked in a loop: a
+    // frame's command buffer is many chained chunks.)
+    let mut chains = 0u32;
+    loop {
+        if depth > 4 || addr == 0 || dwords == 0 || !crate::gpu::cp::guest_readable(addr, 4 * dwords as u64) {
+            st.frame.unread_buffers += 1;
             break;
-        };
-        st.frame.packets += 1;
-        if cond_end.is_some_and(|e| p.at >= e) {
-            cond_end = None;
+        }
+        let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+        let mut next: Option<(u64, u32)> = None;
+        // (The dword the packets a COND_EXEC governs end before: the executor's ops of them
+        // run under its word.)
+        let mut cond_end: Option<usize> = None;
+        for p in Walk::new(words) {
+            let Ok(p) = p else {
+                st.frame.bad_packets += 1;
+                break;
+            };
+            st.frame.packets += 1;
+            if cond_end.is_some_and(|e| p.at >= e) {
+                cond_end = None;
+                if let Some(f) = st.exec.as_mut() {
+                    f.cond(None);
+                }
+            }
+            let cmd = match pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)) {
+                Ok(c) => c,
+                Err(_) => {
+                    st.frame.bad_packets += 1;
+                    None
+                }
+            };
+            match cmd {
+                Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
+                    st.frame.commands += 1;
+                    st.frame.dispatches += 1;
+                    let ns = record(st, &regs, &[0], Some(&c));
+                    in_records += ns;
+                    st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+                }
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
+                    st.frame.commands += 1;
+                    st.frame.draws += 1;
+                    if let Some(f) = st.exec.as_mut() {
+                        f.draw_begin();
+                    }
+                    let ns = record(st, &regs, &[2, 1], None);
+                    if let Some(f) = st.exec.as_mut() {
+                        f.draw_end(&regs, &ds, &c);
+                    }
+                    in_records += ns;
+                    st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+                }
+                Some(Command::Call { addr: a, dwords: n, chain: true }) => {
+                    st.frame.chains += 1;
+                    next = Some((a, n));
+                    break;
+                }
+                Some(Command::Call { addr: a, dwords: n, chain: false }) => {
+                    st.frame.calls += 1;
+                    st.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                    walk(st, queue, a, n, depth + 1);
+                    let (r, d) = st.queues.remove(&queue).unwrap_or_default();
+                    regs = r;
+                    ds = d;
+                }
+                Some(Command::Private { op: 1, .. }) => {
+                    if !st.recheck.is_empty() {
+                        recheck(st);
+                    }
+                    if let Some(f) = st.exec.as_mut() {
+                        f.flip();
+                    }
+                    flip(st)
+                }
+                Some(Command::Effect { op, payload }) if op == pm4::op::COND_EXEC && payload.len() >= 4 => {
+                    let a = payload[0] as u64 | ((payload[1] as u64) << 32);
+                    cond_end = Some(p.at + 1 + payload.len() + (payload[3] & 0x3FFF) as usize);
+                    if let Some(f) = st.exec.as_mut() {
+                        f.cond(Some(a));
+                    }
+                }
+                Some(Command::Effect { op, payload }) => {
+                    if let Some(f) = st.exec.as_mut() {
+                        f.effect(op, &payload);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cond_end.is_some() {
             if let Some(f) = st.exec.as_mut() {
                 f.cond(None);
             }
         }
-        let cmd = match pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)) {
-            Ok(c) => c,
-            Err(_) => {
-                st.frame.bad_packets += 1;
-                None
+        match next {
+            Some((a, n)) if chains < 65536 => {
+                chains += 1;
+                addr = a;
+                dwords = n;
             }
-        };
-        match cmd {
-            Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
-                st.frame.commands += 1;
-                st.frame.dispatches += 1;
-                let ns = record(st, &regs, &[0], Some(&c));
-                in_records += ns;
-                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
-            }
-            Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
-                st.frame.commands += 1;
-                st.frame.draws += 1;
-                if let Some(f) = st.exec.as_mut() {
-                    f.draw_begin();
-                }
-                let ns = record(st, &regs, &[2, 1], None);
-                if let Some(f) = st.exec.as_mut() {
-                    f.draw_end(&regs, &ds, &c);
-                }
-                in_records += ns;
-                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
-            }
-            Some(Command::Call { addr, dwords }) => {
-                st.frame.calls += 1;
-                st.queues.insert(queue, (std::mem::take(&mut regs), ds));
-                walk(st, queue, addr, dwords, depth + 1);
-                let (r, d) = st.queues.remove(&queue).unwrap_or_default();
-                regs = r;
-                ds = d;
-            }
-            Some(Command::Private { op: 1, .. }) => {
-                if !st.recheck.is_empty() {
-                    recheck(st);
-                }
-                if let Some(f) = st.exec.as_mut() {
-                    f.flip();
-                }
-                flip(st)
-            }
-            Some(Command::Effect { op, payload }) if op == pm4::op::COND_EXEC && payload.len() >= 4 => {
-                let a = payload[0] as u64 | ((payload[1] as u64) << 32);
-                cond_end = Some(p.at + 1 + payload.len() + (payload[3] & 0x3FFF) as usize);
-                if let Some(f) = st.exec.as_mut() {
-                    f.cond(Some(a));
-                }
-            }
-            Some(Command::Effect { op, payload }) => {
-                if let Some(f) = st.exec.as_mut() {
-                    f.effect(op, &payload);
-                }
-            }
-            _ => {}
-        }
-    }
-    if cond_end.is_some() {
-        if let Some(f) = st.exec.as_mut() {
-            f.cond(None);
+            _ => break,
         }
     }
     st.frame.walk_ns += (t0.elapsed().as_nanos() as u64).saturating_sub(in_records);
@@ -529,13 +552,14 @@ fn flip(st: &mut State) {
         let churn: Vec<String> = churn.iter().take(6).map(|((w, x), n)| format!("w{w}^{x:#x} {n}")).collect();
         crate::info!("native shadow: new T#s of known images differ in (word^bits count): {}", churn.join(", "));
         crate::info!(
-            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}",
+            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls, {} chains; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}",
             st.flips,
             f.commands,
             f.draws,
             f.dispatches,
             f.packets,
             f.calls,
+            f.chains,
             p50,
             sum as f64 / n / 1e3,
             sum as f64 / 1e6,

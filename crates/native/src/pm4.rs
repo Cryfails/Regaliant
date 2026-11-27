@@ -185,8 +185,10 @@ pub enum Command {
     Draw { kind: u32, count: u32, offset: u32, initiator: u32 },
     /// An indirect draw from the indirect base (`offset`), `count` draws for multi forms.
     DrawIndirect { kind: u32, offset: u32, count: u32, stride: u32, payload: Vec<u32> },
-    /// A call of another command buffer.
-    Call { addr: u64, dwords: u32 },
+    /// A call of another command buffer; `chain`: a jump (INDIRECT_BUFFER's
+    /// chain bit, 20 of its control word): the CP runs nothing after it in
+    /// this buffer, as main's `Flow::Chain`.
+    Call { addr: u64, dwords: u32, chain: bool },
     /// Synchronization and CP effects, as their payload: the executor's to
     /// perform in order (WAIT_REG_MEM, RELEASE_MEM, ACQUIRE_MEM, EVENT_WRITE,
     /// WRITE_DATA, COPY_DATA, DMA_DATA, COND_EXEC, COND_WRITE, ...).
@@ -297,7 +299,7 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
         op::DRAW_INDEX_OFFSET_2 => Some(Command::Draw { kind: p.op, count: arg(2)?, offset: arg(1)?, initiator: arg(3)? }),
         op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => Some(Command::DrawIndirect { kind: p.op, offset: arg(0)?, count: 1, stride: 0, payload: w.to_vec() }),
         op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => Some(Command::DrawIndirect { kind: p.op, offset: arg(0)?, count: w.get(3).copied().unwrap_or(1), stride: w.get(6).copied().unwrap_or(0), payload: w.to_vec() }),
-        op::INDIRECT_BUFFER => Some(Command::Call { addr: (arg(0)? & !3) as u64 | ((arg(1)? as u64 & 0xFFFF) << 32), dwords: arg(2)? & 0xF_FFFF }),
+        op::INDIRECT_BUFFER => Some(Command::Call { addr: (arg(0)? & !3) as u64 | ((arg(1)? as u64 & 0xFFFF) << 32), dwords: arg(2)? & 0xF_FFFF, chain: arg(2)? & (1 << 20) != 0 }),
         op::NOP => match (w.first(), w.get(1)) {
             (Some(&DS_MAGIC), Some(&pop)) => Some(Command::Private { op: pop, args: w[2..].to_vec() }),
             _ => None,
@@ -343,7 +345,7 @@ mod tests {
             vec![
                 Command::Dispatch { groups: [4, 1, 1], initiator: 0x41 },
                 Command::Private { op: 1, args: vec![7, 8] },
-                Command::Call { addr: 0x10_1234_5670, dwords: 0x40 },
+                Command::Call { addr: 0x10_1234_5670, dwords: 0x40, chain: false },
             ]
         );
     }

@@ -78,6 +78,8 @@ pub struct Stats {
     pub bind_ns: u64,
     /// Dispatches and draws recorded under a COND_EXEC's condition.
     pub conditional: u64,
+    /// Record words copied from the mirror before their command (`rec_loads`).
+    pub ring_loads: u64,
 }
 
 struct InFlight {
@@ -114,6 +116,14 @@ pub struct Exec {
     /// The guest word the next dispatch or draw is conditional on (the CP's
     /// COND_EXEC: discarded when it holds zero), set by the caller.
     pub when: Option<u64>,
+    /// The next dispatch's or draw's record words (its first record's, the
+    /// pixel stage's second) loaded from memory its own work writes: (the
+    /// record's dword, guest address, dwords), copied from the mirror into
+    /// the record on the GPU right before the command, set by the caller.
+    /// The title's work writes some constant blocks (a view's matrices) on
+    /// the GPU before each pass, so guest memory when the walk resolves the
+    /// record holds another pass's values.
+    pub rec_loads: [Vec<(u32, u64, u32)>; 2],
 }
 
 impl Exec {
@@ -134,7 +144,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()] })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -375,6 +385,23 @@ impl Exec {
 
     /// Records a dispatch: `rec` (placed, `place`) into the ring, the
     /// program's pipeline, its record's offset pushed.
+    /// `rec_loads[k]` recorded for the record at ring offset `at` (bytes):
+    /// copies from the mirror, then a barrier before the command reads it.
+    fn copy_rec_loads(&mut self, cb: vk::CommandBuffer, k: usize, at: u64) -> bool {
+        let loads = std::mem::take(&mut self.rec_loads[k]);
+        let regions: Vec<vk::BufferCopy> = loads
+            .iter()
+            .filter(|&&(_, a, n)| n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64))
+            .map(|&(d, a, n)| vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 })
+            .collect();
+        if regions.is_empty() {
+            return false;
+        }
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &regions) };
+        self.stats.ring_loads += regions.iter().map(|r| r.size / 4).sum::<u64>();
+        true
+    }
+
     /// Begins conditional rendering on the word at `when` (the CP's
     /// COND_EXEC: the work recorded until `end_when` is discarded when the
     /// mirror holds zero there); false without the extension or the word.
@@ -418,6 +445,9 @@ impl Exec {
             }
         }
         let cb = self.cb()?;
+        if self.copy_rec_loads(cb, 0, at) {
+            self.full_barrier(cb);
+        }
         let begun = self.begin_when(cb)?;
         let d = &self.gpu.device;
         let off = (at / 4) as u32;

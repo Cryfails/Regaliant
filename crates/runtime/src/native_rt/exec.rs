@@ -82,6 +82,13 @@ fn hold_frame() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_HOLD_FRAME").ok().as_deref() != Some("0"))
 }
 
+/// Record words loaded from pages the executor owns come from its mirror on
+/// the GPU (`Front::own_loads`; `DS_NATIVE_EXEC_OWN_LOADS=0` off).
+fn own_loads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_LOADS").ok().as_deref() != Some("0"))
+}
+
 fn check_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
@@ -241,6 +248,8 @@ struct Disp {
     cond: Option<u64>,
     /// Its record's source: the user SGPRs and the program's address.
     src: (Vec<u32>, u64),
+    /// Its record's load words from pages the executor owns (`Exec::rec_loads`).
+    own_loads: Vec<(u32, u64, u32)>,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -252,6 +261,8 @@ struct DrawOp {
     cond: Option<u64>,
     vs_src: (Vec<u32>, u64),
     ps_src: Option<(Vec<u32>, u64)>,
+    vs_own_loads: Vec<(u32, u64, u32)>,
+    ps_own_loads: Vec<(u32, u64, u32)>,
 }
 
 /// A draw stage the walk recorded (for the draw it belongs to).
@@ -397,6 +408,8 @@ impl Rule {
 
 #[derive(Default, Clone)]
 struct FStats {
+    /// Draws whose vertex stage's chains `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
+    chain_traces: u64,
     /// The held frames' records written again, those that came out
     /// otherwise, uploads copied again, and pages it read that changed after
     /// the walk (`rewrite_held`).
@@ -830,6 +843,22 @@ impl Front {
         self.ops.push(Op::Upload(items));
     }
 
+    /// A record's load words whose memory the executor's own work writes
+    /// (every page of it own when the walk meets the command): those come
+    /// from the mirror on the GPU before the command (`Exec::rec_loads`).
+    fn own_loads(&self, w: &'static Writer<'static>, user: &[u32], code: u64) -> Vec<(u32, u64, u32)> {
+        if self.rule.own.is_empty() || !own_loads_on() {
+            return Vec::new();
+        }
+        w.load_sources(user, code, &mut super::shadow::Guest)
+            .into_iter()
+            .filter(|&(_, a, n)| {
+                let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
+                in_span(a, 4 * n as u64) && self.rule.own.gaps(p0, p1).is_empty()
+            })
+            .collect()
+    }
+
     /// Whether this frame is the checked one (its work is compared).
     pub fn is_exact(&self) -> bool {
         self.exact
@@ -931,7 +960,7 @@ impl Front {
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code) })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code) })));
         self.stats.dispatches += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
     }
@@ -1123,6 +1152,56 @@ impl Front {
             stored_all.extend(stored);
         }
         let draw_prog = ps.map_or(stages[vs.unwrap()].prog.hash, |i| stages[i].prog.hash);
+        // (`DS_NATIVE_EXEC_TRACE_DEPTH`: the first draws into that surface in a checked frame, their
+        // vertex stage's user data, the pointer chains from it read by hand and the buffer ranges
+        // the record resolved, to tell the record's inputs from guest memory's.)
+        if self.exact && traced_depth_bound(regs) && self.stats.chain_traces < 6 {
+            self.stats.chain_traces += 1;
+            let s = &stages[vs.unwrap()];
+            let rd64 = |a: u64| -> Option<u64> { guest_value(a, true) };
+            let u = |i: usize| s.user.get(i).copied().unwrap_or(0) as u64;
+            let t = (u(0) | (u(1) << 32)) & ((1 << 48) - 1);
+            let words = |a: u64, n: u64| -> String { (0..n).map(|k| guest_value(a + 4 * k, false).map_or("?".to_string(), |v| format!("{v:08x}"))).collect::<Vec<_>>().join(" ") };
+            let p = rd64(t + 0x10).unwrap_or(0) & ((1 << 48) - 1);
+            let a = rd64(t).unwrap_or(0) & ((1 << 48) - 1);
+            let b = rd64(t + 8).unwrap_or(0) & ((1 << 48) - 1);
+            let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
+            let rs: Vec<String> = ranges.iter().map(|(r, base, size)| format!("r{r} {base:#x}+{size:#x}")).collect();
+            // (The draw's inputs to the run's folder, for an offline transform of its vertices.)
+            if let (Some(dir), Some((ia, ib))) = (crate::run_dir(), plan.indices) {
+                let dir = dir.join("draws");
+                let _ = std::fs::create_dir_all(&dir);
+                let n = self.stats.chain_traces;
+                let put = |name: &str, a: u64, len: u64| {
+                    if len > 0 && len <= (64 << 20) && readable(a, len) {
+                        let v = unsafe { std::slice::from_raw_parts(a as *const u8, len as usize) };
+                        let _ = std::fs::write(dir.join(format!("{n}-{name}-{a:x}.bin")), v);
+                    }
+                };
+                put("indices", ia, ib);
+                for (r, base, size) in &ranges {
+                    put(&format!("r{r}"), *base, *size);
+                }
+                put("b", b, 0x300);
+                let slice = plan.depth.as_ref().map_or(0, |(d, _)| d.slice);
+                let _ = std::fs::write(dir.join(format!("{n}-meta.txt")), format!("vs {:016x}\nuser {:?}\nslice {slice}\nargs {:?}\ntable {t:#x}\nP {p:#x}\nA {a:#x}\nB {b:#x}\n", s.prog.hash, &s.user, plan.args));
+            }
+            // (Who wrote B's page in the frame so far: the walk's write log, 0 for the CP.)
+            let bp = (b + 0xc0) >> 12;
+            let bw: Vec<String> = self.rule.log.iter().enumerate().filter(|(_, (f, e, _))| *f <= bp && bp < *e).map(|(i, (_, _, w))| format!("#{i} {w:016x}")).collect();
+            crate::info!("native exec: trace depth: B's page {:#x}: own {}, its writers in the frame's log ({} entries): {}", bp << 12, self.rule.own.contains(bp), self.rule.log.len(), bw.join(", "));
+            crate::info!(
+                "native exec: trace depth: vs {:016x} user {:?}; table {t:#x}: [{}]; at +0x10 {p:#x}: its V# at +0x10 [{}]; A {a:#x}: V# at +0x10 [{}], +0x40 [{}]; B {b:#x}: +0xc0 [{}]; the record's buffer ranges: {}",
+                s.prog.hash,
+                &s.user,
+                words(t, 4),
+                words(p + 0x10, 4),
+                words(a + 0x10, 4),
+                words(a + 0x40, 4),
+                words(b + 0xc0, 16),
+                rs.join(", ")
+            );
+        }
         if tainted {
             let o = self.origin_of(&in_pages, &in_bases);
             self.note_taint(draw_prog, o);
@@ -1179,7 +1258,9 @@ impl Front {
         }
         let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
         let src = |i: usize| (stages[i].user.clone(), stages[i].code);
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src) };
+        let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
+        let ps_own_loads = ps.map_or(Vec::new(), |i| { let s = &stages[i]; self.own_loads(s.w, &s.user, s.code) });
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -1817,8 +1898,10 @@ impl Run {
         let t2 = Instant::now();
         self.stats.t_views += t2 - t1;
         self.ex.when = d.cond;
+        self.ex.rec_loads[0] = d.own_loads.clone();
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.when = None;
+        self.ex.rec_loads[0].clear();
         r?;
         self.stats.t_record += t2.elapsed();
         self.stats.dispatches += 1;
@@ -1933,8 +2016,10 @@ impl Run {
         let targets = ::native::exec::Targets { colors, depth, extent: p.extent };
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
+        self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
         self.ex.when = None;
+        self.ex.rec_loads = [Vec::new(), Vec::new()];
         r?;
         let writer = prec.as_ref().map_or(d.vs.0.hash, |x| x.1);
         for s in p.colors.iter().flatten() {
@@ -2237,7 +2322,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -2248,6 +2333,7 @@ impl Run {
             s.draws_no_pipe,
             s.t_draws.as_secs_f64() * 1e6 / s.draws.max(1) as f64,
             x.conditional,
+            x.ring_loads,
             s.t_place.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_views.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,
             s.t_record.as_secs_f64() * 1e6 / s.dispatches.max(1) as f64,

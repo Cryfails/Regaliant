@@ -337,6 +337,11 @@ impl Exec {
             }
         }
         let cb = self.cb()?;
+        let copied = self.copy_rec_loads(cb, 0, at_v) | (ps_rec.is_some() && self.copy_rec_loads(cb, 1, at_p));
+        self.rec_loads[1].clear();
+        if copied {
+            self.full_barrier(cb);
+        }
         // (Begun outside the rendering instance, ended after it.)
         let begun = self.begin_when(cb)?;
         let d = &self.gpu.device;

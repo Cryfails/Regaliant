@@ -237,6 +237,24 @@ impl<'a> Writer<'a> {
         v
     }
 
+    /// Where the record's scalar-load words come from: (the record's dword
+    /// offset, guest address, dwords) for each load whose pointer resolves,
+    /// as `write` reads them.
+    pub fn load_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u32)> {
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut v = Vec::new();
+        for (i, l) in self.plan.loads.iter().enumerate() {
+            if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(base) = self.ptr(&l.ptr, &mut c) else { continue };
+            if let Some(a) = base.checked_add(l.offset as u64) {
+                v.push((self.load_offsets[i], a, l.dwords));
+            }
+        }
+        v
+    }
+
     /// The dword offset of resource `r`'s address entry in the record
     /// (device address lo, hi, range, mark word).
     pub fn address_entry(&self, r: usize) -> usize {

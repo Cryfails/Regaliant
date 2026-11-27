@@ -193,7 +193,7 @@ impl Exec {
             }
         };
         match self.gpu.compute_pipeline(&out.spirv, layout) {
-            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active) }),
+            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
             Err(e) => {
                 unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);

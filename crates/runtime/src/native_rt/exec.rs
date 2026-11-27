@@ -40,8 +40,9 @@ const SPAN_BASE: u64 = 0x10_0000_0000;
 const SPAN_END: u64 = 0x18_0000_0000;
 const PAGE: u64 = 4096;
 /// A bound range larger than this is taken at this size by the memory rule
-/// (counted).
+/// (counted), in the compared frame `EXACT_CAP`.
 const RANGE_CAP: u64 = 64 << 20;
+const EXACT_CAP: u64 = 512 << 20;
 /// Upload bytes the executor may have queued before the title's
 /// submissions wait for it.
 const QUEUED_MAX: u64 = 1 << 30;
@@ -61,13 +62,19 @@ fn readable(a: u64, n: u64) -> bool {
 
 /// A 64-bit hash of a guest page's contents (a change detector).
 fn page_hash(a: u64) -> u64 {
-    let w: &[u64] = unsafe { std::slice::from_raw_parts(a as *const u64, (PAGE / 8) as usize) };
+    bytes_hash(unsafe { std::slice::from_raw_parts(a as *const u8, PAGE as usize) })
+}
+
+/// The hash `page_hash` gives a page of these bytes (never 0: that marks an
+/// unreadable page).
+fn bytes_hash(b: &[u8]) -> u64 {
+    let w: &[u64] = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u64, b.len() / 8) };
     let (mut x, mut y) = (0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4Fu64);
     for c in w.chunks_exact(2) {
         x = (x ^ c[0]).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
         y = (y ^ c[1]).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
     }
-    x ^ y.rotate_left(17)
+    (x ^ y.rotate_left(17)).max(1)
 }
 
 fn compare(func: u32, v: u64, r: u64) -> bool {
@@ -128,6 +135,10 @@ struct CheckReq {
     /// Own pages written since the last sync (sorted) and their last writer.
     written: Vec<u64>,
     writer: HashMap<u64, u64>,
+    history: HashMap<u64, Vec<u64>>,
+    inputs: HashMap<u64, (Vec<(u64, u64)>, u64)>,
+    /// The hash each page had when the last sync wrote it.
+    synced: HashMap<u64, u64>,
     /// Every own page (sorted): synced from guest memory.
     sync: Vec<u64>,
     /// Pages left-out work writes, or work that read such pages wrote
@@ -162,8 +173,42 @@ struct Rule {
     /// (a program's hash; 0 the CP).
     written: HashSet<u64>,
     writer: HashMap<u64, u64>,
+    /// Own pages' writers since the last sync, in order (up to 4).
+    history: HashMap<u64, Vec<u64>>,
+    /// Read ranges whose pages are all static and hashed (since the last
+    /// sync): not walked again outside the compared frame.
+    memo: HashSet<(u64, u64)>,
+    /// Per MiB: its pages with a hash; MiBs whose 256 pages all have one.
+    mib_count: HashMap<u64, u16>,
+    mib_full: HashSet<u64>,
+    /// The hash of each page the last sync wrote into the mirror.
+    synced: HashMap<u64, u64>,
+    /// The compared frame: each program's first dispatch's read-only ranges
+    /// and the pages of them that were unreadable.
+    inputs: HashMap<u64, (Vec<(u64, u64)>, u64)>,
     /// Pages left-out work writes, and pages work that read them wrote.
     tainted: HashSet<u64>,
+}
+
+impl Rule {
+    fn set_hash(&mut self, p: u64, h: u64) {
+        if self.hashes.insert(p, h).is_none() {
+            let c = self.mib_count.entry(p >> 8).or_insert(0);
+            *c += 1;
+            if *c == 256 {
+                self.mib_full.insert(p >> 8);
+            }
+        }
+    }
+
+    fn drop_hash(&mut self, p: u64) {
+        if self.hashes.remove(&p).is_some() {
+            if let Some(c) = self.mib_count.get_mut(&(p >> 8)) {
+                *c = c.saturating_sub(1);
+            }
+            self.mib_full.remove(&(p >> 8));
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -182,6 +227,10 @@ struct FStats {
     upload_bytes: u64,
     hashed: u64,
     capped: u64,
+    /// Static pages not hashed again (outside the compared frame).
+    kept: u64,
+    /// Static read ranges not walked again (the memo).
+    kept_ranges: u64,
     unreadable: u64,
     dropped: u64,
     ns: u64,
@@ -200,6 +249,14 @@ pub struct Front {
     checks: u64,
     /// A sync hold succeeded at the last flip: the next flip's hold compares.
     compare_next: bool,
+    /// This frame is the compared one (since a sync): every page it names
+    /// is hashed at every submission, ranges up to `EXACT_CAP`.
+    exact: bool,
+    /// The engine's frame allocators (IDs, `engine::owner`): their pages are
+    /// hashed at every submission in every frame.
+    frame_ids: Vec<u8>,
+    /// Unreadable pages the last `take` met.
+    last_unreadable: u64,
     dead: bool,
     stats: FStats,
 }
@@ -209,7 +266,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, exact: false, frame_ids: Vec::new(), last_unreadable: 0, dead: false, stats: FStats::default() }
     }
 
     /// A submission begins (the held check first when one is due).
@@ -274,10 +331,20 @@ impl Front {
 
     /// The memory rule for one range a command names: `ups` gets the pages
     /// to upload now.
+    /// Outside the compared frame a page of the engine's other allocators
+    /// that the mirror holds a copy of is not hashed again (static data:
+    /// the compared frame, right after a sync, hashes every page it names,
+    /// and the mirror's copy is that of its last upload either way).
     fn take(&mut self, base: u64, size: u64, write: bool, writer: u64, ups: &mut Vec<u64>) {
-        let size = if size > RANGE_CAP {
+        if !self.exact && !write && self.rule.memo.contains(&(base, size)) {
+            self.stats.kept_ranges += 1;
+            return;
+        }
+        let key = (base, size);
+        let cap = if self.exact { EXACT_CAP } else { RANGE_CAP };
+        let size = if size > cap {
             self.stats.capped += 1;
-            RANGE_CAP
+            cap
         } else {
             size
         };
@@ -286,15 +353,50 @@ impl Front {
         }
         let (first, last) = (base.max(SPAN_BASE) >> 12, (base + size - 1).min(SPAN_END - 1) >> 12);
         let whole = readable(first << 12, (last - first + 1) << 12);
+        let exact = self.exact;
+        let mut mib = u64::MAX;
+        let mut framed = true;
+        let mut all_kept = !exact && !write;
+        let mut unreadable = 0u64;
         let r = &mut self.rule;
-        for p in first..=last {
+        let mut p = first;
+        while p <= last {
+            // (A whole MiB of the engine's other allocators, every page of it hashed and none
+            // owned, is not walked outside the compared frame.)
+            if !exact && !write && p & 0xFF == 0 && p + 0xFF <= last && r.mib_full.contains(&(p >> 8)) {
+                let o = crate::engine::owner(p << 12);
+                if o != 0 && !self.frame_ids.contains(&o) {
+                    self.stats.kept += 256;
+                    p += 256;
+                    continue;
+                }
+            }
+            let pp = p;
+            p += 1;
+            let p = pp;
             if r.own.contains(&p) {
                 if write {
                     r.written.insert(p);
                     r.writer.insert(p, writer);
+                    let h = r.history.entry(p).or_default();
+                    if h.last() != Some(&writer) && h.len() < 4 {
+                        h.push(writer);
+                    }
                 }
                 continue;
             }
+            if !exact && r.hashes.contains_key(&p) {
+                if p >> 8 != mib {
+                    mib = p >> 8;
+                    let o = crate::engine::owner(p << 12);
+                    framed = o == 0 || self.frame_ids.contains(&o);
+                }
+                if !framed && !write {
+                    self.stats.kept += 1;
+                    continue;
+                }
+            }
+            all_kept = false;
             if r.checked.insert(p) {
                 let a = p << 12;
                 if whole || readable(a, PAGE) {
@@ -302,19 +404,27 @@ impl Front {
                     self.stats.hashed += PAGE;
                     if r.hashes.get(&p) != Some(&h) {
                         ups.push(p);
-                        r.hashes.insert(p, h);
+                        r.set_hash(p, h);
                     }
                 } else {
                     self.stats.unreadable += 1;
+                    unreadable += 1;
+                    // (0: unreadable; a later readable hash differs and uploads it.)
+                    r.set_hash(p, 0);
                 }
             }
             if write {
                 r.own.insert(p);
-                r.hashes.remove(&p);
+                r.drop_hash(p);
                 r.written.insert(p);
                 r.writer.insert(p, writer);
+                r.history.insert(p, vec![writer]);
             }
         }
+        if all_kept {
+            r.memo.insert(key);
+        }
+        self.last_unreadable = unreadable;
     }
 
     /// The pages in `ups` copied from guest memory into an upload op (runs
@@ -381,11 +491,22 @@ impl Front {
         }
         // (Work that reads what left-out work wrote this frame is tainted, and so is what it writes.)
         let page_span = |base: u64, size: u64| (base >> 12)..=((base + size.min(RANGE_CAP).max(1) - 1) >> 12);
-        let tainted = !self.rule.tainted.is_empty() && ranges.iter().any(|&(_, base, size)| page_span(base, size).any(|p| self.rule.tainted.contains(&p)));
+        let args = match groups {
+            Groups::Indirect(a) => Some(a >> 12),
+            Groups::Direct(_) => None,
+        };
+        let tainted = !self.rule.tainted.is_empty() && (args.is_some_and(|p| self.rule.tainted.contains(&p)) || ranges.iter().any(|&(_, base, size)| page_span(base, size).any(|p| self.rule.tainted.contains(&p))));
         let mut ups = Vec::new();
+        let first_here = self.exact && !self.rule.inputs.contains_key(&prog.hash);
+        let mut ins: Vec<(u64, u64)> = Vec::new();
+        let mut ins_unreadable = 0u64;
         for &(r, base, size) in &ranges {
             let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
             self.take(base, size, write, prog.hash, &mut ups);
+            if first_here && !write && in_span(base, size) {
+                ins.push((base, size.min(16 << 20)));
+                ins_unreadable += self.last_unreadable;
+            }
             if write && tainted && in_span(base, size) {
                 for p in page_span(base, size) {
                     self.rule.tainted.insert(p);
@@ -394,6 +515,12 @@ impl Front {
         }
         if let Groups::Indirect(a) = groups {
             self.take(a, 12, false, 0, &mut ups);
+            if first_here {
+                ins.push((a & !3, 12));
+            }
+        }
+        if first_here {
+            self.rule.inputs.insert(prog.hash, (ins, ins_unreadable));
         }
         self.upload(ups);
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
@@ -555,7 +682,7 @@ impl Front {
         let mut sync: Vec<u64> = self.rule.own.iter().copied().collect();
         sync.sort_unstable();
         let (reply, rx) = sync_channel(1);
-        let req = CheckReq { compare, written, writer: std::mem::take(&mut self.rule.writer), sync, tainted: std::mem::take(&mut self.rule.tainted), deadline: Instant::now() + Duration::from_secs(20), reply };
+        let req = CheckReq { compare, written, writer: std::mem::take(&mut self.rule.writer), history: std::mem::take(&mut self.rule.history), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), deadline: Instant::now() + Duration::from_secs(20), reply };
         if !self.send(Msg::Check(Box::new(req))) {
             return;
         }
@@ -565,14 +692,20 @@ impl Front {
                 if rep.synced {
                     // Every page the executor owned now holds guest memory's bytes: owned no
                     // more, its hash that of those bytes (a later change uploads it again).
+                    self.rule.synced.clear();
                     for p in std::mem::take(&mut self.rule.own) {
                         let a = p << 12;
                         if readable(a, PAGE) {
-                            self.rule.hashes.insert(p, page_hash(a));
+                            let h = page_hash(a);
+                            self.rule.set_hash(p, h);
+                            self.rule.synced.insert(p, h);
                         }
                     }
                     self.rule.written.clear();
+                    self.rule.memo.clear();
                     self.compare_next = !compare;
+                    self.exact = !compare;
+                    self.frame_ids = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
                 }
             }
             Err(_) => crate::warn!("native exec: check {n} at flip {}: no reply from the executor within 25 s", self.flips),
@@ -580,12 +713,13 @@ impl Front {
         if !compare {
             return;
         }
+        self.exact = false;
         let s = std::mem::take(&mut self.stats);
         let fl = check_every() as f64;
         let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!(
-            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
+            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, other effects: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
             check_every(),
             s.subs,
             s.dispatches,
@@ -603,6 +737,9 @@ impl Front {
             s.hashed as f64 / 1048576.0 / fl,
             s.capped,
             RANGE_CAP >> 20,
+            EXACT_CAP >> 20,
+            s.kept,
+            s.kept_ranges,
             s.unreadable,
             s.dropped,
             self.rule.own.len(),
@@ -871,6 +1008,7 @@ impl Run {
             v
         };
         let (mut equal, mut differ, mut unread, mut dwords, mut close, mut taint_equal, mut taint_differ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut unchanged, mut permuted) = (0u64, 0u64);
         let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_writer: HashMap<u64, (u64, u64, String)> = HashMap::new();
         let comparing = c.compare && drained;
@@ -904,6 +1042,21 @@ impl Run {
                         taint_differ += 1;
                         continue;
                     }
+                    // (Not changed by the executor since the sync: bound writable, written by
+                    // other work or the CPU.)
+                    if c.synced.get(&p) == Some(&bytes_hash(m)) {
+                        unchanged += 1;
+                        continue;
+                    }
+                    // (The same dwords in another order: atomics' order.)
+                    let mut sm: Vec<u32> = m.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+                    let mut sg: Vec<u32> = g.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+                    sm.sort_unstable();
+                    sg.sort_unstable();
+                    if sm == sg {
+                        permuted += 1;
+                        continue;
+                    }
                     let d = ::native::check::compare(m, g);
                     differ += 1;
                     dwords += d.dwords as u64;
@@ -917,10 +1070,56 @@ impl Run {
                     if e.2.is_empty() {
                         let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
                         if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
-                            e.2 = format!("{:#x}: native {:#x}, translated {:#x}", pa + 4 * i as u64, rd(m, i), rd(g, i));
+                            let hist: Vec<String> = c.history.get(&p).map(|v| v.iter().map(|h| if *h == 0 { "CP".to_string() } else { format!("{:08x}", h >> 32) }).collect()).unwrap_or_default();
+                            e.2 = format!("{:#x}: native {:#x}, translated {:#x}, {} of the page's dwords differ, writers {}", pa + 4 * i as u64, rd(m, i), rd(g, i), d.dwords, hist.join(">"));
                         }
                     }
                 }
+            }
+        }
+        // The top differing writers' read-only inputs (their first dispatch in the frame): the
+        // mirror's against guest memory's (equal when the executor read what the translated
+        // renderer read, as far as nothing wrote them later in the frame).
+        let mut inputs_rep: Vec<String> = Vec::new();
+        if comparing {
+            let mut top: Vec<(u64, u64)> = by_writer.iter().map(|(h, v)| (*h, v.0)).filter(|(h, _)| *h != 0).collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            for (h, _) in top.into_iter().take(6) {
+                let Some((ranges, unr)) = c.inputs.get(&h) else {
+                    inputs_rep.push(format!("{:08x}: no inputs kept", h >> 32));
+                    continue;
+                };
+                let (mut pages, mut diff_pages, mut diff_dw, mut unread_pages) = (0u64, 0u64, 0u64, 0u64);
+                let mut first = String::new();
+                for &(base, size) in ranges {
+                    let (a0, a1) = (base & !(PAGE - 1), (base + size.max(1)).next_multiple_of(PAGE));
+                    let mut mine = vec![0u8; (a1 - a0) as usize];
+                    if self.ex.read(a0, &mut mine).is_err() {
+                        continue;
+                    }
+                    for (k, m) in mine.chunks_exact(PAGE as usize).enumerate() {
+                        let pa = a0 + k as u64 * PAGE;
+                        pages += 1;
+                        if !readable(pa, PAGE) {
+                            unread_pages += 1;
+                            continue;
+                        }
+                        let g = unsafe { std::slice::from_raw_parts(pa as *const u8, PAGE as usize) };
+                        if g != m {
+                            let d = ::native::check::compare(m, g);
+                            diff_pages += 1;
+                            diff_dw += d.dwords as u64;
+                            if first.is_empty() {
+                                let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                                if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
+                                    let o = crate::engine::owner(pa);
+                                    first = format!(" (the first at {:#x}: native {:#x}, guest {:#x}, {})", pa + 4 * i as u64, rd(m, i), rd(g, i), names.get(&o).cloned().unwrap_or_else(|| format!("owner {o}")));
+                                }
+                            }
+                        }
+                    }
+                }
+                inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords){first}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
             }
         }
         let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -966,11 +1165,11 @@ impl Run {
         wrs.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         let head = if comparing {
             format!(
-                "{} pages the executor's work wrote in the frame: {equal} equal, {differ} differ ({dwords} dwords, {close} of them within float tolerance), {unread} unread; of those that read what left-out work wrote, {taint_equal} equal and {taint_differ} differ; differing by allocator: {}; by last writer (pages, dwords, the first): {}",
+                "{} pages the executor's work wrote in the frame: {equal} equal, {differ} differ ({dwords} dwords, {close} of them within float tolerance), {permuted} the same dwords in another order, {unchanged} not changed by the executor since the sync, {unread} unread; of those that read what left-out work wrote, {taint_equal} equal and {taint_differ} differ; differing by allocator: {}; by last writer (pages, dwords, the first): {}",
                 c.written.len(),
                 if cls.is_empty() { "none".to_string() } else { cls.iter().take(6).map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") },
                 if wrs.is_empty() { "none".to_string() } else { wrs.iter().take(8).map(|(h, (n, d, ex))| format!("{} {n} {d} ({ex})", if *h == 0 { "the CP".to_string() } else { format!("{h:016x}") })).collect::<Vec<_>>().join("; ") }
-            )
+            ) + &if inputs_rep.is_empty() { String::new() } else { format!("; their first dispatch's read-only inputs, mirror against guest memory: {}", inputs_rep.join("; ")) }
         } else if c.compare {
             format!("not compared: the executor had not run {dropped} ops at the hold ({})", self.blocked_at())
         } else if drained {

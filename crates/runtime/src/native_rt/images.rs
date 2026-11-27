@@ -719,6 +719,24 @@ impl Reg {
                                     }
                                 }
                             }
+                            // (A stencil plane: the values of the depth image's stencil on this side and
+                            // of main's image at the plane, the most frequent first.)
+                            if now.is_empty() && std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1") {
+                                if let Some(dk) = self.stencil_of.get(&k.base).copied() {
+                                    let hist = |b: &[u8]| {
+                                        let mut h = [0u64; 256];
+                                        for &x in b {
+                                            h[x as usize] += 1;
+                                        }
+                                        let mut top: Vec<(usize, u64)> = h.iter().copied().enumerate().filter(|&(_, n)| n > 0).collect();
+                                        top.sort_by(|a, b| b.1.cmp(&a.1));
+                                        top.iter().take(8).map(|(v, n)| format!("{v:#x}: {n}")).collect::<Vec<_>>().join(", ")
+                                    };
+                                    let mine = self.images.get(&dk).and_then(|img| ex.read_stencil(&img.n, 0, 0).ok()).map_or("unread".to_string(), |b| hist(&b));
+                                    let theirs = crate::gpu::images::with(|im| im.read_level_for(&k, 0, 0, 1)).ok().map_or("unread".to_string(), |(b, _)| hist(&b));
+                                    now = format!("; the stencil of {:#x} now: {mine}; main's image at the plane: {theirs}", dk.base);
+                                }
+                            }
                             format!("{:#x} {}x{}x{} {:?} ({} levels; the executor holds at that base: {}{now})", k.base, k.width, k.height, k.layers, k.format, k.levels, held.join(", "))
                         }
                         Some(None) => "no key".to_string(),

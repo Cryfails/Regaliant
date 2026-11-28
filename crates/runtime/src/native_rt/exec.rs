@@ -262,6 +262,21 @@ const QUEUED_MAX: u64 = 1 << 30;
 /// A wait blocked this long while nothing else runs passes if guest memory
 /// satisfies it (counted).
 const FORCE_AFTER: Duration = Duration::from_secs(2);
+/// Every frame drawn (`DS_NATIVE_EXEC_CONTINUOUS=1`): how long the title waits for
+/// a behind executor before a submission is dropped (dropping one leaves its
+/// later work reading what it never wrote: the culling pass's draw records
+/// came out as garbage, 16 draws left out by the guard).
+const THROTTLE_AFTER: Duration = Duration::from_secs(120);
+
+/// How long the title waits for the executor before dropping (`THROTTLE_AFTER`
+/// while every frame is drawn).
+fn give_up_after() -> Duration {
+    if continuous() {
+        THROTTLE_AFTER
+    } else {
+        FORCE_AFTER
+    }
+}
 
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -1151,7 +1166,7 @@ impl Front {
         }
         let bytes: u64 = held.iter().map(|s| s.upload_bytes).sum();
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < FORCE_AFTER {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -1202,7 +1217,7 @@ impl Front {
     fn send_sub(&mut self, sub: Sub) {
         // (The executor's queued uploads bounded: the title waits for it.)
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < FORCE_AFTER {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(sub.upload_bytes, Ordering::Relaxed);
@@ -1220,7 +1235,7 @@ impl Front {
                 Ok(()) => return true,
                 Err(TrySendError::Full(back)) => {
                     // (Behind after a missed reply: dropped at once, the title not slowed.)
-                    if t0.elapsed() > FORCE_AFTER || self.pending.is_some() {
+                    if t0.elapsed() > give_up_after() || self.pending.is_some() {
                         self.stats.dropped += 1;
                         if self.stats.dropped == 1 {
                             crate::warn!("native exec: the executor is behind by 4096 submissions: a submission dropped (its results diverge from here)");
@@ -1424,7 +1439,9 @@ impl Front {
     #[allow(clippy::too_many_arguments)]
     /// Whether the executor runs this frame's work (`continuous`).
     fn active(&self) -> bool {
-        self.exact || continuous()
+        // (Every frame from the first sync on: walked from the boot, the executor built a backlog
+        // of ~2.1 M ops that the first sync dropped.)
+        self.exact || (continuous() && self.flips >= check_from())
     }
 
     pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {

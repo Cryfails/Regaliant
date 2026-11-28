@@ -185,7 +185,68 @@ struct Snap {
     done: bool,
 }
 
-static SNAPS: parking_lot::Mutex<Vec<Snap>> = parking_lot::Mutex::new(Vec::new());
+static SNAPS: parking_lot::Mutex<BTreeMap<usize, Snap>> = parking_lot::Mutex::new(BTreeMap::new());
+/// The next snapshot's id.
+static SNAP_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Every frame drawn: at most this many snapshots kept (the oldest dropped: an executor that
+/// stopped taking them).
+const SNAPS_MAX: usize = 4096;
+/// Every frame drawn: how long the executor waits at a wait's snapshot for its copy (the
+/// label not yet set in guest memory) before going on without it.
+const SNAP_WAIT: Duration = Duration::from_millis(100);
+
+/// `DS_NATIVE_EXEC_SNAPS_EVERY=0`: no wait snapshots while every frame is drawn (they are taken
+/// in held frames only, as until 2026-11-28).
+fn snaps_every() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SNAPS_EVERY").ok().as_deref() != Some("0"))
+}
+
+/// The record words `loads` names (record index, guest address, words) taken from snapshot
+/// `si` where it holds them: the words changed.
+fn snap_patch_rec(g: &BTreeMap<usize, Snap>, si: usize, rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
+    let Some(s) = g.get(&si).filter(|s| s.done) else { return 0 };
+    let mut words = 0;
+    for &(at, a, n) in loads {
+        for k in 0..n as u64 {
+            let x = a + 4 * k;
+            let Some(page) = s.copied.get(&(x >> 12)) else { continue };
+            let o = (x & (PAGE - 1)) as usize;
+            if o + 4 > page.len() {
+                continue;
+            }
+            let v = u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
+            if let Some(d) = rec.get_mut((at as u64 + k) as usize) {
+                if *d != v {
+                    *d = v;
+                    words += 1;
+                }
+            }
+        }
+    }
+    words
+}
+
+/// The bytes of `items` (guest address, bytes) on pages snapshot `s` holds taken from it: the
+/// bytes patched.
+fn snap_patch_items(s: &Snap, items: &mut [(u64, Vec<u8>)]) -> u64 {
+    let mut patched = 0;
+    for (a, v) in items.iter_mut() {
+        let (a0, n) = (*a, v.len() as u64);
+        let mut p = a0 >> 12;
+        while p << 12 < a0 + n {
+            if let Some(page) = s.copied.get(&p) {
+                let (s0, s1) = ((p << 12).max(a0), ((p + 1) << 12).min(a0 + n));
+                let (from, to) = ((s0 - (p << 12)) as usize, (s0 - a0) as usize);
+                let len = (s1 - s0) as usize;
+                v[to..to + len].copy_from_slice(&page[from..from + len]);
+                patched += len as u64;
+            }
+            p += 1;
+        }
+    }
+    patched
+}
 static WATCHER: OnceLock<()> = OnceLock::new();
 
 fn copy_page(p: u64) -> Option<Box<[u8]>> {
@@ -204,7 +265,7 @@ fn watch() {
         let mut pending = false;
         {
             let mut g = SNAPS.lock();
-            for s in g.iter_mut().filter(|s| !s.done) {
+            for s in g.values_mut().filter(|s| !s.done) {
                 pending = true;
                 if guest_value(s.addr, s.wide).is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask)) {
                     let pages: Vec<u64> = s.pages.iter().copied().collect();
@@ -858,6 +919,8 @@ struct FStats {
     /// words and upload bytes they changed (`release`).
     snaps_taken: u64,
     snaps_missed: u64,
+    /// Every frame drawn: wait snapshots dropped past `SNAPS_MAX`.
+    snaps_dropped: u64,
     snap_words: u64,
     snap_bytes: u64,
     subs: u64,
@@ -1012,7 +1075,7 @@ impl Front {
             }
         }
         let mut g = SNAPS.lock();
-        if let Some(s) = g.get_mut(k) {
+        if let Some(s) = g.get_mut(&k) {
             for p in pages {
                 if s.pages.insert(p) && s.done {
                     if let Some(b) = copy_page(p) {
@@ -1039,7 +1102,7 @@ impl Front {
         self.snap_of.clear();
         let (mut taken, mut missed, mut words, mut bytes_patched) = (0u64, 0u64, 0u64, 0u64);
         let word = |si: usize, a: u64| -> Option<u32> {
-            let s = snaps.get(si).filter(|s| s.done)?;
+            let s = snaps.get(&si).filter(|s| s.done)?;
             let page = s.copied.get(&(a >> 12))?;
             let o = (a & (PAGE - 1)) as usize;
             (o + 4 <= page.len()).then(|| u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]))
@@ -1065,7 +1128,7 @@ impl Front {
                 match &mut o {
                     Op::SnapMark(k) => {
                         cur = Some(*k);
-                        match snaps.get(*k) {
+                        match snaps.get(&*k) {
                             Some(s) if s.done => {
                                 taken += 1;
                                 let items: Vec<(u64, Vec<u8>)> = s.copied.iter().map(|(p, b)| (p << 12, b.to_vec())).collect();
@@ -1078,7 +1141,7 @@ impl Front {
                         continue;
                     }
                     Op::Upload(items) => {
-                        if let Some(s) = cur.and_then(|k| snaps.get(k)).filter(|s| s.done) {
+                        if let Some(s) = cur.and_then(|k| snaps.get(&k)).filter(|s| s.done) {
                             for (a, v) in items.iter_mut() {
                                 let (a0, n) = (*a, v.len() as u64);
                                 let mut p = a0 >> 12;
@@ -2362,13 +2425,21 @@ impl Front {
                 let addr = a64(w(1), w(2));
                 self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide) });
                 self.stats.waits += 1;
-                if self.exact && hold_frame() && !continuous() && snaps_on() {
+                // (Every frame drawn too, the executor applying each at its wait: taken as the walk
+                // found them, the blocks the intro's CPU fills after submitting their readers made
+                // its pictures between checks a flat grey in three runs of four, 2026-11-28.)
+                let snap_now = snaps_on() && if continuous() { snaps_every() && self.active() } else { self.exact && hold_frame() };
+                if snap_now {
                     WATCHER.get_or_init(|| {
                         std::thread::Builder::new().name("native-snaps".into()).spawn(watch).expect("snapshot watcher");
                     });
+                    let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
                     let mut g = SNAPS.lock();
-                    g.push(Snap { addr, wide, func: c & 7, reference, mask, pages: BTreeSet::new(), copied: HashMap::new(), done: false });
-                    let k = g.len() - 1;
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, pages: BTreeSet::new(), copied: HashMap::new(), done: false });
+                    while continuous() && g.len() > SNAPS_MAX {
+                        g.pop_first();
+                        self.stats.snaps_dropped += 1;
+                    }
                     drop(g);
                     self.snap_of.insert(self.queue, k);
                     self.ops.push(Op::SnapMark(k));
@@ -2421,6 +2492,9 @@ impl Front {
 
     pub fn flip(&mut self, buffer: Option<u64>) {
         self.flips += 1;
+        if continuous() {
+            self.snap_of.clear();
+        }
         // (Every frame drawn: sitting out frames while memory is short, then rejoining with what
         // the rule knew of the mirror forgotten (its uploads were dropped) and a sync.)
         if continuous() {
@@ -2652,6 +2726,14 @@ struct XStats {
     full_stops: u64,
     /// Ops dropped or discarded while it sat out frames for memory.
     paused_drops: u64,
+    /// Every frame drawn: wait snapshots applied, missed (not taken in time), their bytes
+    /// uploaded, upload bytes and record words patched from them, the time waited for them.
+    snaps_applied: u64,
+    snaps_missed: u64,
+    snap_bytes: u64,
+    snap_patched: u64,
+    snap_words: u64,
+    snap_wait: Duration,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -2758,6 +2840,8 @@ struct Run {
     share_skipped: u64,
     /// Diagnosis: shared pictures still to read back after a sync or check (`present_flip`).
     sample_after: u32,
+    /// Every frame drawn: each queue's wait snapshot in force (`snap_apply`).
+    cur_snap: HashMap<u32, usize>,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
@@ -3061,6 +3145,73 @@ impl Run {
         }
     }
 
+    /// Every frame drawn: the wait snapshots (`Snap`) as a held frame's release applies them,
+    /// here as the executor reaches them. At a wait's marker its copy (waited for up to
+    /// `SNAP_WAIT`) is uploaded and becomes the queue's; the queue's uploads and records after
+    /// it take the pages it holds; a flip ends them all (the walk starts afresh each frame).
+    fn snap_apply(&mut self, q: u32, o: &mut Op) {
+        match o {
+            Op::SnapMark(k) => {
+                let k = *k;
+                if let Some(old) = self.cur_snap.insert(q, k) {
+                    SNAPS.lock().remove(&old);
+                }
+                let t0 = Instant::now();
+                loop {
+                    if SNAPS.lock().get(&k).is_none_or(|s| s.done) || t0.elapsed() > SNAP_WAIT {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                self.stats.snap_wait += t0.elapsed();
+                let items: Option<Vec<(u64, Vec<u8>)>> = SNAPS.lock().get(&k).filter(|s| s.done).map(|s| s.copied.iter().map(|(p, b)| (p << 12, b.to_vec())).collect());
+                match items {
+                    Some(items) => {
+                        self.stats.snaps_applied += 1;
+                        if !items.is_empty() {
+                            self.stats.snap_bytes += items.iter().map(|i| i.1.len() as u64).sum::<u64>();
+                            let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
+                            let _ = self.ex.upload_many(&refs);
+                        }
+                    }
+                    None => self.stats.snaps_missed += 1,
+                }
+            }
+            Op::Upload(v) => {
+                let Some(&k) = self.cur_snap.get(&q) else { return };
+                let g = SNAPS.lock();
+                if let Some(s) = g.get(&k).filter(|s| s.done) {
+                    self.stats.snap_patched += snap_patch_items(s, v);
+                }
+            }
+            Op::Dispatch(d) => {
+                if let Some(si) = d.snap {
+                    let loads = std::mem::take(&mut d.loads);
+                    self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &loads);
+                }
+            }
+            Op::Draw(d) => {
+                if let Some(si) = d.snap {
+                    let g = SNAPS.lock();
+                    let vl = std::mem::take(&mut d.vs_loads);
+                    self.stats.snap_words += snap_patch_rec(&g, si, &mut d.vs.2, &vl);
+                    if let Some(ps) = d.ps.as_mut() {
+                        let pl = std::mem::take(&mut d.ps_loads);
+                        self.stats.snap_words += snap_patch_rec(&g, si, &mut ps.2, &pl);
+                    }
+                }
+            }
+            Op::Flip(_) => {
+                let ids: Vec<usize> = self.cur_snap.drain().map(|(_, k)| k).collect();
+                let mut g = SNAPS.lock();
+                for k in ids {
+                    g.remove(&k);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Shared pictures: the newest copy done offered to the window (older ones done with it
     /// are passed over).
     fn share_poll(&mut self) {
@@ -3159,6 +3310,10 @@ impl Run {
             Op::Dispatch(_) => 1,
             _ => 2,
         };
+        let mut o = o;
+        if continuous() && snaps_on() && snaps_every() {
+            self.snap_apply(q, &mut o);
+        }
         let r = match o {
             Op::Upload(v) => {
                 let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
@@ -3221,7 +3376,8 @@ impl Run {
                 self.cur_queue = q;
                 self.image_fill(base, len, value)
             }
-            // (Made an Upload at the release: none reaches here.)
+            // (Held frames: made an Upload at the release. Every frame drawn: applied before the
+            // match, `snap_apply`.)
             Op::SnapMark(_) => Ok(()),
             Op::Flip(buffer) => {
                 self.flips += 1;
@@ -4339,6 +4495,17 @@ impl Run {
             x.upload_bytes >> 20,
             (self.ex.mirror.pages * self.ex.mirror.page) >> 20
         );
+        if continuous() && s.snaps_applied + s.snaps_missed > 0 {
+            crate::info!(
+                "native exec: wait snapshots, every frame drawn: {} applied, {} missed, {} MiB uploaded from them, {} KiB of uploads and {} record words patched, {:.0} ms waited for them",
+                s.snaps_applied,
+                s.snaps_missed,
+                s.snap_bytes >> 20,
+                s.snap_patched >> 10,
+                s.snap_words,
+                s.snap_wait.as_secs_f64() * 1e3
+            );
+        }
         CheckRep { text, synced: true, dropped_pages, sync_hashes }
     }
 }
@@ -4367,7 +4534,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0, sample_after: 0 };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0, sample_after: 0, cur_snap: HashMap::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

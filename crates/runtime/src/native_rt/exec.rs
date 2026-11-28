@@ -463,7 +463,10 @@ fn check_from() -> u64 {
 /// The span the executor mirrors: main's GPU span (0x10_0000_0000 to 0x18_0000_0000) and as
 /// much again above it. Its mirror is sparse (only pages its work touches are bound): in 4-2 a
 /// compute program's buffers lay above main's span and its work was left out.
-pub(super) const SPAN_BASE: u64 = 0x10_0000_0000;
+/// From 0x8_0000_0000 too (2026-11-28): at the gate a program bound a 32-byte buffer at
+/// 0x8_026e_e880, below main's span; left out every time it ran, its outputs were never the
+/// executor's and ~410 programs read them, ~3,200 draws a gameplay frame left out (run -165725).
+pub(super) const SPAN_BASE: u64 = 0x8_0000_0000;
 pub(super) const SPAN_END: u64 = 0x20_0000_0000;
 const PAGE: u64 = 4096;
 /// A bound range larger than this is taken at this size by the memory rule
@@ -504,10 +507,13 @@ const MAX_QUEUED_OPS: usize = 50_000;
 /// `RESUME_AFTER`; it rejoins at a sync. Its backlog of ~606,000 ops once
 /// grew the committed memory until the desktop stopped responding; the game
 /// alone leaves ~3 GB of a 32 GB PC free at the gate and ~1 GB loading.
+/// (Commit 6 and 8 GB since 2026-11-28 evening: at 10 GB the executor sat out the gate's
+/// gameplay from its first frame with the user's programs open, ~10.1 GB available, the PC's
+/// physical memory ~3.5 GB free, run -170159.)
 const LOW_MEMORY_MIB: u64 = 2048;
-const LOW_COMMIT_MIB: u64 = 10240;
+const LOW_COMMIT_MIB: u64 = 6144;
 const RESUME_MEMORY_MIB: u64 = 3072;
-const RESUME_COMMIT_MIB: u64 = 12288;
+const RESUME_COMMIT_MIB: u64 = 8192;
 const RESUME_AFTER: Duration = Duration::from_secs(10);
 /// Set when the executor stopped for good: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
@@ -867,6 +873,28 @@ impl Pages {
             self.0.remove(&s);
         }
         self.0.insert(a, b);
+    }
+
+    /// Removes pages [a, b).
+    fn remove(&mut self, a: u64, b: u64) {
+        if a >= b {
+            return;
+        }
+        if let Some((&s, &e)) = self.0.range(..a).next_back() {
+            if e > a {
+                self.0.insert(s, a);
+                if e > b {
+                    self.0.insert(b, e);
+                }
+            }
+        }
+        let inside: Vec<(u64, u64)> = self.0.range(a..b).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in inside {
+            self.0.remove(&s);
+            if e > b {
+                self.0.insert(b, e);
+            }
+        }
     }
 
     /// Whether any page of [a, b) is in the set.
@@ -2206,6 +2234,19 @@ impl Front {
             for b in img_stored {
                 self.taint_base(b, (false, prog.hash));
             }
+        } else if continuous() && (!self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty()) {
+            // (Every frame drawn: what work run clean writes is the console's again. With no sync
+            // to clear it, the taint of 12 dispatches left out at the gate's load stayed for good:
+            // ~3,200 draws a frame left out for indirect arguments it covered, run -165209.)
+            for &(r, base, size) in &ranges {
+                if prog.plan.resources.get(r).is_some_and(|x| x.written) && in_span(base, size) {
+                    let p = page_span(base, size);
+                    self.rule.tainted.remove(*p.start(), *p.end() + 1);
+                }
+            }
+            for b in &img_stored {
+                self.rule.tainted_bases.remove(b);
+            }
         }
         // (Under a wait's snapshot: what it reads, copied when the label is set. The rule still
         // hashes those ranges: left to a pending snapshot alone, a snapshot not ready in time
@@ -2639,6 +2680,11 @@ impl Front {
         if tainted {
             let o = self.origin_of(&in_pages, &in_bases);
             self.note_taint(draw_prog, o);
+        } else if continuous() && !self.rule.tainted_bases.is_empty() {
+            // (Its targets, drawn clean, are the console's again.)
+            for b in plan.colors.iter().flatten().map(|c| c.key.base).chain(plan.depth.as_ref().map(|(d, _)| d.key.base)) {
+                self.rule.tainted_bases.remove(&b);
+            }
         }
         let mut ups = Vec::new();
         // (Each stage's buffer ranges once, for the snapshot and the rule.)
@@ -2680,6 +2726,9 @@ impl Front {
                 if write && tainted && in_span(base, size) {
                     let r = page_span(base, size);
                     self.taint_range(*r.start(), *r.end() + 1, (false, draw_prog));
+                } else if write && !tainted && continuous() && in_span(base, size) && !self.rule.tainted.is_empty() {
+                    let r = page_span(base, size);
+                    self.rule.tainted.remove(*r.start(), *r.end() + 1);
                 }
             }
         }

@@ -782,6 +782,18 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("usage: find32 <hex u32> | <hex lo>-<hex hi>".into()),
                 }
             }
+            "native" => {
+                // Diagnosis (the native line's every-frame executor): `native sync <k>`: a sync at
+                // the next flip, then a drift check k flips after it (the executor's own frames
+                // from main's state, compared with main's).
+                match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    (Some("sync"), k) => {
+                        native_rt::exec::request_sync(k.unwrap_or(10));
+                        Ok(())
+                    }
+                    _ => Err("usage: native sync [flips]".into()),
+                }
+            }
             "stick" => {
                 // Diagnosis: `stick l|r <x> <y> [ms]`: holds a stick at a tilt
                 // (-128..127 from the centre, y down; default 1000 ms).

@@ -880,6 +880,28 @@ fn sync_on_bad() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SYNC_ON_BAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 static SYNC_ONSETS: AtomicU64 = AtomicU64::new(0);
+fn sync_on_bad_alt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SYNC_ON_BAD_ALT").ok().as_deref() == Some("1"))
+}
+
+/// The control command `native sync <k>` (`request_sync`): k, taken at the walk's next flip.
+static SYNC_REQ: AtomicU64 = AtomicU64::new(0);
+/// The walk's flip at which the drift check `native sync` asked for is made.
+static DRIFT_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The control command `native sync <k>`: a sync at the walk's next flip, then a drift check k
+/// flips after it.
+pub fn request_sync(k: u64) {
+    SYNC_REQ.store(k.max(1), Ordering::Relaxed);
+}
+
+/// `DS_NATIVE_EXEC_LOG_SKIPS=<n>` (diagnosis): see `Front::draw_end`.
+fn log_skips() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LOG_SKIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+static SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
 
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -3030,6 +3052,33 @@ impl Front {
                     let psh = ps.map_or(0, |i| stages[i].prog.hash);
                     crate::info!("native exec: trace depth: draw left out ({why}): vs {vsh:016x} ps {psh:016x}");
                 }
+                // (`DS_NATIVE_EXEC_LOG_SKIPS=<n>`, diagnosis: the first n draws left out as writing
+                // nothing, with what made them so: the colour mode, the target and format masks
+                // against the pixel stage's exports.)
+                if why == "no targets and no memory writes" && SKIP_LOGS.load(Ordering::Relaxed) < log_skips() {
+                    SKIP_LOGS.fetch_add(1, Ordering::Relaxed);
+                    let r = |byte: u32| regs.get(::native::pm4::Space::Context, (byte - 0x28000) / 4);
+                    let exports = ps.map(|i| super::draws::mrt_mask(&stages[i].prog.insts));
+                    let exp_insts = ps.map_or(0, |i| stages[i].prog.insts.iter().filter(|x| x.enc == rdna::Enc::Exp).count());
+                    crate::info!(
+                        "native exec: a draw left out as writing nothing at flip {}: vs {:016x} ps {:016x} (its exports' targets {:#x}, {} export instructions, {} instructions), CB_COLOR_CONTROL {:#x} (mode {}), CB_TARGET_MASK {:#x} & CB_SHADER_MASK {:#x}, SPI_SHADER_COL_FORMAT {:#x}, CB_COLOR0_INFO {:#x}, DB_Z_INFO {:#x}, DB_STENCIL_INFO {:#x}, DB_DEPTH_CONTROL {:#x}",
+                        self.flips,
+                        vs.map_or(0, |i| stages[i].prog.hash),
+                        ps.map_or(0, |i| stages[i].prog.hash),
+                        exports.unwrap_or(0),
+                        exp_insts,
+                        ps.map_or(0, |i| stages[i].prog.insts.len()),
+                        r(0x28808),
+                        (r(0x28808) >> 4) & 7,
+                        r(0x28238),
+                        r(0x2823C),
+                        r(0x28714),
+                        r(0x28C70),
+                        r(0x28040),
+                        r(0x28044),
+                        r(0x28800)
+                    );
+                }
                 // (A draw that writes nothing taints nothing.)
                 if matches!(why, "no targets and no memory writes" | "rasterization killed") {
                     self.skipped_draw();
@@ -3734,8 +3783,38 @@ impl Front {
         // (`DS_NATIVE_EXEC_SYNC_ON_BAD=<n>`, diagnosis with `DS_NATIVE_EXEC_HOLD_CHECKS=1`: up to n
         // syncs, each when the comparison first sees a picture go wrong after right ones, and a held
         // check of the frame after it: what one frame drawn from main's state gets wrong there.)
+        // (The control command `native sync <k>`: a sync at the next flip, then a drift check k
+        // flips after it, its frame compared with main's: what the executor's own frames get wrong
+        // from main's state, the state it carries from frame to frame included.)
+        let req = SYNC_REQ.swap(0, Ordering::Relaxed);
+        if req > 0 && continuous() && self.checks >= 2 && self.pending.is_none() {
+            self.resync_now = true;
+            DRIFT_AT.store(self.flips + req.max(2), Ordering::Relaxed);
+            crate::info!("native exec: asked for: a sync at flip {} and a drift check of the frame ending at flip {}", self.flips + 1, self.flips + req.max(2) + 1);
+        } else if req > 0 {
+            crate::info!("native exec: a sync asked for at flip {} not made (checks {}, a reply pending {})", self.flips, self.checks, self.pending.is_some());
+        }
+        let at = DRIFT_AT.load(Ordering::Relaxed);
+        if at > 0 && self.flips >= at && !self.compare_next && !self.resync_now && self.pending.is_none() {
+            DRIFT_AT.store(0, Ordering::Relaxed);
+            self.compare_next = true;
+            self.exact = true;
+            self.stats.drift_checks += 1;
+            crate::info!("native exec: the drift check asked for: the frame ending at flip {}", self.flips + 1);
+            return;
+        }
         if continuous() && self.checks >= 2 && self.pending.is_none() && SYNC_ONSETS.load(Ordering::Relaxed) < sync_on_bad() && self.flips >= drift_on_bad_from() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 {
             let n = SYNC_ONSETS.fetch_add(1, Ordering::Relaxed) + 1;
+            // (`DS_NATIVE_EXEC_SYNC_ON_BAD_ALT=1`: onsets alternate between a sync and a drift
+            // check: the onset after a sync is where the executor's own frames since it went
+            // wrong.)
+            if sync_on_bad_alt() && n % 2 == 0 {
+                crate::info!("native exec: the comparison saw a picture go wrong: a drift check of the frame ending at flip {} ({n} of {})", self.flips + 1, sync_on_bad());
+                self.compare_next = true;
+                self.exact = true;
+                self.stats.drift_checks += 1;
+                return;
+            }
             crate::info!("native exec: the comparison saw a picture go wrong: a sync at flip {} and a held check of the frame after it ({n} of {})", self.flips + 1, sync_on_bad());
             self.resync_now = true;
         }

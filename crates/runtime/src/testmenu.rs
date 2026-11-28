@@ -697,6 +697,8 @@ pub fn overlay() -> Option<(u64, crate::textbox::Content)> {
 static NOTE_ON: AtomicBool = AtomicBool::new(false);
 static NOTE_FRAME: AtomicU32 = AtomicU32::new(0);
 static NOTE_PICTURE: Mutex<Option<Arc<crate::perfhud::Picture>>> = Mutex::new(None);
+/// The save worker that owns the notice (the latest started).
+static NOTE_OWNER: AtomicU64 = AtomicU64::new(0);
 
 /// The notice to put over a frame `frame_h` lines high (HDR10 or not); None when no copy is
 /// waiting (one atomic load) or it is not drawn for this frame yet.
@@ -722,7 +724,10 @@ fn draw_notice(text: &str, last: &mut Option<(String, u32)>, generation: &mut u6
     if hdr {
         crate::textbox::to_pq(&mut px, 203.0);
     }
-    *generation += 1;
+    // (One count across copies: the presenter keys its upload on it, so a later copy's first
+    // picture must not repeat an earlier one's.)
+    static NOTE_GEN: AtomicU64 = AtomicU64::new(0);
+    *generation = NOTE_GEN.fetch_add(1, Relaxed) + 1;
     *NOTE_PICTURE.lock() = Some(Arc::new(crate::perfhud::Picture { generation: *generation, frame, w, h: ph, px }));
     *last = Some((text.to_string(), frame));
 }
@@ -825,6 +830,15 @@ fn start_copy(raw: &str) {
         name = default_name();
     }
     let base = test_saves_dir();
+    // (Never inside the game's own saves: `DS_TEST_SAVES_DIR` could name a folder there.)
+    if let Some(root) = crate::hle::libs::savedata::saves_root() {
+        let low = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+        if low(&base).starts_with(&low(root)) {
+            crate::warn!("menu: test save: {} is inside the game's saves; not copied", base.display());
+            set_status("Test save: the test-saves folder is inside the game's saves");
+            return;
+        }
+    }
     let name = unique(&name, &|n| base.join(n).exists() || base.join(format!("{n}.partial")).exists());
     let (tx, rx) = std::sync::mpsc::channel();
     crate::hle::libs::savedata::arm_commit_tap(tx);
@@ -850,6 +864,8 @@ fn save_worker(name: String, dest: PathBuf, rx: std::sync::mpsc::Receiver<crate:
     crate::log::set_thread_name("testmenu-save");
     let (mut last, mut generation) = (None, 0u64);
     let waiting = format!("Test save '{name}': waiting for the game to save (move, or open the game's menu)");
+    // (A later copy's worker takes the notice over: this one then leaves it alone.)
+    let me = NOTE_OWNER.fetch_add(1, Relaxed) + 1;
     NOTE_ON.store(true, Relaxed);
     let started = Instant::now();
     let (snap, how): (Option<crate::hle::libs::savedata::Snapshot>, String) = loop {
@@ -907,12 +923,15 @@ fn save_worker(name: String, dest: PathBuf, rx: std::sync::mpsc::Receiver<crate:
     };
     set_status(message.clone());
     let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
+    while Instant::now() < until && NOTE_OWNER.load(Relaxed) == me {
         draw_notice(&message, &mut last, &mut generation);
         std::thread::sleep(Duration::from_millis(250));
     }
-    NOTE_ON.store(false, Relaxed);
-    *NOTE_PICTURE.lock() = None;
+    let mut pic = NOTE_PICTURE.lock();
+    if NOTE_OWNER.load(Relaxed) == me {
+        NOTE_ON.store(false, Relaxed);
+        *pic = None;
+    }
 }
 
 /// Writes `<dest>.partial/<user>/<title>/...` and `info.txt`, then renames it to `dest`: a half
@@ -926,6 +945,10 @@ fn write_copy(dest: &Path, name: &str, snap: &crate::hle::libs::savedata::Snapsh
     let mut bytes = 0u64;
     let result = (|| {
         for (rel, data) in &snap.files {
+            // (Only plain relative names: a path that would leave the copy's folder is refused.)
+            if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unexpected save path {}", rel.display())));
+            }
             let to = part.join(rel);
             if let Some(p) = to.parent() {
                 std::fs::create_dir_all(p)?;

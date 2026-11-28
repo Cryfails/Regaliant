@@ -62,6 +62,11 @@ pub fn init(root: PathBuf) {
     ROOT.set(root).ok();
 }
 
+/// The saves root (`init`), if set.
+pub fn saves_root() -> Option<&'static Path> {
+    ROOT.get().map(PathBuf::as_path)
+}
+
 pub fn title_id() -> String {
     if let Some(t) = super::app::param_json().get("titleId").and_then(|v| v.as_str()) {
         return t.to_string();

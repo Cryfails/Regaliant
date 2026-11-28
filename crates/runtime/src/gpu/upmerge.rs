@@ -336,7 +336,9 @@ struct Expo {
 
 unsafe impl Send for Expo {}
 
-static EXPO: Mutex<Option<Expo>> = Mutex::new(None);
+/// (A failed creation is kept: not tried again each frame, which would leak what it made and
+/// compile the pipeline once a frame.)
+static EXPO: Mutex<Option<Result<Expo, String>>> = Mutex::new(None);
 
 unsafe fn new_expo() -> Result<Expo, String> {
     let c = ctx();
@@ -380,10 +382,7 @@ unsafe fn new_expo() -> Result<Expo, String> {
 /// The 1x1 exposure image (made at the first call; GENERAL layout once `record_exposure` ran).
 pub fn exposure_tex() -> Result<super::upscale::Tex, String> {
     let mut g = EXPO.lock();
-    if g.is_none() {
-        *g = Some(unsafe { new_expo() }?);
-    }
-    let e = g.as_ref().unwrap();
+    let e = g.get_or_insert_with(|| unsafe { new_expo() }).as_ref().map_err(|e| e.clone())?;
     Ok(super::upscale::Tex {
         image: e.image,
         view: e.view,
@@ -401,7 +400,7 @@ pub fn exposure_tex() -> Result<super::upscale::Tex, String> {
 pub fn record_exposure(cb: vk::CommandBuffer, exposure: vk::DescriptorBufferInfo) {
     let c = ctx();
     let g = EXPO.lock();
-    let Some(e) = g.as_ref() else { return };
+    let Some(Ok(e)) = g.as_ref() else { return };
     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
     let b = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::empty())

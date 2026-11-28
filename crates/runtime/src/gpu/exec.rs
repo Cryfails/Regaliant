@@ -21298,6 +21298,9 @@ impl Exec {
             match super::upmerge::exposure_tex() {
                 Ok(t) => {
                     super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record_exposure(cb, exposure)));
+                    // (Its pipeline and descriptors are bound even when the upscaler then records
+                    // nothing, whose `false` the caller does not act on.)
+                    self.dyncache = Default::default();
                     Some(t)
                 }
                 Err(e) => {

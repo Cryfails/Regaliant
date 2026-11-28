@@ -15,8 +15,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// How long after the executor's last picture the window still waits for
-/// its next instead of showing the translated renderer's.
-const FRESH: Duration = Duration::from_secs(2);
+/// its next instead of showing the translated renderer's (a check holds the
+/// title for ~3-5 s, the executor's next picture coming after it: at 2 s the
+/// window showed the translated renderer's picture at each).
+const FRESH: Duration = Duration::from_secs(10);
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

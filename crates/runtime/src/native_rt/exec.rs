@@ -190,8 +190,14 @@ struct Snap {
     func: u32,
     reference: u64,
     mask: u64,
-    pages: BTreeSet<u64>,
+    /// Page intervals the work after the wait reads (the executor's own pages left out), and
+    /// those already listed. (Pages one by one, a 64 MiB range 16,384 of them, cost the walk
+    /// ~14 ms a flip at the main menu.)
+    spans: Vec<(u64, u64)>,
+    seen: HashSet<(u64, u64)>,
     copied: HashMap<u64, Box<[u8]>>,
+    /// The label set and the copy under way (outside the lock); `done` once it is complete.
+    taking: bool,
     done: bool,
 }
 
@@ -274,19 +280,43 @@ fn copy_page(p: u64) -> Option<Box<[u8]>> {
 fn watch() {
     loop {
         let mut pending = false;
+        let mut todo: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
         {
             let mut g = SNAPS.lock();
-            for s in g.values_mut().filter(|s| !s.done) {
+            for (k, s) in g.iter_mut().filter(|(_, s)| !s.done && !s.taking) {
                 pending = true;
                 if guest_value(s.addr, s.wide).is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask)) {
-                    let pages: Vec<u64> = s.pages.iter().copied().collect();
-                    for p in pages {
-                        if let Some(b) = copy_page(p) {
-                            s.copied.insert(p, b);
+                    s.taking = true;
+                    todo.push((*k, s.spans.clone()));
+                }
+            }
+        }
+        // (The copies outside the lock: the walk and the executor go on meanwhile. Intervals
+        // a held frame's walk adds while one is under way are copied after it.)
+        for (k, mut spans) in todo {
+            let mut copied: HashMap<u64, Box<[u8]>> = HashMap::new();
+            let mut n = 0;
+            loop {
+                for &(p0, p1) in &spans[n..] {
+                    for p in p0..p1 {
+                        if !copied.contains_key(&p) {
+                            if let Some(b) = copy_page(p) {
+                                copied.insert(p, b);
+                            }
                         }
                     }
-                    s.done = true;
                 }
+                n = spans.len();
+                let mut g = SNAPS.lock();
+                let Some(s) = g.get_mut(&k) else { break };
+                if s.spans.len() > n {
+                    spans = s.spans.clone();
+                    continue;
+                }
+                s.copied.extend(copied.drain());
+                s.taking = false;
+                s.done = true;
+                break;
             }
         }
         std::thread::sleep(if pending { Duration::from_micros(20) } else { Duration::from_millis(2) });
@@ -380,6 +410,21 @@ const RESUME_AFTER: Duration = Duration::from_secs(10);
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
 /// Set while the every-frame executor sits out frames for memory.
 static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Every frame drawn: the flips the executor has run or dropped (`Front::flip` bounds the
+/// title's lead on it to `LAG_FLIPS`).
+static EXEC_FLIPS_DONE: AtomicU64 = AtomicU64::new(0);
+/// Every frame drawn: how many flips the title may run ahead of the executor before it waits at
+/// a flip (at most `LAG_WAIT_MAX` a flip, not while the executor's queued work waits for the
+/// title's). Unbounded, the title ran seconds ahead at the main menu: the wait snapshots of
+/// thousands of frames outgrew `SNAPS_MAX` (562,000 dropped, pictures 15/255 off) and the window
+/// showed the game seconds late.
+const LAG_FLIPS: u64 = 3;
+const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
+
+/// The flips among `ops`.
+fn flips_of<'a>(ops: impl IntoIterator<Item = &'a Op>) -> u64 {
+    ops.into_iter().filter(|o| matches!(o, Op::Flip(_))).count() as u64
+}
 /// Set while the executor has queued work none of which can run: it waits for
 /// the title's next submissions, which then go past the bound on queued
 /// uploads instead of waiting for it (after the first sync of a run at the
@@ -509,6 +554,29 @@ fn sample_hash(base: u64, size: u64) -> u64 {
         h = (h ^ v).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23);
     }
     h
+}
+
+/// `page_hash` of each page (page numbers), on up to `HASH_THREADS` threads when there are at
+/// least `HASH_PAR_MIN` of them (the same hashes either way).
+fn hash_pages(pages: &[u64]) -> Vec<u64> {
+    const HASH_PAR_MIN: usize = 2048;
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    let n = *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |c| (c.get() / 2).clamp(1, 6)));
+    if pages.len() < HASH_PAR_MIN || n < 2 {
+        return pages.iter().map(|&p| page_hash(p << 12)).collect();
+    }
+    let chunk = pages.len().div_ceil(n);
+    let mut out = vec![0u64; pages.len()];
+    std::thread::scope(|sc| {
+        for (src, dst) in pages.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            sc.spawn(move || {
+                for (d, &p) in dst.iter_mut().zip(src) {
+                    *d = page_hash(p << 12);
+                }
+            });
+        }
+    });
+    out
 }
 
 /// The hash `page_hash` gives a page of these bytes (never 0: that marks an
@@ -942,6 +1010,11 @@ struct FStats {
     snaps_dropped: u64,
     /// `DS_NATIVE_EXEC_DRIFT`: checks made without a sync before them.
     drift_checks: u64,
+    /// Every frame drawn: flips at which the title waited for the executor (`LAG_FLIPS`), the
+    /// time, and the waits that ended at `LAG_WAIT_MAX`.
+    lag_waits: u64,
+    lag_wait: Duration,
+    lag_timeouts: u64,
     snap_words: u64,
     snap_bytes: u64,
     subs: u64,
@@ -977,6 +1050,15 @@ struct FStats {
     ns_ranges: u64,
     ns_take: u64,
     ns_upload: u64,
+    /// Of `ns`: the wait snapshots (their ranges and `snap_add`), the own loads, the fast clears
+    /// and image fills of written ranges.
+    ns_snap: u64,
+    ns_own: u64,
+    ns_fill: u64,
+    /// Of `ns`: draws' rule and copies (`ns_take` and `ns_upload` are dispatches').
+    ns_take_draws: u64,
+    ns_upload_draws: u64,
+
     walked_w: u64,
     walked_r: u64,
 }
@@ -1084,27 +1166,43 @@ impl Front {
     /// Pages of `ranges` (not the executor's own) the work after snapshot
     /// `k`'s wait reads; copied at once when its label is set already (this
     /// submission is not main's yet: nothing can have reused them).
-    fn snap_add(&mut self, k: usize, ranges: &[(u64, u64)]) {
-        let mut pages: Vec<u64> = Vec::new();
+    /// Returns true when the snapshot, its label not yet set, took them (every frame drawn): the
+    /// walk then need not hash those it reads.
+    fn snap_add(&mut self, k: usize, ranges: &[(u64, u64)]) -> bool {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
         for &(a, n) in ranges {
             if n == 0 || !in_span(a, n) {
                 continue;
             }
             let (p0, p1) = (a >> 12, ((a + n - 1) >> 12) + 1);
-            for (g0, g1) in self.rule.own.gaps(p0, p1) {
-                pages.extend(g0..g1);
-            }
+            spans.extend(self.rule.own.gaps(p0, p1));
         }
         let mut g = SNAPS.lock();
         if let Some(s) = g.get_mut(&k) {
-            for p in pages {
-                if s.pages.insert(p) && s.done {
-                    if let Some(b) = copy_page(p) {
-                        s.copied.insert(p, b);
+            // (Every frame drawn: a snapshot whose label is set already takes nothing more. The
+            // CPU is done with what the work after it reads, and the walk's uploads, sent as they
+            // are, hold it. A held frame's are made again at its flip, so there the walk copied
+            // them here: with ranges of up to 64 MiB that was ~30 ms a flip on the title's thread
+            // at the main menu, 58 GiB in a run.)
+            if (s.done || s.taking) && continuous() {
+                return false;
+            }
+            for sp in spans {
+                if !s.seen.insert(sp) {
+                    continue;
+                }
+                s.spans.push(sp);
+                if s.done {
+                    for p in sp.0..sp.1 {
+                        if let Some(b) = copy_page(p) {
+                            s.copied.insert(p, b);
+                        }
                     }
                 }
             }
+            return continuous() && !s.done;
         }
+        false
     }
 
     /// The held frame's views to send with it, and it waits for the check.
@@ -1532,6 +1630,10 @@ impl Front {
         for (o0, o1) in self.rule.own.gaps(first, end) {
             spans.extend(self.rule.checked.gaps(o0, o1));
         }
+        // (The pages to hash collected first, hashed together, on several threads when many,
+        // then judged in order: hashing was ~24 ms a flip of the title's walk at the main menu,
+        // ~190 MiB a flip.)
+        let mut todo: Vec<u64> = Vec::new();
         for (g0, g1) in spans {
             let mut p = g0;
             let mut mib = u64::MAX;
@@ -1559,12 +1661,7 @@ impl Front {
                 all_kept = false;
                 let a = p << 12;
                 if whole || readable(a, PAGE) {
-                    let h = page_hash(a);
-                    self.stats.hashed += PAGE;
-                    if self.rule.hashes.get(&p) != Some(&h) {
-                        ups.push(p);
-                        self.rule.set_hash(p, h);
-                    }
+                    todo.push(p);
                 } else {
                     self.stats.unreadable += 1;
                     unreadable += 1;
@@ -1576,6 +1673,14 @@ impl Front {
             self.rule.checked.add(g0, g1);
             if exact {
                 self.frame_read.add(g0, g1);
+            }
+        }
+        let hashes = hash_pages(&todo);
+        self.stats.hashed += PAGE * todo.len() as u64;
+        for (&p, &h) in todo.iter().zip(&hashes) {
+            if self.rule.hashes.get(&p) != Some(&h) {
+                ups.push(p);
+                self.rule.set_hash(p, h);
             }
         }
         if all_kept {
@@ -1720,6 +1825,25 @@ impl Front {
                 self.taint_base(b, (false, prog.hash));
             }
         }
+        // (Under a wait's snapshot: what it reads, copied when the label is set. The rule still
+        // hashes those ranges: left to a pending snapshot alone, a snapshot not ready in time
+        // left the executor stale data, a menu picture 14/255 off, NATIVE-TRIED.md 2026-11-28.)
+        let t_s = Instant::now();
+        let (snap, loads) = match self.snap_of.get(&self.queue).copied() {
+            Some(k) => {
+                let loads = w.load_sources(user, code, &mut super::shadow::Guest);
+                let mut sr: Vec<(u64, u64)> = loads.iter().map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
+                for &(r, base, size) in &ranges {
+                    if !prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
+                        sr.push((base, size));
+                    }
+                }
+                self.snap_add(k, &sr);
+                (Some(k), loads)
+            }
+            None => (None, Vec::new()),
+        };
+        self.stats.ns_snap += t_s.elapsed().as_nanos() as u64;
         let t_t = Instant::now();
         let mut ups = Vec::new();
         // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's ranges and their bytes now, again at
@@ -1818,27 +1942,17 @@ impl Front {
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
         let wranges_note = wranges.clone();
-        // (Under a wait's snapshot: what it reads, copied when the label is set.)
-        let (snap, loads) = match self.snap_of.get(&self.queue).copied() {
-            Some(k) => {
-                let loads = w.load_sources(user, code, &mut super::shadow::Guest);
-                let mut sr: Vec<(u64, u64)> = loads.iter().map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
-                for &(r, base, size) in &ranges {
-                    if !prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
-                        sr.push((base, size));
-                    }
-                }
-                self.snap_add(k, &sr);
-                (Some(k), loads)
-            }
-            None => (None, Vec::new()),
-        };
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads: self.own_loads(w, user, code), snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()) })));
+        let t_o = Instant::now();
+        let own_loads = self.own_loads(w, user, code);
+        self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()) })));
         self.stats.dispatches += 1;
+        let t_f = Instant::now();
         for (b, n) in wranges {
             self.fast_clears(b, b + n, None);
             self.image_fills(b, n, None);
         }
+        self.stats.ns_fill += t_f.elapsed().as_nanos() as u64;
         self.stats.ns += t.elapsed().as_nanos() as u64;
     }
 
@@ -2139,14 +2253,36 @@ impl Front {
             self.note_taint(draw_prog, o);
         }
         let mut ups = Vec::new();
+        // (Each stage's buffer ranges once, for the snapshot and the rule.)
+        let stage_ranges: Vec<Vec<(usize, u64, u64)>> = stages.iter().map(|s| s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest)).collect();
+        // (Under a wait's snapshot, as for dispatches.)
+        let t_s = Instant::now();
+        let (snap, vs_loads, ps_loads) = match self.snap_of.get(&self.queue).copied() {
+            Some(k) => {
+                let loads = |i: usize| stages[i].w.load_sources(&stages[i].user, stages[i].code, &mut super::shadow::Guest);
+                let (vl, pl) = (loads(vs.unwrap()), ps.map(loads).unwrap_or_default());
+                let mut sr: Vec<(u64, u64)> = vl.iter().chain(&pl).map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
+                for (s, ranges) in stages.iter().zip(&stage_ranges) {
+                    for &(r, base, size) in ranges {
+                        if !s.prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
+                            sr.push((base, size));
+                        }
+                    }
+                }
+                self.snap_add(k, &sr);
+                (Some(k), vl, pl)
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
+        self.stats.ns_snap += t_s.elapsed().as_nanos() as u64;
         // (The draw's read-only inputs, the first time its program draws in the checked frame,
         // for the check's report of them: `Rule::inputs`.)
+        let t_t = Instant::now();
         let first_here = self.exact && !self.rule.inputs.contains_key(&draw_prog);
         let mut ins: Vec<(u64, u64)> = Vec::new();
         let mut ins_unreadable = 0u64;
-        for s in &stages {
-            let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
-            for &(r, base, size) in &ranges {
+        for (s, ranges) in stages.iter().zip(&stage_ranges) {
+            for &(r, base, size) in ranges {
                 let write = s.prog.plan.resources.get(r).is_some_and(|x| x.written);
                 self.take(base, size, write, s.prog.hash, &mut ups);
                 if first_here && !write && in_span(base, size) {
@@ -2189,7 +2325,12 @@ impl Front {
         if first_here {
             self.rule.inputs.insert(draw_prog, (ins, ins_unreadable));
         }
+        // (Draws' rule and copies timed too: until 2026-11-28 only dispatches' were, ~11 ms a
+        // flip of the walk unaccounted at the main menu.)
+        self.stats.ns_take_draws += t_t.elapsed().as_nanos() as u64;
+        let t_u = Instant::now();
         self.upload(ups);
+        self.stats.ns_upload_draws += t_u.elapsed().as_nanos() as u64;
         if tainted {
             for b in stored_all {
                 self.taint_base(b, (false, draw_prog));
@@ -2222,27 +2363,13 @@ impl Front {
         let src = |i: usize| (stages[i].user.clone(), stages[i].code);
         let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
         let ps_own_loads = ps.map_or(Vec::new(), |i| { let s = &stages[i]; self.own_loads(s.w, &s.user, s.code) });
-        let (snap, vs_loads, ps_loads) = match self.snap_of.get(&self.queue).copied() {
-            Some(k) => {
-                let loads = |i: usize| stages[i].w.load_sources(&stages[i].user, stages[i].code, &mut super::shadow::Guest);
-                let (vl, pl) = (loads(vs.unwrap()), ps.map(loads).unwrap_or_default());
-                let mut sr: Vec<(u64, u64)> = vl.iter().chain(&pl).map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
-                for s in &stages {
-                    for (r, base, size) in s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest) {
-                        if !s.prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
-                            sr.push((base, size));
-                        }
-                    }
-                }
-                self.snap_add(k, &sr);
-                (Some(k), vl, pl)
-            }
-            None => (None, Vec::new(), Vec::new()),
-        };
         let args_writers: Vec<u64> = match plan.args {
             ::native::exec::DrawArgs::Indirect { args, .. } => {
                 let p0 = args >> 12;
-                self.rule.log.iter().filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|&(_, _, w)| w).collect()
+                // (Its last 4,096 entries: the whole log, grown over the checks' interval, scanned for
+                // every indirect draw took a large part of ~11 ms a flip unaccounted at the main
+                // menu with checks every 600; the list serves a diagnostic warning only.)
+                self.rule.log.iter().rev().take(4096).filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|&(_, _, w)| w).collect()
             }
             _ => Vec::new(),
         };
@@ -2456,7 +2583,7 @@ impl Front {
                     });
                     let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, pages: BTreeSet::new(), copied: HashMap::new(), done: false });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, spans: Vec::new(), seen: HashSet::new(), copied: HashMap::new(), taking: false, done: false });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -2537,6 +2664,21 @@ impl Front {
             }
         }
         if self.active() {
+            if continuous() {
+                let t0 = Instant::now();
+                let mut waited = false;
+                while self.flips_sent > EXEC_FLIPS_DONE.load(Ordering::Relaxed) + LAG_FLIPS && t0.elapsed() < LAG_WAIT_MAX && !EXEC_STOP.load(Ordering::Relaxed) && !EXEC_STARVED.load(Ordering::Relaxed) && !EXEC_PAUSED.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_micros(200));
+                    waited = true;
+                }
+                if waited {
+                    self.stats.lag_waits += 1;
+                    self.stats.lag_wait += t0.elapsed();
+                    if t0.elapsed() >= LAG_WAIT_MAX {
+                        self.stats.lag_timeouts += 1;
+                    }
+                }
+            }
             self.ops.push(Op::Flip(buffer));
             self.flips_sent += 1;
         }
@@ -2706,7 +2848,7 @@ impl Front {
         self.conds = 0;
         self.cond_effects = 0;
         crate::info!(
-            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, ordering events {}, other effects: {}; draws for the executor {}, left out: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} ranges walked again for a changed sample, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
+            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}, draws' rule {:.2}, draws' copies {:.2}, snapshots {:.2}, own loads {:.2}, clears and fills {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, ordering events {}, other effects: {}; draws for the executor {}, left out: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} ranges walked again for a changed sample, {} pages unreadable, {} flips the title waited for the executor ({:.0} ms, {} timed out), {} submissions dropped; own pages {} ({:.0} MiB)",
             check_every(),
             s.subs,
             s.dispatches,
@@ -2714,6 +2856,11 @@ impl Front {
             s.ns_ranges as f64 / 1e6 / fl,
             s.ns_take as f64 / 1e6 / fl,
             s.ns_upload as f64 / 1e6 / fl,
+            s.ns_take_draws as f64 / 1e6 / fl,
+            s.ns_upload_draws as f64 / 1e6 / fl,
+            s.ns_snap as f64 / 1e6 / fl,
+            s.ns_own as f64 / 1e6 / fl,
+            s.ns_fill as f64 / 1e6 / fl,
             s.walked_w as f64 / fl,
             s.walked_r as f64 / fl,
             if skipped.is_empty() { "none".to_string() } else { skipped.join(", ") },
@@ -2737,6 +2884,9 @@ impl Front {
             s.kept_ranges,
             s.sample_walks,
             s.unreadable,
+            s.lag_waits,
+            s.lag_wait.as_secs_f64() * 1e3,
+            s.lag_timeouts,
             s.dropped,
             self.rule.own.count(),
             (self.rule.own.count() * PAGE) as f64 / 1048576.0
@@ -3424,6 +3574,7 @@ impl Run {
             Op::SnapMark(_) => Ok(()),
             Op::Flip(buffer) => {
                 self.flips += 1;
+                EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
                 // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
                 if super::present::on() {
                     if let Some(a) = buffer {
@@ -4201,6 +4352,7 @@ impl Run {
                 v.clear();
             }
             self.pending_writes.clear();
+            EXEC_FLIPS_DONE.fetch_add(self.queues.values().map(|q| flips_of(q.iter())).sum::<u64>(), Ordering::Relaxed);
             for q in self.queues.values_mut() {
                 for o in q.drain(..) {
                     if let Op::Upload(v) = &o {
@@ -4628,6 +4780,7 @@ fn run(rx: Receiver<Msg>) {
             // rejoins.)
             if r.queues.values().any(|q| !q.is_empty()) {
                 let mut n = 0u64;
+                EXEC_FLIPS_DONE.fetch_add(r.queues.values().map(|q| flips_of(q.iter())).sum::<u64>(), Ordering::Relaxed);
                 for q in r.queues.values_mut() {
                     for o in q.drain(..) {
                         if let Op::Upload(v) = &o {
@@ -4645,7 +4798,9 @@ fn run(rx: Receiver<Msg>) {
             }
             let discard = |r: &mut Run, s: Sub| {
                 QUEUED_BYTES.fetch_sub(s.upload_bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
-                r.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip(_))).count() as u64;
+                let f = flips_of(&s.ops);
+                r.flips_in += f;
+                EXEC_FLIPS_DONE.fetch_add(f, Ordering::Relaxed);
                 r.stats.paused_drops += s.ops.len() as u64;
             };
             match rx.recv_timeout(Duration::from_millis(50)) {

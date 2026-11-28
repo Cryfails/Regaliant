@@ -3097,7 +3097,28 @@ impl Run {
                 let mut b = vec![0u8; n];
                 if self.ex.read(base, &mut b).is_ok() {
                     let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
-                    parts.push(format!("r{r} {base:#x}+{size:#x} [{}]", w.join(" ")));
+                    // (The whole range, up to 1 MiB: its NaN floats in the mirror, and its dwords
+                    // unlike guest memory's now, the first of them.)
+                    let all = (size.min(1 << 20) as usize) & !3;
+                    let mut whole = vec![0u8; all];
+                    let more = if all > 0 && self.ex.mirror.contains(base, all as u64) && self.ex.read(base, &mut whole).is_ok() {
+                        let mine: Vec<u32> = whole.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        let nan = mine.iter().filter(|&&x| x & 0x7F80_0000 == 0x7F80_0000 && x & 0x7F_FFFF != 0).count();
+                        let cmp = if readable(base, all as u64) {
+                            let g = unsafe { std::slice::from_raw_parts(base as *const u32, all / 4) };
+                            let differ: Vec<usize> = (0..mine.len()).filter(|&i| mine[i] != g[i]).collect();
+                            match differ.first() {
+                                Some(&i) => format!(", {} dwords unlike guest memory's (the first at +{:#x}: {:#x}, guest {:#x})", differ.len(), 4 * i, mine[i], g[i]),
+                                None => ", as guest memory's".to_string(),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        format!(" {nan} NaN dwords{cmp}")
+                    } else {
+                        String::new()
+                    };
+                    parts.push(format!("r{r} {base:#x}+{size:#x} [{}]{more}", w.join(" ")));
                 }
             }
             crate::info!("native exec: trace {:016x} before it runs, the mirror: {}", d.prog.hash, parts.join("; "));

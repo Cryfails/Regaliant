@@ -237,6 +237,15 @@ fn check_every() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
 }
 
+/// `DS_NATIVE_EXEC_CHECK_FROM=<flip>`: no sync or check before that flip
+/// (a tour's title presses then meet no holds: with them the game ran about
+/// a second in every four and a 4-second press to skip the opening could
+/// miss).
+fn check_from() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// The span the executor mirrors: main's GPU span (0x10_0000_0000 to 0x18_0000_0000) and as
 /// much again above it. Its mirror is sparse (only pages its work touches are bound): in 4-2 a
 /// compute program's buffers lay above main's span and its work was left out.
@@ -2285,7 +2294,7 @@ impl Front {
                 crate::info!("native exec: the missed reply came at flip {}; this flip syncs", self.flips);
             }
         }
-        if self.pending.is_none() && (self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
+        if self.pending.is_none() && self.flips >= check_from() && (self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);

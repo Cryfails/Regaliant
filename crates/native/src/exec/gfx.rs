@@ -32,7 +32,9 @@ pub struct GfxPipe {
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
+    /// The translations' and the driver's time to make it, and the translations' alone.
     pub made_in: std::time::Duration,
+    pub translated_in: std::time::Duration,
 }
 
 /// A draw's dynamic state.
@@ -125,6 +127,7 @@ impl Exec {
             Some(p) => Some(rdna::translate::native::translate_native(p.0, p.1, p.2)?.0),
             None => None,
         };
+        let translated_in = t.elapsed();
         let mut bindings = vo.bindings.clone();
         if let Some(p) = &po {
             bindings.extend(p.bindings.iter().cloned());
@@ -283,7 +286,7 @@ impl Exec {
             }
         }
         match r {
-            Ok(v) => Ok(GfxPipe { pipeline: v[0], layout, set_layout, pool, set, made_in: t.elapsed() }),
+            Ok(v) => Ok(GfxPipe { pipeline: v[0], layout, set_layout, pool, set, made_in: t.elapsed(), translated_in }),
             Err((_, e)) => {
                 unsafe { dev.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);

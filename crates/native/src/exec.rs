@@ -93,8 +93,9 @@ pub struct Pipe {
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
-    /// The translation's and the driver's time to make it.
+    /// The translation's and the driver's time to make it, and the translation's alone.
     pub made_in: Duration,
+    pub translated_in: Duration,
     /// The modes the translation ran the program in (lockstep, wave masks,
     /// subgroup waves, per-subgroup appends, lanes known active).
     pub modes: String,
@@ -237,6 +238,7 @@ impl Exec {
         use rdna::translate::BindingKind as K;
         let t = Instant::now();
         let (out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+        let translated_in = t.elapsed();
         let (set_layout, layout) = self.gpu.module_layout(&out.bindings)?;
         let destroy = |g: &Gpu| unsafe {
             g.device.destroy_pipeline_layout(layout, None);
@@ -264,7 +266,7 @@ impl Exec {
             }
         };
         match self.gpu.compute_pipeline(&out.spirv, layout) {
-            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
+            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
             Err(e) => {
                 unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);

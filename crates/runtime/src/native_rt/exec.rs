@@ -3300,10 +3300,14 @@ struct XStats {
     t_snap_apply: Duration,
     /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
     /// and checks skipped (no probe slot).
+    /// Pipelines' time in the translator (of `compile`), and the flip the last was made at.
+    translate: Duration,
+    last_pipe_flip: u64,
     /// Every frame drawn: waits at flips for the frame `FRAMES_IN_FLIGHT` back to be done, and
     /// ops of 30 ms or more.
     t_frame_wait: Duration,
     long_ops: u64,
+    slow_pipes: u64,
     fill_predicted: u64,
     clear_predicted: u64,
     probes_checked: u64,
@@ -3796,6 +3800,18 @@ impl Run {
         }
     }
 
+    /// A pipeline made (a compute program's, or a draw's vertex and pixel programs'): one that
+    /// took 20 ms or more logged with the translator's share.
+    fn note_pipe(&mut self, a: u64, b: u64, made: Duration, translated: Duration) {
+        self.stats.last_pipe_flip = self.flips;
+        if made >= Duration::from_millis(20) {
+            self.stats.slow_pipes += 1;
+            if self.stats.slow_pipes <= 40 {
+                crate::info!("native exec: a pipeline for {a:016x}{} made in {:.1} ms at flip {} ({:.1} ms of it translating)", if b != 0 { format!(" and {b:016x}") } else { String::new() }, made.as_secs_f64() * 1e3, self.flips, translated.as_secs_f64() * 1e3);
+            }
+        }
+    }
+
     /// Every frame drawn: a prediction's probes recorded after the work before them (their bytes
     /// read at a later flip, `poll_probes`): (address, bytes) each; one outside the span counts
     /// as non-zero, as a read of it did.
@@ -4091,6 +4107,12 @@ impl Run {
                         let _ = self.ex.wait_value(v);
                         self.stats.t_frame_wait += t.elapsed();
                     }
+                }
+                // (Every frame drawn: the pipelines made saved to the cache's file 120 flips after the
+                // last, on a thread: without holds it was saved only at the startup's syncs, and
+                // every run made the menu's pipelines again, ~120 ms each at their first frame.)
+                if continuous() && self.flips >= self.stats.last_pipe_flip + 120 && self.ex.gpu.save_pipeline_cache_async() {
+                    crate::info!("native exec: the pipeline cache saved at flip {} (on a thread)", self.flips);
                 }
                 // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
                 if continuous() {
@@ -4436,6 +4458,8 @@ impl Run {
                 Ok(p) => {
                     self.stats.pipes += 1;
                     self.stats.compile += p.made_in;
+                    self.stats.translate += p.translated_in;
+                    self.note_pipe(d.prog.hash, 0, p.made_in, p.translated_in);
                     // (A traced program's translation: the group, its spec's modes and the ones the
                     // translation chose.)
                     if super::images::traced(d.prog.hash) {
@@ -4647,6 +4671,8 @@ impl Run {
                 Ok(g) => {
                     self.stats.gfx_pipes += 1;
                     self.stats.compile += g.made_in;
+                    self.stats.translate += g.translated_in;
+                    self.note_pipe(d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), g.made_in, g.translated_in);
                     Some(g)
                 }
                 Err(e) => {

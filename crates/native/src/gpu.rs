@@ -58,6 +58,8 @@ pub struct Gpu {
     pub pcache: vk::PipelineCache,
     pcache_path: Option<std::path::PathBuf>,
     pub pcache_dirty: std::sync::atomic::AtomicBool,
+    /// A save of the pipeline cache under way (`save_pipeline_cache_async`).
+    pcache_saver: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -413,7 +415,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -779,6 +781,29 @@ impl Gpu {
         Some(data.len())
     }
 
+    /// `save_pipeline_cache` on a thread of its own (the cache's data, ~160 MB, read and written
+    /// there: on the executor's thread it would hold the frame), one at a time; `Drop` waits for
+    /// it. False when nothing was made since the last save or one is under way.
+    pub fn save_pipeline_cache_async(&self) -> bool {
+        let Some(path) = self.pcache_path.clone() else { return false };
+        let mut g = self.pcache_saver.lock().unwrap();
+        if g.as_ref().is_some_and(|h| !h.is_finished()) || !self.pcache_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let (device, cache) = (self.device.clone(), self.pcache);
+        *g = std::thread::Builder::new()
+            .name("native-pcache".into())
+            .spawn(move || {
+                let Ok(data) = (unsafe { device.get_pipeline_cache_data(cache) }) else { return };
+                let tmp = path.with_extension("tmp");
+                if std::fs::write(&tmp, &data).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            })
+            .ok();
+        true
+    }
+
     /// What the driver says about the lost device (VK_EXT_device_fault): its
     /// description, the faulting addresses and the vendor's codes.
     pub fn fault_report(&self) -> String {
@@ -808,6 +833,10 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // (A save under way finishes first: it reads the cache.)
+        if let Some(h) = self.pcache_saver.lock().unwrap().take() {
+            let _ = h.join();
+        }
         unsafe {
             let _ = self.device.device_wait_idle();
             let _ = self.save_pipeline_cache();

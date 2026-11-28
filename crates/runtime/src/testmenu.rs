@@ -1,6 +1,6 @@
 //! The test menu (Home): live switches for the measured changes and a named copy of the save at
 //! the spot, drawn as a list box in the game's window (`textbox`; the title's own boxes work as
-//! before). Home opens it in play (the keyboard only: no pad button opens it), the arrows or the
+//! before). Home, or View + Menu pressed together on a pad, opens it in play, the arrows or the
 //! d-pad choose, Left/Right, Enter or A change a row, Home, Esc or B close it. The game is not
 //! paused. Choices persist in `<user>/testmenu.txt` (`name = on|off`) and apply at the next
 //! start (`init`); an env var (diagnostics.txt too) wins over the file. Never pressing Home
@@ -694,6 +694,8 @@ const PAD_UP: u32 = 1 << 12;
 const PAD_DOWN: u32 = 1 << 13;
 const PAD_LEFT: u32 = 1 << 14;
 const PAD_RIGHT: u32 = 1 << 15;
+/// View + Menu (a PlayStation controller's touch pad click + Options): opens the menu.
+const PAD_COMBO: u32 = (1 << 10) | (1 << 11);
 const REPEAT_FIRST: Duration = Duration::from_millis(400);
 const REPEAT_NEXT: Duration = Duration::from_millis(90);
 
@@ -736,7 +738,21 @@ fn pad_core(sel: &mut usize, n: usize, held: u32, was: u32, repeat: &mut Option<
 pub fn pad_input(phys: u32, lx: i16, ly: i16, other: bool) -> bool {
     static LAST: AtomicU32 = AtomicU32::new(0);
     if !OPEN.load(Relaxed) {
-        return false;
+        // (Closed: View + Menu pressed together opens it; an Xbox pad's middle button is not
+        // readable by games. Both are kept from the game until released.)
+        static COMBO: AtomicBool = AtomicBool::new(false);
+        let both = phys & PAD_COMBO == PAD_COMBO;
+        if both == COMBO.load(Relaxed) {
+            return false;
+        }
+        COMBO.store(both, Relaxed);
+        if !both || other || !ENABLED.load(Relaxed) {
+            return false;
+        }
+        crate::input::swallow_pad(PAD_COMBO);
+        do_open();
+        LAST.store(phys, Relaxed);
+        return true;
     }
     const HALF: i16 = 16384;
     let mut held = phys;
@@ -783,7 +799,7 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16, other: bool) -> bool {
 // Drawing
 
 fn hint() -> String {
-    let pad = if crate::pcsettings::prompts::shown_set() == 1 { "Up/Down Choose    Left/Right or Cross Change    Circle Close" } else { "Up/Down Choose    Left/Right or (A) Change    (B) Close" };
+    let pad = if crate::pcsettings::prompts::shown_set() == 1 { "Up/Down Choose    Left/Right or Cross Change    Circle Close    Opens: Touch Pad + Options" } else { "Up/Down Choose    Left/Right or (A) Change    (B) Close    Opens: View + Menu" };
     format!("{pad}\nUp/Down Choose    Left/Right or Enter Change    Home or Esc Close")
 }
 

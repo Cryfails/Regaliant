@@ -1879,6 +1879,11 @@ mod tests {
         }
     }
     #[test]
+    fn exposure_copy_kernel_assembles() {
+        let w = super::exposure_copy();
+        assert_eq!(w[0], 0x0723_0203);
+    }
+    #[test]
     fn merge_many_kernel_assembles() {
         let w = super::shadow_merge_many();
         assert_eq!(w[0], 0x0723_0203);
@@ -2439,6 +2444,62 @@ fn build_rgb_merge_up() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
+/// The game's exposure for the upscalers (`gpu::upmerge::exposure`): the first float of binding 0
+/// (a storage buffer: the TAA's constant buffer) written to the one texel of binding 1 (a 1x1
+/// R32F storage image). One invocation.
+pub fn exposure_copy() -> Vec<u32> {
+    build_exposure_copy().expect("exposure copy kernel")
+}
+
+fn build_exposure_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v4f = b.type_vector(f32t, 4);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::R32f, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let rta = b.type_runtime_array(f32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let sb = b.type_struct([rta]);
+    b.decorate(sb, Decoration::Block, []);
+    b.member_decorate(sb, 0, Decoration::Offset, [lit(0)]);
+    let p_sb = b.type_pointer(None, StorageClass::StorageBuffer, sb);
+    let p_sbf = b.type_pointer(None, StorageClass::StorageBuffer, f32t);
+    let expo = global(&mut b, p_sb, StorageClass::StorageBuffer);
+    b.decorate(expo, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(expo, Decoration::Binding, [lit(0)]);
+    b.decorate(expo, Decoration::NonWritable, []);
+    let io = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(io, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(io, Decoration::Binding, [lit(1)]);
+    b.decorate(io, Decoration::NonReadable, []);
+    let u0 = b.constant_bit32(u32t, 0);
+    let i0 = b.constant_bit32(i32t, 0);
+    let zero = b.constant_bit32(f32t, 0);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let p_e = b.access_chain(p_sbf, None, expo, [u0, u0])?;
+    let e = b.load(f32t, None, p_e, None, [])?;
+    let iimg = b.load(img, None, io, None, [])?;
+    let at = b.composite_construct(v2i, None, [i0, i0])?;
+    let out = b.composite_construct(v4f, None, [e, zero, zero, zero])?;
+    b.image_write(iimg, at, out, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
     Ok(b.module().assemble())
 }
 

@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 196] = [
+    static ALL: [Tunable; 197] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -229,6 +229,7 @@ pub mod tune {
         Tunable { name: "async_gfx_fallback", env: "DS_ASYNC_GFX_FALLBACK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "uncapped_hz", env: "DS_UNCAPPED_HZ", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_cs_groups", env: "DS_ASYNC_CS_GROUPS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "upscale_exposure", env: "DS_UPSCALE_EXPOSURE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1509,7 +1510,7 @@ pub mod tune {
     }
 
     /// A first use of a per-frame visual compute program (lighting, fog, AO and reflections, post,
-    /// exposure, ambient: `particles::SAFE_GROUPS`) compiles its pipeline in the background, and
+    /// ambient; not exposure: `particles::SAFE_GROUPS`) compiles its pipeline in the background, and
     /// every program of its group is left out until 2 frames after the last such compile is made,
     /// instead of the command processor stopping for it (`exec::GROUP_READY_AT`). Programs that
     /// persist state, cull, feed indirect arguments or have no known origin still block as before.
@@ -1517,6 +1518,14 @@ pub mod tune {
     #[inline]
     pub fn async_cs_groups() -> bool {
         get(195) != 0
+    }
+
+    /// The upscalers get the game's exposure (the TAA's, a 1x1 image written each frame): DLSS
+    /// with its auto exposure off, FSR and XeSS as their exposure input. 0: as before (their own
+    /// auto exposure, XeSS's 1). Live for DLSS; FSR and XeSS make a new context when it changes.
+    #[inline]
+    pub fn upscale_exposure() -> u64 {
+        get(196)
     }
 
     /// `forward_compute` is not 0.

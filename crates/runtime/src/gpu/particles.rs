@@ -42,13 +42,14 @@ static GROUP: RwLock<Option<HashMap<u64, u8>>> = RwLock::new(None);
 /// Skip-safe groups: per-frame visual passes whose outputs are rewritten every frame and read only by
 /// visuals, so a whole group left out for a few frames only dims or holds the picture. A name ending
 /// in `*` matches by prefix. Persistent simulation, culling, indirect arguments, GI, copies and UI are
-/// not here (they block at first use), nor is a program with no known origin.
+/// not here (they block at first use), nor is a program with no known origin. Exposure is not here
+/// either (2026-11-28 review): it adapts from its own last value, so a skipped first dispatch could
+/// leave it wrong for good.
 pub const SAFE_GROUPS: &[(&str, &[&str])] = &[
     ("lighting", &["runtimelightingcomputeprep", "runtimelightingcompute", "pertiledepthrange", "lightresolve"]),
     ("fog", &["fogscatterclear", "fogscatter", "fograymarch", "fogmedia", "fogmediacull", "fogapply", "fogaudit"]),
     ("ao-ssr", &["hbao", "saoblur", "ssractivetiles", "ssrcreaterays", "ssrraymarch", "ssrhelpers"]),
     ("post", &["bloom", "depthoffield", "motionblur*", "fullscreenblur", "distortion", "depthawareupsample", "postprocessing", "preparereactivemask"]),
-    ("exposure", &["exposuredownsample", "exposurehistogram*", "exposure"]),
     ("ambient", &["girender_ambient", "iblfullscreen", "ambientshadows", "sunshadowresolve", "spotshadowcombinebaked"]),
 ];
 
@@ -223,8 +224,9 @@ mod group_tests {
         assert_eq!(group_of("runtimelightingcompute"), Some(0));
         assert_eq!(group_of("FogScatter"), Some(1));
         assert_eq!(group_of("motionblurtiles"), Some(3));
-        assert_eq!(group_of("exposurehistogramsort"), Some(4));
-        assert_eq!(group_of("exposure"), Some(4));
+        assert_eq!(group_of("exposurehistogramsort"), None);
+        assert_eq!(group_of("exposure"), None);
+        assert_eq!(group_of("iblfullscreen"), Some(4));
         // Must-run and unknown directories never skip.
         for d in ["follicle-update", "virtualgeometryspawngroup", "depthmips", "temporalaa", "giprobe_update", "particle-sort-x", "particle-lightmap-update", ""] {
             assert_eq!(group_of(d), None, "{d}");

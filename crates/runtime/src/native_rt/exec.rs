@@ -2394,6 +2394,8 @@ struct XStats {
     /// memory's when they ran.
     huge_groups: u64,
     args_unlike: u64,
+    /// Indirect draws left out for past 2^28 vertices in the executor's memory.
+    huge_draws: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -3303,6 +3305,40 @@ impl Run {
             (a, d, st)
         });
         let targets = ::native::exec::Targets { colors, depth, extent: p.extent, ds_clear };
+        // (An indirect draw's records as the executor's memory holds them: past 2^28 vertices in
+        // all (count times instances over the records its count lets run) it is not the
+        // console's work. In 4-2 a shadow draw (8c3e2137be9ee141) ran the executor's GPU until
+        // its device was lost: left out and said, as such dispatches are.)
+        if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, .. } = p.args {
+            let n = (max as u64).min(4096);
+            let len = ((n * stride as u64).min(1 << 16) as usize) & !3;
+            let mut b = vec![0u8; len];
+            let readable_args = len > 0 && self.ex.mirror.contains(args & !3, len as u64) && self.ex.read(args & !3, &mut b).is_ok();
+            let mut cnt = [0u8; 4];
+            let draws = match count {
+                Some(c) if self.ex.mirror.contains(c & !3, 4) && self.ex.read(c & !3, &mut cnt).is_ok() => (u32::from_le_bytes(cnt) as u64).min(n),
+                _ => n,
+            };
+            if readable_args {
+                let w = |o: usize| b.get(o..o + 4).map_or(0u64, |x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as u64);
+                let (mut total, mut worst) = (0u64, (0u64, 0u64));
+                for k in 0..draws.min((len / (stride.max(4) as usize)) as u64) {
+                    let o = (k * stride as u64) as usize;
+                    let (verts, inst) = (w(o), w(o + 4));
+                    if verts.saturating_mul(inst) > worst.0.saturating_mul(worst.1) {
+                        worst = (verts, inst);
+                    }
+                    total = total.saturating_add(verts.saturating_mul(inst));
+                }
+                if total > 1 << 28 {
+                    self.stats.huge_draws += 1;
+                    if self.stats.huge_draws <= 16 {
+                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
         self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
@@ -3736,7 +3772,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} indirect draws left out past 2^28 vertices, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -3769,6 +3805,7 @@ impl Run {
             s.errors,
             s.huge_groups,
             s.args_unlike,
+            s.huge_draws,
             s.forced,
             s.guest_passes,
             s.lag_max,

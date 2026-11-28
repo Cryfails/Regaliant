@@ -1036,7 +1036,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     }
     // (Kept alive only when a recent session used it; else made through the
     // store and let go when the store lacks it: `precompile_or_warm`.)
-    if !(keep_ok && super::super::pipeuse::recent(hkey)) {
+    if !(keep_ok && super::super::pipeuse::recent_or_id(hkey, || super::super::pipeuse::gfx_id(vs.0, ps.map(|p| p.0), state))) {
         if crate::gpu::pcache::stored_cheap('g', hkey) {
             super::PRECOMPILE_LIVE[5].fetch_add(1, Ordering::Relaxed);
             return Some(false);
@@ -1609,6 +1609,11 @@ fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
 fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     created.set(true);
     let t0 = std::time::Instant::now();
+    // (Its translation-independent id, written with its key when it is used: `pipeuse`.)
+    super::super::pipeuse::register(hkey, || {
+        let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp };
+        super::super::pipeuse::gfx_id(vs.0, ps.map(|p| p.0), &state)
+    });
     let p = graphics_pipeline(key, hkey, vs, ps, push_mode)?;
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).

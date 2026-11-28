@@ -1050,7 +1050,14 @@ pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
     let rank = j.0;
     let mut keep = |kind: char, key: u64, item: Item| {
         if super::pcache::stored_cheap(kind, key) {
-            out.push(Cand { kind, key, rank, last_session: super::pipeuse::recent_session(key), item });
+            // (Recent by its key, or by its translation-independent id: after a translation change
+            // no key of a recent session is this one's.)
+            let id = || match &item {
+                Item::C(tr) => super::pipeuse::compute_id(tr),
+                Item::G(vs, ps, state) => super::pipeuse::gfx_id(vs, ps.as_deref(), state),
+            };
+            let last_session = super::pipeuse::recent_session_or_id(key, id);
+            out.push(Cand { kind, key, rank, last_session, item });
         }
     };
     match j.1 {

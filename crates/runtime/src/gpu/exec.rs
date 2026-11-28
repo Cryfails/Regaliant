@@ -4001,7 +4001,7 @@ pub(crate) fn precompile_live() -> [u64; 6] {
 /// boot, ~2,000 of them used.
 pub(crate) fn precompile_or_warm(tr: &super::shaders::Translated, addr: u64, keep_ok: bool) -> Option<bool> {
     let key = push_key(tr.key, push_fits_tr(tr));
-    if keep_ok && super::pipeuse::recent(key) {
+    if keep_ok && super::pipeuse::recent_or_id(key, || super::pipeuse::compute_id(tr)) {
         PRECOMPILE_LIVE[0].fetch_add(1, Ordering::Relaxed);
         return precompile_translation(tr, addr);
     }
@@ -4143,6 +4143,8 @@ fn compute_pipe_with(tr: &super::shaders::Translated, addr: u64, created: &std::
 fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bool, key: u64, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     created.set(true);
     let t0 = std::time::Instant::now();
+    // (Its translation-independent id, written with its key when it is used: `pipeuse`.)
+    super::pipeuse::register(key, || super::pipeuse::compute_id(tr));
     let pipe = compute_pipeline(&tr.out, push_mode, Some(key))?;
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);

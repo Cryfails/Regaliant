@@ -1010,6 +1010,14 @@ struct FStats {
     snaps_dropped: u64,
     /// `DS_NATIVE_EXEC_DRIFT`: checks made without a sync before them.
     drift_checks: u64,
+    /// Read pages hashed: of the frame allocators (or no owner), static ones walked again for a
+    /// changed sample, other static ones (not known yet or the compared frame); and bytes by
+    /// range base for ranges of 64 pages or more (diagnosis).
+    hashed_framed: u64,
+    hashed_forced: u64,
+    hashed_other: u64,
+    hashed_by: HashMap<(u64, u64), (u64, u64)>,
+
     /// Every frame drawn: flips at which the title waited for the executor (`LAG_FLIPS`), the
     /// time, and the waits that ended at `LAG_WAIT_MAX`.
     lag_waits: u64,
@@ -1662,6 +1670,14 @@ impl Front {
                 let a = p << 12;
                 if whole || readable(a, PAGE) {
                     todo.push(p);
+                    // (Diagnosis: why it is hashed.)
+                    if framed {
+                        self.stats.hashed_framed += 1;
+                    } else if force {
+                        self.stats.hashed_forced += 1;
+                    } else {
+                        self.stats.hashed_other += 1;
+                    }
                 } else {
                     self.stats.unreadable += 1;
                     unreadable += 1;
@@ -1677,6 +1693,11 @@ impl Front {
         }
         let hashes = hash_pages(&todo);
         self.stats.hashed += PAGE * todo.len() as u64;
+        if todo.len() >= 64 {
+            let e = self.stats.hashed_by.entry((base, size)).or_insert((0, 0));
+            e.0 += PAGE * todo.len() as u64;
+            e.1 += 1;
+        }
         for (&p, &h) in todo.iter().zip(&hashes) {
             if self.rule.hashes.get(&p) != Some(&h) {
                 ups.push(p);
@@ -2842,6 +2863,21 @@ impl Front {
         let skipped: Vec<String> = s.skipped.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let other: Vec<String> = s.other.iter().map(|(k, v)| format!("{k:#x} {v}")).collect();
         crate::info!("native exec: the last {} flips' COND_EXECs: {} walked, {} CP effects under one that the executor performs anyway (conditional rendering discards draws and dispatches only)", check_every(), self.conds, self.cond_effects);
+        {
+            let st = &s;
+            let fl = check_every() as f64;
+            let mut by: Vec<((u64, u64), (u64, u64))> = st.hashed_by.iter().map(|(&k, &v)| (k, v)).collect();
+            by.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            let top: Vec<String> = by.iter().take(8).map(|&((b, sz), (n, calls))| format!("{b:#x}+{:.1} MiB: {:.1} MiB a flip in {:.1} walks a flip (allocator {})", sz as f64 / 1048576.0, n as f64 / 1048576.0 / fl, calls as f64 / fl, crate::engine::owner(b))).collect();
+            crate::info!(
+                "native exec: the last {} flips' hashing by kind: {:.1} MiB a flip of frame allocators' pages, {:.1} of static ones walked again for a changed sample, {:.1} of other static ones; the largest ranges: {}",
+                check_every(),
+                (st.hashed_framed * PAGE) as f64 / 1048576.0 / fl,
+                (st.hashed_forced * PAGE) as f64 / 1048576.0 / fl,
+                (st.hashed_other * PAGE) as f64 / 1048576.0 / fl,
+                top.join("; ")
+            );
+        }
         if s.held_records > 0 {
             crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); {} unwritten parts of pages its work writes uploaded before it; waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.held_first, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
         }

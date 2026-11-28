@@ -193,8 +193,17 @@ static PROGRAMS: Mutex<Option<HashMap<u64, Option<Roles>>>> = Mutex::new(None);
 static DISTRUSTED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 
 thread_local! {
-    /// This thread reads guest memory for the graphics queue.
-    static HERE: Cell<bool> = const { Cell::new(false) };
+    /// This thread reads guest memory for the graphics queue (1) or for a
+    /// compute queue (2, `enable_foreign`); 0: neither.
+    static HERE: Cell<u8> = const { Cell::new(0) };
+    /// A compute thread's stage in progress takes forwarded words
+    /// (`stage_begin`: `tune forward_compute`, read once per command).
+    static LATCH: Cell<bool> = const { Cell::new(false) };
+    /// The stage in progress stopped taking them (a refused cover, a join, a
+    /// re-preparation: memory as without forwarding).
+    static SUSPEND: Cell<bool> = const { Cell::new(false) };
+    /// The stage's reads were covered by entries (`uncovered_foreign`).
+    static COVER: Cell<bool> = const { Cell::new(false) };
     /// This thread's copy of the entries: (generation, [(base, bytes,
     /// copied words, old words)], the span [lo, hi) they lie in).
     static LOCAL: RefCell<(u64, Vec<LocalEntry>, (u64, u64))> = const { RefCell::new((0, Vec::new(), (0, 0))) };
@@ -203,7 +212,13 @@ thread_local! {
 /// Diagnostics (traced waits): the forwarding state over [a, a+n) as this
 /// thread sees it.
 pub fn describe(a: u64, n: u64) -> String {
-    let here = HERE.with(|h| h.get());
+    let here = match HERE.with(|h| h.get()) {
+        1 => "gfx",
+        2 if !super::tune::forward_compute_on() => "compute off",
+        2 if SUSPEND.with(|s| s.get()) => "compute suspended",
+        2 => "compute on",
+        _ => "none",
+    };
     let global: Vec<String> = ENTRIES.read().iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64).map(|e| format!("{:#x}+{:#x} batch {}", e.base, 4 * e.words.len(), e.seq)).collect();
     let local = if active() { with_local_span(|v, _| v.iter().filter(|e| e.0 < a + n && a < e.0 + e.1).count()) } else { 0 };
     format!("forwarding here {here}, entries {} (global: {}), this thread's copy {local}", COUNT.load(Ordering::Acquire), if global.is_empty() { "none".to_string() } else { global.join(", ") })
@@ -281,13 +296,83 @@ pub static HELD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// The calling thread records for the graphics queue (its command processor
 /// or one of its parallel workers): its reads may take forwarded words.
 pub fn enable_here() {
-    HERE.with(|h| h.set(true));
+    HERE.with(|h| h.set(1));
+}
+
+/// The calling thread records for a compute queue (its command processor or
+/// one of its parallel workers): its stage reads may take forwarded words
+/// under `uncovered_foreign`'s conditions (`tune forward_compute`).
+pub fn enable_foreign() {
+    HERE.with(|h| h.set(2));
+}
+
+/// Whether this thread records for a compute queue.
+#[inline]
+pub fn foreign_here() -> bool {
+    HERE.with(|h| h.get()) == 2
+}
+
+/// A compute thread's stage begins: the switch is read once for it.
+pub fn stage_begin() {
+    if foreign_here() {
+        LATCH.with(|l| l.set(super::tune::forward_compute_on()));
+        SUSPEND.with(|s| s.set(false));
+        COVER.with(|c| c.set(false));
+    }
+}
+
+/// The stage ends (`StageGuard`): reads on this thread take memory again.
+pub fn stage_end() {
+    if foreign_here() {
+        LATCH.with(|l| l.set(false));
+        SUSPEND.with(|s| s.set(false));
+        COVER.with(|c| c.set(false));
+    }
+}
+
+/// `stage_begin` now and `stage_end` when it drops (every way out of a
+/// dispatch).
+pub struct StageGuard;
+
+impl StageGuard {
+    pub fn begin() -> StageGuard {
+        stage_begin();
+        StageGuard
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        stage_end();
+    }
+}
+
+/// The stage in progress takes no more forwarded words (memory as today).
+pub fn suspend_stage() {
+    if foreign_here() {
+        SUSPEND.with(|s| s.set(true));
+    }
+}
+
+/// Whether the stage's reads were covered by forwarded copies (taken: the
+/// answer is given once).
+pub fn took_cover() -> bool {
+    COVER.with(|c| c.replace(false))
+}
+
+/// `took_cover` without taking it (traces).
+pub fn peek_cover() -> bool {
+    COVER.with(|c| c.get())
 }
 
 /// Whether reads on this thread may take forwarded words now (cheap).
 #[inline]
 pub fn active() -> bool {
-    (COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| !x.entries.is_empty()))) && HERE.with(|h| h.get())
+    (COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| !x.entries.is_empty()))) && match HERE.with(|h| h.get()) {
+        1 => true,
+        2 => LATCH.with(|l| l.get()) && !SUSPEND.with(|s| s.get()),
+        _ => false,
+    }
 }
 
 type LocalEntry = (u64, u64, Arc<[u32]>, Arc<[u32]>, Arc<[Arc<[u32]>]>);
@@ -376,6 +461,11 @@ pub fn word_or(addr: u64, mem: u32) -> u32 {
     if !active() {
         return mem;
     }
+    // (A compute thread has no held view: reads outside the entries' span need not
+    // make its copy of them, made again after every change.)
+    if foreign_here() && (addr < SPAN[0].load(Ordering::Acquire) || SPAN[1].load(Ordering::Acquire) <= addr) {
+        return mem;
+    }
     let hit = with_local_span(|v, (lo, hi)| {
         if addr < lo || hi <= addr {
             return None;
@@ -406,6 +496,9 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
         return;
     }
     let end = addr + 4 * out.len() as u64;
+    if foreign_here() && (end <= SPAN[0].load(Ordering::Acquire) || SPAN[1].load(Ordering::Acquire) <= addr) {
+        return;
+    }
     let mut stale = Vec::new();
     let n = with_local_span(|v, (lo, hi)| {
         if end <= lo || hi <= addr {
@@ -444,7 +537,8 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
 /// words there, so GPU work writing them need not complete first). None:
 /// nothing covered (use `reads` as they are).
 pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
-    if !active() {
+    // (Compute threads use `uncovered_foreign`, which checks the writers.)
+    if !active() || HERE.with(|h| h.get()) != 1 {
         return None;
     }
     // Reads outside every entry need not make this thread's copy. (A span
@@ -492,6 +586,102 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
         STATS[4].fetch_add(covered, Ordering::Relaxed);
         Some(out)
     })
+}
+
+/// What `uncovered_foreign` found.
+#[derive(Debug, PartialEq)]
+pub enum Cover {
+    /// No entry meets the reads (or not a stage's, or not active here).
+    None,
+    /// The reads without the parts forwarded copies cover.
+    Left(Vec<(u64, u64)>),
+    /// An entry meets them that cannot stand in for the wait: the reads are
+    /// waited for from memory, and the stage is prepared again.
+    Refused,
+}
+
+/// Compute-queue threads' counterpart of `uncovered`, for a stage's reads
+/// only (`tune forward_compute`): the pieces entries cover are left out of
+/// the wait when `ok(batch, start, bytes)` proves the entry's batch the latest
+/// writer of the piece (a wait would end with the same words in memory). An
+/// entry not submitted (batch 0) or refused by `ok` refuses the whole read
+/// set. `ok` runs with no lock of ours held (it takes the write logs').
+/// Counted in `FOREIGN`.
+pub fn uncovered_foreign(reads: &[(u64, u64)], stage: bool, ok: impl Fn(u64, u64, u64) -> bool) -> Cover {
+    if !stage || !active() || HERE.with(|h| h.get()) != 2 {
+        return Cover::None;
+    }
+    let (lo, hi) = (SPAN[0].load(Ordering::Acquire), SPAN[1].load(Ordering::Acquire));
+    if !reads.iter().any(|&(a, n)| a < hi && lo < a + n) {
+        return Cover::None;
+    }
+    // (base, batch, clipped start, clipped end) of every overlap.
+    let mut over: Vec<(u64, u64, u64, u64)> = Vec::new();
+    {
+        let g = ENTRIES.read();
+        for &(a, n) in reads {
+            let end = a + n;
+            for e in g.iter().filter(|e| e.base < end && a < e.base + 4 * e.words.len() as u64) {
+                over.push((e.base, e.seq, e.base.max(a), (e.base + 4 * e.words.len() as u64).min(end)));
+            }
+        }
+    }
+    if over.is_empty() {
+        return Cover::None;
+    }
+    if over.iter().any(|&(_, seq, s, e)| seq == 0 || !ok(seq, s, e - s)) {
+        FOREIGN[2].fetch_add(1, Ordering::Relaxed);
+        return Cover::Refused;
+    }
+    let mut out = Vec::with_capacity(reads.len());
+    let mut pieces = 0u64;
+    for &(a, n) in reads {
+        let end = a + n;
+        let mut mine: Vec<(u64, u64)> = over.iter().filter(|o| o.2 < end && a < o.3).map(|o| (o.2.max(a), o.3.min(end))).collect();
+        if mine.is_empty() {
+            out.push((a, n));
+            continue;
+        }
+        mine.sort_unstable();
+        let mut at = a;
+        for &(s, e) in &mine {
+            if s > at {
+                out.push((at, s - at));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+        pieces += mine.len() as u64;
+    }
+    FOREIGN[0].fetch_add(1, Ordering::Relaxed);
+    FOREIGN[1].fetch_add(pieces, Ordering::Relaxed);
+    COVER.with(|c| c.set(true));
+    Cover::Left(out)
+}
+
+/// Compute-queue stage reads: [syncs covered by forwarded copies, pieces
+/// covered, syncs refused (a later writer, an unsubmitted copy or a CP write),
+/// stages prepared again after a covered sync (their words had moved), words
+/// sets that differed after the wait].
+pub static FOREIGN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A covered stage was prepared again after the wait: `fwd` its words as
+/// forwarded, `now` as prepared from memory; `moved`: the entry had changed
+/// between the preparation and the check (else check mode).
+pub fn note_compare(fwd: &[u32], now: &[u32], moved: bool, program: u64) {
+    if moved {
+        FOREIGN[3].fetch_add(1, Ordering::Relaxed);
+    }
+    if fwd != now {
+        FOREIGN[4].fetch_add(1, Ordering::Relaxed);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            let at = fwd.iter().zip(now.iter()).position(|(a, b)| a != b);
+            crate::warn!("gpu: forwarded words of a compute stage (cs {program:#x}) differ from memory after the wait ({} against {} words, first differing word {at:?}, {})", fwd.len(), now.len(), if moved { "the entry moved before the check" } else { "check mode" });
+        }
+    }
 }
 
 /// GPU work or a CP write recorded later in the stream writes [a, a + n):
@@ -1231,8 +1421,14 @@ fn complete_checks(done: u64) {
 /// The status line ("" when nothing was forwarded).
 pub fn status_line() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let f: Vec<u64> = FOREIGN.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let foreign = if f.iter().all(|&x| x == 0) {
+        String::new()
+    } else {
+        format!("    compute-queue reads: {} stage syncs forwarded ({} pieces), {} refused (later writer, unsubmitted or CP write), {} prepared again (words moved), {} check mismatches\n", f[0], f[1], f[2], f[3], f[4])
+    };
     if s[0] == 0 && s[7] == 0 {
-        return String::new();
+        return foreign;
     }
     let names: std::collections::HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
     let mut owners: Vec<(u8, u64, u64)> = (0..256usize).map(|i| (i as u8, BY_OWNER[i][0].load(Ordering::Relaxed), BY_OWNER[i][1].load(Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
@@ -1249,5 +1445,97 @@ pub fn status_line() -> String {
         HELD_STATS[1].load(Ordering::Relaxed),
         HELD_STATS[2].load(Ordering::Relaxed),
         owners.join(", ")
-    )
+    ) + &foreign
+}
+
+#[cfg(test)]
+mod foreign_tests {
+    use super::*;
+
+    /// The entries are global: these tests run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn set_entries(list: &[(u64, usize, u64)]) {
+        let mut g = ENTRIES.write();
+        g.clear();
+        for (i, &(base, words, seq)) in list.iter().enumerate() {
+            let inputs = Inputs { src: 0, stride: 4, src_words: Vec::new(), cb: 0, count: words as u64, modulus: 1 };
+            g.push(Entry { id: i as u64 + 1, base, words: vec![7u32; words].into(), seq, program: 1, hash: 1, from: inputs, old: vec![0u32; words].into(), earlier: Arc::from(Vec::new()), how: "test", queue: "test".into(), write_backs: 0, flip: 0 });
+        }
+        COUNT.store(g.len(), Ordering::Release);
+        note_span(&g);
+        GEN.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn foreign_thread() {
+        enable_foreign();
+        LATCH.with(|l| l.set(true));
+        SUSPEND.with(|s| s.set(false));
+        COVER.with(|c| c.set(false));
+    }
+
+    #[test]
+    fn covers_submitted_pieces() {
+        let _s = SERIAL.lock();
+        set_entries(&[(0x1000, 16, 5), (0x4000, 4, 6)]);
+        foreign_thread();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let r = uncovered_foreign(&[(0x1010, 16), (0x1030, 0x30), (0x9000, 8)], true, |seq, a, n| {
+            seen.borrow_mut().push((seq, a, n));
+            true
+        });
+        assert_eq!(r, Cover::Left(vec![(0x1040, 0x20), (0x9000, 8)]));
+        assert_eq!(*seen.borrow(), vec![(5, 0x1010, 16), (5, 0x1030, 0x10)]);
+        assert!(took_cover());
+        assert!(!took_cover());
+        set_entries(&[]);
+    }
+
+    #[test]
+    fn refuses_unsubmitted_or_not_latest() {
+        let _s = SERIAL.lock();
+        set_entries(&[(0x1000, 16, 0)]);
+        foreign_thread();
+        assert_eq!(uncovered_foreign(&[(0x1000, 16)], true, |_, _, _| true), Cover::Refused);
+        set_entries(&[(0x1000, 16, 5)]);
+        assert_eq!(uncovered_foreign(&[(0x1000, 16)], true, |_, _, _| false), Cover::Refused);
+        assert!(!took_cover());
+        // One refused piece refuses all.
+        set_entries(&[(0x1000, 16, 5), (0x2000, 16, 6)]);
+        assert_eq!(uncovered_foreign(&[(0x1000, 16), (0x2000, 16)], true, |seq, _, _| seq == 5), Cover::Refused);
+        set_entries(&[]);
+    }
+
+    #[test]
+    fn answers_none_when_it_must() {
+        let _s = SERIAL.lock();
+        set_entries(&[(0x1000, 16, 5)]);
+        // Not a stage's reads.
+        foreign_thread();
+        assert_eq!(uncovered_foreign(&[(0x1000, 16)], false, |_, _, _| true), Cover::None);
+        // A read outside the entries.
+        assert_eq!(uncovered_foreign(&[(0x8000, 16)], true, |_, _, _| true), Cover::None);
+        // The switch off for the stage, or the stage suspended.
+        LATCH.with(|l| l.set(false));
+        assert_eq!(uncovered_foreign(&[(0x1000, 16)], true, |_, _, _| true), Cover::None);
+        LATCH.with(|l| l.set(true));
+        suspend_stage();
+        assert_eq!(uncovered_foreign(&[(0x1000, 16)], true, |_, _, _| true), Cover::None);
+        // The graphics queue's thread never takes this path.
+        enable_here();
+        assert_eq!(uncovered_foreign(&[(0x1000, 16)], true, |_, _, _| true), Cover::None);
+        // ... and its `uncovered` is as before (the pieces covered, no writer check).
+        assert_eq!(uncovered(&[(0x1000, 32)]), Some(Vec::new()));
+        HERE.with(|h| h.set(0));
+        set_entries(&[]);
+    }
+
+    #[test]
+    fn compute_threads_keep_uncovered_out() {
+        let _s = SERIAL.lock();
+        set_entries(&[(0x1000, 16, 5)]);
+        foreign_thread();
+        assert_eq!(uncovered(&[(0x1000, 16)]), None);
+        set_entries(&[]);
+    }
 }

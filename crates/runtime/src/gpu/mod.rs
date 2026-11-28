@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 191] = [
+    static ALL: [Tunable; 192] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -224,6 +224,7 @@ pub mod tune {
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_compute_at", env: "DS_ASYNC_COMPUTE_AT", default: 1800, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1452,6 +1453,27 @@ pub mod tune {
     #[inline]
     pub fn async_compute_at() -> u64 {
         get(190)
+    }
+
+    /// The per-view copy kernel's result (`tune forward_copies`) forwarded to the compute queues'
+    /// stage reads too (`forward::uncovered_foreign`), instead of the queue waiting for the whole
+    /// graphics batch that holds the copy: only when that batch is the latest writer of the read,
+    /// is submitted, and no CP write or this queue's own work is pending there (else the wait and a
+    /// preparation from memory, as before); a stage whose forwarded words moved before its check is
+    /// prepared again after the wait. Latched per stage. Here 2026-11-28 (a trace at the catapult:
+    /// per frame gpu-acb0x38 waited 3.2-5.8 ms, 3.9 on average, for a 16-byte V# at 0x100ed7ff50
+    /// that the graphics batch's copy kernel cs 0x1008881200 writes; 180815 of 180830 dispatch read
+    /// waits found the words unchanged). 0: off (as before), 1: on, 2: check (forwarded, then the
+    /// wait too and the words compared: `forward::FOREIGN` counts the mismatches). Live.
+    #[inline]
+    pub fn forward_compute() -> u64 {
+        get(191)
+    }
+
+    /// `forward_compute` is not 0.
+    #[inline]
+    pub fn forward_compute_on() -> bool {
+        get(191) != 0
     }
 
     /// A stretch past a label wait whose check at its label (`Exec::past_current_for`) finds
@@ -2849,6 +2871,8 @@ fn worker(q: &'static Queue, name: &str) {
     if q.id == GFX {
         forward::enable_here();
         prio::set_main();
+    } else {
+        forward::enable_foreign();
     }
     shaders::set_compute_queue(q.id != GFX);
     if q.id != GFX {

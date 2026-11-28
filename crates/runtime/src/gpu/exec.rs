@@ -12181,6 +12181,8 @@ pub struct Exec {
     join_dead: Vec<(u64, u8)>,
     join_out: u64,
     join_fast_done: bool,
+    /// The reads being synced are a compute stage's (`forward::uncovered_foreign`).
+    fwd_stage: bool,
     join_acc: [u64; 11],
     /// `tune join`: resources the next `bind_stage` binds in place of its stage's own
     /// (`bind_only`; `join_fast`: the later command's buffers), and what its partial
@@ -14027,6 +14029,7 @@ impl Exec {
                 join_dead: Vec::new(),
                 join_out: 0,
                 join_fast_done: false,
+                fwd_stage: false,
                 join_acc: [0; 11],
                 bind_items: Vec::new(),
                 join_reads: Vec::new(),
@@ -18148,7 +18151,9 @@ impl Exec {
         } else {
             None
         };
+        self.fwd_stage = why == SYNC_CS_READS;
         let waited = self.sync_for_reads(reads);
+        self.fwd_stage = false;
         let mut tp = self.sync_t;
         if tp != 0 {
             sync_parts_call();
@@ -18185,6 +18190,12 @@ impl Exec {
                         self.batch_shaders.last().copied().unwrap_or(0)
                     );
                 }
+            }
+        } else if live && super::forward::peek_cover() {
+            // (`tune trace_sync`: a read a forwarded copy spared a compute queue the wait for.)
+            if let Some(((a, n), src)) = culprit.filter(|_| super::tune::take_trace_sync()) {
+                const WHY: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
+                crate::info!("gpu[{}]: no wait for {} {a:#x}+{n:#x} written by {src}: a forwarded copy covered it (reading shaders {:#x} {:#x})", self.name, WHY[why.min(5)], self.sync_readers[0], self.sync_readers[1]);
             }
         }
         w
@@ -18238,13 +18249,42 @@ impl Exec {
         let mut tp = std::mem::take(&mut self.sync_t);
         // Words a copy recorded earlier leaves there were read as forwarded
         // (`gpu::forward`): the copy need not complete first.
-        let forwarded = super::forward::uncovered(reads);
+        // (A compute queue's stage reads: only where the copy's batch is the latest writer and
+        // nothing else is pending there, `forward::uncovered_foreign`; a refusal waits, and the
+        // caller prepares the stage again from memory.)
+        let mut refused = false;
+        let forwarded = if super::forward::foreign_here() {
+            let done = done_seq();
+            match super::forward::uncovered_foreign(reads, self.fwd_stage, |seq, a, n| {
+                let r = [(a, n)];
+                !self.overlaps_pending_ro(&r)
+                    && CP_WRITES.latest(&r).is_none()
+                    && match INFLIGHT.latest(&r) {
+                        Some(s) => s == seq,
+                        None => seq <= done,
+                    }
+            }) {
+                super::forward::Cover::Left(v) => Some(v),
+                super::forward::Cover::Refused => {
+                    super::forward::suspend_stage();
+                    refused = true;
+                    None
+                }
+                super::forward::Cover::None => None,
+            }
+        } else {
+            super::forward::uncovered(reads)
+        };
         sync_part(2, &mut tp);
         let reads: &[(u64, u64)] = forwarded.as_deref().unwrap_or(reads);
         if reads.is_empty() {
             return None;
         }
         let mut waited: Option<std::time::Instant> = None;
+        if refused {
+            // (Prepared again by the caller, now from memory.)
+            waited = Some(std::time::Instant::now());
+        }
         let prof = profiling();
         let t0 = prof.then(std::time::Instant::now);
         if prof {
@@ -18356,7 +18396,7 @@ impl Exec {
             lap(0, &mut t);
             self.dirty_reads = dirty;
             self.sync_t = tp;
-            return None;
+            return waited;
         }
         if super::homes::any_stale(reads) {
             // GPU work wrote these parts in video memory: copied back (after
@@ -21324,6 +21364,8 @@ impl Exec {
     fn join_fast(&mut self, r: &mut CsRun, cp: &Cp, groups: [u32; 3], initiator: u32) -> Result<Option<Bound>, String> {
         let (batch, uses, run_groups) = (r.batch, r.uses, r.groups);
         let Some(j) = r.join.as_mut() else { return Ok(None) };
+        // (Joins keep their waits: no forwarded words.)
+        super::forward::suspend_stage();
         if gpu_run_regs(cp) != j.regs || (initiator & (1 << 15) == 0) != j.wave64 {
             return Ok(None);
         }
@@ -21857,6 +21899,8 @@ impl Exec {
         let wave64 = initiator & (1 << 15) == 0;
         // (Its preparations timed as an indirect dispatch's: `DS_STEP_LAPS`.)
         let _indirect_laps = shaders::IndirectLaps::new(indirect.is_some());
+        // (A compute queue's stage takes forwarded copies, `tune forward_compute`, until it ends.)
+        let _forward_stage = super::forward::StageGuard::begin();
         // Prepared ahead by the workers (`gpu::ahead`) when it still holds.
         let [pre, _] = cp.take_ahead();
         // `tune join` 1: a later command of the open batched run without its full
@@ -22084,18 +22128,37 @@ impl Exec {
         }
         lap.mark(0);
         self.sync_readers = [p.addr, 0];
-        if self.sync_for_stage(&p.reads, SYNC_CS_READS) {
+        let mut redo = self.sync_for_stage(&p.reads, SYNC_CS_READS);
+        // A compute queue's stage whose reads forwarded copies covered (no wait): its words are
+        // checked as they are now. Moved since the preparation (the copy's entry was replaced),
+        // or `tune forward_compute` 2 (check): the wait, and the words from memory compared.
+        let mut fwd_words: Option<(Vec<u32>, bool)> = None;
+        if !redo && super::forward::took_cover() {
+            let moved = !shaders::words_unchanged(&p);
+            if moved || super::tune::forward_compute() == 2 {
+                fwd_words = Some((p.words.clone(), moved));
+                super::forward::suspend_stage();
+                self.sync_for_stage(&p.reads, SYNC_CS_READS);
+                redo = true;
+            }
+        }
+        if redo {
             if self.stopped {
                 return Err(STOPPED.into());
             }
             if let Some(c) = self.sync_culprit.take() {
                 explain_wait(&self.name, c, &[&p]);
             }
-            READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            if fwd_words.is_none() {
+                READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            }
             p = match lod_measure {
                 true => shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?,
                 false => shaders::prepare_compute(cp, wave64)?,
             };
+            if let Some((fwd, moved)) = fwd_words {
+                super::forward::note_compare(&fwd, &p.words, moved, p.addr);
+            }
             if lod_rotated {
                 match lod_measure {
                     true => super::lodstats::bound(&p.resources),

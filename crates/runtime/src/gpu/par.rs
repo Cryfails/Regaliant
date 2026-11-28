@@ -529,6 +529,9 @@ impl Pool {
                     // (The compute queues' workers sample as their own kind; their
                     // CPU counts as "par" in `threadcpu`.)
                     super::profile_this_thread(if compute { "cpar" } else { "par" });
+                    if compute {
+                        super::forward::enable_foreign();
+                    }
                     if !compute {
                         super::forward::enable_here();
                     } else if let Some(id) = qname.strip_prefix("gpu-acb").and_then(|h| u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {

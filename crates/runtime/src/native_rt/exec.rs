@@ -335,6 +335,8 @@ fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>
 static SNAP_FORCE_PAGES: AtomicU64 = AtomicU64::new(0);
 static SNAP_FORCE_SAME: AtomicU64 = AtomicU64::new(0);
 static FORCE_LOOKS_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Pages handed so to earlier snapshots not yet taken (`Front::own_writes_to_snap`).
+static FORCE_EARLIER: AtomicU64 = AtomicU64::new(0);
 
 /// Every frame drawn: the largest range a submission's start snapshot takes (the CPU's per-frame
 /// allocations; whole vertex buffers stay the walk's; `DS_NATIVE_EXEC_SUB_SNAP_MAX_KIB`), and
@@ -2331,6 +2333,23 @@ impl Front {
         }
         let Some(k) = self.sub_snap else { return };
         let mut g = SNAPS.lock();
+        // (And to every earlier snapshot not yet taken whose work reads them (`own_spans`): the
+        // marks dropped as the walk meets this write were the only sign of the CPU's writes for
+        // those reads too, the walk running frames ahead of main's command processor. Dropped
+        // only once the submission's own snapshot had looked, every snapshot looked at pages
+        // whose marks stayed again and again: ~6.7 M unchanged pages hashed, the executor ~2.5
+        // flips a second at the title, run -230349, NATIVE-TRIED.md.)
+        for (_, s) in g.range_mut(..k) {
+            if s.done || s.taking || s.own_spans.is_empty() {
+                continue;
+            }
+            for &p in &pages {
+                if s.own_spans.iter().any(|&(a, b)| a <= p && p < b) && s.own_force_seen.insert(p) {
+                    s.own_force.push(p);
+                    FORCE_EARLIER.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         if let Some(s) = g.get_mut(&k) {
             if s.done || s.taking {
                 return;
@@ -4961,7 +4980,7 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             if own_ww() {
-                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed));
+                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
                 crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);

@@ -715,13 +715,17 @@ fn hash_all() -> bool {
 /// Every frame drawn: the walk's change detector is the guest write watch (`ww`) unless
 /// `DS_NATIVE_EXEC_WW=0`: a read range's pages hashed are those written since it last looked and
 /// those never hashed, for spans of `WW_MIN_PAGES` or more (smaller ones hashed whole).
-/// `DS_NATIVE_EXEC_OWN_WW=1` (every frame drawn): the executor's own pages (its work wrote them)
-/// that the CPU wrote since, by the write watch, and not its work in this frame, read from guest
-/// memory again where the walk meets them. Kept as its own until a sync, the zero-fill kernel's
-/// pages (d5c64cacc06f6307) differed from main's where the CPU had written data into them.
+/// Every frame drawn: the executor's own pages (its work wrote them) that the CPU wrote since, by
+/// the write watch, and not its work in this frame, read from guest memory again where the walk
+/// meets them (`DS_NATIVE_EXEC_OWN_WW=0` off). Kept as its own until a sync, the zero-fill
+/// kernel's pages (d5c64cacc06f6307) stayed zeros where the CPU had written the load's data into
+/// them, and the gate's scene came out as screen-wide triangles from ~10 flips after each sync;
+/// with this the load's pictures converge on main's (runs -184638, -185144). Not exact: the OS's
+/// marks stay until main takes them, so a page the CPU wrote before the executor's work did may
+/// be read again too (main's copy of that work's output then).
 fn own_ww() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_OWN_WW").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_OWN_WW").ok().as_deref() != Some("0"))
 }
 
 fn ww_wanted() -> bool {

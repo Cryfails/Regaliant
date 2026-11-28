@@ -2719,6 +2719,17 @@ impl Run {
     fn passes(&self, q: u32, o: &Op) -> bool {
         let Op::Wait { addr, wide, func, reference, mask, epoch, walk } = *o else { return true };
         let ok = |v: u64| compare(func, v & mask, reference & mask);
+        // (Every frame drawn: a label the executor's own work wrote since the sync holds its own
+        // state, and the wait passes as the console's CP passes it, on that value alone. Held
+        // behind the writes to its label queued earlier in the walk, across frames each queue's
+        // wait stood behind writes queued behind another queue's wait (the graphics queue on a
+        // flag of queue 0x28's, 0x28 on one of the graphics queue's, ~25 frames of writes queued
+        // on each), and nothing ran until a sync dropped 80,000-600,000 ops.)
+        if continuous() && self.is_fresh(addr, wide) {
+            if let Some(v) = self.wait_value(addr, wide) {
+                return ok(v);
+            }
+        }
         // (A CP write to its label still queued on another queue and earlier in the walk's
         // order is its producer's signal, given before the title submitted this wait (main
         // had often run it by then, so the walk's value passes too): it passes only after that

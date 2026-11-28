@@ -472,6 +472,9 @@ struct DrawOp {
     /// (`DS_NATIVE_EXEC_TRACE_DEPTH`: the draw's number and its input ranges,
     /// read from the mirror right before it runs, to the run folder.)
     xdump: Option<(u64, Vec<(String, u64, u64)>)>,
+    /// An indirect draw's: the programs (0 the CP) that wrote its records'
+    /// page in the frame before it, in walk order (the draw guard's line).
+    args_writers: Vec<u64>,
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -1945,7 +1948,14 @@ impl Front {
             }
             None => (None, Vec::new(), Vec::new()),
         };
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump };
+        let args_writers: Vec<u64> = match plan.args {
+            ::native::exec::DrawArgs::Indirect { args, .. } => {
+                let p0 = args >> 12;
+                self.rule.log.iter().filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|&(_, _, w)| w).collect()
+            }
+            _ => Vec::new(),
+        };
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -3338,7 +3348,8 @@ impl Run {
                         let mine: Vec<String> = (0..5).map(|k| format!("{:08x}", w(4 * k))).collect();
                         let guest = if readable(args & !3, 20) { unsafe { std::slice::from_raw_parts((args & !3) as *const u32, 5) }.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ") } else { "unreadable".to_string() };
                         let cp = self.writers.get(&(args & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));
-                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances; the first [{}], guest memory now [{guest}], CP writers {cp}): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1, mine.join(" "));
+                        let ws: Vec<String> = d.args_writers.iter().map(|w| format!("{w:016x}")).collect();
+                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances; the first [{}], guest memory now [{guest}], CP writers {cp}, the page's writers in the frame before it [{}]): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1, mine.join(" "), ws.join(" "));
                     }
                     return Ok(());
                 }

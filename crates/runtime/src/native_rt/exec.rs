@@ -276,6 +276,11 @@ const FORCE_AFTER: Duration = Duration::from_secs(2);
 /// later work reading what it never wrote: the culling pass's draw records
 /// came out as garbage, 16 draws left out by the guard).
 const THROTTLE_AFTER: Duration = Duration::from_secs(120);
+/// Every frame drawn: the ops the executor's queues may hold before it takes
+/// no more from the title (whose sends then wait). With ~2.1 M ops queued the
+/// PC ran short of memory (Windows compressing memory at 100-200% CPU, the
+/// system's shadow copies dropped "low on virtual memory").
+const MAX_QUEUED_OPS: usize = 200_000;
 
 /// How long the title waits for the executor before dropping (`THROTTLE_AFTER`
 /// while every frame is drawn).
@@ -2511,6 +2516,8 @@ struct XStats {
     huge_draws: u64,
     /// Holds whose stuck queues were described (`check`).
     stuck_reports: u64,
+    /// Times the executor stopped taking work with its queues full.
+    full_stops: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -3952,7 +3959,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} indirect draws left out past 2^28 vertices, {} indirect commands through the guard pass ({} dispatches and {} draw records zeroed), {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} indirect draws left out past 2^28 vertices, {} indirect commands through the guard pass ({} dispatches and {} draw records zeroed), {} forced waits, {} waits passed on guest memory, {} ops queued at most ({} stops with its queues full), {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -3992,6 +3999,7 @@ impl Run {
             s.forced,
             s.guest_passes,
             s.lag_max,
+            s.full_stops,
             s.busy.as_secs_f64() * 1e3,
             s.idle.as_secs_f64() * 1e3,
             s.blocked.as_secs_f64() * 1e3,
@@ -4038,6 +4046,12 @@ fn run(rx: Receiver<Msg>) {
     let mut check: Option<Box<CheckReq>> = None;
     loop {
         loop {
+            // (Every frame drawn: no more taken while its queues are full; with nothing to
+            // run it still takes one message at a time below, a wait's producer among them.)
+            if continuous() && r.queues.values().map(|q| q.len()).sum::<usize>() >= MAX_QUEUED_OPS {
+                r.stats.full_stops += 1;
+                break;
+            }
             match rx.try_recv() {
                 Ok(Msg::Sub(s)) => r.take(s),
                 Ok(Msg::Frame(v)) => {

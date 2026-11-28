@@ -754,6 +754,22 @@ pub(crate) fn boost(h: isize) {
     BOOSTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Makes the calling thread one a waiting thread can raise (`boost`; the startup preload's
+/// background threads, `preload::background`) and runs it at the lowest priority again (call it
+/// after each pipeline).
+pub(crate) fn boostable_lowest() {
+    if HANDLE.with(|h| h.get()).is_none() {
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION};
+            let h = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId());
+            if !h.is_null() {
+                HANDLE.with(|c| c.set(Some(h as isize)));
+            }
+        }
+    }
+    lower();
+}
+
 /// The lowest priority again (after each job).
 fn lower() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};

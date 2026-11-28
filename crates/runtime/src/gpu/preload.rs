@@ -301,9 +301,9 @@ fn background(c: Vec<Cand>) {
         let name = format!("gpu-prep-preload-bg{n}");
         let r = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20).spawn(move || {
             crate::log::set_thread_name(&name);
-            unsafe {
-                windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST);
-            }
+            // (Lowest priority, raised while a command processor waits for a pipeline it makes:
+            // `exec::PipeFlight`, `precompile::boost`.)
+            super::precompile::boostable_lowest();
             // (Not before the title has drawn its first frame.)
             while super::FRAMES.load(Relaxed) == 0 && !super::vk::window::CLOSED.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -313,6 +313,9 @@ fn background(c: Vec<Cand>) {
             let why = loop {
                 if super::vk::window::CLOSED.load(Relaxed) {
                     break "the window closed";
+                }
+                if super::shutting_down() {
+                    break "shutdown";
                 }
                 if super::exec::DEVICE_LOST.load(Relaxed) {
                     break "the device was lost";
@@ -347,7 +350,8 @@ fn background(c: Vec<Cand>) {
                         }
                     }
                 }
-                // (Yields to the title between pipelines.)
+                // (Back to the lowest after a boost; yields to the title between pipelines.)
+                super::precompile::boostable_lowest();
                 std::thread::yield_now();
             };
             totals_t[0].fetch_add(made, Relaxed);

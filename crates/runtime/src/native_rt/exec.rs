@@ -41,6 +41,14 @@ fn images_on() -> bool {
 /// the checked frame, between a held sync and its check: every sync resets
 /// its state, so the frames between were work only (with draws it rendered
 /// the whole scene beside main on one GPU and fell behind).
+/// Every frame drawn: main's textures shared with the executor (main's image memory exported, the
+/// executor's images of textures made over it: no copies of them, no fills;
+/// `DS_NATIVE_SHARE_TEXTURES=0` off). Main's allocator reads it (`gpu::slab::exporting`).
+pub fn shares_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && continuous() && std::env::var("DS_NATIVE_SHARE_TEXTURES").ok().as_deref() != Some("0"))
+}
+
 pub(crate) fn continuous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTINUOUS").ok().as_deref() == Some("1"))
@@ -803,6 +811,8 @@ static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Every frame drawn: the executor's image memory and its mirror's bound pages in bytes, set at
 /// its flips for the memory thread's report.
 static EXEC_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The executor's images over main's memory (`exec::shares_textures`), bytes.
+static EXEC_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXEC_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// This process's committed (private) and resident memory in MiB.
@@ -826,8 +836,9 @@ fn memory_line(phys: u64, commit: u64) -> String {
     let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
     let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB, its mirror's pages {} MiB, snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory), its mirror's pages {} MiB, snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
+        EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
         snaps >> 20,
         QUEUED_BYTES.load(Ordering::Relaxed) >> 20
@@ -4603,6 +4614,7 @@ impl Run {
                         }
                     }
                     EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
+                    EXEC_SHARED_BYTES.store(self.ex.images.shared_bytes, Ordering::Relaxed);
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                 }
                 if continuous() && (self.flips % 600 == 0 || self.last_rep.as_ref().is_some_and(|r| r.at.elapsed() >= Duration::from_secs(10))) {
@@ -4899,6 +4911,10 @@ impl Run {
                 }
             };
             let img = &self.img.images[&k].n;
+            // (Over main's memory: main's own clear writes it.)
+            if img.shared {
+                continue;
+            }
             if crate::gpu::images::is_depth(k.format) {
                 if v == u32::MAX {
                     continue;
@@ -4979,6 +4995,10 @@ impl Run {
                 continue;
             }
             let img = &self.img.images[&k].n;
+            // (Over main's memory: main's own fill writes it.)
+            if img.shared {
+                continue;
+            }
             if crate::gpu::images::is_depth(k.format) {
                 self.ex.clear_image(img, Some((0.0, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
             } else {

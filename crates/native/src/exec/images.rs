@@ -38,6 +38,9 @@ pub struct NImage {
     /// Memory of its own (images of `DEDICATED_MIN` or more), freed with it; else null (a
     /// block's, freed with the blocks at a sync's release).
     pub mem: vk::DeviceMemory,
+    /// Made over memory another device exported (`make_image_over`): its texels are that
+    /// device's, never written here, its memory not this image's to free.
+    pub shared: bool,
 }
 
 /// Images of this size or more get memory of their own, so that an image the executor no
@@ -49,6 +52,12 @@ const DEDICATED_MIN: u64 = 1 << 20;
 #[derive(Default)]
 pub struct ImageArena {
     blocks: Vec<(u32, vk::DeviceMemory, u64)>,
+    /// Memory another device on this GPU exported, imported once each (by the exporter's id), and
+    /// the images made over it now and their bytes (`make_image_over`).
+    imports: std::collections::HashMap<u64, vk::DeviceMemory>,
+    pub imported_bytes: u64,
+    pub shared: u64,
+    pub shared_bytes: u64,
     /// Images given memory of their own, and those retired (`retire_image`) and their bytes.
     pub dedicated: u64,
     pub retired: u64,
@@ -177,13 +186,96 @@ impl Exec {
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
         self.need_full();
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false })
+    }
+
+    /// Memory another device on this GPU exported (`handle`, a Windows handle the caller closes),
+    /// `size` bytes of memory type `ty` (the same physical device's types), imported once for `id`.
+    pub fn import_memory(&mut self, id: u64, handle: isize, size: u64, ty: u32) -> Result<vk::DeviceMemory, String> {
+        if let Some(&m) = self.images.imports.get(&id) {
+            return Ok(m);
+        }
+        let mut import = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32).handle(handle as vk::HANDLE);
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut import);
+        let m = vkr(unsafe { self.gpu.device.allocate_memory(&ai, None) }, "importing image memory")?;
+        self.images.imports.insert(id, m);
+        self.images.imported_bytes += size;
+        Ok(m)
+    }
+
+    /// The memory imported for `id`, if any.
+    pub fn imported(&self, id: u64) -> Option<vk::DeviceMemory> {
+        self.images.imports.get(&id).copied()
+    }
+
+    /// Imports given back (their exporter freed them; no image over them is left), and how many.
+    pub fn release_imports(&mut self, ids: &[u64]) -> u64 {
+        let mut n = 0;
+        for id in ids {
+            if let Some(m) = self.images.imports.remove(id) {
+                unsafe { self.gpu.device.free_memory(m, None) };
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The ids of the imports held now.
+    pub fn import_ids(&self) -> Vec<u64> {
+        self.images.imports.keys().copied().collect()
+    }
+
+    /// An image of `d` over imported memory `memory` at `offset` (`size` bytes there), made as
+    /// its exporter made it (`flags`, `usage`, `families`: concurrent between those queue
+    /// families when two or more): it holds the exporter's texels, in GENERAL layout as the
+    /// exporter keeps its images. No layout change is recorded (one from UNDEFINED may lose
+    /// them), and the executor never writes it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_image_over(&mut self, d: &ImageDesc, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags, families: &[u32], memory: vk::DeviceMemory, offset: u64, size: u64) -> Result<NImage, String> {
+        let (ty, extent, layers) = if d.ty3d {
+            (vk::ImageType::TYPE_3D, vk::Extent3D { width: d.width, height: d.height, depth: d.layers.max(1) }, 1)
+        } else {
+            (vk::ImageType::TYPE_2D, vk::Extent3D { width: d.width, height: d.height, depth: 1 }, d.layers.max(1))
+        };
+        let mut ext_ci = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        let ci = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(ty)
+            .format(d.format)
+            .extent(extent)
+            .mip_levels(d.levels.max(1))
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let ci = if families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families) } else { ci };
+        let ci = ci.push_next(&mut ext_ci);
+        let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "an image over imported memory")?;
+        let req = unsafe { self.gpu.device.get_image_memory_requirements(image) };
+        if req.size > size || offset % req.alignment.max(1) != 0 {
+            unsafe { self.gpu.device.destroy_image(image, None) };
+            return Err(format!("an image over imported memory needs {} bytes aligned to {}, the exporter's has {size} at {offset:#x}", req.size, req.alignment));
+        }
+        if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, offset) }, "bind an image over imported memory") {
+            unsafe { self.gpu.device.destroy_image(image, None) };
+            return Err(e);
+        }
+        self.images.shared += 1;
+        self.images.shared_bytes += req.size;
+        let aspect = if is_depth(d.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true })
     }
 
     /// An image and views of it no longer used: destroyed (its own memory freed) once the GPU has
     /// passed the work recorded so far (`flush`, `reclaim`).
     pub fn retire_image(&mut self, img: NImage, views: Vec<vk::ImageView>) {
-        self.images.bytes = self.images.bytes.saturating_sub(img.bytes);
+        if img.shared {
+            self.images.shared = self.images.shared.saturating_sub(1);
+            self.images.shared_bytes = self.images.shared_bytes.saturating_sub(img.bytes);
+        } else {
+            self.images.bytes = self.images.bytes.saturating_sub(img.bytes);
+        }
         self.images.retired += 1;
         self.images.retired_bytes += img.bytes;
         self.retire_pending.push((img, views));

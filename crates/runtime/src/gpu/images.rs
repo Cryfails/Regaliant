@@ -3583,28 +3583,7 @@ impl Images {
 
     fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
         let c = ctx();
-        let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, key.format) };
-        let f = props.optimal_tiling_features;
-        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-            usage |= vk::ImageUsageFlags::SAMPLED;
-        }
-        if !is_depth(key.format) {
-            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, storage_format(key.format)) };
-            if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-                usage |= vk::ImageUsageFlags::STORAGE;
-            }
-        }
-        if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        if f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        }
-        let mut flags = if is_depth(key.format) { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
-        if key.cube && key.layers % 6 == 0 {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
+        let (flags, usage) = create_params(&key);
         let (ty, extent, layers) = if key.ty3d {
             (vk::ImageType::TYPE_3D, vk::Extent3D { width: key.width, height: key.height, depth: key.layers }, 1)
         } else {
@@ -3626,6 +3605,11 @@ impl Images {
         // layout as the main queue's do).
         let fams = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
         let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
+        // (The native line's executor shares main's textures, `slab::exporting`: images made so
+        // that its device can make the same image over their memory, where the driver allows.)
+        let shareable = super::slab::exporting() && external_ok(&key, flags, usage);
+        let mut ext_ci = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        let ci = if shareable { ci.push_next(&mut ext_ci) } else { ci };
         // (Inside the refusal window after a failed allocation, `vk::gate_refuses`, an image whose
         // smallest possible size (half a byte a texel, one level) would be refused is not made:
         // while memory was out every draw sampling a texture not made yet tried again.)
@@ -3649,7 +3633,7 @@ impl Images {
             // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
             // its VkImage behind, and while memory was out every draw sampling a texture not made
             // yet failed again.)
-            let mem = match super::slab::alloc(req, requires, prefers, system_first) {
+            let mem = match super::slab::alloc(req, requires, prefers, system_first, shareable) {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
@@ -6629,6 +6613,10 @@ impl Images {
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
         let img = self.map.remove(key)?;
+        // (The native line's executor: images over its memory there checked again, `share_source`.)
+        if super::slab::exporting() {
+            note_content_change(key.base);
+        }
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -7206,6 +7194,28 @@ impl Images {
     /// marked used (not evicted meanwhile): for a reader that copies it with this cache's lock
     /// released (the native line's fills of new images between its holds, which must not hold
     /// the cache and main's queue through the copy's wait).
+    /// Main's image of exactly `key` for the native line's executor to make over main's memory
+    /// (`slab::exporting`): why not unless it came from guest memory (not one the GPU writes,
+    /// which the executor draws its own of) and its memory is exported.
+    pub fn share_source(&mut self, key: &ImageKey) -> Result<ShareSource, &'static str> {
+        if !super::slab::exporting() {
+            return Err("main exports none");
+        }
+        let img = self.map.get(key).ok_or("main has no image of that key")?;
+        if img.gpu_written || self.gpu_bases.contains(&key.base) {
+            return Err("main's GPU writes it");
+        }
+        let (memory, block_size, mem_type) = super::slab::block_of(&img.mem).ok_or("its memory is not exported")?;
+        let c = ctx();
+        let (flags, usage) = create_params(key);
+        if !external_ok(key, flags, usage) {
+            return Err("its kind cannot be exported");
+        }
+        let families = if c.compute.is_some() { vec![c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)] } else { Vec::new() };
+        img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(ShareSource { memory, block_size, mem_type, offset: img.mem.offset, size: img.bytes, flags, usage, families, content_seq: img.content_seq })
+    }
+
     pub fn level_source(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<LevelSource, String> {
         let k = self.resolve_for_read(key, level, layer, count)?;
         let content_seq = self.map[&k].content_seq;
@@ -8138,6 +8148,104 @@ pub fn content_changes_on() {
 pub fn take_content_changes() -> (Vec<u64>, bool) {
     let mut g = CHANGES.lock();
     (std::mem::take(&mut g.0), std::mem::replace(&mut g.1, false))
+}
+
+/// A change at `base` logged for the native executor (`take_content_changes`).
+fn note_content_change(base: u64) {
+    if CHANGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut g = CHANGES.lock();
+        if g.0.len() < 1 << 16 {
+            g.0.push(base);
+        } else {
+            g.1 = true;
+        }
+    }
+}
+
+/// What the native line's executor needs to make main's image of a texture over main's memory
+/// (`Images::share_source`).
+#[derive(Clone, Debug)]
+pub struct ShareSource {
+    /// Main's allocation the image is in (exported), its size and memory type, and the image's
+    /// offset there and size.
+    pub memory: vk::DeviceMemory,
+    pub block_size: u64,
+    pub mem_type: u32,
+    pub offset: u64,
+    pub size: u64,
+    /// As main made the image.
+    pub flags: vk::ImageCreateFlags,
+    pub usage: vk::ImageUsageFlags,
+    pub families: Vec<u32>,
+    pub content_seq: u64,
+}
+
+/// Whether an image of `key` made with `flags` and `usage` can be exported to another device on
+/// this GPU (a Windows handle, not only as an allocation of its own): the driver's answer, kept by
+/// kind.
+fn external_ok(key: &ImageKey, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> bool {
+    static OK: parking_lot::Mutex<Option<HashMap<(i32, bool, u32, u32), bool>>> = parking_lot::Mutex::new(None);
+    let k = (key.format.as_raw(), key.ty3d, usage.as_raw(), flags.as_raw());
+    if let Some(&v) = OK.lock().as_ref().and_then(|m| m.get(&k)) {
+        return v;
+    }
+    let c = ctx();
+    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(key.format)
+        .ty(if key.ty3d { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .flags(flags)
+        .push_next(&mut ext_info);
+    let mut ext_props = vk::ExternalImageFormatProperties::default();
+    let ok = {
+        let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+        unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut props) }.is_ok()
+    };
+    let f = ext_props.external_memory_properties.external_memory_features;
+    let v = ok && f.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE | vk::ExternalMemoryFeatureFlags::IMPORTABLE) && !f.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
+    OK.lock().get_or_insert_with(HashMap::default).insert(k, v);
+    v
+}
+
+/// A Windows handle of exported image memory `memory` (`slab::exporting`) for the native line's
+/// executor's device to import (the caller closes it).
+pub fn export_handle(memory: vk::DeviceMemory) -> Result<isize, String> {
+    static EXT: std::sync::OnceLock<ash::khr::external_memory_win32::Device> = std::sync::OnceLock::new();
+    let c = ctx();
+    let ext = EXT.get_or_init(|| ash::khr::external_memory_win32::Device::new(&c.instance, &c.device));
+    let info = vk::MemoryGetWin32HandleInfoKHR::default().memory(memory).handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+    unsafe { ext.get_memory_win32_handle(&info) }.map(|h| h as isize).map_err(|e| format!("exporting image memory: {e}"))
+}
+
+/// The flags and usage main makes an image of `key` with (`Images::create_inner`; the native
+/// line's executor makes its image over main's memory the same, `share_source`).
+pub fn create_params(key: &ImageKey) -> (vk::ImageCreateFlags, vk::ImageUsageFlags) {
+    let c = ctx();
+    let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, key.format) };
+    let f = props.optimal_tiling_features;
+    let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+    if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if !is_depth(key.format) {
+        let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, storage_format(key.format)) };
+        if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+    }
+    if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+        usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    let mut flags = if is_depth(key.format) { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
+    if key.cube && key.layers % 6 == 0 {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    (flags, usage)
 }
 
 /// `next_content_seq` for an image at `base`, its change logged for the native executor.

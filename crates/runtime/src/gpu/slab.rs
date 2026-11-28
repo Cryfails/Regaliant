@@ -12,7 +12,6 @@
 //! GB), video memory that eviction exists to give back. Smaller cards without a limit keep an
 //! allocation per image, as before.
 
-use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::{Condvar, Mutex};
@@ -26,6 +25,10 @@ pub struct Mem {
     size: u64,
     /// Its slab's index, or OWN.
     slab: u32,
+    /// Its memory type, and whether its memory is exported to the native line's executor's
+    /// device (`exporting`).
+    ty: u32,
+    export: bool,
 }
 
 const OWN: u32 = u32::MAX;
@@ -154,62 +157,100 @@ fn slab_size() -> u64 {
     *SIZE.get_or_init(|| (card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1))
 }
 
-fn allocate(ty: u32, size: u64) -> Result<vk::DeviceMemory, vk::Result> {
+/// The native line's every-frame executor shares main's textures (`native_rt::exec::
+/// shares_textures`, VK_KHR_external_memory_win32 on the device): image memory is allocated
+/// exportable (the slabs, and allocations of their own for images made for it), and images that
+/// can be are made for it (`images::external_ok`); the others keep memory of their own,
+/// unexported. Off: as before.
+pub fn exporting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::native_rt::exec::shares_textures() && super::vk::EXT_MEM_WIN32.load(Relaxed))
+}
+
+/// Exported memory main freed since the last take (`take_freed`: the executor gives its imports
+/// of it back).
+static FREED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Exported memory freed since the last call (raw handles of main's allocations).
+pub fn take_freed() -> Vec<u64> {
+    std::mem::take(&mut *FREED.lock())
+}
+
+/// An exported image memory's allocation: its memory, size and memory type (None for memory not
+/// exported, `exporting`).
+pub fn block_of(m: &Mem) -> Option<(vk::DeviceMemory, u64, u32)> {
+    if !m.export {
+        return None;
+    }
+    if m.slab == OWN || m.slab == SYS {
+        return Some((m.memory, m.size, m.ty));
+    }
+    let g = STATE.lock();
+    g.slabs.get(m.slab as usize)?.as_ref().map(|s| (s.memory, s.size, s.ty))
+}
+
+fn allocate(ty: u32, size: u64, export: bool) -> Result<vk::DeviceMemory, vk::Result> {
     // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
-    // (And past this process's budget, `Ctx::past_budget`: the images then go to system memory
-    // rather than overcommitting the card; issue #27.)
-    if ctx().refuse_alloc(ty, size) || ctx().past_budget(ty, size) {
+    if ctx().refuse_alloc(ty, size) {
         return Err(super::vk::SIM_OOM);
     }
+    let mut ex = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
     let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+    let ai = if export { ai.push_next(&mut ex) } else { ai };
     let t0 = std::time::Instant::now();
     let r = unsafe { ctx().device.allocate_memory(&ai, None) };
-    match r {
-        Ok(m) => super::vk::track_mem(m, Some("image slabs"), std::panic::Location::caller(), size, ctx().is_local(ty)),
-        Err(_) => ctx().note_alloc_fail(ty, size),
+    if r.is_err() {
+        ctx().note_alloc_fail(ty, size);
     }
     super::vk::note_alloc("an image slab", size, t0);
     r
 }
 
-/// Memory of its own, as images had before slabs; system memory when video memory fails
-/// (`system`).
-fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
+/// Memory of its own, as images had before slabs (`export`: exported, `exporting`); system memory
+/// when video memory fails (`system`).
+fn own(req: vk::MemoryRequirements, export: bool) -> Result<Mem, String> {
     let t0 = std::time::Instant::now();
-    // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
-    if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-        if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
-            return system(req).ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
-        }
-    }
-    let memory = match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+    let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+    let r = match ty {
+        Some(ty) if export => allocate(ty, req.size, true).map_err(|e| {
+            ctx().note_alloc_fail(ty, req.size);
+            format!("vkAllocateMemory({}): {e}", req.size)
+        }),
+        _ => ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+    };
+    let memory = match r {
         Ok(m) => m,
-        Err(e) => return system(req).ok_or(e),
+        Err(e) => return system(req, export).ok_or(e),
     };
     STATS[9].fetch_add(1, Relaxed);
     STATS[10].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     STATS[2].fetch_add(1, Relaxed);
     STATS[3].fetch_add(req.size, Relaxed);
-    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN })
+    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty: ty.unwrap_or(0), export: export && ty.is_some() })
 }
 
 /// An image's memory in system memory, video memory being full (`vk::SYSTEM_STATS`): slower for
 /// the GPU to read and write, where an image not made leaves its draws out or wrong.
-fn system(req: vk::MemoryRequirements) -> Option<Mem> {
-    let (memory, ty) = ctx().system_alloc(req.memory_type_bits, req.size, false)?;
+fn system(req: vk::MemoryRequirements, export: bool) -> Option<Mem> {
+    let (memory, ty) = ctx().system_alloc_ex(req.memory_type_bits, req.size, false, export)?;
     if super::vk::SYSTEM_STATS[1].fetch_add(1, Relaxed) == 0 {
         crate::warn!("images: video memory full or under pressure: images go to system memory (memory type {ty}, the image's type bits {:#x}) while it lasts, slower to draw from than video memory", req.memory_type_bits);
     }
     let now = super::vk::SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size;
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
-    Some(Mem { memory, offset: 0, size: req.size, slab: SYS })
+    Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty, export })
 }
 
 /// Memory for an image with requirements `req` (bound at `offset` of `memory`); with
 /// `system_first` system memory before video memory (`system`: a texture while video memory is
-/// under pressure).
-pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool, system_first: bool) -> Result<Mem, String> {
+/// under pressure). `shareable`: the image was made for export (`exporting`): only such images go
+/// into the slabs then, which are exported.
+pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool, system_first: bool, shareable: bool) -> Result<Mem, String> {
+    let export = exporting() && shareable && !requires_own;
+    if exporting() && !shareable {
+        return own(req, false);
+    }
     if requires_own {
         DEDICATED[0].fetch_add(1, Relaxed);
     }
@@ -219,23 +260,23 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     // (With slabs, a slab's free room costs no new memory: taken before system memory, below.)
     let slabbed = on() && !requires_own && req.size <= slab_size() / 8;
     if system_first && !slabbed {
-        if let Some(m) = system(req) {
+        if let Some(m) = system(req, export) {
             return Ok(m);
         }
     }
     if !on() || requires_own {
-        return own(req);
+        return own(req, export);
     }
     let size = slab_size();
     if req.size > size / 8 {
-        return own(req);
+        return own(req, export);
     }
-    let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return own(req) };
+    let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return own(req, export) };
     let align = req.alignment.max(1);
     let mut g = STATE.lock();
     if g.failing() {
         drop(g);
-        return own(req);
+        return own(req, export);
     }
     // In the first slab with room (first fit).
     let found = g.slabs.iter_mut().enumerate().find_map(|(i, s)| {
@@ -244,12 +285,12 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     });
     if let Some((i, memory, at)) = found {
         drop(g);
-        return Ok(placed(i, memory, at, req.size));
+        return Ok(placed(i, memory, at, req.size, ty));
     }
     // (A texture under pressure: system memory before a new slab.)
     if system_first {
         drop(g);
-        if let Some(m) = system(req) {
+        if let Some(m) = system(req, export) {
             return Ok(m);
         }
         g = STATE.lock();
@@ -260,7 +301,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
         None => {
             drop(g);
             let t0 = std::time::Instant::now();
-            let r = allocate(ty, size);
+            let r = allocate(ty, size, exporting());
             let ns = t0.elapsed().as_nanos() as u64;
             STATS[5].fetch_add(1, Relaxed);
             STATS[6].fetch_add(ns, Relaxed);
@@ -276,7 +317,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
                     }
                     g.failed = clock_ms();
                     drop(g);
-                    return own(req);
+                    return own(req, export);
                 }
             }
         }
@@ -296,13 +337,13 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     };
     want_spare(&mut g, ty);
     drop(g);
-    Ok(placed(i, memory, at, req.size))
+    Ok(placed(i, memory, at, req.size, ty))
 }
 
-fn placed(i: usize, memory: vk::DeviceMemory, at: u64, size: u64) -> Mem {
+fn placed(i: usize, memory: vk::DeviceMemory, at: u64, size: u64, ty: u32) -> Mem {
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(size, Relaxed);
-    Mem { memory, offset: at, size, slab: i as u32 }
+    Mem { memory, offset: at, size, slab: i as u32, ty, export: exporting() }
 }
 
 /// Asks the helper for a spare slab of memory type `ty` (none yet).
@@ -330,7 +371,7 @@ fn helper() {
         }
         drop(g);
         let t0 = std::time::Instant::now();
-        let r = allocate(ty, slab_size());
+        let r = allocate(ty, slab_size(), exporting());
         STATS[7].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         g = STATE.lock();
         match r {
@@ -347,15 +388,21 @@ fn helper() {
 /// Frees an image's memory (its batches are done).
 pub fn free(m: Mem) {
     if m.slab == SYS {
-        unsafe { ctx().device.free_tracked(m.memory, None) };
+        unsafe { ctx().device.free_memory(m.memory, None) };
         super::vk::SYSTEM_STATS[0].fetch_sub(m.size, Relaxed);
         super::vk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
+        if m.export {
+            FREED.lock().push(ash::vk::Handle::as_raw(m.memory));
+        }
         return;
     }
     if m.slab == OWN {
-        unsafe { ctx().device.free_tracked(m.memory, None) };
+        unsafe { ctx().device.free_memory(m.memory, None) };
         STATS[2].fetch_sub(1, Relaxed);
         STATS[3].fetch_sub(m.size, Relaxed);
+        if m.export {
+            FREED.lock().push(ash::vk::Handle::as_raw(m.memory));
+        }
         return;
     }
     STATS[0].fetch_sub(1, Relaxed);
@@ -373,8 +420,11 @@ pub fn free(m: Mem) {
         return;
     }
     drop(g);
-    unsafe { ctx().device.free_tracked(s.memory, None) };
+    unsafe { ctx().device.free_memory(s.memory, None) };
     STATS[8].fetch_add(1, Relaxed);
+    if exporting() {
+        FREED.lock().push(ash::vk::Handle::as_raw(s.memory));
+    }
 }
 
 /// Video memory images hold now, bytes: their slabs (used or not, spares too) and their

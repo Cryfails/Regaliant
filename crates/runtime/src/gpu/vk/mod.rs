@@ -1954,6 +1954,11 @@ impl Ctx {
     /// mirror, which has none on NVIDIA, kept images from it so for 250 ms at each failure). The
     /// caller counts what it placed (`SYSTEM_STATS`).
     pub fn system_alloc(&self, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
+        self.system_alloc_ex(bits, size, addressed, false)
+    }
+
+    /// `system_alloc`, with `export`: exported to the native line's executor (`slab::exporting`).
+    pub fn system_alloc_ex(&self, bits: u32, size: u64, addressed: bool, export: bool) -> Option<(vk::DeviceMemory, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         let ty = self.system_type(bits)?;
         if system_refusing(size) {
@@ -1980,8 +1985,10 @@ impl Ctx {
             return None;
         }
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut ex = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         let ai = if addressed && self.device_addresses { ai.push_next(&mut fl) } else { ai };
+        let ai = if export { ai.push_next(&mut ex) } else { ai };
         let t0 = std::time::Instant::now();
         let r = unsafe { self.device.allocate_memory(&ai, None) };
         note_alloc("system memory for want of video memory", size, t0);

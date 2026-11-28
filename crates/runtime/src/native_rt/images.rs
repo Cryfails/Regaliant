@@ -71,6 +71,16 @@ pub struct IStats {
     pub evicted: u64,
     /// Views made null descriptors for a T# of no known format (`make_view`).
     pub null_tsharps: u64,
+    /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
+    /// those that could not be, those given up for a write of the executor's (`writable`) and
+    /// for main's image of them gone or moved, and imports given back.
+    pub shared: u64,
+    pub not_shared: u64,
+    pub promoted: u64,
+    pub share_failed: u64,
+    pub unshared: u64,
+    pub share_dropped: u64,
+    pub imports_released: u64,
     pub evicted_bytes: u64,
 }
 
@@ -135,6 +145,15 @@ pub struct Reg {
     local: HashMap<([u32; 8], View), u32>,
     local_next: [u32; 2],
     view_users: HashMap<ImageKey, Vec<(u32, bool, Vec<vk::ImageView>)>>,
+    /// Every frame drawn, `exec::shares_textures`: the images made over main's memory (main's
+    /// allocation, the image's offset there), the keys the executor writes (made its own), and
+    /// imports main freed, given back a few flips later (images over them may be in flight).
+    shared: HashMap<ImageKey, (u64, u64)>,
+    no_share: HashSet<ImageKey>,
+    import_release: Vec<(u64, u64)>,
+    /// Images of the executor's own made when main had no image of theirs to share yet (or one
+    /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
+    share_later: std::collections::VecDeque<(ImageKey, u32)>,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -426,6 +445,7 @@ impl Reg {
     /// as main's `depth_copies` does (images here do not share memory).
     pub fn feed_depth(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<(), String> {
         let k = self.resolved(key);
+        let k = if self.shared.contains_key(&k) { self.writable(ex, &k)? } else { k };
         let (feed, texel) = match k.format {
             vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (vk::Format::R32_SFLOAT, 4),
             vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => (vk::Format::R16_UNORM, 2),
@@ -508,7 +528,20 @@ impl Reg {
         let cube = key.cube || (!key.ty3d && key.width == key.height && layers >= 6);
         let grown = ImageKey { layers, levels, cube, ..*key };
         let d = ImageDesc { format: grown.format, width: grown.width, height: grown.height, layers, levels, ty3d: grown.ty3d, cube };
-        let n = ex.make_image(&d)?;
+        // (Every frame drawn, `exec::shares_textures`: a texture main uploaded is an image over
+        // main's memory of it: no copy, no fill. One the executor writes gets its own first,
+        // `writable`.)
+        let shared_from = if super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
+        let (n, share_at) = match shared_from {
+            Some(Ok((n, at))) => (n, Some(at)),
+            Some(Err(later)) => {
+                if later {
+                    self.share_later.push_back((grown, 0));
+                }
+                (ex.make_image(&d)?, None)
+            }
+            None => (ex.make_image(&d)?, None),
+        };
         self.stats.images += 1;
         let base = key.base;
         let others = self.at_base.get(&base).cloned().unwrap_or_default();
@@ -541,6 +574,14 @@ impl Reg {
         }
         self.images.insert(grown, Img { n, synced: false });
         self.at_base.entry(base).or_default().push(grown);
+        if let Some(at) = share_at {
+            self.shared.insert(grown, at);
+            self.stats.shared += 1;
+            if self.stats.shared <= 4 {
+                crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels) made over main's memory of it (shared, no fill)", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels);
+            }
+            return Ok(grown);
+        }
         if first_fills() && self.sync_one(ex, &grown).is_ok() {
             self.stats.first_syncs += 1;
         } else if super::exec::continuous() {
@@ -550,6 +591,178 @@ impl Reg {
             self.fill_now(ex, &grown);
         }
         Ok(grown)
+    }
+
+    /// An image of `key` (`d`) over main's memory of it (`Images::share_source`), main's
+    /// allocation imported once: None when main has no such texture to share (the caller makes
+    /// one of the executor's own then).
+    /// (`quiet`: a try again, `promote`, not counted. Err(true): main may have one to share later.)
+    fn share(&mut self, ex: &mut Exec, key: &ImageKey, d: &ImageDesc, quiet: bool) -> Result<(NImage, (u64, u64)), bool> {
+        let src = match crate::gpu::images::with(|im| im.share_source(key)) {
+            Ok(s) => s,
+            Err(why) => {
+                let later = why == "main has no image of that key" || why == "its memory is not exported";
+                if !quiet {
+                    *self.why.entry(format!("not shared: {why}")).or_insert(0) += 1;
+                    self.stats.not_shared += 1;
+                    if why == "main has no image of that key" && self.stats.not_shared <= 6 {
+                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels{}) not shared: {why}; main has at that address: {}", key.base, key.width, key.height, key.layers, key.format, key.levels, if key.cube { ", cube" } else { "" }, crate::gpu::images::with(|im| im.at_base_report(key.base)));
+                    }
+                }
+                return Err(later);
+            }
+        };
+        let id = vk::Handle::as_raw(src.memory);
+        let memory = match ex.imported(id) {
+            Some(m) => m,
+            None => {
+                let h = match crate::gpu::images::export_handle(src.memory) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.share_fail(&e);
+                        return Err(false);
+                    }
+                };
+                let r = ex.import_memory(id, h, src.block_size, src.mem_type);
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(h as _) };
+                match r {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.share_fail(&e);
+                        return Err(false);
+                    }
+                }
+            }
+        };
+        match ex.make_image_over(d, src.flags, src.usage, &src.families, memory, src.offset, src.size) {
+            Ok(n) => Ok((n, (id, src.offset))),
+            Err(e) => {
+                self.share_fail(&e);
+                Err(false)
+            }
+        }
+    }
+
+    /// Every frame drawn, at a flip: images of the executor's own made before main had one to
+    /// share (`share_later`), a few a flip, made over main's memory once it has (the executor's
+    /// copy given back), unless the executor wrote them since. Each is tried at most 120 times.
+    fn promote(&mut self, ex: &mut Exec) {
+        let n = self.share_later.len().min(24);
+        for _ in 0..n {
+            let Some((k, tries)) = self.share_later.pop_front() else { break };
+            if !self.images.contains_key(&k) || self.shared.contains_key(&k) || self.no_share.contains(&k) || self.written.contains_key(&k) || self.drawn.contains(&k) || self.fed.contains_key(&k) || self.stencil_of.values().any(|d| *d == k) {
+                continue;
+            }
+            let d = self.images[&k].n.desc;
+            match self.share(ex, &k, &d, true) {
+                Ok((n, at)) => {
+                    self.retire_one(ex, k);
+                    self.images.insert(k, Img { n, synced: true });
+                    self.at_base.entry(k.base).or_default().push(k);
+                    self.shared.insert(k, at);
+                    self.unfilled.remove(&k);
+                    self.stats.promoted += 1;
+                    self.stats.shared += 1;
+                }
+                Err(true) if tries < 120 => self.share_later.push_back((k, tries + 1)),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn share_fail(&mut self, e: &str) {
+        self.stats.share_failed += 1;
+        *self.why.entry(format!("share: {}", e.chars().take(48).collect::<String>())).or_insert(0) += 1;
+        if self.stats.share_failed <= 8 {
+            crate::info!("native exec: a texture not shared with main: {e}");
+        }
+    }
+
+    /// Whether the image of `key` is made over main's memory (`share`).
+    pub fn is_shared(&self, key: &ImageKey) -> bool {
+        self.shared.contains_key(key)
+    }
+
+    /// The image of `key` for the executor to write (a target, a storage view, a depth feed): an
+    /// image over main's memory is given up first for one of the executor's own, filled from
+    /// main's cache, its views made again at their next use: the executor never writes main's
+    /// textures.
+    pub fn writable(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        if !self.shared.contains_key(key) {
+            return Ok(*key);
+        }
+        self.retire_one(ex, *key);
+        self.no_share.insert(*key);
+        self.stats.unshared += 1;
+        if self.stats.unshared <= 8 {
+            crate::info!("native exec: image {:#x} {}x{}x{} {:?} made over main's memory is written by the executor: made its own", key.base, key.width, key.height, key.layers, key.format);
+        }
+        self.resolve(ex, key)
+    }
+
+    /// Image `k` given up: retired once the GPU is past the work recorded so far, the heap
+    /// indices and attachment views over it made again at their next use. Its bytes, if any.
+    fn retire_one(&mut self, ex: &mut Exec, k: ImageKey) -> Option<u64> {
+        let img = self.images.remove(&k)?;
+        self.shared.remove(&k);
+        let mut views = Vec::new();
+        for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
+            self.made.remove(&(i, st as u32));
+            views.extend(vs);
+        }
+        let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == k).copied().collect();
+        for a in att {
+            if let Some(v) = self.att.remove(&a) {
+                views.push(v);
+            }
+        }
+        views.sort_unstable_by_key(|v| vk::Handle::as_raw(*v));
+        views.dedup();
+        self.alias.retain(|_, v| *v != k);
+        if let Some(v) = self.at_base.get_mut(&k.base) {
+            v.retain(|x| *x != k);
+        }
+        self.seqs.remove(&k);
+        self.used.remove(&k);
+        let gone: HashSet<vk::ImageView> = views.iter().copied().collect();
+        self.views.retain(|v| !gone.contains(v));
+        let bytes = img.n.bytes;
+        ex.retire_image(img.n, views);
+        Some(bytes)
+    }
+
+    /// Every frame drawn, at a flip: the images over main's memory at the bases main changed
+    /// (`bases`, `all`: every one) checked against main's images now; one whose image main
+    /// dropped or moved is given up (made again at its next use), and imports of memory main
+    /// freed are given back a few flips later.
+    fn check_shared(&mut self, ex: &mut Exec, bases: &[u64], all: bool) {
+        let freed = crate::gpu::slab::take_freed();
+        if self.shared.is_empty() && freed.is_empty() && self.import_release.is_empty() {
+            return;
+        }
+        let set: HashSet<u64> = bases.iter().copied().collect();
+        let fset: HashSet<u64> = freed.iter().copied().collect();
+        let keys: Vec<ImageKey> = self.shared.iter().filter(|(k, at)| all || set.contains(&k.base) || fset.contains(&at.0)).map(|(k, _)| *k).collect();
+        if !keys.is_empty() {
+            let now: Vec<Option<(u64, u64)>> = crate::gpu::images::with(|im| keys.iter().map(|k| im.share_source(k).ok().map(|s| (vk::Handle::as_raw(s.memory), s.offset))).collect());
+            for (k, n) in keys.iter().zip(now) {
+                if n.is_none() || n != self.shared.get(k).copied() {
+                    self.retire_one(ex, *k);
+                    self.stats.share_dropped += 1;
+                }
+            }
+        }
+        let held: HashSet<u64> = ex.import_ids().into_iter().collect();
+        for id in freed {
+            if held.contains(&id) {
+                self.import_release.push((id, self.now + 8));
+            }
+        }
+        let due: Vec<u64> = self.import_release.iter().filter(|(id, at)| *at <= self.now && !self.shared.values().any(|s| s.0 == *id)).map(|(id, _)| *id).collect();
+        if !due.is_empty() {
+            self.import_release.retain(|(id, _)| !due.contains(id));
+            self.stats.imports_released += ex.release_imports(&due);
+        }
     }
 
     /// A 1x1 image of zeros and its view, for a handle whose view the image
@@ -640,6 +853,8 @@ impl Reg {
             }
         }
         let key = self.image_for(ex, &raw)?;
+        // (Stored to: the executor's own image, never main's texture's memory.)
+        let key = if storage { self.writable(ex, &key)? } else { key };
         // (A texture over a depth surface the executor draws: its depth aspect, as main samples
         // rendered depth; the image of the T#'s own format would never see those draws.)
         let depth_key = if storage {
@@ -1138,6 +1353,10 @@ impl Reg {
 
     /// `sync_one` with the levels read by `read`.
     fn sync_with(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey, u64), String>) -> Result<u64, String> {
+        // (Over main's memory: main's texels already.)
+        if self.shared.contains_key(key) {
+            return Ok(0);
+        }
         let mut seq = None;
         let Some(img) = self.images.get_mut(key) else { return Err("no such image".into()) };
         let count = if key.ty3d { 1 } else { key.layers.max(1) };
@@ -1236,6 +1455,10 @@ impl Reg {
         // failed: every image's sequence read under main's lock at each flip was ~120 ms a flip
         // at the gate's load.)
         let (bases, all) = crate::gpu::images::take_content_changes();
+        if super::exec::shares_textures() {
+            self.check_shared(ex, &bases, all);
+            self.promote(ex);
+        }
         if bases.is_empty() && !all && self.refill_retry.is_empty() {
             return;
         }
@@ -1498,6 +1721,7 @@ impl Reg {
     /// The attachment view a draw's target needs.
     pub fn target_view(&mut self, ex: &mut Exec, s: &super::draws::Surface) -> Result<vk::ImageView, String> {
         let k = self.target_image(ex, &s.key)?;
+        let k = self.writable(ex, &k)?;
         self.unfilled.remove(&k);
         self.drawn.insert(k);
         let img = &self.images[&k];

@@ -419,6 +419,12 @@ static EXEC_FLIPS_DONE: AtomicU64 = AtomicU64::new(0);
 /// thousands of frames outgrew `SNAPS_MAX` (562,000 dropped, pictures 15/255 off) and the window
 /// showed the game seconds late.
 const LAG_FLIPS: u64 = 3;
+
+/// `LAG_FLIPS`, or `DS_NATIVE_EXEC_LAG=<n>` (diagnosis: the window's lag against the title's pace).
+fn lag_flips() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(LAG_FLIPS).max(1))
+}
 const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
 
 /// The flips among `ops`.
@@ -2793,7 +2799,7 @@ impl Front {
             if continuous() {
                 let t0 = Instant::now();
                 let mut waited = false;
-                while self.flips_sent > EXEC_FLIPS_DONE.load(Ordering::Relaxed) + LAG_FLIPS && t0.elapsed() < LAG_WAIT_MAX && !EXEC_STOP.load(Ordering::Relaxed) && !EXEC_STARVED.load(Ordering::Relaxed) && !EXEC_PAUSED.load(Ordering::Relaxed) {
+                while self.flips_sent > EXEC_FLIPS_DONE.load(Ordering::Relaxed) + lag_flips() && t0.elapsed() < LAG_WAIT_MAX && !EXEC_STOP.load(Ordering::Relaxed) && !EXEC_STARVED.load(Ordering::Relaxed) && !EXEC_PAUSED.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_micros(200));
                     waited = true;
                 }
@@ -3170,7 +3176,6 @@ struct Run {
     /// out for want of a free slot.
     share_n: u64,
     share_slots: [u64; ::native::exec::SHARE_SLOTS],
-    share_pending: Vec<(usize, u64, u64, u64, u64)>,
     share_skipped: u64,
     /// Diagnosis: shared pictures still to read back after a sync or check (`present_flip`).
     sample_after: u32,
@@ -3429,7 +3434,11 @@ impl Run {
                         Ok(handles) => {
                             let hs: Vec<(isize, u64)> = handles.iter().map(|h| (h.handle, h.size)).collect();
                             match super::present::import(self.ex.gpu.device_uuid, w, h, f, &hs) {
-                                Ok(()) => self.share_form = 1,
+                                Ok(()) => {
+                                    self.share_form = 1;
+                                    let (d, t) = self.ex.timeline_probe();
+                                    super::present::set_probe(d, t);
+                                }
                                 Err(e) => crate::warn!("native present: the shared slots not imported ({e}): pictures through host memory"),
                             }
                         }
@@ -3450,9 +3459,10 @@ impl Run {
                 super::present::write_shot(path, width, height, &bgra);
             }
         }
-        self.share_poll();
+        // (A slot is free once the window is done with its picture or a newer one: those are
+        // taken only once their copies are done, so its own copy is.)
         let consumed = super::present::consumed();
-        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.share_slots[s] <= consumed && !self.share_pending.iter().any(|p| p.0 == s));
+        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.share_slots[s] <= consumed);
         let Some(slot) = free else {
             self.share_skipped += 1;
             return;
@@ -3467,7 +3477,9 @@ impl Run {
             Ok(v) => {
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
-                self.share_pending.push((slot, self.share_n, v, a, tag));
+                if let Some((width, height, _)) = self.ex.share_desc() {
+                    super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v } });
+                }
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
                 let after = self.sample_after > 0;
@@ -3551,26 +3563,6 @@ impl Run {
                 }
             }
             _ => {}
-        }
-    }
-
-    /// Shared pictures: the newest copy done offered to the window (older ones done with it
-    /// are passed over).
-    fn share_poll(&mut self) {
-        let mut newest: Option<(u64, usize, u64, u64)> = None;
-        let ex = &self.ex;
-        self.share_pending.retain(|&(slot, n, v, a, tag)| {
-            if ex.done(v) {
-                if newest.is_none_or(|(m, _, _, _)| n > m) {
-                    newest = Some((n, slot, a, tag));
-                }
-                false
-            } else {
-                true
-            }
-        });
-        if let (Some((n, slot, a, tag)), Some((width, height, _))) = (newest, self.ex.share_desc()) {
-            super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Slot { slot, n } });
         }
     }
 
@@ -4886,7 +4878,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0 };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0 };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
@@ -4922,6 +4914,7 @@ fn run(rx: Receiver<Msg>) {
         if EXEC_STOP.load(Ordering::Relaxed) {
             let queued: usize = r.queues.values().map(|q| q.len()).sum();
             crate::warn!("native exec: the executor stopped ({queued} ops queued dropped)");
+            super::present::clear_probe();
             r.queues.clear();
             r.seqs.clear();
             r.pending_writes.clear();

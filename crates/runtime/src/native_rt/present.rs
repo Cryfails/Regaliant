@@ -49,10 +49,11 @@ pub fn shared_why_not() -> String {
     why.join(", ")
 }
 
-/// A picture's pixels: read back (linear BGRA8) or in a shared slot (picture number `n`).
+/// A picture's pixels: read back (linear BGRA8) or in a shared slot (picture number `n`, its
+/// copy done once the executor's timeline reaches `ready`).
 pub enum Pixels {
     Host(Vec<u8>),
-    Slot { slot: usize, n: u64 },
+    Slot { slot: usize, n: u64, ready: u64 },
 }
 
 /// A picture of the executor's, of the display buffer at `addr`.
@@ -66,8 +67,10 @@ pub struct Picture {
 }
 
 struct Slot {
-    /// The newest picture not yet shown.
+    /// The newest picture not yet shown (host pictures), or the shared ones published whose
+    /// copies may not be done yet, oldest first.
     newest: Option<Picture>,
+    queued: std::collections::VecDeque<Picture>,
     last: Option<Instant>,
     published: u64,
     shown: u64,
@@ -78,7 +81,28 @@ struct Slot {
     shot: Option<std::path::PathBuf>,
 }
 
-static SLOT: Mutex<Slot> = Mutex::new(Slot { newest: None, last: None, published: 0, shown: 0, shot: None });
+static SLOT: Mutex<Slot> = Mutex::new(Slot { newest: None, queued: std::collections::VecDeque::new(), last: None, published: 0, shown: 0, shot: None });
+
+/// The executor's device and timeline (`set_probe`): a shared picture is taken once its copy is
+/// done there. (Its pictures were published at its next flip instead, when it polled them:
+/// the window showed each 5 flips after main showed the same flip, NATIVE-FINDINGS 2026-11-28.)
+struct Probe(ash::Device, vk::Semaphore);
+unsafe impl Send for Probe {}
+static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+
+pub fn set_probe(device: ash::Device, timeline: vk::Semaphore) {
+    *PROBE.lock() = Some(Probe(device, timeline));
+}
+
+/// The executor stops (its device goes with it): no shared picture is taken from then.
+pub fn clear_probe() {
+    *PROBE.lock() = None;
+}
+
+/// The executor's work done up to timeline value `v` (no wait).
+fn done_by(v: u64) -> bool {
+    PROBE.lock().as_ref().is_some_and(|p| unsafe { p.0.get_semaphore_counter_value(p.1) }.is_ok_and(|d| d >= v))
+}
 
 /// The slots imported into main's device and the semaphore its present signals.
 struct Imported {
@@ -217,7 +241,16 @@ pub fn publish(p: Picture) {
         let (mean, dev) = stats(b);
         crate::info!("native present: picture {} (buffer {:#x}): mean {mean:.1}/255, deviation {dev:.1}", s.published, p.addr);
     }
-    s.newest = Some(p);
+    if matches!(p.px, Pixels::Slot { .. }) {
+        s.queued.push_back(p);
+        // (Only the slots' worth can be in flight: the executor reuses a slot once the window
+        // is done with a newer picture.)
+        while s.queued.len() > 8 {
+            s.queued.pop_front();
+        }
+    } else {
+        s.newest = Some(p);
+    }
     s.last = Some(Instant::now());
 }
 
@@ -233,6 +266,13 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
             crate::info!("native present: no shot {}: the translated renderer's picture is shown (no native picture for {:?})", path.display(), s.last.map(|t| t.elapsed()));
         }
         return None;
+    }
+    // (Shared pictures: the newest whose copy is done, those before it passed over.)
+    if !s.queued.is_empty() {
+        if let Some(i) = s.queued.iter().rposition(|p| matches!(p.px, Pixels::Slot { ready, .. } if done_by(ready))) {
+            s.queued.drain(..i);
+            s.newest = s.queued.pop_front();
+        }
     }
     let p = s.newest.take();
     if let Some(p) = p.as_ref() {
@@ -261,7 +301,7 @@ pub fn show(p: Picture, hdr: bool) {
         Pixels::Host(data) => {
             present(Source::Pixels { data, width: p.width, height: p.height });
         }
-        Pixels::Slot { slot, n } => {
+        Pixels::Slot { slot, n, .. } => {
             let src = IMPORTED.lock().as_ref().and_then(|imp| imp.images.get(slot).map(|&image| Source::Shared { image, format: imp.format, width: imp.width, height: imp.height, hdr, done: (imp.consumed, n) }));
             if let Some(src) = src {
                 present(src);

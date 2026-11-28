@@ -143,6 +143,12 @@ impl Exec {
         Ok(self.value)
     }
 
+    /// Its device and timeline semaphore, for another thread to tell its work done (the
+    /// window's present takes a shared picture once its copy is: `done_by`).
+    pub fn timeline_probe(&self) -> (ash::Device, vk::Semaphore) {
+        (self.gpu.device.clone(), self.timeline)
+    }
+
     /// Whether the work submitted up to timeline value `v` is done (no wait).
     pub fn done(&self, v: u64) -> bool {
         unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.is_ok_and(|d| d >= v)

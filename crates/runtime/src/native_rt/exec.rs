@@ -473,8 +473,15 @@ struct DrawOp {
     /// read from the mirror right before it runs, to the run folder.)
     xdump: Option<(u64, Vec<(String, u64, u64)>)>,
     /// An indirect draw's: the programs (0 the CP) that wrote its records'
-    /// page in the frame before it, in walk order (the draw guard's line).
+    /// page in the frame before it, in walk order, and how the memory rule
+    /// found that page at the walk (the draw guard's line).
     args_writers: Vec<u64>,
+    args_note: String,
+    /// The memory rule's log length at its walk, and (filled at the held
+    /// frame's flip) the programs that wrote its records' page after it in
+    /// the frame, in walk order: work another queue runs before it.
+    args_log_at: usize,
+    args_after: Vec<u64>,
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -591,6 +598,11 @@ struct CheckRep {
     /// Pages whose uploads it dropped (not run at the hold): the title
     /// side's hashes of them no longer describe the mirror.
     dropped_pages: Vec<u64>,
+    /// Per page synced from guest memory: the hash of the bytes the
+    /// executor copied into the mirror (the title's threads write on while
+    /// it is held, so a hash taken after the reply can name bytes it never
+    /// got).
+    sync_hashes: HashMap<u64, u64>,
 }
 
 enum Msg {
@@ -655,6 +667,20 @@ impl Rule {
     }
 
     /// The hash of a page not owned (a new page counted).
+    /// The pages of bytes copied from guest memory at `a` into an upload,
+    /// those not its own (own pages carry no hash), hashed as copied.
+    fn hash_copied(&mut self, a: u64, v: &[u8]) {
+        if a & (PAGE - 1) != 0 {
+            return;
+        }
+        for (k, pg) in v.chunks_exact(PAGE as usize).enumerate() {
+            let p = (a >> 12) + k as u64;
+            if !self.own.contains(p) {
+                self.set_hash(p, bytes_hash(pg));
+            }
+        }
+    }
+
     fn set_hash(&mut self, p: u64, h: u64) {
         if self.hashes.insert(p, h).is_none() {
             self.note_known(p);
@@ -1002,6 +1028,10 @@ impl Front {
                         redo(w, &src, &mut d.rec);
                     }
                     Op::Draw(d) => {
+                        if let ::native::exec::DrawArgs::Indirect { args, .. } = d.plan.args {
+                            let p0 = args >> 12;
+                            d.args_after = self.rule.log.get(d.args_log_at..).unwrap_or(&[]).iter().filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|&(_, _, w)| w).collect();
+                        }
                         let (w, src) = (d.vs.1, d.vs_src.clone());
                         redo(w, &src, &mut d.vs.2);
                         if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.clone()) {
@@ -1014,6 +1044,7 @@ impl Front {
                             if readable(*a, v.len() as u64) {
                                 unsafe { std::ptr::copy_nonoverlapping(*a as *const u8, v.as_mut_ptr(), v.len()) };
                                 refreshed += 1;
+                                self.rule.hash_copied(*a, v);
                             }
                         }
                     }
@@ -1346,6 +1377,11 @@ impl Front {
                 }
             }
             k = e;
+        }
+        // (A page not its own hashed as copied: the walk hashed it a moment before, and a write
+        // between the two left the rule naming bytes the mirror did not get.)
+        for (a, v) in &items {
+            self.rule.hash_copied(*a, v);
         }
         let bytes: u64 = items.iter().map(|i| i.1.len() as u64).sum();
         self.stats.upload_pages += bytes / PAGE;
@@ -1889,12 +1925,27 @@ impl Front {
                 ins.push((a, n.min(16 << 20)));
             }
         }
+        // (An indirect draw's records page as the rule finds it before taking it: the
+        // executor's own, checked in this submission, its hash as the rule last knew it.)
+        let args_note = match plan.args {
+            ::native::exec::DrawArgs::Indirect { args, .. } if in_span(args, 4) => {
+                let p0 = args >> 12;
+                let now = if readable(p0 << 12, PAGE) { page_hash(p0 << 12) } else { 0 };
+                format!("own {}, checked {}, the rule's hash {}, uploaded at the walk {}", self.rule.own.contains(p0), self.rule.checked.contains(p0), match self.rule.hashes.get(&p0) { Some(&h) if h == now => "as guest memory's", Some(_) => "other than guest memory's", None => "none" }, "?")
+            }
+            _ => String::new(),
+        };
+        let ups_before = ups.len();
         for &(a, n) in &plan.reads {
             self.take(a, n.min(4 << 20), false, 0, &mut ups);
             if first_here && in_span(a, n) {
                 ins.push((a, n.min(4 << 20)));
             }
         }
+        let args_up = match plan.args {
+            ::native::exec::DrawArgs::Indirect { args, .. } => ups[ups_before.min(ups.len())..].contains(&(args >> 12)),
+            _ => false,
+        };
         if first_here {
             self.rule.inputs.insert(draw_prog, (ins, ins_unreadable));
         }
@@ -1955,7 +2006,8 @@ impl Front {
             }
             _ => Vec::new(),
         };
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers };
+        let args_note = args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}"));
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new() };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -2287,14 +2339,25 @@ impl Front {
                     // Every page the executor owned now holds guest memory's bytes: owned no
                     // more, its hash that of those bytes (a later change uploads it again).
                     // (Owned pages become hashed ones: their count per MiB stays.)
+                    // (The hash that of the bytes the executor copied (0, a later readable hash
+                    // unlike it, for a page it could not): one guest memory changed since is
+                    // uploaded again where the next walk meets it.)
                     self.rule.synced.clear();
+                    let (mut owned, mut moved) = (0u64, 0u64);
                     for (s0, e0) in std::mem::take(&mut self.rule.own).intervals() {
                         for p in s0..e0 {
                             let a = p << 12;
-                            let h = if readable(a, PAGE) { page_hash(a) } else { 0 };
+                            let h = rep.sync_hashes.get(&p).copied().unwrap_or(0);
+                            owned += 1;
+                            if h != 0 && readable(a, PAGE) && page_hash(a) != h {
+                                moved += 1;
+                            }
                             self.rule.hashes.insert(p, h);
                             self.rule.synced.insert(p, h);
                         }
+                    }
+                    if moved > 0 {
+                        crate::info!("native exec: {} {n}: {moved} of the {owned} pages the executor's work wrote changed in guest memory after it copied them (uploaded where the next walk meets them)", if compare { "check" } else { "sync" });
                     }
                     self.rule.written = Pages::default();
                     self.rule.written_bytes = Pages::default();
@@ -3349,7 +3412,8 @@ impl Run {
                         let guest = if readable(args & !3, 20) { unsafe { std::slice::from_raw_parts((args & !3) as *const u32, 5) }.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ") } else { "unreadable".to_string() };
                         let cp = self.writers.get(&(args & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));
                         let ws: Vec<String> = d.args_writers.iter().map(|w| format!("{w:016x}")).collect();
-                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances; the first [{}], guest memory now [{guest}], CP writers {cp}, the page's writers in the frame before it [{}]): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1, mine.join(" "), ws.join(" "));
+                        let wa: Vec<String> = d.args_after.iter().map(|w| format!("{w:016x}")).collect();
+                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances; the first [{}], guest memory now [{guest}], CP writers {cp}, the page's writers in the frame before it [{}] and after it [{}], at the walk: {}): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1, mine.join(" "), ws.join(" "), wa.join(" "), d.args_note);
                     }
                     return Ok(());
                 }
@@ -3506,7 +3570,7 @@ impl Run {
 
     fn check(&mut self, c: CheckReq, drained: bool) -> CheckRep {
         if let Some(f) = self.lost {
-            return CheckRep { text: format!("the executor's device was lost at flip {f}: nothing compared"), synced: false, dropped_pages: Vec::new() };
+            return CheckRep { text: format!("the executor's device was lost at flip {f}: nothing compared"), synced: false, dropped_pages: Vec::new(), sync_hashes: HashMap::new() };
         }
         self.order_report();
         let t0 = Instant::now();
@@ -3532,7 +3596,7 @@ impl Run {
             self.blocked.clear();
         }
         if let Err(e) = self.ex.wait_idle() {
-            return CheckRep { text: format!("not taken: {e}"), synced: false, dropped_pages };
+            return CheckRep { text: format!("not taken: {e}"), synced: false, dropped_pages, sync_hashes: HashMap::new() };
         }
         let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
         // (Intervals as runs of at most 2048 pages: first page, pages.)
@@ -3703,26 +3767,37 @@ impl Run {
         }
         let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;
         // Every own page synced from guest memory, and every label the executor's CP writes.
+        // (Guest memory copied first and the copy both hashed and uploaded: the title's threads
+        // go on writing while it is held, and the title side's hash taken after the reply named
+        // bytes the mirror never got, a page then left stale while it stayed so. In 4-2 an
+        // indirect draw's records, written by the CPU, were older colour data in the mirror.)
         let mut synced = 0u64;
+        let mut sync_hashes: HashMap<u64, u64> = HashMap::new();
+        let mut snap: Vec<u8> = Vec::new();
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
         for (p0, n) in runs(&c.sync) {
-            let (a, bytes) = (p0 << 12, n << 12);
-            if readable(a, bytes) {
-                let sl = unsafe { std::slice::from_raw_parts(a as *const u8, bytes as usize) };
-                if self.ex.upload_many(&[(a, sl)]).is_ok() {
-                    synced += n;
+            pieces.clear();
+            let a = p0 << 12;
+            if readable(a, n << 12) {
+                let mut k = 0;
+                while k < n {
+                    let m = (n - k).min(4096);
+                    pieces.push((a + (k << 12), m));
+                    k += m;
                 }
             } else {
-                for k in 0..n {
-                    let pa = a + (k << 12);
-                    if readable(pa, PAGE) {
-                        let sl = unsafe { std::slice::from_raw_parts(pa as *const u8, PAGE as usize) };
-                        if self.ex.upload_many(&[(pa, sl)]).is_ok() {
-                            synced += 1;
-                        }
+                pieces.extend((0..n).map(|k| a + (k << 12)).filter(|&pa| readable(pa, PAGE)).map(|pa| (pa, 1)));
+            }
+            for &(pa, m) in &pieces {
+                snap.clear();
+                snap.extend_from_slice(unsafe { std::slice::from_raw_parts(pa as *const u8, (m << 12) as usize) });
+                if self.ex.upload_many(&[(pa, &snap[..])]).is_ok() {
+                    synced += m;
+                    for (k, pg) in snap.chunks_exact(PAGE as usize).enumerate() {
+                        sync_hashes.insert((pa >> 12) + k as u64, bytes_hash(pg));
                     }
                 }
             }
-            // (The uploads read guest memory while the title is held: done before the next run.)
             if self.ex.wait_idle().is_err() {
                 break;
             }
@@ -3839,7 +3914,7 @@ impl Run {
             x.upload_bytes >> 20,
             (self.ex.mirror.pages * self.ex.mirror.page) >> 20
         );
-        CheckRep { text, synced: true, dropped_pages }
+        CheckRep { text, synced: true, dropped_pages, sync_hashes }
     }
 }
 

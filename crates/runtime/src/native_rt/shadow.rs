@@ -316,6 +316,16 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             f.unread += o.unread;
             f.unresolved += o.unresolved;
             f.unplaced += o.unplaced;
+            // (A table longer than its module indexes, said once per program: past entry
+            // `TABLE_LEN - 1` every index reads that one.)
+            if o.table_long > 0 {
+                static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if !said.contains(&prog.hash) && said.len() < 64 {
+                    said.push(prog.hash);
+                    crate::warn!("native exec: program {:016x}: an image table of {} T#s where its module indexes {} (later entries read entry {})", prog.hash, o.table_long, ::native::record::TABLE_LEN, ::native::record::TABLE_LEN - 1);
+                }
+            }
         }
     }
     ns

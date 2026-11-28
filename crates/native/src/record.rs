@@ -75,6 +75,10 @@ pub struct Outcome {
     pub unresolved: u32,
     /// Buffers outside the GPU's view of guest memory (the zero page bound).
     pub unplaced: u32,
+    /// The most T#s an image table of the record holds past the
+    /// [`TABLE_LEN`] its module indexes (its V#'s size over 32 bytes; 0 when
+    /// every table fits): the module reads entry `TABLE_LEN - 1` for those.
+    pub table_long: u32,
 }
 
 /// One record's working state: the command's words, memory, the pointer
@@ -390,7 +394,13 @@ impl<'a> Writer<'a> {
                         (p[0] as u64 | ((p[1] as u64) << 32)) & ADDR_MASK
                     } else {
                         let Some(v) = self.descriptor::<4>(&r.dwords, c) else { continue };
-                        vsharp(&v).0
+                        let (b, stride, records, _) = vsharp(&v);
+                        let bytes = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+                        let n = (bytes / 32).min(u32::MAX as u64) as u32;
+                        if n > TABLE_LEN {
+                            c.o.table_long = c.o.table_long.max(n);
+                        }
+                        b
                     };
                     let entries = match (pointer, r.extent) {
                         (true, Some(e)) => (e / 32).clamp(1, TABLE_LEN),
@@ -514,7 +524,7 @@ mod tests {
         let mut out = vec![0xFFFF_FFFF; w.dwords()];
         let user = [table as u32, (table >> 32) as u32, 99];
         let o = w.write(&user, 0x10_0888_0000, &mut mem, &mut reg, &mut out).unwrap();
-        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0 });
+        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0 });
         assert_eq!(&out[..3], &user);
         let lo = tl::load_offsets(&plan)[0] as usize;
         assert_eq!(&out[lo..lo + 2], &[7, 8]);

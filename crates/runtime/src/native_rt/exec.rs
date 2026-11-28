@@ -819,6 +819,13 @@ fn drift_on_bad() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT_ON_BAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// `DS_NATIVE_EXEC_DRIFT_ON_BAD_FROM=<flip>`: no such check before the title's flip `<flip>` (the
+/// load's end's bad pairs then leave the checks to gameplay's).
+fn drift_on_bad_from() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT_ON_BAD_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -3572,7 +3579,7 @@ impl Front {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
-        } else if continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && (self.flips + 1) % check_every() > 1 && ((drift() > 1 && self.flips % drift() == 0) || (ONSET_CHECKS.load(Ordering::Relaxed) < drift_on_bad() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 && {
+        } else if continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && (self.flips + 1) % check_every() > 1 && ((drift() > 1 && self.flips % drift() == 0) || (ONSET_CHECKS.load(Ordering::Relaxed) < drift_on_bad() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 && self.flips >= drift_on_bad_from() && {
             // (`DS_NATIVE_EXEC_DRIFT_ON_BAD=<n>`: a drift check when the comparison first sees a
             // picture go wrong after right ones: what went wrong since the last hold, a few flips.)
             let n = ONSET_CHECKS.fetch_add(1, Ordering::Relaxed) + 1;

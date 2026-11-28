@@ -259,12 +259,13 @@ pub fn run() {
         _ => "",
     };
     crate::info!(
-        "startup preload: {} pipelines made live ({} compute, {} graphics) of {stored} with stored binaries, {recent_stored} of them used recently ({} learned jobs looked at, {} of them skipped: no code, {recent} keys used recently, cap {cap}: {cap_why}); {} live already, {} left out (crashed.txt), {} failed, {} binaries refused and compiled; phase 1 {} ms, phase 2 {} ms, {threads} threads{why}; gate ended at process time {:.0} ms",
+        "startup preload: {} pipelines made live ({} compute, {} graphics) of {stored} with stored binaries, {recent_stored} of them used recently ({} learned jobs looked at, {} of them skipped: no code, {recent} keys used recently, {} of those pipelines found through their translation-independent id only, cap {cap}: {cap_why}); {} live already, {} left out (crashed.txt), {} failed, {} binaries refused and compiled; phase 1 {} ms, phase 2 {} ms, {threads} threads{why}; gate ended at process time {:.0} ms",
         t.made[0] + t.made[1],
         t.made[0],
         t.made[1],
         jobs.len(),
         super::precompile::preload_no_code(),
+        super::pipeuse::found_by_id(),
         t.had,
         t.skipped,
         t.failed,

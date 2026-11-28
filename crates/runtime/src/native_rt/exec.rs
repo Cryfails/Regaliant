@@ -298,7 +298,7 @@ const MAX_QUEUED_OPS: usize = 50_000;
 /// backlog of ~606,000 ops once grew the committed memory until the desktop
 /// stopped responding; the game alone leaves ~3 GB of a 32 GB PC free at
 /// the gate.
-const LOW_MEMORY_MIB: u64 = 2560;
+const LOW_MEMORY_MIB: u64 = 2048;
 const LOW_COMMIT_MIB: u64 = 10240;
 /// Set when the executor stopped for low memory: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);

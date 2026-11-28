@@ -210,6 +210,14 @@ fn f32_to_half(x: f32) -> u16 {
     s | r as u16
 }
 
+/// f32 -> f16 rounded toward zero (`v_cvt_pkrtz_f16_f32`): the nearest-even result stepped back one
+/// ulp (a magnitude step) when it rounded away from zero, so a finite value never becomes an
+/// infinity (65504 at most). NaN and infinity keep `f32_to_half`'s.
+fn pk_rtz(x: f32) -> u16 {
+    let r = f32_to_half(x);
+    if !x.is_nan() && (half_to_f32(r) as f64).abs() > (x as f64).abs() { r - 1 } else { r }
+}
+
 /// Register value of a raw format component.
 fn from_component(raw: u32, w: u32, num: Num) -> u32 {
     let max = if w >= 32 { u32::MAX as f64 } else { ((1u64 << w) - 1) as f64 };
@@ -1566,14 +1574,7 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_ubyte3" => u((us(0)? >> 24) as f32),
                 "v_cvt_f16_f32" => f32_to_half(fs(0)?) as u32,
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
-                "v_cvt_pkrtz_f16_f32" => {
-                    // Round toward zero.
-                    let h = |x: f32| -> u32 {
-                        let r = f32_to_half(x);
-                        if (half_to_f32(r) as f64).abs() > (x as f64).abs() && r & 0x3FF != 0 { (r - 1) as u32 } else { r as u32 }
-                    };
-                    h(fs(0)?) | (h(fs(1)?) << 16)
-                }
+                "v_cvt_pkrtz_f16_f32" => pk_rtz(fs(0)?) as u32 | ((pk_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
                     s(us(0)?) | (s(us(1)?) << 16)
@@ -2470,7 +2471,7 @@ fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
 
 #[cfg(test)]
 mod med3_tests {
-    use super::med3_f32;
+    use super::{f32_to_half, half_to_f32, med3_f32, pk_rtz};
 
     /// V_MED3_F32's NaN rule (AMD's RDNA2 ISA reference): a NaN among the inputs gives the
     /// smallest of the others, wherever it stands.
@@ -2486,5 +2487,73 @@ mod med3_tests {
         assert_eq!(med3_f32(2.0, 1.0, n), 1.0);
         assert_eq!(med3_f32(n, n, 2.0), 2.0);
         assert!(med3_f32(n, n, n).is_nan());
+    }
+
+    /// Round toward zero by truncating the f32's bits (independent of `f32_to_half`).
+    fn rtz_reference(x: f32) -> u16 {
+        let b = x.to_bits();
+        let s = ((b >> 16) & 0x8000) as u16;
+        let e = ((b >> 23) & 0xFF) as i32;
+        let m = b & 0x7F_FFFF;
+        if e == 0xFF {
+            return s | 0x7C00 | if m != 0 { 0x200 } else { 0 };
+        }
+        let e2 = e - 127 + 15;
+        if e2 >= 31 {
+            return s | 0x7BFF;
+        }
+        if e2 <= 0 {
+            if e2 < -10 {
+                return s;
+            }
+            return s | ((m | 0x80_0000) >> (14 - e2) as u32) as u16;
+        }
+        s | ((e2 as u16) << 10) | (m >> 13) as u16
+    }
+
+    /// The translator's steps (`alu::pkrtz_toward_zero`) in integers: the nearest-even pack, its
+    /// unpack, a magnitude compare of bits, a step back for a half that rounded away from zero.
+    fn shader_steps(x: f32) -> u16 {
+        let h = f32_to_half(x);
+        let r = half_to_f32(h);
+        let nan = x.to_bits() & 0x7FFF_FFFF > 0x7F80_0000;
+        let away = !nan && r.to_bits() & 0x7FFF_FFFF > x.to_bits() & 0x7FFF_FFFF;
+        h.wrapping_sub(away as u16)
+    }
+
+    /// `v_cvt_pkrtz_f16_f32` rounds toward zero: 65504 and above give 65504 (never an infinity),
+    /// round-ups are stepped back, infinities and NaNs stay, and the translator's integer steps
+    /// agree with it for every kind of input.
+    #[test]
+    fn pkrtz_rounds_toward_zero() {
+        let mut xs: Vec<f32> = vec![
+            0.0, -0.0, 1.0, -1.0, 0.1, -0.1, 0.333_333_33, 1.0009765, 1.000_976_6, 2047.9999, 2048.0, 4095.9998, 65503.99, 65504.0, 65504.5, 65519.0, 65519.99, 65520.0, 65535.0, 65536.0, 1.0e9, -1.0e9,
+            f32::MAX, f32::MIN, 6.0e-8, 5.9604645e-8, 3.0e-8, 6.1e-5, 6.103_515_6e-5, 6.1e-5 - 1e-9, 1.0e-10, -6.0e-8,
+        ];
+        // The denormal range and the exponent edges.
+        for k in 0..2000u32 {
+            xs.push(f32::from_bits(0x3300_0000 + k * 0x4_1D5B));
+            xs.push(-f32::from_bits(0x3880_0000 + k * 0x211));
+            xs.push(f32::from_bits(0x477F_E000 + k * 3));
+        }
+        for &x in &xs {
+            let want = rtz_reference(x);
+            assert_eq!(pk_rtz(x), want, "x {x:e} ({:#x})", x.to_bits());
+            assert_eq!(shader_steps(x), want, "steps x {x:e} ({:#x})", x.to_bits());
+            if x.is_finite() {
+                assert_ne!(want & 0x7C00, 0x7C00, "{x:e} became non-finite");
+            }
+        }
+        assert_eq!(pk_rtz(65504.0), 0x7BFF);
+        assert_eq!(pk_rtz(65519.0), 0x7BFF);
+        assert_eq!(pk_rtz(65520.0), 0x7BFF);
+        assert_eq!(pk_rtz(1.0e9), 0x7BFF);
+        assert_eq!(pk_rtz(-1.0e9), 0xFBFF);
+        assert_eq!(pk_rtz(f32::INFINITY), 0x7C00);
+        assert_eq!(pk_rtz(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(pk_rtz(f32::NAN) & 0x7C00, 0x7C00);
+        assert_ne!(pk_rtz(f32::NAN) & 0x3FF, 0);
+        // A power of two reached by rounding up steps back: 2047.9999 is 0x67FF, not 2048.
+        assert_eq!(pk_rtz(2047.9999), 0x67FF);
     }
 }

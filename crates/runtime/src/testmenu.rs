@@ -31,6 +31,9 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// The startup preload is off for this session (the file said so at boot) and as chosen now.
 static PRELOAD_BOOT_OFF: AtomicBool = AtomicBool::new(false);
 static PRELOAD_NOW_OFF: AtomicBool = AtomicBool::new(false);
+/// The rainbow fix's choice made in the menu (0 off, 1 on, 2 none yet): it applies at the next start
+/// (`Spec::pkrtz_rtz` is read when a shader is translated, so the tune is left alone).
+static PKRTZ_CHOICE: AtomicU32 = AtomicU32::new(2);
 /// A saved On for the 16-byte wait fix waits for the flip counter (`FORWARD_FROM`).
 static FWD_PENDING: AtomicBool = AtomicBool::new(false);
 /// The flip from which a saved On for the 16-byte wait fix takes effect (30 s at 60 flips/s).
@@ -95,7 +98,7 @@ const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 6] = [
+static ROWS: [Row; 7] = [
     Row {
         key: "async_compute",
         label: "Async compute",
@@ -135,6 +138,14 @@ static ROWS: [Row; 6] = [
         kind: Kind::Toggle,
         read: read_preload,
         write: write_preload,
+    },
+    Row {
+        key: "pkrtz_rtz",
+        label: "Rainbow fix (half-float rounding)",
+        hint: "Bright pixels stop turning into infinity (applies at the next start)",
+        kind: Kind::Toggle,
+        read: read_pkrtz,
+        write: write_pkrtz,
     },
     Row {
         key: "copy_save",
@@ -236,6 +247,22 @@ fn write_preload(on: bool) {
     crate::info!("menu: tune startup_preload = {} at flip {} (next start)", on as u8, flip());
 }
 
+fn read_pkrtz() -> Val {
+    let boot = tune::value("pkrtz_rtz").is_none_or(|v| v != 0);
+    let now = match PKRTZ_CHOICE.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => boot,
+    };
+    let word = if now { "On" } else { "Off" };
+    Val::new(now, if now != boot { format!("{word} (next start)") } else { word.to_string() })
+}
+
+fn write_pkrtz(on: bool) {
+    PKRTZ_CHOICE.store(on as u32, Relaxed);
+    crate::info!("menu: tune pkrtz_rtz = {} at flip {} (next start)", on as u8, flip());
+}
+
 fn read_copy() -> Val {
     if ARMED.load(Relaxed) {
         Val::new(false, "Waiting... (Enter cancels)")
@@ -324,6 +351,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "forward_compute" if on => push(if env_set("DS_FORWARD_COMPUTE") { Boot::EnvWins("DS_FORWARD_COMPUTE") } else { Boot::ForwardLater }),
             "shader_notice" => push(if env_set("DS_SHADER_NOTICE") { Boot::EnvWins("DS_SHADER_NOTICE") } else { Boot::Notice(if on { 2 } else { 0 }) }),
             "startup_preload" if !on => push(if env_set("DS_STARTUP_PRELOAD") { Boot::EnvWins("DS_STARTUP_PRELOAD") } else { Boot::PreloadOff }),
+            "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
             _ => {}
         }
     }
@@ -1028,6 +1056,8 @@ mod tests {
         assert_eq!(steps(saved("startup_preload", false), &none), vec![Boot::PreloadOff]);
         assert_eq!(steps(saved("startup_preload", false), &|e| e == "DS_STARTUP_PRELOAD"), vec![Boot::EnvWins("DS_STARTUP_PRELOAD")]);
         assert!(steps(saved("startup_preload", true), &none).is_empty());
+        assert_eq!(steps(saved("pkrtz_rtz", false), &none), vec![Boot::Tune("pkrtz_rtz", 0)]);
+        assert_eq!(steps(saved("pkrtz_rtz", true), &|e| e == "DS_PKRTZ_RTZ"), vec![Boot::EnvWins("DS_PKRTZ_RTZ")]);
     }
 
     #[test]

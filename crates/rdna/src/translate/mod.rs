@@ -482,6 +482,10 @@ pub struct Spec {
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
     /// hash, a count, the largest magnitude and a sample position.
     pub outlier: Option<(u32, u64)>,
+    /// `v_cvt_pkrtz_f16_f32` rounds toward zero as the hardware does (a finite value above 65504
+    /// packs as 65504) instead of GLSL's nearest (an infinity from 65520 up); `tune pkrtz_rtz`.
+    /// Part of the spec's words and hash, so translations made either way never mix.
+    pub pkrtz_rtz: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -639,6 +643,9 @@ impl std::hash::Hash for Spec {
         }
         if self.bary_gs {
             0x4247_5348u32.hash(state);
+        }
+        if self.pkrtz_rtz {
+            0x504B_5254u32.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -4552,6 +4559,7 @@ impl Spec {
             gpu_res,
             pt_linear,
             outlier,
+            pkrtz_rtz,
         } = self;
         let flags = [
             *wave64,
@@ -4586,6 +4594,7 @@ impl Spec {
             *marks_part,
             *marks_held,
             *pt_linear,
+            *pkrtz_rtz,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4845,6 +4854,7 @@ impl Spec {
             gpu_res,
             pt_linear: f(31),
             outlier,
+            pkrtz_rtz: f(32),
         })
     }
 }
@@ -4919,6 +4929,7 @@ mod tests {
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
+        s.pkrtz_rtz = true;
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -4953,6 +4964,48 @@ mod tests {
             let dir = std::path::PathBuf::from(dir);
             std::fs::write(dir.join("med3.spv"), out.spirv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).expect("written");
         }
+    }
+
+    /// `v_cvt_pkrtz_f16_f32 v0, v1, v2` (assembled here: VOP3 0x12f) with `Spec::pkrtz_rtz`: the
+    /// unpacked halves compared with the inputs' bits and stepped back (an `OpISub`, the
+    /// compares); without it the plain pack, as before.
+    #[test]
+    fn pkrtz_translation_follows_the_switch() {
+        let words = [0xd52f_0000, 0x0002_0501, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let count = |rtz: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.pkrtz_rtz = rtz;
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let mut ops = Vec::new();
+            let mut i = 5;
+            while i < out.spirv.len() {
+                ops.push(out.spirv[i] & 0xFFFF);
+                i += ((out.spirv[i] >> 16) as usize).max(1);
+            }
+            let c = |op: u32| ops.iter().filter(|&&o| o == op).count();
+            (c(130), c(172), c(156))
+        };
+        let (sub_on, gt_on, isnan_on) = count(true);
+        let (sub_off, gt_off, _) = count(false);
+        assert_eq!(sub_on, 1, "OpISub");
+        assert_eq!(sub_off, 0);
+        assert!(gt_on >= gt_off + 4, "OpUGreaterThan: two magnitude compares and two NaN tests");
+        assert_eq!(isnan_on, 0, "OpIsNan");
+        let (mut a, mut b) = (cs_spec([64, 1, 1]), cs_spec([64, 1, 1]));
+        a.pkrtz_rtz = true;
+        b.pkrtz_rtz = false;
+        assert_ne!(a, b);
+        assert_ne!(a.to_words(), b.to_words());
+        use std::hash::{Hash, Hasher};
+        let h = |s: &Spec| {
+            let mut x = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut x);
+            x.finish()
+        };
+        assert_ne!(h(&a), h(&b));
     }
 
     fn cs_spec(local: [u32; 3]) -> Spec {
@@ -5008,6 +5061,7 @@ mod tests {
             gpu_res: 0,
             pt_linear: false,
             outlier: None,
+            pkrtz_rtz: false,
         }
     }
 

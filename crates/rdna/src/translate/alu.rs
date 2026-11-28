@@ -1530,6 +1530,30 @@ pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
     e(tr.b.composite_extract(tr.t.f32, None, v, [hi as u32]))
 }
 
+/// `v_cvt_pkrtz_f16_f32` rounds toward zero; GLSL's `PackHalf2x16` (`h`, the packed `a` and `b`)
+/// rounds to nearest, which turns a finite value from 65520 up into an infinity (the hardware's
+/// 65504). Each half that rounded away from zero (its unpacked magnitude above the input's, as
+/// integer bit tests a driver cannot fold) steps back one ulp: a magnitude step in sign-magnitude,
+/// so no borrow. A NaN input stays as packed; an infinity packs exactly. (`Spec::pkrtz_rtz`.)
+fn pkrtz_toward_zero(tr: &mut T, a: Word, b: Word, h: Word) -> R<Word> {
+    let back = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
+    let mut sub = tr.u(0);
+    for (i, x) in [a, b].into_iter().enumerate() {
+        let r = e(tr.b.composite_extract(tr.t.f32, None, back, [i as u32]))?;
+        let (xabs, _) = abs_bits(tr, x)?;
+        let (rabs, _) = abs_bits(tr, r)?;
+        let more = e(tr.b.u_greater_than(tr.t.bool_, None, rabs, xabs))?;
+        let nan = nan_bits(tr, x)?;
+        let finite_or_inf = e(tr.b.logical_not(tr.t.bool_, None, nan))?;
+        let away = e(tr.b.logical_and(tr.t.bool_, None, more, finite_or_inf))?;
+        let one = tr.u(1 << (16 * i));
+        let z = tr.u(0);
+        let step = e(tr.b.select(tr.t.u32, None, away, one, z))?;
+        sub = e(tr.b.bitwise_or(tr.t.u32, None, sub, step))?;
+    }
+    e(tr.b.i_sub(tr.t.u32, None, h, sub))
+}
+
 /// f32 -> f16 bits in the low 16 bits (high bits zero).
 pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
     let z = tr.f(0.0);
@@ -2074,7 +2098,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 "v_cvt_pknorm_u16_f32" => GLOp::PackUnorm2x16,
                 _ => GLOp::PackHalf2x16,
             };
-            let r = tr.glsl1(u, op, vv)?;
+            let mut r = tr.glsl1(u, op, vv)?;
+            if name == "v_cvt_pkrtz_f16_f32" && tr.spec.pkrtz_rtz {
+                r = pkrtz_toward_zero(tr, a, b, r)?;
+            }
             uout(tr, &v, r)?;
         }
         "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {

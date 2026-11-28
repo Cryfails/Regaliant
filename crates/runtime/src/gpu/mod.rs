@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 192] = [
+    static ALL: [Tunable; 193] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -225,6 +225,7 @@ pub mod tune {
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_compute_at", env: "DS_ASYNC_COMPUTE_AT", default: 1800, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pkrtz_rtz", env: "DS_PKRTZ_RTZ", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1470,6 +1471,15 @@ pub mod tune {
     #[inline]
     pub fn forward_compute() -> u64 {
         get(191)
+    }
+
+    /// Translations get `rdna::translate::Spec::pkrtz_rtz` (`v_cvt_pkrtz_f16_f32` rounds toward
+    /// zero, as the hardware: a finite value above 65504 packs as 65504, not an infinity); 0: the
+    /// old nearest rounding. Read when a spec is made (a boot setting: translations made either way
+    /// are kept apart by the spec, but the running ones are not redone).
+    #[inline]
+    pub fn pkrtz_rtz_on() -> bool {
+        get(192) != 0
     }
 
     /// `forward_compute` is not 0.

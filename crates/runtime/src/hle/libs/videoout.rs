@@ -32,6 +32,8 @@ pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 const OUTPUT_RESOLUTION: u32 = 1;
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
+/// Only with `tune uncapped_hz` 0 (on the display's grid); otherwise that switch's rate (1000) on the
+/// vblank thread's own timer.
 pub const UNCAPPED_HZ: f64 = 240.0;
 /// Dynamic range values of the output status: SDR, and HDR (HDR10).
 const RANGE_SDR: u32 = 1;
@@ -173,11 +175,28 @@ fn vblank_thread() {
     };
     // The uncapped frame rate (`tune uncapped`): on the thread's own timer the vblanks come at
     // UNCAPPED_HZ while it is on (an explicit DS_VBLANK_HZ stays the rate).
-    let uncapped_period = Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64);
-    let period_now = || if hz.is_none() && crate::gpu::tune::uncapped() { uncapped_period } else { base };
+    // `tune uncapped_hz` (default 1000, clamped 120..=2000): that rate on the thread's own timer,
+    // not on the display's grid (flips on 1 ms steps, not the display's 4.17 ms at 240 Hz); 0:
+    // UNCAPPED_HZ on the display's grid as before.
+    let own_hz = || crate::gpu::tune::uncapped_hz().clamp(120, 2000);
+    let unc_on = || hz.is_none() && crate::gpu::tune::uncapped();
+    let own_timer = || unc_on() && crate::gpu::tune::uncapped_hz() != 0;
+    let period_now = || {
+        if !unc_on() {
+            base
+        } else if own_timer() {
+            Duration::from_nanos((1e9 / own_hz() as f64) as u64)
+        } else {
+            Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64)
+        }
+    };
     let mut period = period_now();
-    if period != base {
-        crate::info!("vblank at {:.2} Hz (the frame rate uncapped)", 1.0 / period.as_secs_f64());
+    if unc_on() {
+        if own_timer() {
+            crate::info!("vblank at {} Hz (the frame rate uncapped, own timer)", own_hz());
+        } else {
+            crate::info!("vblank at {:.2} Hz (the frame rate uncapped)", 1.0 / period.as_secs_f64());
+        }
     }
     // How the flips are paced (PACING.md):
     // - On the display's grid (a window on a fixed-refresh screen, `displayclock::lock`): the
@@ -227,11 +246,16 @@ fn vblank_thread() {
         if p_now != period {
             period = p_now;
             next = Instant::now() + period;
-            crate::info!("vblank timer at {:.2} Hz ({})", 1.0 / period.as_secs_f64(), if period == uncapped_period { "the frame rate uncapped" } else { "the frame rate limited" });
+            if own_timer() {
+                crate::info!("vblank at {} Hz (the frame rate uncapped, own timer)", own_hz());
+            } else {
+                crate::info!("vblank timer at {:.2} Hz ({})", 1.0 / period.as_secs_f64(), if unc_on() { "the frame rate uncapped" } else { "the frame rate limited" });
+            }
         }
-        let uncapped = period == uncapped_period;
+        let uncapped = unc_on();
         let vrr = hz.is_none() && crate::vrr::active();
-        let lock = if hz.is_none() && !vrr { crate::displayclock::lock() } else { None };
+        // (Uncapped on its own timer: not the display's grid.)
+        let lock = if hz.is_none() && !vrr && !own_timer() { crate::displayclock::lock() } else { None };
         match lock {
             Some(s) => {
                 if locked.is_none() {

@@ -98,7 +98,7 @@ const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 8] = [
+static ROWS: [Row; 9] = [
     Row {
         key: "async_compute",
         label: "Async compute",
@@ -154,6 +154,14 @@ static ROWS: [Row; 8] = [
         kind: Kind::Toggle,
         read: read_fallback,
         write: write_fallback,
+    },
+    Row {
+        key: "uncapped_hz",
+        label: "Uncapped frame clock",
+        hint: "Uncapped: flips on 1 ms steps (On) or the display's 240 Hz grid (Off)",
+        kind: Kind::Toggle,
+        read: read_uncapped_hz,
+        write: write_uncapped_hz,
     },
     Row {
         key: "copy_save",
@@ -282,6 +290,19 @@ fn write_fallback(on: bool) {
     set_tune("async_gfx_fallback", on as u64);
 }
 
+fn read_uncapped_hz() -> Val {
+    match tune::value("uncapped_hz") {
+        None => Val::new(false, "Not in this build"),
+        Some(0) => Val::new(false, "240 Hz steps"),
+        Some(_) => Val::new(true, "1 ms"),
+    }
+}
+
+fn write_uncapped_hz(on: bool) {
+    // (Live: the vblank thread reads it at each pass; only with the frame rate uncapped.)
+    set_tune("uncapped_hz", if on { 1000 } else { 0 });
+}
+
 fn read_copy() -> Val {
     if ARMED.load(Relaxed) {
         Val::new(false, "Waiting... (Enter cancels)")
@@ -371,6 +392,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "shader_notice" => push(if env_set("DS_SHADER_NOTICE") { Boot::EnvWins("DS_SHADER_NOTICE") } else { Boot::Notice(if on { 2 } else { 0 }) }),
             "startup_preload" if !on => push(if env_set("DS_STARTUP_PRELOAD") { Boot::EnvWins("DS_STARTUP_PRELOAD") } else { Boot::PreloadOff }),
             "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
+            "uncapped_hz" => push(if env_set("DS_UNCAPPED_HZ") { Boot::EnvWins("DS_UNCAPPED_HZ") } else { Boot::Tune("uncapped_hz", if on { 1000 } else { 0 }) }),
             "async_gfx_fallback" => push(if env_set("DS_ASYNC_GFX_FALLBACK") { Boot::EnvWins("DS_ASYNC_GFX_FALLBACK") } else { Boot::Tune("async_gfx_fallback", on as u64) }),
             _ => {}
         }
@@ -1079,6 +1101,8 @@ mod tests {
         assert_eq!(steps(saved("pkrtz_rtz", false), &none), vec![Boot::Tune("pkrtz_rtz", 0)]);
         assert_eq!(steps(saved("pkrtz_rtz", true), &|e| e == "DS_PKRTZ_RTZ"), vec![Boot::EnvWins("DS_PKRTZ_RTZ")]);
         assert_eq!(steps(saved("async_gfx_fallback", false), &none), vec![Boot::Tune("async_gfx_fallback", 0)]);
+        assert_eq!(steps(saved("uncapped_hz", false), &none), vec![Boot::Tune("uncapped_hz", 0)]);
+        assert_eq!(steps(saved("uncapped_hz", true), &|e| e == "DS_UNCAPPED_HZ"), vec![Boot::EnvWins("DS_UNCAPPED_HZ")]);
     }
 
     #[test]

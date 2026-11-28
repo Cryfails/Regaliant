@@ -439,6 +439,15 @@ fn hash_all() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_HASH_ALL").ok().as_deref() == Some("1"))
 }
 
+/// Every frame drawn: the walk's change detector is the guest write watch (`ww`) unless
+/// `DS_NATIVE_EXEC_WW=0`: a read range's pages hashed are those written since it last looked and
+/// those never hashed, for spans of `WW_MIN_PAGES` or more (smaller ones hashed whole).
+fn ww_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_WW").ok().as_deref() != Some("0"))
+}
+const WW_MIN_PAGES: u64 = 64;
+
 /// `DS_NATIVE_EXEC_DRIFT=<k>` (diagnosis, every frame drawn): every k flips a check of the
 /// next frame with no sync before it, what the executor's own state got wrong since the last
 /// hold (each hold ends synced).
@@ -1017,6 +1026,18 @@ struct FStats {
     hashed_forced: u64,
     hashed_other: u64,
     hashed_by: HashMap<(u64, u64), (u64, u64)>,
+    /// The write watch as the detector: spans looked at, those hashed whole instead (no quiet
+    /// look or memory it cannot tell), pages hashed for being written and pages left as unchanged.
+    ww_looks: u64,
+    ww_fallbacks: u64,
+    ww_written: u64,
+    ww_unchanged: u64,
+    /// Diagnosis: queries of the write watch over large hashed ranges, the pages they covered and
+    /// those marked written, and the queries it could not answer.
+    ww_probes: u64,
+    ww_seen: u64,
+    ww_marked: u64,
+    ww_untold: u64,
 
     /// Every frame drawn: flips at which the title waited for the executor (`LAG_FLIPS`), the
     /// time, and the waits that ended at `LAG_WAIT_MAX`.
@@ -1162,6 +1183,9 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
+        if ww_wanted() {
+            super::ww::enable(SPAN_BASE, SPAN_END);
+        }
         Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
@@ -1569,14 +1593,15 @@ impl Front {
         // the CPU writes into the engine's other allocators, reached the executor at the checks
         // only: its pictures between them showed a flat grey.)
         let mut force = hash_all() && !write;
-        if continuous() && !self.exact && !write && !force {
+        let by_ww = !self.exact && !write && ww_wanted() && super::ww::on();
+        if continuous() && !self.exact && !write && !force && !by_ww {
             let sample = sample_hash(base, size.min(RANGE_CAP));
             if self.rule.samples.insert(key, sample) != Some(sample) {
                 force = true;
                 self.stats.sample_walks += 1;
             }
         }
-        if !self.exact && !force && !write && self.rule.memo.contains(&key) {
+        if !self.exact && !force && !write && !by_ww && self.rule.memo.contains(&key) {
             self.stats.kept_ranges += 1;
             return;
         }
@@ -1638,6 +1663,71 @@ impl Front {
         for (o0, o1) in self.rule.own.gaps(first, end) {
             spans.extend(self.rule.checked.gaps(o0, o1));
         }
+        // (Every frame drawn, outside the compared frame: large spans by the write watch, the
+        // pages written since the walk last looked and those never hashed. ~182 MiB a flip was
+        // hashed at the main menu, of which the write watch marked ~3% written.)
+        if !exact && ww_wanted() && super::ww::on() {
+            let mut todo: Vec<u64> = Vec::new();
+            let mut rest: Vec<(u64, u64)> = Vec::new();
+            let mut dirty: Vec<u64> = Vec::new();
+            for &(g0, g1) in &spans {
+                if g1 - g0 < WW_MIN_PAGES {
+                    rest.push((g0, g1));
+                    continue;
+                }
+                dirty.clear();
+                if !super::ww::dirty(g0, g1, &mut dirty) {
+                    self.stats.ww_fallbacks += 1;
+                    rest.push((g0, g1));
+                    continue;
+                }
+                self.stats.ww_looks += 1;
+                let mut d = dirty.iter().peekable();
+                for p in g0..g1 {
+                    let written = d.next_if(|&&x| x == p).is_some();
+                    if written || !self.rule.hashes.contains_key(&p) {
+                        self.stats.walked_r += 1;
+                        if whole || readable(p << 12, PAGE) {
+                            todo.push(p);
+                            if written {
+                                self.stats.ww_written += 1;
+                            }
+                        } else {
+                            self.stats.unreadable += 1;
+                            unreadable += 1;
+                            self.rule.set_hash(p, 0);
+                        }
+                    } else {
+                        self.stats.ww_unchanged += 1;
+                    }
+                }
+                self.rule.checked.add(g0, g1);
+            }
+            // (Small spans: every page hashed.)
+            for (g0, g1) in rest {
+                for p in g0..g1 {
+                    self.stats.walked_r += 1;
+                    if whole || readable(p << 12, PAGE) {
+                        todo.push(p);
+                    } else {
+                        self.stats.unreadable += 1;
+                        unreadable += 1;
+                        self.rule.set_hash(p, 0);
+                    }
+                }
+                self.rule.checked.add(g0, g1);
+            }
+            let hashes = hash_pages(&todo);
+            self.stats.hashed += PAGE * todo.len() as u64;
+            for (&p, &h) in todo.iter().zip(&hashes) {
+                if self.rule.hashes.get(&p) != Some(&h) {
+                    ups.push(p);
+                    self.rule.set_hash(p, h);
+                }
+            }
+            self.last_unreadable = unreadable;
+            return;
+        }
         // (The pages to hash collected first, hashed together, on several threads when many,
         // then judged in order: hashing was ~24 ms a flip of the title's walk at the main menu,
         // ~190 MiB a flip.)
@@ -1689,6 +1779,20 @@ impl Front {
             self.rule.checked.add(g0, g1);
             if exact {
                 self.frame_read.add(g0, g1);
+            }
+        }
+        // (Diagnosis: of the pages hashed in large ranges, how many the guest write watch marks
+        // written now, a query that resets nothing: whether main's takes reset them.)
+        if todo.len() >= 1024 && self.stats.ww_probes < 4000 {
+            self.stats.ww_probes += 1;
+            let (lo, hi) = (todo[0] << 12, (todo[todo.len() - 1] + 1) << 12);
+            let mut w = Vec::new();
+            if crate::mem::written_pages(lo, hi, &mut w).is_some() {
+                let set: HashSet<u64> = w.iter().map(|a| a >> 12).collect();
+                self.stats.ww_marked += todo.iter().filter(|p| set.contains(p)).count() as u64;
+                self.stats.ww_seen += todo.len() as u64;
+            } else {
+                self.stats.ww_untold += 1;
             }
         }
         let hashes = hash_pages(&todo);
@@ -2870,11 +2974,19 @@ impl Front {
             by.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
             let top: Vec<String> = by.iter().take(8).map(|&((b, sz), (n, calls))| format!("{b:#x}+{:.1} MiB: {:.1} MiB a flip in {:.1} walks a flip (allocator {})", sz as f64 / 1048576.0, n as f64 / 1048576.0 / fl, calls as f64 / fl, crate::engine::owner(b))).collect();
             crate::info!(
-                "native exec: the last {} flips' hashing by kind: {:.1} MiB a flip of frame allocators' pages, {:.1} of static ones walked again for a changed sample, {:.1} of other static ones; the largest ranges: {}",
+                "native exec: the last {} flips' hashing by kind: {:.1} MiB a flip of frame allocators' pages, {:.1} of static ones walked again for a changed sample, {:.1} of other static ones; the write watch marks written {} of {} pages of large hashed ranges ({} queries, {} it could not answer); as the detector: {} spans looked at, {} hashed whole, {:.1} MiB a flip hashed for being written, {:.1} MiB a flip left as unchanged; the largest ranges: {}",
                 check_every(),
                 (st.hashed_framed * PAGE) as f64 / 1048576.0 / fl,
                 (st.hashed_forced * PAGE) as f64 / 1048576.0 / fl,
                 (st.hashed_other * PAGE) as f64 / 1048576.0 / fl,
+                st.ww_marked,
+                st.ww_seen,
+                st.ww_probes,
+                st.ww_untold,
+                st.ww_looks,
+                st.ww_fallbacks,
+                (st.ww_written * PAGE) as f64 / 1048576.0 / fl,
+                (st.ww_unchanged * PAGE) as f64 / 1048576.0 / fl,
                 top.join("; ")
             );
         }

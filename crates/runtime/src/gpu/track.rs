@@ -640,6 +640,8 @@ pub struct HostWrite(Option<u64>, u64, u64);
 
 impl Drop for HostWrite {
     fn drop(&mut self) {
+        // (After the write too: a look between the two would take the first mark.)
+        crate::native_rt::ww::host_written(self.1, self.2);
         super::homes::cpu_written(self.1, self.2);
         super::resident::host_write_end(self.1, self.2);
         super::fe2::host_write_end(self.1, self.2);
@@ -657,6 +659,7 @@ impl Drop for HostWrite {
 /// writable while the returned guard lives.
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     note_event("host write", base, len);
+    crate::native_rt::ww::host_written(base, len);
     super::precache::invalidate(base, len);
     super::resident::host_write_begin(base, len);
     super::fe2::host_write_begin(base, len);
@@ -782,6 +785,7 @@ pub const REMAP_PROTECT: u8 = 2;
 /// on re-arming) and overlapping regions are dirty.
 pub fn remapped(base: u64, len: u64, op: u8) {
     note_event(["commit", "decommit", "protection"][(op as usize).min(2)], base, len);
+    crate::native_rt::ww::host_written(base, len);
     super::exec::note_remap_over_imports(base, len, op);
     super::precache::invalidate(base, len);
     super::homes::remapped(base, len);

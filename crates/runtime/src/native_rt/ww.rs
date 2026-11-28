@@ -1,0 +1,146 @@
+//! The guest write watch as the every-frame walk's change detector (NATIVE.md): which guest
+//! pages the CPU wrote since the walk last hashed them, so that it hashes those and the pages it
+//! never hashed instead of every page a command names (~182 MiB a flip at the main menu, of which
+//! the write watch marked ~3% written).
+//!
+//! The OS's marks are main's: its takes (`mem::take_written`) reset what they report. A page the
+//! walk must look at again is one the OS still marks (`mem::written_pages`, a query that resets
+//! nothing) or one a take of main's reported since the walk last looked: `take_end` marks those in
+//! a bitmap here, and the walk clears the marks it read. A take resets the OS's marks before it
+//! marks them here, so the walk's look (`dirty`) counts only when no take was under way at its
+//! start and none began or ended during it; else it looks again, and after `LOOK_TRIES` the range
+//! is hashed as before. Writes the kernel makes for main (file reads into guest memory) and
+//! mapping changes are marked here too (`host_written`).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+static ON: AtomicBool = AtomicBool::new(false);
+/// Main's takes under way, and those ended (`take_begin`, `take_end`).
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+static ENDED: AtomicU64 = AtomicU64::new(0);
+/// The pages main's takes reported since the walk last looked at them: a bit a page of
+/// [`BASE`, `END`).
+static BITS: OnceLock<Vec<AtomicU64>> = OnceLock::new();
+static BASE: AtomicU64 = AtomicU64::new(0);
+static END: AtomicU64 = AtomicU64::new(0);
+/// Looks taken again before the range is hashed as before, and how long one waits for main's
+/// takes under way to end.
+const LOOK_TRIES: u32 = 8;
+const QUIET_WAIT: Duration = Duration::from_millis(2);
+
+/// Starts the detector for guest [base, end) (the executor's span).
+pub fn enable(base: u64, end: u64) {
+    let words = (((end - base) >> 12) as usize).div_ceil(64);
+    if BITS.set((0..words).map(|_| AtomicU64::new(0)).collect()).is_ok() {
+        BASE.store(base, Ordering::Relaxed);
+        END.store(end, Ordering::Relaxed);
+        ON.store(true, Ordering::SeqCst);
+        crate::info!("native exec: the walk's change detector is the guest write watch ({} MiB of marks)", words * 8 >> 20);
+    }
+}
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// A take of main's begins (before it resets anything): true when counted.
+pub fn take_begin() -> bool {
+    if !ON.load(Ordering::SeqCst) {
+        return false;
+    }
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    true
+}
+
+/// A take of main's ended, reporting (and having reset) `pages` (page addresses).
+pub fn take_end(counted: bool, pages: &[u64]) {
+    if !counted {
+        return;
+    }
+    mark(pages.iter().map(|&a| a >> 12));
+    ENDED.fetch_add(1, Ordering::SeqCst);
+    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Guest [base, base + len) written outside the write watch's sight, or its mapping changed.
+pub fn host_written(base: u64, len: u64) {
+    if !ON.load(Ordering::Relaxed) || len == 0 {
+        return;
+    }
+    mark((base >> 12)..((base + len - 1) >> 12) + 1);
+}
+
+fn mark(pages: impl Iterator<Item = u64>) {
+    let Some(bits) = BITS.get() else { return };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    for p in pages {
+        if p >= b && p < e {
+            let i = (p - b) as usize;
+            bits[i / 64].fetch_or(1 << (i % 64), Ordering::SeqCst);
+        }
+    }
+}
+
+/// The pages of [p0, p1) (page numbers) written since the walk last looked at them, into `out`
+/// (in order, without repeats), their marks here taken; false when no quiet look could be had or
+/// the write watch cannot tell for this memory (hash the range as before then).
+pub fn dirty(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
+    let Some(bits) = BITS.get() else { return false };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    if p0 < b || p1 > e || p1 <= p0 {
+        return false;
+    }
+    let mut os: Vec<u64> = Vec::new();
+    for _ in 0..LOOK_TRIES {
+        let t0 = Instant::now();
+        while IN_FLIGHT.load(Ordering::SeqCst) != 0 && t0.elapsed() < QUIET_WAIT {
+            std::hint::spin_loop();
+        }
+        if IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+            continue;
+        }
+        let e0 = ENDED.load(Ordering::SeqCst);
+        os.clear();
+        if crate::mem::written_pages(p0 << 12, p1 << 12, &mut os).is_none() {
+            return false;
+        }
+        // The marks of [p0, p1) as they stand (read, not yet taken).
+        let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);
+        let mut seen: Vec<(usize, u64)> = Vec::new();
+        for (w, word) in bits.iter().enumerate().take(w1 + 1).skip(w0) {
+            let mut v = word.load(Ordering::SeqCst);
+            let lo = b + 64 * w as u64;
+            if lo < p0 {
+                v &= !0u64 << (p0 - lo);
+            }
+            if lo + 64 > p1 {
+                v &= !0u64 >> (lo + 64 - p1);
+            }
+            if v != 0 {
+                seen.push((w, v));
+            }
+        }
+        if IN_FLIGHT.load(Ordering::SeqCst) != 0 || ENDED.load(Ordering::SeqCst) != e0 {
+            continue;
+        }
+        // A quiet look: the marks read are taken (marks set since stay), and the pages are those
+        // the OS marks and those marked here.
+        let mut v: Vec<u64> = os.iter().map(|a| a >> 12).filter(|&p| p >= p0 && p < p1).collect();
+        for (w, m) in seen {
+            bits[w].fetch_and(!m, Ordering::SeqCst);
+            let lo = b + 64 * w as u64;
+            let mut m = m;
+            while m != 0 {
+                v.push(lo + m.trailing_zeros() as u64);
+                m &= m - 1;
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        out.extend(v);
+        return true;
+    }
+    false
+}

@@ -189,8 +189,9 @@ static SNAPS: parking_lot::Mutex<BTreeMap<usize, Snap>> = parking_lot::Mutex::ne
 /// The next snapshot's id.
 static SNAP_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Every frame drawn: at most this many snapshots kept (the oldest dropped: an executor that
-/// stopped taking them).
-const SNAPS_MAX: usize = 4096;
+/// stopped taking them). ~205 a flip at the intro, ~7 KB each on average; at 4,096 an executor
+/// ~20 flips behind (checks every 600) missed 6% of them.
+const SNAPS_MAX: usize = 16384;
 /// Every frame drawn: how long the executor waits at a wait's snapshot for its copy (the
 /// label not yet set in guest memory) before going on without it.
 const SNAP_WAIT: Duration = Duration::from_millis(100);
@@ -2530,7 +2531,13 @@ impl Front {
                 crate::info!("native exec: the missed reply came at flip {}; this flip syncs", self.flips);
             }
         }
-        if self.pending.is_none() && self.flips >= check_from() && (self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
+        // (Every frame drawn: the first sync at the first flip drawn, `DS_NATIVE_EXEC_CHECK_FROM`;
+        // at the next multiple of the checks' interval its frames until then were drawn unsynced,
+        // ~300 flat pictures in the window with checks every 600. A second sync right after the
+        // first check, which fills the executor's images from main's, did not keep the intro's
+        // pictures right: NATIVE-TRIED.md 2026-11-28.)
+        let first = continuous() && self.checks == 0;
+        if self.pending.is_none() && self.flips >= check_from() && (first || self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);

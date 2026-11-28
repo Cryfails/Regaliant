@@ -3143,6 +3143,8 @@ impl Exec {
                             key = key2;
                             hkey = hkey2;
                             ASYNC_GFX_WAITED[6].fetch_add(1, Ordering::Relaxed);
+                            // (`async_gfx_queue` counted it as left out; it is drawn.)
+                            ASYNC_GFX_STATS[0].fetch_sub(1, Ordering::Relaxed);
                             pipe2
                         } else {
                         let t = std::time::Instant::now();

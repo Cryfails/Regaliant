@@ -69,8 +69,10 @@ pub struct IStats {
     pub feeds: u64,
     /// Every frame drawn: textures given back for want of use, and their bytes (`evict_unused`).
     pub evicted: u64,
-    /// Views made null descriptors for a T# of no known format (`make_view`).
+    /// Views made null descriptors for a T# of no known format (`make_view`), and those of them for
+    /// a base outside guest memory.
     pub null_tsharps: u64,
+    pub outside_tsharps: u64,
     /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
     /// those that could not be, those given up for a write of the executor's (`writable`) and
     /// for main's image of them gone or moved, and imports given back.
@@ -154,6 +156,8 @@ pub struct Reg {
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
     share_later: std::collections::VecDeque<(ImageKey, u32)>,
+    /// The executor's flip of each image's last draw to it or depth feed into it (`evict_unused`).
+    last_drawn: HashMap<ImageKey, u64>,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -344,6 +348,10 @@ impl Reg {
     fn image_for(&mut self, ex: &mut Exec, raw: &[u32; 8]) -> Result<ImageKey, String> {
         let t = Tsharp::decode(raw);
         let key = Images::key_of(&t).ok_or_else(|| format!("T# format {} unsupported", t.format))?;
+        // (No image for a T# whose base is not guest memory: `make_view`.)
+        if !crate::gpu::cp::guest_readable(key.base, 4) {
+            return Err(format!("T# base {:#x} outside guest memory", key.base));
+        }
         self.resolve(ex, &key)
     }
 
@@ -465,6 +473,7 @@ impl Reg {
         let (s, d) = (&self.images[&src].n, &self.images[&k].n);
         ex.copy_through(s, d, layers, texel)?;
         self.fed.insert(k, g);
+        self.last_drawn.insert(k, self.now);
         self.stats.feeds += 1;
         Ok(())
     }
@@ -678,6 +687,44 @@ impl Reg {
         }
     }
 
+    /// The executor's own images (not over main's memory) in short: by what it did with them,
+    /// and the largest.
+    pub fn private_report(&self) -> String {
+        let mut by: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+        let mut list: Vec<(u64, ImageKey, &'static str)> = Vec::new();
+        let later: HashSet<ImageKey> = self.share_later.iter().map(|(k, _)| *k).collect();
+        for (k, img) in &self.images {
+            if img.n.shared {
+                continue;
+            }
+            let kind = if self.last_drawn.contains_key(k) || self.drawn.contains(k) {
+                "drawn to"
+            } else if self.written.contains_key(k) {
+                "stored to"
+            } else if self.fed.contains_key(k) {
+                "fed"
+            } else if self.no_share.contains(k) {
+                "written once"
+            } else if later.contains(k) {
+                "waiting to share"
+            } else if self.unfilled.contains_key(k) {
+                "unfilled"
+            } else {
+                "sampled only"
+            };
+            let e = by.entry(kind).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += img.n.bytes;
+            list.push((img.n.bytes, *k, kind));
+        }
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        format!(
+            "by use: {}; the largest: {}",
+            by.iter().map(|(k, (n, b))| format!("{k} {n} ({} MiB)", b >> 20)).collect::<Vec<_>>().join(", "),
+            list.iter().take(10).map(|(b, k, kind)| format!("{:#x} {}x{}x{} {:?} {} levels {} MiB {kind}", k.base, k.width, k.height, k.layers, k.format, k.levels, b >> 20)).collect::<Vec<_>>().join("; ")
+        )
+    }
+
     /// Whether the image of `key` is made over main's memory (`share`).
     pub fn is_shared(&self, key: &ImageKey) -> bool {
         self.shared.contains_key(key)
@@ -804,7 +851,15 @@ impl Reg {
             return Err("multisampled".into());
         }
         let t = Tsharp::decode(&raw);
-        let Some(tformat) = Images::key_of(&t).map(|k| k.format) else {
+        // (A T# whose base is not guest memory names no image either: garbage read as a
+        // descriptor. At the gate's first gameplay frames such T#s (bases like 0x24c18f130500,
+        // 15898x3212 R16G16_UINT) made ~6 GB of images in ten seconds and video memory ran out,
+        // run -192652; main's cache gives them its dummy.)
+        let in_guest = crate::gpu::cp::guest_readable(t.base, 4);
+        if !in_guest {
+            self.stats.outside_tsharps += 1;
+        }
+        let Some(tformat) = Images::key_of(&t).map(|k| k.format).filter(|_| in_guest) else {
             // (A T# of no format the executor knows: a null descriptor, its reads zeros, as a
             // view of nothing reads on the GPU. Failing it failed the whole draw: at the gate's load
             // the fog's vertex program (d0e2c01d5d45f0a9) was left out and the scene under the fog
@@ -933,71 +988,53 @@ impl Reg {
         Ok(())
     }
 
-    /// Every frame drawn: the textures no heap index made ready in the last `keep` flips gave
-    /// back (their views and image retired once the GPU passes the work recorded so far; a later
-    /// use makes them again, filled from main's cache). Images the executor stores to, draws to
-    /// or feeds keep their content and stay. Returns the images and bytes given back.
+    /// Every frame drawn: the images not used in the last `keep` flips given back (their views and
+    /// image retired once the GPU passes the work recorded so far; a later use makes them again,
+    /// filled from main's cache or over main's memory). A use: a heap index of one of its views
+    /// made ready, or a draw to it or a depth feed into it (`last_drawn`). Not a depth image whose
+    /// stencil plane the draws sample (its stencil views are not the image's view users), nor
+    /// one not yet filled. Returns the images and bytes given back.
     pub fn evict_unused(&mut self, ex: &mut Exec, keep: u64) -> (u64, u64) {
         let now = self.now;
         if now <= keep {
             return (0, 0);
         }
         let last = |idx: &[Vec<u64>; 2], i: u32, st: bool| idx[st as usize].get(i as usize).copied().unwrap_or(0);
-        // (Never an image the executor draws to or stores to: a sync clears `drawn` and `written`,
-        // and after a drift check's 5.7 s hold a round gave back 45 images, render targets among
-        // them; the next draws rendered through their cached attachment views into freed memory
-        // and the executor's device was lost, run -162812.)
-        let targets: HashSet<ImageKey> = self.att.keys().map(|a| a.0).collect();
-        let stored: HashSet<ImageKey> = self.view_users.iter().filter(|(_, v)| v.iter().any(|u| u.1)).map(|(k, _)| *k).collect();
+        // (Images the executor drew or stored to are judged by their last use too: kept until a
+        // sync before, and with checks rare there is none, the load's passing targets held ~5.7
+        // GB at the gate's first gameplay frames and video memory ran out, run -191612. Their
+        // attachment views go with them, `retire_one`; a drift check's hold once gave back
+        // targets whose cached attachment views later draws used, run -162812.)
         let victims: Vec<ImageKey> = self
             .images
             .keys()
-            .filter(|k| !targets.contains(k) && !stored.contains(k) && !self.written.contains_key(k) && !self.drawn.contains(k) && !self.fed.contains_key(k) && !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
-            .filter(|k| self.view_users.get(k).is_some_and(|v| !v.is_empty() && v.iter().all(|&(i, st, _)| last(&self.idx_flip, i, st) + keep < now)))
+            .filter(|k| !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
+            .filter(|k| {
+                let v = self.view_users.get(k).and_then(|v| v.iter().map(|&(i, st, _)| last(&self.idx_flip, i, st)).max());
+                let d = self.last_drawn.get(k).copied();
+                (v.is_some() || d.is_some()) && v.unwrap_or(0).max(d.unwrap_or(0)) + keep < now
+            })
             .copied()
             .collect();
         if victims.is_empty() {
             return (0, 0);
         }
         let (mut n, mut bytes) = (0u64, 0u64);
-        let mut gone: HashSet<vk::ImageView> = HashSet::new();
         for k in victims {
-            let Some(img) = self.images.remove(&k) else { continue };
-            let mut views = Vec::new();
-            for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
-                // (Made again at its next use.)
-                self.made.remove(&(i, st as u32));
-                for v in vs {
-                    if gone.insert(v) {
-                        views.push(v);
-                    }
-                }
+            if let Some(b) = self.retire_one(ex, k) {
+                self.written.remove(&k);
+                self.drawn.remove(&k);
+                self.fed.remove(&k);
+                self.write_gen.remove(&k);
+                self.last_drawn.remove(&k);
+                n += 1;
+                bytes += b;
             }
-            // (Its attachment views too, should it have any.)
-            let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == k).copied().collect();
-            for a in att {
-                if let Some(v) = self.att.remove(&a) {
-                    if gone.insert(v) {
-                        views.push(v);
-                    }
-                }
-            }
-            self.alias.retain(|_, v| *v != k);
-            if let Some(v) = self.at_base.get_mut(&k.base) {
-                v.retain(|x| *x != k);
-            }
-            self.seqs.remove(&k);
-            self.used.remove(&k);
-            n += 1;
-            bytes += img.n.bytes;
-            ex.retire_image(img.n, views);
         }
-        self.views.retain(|v| !gone.contains(v));
         self.stats.evicted += n;
         self.stats.evicted_bytes += bytes;
         (n, bytes)
     }
-
     /// The T# and view registered at heap index `i` (`storage`: the storage heap's).
     pub fn registered(&self, i: u32, storage: bool) -> Option<([u32; 8], View)> {
         if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.copied()
@@ -1724,6 +1761,7 @@ impl Reg {
         let k = self.writable(ex, &k)?;
         self.unfilled.remove(&k);
         self.drawn.insert(k);
+        self.last_drawn.insert(k, self.now);
         let img = &self.images[&k];
         let level = s.mip.min(k.levels.max(1) - 1);
         let layer = if k.ty3d { 0 } else { s.slice.min(k.layers.max(1) - 1) };

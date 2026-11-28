@@ -4416,6 +4416,9 @@ impl Run {
                 self.stats.tsharp_bad,
                 self.stats.tsharp_full
             );
+            if shares_textures() {
+                crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
+            }
         }
         self.last_rep = Some(cur);
     }

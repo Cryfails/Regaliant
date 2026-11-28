@@ -101,7 +101,7 @@ const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 11] = [
+static ROWS: [Row; 12] = [
     Row {
         key: "async_compute",
         label: "Async compute",

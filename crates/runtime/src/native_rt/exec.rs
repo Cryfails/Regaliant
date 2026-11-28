@@ -428,6 +428,44 @@ fn lag_flips() -> u64 {
 }
 const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
 
+/// The executor's ops by kind, for its time by kind (`Run::report_time`).
+const OP_KINDS: [&str; 14] = ["uploads", "dispatches", "CP writes", "waits", "fills", "fast clears", "image fills", "snapshot marks", "copies", "flips", "views", "barriers", "draws", "ends"];
+
+fn op_kind(o: &Op) -> usize {
+    match o {
+        Op::Upload(_) => 0,
+        Op::Dispatch(_) => 1,
+        Op::Write { .. } => 2,
+        Op::Wait { .. } => 3,
+        Op::Fill { .. } => 4,
+        Op::FastClear(_) => 5,
+        Op::ImageFill { .. } => 6,
+        Op::SnapMark(_) => 7,
+        Op::Copy { .. } => 8,
+        Op::Flip(..) => 9,
+        Op::Views(..) => 10,
+        Op::Barrier => 11,
+        Op::Draw(_) => 12,
+        Op::End => 13,
+    }
+}
+
+/// The executor's totals at its last time report (`Run::report_time`).
+#[derive(Clone, Copy)]
+struct TimeRep {
+    at: Instant,
+    flips: u64,
+    busy: Duration,
+    idle: Duration,
+    blocked: Duration,
+    wait_ns: u64,
+    flush_ns: u64,
+    upload_bytes: u64,
+    snap_bytes: u64,
+    kinds: [Duration; 14],
+    snap_apply: Duration,
+}
+
 /// The flips among `ops`.
 fn flips_of<'a>(ops: impl IntoIterator<Item = &'a Op>) -> u64 {
     ops.into_iter().filter(|o| matches!(o, Op::Flip(..))).count() as u64
@@ -767,6 +805,34 @@ struct FastClearOp {
     clear: [u32; 2],
     known: Option<u32>,
     layers: u128,
+    /// What wrote the metadata (a program's hash; 1: a DMA copy): the decisions the executor
+    /// predicts are kept by it.
+    writer: u64,
+}
+
+/// Every frame drawn: what the GPU writes into an image's memory (a fill's zeros, a fast clear's
+/// code) predicted from the frame before instead of read back from the mirror, which waits for
+/// all the executor's work (8.4 ms a flip of image fills and 5 ms of fast clears at the main
+/// menu, its thread 100% busy at ~30 flips a second); each prediction is checked by a probe read
+/// later (`DS_NATIVE_EXEC_PREDICT=0`: read back every time).
+fn predict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_PREDICT").ok().as_deref() != Some("0"))
+}
+
+/// A prediction checked by probes (`Run::poll_probes`).
+enum ProbeWhat {
+    /// An image fill: the image and writer, whether its memory was predicted zero.
+    Fill((crate::gpu::images::ImageKey, u64), bool),
+    /// A fast clear: the metadata address and writer, the uniform word predicted.
+    Clear((u64, u64), Option<u32>),
+}
+
+struct ProbeCheck {
+    what: ProbeWhat,
+    /// The probes' slots and lengths, and the timeline value once all are there.
+    slots: Vec<(usize, usize)>,
+    after: u64,
 }
 
 /// A 64-bit FNV-1a hash of dwords (diagnosis).
@@ -820,7 +886,7 @@ enum Op {
     FastClear(Box<FastClearOp>),
     /// A write or fill over [base, base + len) that may cover images'
     /// memory, the value it stores when known (`Front::image_fills`).
-    ImageFill { base: u64, len: u64, value: Option<u32> },
+    ImageFill { base: u64, len: u64, value: Option<u32>, writer: u64 },
     /// The work after it in its submission reads what snapshot `k` holds
     /// (`Snap`): made an Upload of it at the release.
     SnapMark(usize),
@@ -2082,8 +2148,8 @@ impl Front {
         self.stats.dispatches += 1;
         let t_f = Instant::now();
         for (b, n) in wranges {
-            self.fast_clears(b, b + n, None);
-            self.image_fills(b, n, None);
+            self.fast_clears(b, b + n, None, prog.hash);
+            self.image_fills(b, n, None, prog.hash);
         }
         self.stats.ns_fill += t_f.elapsed().as_nanos() as u64;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -2597,7 +2663,7 @@ impl Front {
     /// its sharing of a block between images): an op after the write for
     /// each surface whose metadata it reaches (`known`: a fill's value; a
     /// fill must cover a block's first dword).
-    fn fast_clears(&mut self, b: u64, e: u64, known: Option<u32>) {
+    fn fast_clears(&mut self, b: u64, e: u64, known: Option<u32>, writer: u64) {
         if self.metas.is_empty() || e <= b {
             return;
         }
@@ -2624,16 +2690,16 @@ impl Front {
             }
         }
         for (meta, key, clear, layers) in hits {
-            self.ops.push(Op::FastClear(Box::new(FastClearOp { key, meta, clear, known, layers })));
+            self.ops.push(Op::FastClear(Box::new(FastClearOp { key, meta, clear, known, layers, writer })));
             self.stats.fast_clears += 1;
         }
     }
 
     /// A write or fill of [b, b + n) that reaches an image's base: an op the
     /// executor decides on with its images (`Run::image_fill`).
-    fn image_fills(&mut self, b: u64, n: u64, value: Option<u32>) {
+    fn image_fills(&mut self, b: u64, n: u64, value: Option<u32>, writer: u64) {
         if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
-            self.ops.push(Op::ImageFill { base: b, len: n, value });
+            self.ops.push(Op::ImageFill { base: b, len: n, value, writer });
         }
     }
 
@@ -2641,7 +2707,7 @@ impl Front {
         let (first, n) = (data.first().copied(), data.len() as u64);
         self.ops.push(Op::Write { addr, data });
         self.stats.writes += 1;
-        self.fast_clears(addr, addr + 4 * n, first);
+        self.fast_clears(addr, addr + 4 * n, first, 0);
     }
 
     /// A CP effect the walk met (its packet's payload).
@@ -2747,8 +2813,8 @@ impl Front {
                         self.upload(ups);
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
                         self.stats.fills += 1;
-                        self.fast_clears(dst, dst + bytes, Some(src as u32));
-                        self.image_fills(dst, bytes, Some(src as u32));
+                        self.fast_clears(dst, dst + bytes, Some(src as u32), 0);
+                        self.image_fills(dst, bytes, Some(src as u32), 0);
                     }
                     0 | 3 if !sas && in_span(src, bytes) && bytes <= 32 << 20 => {
                         self.take(src, bytes, false, 0, &mut ups);
@@ -2756,8 +2822,8 @@ impl Front {
                         self.upload(ups);
                         self.ops.push(Op::Copy { src, dst, bytes });
                         self.stats.copies += 1;
-                        self.fast_clears(dst, dst + bytes, None);
-                        self.image_fills(dst, bytes, None);
+                        self.fast_clears(dst, dst + bytes, None, 1);
+                        self.image_fills(dst, bytes, None, 1);
                     }
                     _ => *self.stats.other.entry(opc).or_insert(0) += 1,
                 }
@@ -3124,6 +3190,17 @@ struct XStats {
     waits_cross: u64,
     waits_flip: u64,
     waits_cpu: u64,
+    /// The thread's time by kind of op (`OP_KINDS`), and the snapshots' applying before ops
+    /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
+    t_kinds: [Duration; 14],
+    t_snap_apply: Duration,
+    /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
+    /// and checks skipped (no probe slot).
+    fill_predicted: u64,
+    clear_predicted: u64,
+    probes_checked: u64,
+    mispredicts: u64,
+    probes_skipped: u64,
 }
 
 /// The executor thread's state.
@@ -3184,6 +3261,13 @@ struct Run {
     cur_snap: HashMap<u32, usize>,
     /// Holds (syncs and checks) answered.
     holds: u64,
+    /// The totals at the last time report (`report_time`).
+    last_rep: Option<TimeRep>,
+    /// Every frame drawn: the decisions of image fills and fast clears by (what, writer)
+    /// (`predict`), and the probes that check them.
+    fill_decisions: HashMap<(crate::gpu::images::ImageKey, u64), bool>,
+    clear_decisions: HashMap<(u64, u64), Option<u32>>,
+    probe_checks: Vec<ProbeCheck>,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
@@ -3485,7 +3569,7 @@ impl Run {
                 // back too: their buffer's content.)
                 let after = self.sample_after > 0;
                 self.sample_after = self.sample_after.saturating_sub(1);
-                if self.share_n <= 6 || self.share_n % 30 == 0 || after {
+                if self.share_n <= 6 || self.share_n % 600 == 0 || after {
                     let at = self.img.at_base(a);
                     if let Some((_, _, bgra)) = self.img.picture_at(&mut self.ex, a) {
                         let (mean, dev) = super::present::stats(&bgra);
@@ -3567,6 +3651,124 @@ impl Run {
         }
     }
 
+    /// Every frame drawn: a prediction's probes recorded after the work before them (their bytes
+    /// read at a later flip, `poll_probes`): (address, bytes) each; one outside the span counts
+    /// as non-zero, as a read of it did.
+    fn check_later(&mut self, what: ProbeWhat, ranges: &[(u64, u64)]) {
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        let mut after = 0u64;
+        for &(a, n) in ranges {
+            if !in_span(a, n) {
+                slots.push((usize::MAX, n as usize));
+                continue;
+            }
+            match self.ex.probe(a, n) {
+                Ok((slot, v)) => {
+                    slots.push((slot, n as usize));
+                    after = after.max(v);
+                }
+                Err(_) => {
+                    for &(s, _) in &slots {
+                        if s != usize::MAX {
+                            self.ex.probe_release(s);
+                        }
+                    }
+                    self.stats.probes_skipped += 1;
+                    return;
+                }
+            }
+        }
+        self.probe_checks.push(ProbeCheck { what, slots, after });
+    }
+
+    /// Every frame drawn, at a flip: the predictions whose probes are done checked; a wrong one
+    /// counted, logged and made right for the next time.
+    fn poll_probes(&mut self) {
+        if self.probe_checks.is_empty() {
+            return;
+        }
+        let checks = std::mem::take(&mut self.probe_checks);
+        let mut keep = Vec::new();
+        for c in checks {
+            if !self.ex.done(c.after) {
+                keep.push(c);
+                continue;
+            }
+            let bytes: Vec<Option<Vec<u8>>> = c.slots.iter().map(|&(s, n)| (s != usize::MAX).then(|| self.ex.probe_bytes(s, n))).collect();
+            for &(s, _) in &c.slots {
+                if s != usize::MAX {
+                    self.ex.probe_release(s);
+                }
+            }
+            self.stats.probes_checked += 1;
+            match c.what {
+                ProbeWhat::Fill(dk, predicted) => {
+                    let zero = bytes.iter().all(|b| b.as_ref().is_some_and(|b| b.iter().all(|&x| x == 0)));
+                    if zero != predicted {
+                        self.stats.mispredicts += 1;
+                        if self.stats.mispredicts <= 8 {
+                            crate::info!("native exec: an image fill predicted wrongly at flip {}: {:#x} {}x{}x{} {:?} written by {:016x} {} (predicted {})", self.flips, dk.0.base, dk.0.width, dk.0.height, dk.0.layers, dk.0.format, dk.1, if zero { "zero" } else { "not zero" }, if predicted { "zero" } else { "not zero" });
+                        }
+                        self.fill_decisions.insert(dk, zero);
+                    }
+                }
+                ProbeWhat::Clear(dk, predicted) => {
+                    let actual = bytes.first().and_then(|b| b.as_ref()).and_then(|b| {
+                        let words: Vec<u32> = b.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+                        crate::gpu::images::uniform_word(&words)
+                    });
+                    if actual != predicted {
+                        self.stats.mispredicts += 1;
+                        if self.stats.mispredicts <= 8 {
+                            crate::info!("native exec: a fast clear predicted wrongly at flip {}: metadata {:#x} written by {:016x}: {actual:x?} (predicted {predicted:x?})", self.flips, dk.0, dk.1);
+                        }
+                        self.clear_decisions.insert(dk, actual);
+                    }
+                }
+            }
+        }
+        self.probe_checks = keep;
+    }
+
+    /// Every frame drawn: the executor's time since its last report, a flip: by kind of op, the
+    /// snapshots applied before ops, idle and blocked, its GPU waits and submissions within it,
+    /// and what it uploaded.
+    fn report_time(&mut self) {
+        let st = &self.stats;
+        let x = self.ex.stats;
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply };
+        if let Some(p) = self.last_rep {
+            let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
+            let secs = (cur.at - p.at).as_secs_f64();
+            let ms = |a: Duration, b: Duration| a.saturating_sub(b).as_secs_f64() * 1e3 / fl;
+            let mut kinds: Vec<(f64, &str)> = (0..14).map(|i| (ms(cur.kinds[i], p.kinds[i]), OP_KINDS[i])).filter(|k| k.0 >= 0.01).collect();
+            kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
+            crate::info!(
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms and submitting {:.1}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked",
+                fl as u64,
+                secs,
+                fl / secs.max(1e-9),
+                ms(cur.busy, p.busy),
+                kinds.join(", "),
+                ms(cur.snap_apply, p.snap_apply),
+                self.img.stats.refresh_us as f64 / 1e3,
+                ms(cur.idle, p.idle),
+                ms(cur.blocked, p.blocked),
+                cur.wait_ns.saturating_sub(p.wait_ns) as f64 / 1e6 / fl,
+                cur.flush_ns.saturating_sub(p.flush_ns) as f64 / 1e6 / fl,
+                cur.upload_bytes.saturating_sub(p.upload_bytes) as f64 / 1048576.0 / fl,
+                cur.snap_bytes.saturating_sub(p.snap_bytes) as f64 / 1048576.0 / fl,
+                self.stats.fill_predicted,
+                self.stats.clear_predicted,
+                self.stats.probes_checked,
+                self.stats.mispredicts,
+                self.stats.probes_skipped
+            );
+        }
+        self.last_rep = Some(cur);
+    }
+
     /// Runs a queue's first op, which `passes` let through.
     fn run_front(&mut self, q: u32) {
         self.blocked.remove(&q);
@@ -3645,10 +3847,14 @@ impl Run {
             Op::Dispatch(_) => 1,
             _ => 2,
         };
+        let ok = op_kind(&o);
         let mut o = o;
         if continuous() && snaps_on() && snaps_every() {
+            let ts = Instant::now();
             self.snap_apply(q, &mut o);
+            self.stats.t_snap_apply += ts.elapsed();
         }
+        let tk = Instant::now();
         let r = match o {
             Op::Upload(v) => {
                 let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
@@ -3707,18 +3913,26 @@ impl Run {
                 self.cur_queue = q;
                 self.fast_clear(*c)
             }
-            Op::ImageFill { base, len, value } => {
+            Op::ImageFill { base, len, value, writer } => {
                 self.cur_queue = q;
-                self.image_fill(base, len, value)
+                self.image_fill(base, len, value, writer)
             }
             // (Held frames: made an Upload at the release. Every frame drawn: applied before the
             // match, `snap_apply`.)
             Op::SnapMark(_) => Ok(()),
             Op::Flip(buffer, tag) => {
                 self.flips += 1;
+                // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
+                if continuous() {
+                    self.poll_probes();
+                }
+                if continuous() && self.flips % 600 == 0 {
+                    self.report_time();
+                }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
                 if continuous() {
                     self.img.fill_pending(&mut self.ex);
+                    self.img.refresh_changed(&mut self.ex);
                 }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
                 // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
@@ -3735,6 +3949,7 @@ impl Run {
             }
             Op::End => self.ex.flush(),
         };
+        self.stats.t_kinds[ok] += tk.elapsed();
         match kind {
             0 => {
                 self.stats.t_upload += t0.elapsed();
@@ -3842,13 +4057,32 @@ impl Run {
             let v = match c.known {
                 Some(v) => v,
                 None => {
-                    let mut buf = [0u8; 64];
-                    if !in_span(meta, 64) || self.ex.read(meta, &mut buf).is_err() {
+                    if !in_span(meta, 64) {
                         self.stats.fc_unread += 1;
                         continue;
                     }
-                    let words: Vec<u32> = buf.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                    match crate::gpu::images::uniform_word(&words) {
+                    let dk = (meta, c.writer);
+                    let got = match (predict(), self.clear_decisions.get(&dk).copied()) {
+                        (true, Some(w)) => {
+                            self.stats.clear_predicted += 1;
+                            self.check_later(ProbeWhat::Clear(dk, w), &[(meta, 64)]);
+                            w
+                        }
+                        _ => {
+                            let mut buf = [0u8; 64];
+                            if self.ex.read(meta, &mut buf).is_err() {
+                                self.stats.fc_unread += 1;
+                                continue;
+                            }
+                            let words: Vec<u32> = buf.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                            let w = crate::gpu::images::uniform_word(&words);
+                            if predict() {
+                                self.clear_decisions.insert(dk, w);
+                            }
+                            w
+                        }
+                    };
+                    match got {
                         Some(v) => v,
                         None => {
                             self.stats.fc_mixed += 1;
@@ -3893,7 +4127,7 @@ impl Run {
     /// zero-fills the volumetric fog's density volume with a compute shader
     /// every frame and draws fog volumes into its slices: the executor's
     /// image kept the frame before's and the fog came out twice main's.
-    fn image_fill(&mut self, base: u64, len: u64, value: Option<u32>) -> Result<(), String> {
+    fn image_fill(&mut self, base: u64, len: u64, value: Option<u32>, writer: u64) -> Result<(), String> {
         let end = base.saturating_add(len);
         let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
         for k in keys {
@@ -3908,15 +4142,29 @@ impl Run {
             let zero = match value {
                 Some(v) => v == 0,
                 None => {
-                    let mut all = true;
-                    for at in [k.base, k.base + span / 2, k.base + span.saturating_sub(256)] {
-                        let mut buf = [0u8; 256];
-                        if !in_span(at, 256) || self.ex.read(at & !3, &mut buf).is_err() || buf.iter().any(|&x| x != 0) {
-                            all = false;
-                            break;
+                    let probes = [k.base, k.base + span / 2, k.base + span.saturating_sub(256)].map(|a| (a & !3, 256u64));
+                    let dk = (k, writer);
+                    match (predict(), self.fill_decisions.get(&dk).copied()) {
+                        (true, Some(z)) => {
+                            self.stats.fill_predicted += 1;
+                            self.check_later(ProbeWhat::Fill(dk, z), &probes);
+                            z
+                        }
+                        _ => {
+                            let mut all = true;
+                            for (at, n) in probes {
+                                let mut buf = [0u8; 256];
+                                if !in_span(at, n) || self.ex.read(at, &mut buf).is_err() || buf.iter().any(|&x| x != 0) {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            if predict() {
+                                self.fill_decisions.insert(dk, all);
+                            }
+                            all
                         }
                     }
-                    all
                 }
             };
             if !zero {
@@ -4879,7 +5127,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0 };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

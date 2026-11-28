@@ -1234,6 +1234,10 @@ pub struct Image {
     writer: u64,
     /// Its tracked region's generation (`track::gen_of`; with `source`).
     source_gen: Option<&'static std::sync::atomic::AtomicU32>,
+    /// New (`next_content_seq`) whenever its texels are written from guest memory (made,
+    /// uploaded again, overwritten through a buffer): the native line's executor fills its own
+    /// copy again when this moves (`content_seq_for`).
+    pub content_seq: u64,
     /// Its device memory and bytes, and the frame of its last use.
     mem: super::slab::Mem,
     bytes: u64,
@@ -5119,7 +5123,7 @@ impl Images {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, content_seq: next_content_seq(), hashes: [0; SLICES], checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -5846,7 +5850,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: [0; SLICES], checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), content_seq: next_content_seq(), hashes: [0; SLICES], checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -5898,7 +5902,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes, checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), content_seq: next_content_seq(), hashes, checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -6325,6 +6329,9 @@ impl Images {
                     d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[a], &[], &[]);
                 });
                 self.overwrite_clears += 1;
+                if let Some(i) = self.map.get_mut(k) {
+                    i.content_seq = next_content_seq();
+                }
                 "cleared (zeros)"
             } else if let (Some(t), false) = (layout, is_depth(k.format)) {
                 if let Err(e) = self.upload(image, *k, &t) {
@@ -6332,6 +6339,9 @@ impl Images {
                     continue;
                 }
                 self.overwrite_uploads += 1;
+                if let Some(i) = self.map.get_mut(k) {
+                    i.content_seq = next_content_seq();
+                }
                 "uploaded"
             } else {
                 self.report(format!("image {:#x} ({:?}) overwritten through a buffer with non-zero data: not applied", k.base, k.format));
@@ -6380,7 +6390,7 @@ impl Images {
                 let r = self.upload_parts(image, key, t, None, false);
                 REUPLOAD_CAUSE.with(|c| c.set(0));
                 r?;
-                self.map.get_mut(&key).unwrap().hashes = h;
+                { let i = self.map.get_mut(&key).unwrap(); i.hashes = h; i.content_seq = next_content_seq(); }
             }
         }
         if !super::track::protected() && !scrubbing() && self.map[&key].checked_frame != frame {
@@ -6396,7 +6406,7 @@ impl Images {
                 let r = self.upload_parts(image, key, t, Some(&[]), false);
                 REUPLOAD_CAUSE.with(|c| c.set(0));
                 r?;
-                self.map.get_mut(&key).unwrap().hashes = all_hashes(b, n);
+                { let i = self.map.get_mut(&key).unwrap(); i.hashes = all_hashes(b, n); i.content_seq = next_content_seq(); }
             }
         }
         if let Some((why, parts)) = super::track::take_dirty(region) {
@@ -6465,7 +6475,7 @@ impl Images {
                 }
                 s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
-            self.map.get_mut(&key).unwrap().hashes = h;
+            { let i = self.map.get_mut(&key).unwrap(); i.hashes = h; i.content_seq = next_content_seq(); }
         }
         Ok(())
     }
@@ -6535,7 +6545,7 @@ impl Images {
                 }
                 s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
-            self.map.get_mut(&job.key).unwrap().hashes = h;
+            { let i = self.map.get_mut(&job.key).unwrap(); i.hashes = h; i.content_seq = next_content_seq(); }
         }
         Ok(())
     }
@@ -6665,7 +6675,7 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             self.to_general(image, key.format);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, content_seq: next_content_seq(), hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
@@ -7138,7 +7148,7 @@ impl Images {
     /// whole, tightly packed (texels, blocks of compressed formats, the depth
     /// aspect of depth formats), and the key of the image read.
     pub fn read_level_for(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey), String> {
-        let LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size } = self.level_source(key, level, layer, count)?;
+        let LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size, .. } = self.level_source(key, level, layer, count)?;
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
         self.one_shot(|cmd| unsafe {
@@ -7160,11 +7170,9 @@ impl Images {
         Ok((out, k))
     }
 
-    /// What `read_level_for` reads, the uploads batched before it submitted and the image
-    /// marked used (not evicted meanwhile): for a reader that copies it with this cache's lock
-    /// released (the native line's fills of new images between its holds, which must not hold
-    /// the cache and main's queue through the copy's wait).
-    pub fn level_source(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<LevelSource, String> {
+    /// The cached image `level_source` and `read_level_for` read for `key`: itself, the image it
+    /// aliases, or an image at the same base of the same size and a texel of the same size.
+    fn resolve_for_read(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<ImageKey, String> {
         // (Else an image at the same base of the same size and a texel of the same size, or both
         // depth: a render target's registers key it otherwise than this cache's surfaces.)
         let near = |m: &Self| -> Option<ImageKey> {
@@ -7184,6 +7192,23 @@ impl Images {
                 None => near(self).ok_or("not cached")?,
             },
         };
+        Ok(k)
+    }
+
+    /// Main's content sequence of the image `key` resolves to and whether GPU work wrote it
+    /// (`Image::content_seq`), None when it holds none.
+    pub fn content_seq_for(&mut self, key: &ImageKey) -> Option<(u64, bool)> {
+        let k = self.resolve_for_read(key, 0, 0, 1).ok()?;
+        self.map.get(&k).map(|i| (i.content_seq, i.gpu_written))
+    }
+
+    /// What `read_level_for` reads, the uploads batched before it submitted and the image
+    /// marked used (not evicted meanwhile): for a reader that copies it with this cache's lock
+    /// released (the native line's fills of new images between its holds, which must not hold
+    /// the cache and main's queue through the copy's wait).
+    pub fn level_source(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<LevelSource, String> {
+        let k = self.resolve_for_read(key, level, layer, count)?;
+        let content_seq = self.map[&k].content_seq;
         if level >= k.levels {
             return Err(format!("level {level} of {} levels", k.levels));
         }
@@ -7205,7 +7230,7 @@ impl Images {
         let texels = if is_compressed(k.format) { (w as u64).div_ceil(4) * (h as u64).div_ceil(4) } else { w as u64 * h as u64 };
         let size = unit * texels * depth as u64 * n as u64;
         flush_uploads();
-        Ok(LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size })
+        Ok(LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size, content_seq })
     }
 
     /// Share of zero bytes in the cached image a T# resolves to, at the T#'s
@@ -8090,4 +8115,13 @@ pub struct LevelSource {
     pub layer: u32,
     pub layers: u32,
     pub size: u64,
+    /// The image's content sequence then (`Image::content_seq`).
+    pub content_seq: u64,
+}
+
+/// The source of `Image::content_seq`.
+static CONTENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_content_seq() -> u64 {
+    CONTENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

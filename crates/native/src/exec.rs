@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 pub const RING_BYTES: u64 = 64 << 20;
 /// The staging ring's bytes (uploads and readbacks).
 pub const STAGING_BYTES: u64 = 256 << 20;
+/// Probes (`Exec::probe`): host-visible slots for reads of the mirror that do not wait.
+pub const PROBE_SLOTS: usize = 1024;
+pub const PROBE_BYTES: u64 = 256;
 /// The largest single copy through the staging ring.
 const CHUNK: usize = 32 << 20;
 /// The zero page (out-of-range reads).
@@ -148,6 +151,9 @@ pub struct Exec {
     guard: Option<guard::Guard>,
     /// The picture's slots shared with another device (`share_open`).
     share: Option<share::Share>,
+    /// The probes' slots (`PROBE_SLOTS` of `PROBE_BYTES`) and those free.
+    probes: Buffer,
+    probe_free: Vec<usize>,
 }
 
 impl Exec {
@@ -160,6 +166,7 @@ impl Exec {
         let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true)?;
         let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true)?;
         let debug = gpu.buffer(4096, true)?;
+        let probes = gpu.buffer(PROBE_SLOTS as u64 * PROBE_BYTES, true)?;
         unsafe {
             std::ptr::write_bytes(zero.ptr, 0, ZERO_BYTES as usize);
             std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
@@ -168,7 +175,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -634,6 +641,39 @@ impl Exec {
         Ok(())
     }
 
+    /// Copies `len` (at most `PROBE_BYTES`) mirror bytes at `guest` into a probe slot after the
+    /// work recorded before it, without waiting for it (`read` waits for all of it): the slot,
+    /// and the timeline value once its bytes are there (`done`; `probe_bytes`, then
+    /// `probe_release`).
+    pub fn probe(&mut self, guest: u64, len: u64) -> Result<(usize, u64), String> {
+        if len > PROBE_BYTES || !self.mirror.contains(guest, len) {
+            return Err(format!("a probe of {len} bytes at {guest:#x}"));
+        }
+        let slot = self.probe_free.pop().ok_or("no probe slot free")?;
+        self.dirty = true;
+        let cb = match self.cb() {
+            Ok(cb) => cb,
+            Err(e) => {
+                self.probe_free.push(slot);
+                return Err(e);
+            }
+        };
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * PROBE_BYTES, size: len }]) };
+        self.dirty = true;
+        // (The next submission signals the value after this one's, or the one after that when
+        // a bind comes first.)
+        Ok((slot, self.value + 2))
+    }
+
+    /// A probe's bytes (its value done).
+    pub fn probe_bytes(&self, slot: usize, len: usize) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(self.probes.ptr.add(slot * PROBE_BYTES as usize), len.min(PROBE_BYTES as usize)).to_vec() }
+    }
+
+    pub fn probe_release(&mut self, slot: usize) {
+        self.probe_free.push(slot);
+    }
+
     /// Whether a module's loop watchdog fired since the last `clear_watchdog`.
     pub fn watchdog_fired(&self) -> bool {
         unsafe { std::ptr::read_volatile(self.watch.ptr as *const u32) != 0 }
@@ -658,7 +698,7 @@ impl Drop for Exec {
         // (Images themselves are their owner's to destroy first; their memory goes here.)
         self.images.free(&self.gpu.device);
         let g = &self.gpu;
-        for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug] {
+        for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug, &self.probes] {
             unsafe {
                 g.device.destroy_buffer(b.buffer, None);
                 g.device.free_memory(b.memory, None);

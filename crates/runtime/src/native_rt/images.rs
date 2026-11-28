@@ -51,6 +51,13 @@ pub struct IStats {
     pub now_bytes: u64,
     pub now_us: u64,
     pub now_missed: u64,
+    /// Every frame drawn: images filled again because main wrote their texels again since (a
+    /// texture the title rewrote), their bytes and time.
+    pub refills: u64,
+    pub refill_bytes: u64,
+    pub refill_us: u64,
+    /// The checks for them (`refresh_changed`), refills included.
+    pub refresh_us: u64,
     pub sync_failed: u64,
     pub dummies: u64,
     /// Sampled views made again over a depth surface made after them.
@@ -107,6 +114,10 @@ pub struct Reg {
     /// Every frame drawn: new images not yet filled from main's cache (it held none yet), and
     /// the flips each has been tried at; dropped once the executor draws or stores to them.
     unfilled: HashMap<ImageKey, u32>,
+    /// Main's content sequence of each image as the executor last filled it from main's cache,
+    /// and the images it drew to (their content its own from then).
+    seqs: HashMap<ImageKey, u64>,
+    drawn: HashSet<ImageKey>,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -966,11 +977,18 @@ impl Reg {
     /// title held and main's queues idle, or as main has them now for a new
     /// image).
     pub fn sync_one(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<u64, String> {
-        self.sync_with(ex, key, |key, level, layer, n| crate::gpu::images::with(|im| im.read_level_for(key, level, layer, n)))
+        self.sync_with(ex, key, |key, level, layer, n| {
+            crate::gpu::images::with(|im| {
+                let (data, k) = im.read_level_for(key, level, layer, n)?;
+                let seq = im.content_seq_for(key).map_or(0, |s| s.0);
+                Ok((data, k, seq))
+            })
+        })
     }
 
     /// `sync_one` with the levels read by `read`.
-    fn sync_with(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey), String>) -> Result<u64, String> {
+    fn sync_with(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey, u64), String>) -> Result<u64, String> {
+        let mut seq = None;
         let Some(img) = self.images.get_mut(key) else { return Err("no such image".into()) };
         let count = if key.ty3d { 1 } else { key.layers.max(1) };
         // (Depth formats: the depth aspect's bytes, as main's readback gives them.)
@@ -986,7 +1004,10 @@ impl Reg {
                 let n = step.min(count - layer);
                 let r = read(key, level, layer, n);
                 let (data, main_key) = match r {
-                    Ok(x) => x,
+                    Ok((d, k, s)) => {
+                        seq.get_or_insert(s);
+                        (d, k)
+                    }
                     Err(e) => {
                         self.stats.sync_failed += 1;
                         *self.why.entry(format!("fill: {}", e.chars().take(40).collect::<String>())).or_insert(0) += 1;
@@ -1019,6 +1040,10 @@ impl Reg {
             }
         }
         img.synced = true;
+        if let Some(s) = seq {
+            self.seqs.insert(*key, s);
+        }
+        self.drawn.remove(key);
         Ok(bytes)
     }
 
@@ -1046,6 +1071,46 @@ impl Reg {
         }
     }
 
+    /// Every frame drawn, at a flip: the images main wrote again since the executor filled them
+    /// (`Image::content_seq`: a texture the title rewrote, streamed levels), filled again, unless
+    /// the executor drew or stored to them. Main's cache is locked once for all of them.
+    pub fn refresh_changed(&mut self, ex: &mut Exec) {
+        let t_all = std::time::Instant::now();
+        self.refresh_inner(ex);
+        self.stats.refresh_us += t_all.elapsed().as_micros() as u64;
+    }
+
+    fn refresh_inner(&mut self, ex: &mut Exec) {
+        let keys: Vec<ImageKey> = self.seqs.keys().filter(|k| self.images.contains_key(k) && !self.written.contains_key(k) && !self.drawn.contains(k)).copied().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let now: Vec<Option<(u64, bool)>> = crate::gpu::images::with(|im| keys.iter().map(|k| im.content_seq_for(k)).collect());
+        for (k, n) in keys.iter().zip(now) {
+            let Some((seq, gpu)) = n else { continue };
+            if gpu || self.seqs.get(k) == Some(&seq) {
+                continue;
+            }
+            let t0 = std::time::Instant::now();
+            let before = self.seqs.get(k).copied();
+            match self.sync_with(ex, k, read_main_unlocked) {
+                Ok(b) => {
+                    self.stats.refills += 1;
+                    self.stats.refill_bytes += b;
+                    self.stats.refill_us += t0.elapsed().as_micros() as u64;
+                    if self.stats.refills <= 8 {
+                        // (Tiny images: their bytes now, main's.)
+                        let bytes = if b <= 64 { crate::gpu::images::with(|im| im.read_level_for(k, 0, 0, 1)).map_or(String::new(), |(d, _)| format!("; main's bytes now {:02x?}", &d[..d.len().min(16)])) } else { String::new() };
+                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} filled again: main wrote its texels again (its sequence {before:?} -> {seq}, {} KiB, {:.2} ms{bytes})", k.base, k.width, k.height, k.layers, k.format, b >> 10, t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                Err(_) => {
+                    // (Tried again at the next flip.)
+                }
+            }
+        }
+    }
+
     /// Every frame drawn, at a flip: the new images not yet filled tried again (up to 120
     /// flips each), unless the executor has drawn or stored to them since.
     pub fn fill_pending(&mut self, ex: &mut Exec) {
@@ -1054,7 +1119,7 @@ impl Reg {
         }
         let keys: Vec<ImageKey> = self.unfilled.keys().copied().collect();
         for k in keys {
-            if !self.images.contains_key(&k) || self.written.contains_key(&k) || self.unfilled.get(&k).is_some_and(|&n| n >= 120) {
+            if !self.images.contains_key(&k) || self.written.contains_key(&k) || self.drawn.contains(&k) || self.unfilled.get(&k).is_some_and(|&n| n >= 120) {
                 self.unfilled.remove(&k);
                 continue;
             }
@@ -1078,6 +1143,7 @@ impl Reg {
             let _ = ex.wait_idle();
         }
         self.written.clear();
+        self.drawn.clear();
         // (Every image as main has it: none is newer than another.)
         self.write_gen.clear();
         self.fed.clear();
@@ -1269,6 +1335,7 @@ impl Reg {
     pub fn target_view(&mut self, ex: &mut Exec, s: &super::draws::Surface) -> Result<vk::ImageView, String> {
         let k = self.target_image(ex, &s.key)?;
         self.unfilled.remove(&k);
+        self.drawn.insert(k);
         let img = &self.images[&k];
         let level = s.mip.min(k.levels.max(1) - 1);
         let layer = if k.ty3d { 0 } else { s.slice.min(k.layers.max(1) - 1) };
@@ -1285,7 +1352,7 @@ impl Reg {
         let s = self.stats;
         let why: Vec<String> = self.why.iter().map(|(k, v)| format!("{k} {v}")).collect();
         format!(
-            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} images released at the syncs and {} made again, {} samplers, {} dummy views, {} first filled from main's cache, {} filled at their first use between holds ({} MiB, {:.1} ms; {} tries found none in main's cache, {} images left so), {} fills failed, {} views or samplers not made{}",
+            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} images released at the syncs and {} made again, {} samplers, {} dummy views, {} first filled from main's cache, {} filled at their first use between holds ({} MiB, {:.1} ms; {} tries found none in main's cache, {} images left so), {} filled again as main wrote them again ({} MiB, {:.1} ms), {} fills failed, {} views or samplers not made{}",
             s.images,
             ex_bytes(self) >> 20,
             s.superseded,
@@ -1303,6 +1370,9 @@ impl Reg {
             s.now_us as f64 / 1e3,
             s.now_missed,
             self.unfilled.len(),
+            s.refills,
+            s.refill_bytes >> 20,
+            s.refill_us as f64 / 1e3,
             s.sync_failed,
             s.failed,
             if why.is_empty() { String::new() } else { format!(" ({})", why.join(", ")) }
@@ -1318,7 +1388,7 @@ fn ex_bytes(r: &Reg) -> u64 {
 /// locked only to find them (`level_source`): the copy, on main's queue, and its wait outside the
 /// lock. (`sync_one`'s readback holds the cache and main's queue through the wait: filled so at
 /// first use, a draw cost 213 us instead of 4.2, 298cc403.)
-fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey), String> {
+fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey, u64), String> {
     use parking_lot::Mutex;
     struct Reader(vk::CommandBuffer, vk::Fence);
     unsafe impl Send for Reader {}
@@ -1368,5 +1438,5 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
     }
     let out = unsafe { std::slice::from_raw_parts(ptr, src.size as usize).to_vec() };
     free();
-    Ok((out, src.key))
+    Ok((out, src.key, src.content_seq))
 }

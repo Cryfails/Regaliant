@@ -17,8 +17,10 @@ use crate::record::Writer;
 
 mod gfx;
 mod guard;
+mod share;
 mod images;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
+pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
@@ -63,6 +65,8 @@ pub enum Groups {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
+    /// Pictures copied into the shared slots (`share_copy`).
+    pub shared_copies: u64,
     pub dispatches: u64,
     pub draws: u64,
     pub indirect: u64,
@@ -142,6 +146,8 @@ pub struct Exec {
     marked: u64,
     /// The indirect arguments' guard (`guard_args`), made at its first use.
     guard: Option<guard::Guard>,
+    /// The picture's slots shared with another device (`share_open`).
+    share: Option<share::Share>,
 }
 
 impl Exec {
@@ -162,7 +168,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -648,6 +654,7 @@ impl Drop for Exec {
             d.destroy_command_pool(self.pool, None);
         }
         self.drop_guard();
+        self.drop_share();
         // (Images themselves are their owner's to destroy first; their memory goes here.)
         self.images.free(&self.gpu.device);
         let g = &self.gpu;

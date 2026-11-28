@@ -2733,6 +2733,15 @@ struct Run {
     /// from then on and every check says so (before, the loss was only
     /// counted and the checks read as frames never drained).
     lost: Option<u64>,
+    /// The native picture (`present`): 0 not yet decided, 1 shared slots, 2 through host memory.
+    share_form: u8,
+    /// Shared: the last picture's number, each slot's last picture, the copies not yet known
+    /// done (slot, picture, the executor's timeline value, buffer address), the pictures left
+    /// out for want of a free slot.
+    share_n: u64,
+    share_slots: [u64; ::native::exec::SHARE_SLOTS],
+    share_pending: Vec<(usize, u64, u64, u64)>,
+    share_skipped: u64,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
@@ -2957,6 +2966,89 @@ impl Run {
         self.blocked.insert(q, Instant::now());
     }
 
+    /// `DS_NATIVE_PRESENT=1`: the executor's picture of the display buffer at `a`, flipped now,
+    /// handed to the window (`present`). Shared where it can be (the slots opened at the first
+    /// picture, at its size and format), else read back through host memory.
+    fn present_flip(&mut self, a: u64) {
+        if self.share_form == 0 {
+            // (Decided at the first flip of a buffer the executor has drawn: its first flip after
+            // the sync was of the other one, which it had not, and the host form stayed.)
+            if self.img.display_image(a).is_none() {
+                return;
+            }
+            self.share_form = 2;
+            let why = super::present::shared_why_not();
+            if !why.is_empty() {
+                crate::info!("native present: pictures through host memory ({why})");
+            } else if let Some(img) = self.img.display_image(a) {
+                {
+                    let (w, h, f) = (img.desc.width, img.desc.height, img.desc.format);
+                    match self.ex.share_open(w, h, f) {
+                        Ok(handles) => {
+                            let hs: Vec<(isize, u64)> = handles.iter().map(|h| (h.handle, h.size)).collect();
+                            match super::present::import(self.ex.gpu.device_uuid, w, h, f, &hs) {
+                                Ok(()) => self.share_form = 1,
+                                Err(e) => crate::warn!("native present: the shared slots not imported ({e}): pictures through host memory"),
+                            }
+                        }
+                        Err(e) => crate::warn!("native present: no shared slots ({e}): pictures through host memory"),
+                    }
+                }
+            }
+        }
+        if self.share_form == 2 {
+            if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
+                super::present::publish(super::present::Picture { addr: a, width, height, px: super::present::Pixels::Host(bgra) });
+            }
+            return;
+        }
+        // (A shot: this picture read back as well.)
+        if let Some(path) = super::present::take_shot() {
+            if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
+                super::present::write_shot(path, width, height, &bgra);
+            }
+        }
+        self.share_poll();
+        let consumed = super::present::consumed();
+        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.share_slots[s] <= consumed && !self.share_pending.iter().any(|p| p.0 == s));
+        let Some(slot) = free else {
+            self.share_skipped += 1;
+            return;
+        };
+        let Some(img) = self.img.display_image(a) else { return };
+        match self.ex.share_copy(img, slot) {
+            Ok(v) => {
+                self.share_n += 1;
+                self.share_slots[slot] = self.share_n;
+                self.share_pending.push((slot, self.share_n, v, a));
+            }
+            Err(e) => {
+                crate::warn!("native present: a shared copy failed ({e}): pictures through host memory from here");
+                self.share_form = 2;
+            }
+        }
+    }
+
+    /// Shared pictures: the newest copy done offered to the window (older ones done with it
+    /// are passed over).
+    fn share_poll(&mut self) {
+        let mut newest: Option<(u64, usize, u64)> = None;
+        let ex = &self.ex;
+        self.share_pending.retain(|&(slot, n, v, a)| {
+            if ex.done(v) {
+                if newest.is_none_or(|(m, _, _)| n > m) {
+                    newest = Some((n, slot, a));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let (Some((n, slot, a)), Some((width, height, _))) = (newest, self.ex.share_desc()) {
+            super::present::publish(super::present::Picture { addr: a, width, height, px: super::present::Pixels::Slot { slot, n } });
+        }
+    }
+
     /// Runs a queue's first op, which `passes` let through.
     fn run_front(&mut self, q: u32) {
         self.blocked.remove(&q);
@@ -3104,9 +3196,7 @@ impl Run {
                 // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
                 if super::present::on() {
                     if let Some(a) = buffer {
-                        if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                            super::present::publish(super::present::Picture { addr: a, width, height, bgra });
-                        }
+                        self.present_flip(a);
                     }
                 }
                 Ok(())
@@ -4245,7 +4335,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0 };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

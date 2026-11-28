@@ -48,6 +48,11 @@ pub struct Gpu {
     /// `MIRROR_CLAMP_TO_EDGE` (both enabled when it has them).
     pub sampler_aniso: bool,
     pub mirror_clamp: bool,
+    /// VK_KHR_external_memory_win32: images whose memory another device on
+    /// this GPU imports (the picture handed to the translated renderer's
+    /// device, `Exec::share_open`), and the GPU's id to tell it is the same.
+    pub ext_mem: Option<ash::khr::external_memory_win32::Device>,
+    pub device_uuid: [u8; 16],
     /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
     /// without one, and whether pipelines were made since it was saved.
     pub pcache: vk::PipelineCache,
@@ -358,6 +363,16 @@ impl Gpu {
         if want_ckpt {
             ext_names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
+        let want_ext_mem = has_ext(ash::khr::external_memory_win32::NAME);
+        if want_ext_mem {
+            ext_names.push(ash::khr::external_memory_win32::NAME.as_ptr());
+        }
+        let device_uuid = {
+            let mut idp = vk::PhysicalDeviceIDProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut idp);
+            unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
+            idp.device_uuid
+        };
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
@@ -374,6 +389,7 @@ impl Gpu {
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let ckpt = want_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
+        let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
@@ -397,7 +413,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

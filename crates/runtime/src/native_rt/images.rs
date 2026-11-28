@@ -845,6 +845,12 @@ impl Reg {
         Ok(())
     }
 
+    /// The executor's image of the display buffer at `base` (the largest 2D one there).
+    pub fn display_image(&self, base: u64) -> Option<&::native::exec::NImage> {
+        let key = self.images.keys().filter(|k| k.base == base && !k.ty3d).max_by_key(|k| k.width as u64 * k.height as u64)?;
+        self.images.get(key).map(|i| &i.n)
+    }
+
     /// The executor's image of the display buffer at `base` as linear BGRA8 (an
     /// A2B10G10R10, RGBA8 or BGRA8 image, its first layer and level), read back
     /// now: the native picture (`present`).

@@ -712,7 +712,8 @@ fn present_buffer(b: &DisplayBuffer) {
     if crate::native_rt::present::on() {
         match crate::native_rt::present::take(b.addr) {
             Some(Some(p)) => {
-                crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Pixels { data: p.bgra, width: p.width, height: p.height });
+                let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
+                crate::native_rt::present::show(p, hdr);
                 return;
             }
             Some(None) => return,

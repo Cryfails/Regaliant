@@ -18,6 +18,24 @@ fn main() {
     };
     let t0 = std::time::Instant::now();
     let (bundles, bad) = native::shaderlib::read_game(&root);
+    // `native-survey <game> --list <text>`: the hash, kind and size of every program whose
+    // bundle's path holds the text (the game's data stays in the terminal and local-data).
+    if let Some(pat) = std::env::args().skip_while(|a| a != "--list").nth(1) {
+        let pat = pat.to_lowercase();
+        for b in &bundles {
+            if !b.path.to_lowercase().contains(&pat) {
+                continue;
+            }
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+                println!("{:016x} {} {} words {}", native::shaderlib::hash_words(&code[..end]), o.kind().name(), end, b.path);
+            }
+        }
+        return;
+    }
     // `native-survey <game> --dump <hash>`: one program's words to
     // local-data/native/<hash>.bin (for rdnadis; the game's data stays in local-data).
     if let Some(h) = std::env::args().skip_while(|a| a != "--dump").nth(1).and_then(|h| u64::from_str_radix(&h, 16).ok()) {

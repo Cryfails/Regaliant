@@ -121,6 +121,12 @@ pub fn traced(h: u64) -> bool {
     T.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE").unwrap_or_default().split([',', '+']).filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()).contains(&h)
 }
 
+/// Image bases whose users are logged (`DS_NATIVE_EXEC_IMAGE_USERS`, `prepare`).
+fn image_users() -> &'static [u64] {
+    static B: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_NATIVE_EXEC_IMAGE_USERS").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
 /// Images to dump at the checks whether or not the frame wrote them
 /// (`DS_NATIVE_EXEC_DUMP_BASES=<hex base>+<hex base>...`, with
 /// `DS_NATIVE_EXEC_DUMP_IMAGES=1`): a program's inputs beside its output.
@@ -681,6 +687,20 @@ impl Reg {
     /// Makes what a dispatch's handles name (its record's indices) and notes
     /// the images it binds for storage as written by `writer`.
     pub fn prepare(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) -> Result<(), String> {
+        // (`DS_NATIVE_EXEC_IMAGE_USERS=<base>+<base>`: every program that samples or stores
+        // those images, a line each time, in the executor's order.)
+        if !image_users().is_empty() {
+            for h in &layout.handles {
+                let idx = rec.get(h.at as usize).copied().unwrap_or(0);
+                let storage = matches!(h.kind, HandleKind::Storage { .. } | HandleKind::StorageMips { .. });
+                let raw = if storage { self.storage.get(&idx) } else { self.sampled.get(&idx) }.map(|(r, _)| *r);
+                if let Some(k) = raw.and_then(|r| Images::key_of(&Tsharp::decode(&r))) {
+                    if image_users().contains(&k.base) {
+                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} {} by {writer:016x}", k.base, k.width, k.height, k.layers, k.format, if storage { "stored" } else { "sampled" });
+                    }
+                }
+            }
+        }
         for h in &layout.handles {
             let at = h.at as usize;
             let get = |k: usize| rec.get(at + k).copied().unwrap_or(0);

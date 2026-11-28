@@ -782,7 +782,29 @@ impl Reg {
                                                 Some((t, _)) => format!(", main's {} bytes", t.len()),
                                                 None => String::new(),
                                             };
-                                            now = format!("; now {nz} of {} bytes non-zero in the executor's {:?} {}x{}x{}{cmp}", b.len(), rk.format, rk.width, rk.height, rk.layers);
+                                            // (Float images: their NaN and infinite values.)
+                                            let bad = match rk.format {
+                                                vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT => {
+                                                    let (mut nan, mut inf) = (0u64, 0u64);
+                                                    for c in b.chunks_exact(2) {
+                                                        let x = u16::from_le_bytes([c[0], c[1]]);
+                                                        if x & 0x7C00 == 0x7C00 {
+                                                            if x & 0x3FF != 0 { nan += 1 } else { inf += 1 }
+                                                        }
+                                                    }
+                                                    format!(", {nan} NaN and {inf} infinite halves")
+                                                }
+                                                vk::Format::R32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32G32B32A32_SFLOAT => {
+                                                    let (mut nan, mut inf) = (0u64, 0u64);
+                                                    for c in b.chunks_exact(4) {
+                                                        let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                                        if x.is_nan() { nan += 1 } else if x.is_infinite() { inf += 1 }
+                                                    }
+                                                    format!(", {nan} NaN and {inf} infinite floats")
+                                                }
+                                                _ => String::new(),
+                                            };
+                                            now = format!("; now {nz} of {} bytes non-zero in the executor's {:?} {}x{}x{}{bad}{cmp}", b.len(), rk.format, rk.width, rk.height, rk.layers);
                                         }
                                     }
                                 }

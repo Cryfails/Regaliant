@@ -308,6 +308,12 @@ const RESUME_AFTER: Duration = Duration::from_secs(10);
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
 /// Set while the every-frame executor sits out frames for memory.
 static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Set while the executor has queued work none of which can run: it waits for
+/// the title's next submissions, which then go past the bound on queued
+/// uploads instead of waiting for it (after the first sync of a run at the
+/// intro the title waited 120 s, over 256 MiB queued, for an executor whose
+/// queues waited on a label of the title's next submission).
+static EXEC_STARVED: AtomicBool = AtomicBool::new(false);
 
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
@@ -393,6 +399,22 @@ fn readable(a: u64, n: u64) -> bool {
 /// A 64-bit hash of a guest page's contents (a change detector).
 fn page_hash(a: u64) -> u64 {
     bytes_hash(unsafe { std::slice::from_raw_parts(a as *const u8, PAGE as usize) })
+}
+
+/// Every frame drawn: a sample of a read range's bytes (64 bytes at up to 64
+/// places spread over it, unreadable places counted as such). While it stays
+/// the same, the range's static pages are kept as they were; a change walks
+/// them again (`Front::take`).
+fn sample_hash(base: u64, size: u64) -> u64 {
+    let n = (size / 64).clamp(1, 64);
+    let step = (size / n) & !63;
+    let mut h = 0x243F_6A88_85A3_08D3u64 ^ size;
+    for i in 0..n {
+        let a = ((base + i * step) & !63).min((base + size).saturating_sub(64) & !63).max(base & !63);
+        let v = if readable(a, 64) { bytes_hash(unsafe { std::slice::from_raw_parts(a as *const u8, 64) }) } else { 0x5A5A };
+        h = (h ^ v).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23);
+    }
+    h
 }
 
 /// The hash `page_hash` gives a page of these bytes (never 0: that marks an
@@ -625,7 +647,8 @@ enum Op {
     /// (`Snap`): made an Upload of it at the release.
     SnapMark(usize),
     Copy { src: u64, dst: u64, bytes: u64 },
-    Flip,
+    /// The title's flip, with the flipped display buffer's address.
+    Flip(Option<u64>),
     /// Heap indices the title side's registry gave (`native_rt::images`).
     Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
     /// The title's ordering point (a partial flush or cache event,
@@ -711,6 +734,9 @@ struct Rule {
     /// Read ranges whose pages are all static and hashed (since the last
     /// sync): not walked again outside the compared frame.
     memo: HashSet<(u64, u64)>,
+    /// Every frame drawn: each read range's sample (`sample_hash`) as last
+    /// walked or kept.
+    samples: HashMap<(u64, u64), u64>,
     /// Per MiB: a bit for each of its pages that is hashed or owned.
     known: HashMap<u64, [u64; 4]>,
     /// The hash of each page the last sync wrote into the mirror.
@@ -767,6 +793,7 @@ impl Rule {
         self.hashes.clear();
         self.known.clear();
         self.memo.clear();
+        self.samples.clear();
         self.checked = Pages::default();
         self.synced.clear();
     }
@@ -842,6 +869,8 @@ struct FStats {
     kept: u64,
     /// Static read ranges not walked again (the memo).
     kept_ranges: u64,
+    /// Every frame drawn: read ranges walked whole again for a changed sample.
+    sample_walks: u64,
     unreadable: u64,
     dropped: u64,
     ns: u64,
@@ -1229,7 +1258,7 @@ impl Front {
         }
         let bytes: u64 = held.iter().map(|s| s.upload_bytes).sum();
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > queued_max() && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > queued_max() && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) && !EXEC_STARVED.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -1280,7 +1309,7 @@ impl Front {
     fn send_sub(&mut self, sub: Sub) {
         // (The executor's queued uploads bounded: the title waits for it.)
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > queued_max() && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > queued_max() && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) && !EXEC_STARVED.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(sub.upload_bytes, Ordering::Relaxed);
@@ -1330,11 +1359,23 @@ impl Front {
     /// the compared frame, right after a sync, hashes every page it names,
     /// and the mirror's copy is that of its last upload either way).
     fn take(&mut self, base: u64, size: u64, write: bool, writer: u64, ups: &mut Vec<u64>) {
-        if !self.exact && !write && self.rule.memo.contains(&(base, size)) {
+        let key = (base, size);
+        // (Every frame drawn: a read range's static pages kept only while a sample of its bytes
+        // stays the same. Kept until the next compared frame, the intro movie's frames, which
+        // the CPU writes into the engine's other allocators, reached the executor at the checks
+        // only: its pictures between them showed a flat grey.)
+        let mut force = false;
+        if continuous() && !self.exact && !write {
+            let sample = sample_hash(base, size.min(RANGE_CAP));
+            if self.rule.samples.insert(key, sample) != Some(sample) {
+                force = true;
+                self.stats.sample_walks += 1;
+            }
+        }
+        if !self.exact && !force && !write && self.rule.memo.contains(&key) {
             self.stats.kept_ranges += 1;
             return;
         }
-        let key = (base, size);
         let cap = if self.exact { EXACT_CAP } else { RANGE_CAP };
         let size = if size > cap {
             self.stats.capped += 1;
@@ -1348,6 +1389,9 @@ impl Front {
         let (first, end) = (base.max(SPAN_BASE) >> 12, ((base + size - 1).min(SPAN_END - 1) >> 12) + 1);
         let whole = readable(first << 12, (end - first) << 12);
         let exact = self.exact;
+        // (Static pages kept as they are: outside the compared frame, unless the range's sample
+        // changed.)
+        let keep_static = !exact && !force;
         let mut unreadable = 0u64;
         if write {
             // Written: the pages its own from here (each new one made current first).
@@ -1385,7 +1429,7 @@ impl Front {
         // Read: the pages it does not own; outside the compared frame the pages of the
         // engine's other allocators that are hashed already are left as they are (a bit
         // per page, a map of them per MiB).
-        let mut all_kept = !exact;
+        let mut all_kept = keep_static;
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (o0, o1) in self.rule.own.gaps(first, end) {
             spans.extend(self.rule.checked.gaps(o0, o1));
@@ -1401,14 +1445,14 @@ impl Front {
                     let o = crate::engine::owner(p << 12);
                     framed = o == 0 || self.frame_ids.contains(&o);
                     bits = self.rule.known.get(&mib).copied().unwrap_or([0; 4]);
-                    if !exact && !framed && bits == [u64::MAX; 4] {
+                    if keep_static && !framed && bits == [u64::MAX; 4] {
                         let stop = ((mib + 1) << 8).min(g1);
                         self.stats.kept += stop - p;
                         p = stop;
                         continue;
                     }
                 }
-                if !exact && !framed && bits[((p >> 6) & 3) as usize] >> (p & 63) & 1 != 0 {
+                if keep_static && !framed && bits[((p >> 6) & 3) as usize] >> (p & 63) & 1 != 0 {
                     self.stats.kept += 1;
                     p += 1;
                     continue;
@@ -2361,7 +2405,7 @@ impl Front {
         }
     }
 
-    pub fn flip(&mut self) {
+    pub fn flip(&mut self, buffer: Option<u64>) {
         self.flips += 1;
         // (Every frame drawn: sitting out frames while memory is short, then rejoining with what
         // the rule knew of the mirror forgotten (its uploads were dropped) and a sync.)
@@ -2384,7 +2428,7 @@ impl Front {
             }
         }
         if self.active() {
-            self.ops.push(Op::Flip);
+            self.ops.push(Op::Flip(buffer));
             self.flips_sent += 1;
         }
         if self.exact && hold_frame() && !continuous() {
@@ -2539,7 +2583,7 @@ impl Front {
         self.conds = 0;
         self.cond_effects = 0;
         crate::info!(
-            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, ordering events {}, other effects: {}; draws for the executor {}, left out: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
+            "native exec: the last {} flips' walk: {} submissions, {} dispatches for the executor ({:.2} ms a flip of rule and copies: ranges {:.2}, rule {:.2}, copies {:.2}; pages walked a flip {:.0} writable, {:.0} read-only), left out: {}; {} CP writes, {} memory waits ({} register waits), {} fills, {} copies, {} timestamps, ordering events {}, other effects: {}; draws for the executor {}, left out: {}; uploads {} pages ({:.1} MiB a flip), {:.1} MiB a flip hashed, {} ranges capped at {} MiB ({} MiB in the compared frame), {} static pages and {} static ranges not walked again, {} ranges walked again for a changed sample, {} pages unreadable, {} submissions dropped; own pages {} ({:.0} MiB)",
             check_every(),
             s.subs,
             s.dispatches,
@@ -2568,6 +2612,7 @@ impl Front {
             EXACT_CAP >> 20,
             s.kept,
             s.kept_ranges,
+            s.sample_walks,
             s.unreadable,
             s.dropped,
             self.rule.own.count(),
@@ -2718,7 +2763,7 @@ impl Run {
                 }
             }
         }
-        self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip)).count() as u64;
+        self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip(_))).count() as u64;
         // (Heap indices registered as they arrive: another queue's dispatch may name them before
         // this queue runs, and a sync drops what was not run.)
         let mut ops = Vec::with_capacity(s.ops.len());
@@ -3054,8 +3099,16 @@ impl Run {
             }
             // (Made an Upload at the release: none reaches here.)
             Op::SnapMark(_) => Ok(()),
-            Op::Flip => {
+            Op::Flip(buffer) => {
                 self.flips += 1;
+                // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
+                if super::present::on() {
+                    if let Some(a) = buffer {
+                        if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
+                            super::present::publish(super::present::Picture { addr: a, width, height, bgra });
+                        }
+                    }
+                }
                 Ok(())
             }
             Op::Views(v, smp) => {
@@ -4256,7 +4309,7 @@ fn run(rx: Receiver<Msg>) {
             }
             let discard = |r: &mut Run, s: Sub| {
                 QUEUED_BYTES.fetch_sub(s.upload_bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
-                r.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip)).count() as u64;
+                r.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip(_))).count() as u64;
                 r.stats.paused_drops += s.ops.len() as u64;
             };
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -4300,9 +4353,11 @@ fn run(rx: Receiver<Msg>) {
             r.pending_writes.clear();
             r.blocked.clear();
         } else if r.step() {
+            EXEC_STARVED.store(false, Ordering::Relaxed);
             continue;
         }
         let idle = r.queues.values().all(|q| q.is_empty());
+        EXEC_STARVED.store(!idle && r.lost.is_none(), Ordering::Relaxed);
         if idle {
             if let Some(c) = check.take() {
                 if Instant::now() < c.deadline {

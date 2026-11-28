@@ -845,6 +845,40 @@ impl Reg {
         Ok(())
     }
 
+    /// The executor's image of the display buffer at `base` as linear BGRA8 (an
+    /// A2B10G10R10, RGBA8 or BGRA8 image, its first layer and level), read back
+    /// now: the native picture (`present`).
+    pub fn picture_at(&mut self, ex: &mut Exec, base: u64) -> Option<(u32, u32, Vec<u8>)> {
+        let key = self.images.keys().filter(|k| k.base == base && !k.ty3d).max_by_key(|k| k.width as u64 * k.height as u64).copied()?;
+        let img = self.images.get(&key)?;
+        let len = Exec::level_bytes(&img.n, 0, 1, unit_of(key.format));
+        let b = ex.read_level(&img.n, 0, 0, 1, len).ok()?;
+        let n = (key.width as usize) * (key.height as usize);
+        if b.len() < 4 * n {
+            return None;
+        }
+        let mut out = vec![0u8; 4 * n];
+        match key.format {
+            vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                for (o, c) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
+                    let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    o[0] = (v >> 22) as u8;
+                    o[1] = (v >> 12) as u8;
+                    o[2] = (v >> 2) as u8;
+                    o[3] = 255;
+                }
+            }
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+                for (o, c) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
+                    o.copy_from_slice(&[c[2], c[1], c[0], 255]);
+                }
+            }
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => out.copy_from_slice(&b[..4 * n]),
+            _ => return None,
+        }
+        Some((key.width, key.height, out))
+    }
+
     /// After a traced program ran (`DS_NATIVE_EXEC_TRACE_READ=1`): its storage
     /// images' first level, the share of non-zero bytes (a store that left
     /// zeros, or a later clear, told apart).

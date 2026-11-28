@@ -45,7 +45,7 @@ pub mod tune {
         Tunable { name: "gpu_indirect", env: "DS_GPU_INDIRECT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy_wait_submit", env: "DS_LAZY_WAIT_SUBMIT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "slots", env: "DS_GPU_SLOTS", default: 4, value: AtomicU64::new(UNSET) },
-        Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 3, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmp_emulate", env: "DS_CMP_EMULATE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_waits", env: "DS_TEX_WAITS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_max", env: "DS_PRE_MAX", default: 8 << 20, value: AtomicU64::new(UNSET) },
@@ -386,7 +386,12 @@ pub mod tune {
     /// streaming of high mips), 1 reports every counter bank as sampled at
     /// mip 0, 2 the banks of textures bound since the last report (at mip
     /// 0), 3 what the sampling instructions measured on the GPU (finest mip
-    /// and lane count per bank; translations change with it).
+    /// and lane count per bank; translations change with it: `Spec::lod_stats` is in the spec's
+    /// hash, so translations made under 3 and under 1 are kept apart). Default 1 since
+    /// 2026-11-28 (was 3): the title's streamer then keeps full-detail mips and nothing is
+    /// measured by atomics; at the bridge the views with GPU p90 >= 16.5 ms went from 4 of 8 to
+    /// 2 of 8 and the mean from 58.1 to 59.1 fps. The cost: more texture memory (the streamer
+    /// loads mip 0 for every texture it streams).
     #[inline]
     pub fn lod_stats() -> u64 {
         get(12)

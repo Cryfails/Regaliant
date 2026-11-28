@@ -34,6 +34,9 @@ static PRELOAD_NOW_OFF: AtomicBool = AtomicBool::new(false);
 /// The rainbow fix's choice made in the menu (0 off, 1 on, 2 none yet): it applies at the next start
 /// (`Spec::pkrtz_rtz` is read when a shader is translated, so the tune is left alone).
 static PKRTZ_CHOICE: AtomicU32 = AtomicU32::new(2);
+/// The texture detail feedback choice made in the menu (0 measured, 1 full, 2 none yet): applies at the
+/// next start (`Spec::lod_stats` is read when a shader is translated, so the tune is left alone).
+static LOD_CHOICE: AtomicU32 = AtomicU32::new(2);
 /// A saved On for the 16-byte wait fix waits for the flip counter (`FORWARD_FROM`).
 static FWD_PENDING: AtomicBool = AtomicBool::new(false);
 /// The flip from which a saved On for the 16-byte wait fix takes effect (30 s at 60 flips/s).
@@ -98,7 +101,7 @@ const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 9] = [
+static ROWS: [Row; 10] = [
     Row {
         key: "async_compute",
         label: "Async compute",
@@ -162,6 +165,14 @@ static ROWS: [Row; 9] = [
         kind: Kind::Toggle,
         read: read_uncapped_hz,
         write: write_uncapped_hz,
+    },
+    Row {
+        key: "lod_stats",
+        label: "Texture detail feedback",
+        hint: "Full: full-detail textures, more memory; Measured: as drawn",
+        kind: Kind::Toggle,
+        read: read_lod,
+        write: write_lod,
     },
     Row {
         key: "copy_save",
@@ -303,6 +314,26 @@ fn write_uncapped_hz(on: bool) {
     set_tune("uncapped_hz", if on { 1000 } else { 0 });
 }
 
+fn read_lod() -> Val {
+    let boot = tune::value("lod_stats").unwrap_or(1);
+    let now = match LOD_CHOICE.load(Relaxed) {
+        0 => 3,
+        1 => 1,
+        _ => boot,
+    };
+    let word = match now {
+        1 => "Full".to_string(),
+        3 => "Measured".to_string(),
+        v => format!("Custom ({v})"),
+    };
+    Val::new(now == 1, if now != boot { format!("{word} (next start)") } else { word })
+}
+
+fn write_lod(on: bool) {
+    LOD_CHOICE.store(on as u32, Relaxed);
+    crate::info!("menu: tune lod_stats = {} at flip {} (next start)", if on { 1 } else { 3 }, flip());
+}
+
 fn read_copy() -> Val {
     if ARMED.load(Relaxed) {
         Val::new(false, "Waiting... (Enter cancels)")
@@ -393,6 +424,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "startup_preload" if !on => push(if env_set("DS_STARTUP_PRELOAD") { Boot::EnvWins("DS_STARTUP_PRELOAD") } else { Boot::PreloadOff }),
             "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
             "uncapped_hz" => push(if env_set("DS_UNCAPPED_HZ") { Boot::EnvWins("DS_UNCAPPED_HZ") } else { Boot::Tune("uncapped_hz", if on { 1000 } else { 0 }) }),
+            "lod_stats" => push(if env_set("DS_LOD_STATS") { Boot::EnvWins("DS_LOD_STATS") } else { Boot::Tune("lod_stats", if on { 1 } else { 3 }) }),
             "async_gfx_fallback" => push(if env_set("DS_ASYNC_GFX_FALLBACK") { Boot::EnvWins("DS_ASYNC_GFX_FALLBACK") } else { Boot::Tune("async_gfx_fallback", on as u64) }),
             _ => {}
         }
@@ -1101,6 +1133,8 @@ mod tests {
         assert_eq!(steps(saved("pkrtz_rtz", false), &none), vec![Boot::Tune("pkrtz_rtz", 0)]);
         assert_eq!(steps(saved("pkrtz_rtz", true), &|e| e == "DS_PKRTZ_RTZ"), vec![Boot::EnvWins("DS_PKRTZ_RTZ")]);
         assert_eq!(steps(saved("async_gfx_fallback", false), &none), vec![Boot::Tune("async_gfx_fallback", 0)]);
+        assert_eq!(steps(saved("lod_stats", false), &none), vec![Boot::Tune("lod_stats", 3)]);
+        assert_eq!(steps(saved("lod_stats", true), &none), vec![Boot::Tune("lod_stats", 1)]);
         assert_eq!(steps(saved("uncapped_hz", false), &none), vec![Boot::Tune("uncapped_hz", 0)]);
         assert_eq!(steps(saved("uncapped_hz", true), &|e| e == "DS_UNCAPPED_HZ"), vec![Boot::EnvWins("DS_UNCAPPED_HZ")]);
     }

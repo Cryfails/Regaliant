@@ -79,6 +79,8 @@ pub struct Outcome {
     /// [`TABLE_LEN`] its module indexes (its V#'s size over 32 bytes; 0 when
     /// every table fits): the module reads entry `TABLE_LEN - 1` for those.
     pub table_long: u32,
+    /// That table's base (guest memory).
+    pub table_long_base: u64,
 }
 
 /// One record's working state: the command's words, memory, the pointer
@@ -397,8 +399,9 @@ impl<'a> Writer<'a> {
                         let (b, stride, records, _) = vsharp(&v);
                         let bytes = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
                         let n = (bytes / 32).min(u32::MAX as u64) as u32;
-                        if n > TABLE_LEN {
-                            c.o.table_long = c.o.table_long.max(n);
+                        if n > TABLE_LEN && n > c.o.table_long {
+                            c.o.table_long = n;
+                            c.o.table_long_base = b;
                         }
                         b
                     };
@@ -524,7 +527,7 @@ mod tests {
         let mut out = vec![0xFFFF_FFFF; w.dwords()];
         let user = [table as u32, (table >> 32) as u32, 99];
         let o = w.write(&user, 0x10_0888_0000, &mut mem, &mut reg, &mut out).unwrap();
-        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0 });
+        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0, table_long_base: 0 });
         assert_eq!(&out[..3], &user);
         let lo = tl::load_offsets(&plan)[0] as usize;
         assert_eq!(&out[lo..lo + 2], &[7, 8]);

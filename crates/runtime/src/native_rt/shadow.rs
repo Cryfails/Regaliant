@@ -325,6 +325,40 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                     said.push(prog.hash);
                     crate::warn!("native exec: program {:016x}: an image table of {} T#s where its module indexes {} (later entries read entry {})", prog.hash, o.table_long, ::native::record::TABLE_LEN, ::native::record::TABLE_LEN - 1);
                 }
+                drop(said);
+                // (What the entries past the module's hold, every 30 s a program: set ones, the
+                // images they name, and those equal to the last entry it reads.)
+                static SEEN: std::sync::Mutex<Vec<(u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let due = match seen.iter().position(|(h, _)| *h == prog.hash) {
+                    Some(k) if seen[k].1.elapsed().as_secs() < 30 => false,
+                    Some(k) => {
+                        seen[k].1 = std::time::Instant::now();
+                        true
+                    }
+                    None if seen.len() < 64 => {
+                        seen.push((prog.hash, std::time::Instant::now()));
+                        true
+                    }
+                    None => false,
+                };
+                drop(seen);
+                let n = o.table_long.min(1024) as u64;
+                let len = ::native::record::TABLE_LEN as u64;
+                if due && crate::mem::readable(o.table_long_base, 32 * n) {
+                    let t = unsafe { std::slice::from_raw_parts(o.table_long_base as *const [u32; 8], n as usize) };
+                    let base_of = |e: &[u32; 8]| ((e[0] as u64) | (((e[1] & 0xFF) as u64) << 32)) << 8;
+                    let last = t[len as usize - 1];
+                    let set: Vec<&[u32; 8]> = t[len as usize..].iter().filter(|e| e.iter().any(|&w| w != 0)).collect();
+                    let mut bases: Vec<u64> = set.iter().map(|e| base_of(e)).collect();
+                    bases.sort_unstable();
+                    bases.dedup();
+                    let as_last = set.iter().filter(|e| ***e == last).count();
+                    let mut within: Vec<u64> = t[..len as usize].iter().filter(|e| e.iter().any(|&w| w != 0)).map(base_of).collect();
+                    within.sort_unstable();
+                    within.dedup();
+                    crate::info!("native exec: program {:016x}'s image table at {:#x}: entries 0-{} name {} images; of the {} past them {} are set, naming {} images ({} of them not among the first {}'s), {} equal to entry {}", prog.hash, o.table_long_base, len - 1, within.len(), n - len, set.len(), bases.len(), bases.iter().filter(|b| !within.contains(b)).count(), len, as_last, len - 1);
+                }
             }
         }
     }

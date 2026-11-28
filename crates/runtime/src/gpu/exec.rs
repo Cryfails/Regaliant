@@ -21292,6 +21292,23 @@ impl Exec {
         let cmd = self.cmd();
         let target = output.image;
         super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::begin(cb, target)));
+        // The TAA's exposure as an image for the upscalers (`tune upscale_exposure`, read each
+        // frame: 0, or no image made, leaves them to their own auto exposure as before).
+        let exposure_tex = if super::tune::upscale_exposure() != 0 {
+            match super::upmerge::exposure_tex() {
+                Ok(t) => {
+                    super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record_exposure(cb, exposure)));
+                    Some(t)
+                }
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("upscaler: no exposure image ({e}): the upscalers use their own exposure"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let inp = super::upscale::Inputs {
             color,
             depth,
@@ -21302,6 +21319,7 @@ impl Exec {
             width: uw,
             height: uh,
             ldr: false,
+            exposure: exposure_tex,
             jitter_x: j.map_or(0.0, |j| j.x),
             jitter_y: j.map_or(0.0, |j| j.y),
         };

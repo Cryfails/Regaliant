@@ -316,3 +316,114 @@ pub fn record_up(cb: vk::CommandBuffer, io_view: vk::ImageView, ow: u32, oh: u32
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The game's exposure for the upscalers: the first float of the TAA's constant buffer (the exposure
+// the TAA applies to its input) copied each frame into a 1x1 R32F image, which the upscalers read
+// as their exposure input (DLSS: Streamline's exposure buffer, auto exposure off; FSR: its exposure
+// resource; XeSS: its exposure scale texture), so that all three see exposed values as the title's
+// TAA does. Four bytes of memory, one single-thread dispatch a frame.
+
+const EXPO_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
+const EXPO_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::STORAGE.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+
+struct Expo {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    image: vk::Image,
+    view: vk::ImageView,
+}
+
+unsafe impl Send for Expo {}
+
+static EXPO: Mutex<Option<Expo>> = Mutex::new(None);
+
+unsafe fn new_expo() -> Result<Expo, String> {
+    let c = ctx();
+    let d = &c.device;
+    unsafe {
+        let bindings = [0, 1].map(|b| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(if b == 0 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        });
+        let dsl = d
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
+            .map_err(|e| format!("exposure set layout: {e}"))?;
+        let dsls = [dsl];
+        let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls), None).map_err(|e| format!("exposure layout: {e}"))?;
+        let code = rdna::kernels::exposure_copy();
+        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("exposure module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("exposure pipeline: {e}"))?[0];
+        d.destroy_shader_module(module, None);
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(EXPO_FORMAT)
+            .extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(EXPO_USAGE);
+        let image = d.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let memory = c.alloc(d.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        d.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(EXPO_FORMAT).subresource_range(range), None).map_err(|e| e.to_string())?;
+        Ok(Expo { layout, pipeline, image, view })
+    }
+}
+
+/// The 1x1 exposure image (made at the first call; GENERAL layout once `record_exposure` ran).
+pub fn exposure_tex() -> Result<super::upscale::Tex, String> {
+    let mut g = EXPO.lock();
+    if g.is_none() {
+        *g = Some(unsafe { new_expo() }?);
+    }
+    let e = g.as_ref().unwrap();
+    Ok(super::upscale::Tex {
+        image: e.image,
+        view: e.view,
+        range: vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+        format: EXPO_FORMAT,
+        size: (1, 1),
+        usage: EXPO_USAGE,
+        layout: vk::ImageLayout::GENERAL,
+    })
+}
+
+/// Records into `cb` the copy of the first float of `exposure` (the TAA's constant buffer as it
+/// binds it) into the exposure image (`exposure_tex`), ordered after the TAA's dispatch and before
+/// what follows.
+pub fn record_exposure(cb: vk::CommandBuffer, exposure: vk::DescriptorBufferInfo) {
+    let c = ctx();
+    let g = EXPO.lock();
+    let Some(e) = g.as_ref() else { return };
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    let b = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(e.image)
+        .subresource_range(range);
+    let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[b]);
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, e.pipeline);
+        let ebuf = [exposure];
+        let info = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: e.view, image_layout: vk::ImageLayout::GENERAL }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ebuf),
+            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info),
+        ];
+        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, e.layout, 0, &writes);
+        c.device.cmd_dispatch(cb, 1, 1, 1);
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+    }
+}

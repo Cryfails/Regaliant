@@ -175,6 +175,14 @@ static ROWS: [Row; 11] = [
         write: write_cs_groups,
     },
     Row {
+        key: "upscale_exposure",
+        label: "Upscaler exposure from the game",
+        hint: "The upscalers get the game's exposure (Off: their own auto exposure)",
+        kind: Kind::Toggle,
+        read: read_upscale_exposure,
+        write: write_upscale_exposure,
+    },
+    Row {
         key: "lod_stats",
         label: "Texture detail feedback",
         hint: "Full: full-detail textures, more memory; Measured: as drawn",
@@ -333,6 +341,18 @@ fn write_uncapped_hz(on: bool) {
     set_tune("uncapped_hz", if on { 1000 } else { 0 });
 }
 
+fn read_upscale_exposure() -> Val {
+    match tune::value("upscale_exposure") {
+        None => Val::new(false, "Not in this build"),
+        Some(v) => Val::onoff(v != 0),
+    }
+}
+
+fn write_upscale_exposure(on: bool) {
+    // (Live: read at each upscaled frame; FSR and XeSS make a new context.)
+    set_tune("upscale_exposure", on as u64);
+}
+
 fn read_lod() -> Val {
     let boot = tune::value("lod_stats").unwrap_or(1);
     let now = match LOD_CHOICE.load(Relaxed) {
@@ -444,6 +464,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
             "uncapped_hz" => push(if env_set("DS_UNCAPPED_HZ") { Boot::EnvWins("DS_UNCAPPED_HZ") } else { Boot::Tune("uncapped_hz", if on { 1000 } else { 0 }) }),
             "async_cs_groups" => push(if env_set("DS_ASYNC_CS_GROUPS") { Boot::EnvWins("DS_ASYNC_CS_GROUPS") } else { Boot::Tune("async_cs_groups", on as u64) }),
+            "upscale_exposure" => push(if env_set("DS_UPSCALE_EXPOSURE") { Boot::EnvWins("DS_UPSCALE_EXPOSURE") } else { Boot::Tune("upscale_exposure", on as u64) }),
             "lod_stats" => push(if env_set("DS_LOD_STATS") { Boot::EnvWins("DS_LOD_STATS") } else { Boot::Tune("lod_stats", if on { 1 } else { 3 }) }),
             "async_gfx_fallback" => push(if env_set("DS_ASYNC_GFX_FALLBACK") { Boot::EnvWins("DS_ASYNC_GFX_FALLBACK") } else { Boot::Tune("async_gfx_fallback", on as u64) }),
             _ => {}
@@ -1155,6 +1176,8 @@ mod tests {
         assert_eq!(steps(saved("async_gfx_fallback", false), &none), vec![Boot::Tune("async_gfx_fallback", 0)]);
         assert_eq!(steps(saved("lod_stats", false), &none), vec![Boot::Tune("lod_stats", 3)]);
         assert_eq!(steps(saved("lod_stats", true), &none), vec![Boot::Tune("lod_stats", 1)]);
+        assert_eq!(steps(saved("upscale_exposure", false), &none), vec![Boot::Tune("upscale_exposure", 0)]);
+        assert_eq!(steps(saved("upscale_exposure", true), &|e| e == "DS_UPSCALE_EXPOSURE"), vec![Boot::EnvWins("DS_UPSCALE_EXPOSURE")]);
         assert_eq!(steps(saved("uncapped_hz", false), &none), vec![Boot::Tune("uncapped_hz", 0)]);
         assert_eq!(steps(saved("uncapped_hz", true), &|e| e == "DS_UNCAPPED_HZ"), vec![Boot::EnvWins("DS_UNCAPPED_HZ")]);
     }

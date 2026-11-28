@@ -717,6 +717,9 @@ pub struct Inputs {
     pub height: u32,
     /// The colour is tone-mapped (sRGB-encoded) rather than the HDR scene.
     pub ldr: bool,
+    /// The game's exposure, a 1x1 R32F image (the TAA's exposure, `upmerge::exposure_tex`; None:
+    /// the upscalers' own auto exposure).
+    pub exposure: Option<Tex>,
     /// The frame's jitter, in pixels of the render size (the title's, `crate::jitter`).
     pub jitter_x: f32,
     pub jitter_y: f32,
@@ -1006,7 +1009,7 @@ unsafe extern "C" fn xess_log(msg: *const c_char, level: i32) {
 /// The context, made at the first use for its sizes.
 struct XessState {
     ctx: Handle,
-    key: (u32, u32, u32, u32, bool),
+    key: (u32, u32, u32, u32, bool, bool),
     frame: u32,
     /// The flip it last ran at (`free_retired`: one left unused while another Anti-Aliasing is
     /// chosen).
@@ -1025,6 +1028,8 @@ fn xess_quality(ratio: f32) -> i32 {
 const XESS_INIT_FLAG_LDR_INPUT_COLOR: u32 = 1 << 6;
 /// The depth is reversed (near 1, far 0). (Bit 3 asks for a responsive-pixel mask.)
 const XESS_INIT_FLAG_INVERTED_DEPTH: u32 = 1 << 1;
+/// The exposure comes as a 1x1 texture (`XessExecute::exposure`; xess.h).
+const XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
 
 // SAFETY: the context handle is used under this mutex and on the recorder.
 unsafe impl Send for XessState {}
@@ -1037,7 +1042,7 @@ fn xess_view(t: &Tex, w: u32, h: u32) -> XessView {
 
 fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     let Some(x) = xess() else { return false };
-    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr);
+    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr, inp.exposure.is_some());
     let mut st = XESS_STATE.lock();
     if st.as_ref().is_some_and(|s| s.key != key) {
         // (Other sizes: a new context, the old one freed a few frames later: `retire`.)
@@ -1055,7 +1060,7 @@ fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         }
         unsafe { (x.logging)(h, 2, xess_log) };
         let quality = xess_quality(inp.ratio());
-        let flags = (if inp.ldr { XESS_INIT_FLAG_LDR_INPUT_COLOR } else { 0 }) | XESS_INIT_FLAG_INVERTED_DEPTH;
+        let flags = (if inp.ldr { XESS_INIT_FLAG_LDR_INPUT_COLOR } else { 0 }) | XESS_INIT_FLAG_INVERTED_DEPTH | if inp.exposure.is_some() { XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE } else { 0 };
         let init = XessInit { output: Xess2d { x: inp.width, y: inp.height }, quality, flags, ..Default::default() };
         let r = unsafe { (x.init)(h, &init) };
         if r != 0 {
@@ -1083,6 +1088,7 @@ fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         color: xess_view(&inp.color, w, h),
         velocity: xess_view(&inp.velocity, w, h),
         depth: xess_view(&inp.depth, w, h),
+        exposure: inp.exposure.as_ref().map_or_else(XessView::default, |e| xess_view(e, 1, 1)),
         output: xess_view(&inp.output, inp.width, inp.height),
         jitter_x: jx * sx,
         jitter_y: jy * sy,
@@ -1163,6 +1169,8 @@ const SL_DEPTH: u32 = 0;
 const SL_MOTION_VECTORS: u32 = 1;
 const SL_SCALING_INPUT_COLOR: u32 = 3;
 const SL_SCALING_OUTPUT_COLOR: u32 = 4;
+/// kBufferTypeExposure (sl_core_types.h of Streamline: `constexpr BufferType kBufferTypeExposure = 13;`).
+const SL_EXPOSURE: u32 = 13;
 /// ResourceLifecycle::eValidUntilEvaluate.
 const SL_VALID_UNTIL_EVALUATE: u32 = 2;
 /// DLSSMode::eDLAA.
@@ -2111,10 +2119,12 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         performance_preset: 0,
         ultra_performance_preset: 0,
         ultra_quality_preset: 0,
-        use_auto_exposure: if inp.ldr || env_flag("DS_DLSS_AUTOEXP") == Some(false) { SL_FALSE } else { SL_TRUE },
+        // (The game's exposure given: DLSS reads it, no auto exposure.)
+        use_auto_exposure: if inp.ldr || inp.exposure.is_some() || env_flag("DS_DLSS_AUTOEXP") == Some(false) { SL_FALSE } else { SL_TRUE },
         alpha_upscaling_enabled: SL_FALSE,
     };
     let res = [sl_resource(&inp.depth), sl_resource(&inp.velocity), sl_resource(&inp.color), sl_resource(&inp.output)];
+    let expo_res = inp.exposure.as_ref().map(sl_resource);
     let extent = SlExtent { top: 0, left: 0, width: inp.in_width, height: inp.in_height };
     let out_extent = SlExtent { top: 0, left: 0, width: inp.width, height: inp.height };
     let (frame_token, set_constants, evaluate) = (s.frame_token, s.set_constants, s.evaluate);
@@ -2149,7 +2159,12 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             }
             let tag = |i: usize, ty: u32| SlResourceTag { base: SlBase::new(SL_RESOURCE_TAG, 1), resource: &res[i], ty, lifecycle: SL_VALID_UNTIL_EVALUATE, extent: if i == 3 { out_extent } else { extent } };
             let tags = [tag(0, SL_DEPTH), tag(1, SL_MOTION_VECTORS), tag(2, SL_SCALING_INPUT_COLOR), tag(3, SL_SCALING_OUTPUT_COLOR)];
-            let inputs: [*const SlBase; 5] = [&viewport.base, &tags[0].base, &tags[1].base, &tags[2].base, &tags[3].base];
+            // (The exposure's tag: the whole 1x1 image.)
+            let expo_tag = expo_res.as_ref().map(|r| SlResourceTag { base: SlBase::new(SL_RESOURCE_TAG, 1), resource: r, ty: SL_EXPOSURE, lifecycle: SL_VALID_UNTIL_EVALUATE, extent: SlExtent { top: 0, left: 0, width: 1, height: 1 } });
+            let mut inputs: Vec<*const SlBase> = vec![&viewport.base, &tags[0].base, &tags[1].base, &tags[2].base, &tags[3].base];
+            if let Some(t) = &expo_tag {
+                inputs.push(&t.base);
+            }
             let r = evaluate(SL_FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, cb);
             EVAL_OK.store(r == SL_OK, Relaxed);
             if r != SL_OK {
@@ -2443,7 +2458,7 @@ fn ffx_resource(t: &Tex, state: u32) -> FfxResource {
 /// The context (made at the first use for its sizes) and the frame clock.
 struct FsrState {
     ctx: usize,
-    key: (u32, u32, u32, u32, bool),
+    key: (u32, u32, u32, u32, bool, bool),
     frame: u32,
     last: std::time::Instant,
     /// The flip it last ran at (`free_retired`).
@@ -2460,7 +2475,7 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             return false;
         }
     }
-    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr);
+    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr, inp.exposure.is_some());
     let mut st = FSR_STATE.lock();
     if st.as_ref().is_some_and(|s| s.key != key) {
         // (Other sizes: a new context, the old one freed a few frames later: `retire`.)
@@ -2478,7 +2493,7 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         };
         // (HDR scene colour with auto exposure; the upscaling path's
         // finished picture is sRGB-encoded LDR.)
-        let colour = if inp.ldr { FFX_UPSCALE_NON_LINEAR_COLORSPACE } else { FFX_UPSCALE_HDR | FFX_UPSCALE_AUTO_EXPOSURE } | FFX_UPSCALE_DEPTH_INVERTED;
+        let colour = if inp.ldr { FFX_UPSCALE_NON_LINEAR_COLORSPACE } else { FFX_UPSCALE_HDR | if inp.exposure.is_some() { 0 } else { FFX_UPSCALE_AUTO_EXPOSURE } } | FFX_UPSCALE_DEPTH_INVERTED;
         let mut desc = FfxCreateUpscale {
             header: FfxHeader { ty: FFX_CREATE_UPSCALE, next: &mut backend.header },
             flags: colour | if fsr_debug() { FFX_UPSCALE_DEBUG_CHECKING } else { 0 },
@@ -2537,7 +2552,7 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         color: ffx_resource(&inp.color, FFX_STATE_COMPUTE_READ),
         depth: ffx_resource(&inp.depth, FFX_STATE_COMPUTE_READ),
         motion_vectors: ffx_resource(&inp.velocity, FFX_STATE_COMPUTE_READ),
-        exposure: FfxResource::default(),
+        exposure: inp.exposure.as_ref().map_or_else(FfxResource::default, |e| ffx_resource(e, FFX_STATE_COMPUTE_READ)),
         reactive: FfxResource::default(),
         transparency_and_composition: FfxResource::default(),
         output: ffx_resource(&inp.output, FFX_STATE_UNORDERED_ACCESS),

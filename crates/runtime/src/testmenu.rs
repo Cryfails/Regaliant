@@ -95,7 +95,7 @@ pub struct Row {
 }
 
 #[cfg(test)]
-const LABEL_MAX: usize = 42;
+const LABEL_MAX: usize = 36;
 #[cfg(test)]
 const HINT_MAX: usize = 70;
 #[cfg(test)]
@@ -168,7 +168,7 @@ static ROWS: [Row; 11] = [
     },
     Row {
         key: "async_cs_groups",
-        label: "Background compute shaders (visual passes)",
+        label: "Background visual compute shaders",
         hint: "Lighting, fog and post passes skip frames instead of stalling",
         kind: Kind::Toggle,
         read: read_cs_groups,

@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 190] = [
+    static ALL: [Tunable; 191] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -178,7 +178,7 @@ pub mod tune {
         Tunable { name: "gpu_detile", env: "DS_GPU_DETILE", default: 8, value: AtomicU64::new(UNSET) },
         Tunable { name: "mark_touch", env: "DS_MARK_TOUCH", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "upload_batch", env: "DS_UPLOAD_BATCH", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "record_defer", env: "DS_RECORD_DEFER", default: 5, value: AtomicU64::new(UNSET) },
+        Tunable { name: "record_defer", env: "DS_RECORD_DEFER", default: 15, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_partial", env: "DS_FILL_PARTIAL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fe2_back_granule", env: "DS_FE2_BACK_GRANULE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "ballast_ns", env: "DS_BALLAST_NS", default: 0, value: AtomicU64::new(UNSET) },
@@ -223,6 +223,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_compute_at", env: "DS_ASYNC_COMPUTE_AT", default: 1800, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1440,6 +1441,19 @@ pub mod tune {
         get(189)
     }
 
+    /// Ordered async compute (`async_compute` 2) from this flip on, with the compute family's
+    /// queue set up at boot (`vk::async_compute_boot`): the boot, its menus and first scenes on
+    /// the main queue alone (a boot without prepared shaders lost the device with the compute
+    /// queue on from the start, FINDINGS.md 2026-11-18 night), the compute queue beside it after
+    /// (an RTX 4080 at 4K with DLSS Performance: 49-52 -> 53-55 fps, 2026-11-27, Heliumrich's
+    /// 8e1a3b1; here 2026-11-28, official 0.1.9 on a 7900X3D and RTX 4090: async compute 2
+    /// against 0, 56.9 against 53.1 flips/s, with `record_defer` 15 57.5, GPU busy 14.1 against
+    /// 17.4 ms). 1800 the default since 2026-11-28; 0: only `async_compute` 2 turns it on. Live.
+    #[inline]
+    pub fn async_compute_at() -> u64 {
+        get(190)
+    }
+
     /// A stretch past a label wait whose check at its label (`Exec::past_current_for`) finds
     /// pages written since its own checks uploads them in a batch of their own, submitted before
     /// the stretch's (its copies run after the label, from guest memory as it is then:
@@ -2090,10 +2104,12 @@ pub mod tune {
     /// their command buffers just before submitting them (`vk::defer`): 1
     /// the graphics command processor's, 2 the compute ones', 4 the graphics
     /// queue's parallel workers', 8 the compute queues' workers'. Read at
-    /// each batch's begin. Default 5 since 2026-10-31 (1: the graphics CP's
+    /// each batch's begin. Default 5 from 2026-10-31 to 2026-11-28 (1: the graphics CP's
     /// CPU -5.6% at the vista, its critical path -3.8%; 4: the workers' CPU
     /// -6.6%, +1% at the vista, Castlewall +2%; 2 lost 1.2% in replays:
-    /// FINDINGS.md).
+    /// FINDINGS.md). 15 since 2026-11-28 (compute queues and their workers recorded into
+    /// lists too: +2% flips/s in three alternating in-run rounds on a 7900X3D and RTX 4090 at
+    /// Boletaria, GPU busy 17.4 -> 15.3 ms).
     pub fn record_defer() -> u64 {
         get(145)
     }

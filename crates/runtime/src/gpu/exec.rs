@@ -8160,6 +8160,16 @@ const XS_PRE_C_UNDO: usize = 8 + XR_N;
 static XC_UPLOADS: RangeLog = RangeLog::new(&XC_UPLOADS_SPAN);
 static XC_UPLOADS_SPAN: SpanMarks = SpanMarks::new();
 
+/// Ordered async compute is on: `tune async_compute` at 2, or `tune async_compute_at`'s flip
+/// reached (the compute family's queue set up at boot either way: `vk::async_compute_boot`).
+fn xq_on() -> bool {
+    if super::tune::async_compute() >= 2 {
+        return true;
+    }
+    let at = super::tune::async_compute_at();
+    at != 0 && super::FRAMES.load(Ordering::Relaxed) >= at
+}
+
 /// Ordered async compute's dependencies are tracked: its census, or the
 /// compute family's queue set up (its batches may still run after the
 /// switch went to 0).
@@ -14342,7 +14352,7 @@ impl Exec {
         // of that family.
         // (Front end 2 only: the old one's shadows, homes and shared copies
         // assume one queue.)
-        let to_c = self.cfamily.is_some() && super::tune::async_compute() >= 2 && super::fe2::on();
+        let to_c = self.cfamily.is_some() && xq_on() && super::fe2::on();
         self.batch_c = to_c && !std::mem::take(&mut self.xq_main_once);
         {
             let s = &mut self.slots[self.cur];
@@ -17804,7 +17814,7 @@ impl Exec {
             XQ_STATS[XS_IMAGE_CLOSES].fetch_add(1, Ordering::Relaxed);
             self.xq_main_once = true;
             self.submit_for("image-cache work");
-        } else if !self.recording && self.cfamily.is_some() && super::tune::async_compute() >= 2 {
+        } else if !self.recording && self.cfamily.is_some() && xq_on() {
             self.xq_main_once = true;
         }
     }

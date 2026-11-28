@@ -1317,11 +1317,14 @@ impl Reg {
         let (mut equal, mut differ, mut tainted_n, mut failed) = (0u64, 0u64, 0u64, 0u64);
         let mut by_writer: HashMap<u64, (u64, u64, u64, String)> = HashMap::new();
         let mut lines: Vec<String> = Vec::new();
-        let written: Vec<(ImageKey, u64)> = self.written.iter().map(|(k, w)| (*k, *w)).collect();
+        // (In the order of their last store in the frame, `write_gen`: the first wrong one nearest the
+        // cause.)
+        let mut written: Vec<(ImageKey, u64)> = self.written.iter().map(|(k, w)| (*k, *w)).collect();
+        written.sort_by_key(|(k, _)| self.write_gen.get(k).copied().unwrap_or(u64::MAX));
         for (key, writer) in written {
             if tainted.contains(&key.base) {
                 tainted_n += 1;
-                lines.push(format!("{:#x} {}x{}x{} {:?} by {writer:016x}: tainted", key.base, key.width, key.height, key.layers, key.format));
+                lines.push(format!("#{} {:#x} {}x{}x{} {:?} by {writer:016x}: tainted", self.write_gen.get(&key).copied().unwrap_or(0), key.base, key.width, key.height, key.layers, key.format));
                 // (Not in the frame an image was made in: unfilled, it holds only that frame's work.)
                 if dump_images() && self.images.get(&key).is_some_and(|i| i.synced) && self.dumped.insert(key) {
                     if let (Some(img), Some(dir)) = (self.images.get(&key), crate::run_dir()) {
@@ -1406,7 +1409,7 @@ impl Reg {
                         } else {
                             String::new()
                         };
-                        lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: {} of {} dwords{visual}", key.base, key.width, key.height, key.layers, key.format, key.levels, d.dwords, mine.len() / 4));
+                        lines.push(format!("#{} {:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: {} of {} dwords{visual}", self.write_gen.get(&key).copied().unwrap_or(0), key.base, key.width, key.height, key.layers, key.format, key.levels, d.dwords, mine.len() / 4));
                         if dump_images() && synced && self.dumped.insert(key) {
                             if let Some(dir) = crate::run_dir() {
                                 let dir = dir.join("images");
@@ -1431,7 +1434,7 @@ impl Reg {
             }
             if same {
                 equal += 1;
-                lines.push(format!("{:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: equal", key.base, key.width, key.height, key.layers, key.format, key.levels));
+                lines.push(format!("#{} {:#x} {}x{}x{} {:?} ({} levels) by {writer:016x}: equal", self.write_gen.get(&key).copied().unwrap_or(0), key.base, key.width, key.height, key.layers, key.format, key.levels));
             } else {
                 differ += 1;
                 let e = by_writer.entry(writer).or_insert((0, 0, 0, String::new()));

@@ -672,6 +672,13 @@ const WW_MIN_PAGES: u64 = 64;
 /// `DS_NATIVE_EXEC_DRIFT=<k>` (diagnosis, every frame drawn): every k flips a check of the
 /// next frame with no sync before it, what the executor's own state got wrong since the last
 /// hold (each hold ends synced).
+/// `DS_NATIVE_EXEC_DRIFT_ON_BAD=<n>`: up to n drift checks, each when the comparison sees a
+/// picture go wrong after right ones (`compare::BAD_ONSET`).
+fn drift_on_bad() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT_ON_BAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -1423,6 +1430,8 @@ struct FStats {
     ns_upload_draws: u64,
     /// Of the hook's time: sending submissions to the executor (its waits for room among it).
     ns_send: u64,
+    /// `DS_NATIVE_EXEC_DRIFT_ON_BAD`: drift checks taken at pictures gone wrong.
+    onset_checks: u64,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
     fliplog_at: Option<Instant>,
@@ -3272,7 +3281,13 @@ impl Front {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
-        } else if drift() > 1 && continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && self.flips % drift() == 0 && (self.flips + 1) % check_every() > 1 {
+        } else if continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && (self.flips + 1) % check_every() > 1 && ((drift() > 1 && self.flips % drift() == 0) || (self.stats.onset_checks < drift_on_bad() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 && {
+            // (`DS_NATIVE_EXEC_DRIFT_ON_BAD=<n>`: a drift check when the comparison first sees a
+            // picture go wrong after right ones: what went wrong since the last hold, a few flips.)
+            self.stats.onset_checks += 1;
+            crate::info!("native exec: the comparison saw a picture go wrong: a drift check at flip {} ({} of {})", self.flips + 1, self.stats.onset_checks, drift_on_bad());
+            true
+        })) {
             // (A drift check: the frame ending at the next flip walked exactly and compared with
             // no sync before it, the executor's state its own since the last hold.)
             self.compare_next = true;

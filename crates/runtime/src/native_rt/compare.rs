@@ -489,7 +489,12 @@ struct PStats {
     last: u64,
 }
 
+/// The flip of the last pair off by a mean of 8/255 or more after one under 2 (`DS_NATIVE_EXEC_DRIFT_ON_BAD`:
+/// the title's next flip holds a drift check), 0 once taken.
+pub static BAD_ONSET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn pair_thread(rx: Receiver<Pic>) {
+    let mut was_good = true;
     let dir = crate::run_dir().map(|d| d.to_path_buf());
     let mut csv = dir.as_ref().and_then(|d| std::fs::File::create(d.join("native-compare.csv")).ok()).map(std::io::BufWriter::new);
     if let Some(f) = csv.as_mut() {
@@ -521,6 +526,16 @@ fn pair_thread(rx: Receiver<Pic>) {
                 continue;
             }
             let d = diff(&a.px, &n.px, a.w, a.h);
+            // (Whole pictures gone wrong, a mean of 8/255 or more after one under 2: a block's
+            // spike at the title took the checks before the load, run -175807.)
+            if d.mean >= 8.0 && was_good {
+                BAD_ONSET.store(m, std::sync::atomic::Ordering::Relaxed);
+            }
+            if d.mean >= 8.0 {
+                was_good = false;
+            } else if d.mean < 2.0 {
+                was_good = true;
+            }
             // (Against main's neighbours: the first pairs, and those worst off.)
             let mut best = (0i64, d.mean, d.worst);
             if st.pairs < 20 || d.worst >= save_t {

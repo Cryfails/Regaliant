@@ -20,7 +20,7 @@ use crate::gpu::desc::Tsharp;
 use crate::gpu::images::{ImageKey, Images};
 use ash::vk;
 use rdna::translate::native::{HandleKind, Layout, HEAP_SAMPLED, HEAP_SAMPLERS, HEAP_STORAGE};
-use rdna::translate::{ImageDim, NumClass, IMAGE_TABLE_LEN, MIP_VIEWS};
+use rdna::translate::{ImageDim, NumClass, MIP_VIEWS};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One of the executor's images.
@@ -731,7 +731,7 @@ impl Reg {
                     }
                 }
                 HandleKind::Table { .. } => {
-                    for k in 0..IMAGE_TABLE_LEN as usize {
+                    for k in 0..::native::record::TABLE_LEN as usize {
                         self.ensure_view(ex, get(k), false)?;
                     }
                 }
@@ -750,7 +750,7 @@ impl Reg {
                     HandleKind::Sampled { .. } => (vec![get(0)], false),
                     HandleKind::Sampled3dOr2d { .. } => (vec![get(0), get(1)], false),
                     HandleKind::Storage { .. } | HandleKind::StorageMips { .. } => (vec![get(0)], true),
-                    HandleKind::Table { .. } => ((0..IMAGE_TABLE_LEN as usize).map(get).collect(), false),
+                    HandleKind::Table { .. } => ((0..::native::record::TABLE_LEN as usize).map(get).collect(), false),
                     HandleKind::Sampler => continue,
                 };
                 for i in indices.into_iter().filter(|&i| i != 0) {

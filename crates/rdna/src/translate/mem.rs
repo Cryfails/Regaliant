@@ -2748,7 +2748,8 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let idx = e(tr.b.shift_right_logical(u, None, off, k5))?;
-    let max = tr.u(super::IMAGE_TABLE_LEN - 1);
+    let len = if tr.native.is_some() { super::native::NATIVE_TABLE_LEN } else { super::IMAGE_TABLE_LEN };
+    let max = tr.u(len - 1);
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
     Ok(idx)

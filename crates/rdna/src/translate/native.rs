@@ -19,7 +19,7 @@
 //! variable aliasing the binding, so an index must name a view of the type
 //! [`HandleKind`] gives for that handle.
 
-use super::{e, ImageDim, ImageRes, NumClass, Output, ResSpec, Spec, IMAGE_TABLE_LEN, R, T};
+use super::{e, ImageDim, ImageRes, NumClass, Output, ResSpec, Spec, R, T};
 use crate::analysis::{Plan, ResKind};
 use crate::Inst;
 use rspirv::spirv::{self, Capability, Decoration, GlslStd450Op as GLOp, StorageClass, Word};
@@ -128,6 +128,13 @@ pub const HEAP_SAMPLED: u32 = 0;
 pub const HEAP_STORAGE: u32 = 1;
 pub const HEAP_SAMPLERS: u32 = 2;
 
+/// The entries a native module's image table spans (main's binding takes
+/// [`super::IMAGE_TABLE_LEN`]): the specular IBL's probe cubes are a 256-entry
+/// table, and in 4-2 20 cubes sat past the 64th. The record writer fills
+/// the slots past main's 64 with entry 63, as main's clamp reads, unless
+/// `DS_NATIVE_TABLE_LONG=1`.
+pub const NATIVE_TABLE_LEN: u32 = 256;
+
 /// What a handle names (the view or sampler its index must be).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleKind {
@@ -142,7 +149,7 @@ pub enum HandleKind {
     /// [`super::MIP_VIEWS`] storage views, one per mip level from the T#'s
     /// base level, consecutive in the heap from the handle's index.
     StorageMips { dim: ImageDim, class: NumClass },
-    /// [`IMAGE_TABLE_LEN`] sampled views, one index each: the entries of a
+    /// [`NATIVE_TABLE_LEN`] sampled views, one index each: the entries of a
     /// T# table the program indexes at run time.
     Table { dim: ImageDim, class: NumClass },
     /// Two sampler indices: the S# as it is, then the same S# with depth
@@ -207,7 +214,7 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
         };
         let dwords = match kind {
             HandleKind::Sampled3dOr2d { .. } | HandleKind::Sampler => 2,
-            HandleKind::Table { .. } => IMAGE_TABLE_LEN,
+            HandleKind::Table { .. } => NATIVE_TABLE_LEN,
             _ => 1,
         };
         handles.push(Handle { resource: i, at, dwords, kind });

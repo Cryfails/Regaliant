@@ -2090,7 +2090,7 @@ impl Front {
                 }
                 H::Storage { .. } | H::StorageMips { .. } => stored.extend(self.idx_base.get(&(true, idx(0)))),
                 H::Table { .. } => {
-                    for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
+                    for k in 0..::native::record::TABLE_LEN as usize {
                         read.extend(self.idx_base.get(&(false, idx(k))));
                     }
                 }
@@ -2918,7 +2918,7 @@ impl Run {
                 let c = match h.kind {
                     H::Sampled { .. } | H::Sampled3dOr2d { .. } => self.img.view_class(idx(0), false),
                     H::Storage { .. } | H::StorageMips { .. } => self.img.view_class(idx(0), true),
-                    H::Table { .. } => (0..rdna::translate::IMAGE_TABLE_LEN as usize).find_map(|k| self.img.view_class(idx(k), false)),
+                    H::Table { .. } => (0..::native::record::TABLE_LEN as usize).find_map(|k| self.img.view_class(idx(k), false)),
                     H::Sampler => None,
                 }?;
                 Some((h.resource, c))

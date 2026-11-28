@@ -118,8 +118,20 @@ fn vsharp(w: &[u32; 4]) -> (u64, u32, u32, u8) {
     (base, stride, w[2], oob)
 }
 
-/// The T# table entries an image table resource binds.
-pub const TABLE_LEN: u32 = tl::IMAGE_TABLE_LEN;
+/// The T# table entries an image table resource binds (the native layout's).
+pub const TABLE_LEN: u32 = tl::native::NATIVE_TABLE_LEN;
+
+/// The entries main's binding takes (`rdna::translate::IMAGE_TABLE_LEN`):
+/// by default a table's later slots repeat entry `MAIN_TABLE_LEN - 1`, as
+/// main's clamp reads them.
+pub const MAIN_TABLE_LEN: u32 = tl::IMAGE_TABLE_LEN;
+
+/// `DS_NATIVE_TABLE_LONG=1`: a table's entries past main's 64 as its V# (or
+/// known extent) holds them, up to [`TABLE_LEN`].
+pub fn long_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TABLE_LONG").ok().as_deref() == Some("1"))
+}
 
 impl<'a> Writer<'a> {
     pub fn new(plan: &'a Plan, spec: &'a Spec, layout: &'a Layout) -> Writer<'a> {
@@ -391,6 +403,7 @@ impl<'a> Writer<'a> {
                     // `Resource::extent` its length when the program also reads its entries at
                     // constant offsets).
                     let pointer = r.dwords.len() == 2;
+                    let mut v_entries = 0u32;
                     let base = if pointer {
                         let Some(p) = self.descriptor::<2>(&r.dwords, c) else { continue };
                         (p[0] as u64 | ((p[1] as u64) << 32)) & ADDR_MASK
@@ -399,15 +412,20 @@ impl<'a> Writer<'a> {
                         let (b, stride, records, _) = vsharp(&v);
                         let bytes = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
                         let n = (bytes / 32).min(u32::MAX as u64) as u32;
-                        if n > TABLE_LEN && n > c.o.table_long {
+                        v_entries = n;
+                        if n > MAIN_TABLE_LEN && n > c.o.table_long {
                             c.o.table_long = n;
                             c.o.table_long_base = b;
                         }
                         b
                     };
+                    // (Main's 64 entries, read as main reads them; past them, with long tables,
+                    // as many as the V# or the known extent holds.)
+                    let limit = if long_tables() { TABLE_LEN } else { MAIN_TABLE_LEN };
                     let entries = match (pointer, r.extent) {
-                        (true, Some(e)) => (e / 32).clamp(1, TABLE_LEN),
-                        _ => TABLE_LEN,
+                        (true, Some(e)) => (e / 32).clamp(1, limit),
+                        (false, _) if v_entries > MAIN_TABLE_LEN => v_entries.min(limit),
+                        _ => MAIN_TABLE_LEN,
                     } as usize;
                     for k in 0..entries {
                         let mut t = [0u32; 8];
@@ -425,6 +443,14 @@ impl<'a> Writer<'a> {
                                 Err(_) if pointer && r.extent.is_none() && k > 0 => break,
                                 Err(e) => return Err(e),
                             }
+                        }
+                    }
+                    // (The slots past main's 64 that no entry filled: entry 63's, the one main's
+                    // clamp gives an index past it.)
+                    if entries <= MAIN_TABLE_LEN as usize {
+                        let last = out[at + MAIN_TABLE_LEN as usize - 1];
+                        for k in MAIN_TABLE_LEN as usize..TABLE_LEN as usize {
+                            out[at + k] = last;
                         }
                     }
                 }

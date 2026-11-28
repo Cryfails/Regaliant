@@ -69,7 +69,16 @@ pub fn resources_for(insts: &[rdna::Inst], plan: &Plan) -> Vec<ResSpec> {
             ResKind::Buffer => ResSpec::Buffer { format: if r.formatted { FORMAT_RT } else { 0 }, dst_sel: 0 },
             ResKind::Global => ResSpec::Global,
             ResKind::Sampler => ResSpec::Sampler,
-            ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: image_dim(insts, plan, i), class: NumClass::Float, depth: false },
+            ResKind::Image | ResKind::ImageTable => {
+                let dim = image_dim(insts, plan, i);
+                // (A sampled image its instructions address in 3D: its 3D view when the T# is 3D,
+                // else its 2D one, as main binds them (`ImageDim::D3OrD2`, main's `key_learned`).
+                // The sky's scattering volumes' program (cf53a94883143a2c) samples a 4x4 2D
+                // texture so: with a 3D variable alone it read a dummy's zeros and wrote NaN in
+                // every texel, and the sky grew colour glows, run -223917.)
+                let dim = if dim == ImageDim::D3 && r.kind == ResKind::Image && !r.written { ImageDim::D3OrD2 } else { dim };
+                ResSpec::Image { dim, class: NumClass::Float, depth: false }
+            }
         })
         .collect()
 }

@@ -449,7 +449,11 @@ pub fn flip(n: u64, us: u64) {
         s.recent.pop_front();
     }
     s.recent.push_back(d.min(u32::MAX as u64) as u32);
-    let hitch = !(s.recent.len() < 9 || d * 2 < median * 3 || d < median + 16_667);
+    // (`DS_HITCH_OVER_US`, a test knob: a frame this many us over the median is a hitch
+    // whatever its ratio; for the 60 -> 48 fps step of missed vblanks, e.g. 3000.)
+    static OVER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let over = *OVER.get_or_init(|| std::env::var("DS_HITCH_OVER_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let hitch = if over > 0 { s.recent.len() >= 9 && d >= median + over } else { !(s.recent.len() < 9 || d * 2 < median * 3 || d < median + 16_667) };
     // Its GPU time once its batches are in (`take_pending`).
     s.pending.push_back(Pending { n, start: prev, end: us, median, hitch });
     take_pending(&mut s);

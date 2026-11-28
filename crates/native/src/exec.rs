@@ -110,6 +110,13 @@ pub struct Exec {
     ring_head: u64,
     staging: Buffer,
     st_head: u64,
+    /// The staging ring's lap, its head at the last submission that used it, and each such
+    /// submission's (lap, head after it, timeline value): writing bytes a submission of the lap
+    /// before used waits for that submission only. (A wait for all the executor's work at every
+    /// wrap was ~8 ms a flip at the main menu, ~25 MiB a flip uploaded through it.)
+    st_lap: u64,
+    st_marked: u64,
+    st_marks: VecDeque<(u64, u64, u64)>,
     pub zero: Buffer,
     gds: Buffer,
     /// The loop watchdog's flag (non-zero once a module's loop gave up).
@@ -175,7 +182,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_lap: 0, st_marked: 0, st_marks: VecDeque::new(), zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -392,6 +399,10 @@ impl Exec {
         let si = [si0.push_next(&mut ts)];
         vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
         self.in_flight.push_back(InFlight { value: self.value, cb });
+        if self.st_head != self.st_marked {
+            self.st_marks.push_back((self.st_lap, self.st_head, self.value));
+            self.st_marked = self.st_head;
+        }
         self.stats.submits += 1;
         self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
@@ -422,36 +433,73 @@ impl Exec {
     fn staging_alloc(&mut self, bytes: u64) -> Result<u64, String> {
         let n = bytes.next_multiple_of(256);
         if self.st_head + n > STAGING_BYTES {
-            self.wait_idle()?;
-            self.stats.ring_waits += 1;
+            // (The lap's last uploads submitted, then the next lap from the start.)
+            self.flush()?;
+            self.st_lap += 1;
             self.st_head = 0;
+            self.st_marked = 0;
         }
-        let at = self.st_head;
-        self.st_head += n;
-        Ok(at)
+        let (lo, hi) = (self.st_head, self.st_head + n);
+        // The bytes at [lo, hi) the lap before wrote: its first submission whose head reached hi
+        // done (those before it, and older laps', are older still), else its last.
+        let prev = self.st_lap.wrapping_sub(1);
+        let need = self.st_marks.iter().find(|m| m.0 == prev && m.1 >= hi).or_else(|| self.st_marks.iter().rev().find(|m| m.0 < self.st_lap)).map(|m| m.2);
+        if let Some(v) = need {
+            if !self.done(v) {
+                let t = Instant::now();
+                let sems = [self.timeline];
+                let vals = [v];
+                vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the staging ring")?;
+                self.stats.wait_ns += t.elapsed().as_nanos() as u64;
+                self.stats.ring_waits += 1;
+            }
+            while self.st_marks.front().is_some_and(|m| m.2 < v) {
+                self.st_marks.pop_front();
+            }
+        }
+        self.st_head = hi;
+        Ok(lo)
     }
 
     /// Copies guest bytes into the mirror: (guest address, bytes) each.
     pub fn upload_many(&mut self, items: &[(u64, &[u8])]) -> Result<(), String> {
-        let mut any = false;
+        // (One copy command for them all, pieces next to each other in both the staging ring and
+        // the mirror merged: a snapshot's pages, ~6,400 a flip at the main menu, were a command
+        // each.)
+        let mut regions: Vec<vk::BufferCopy> = Vec::new();
         for &(guest, bytes) in items {
             for (k, chunk) in bytes.chunks(CHUNK).enumerate() {
                 let g = guest + (k * CHUNK) as u64;
-                self.mirror.claim(&self.gpu, g, chunk.len() as u64)?;
-                let at = self.staging_alloc(chunk.len() as u64)?;
+                let n = chunk.len() as u64;
+                self.mirror.claim(&self.gpu, g, n)?;
+                // (The copies so far recorded before the ring wraps: its wait submits them.)
+                if self.st_head + n.next_multiple_of(256) > STAGING_BYTES && !regions.is_empty() {
+                    self.record_uploads(&mut regions)?;
+                }
+                let at = self.staging_alloc(n)?;
                 unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.staging.ptr.add(at as usize), chunk.len()) };
-                let cb = self.cb()?;
-                let copy = [vk::BufferCopy { src_offset: at, dst_offset: g - self.mirror.base, size: chunk.len() as u64 }];
-                unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, &copy) };
+                let dst = g - self.mirror.base;
+                match regions.last_mut() {
+                    Some(r) if r.src_offset + r.size == at && r.dst_offset + r.size == dst => r.size += n,
+                    _ => regions.push(vk::BufferCopy { src_offset: at, dst_offset: dst, size: n }),
+                }
                 self.stats.uploads += 1;
-                self.stats.upload_bytes += chunk.len() as u64;
-                any = true;
+                self.stats.upload_bytes += n;
             }
         }
-        // (The uploads are to disjoint pages: one barrier after them all.)
-        if any {
-            self.dirty = true;
+        self.record_uploads(&mut regions)
+    }
+
+    /// Records the copies of staged uploads into the mirror (`upload_many`).
+    fn record_uploads(&mut self, regions: &mut Vec<vk::BufferCopy>) -> Result<(), String> {
+        if regions.is_empty() {
+            return Ok(());
         }
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, regions) };
+        regions.clear();
+        // (The uploads are to disjoint pages: one barrier after them all.)
+        self.dirty = true;
         Ok(())
     }
 

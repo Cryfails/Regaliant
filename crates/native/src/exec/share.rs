@@ -8,6 +8,7 @@
 
 use super::images::NImage;
 use super::{vkr, Exec};
+use std::time::Instant;
 use ash::vk;
 
 /// Slots: one being written, one offered, one being read.
@@ -147,6 +148,24 @@ impl Exec {
     /// window's present takes a shared picture once its copy is: `done_by`).
     pub fn timeline_probe(&self) -> (ash::Device, vk::Semaphore) {
         (self.gpu.device.clone(), self.timeline)
+    }
+
+    /// The timeline value of the last submission (its work done once the timeline reaches it).
+    pub fn submitted(&self) -> u64 {
+        self.value
+    }
+
+    /// Waits until the work submitted up to timeline value `v` is done.
+    pub fn wait_value(&mut self, v: u64) -> Result<(), String> {
+        if self.done(v) {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let sems = [self.timeline];
+        let vals = [v];
+        vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for a frame's work")?;
+        self.stats.wait_ns += t.elapsed().as_nanos() as u64;
+        Ok(())
     }
 
     /// Whether the work submitted up to timeline value `v` is done (no wait).

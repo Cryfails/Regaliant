@@ -195,13 +195,20 @@ struct Snap {
     /// ~14 ms a flip at the main menu.)
     spans: Vec<(u64, u64)>,
     seen: HashSet<(u64, u64)>,
-    copied: HashMap<u64, Box<[u8]>>,
+    /// When the walk made it (`watch`: a write since then that met the wait, in main's command
+    /// processors' history, takes it late), and the label's value then.
+    created: Instant,
+    walk_value: Option<u64>,
+    /// The pages copied (shared with the executor's upload of them: `snap_apply`).
+    copied: HashMap<u64, std::sync::Arc<[u8]>>,
     /// The label set and the copy under way (outside the lock); `done` once it is complete.
     taking: bool,
     done: bool,
 }
 
 static SNAPS: parking_lot::Mutex<BTreeMap<usize, Snap>> = parking_lot::Mutex::new(BTreeMap::new());
+/// Snapshots taken late (`watch`).
+static SNAP_LATE: AtomicU64 = AtomicU64::new(0);
 /// The next snapshot's id.
 static SNAP_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Every frame drawn: at most this many snapshots kept (the oldest dropped: an executor that
@@ -209,8 +216,12 @@ static SNAP_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// ~20 flips behind (checks every 600) missed 6% of them.
 const SNAPS_MAX: usize = 16384;
 /// Every frame drawn: how long the executor waits at a wait's snapshot for its copy (the
-/// label not yet set in guest memory) before going on without it.
-const SNAP_WAIT: Duration = Duration::from_millis(100);
+/// label not yet set in guest memory) before going on without it (the work after the wait then
+/// reads what the mirror holds). At 100 ms, with the executor ~50 flips a second close behind
+/// the title, a stall of the title's of ~285 ms before it set a label left the title screen's
+/// logo out of one native picture (flip 3003 of run -142442); main's command processor and the
+/// title wait for that label as long as it takes.
+const SNAP_WAIT: Duration = Duration::from_secs(1);
 
 /// `DS_NATIVE_EXEC_SNAPS_EVERY=0`: no wait snapshots while every frame is drawn (they are taken
 /// in held frames only, as until 2026-11-28).
@@ -266,12 +277,12 @@ fn snap_patch_items(s: &Snap, items: &mut [(u64, Vec<u8>)]) -> u64 {
 }
 static WATCHER: OnceLock<()> = OnceLock::new();
 
-fn copy_page(p: u64) -> Option<Box<[u8]>> {
+fn copy_page(p: u64) -> Option<std::sync::Arc<[u8]>> {
     let a = p << 12;
     readable(a, PAGE).then(|| {
         let mut v = vec![0u8; PAGE as usize];
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), PAGE as usize) };
-        v.into_boxed_slice()
+        std::sync::Arc::from(v.into_boxed_slice())
     })
 }
 
@@ -285,7 +296,26 @@ fn watch() {
             let mut g = SNAPS.lock();
             for (k, s) in g.iter_mut().filter(|(_, s)| !s.done && !s.taking) {
                 pending = true;
-                if guest_value(s.addr, s.wide).is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask)) {
+                let cur = guest_value(s.addr, s.wide);
+                let now = cur.is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask));
+                // (An equality wait on a counter the title's CPU counts: below the value at the
+                // walk, a little past it now. A frame counter waited for at 0xedf and seen at 0xee1
+                // stalled the executor 1 s at the main menu; main's history holds no CPU writes.)
+                let crossed = s.func == 3 && match (s.walk_value, cur) {
+                    (Some(w), Some(v)) => {
+                        let (w, v, r) = (w & s.mask, v & s.mask, s.reference & s.mask);
+                        w < r && v > r && v - r < 64
+                    }
+                    _ => false,
+                };
+                // (Late: the label met the wait between two looks and moved on, as main's command
+                // processors saw it; an equality wait's counter passed. A label equal to 1 for a
+                // moment, then 0x212, stalled the executor at the title's logo, 2026-11-28.)
+                let late = !now && (crossed || (s.created.elapsed() > Duration::from_millis(1) && crate::gpu::cp::label_met_since(s.addr, s.wide, s.func, s.mask, s.reference, s.created)));
+                if now || late {
+                    if late {
+                        SNAP_LATE.fetch_add(1, Ordering::Relaxed);
+                    }
                     s.taking = true;
                     todo.push((*k, s.spans.clone()));
                 }
@@ -294,7 +324,7 @@ fn watch() {
         // (The copies outside the lock: the walk and the executor go on meanwhile. Intervals
         // a held frame's walk adds while one is under way are copied after it.)
         for (k, mut spans) in todo {
-            let mut copied: HashMap<u64, Box<[u8]>> = HashMap::new();
+            let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
             let mut n = 0;
             loop {
                 for &(p0, p1) in &spans[n..] {
@@ -319,7 +349,12 @@ fn watch() {
                 break;
             }
         }
-        std::thread::sleep(if pending { Duration::from_micros(20) } else { Duration::from_millis(2) });
+        // (A precise short sleep while some are pending: `thread::sleep`'s 20 us was ~1 ms.)
+        if pending {
+            crate::thread::short_sleep(Duration::from_micros(50));
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -428,6 +463,10 @@ fn lag_flips() -> u64 {
 }
 const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
 
+/// Every frame drawn: how many frames of the executor's work its GPU may have queued before its
+/// thread waits at a flip for the oldest to be done.
+const FRAMES_IN_FLIGHT: usize = 2;
+
 /// The executor's ops by kind, for its time by kind (`Run::report_time`).
 const OP_KINDS: [&str; 14] = ["uploads", "dispatches", "CP writes", "waits", "fills", "fast clears", "image fills", "snapshot marks", "copies", "flips", "views", "barriers", "draws", "ends"];
 
@@ -464,6 +503,9 @@ struct TimeRep {
     snap_bytes: u64,
     kinds: [Duration; 14],
     snap_apply: Duration,
+    snap_wait: Duration,
+    snaps_missed: u64,
+    frame_wait: Duration,
 }
 
 /// The flips among `ops`.
@@ -2782,7 +2824,7 @@ impl Front {
                     });
                     let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, spans: Vec::new(), seen: HashSet::new(), copied: HashMap::new(), taking: false, done: false });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value: guest_value(addr, wide), spans: Vec::new(), seen: HashSet::new(), copied: HashMap::new(), taking: false, done: false });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -3141,6 +3183,8 @@ struct XStats {
     snap_patched: u64,
     snap_words: u64,
     snap_wait: Duration,
+    /// Snapshots not taken within `SNAP_WAIT` at their marks.
+    snap_timeouts: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -3196,6 +3240,8 @@ struct XStats {
     t_snap_apply: Duration,
     /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
     /// and checks skipped (no probe slot).
+    /// Every frame drawn: waits at flips for the frame `FRAMES_IN_FLIGHT` back to be done.
+    t_frame_wait: Duration,
     fill_predicted: u64,
     clear_predicted: u64,
     probes_checked: u64,
@@ -3268,6 +3314,9 @@ struct Run {
     fill_decisions: HashMap<(crate::gpu::images::ImageKey, u64), bool>,
     clear_decisions: HashMap<(u64, u64), Option<u32>>,
     probe_checks: Vec<ProbeCheck>,
+    /// Every frame drawn: the timeline value of each frame's last submission, the oldest first
+    /// (`FRAMES_IN_FLIGHT`).
+    frame_values: VecDeque<u64>,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
@@ -3603,11 +3652,21 @@ impl Run {
                     std::thread::sleep(Duration::from_micros(50));
                 }
                 self.stats.snap_wait += t0.elapsed();
-                let items: Option<Vec<(u64, Vec<u8>)>> = SNAPS.lock().get(&k).filter(|s| s.done).map(|s| s.copied.iter().map(|(p, b)| (p << 12, b.to_vec())).collect());
+                if SNAPS.lock().get(&k).is_some_and(|s| !s.done) {
+                    self.stats.snap_timeouts += 1;
+                    if self.stats.snap_timeouts <= 8 {
+                        let what = SNAPS.lock().get(&k).map(|s| format!("label {:#x} func {} reference {:#x} mask {:#x}, guest now {:x?}", s.addr, s.func, s.reference, s.mask, guest_value(s.addr, s.wide)));
+                        crate::warn!("native exec: a wait's snapshot not taken after {} ms at flip {} (queue {q:#x}: {}): its work reads the mirror as it is", SNAP_WAIT.as_millis(), self.flips, what.unwrap_or_default());
+                    }
+                }
+                // (The pages shared, not copied again, in address order: the upload merges
+                // neighbours into one copy.)
+                let items: Option<Vec<(u64, std::sync::Arc<[u8]>)>> = SNAPS.lock().get(&k).filter(|s| s.done).map(|s| s.copied.iter().map(|(p, b)| (p << 12, b.clone())).collect());
                 match items {
-                    Some(items) => {
+                    Some(mut items) => {
                         self.stats.snaps_applied += 1;
                         if !items.is_empty() {
+                            items.sort_unstable_by_key(|i| i.0);
                             self.stats.snap_bytes += items.iter().map(|i| i.1.len() as u64).sum::<u64>();
                             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
                             let _ = self.ex.upload_many(&refs);
@@ -3736,7 +3795,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -3745,17 +3804,21 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms and submitting {:.1}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
                 ms(cur.busy, p.busy),
                 kinds.join(", "),
                 ms(cur.snap_apply, p.snap_apply),
+                ms(cur.snap_wait, p.snap_wait),
+                cur.snaps_missed.saturating_sub(p.snaps_missed),
+                SNAP_LATE.load(Ordering::Relaxed),
                 self.img.stats.refresh_us as f64 / 1e3,
                 ms(cur.idle, p.idle),
                 ms(cur.blocked, p.blocked),
                 cur.wait_ns.saturating_sub(p.wait_ns) as f64 / 1e6 / fl,
+                ms(cur.frame_wait, p.frame_wait),
                 cur.flush_ns.saturating_sub(p.flush_ns) as f64 / 1e6 / fl,
                 cur.upload_bytes.saturating_sub(p.upload_bytes) as f64 / 1048576.0 / fl,
                 cur.snap_bytes.saturating_sub(p.snap_bytes) as f64 / 1048576.0 / fl,
@@ -3922,6 +3985,20 @@ impl Run {
             Op::SnapMark(_) => Ok(()),
             Op::Flip(buffer, tag) => {
                 self.flips += 1;
+                // (Every frame drawn: at most `FRAMES_IN_FLIGHT` frames of its work queued on its
+                // GPU. Without a bound, its thread ran ahead of its GPU, which shares the GPU with
+                // main's renderer: each picture done later than the one before, the window up to
+                // 15 flips behind main's, and 1 flip in 3 with a picture for want of free slots.)
+                if continuous() {
+                    let _ = self.ex.flush();
+                    self.frame_values.push_back(self.ex.submitted());
+                    while self.frame_values.len() > FRAMES_IN_FLIGHT {
+                        let v = self.frame_values.pop_front().unwrap();
+                        let t = Instant::now();
+                        let _ = self.ex.wait_value(v);
+                        self.stats.t_frame_wait += t.elapsed();
+                    }
+                }
                 // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
                 if continuous() {
                     self.poll_probes();
@@ -5127,7 +5204,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

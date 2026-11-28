@@ -99,6 +99,13 @@ pub fn clear_probe() {
     *PROBE.lock() = None;
 }
 
+/// The newest shared picture the window dropped unshown after the executor's pictures stopped
+/// coming for `FRESH` (none of them is being read then): its slot and older ones are free.
+/// Without it the slots stayed taken by pictures queued and never shown, no newer one could be
+/// copied, and the window showed the translated renderer's pictures for good (run -142930, after
+/// the executor stalled ~16 s at waits' snapshots).
+static STALE_UPTO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The executor's work done up to timeline value `v` (no wait).
 fn done_by(v: u64) -> bool {
     PROBE.lock().as_ref().is_some_and(|p| unsafe { p.0.get_semaphore_counter_value(p.1) }.is_ok_and(|d| d >= v))
@@ -190,11 +197,13 @@ pub fn import(uuid: [u8; 16], width: u32, height: u32, format: vk::Format, handl
     Ok(())
 }
 
-/// The newest shared picture whose reads by the present are done (0: none).
+/// The newest shared picture whose reads by the present are done (0: none), or that the window
+/// dropped unshown (`STALE_UPTO`).
 pub fn consumed() -> u64 {
+    let stale = STALE_UPTO.load(std::sync::atomic::Ordering::Acquire);
     let g = IMPORTED.lock();
-    let (Some(c), Some(imp)) = (crate::gpu::vk::try_ctx(), g.as_ref()) else { return 0 };
-    unsafe { c.device.get_semaphore_counter_value(imp.consumed) }.unwrap_or(0)
+    let (Some(c), Some(imp)) = (crate::gpu::vk::try_ctx(), g.as_ref()) else { return stale };
+    unsafe { c.device.get_semaphore_counter_value(imp.consumed) }.unwrap_or(0).max(stale)
 }
 
 /// A shot of the next native picture shown, to `path` (beside the translated renderer's of the
@@ -261,6 +270,12 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
     let mut s = SLOT.lock();
     let fresh = s.last.is_some_and(|t| t.elapsed() < FRESH);
     if !fresh {
+        // (The shared pictures queued are dropped: their slots go back to the executor.)
+        for p in s.queued.drain(..) {
+            if let Pixels::Slot { n, .. } = p.px {
+                STALE_UPTO.fetch_max(n, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
         if s.shot.is_some() && s.published > 0 {
             let path = s.shot.take().unwrap();
             crate::info!("native present: no shot {}: the translated renderer's picture is shown (no native picture for {:?})", path.display(), s.last.map(|t| t.elapsed()));

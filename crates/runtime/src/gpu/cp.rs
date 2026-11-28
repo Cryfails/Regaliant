@@ -1241,6 +1241,13 @@ pub static MISSED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a CP write to `addr` made at or after `since` satisfies the
 /// comparison.
+/// Whether main's command processors' writes of a label met a wait since `since`, or its counter
+/// moved past an equality wait's value (`missed_write`, `counter_passed`): the native line's
+/// snapshots of what the work after a wait reads, taken late then instead of never.
+pub fn label_met_since(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, since: Instant) -> bool {
+    missed_write(addr, wide, func, mask, reference, since) || counter_passed(addr, wide, func, mask, reference, false)
+}
+
 fn missed_write(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, since: Instant) -> bool {
     let g = LABEL_WRITES.lock();
     let Some(h) = g.as_ref().and_then(|m| m.get(&addr)) else { return false };

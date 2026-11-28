@@ -315,6 +315,20 @@ static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
 /// queues waited on a label of the title's next submission).
 static EXEC_STARVED: AtomicBool = AtomicBool::new(false);
 
+/// `DS_NATIVE_EXEC_HASH_ALL=1` (diagnosis, every frame drawn): every page a read range
+/// names hashed every frame, as in the compared frame (no static pages kept).
+fn hash_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_HASH_ALL").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_PRESENT_WAIT=1` (diagnosis): the executor waits for its work before each shared
+/// copy.
+fn present_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_PRESENT_WAIT").ok().as_deref() == Some("1"))
+}
+
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
 fn avail_mib() -> Option<(u64, u64)> {
@@ -1364,8 +1378,8 @@ impl Front {
         // stays the same. Kept until the next compared frame, the intro movie's frames, which
         // the CPU writes into the engine's other allocators, reached the executor at the checks
         // only: its pictures between them showed a flat grey.)
-        let mut force = false;
-        if continuous() && !self.exact && !write {
+        let mut force = hash_all() && !write;
+        if continuous() && !self.exact && !write && !force {
             let sample = sample_hash(base, size.min(RANGE_CAP));
             if self.rule.samples.insert(key, sample) != Some(sample) {
                 force = true;
@@ -2742,6 +2756,8 @@ struct Run {
     share_slots: [u64; ::native::exec::SHARE_SLOTS],
     share_pending: Vec<(usize, u64, u64, u64)>,
     share_skipped: u64,
+    /// Diagnosis: shared pictures still to read back after a sync or check (`present_flip`).
+    sample_after: u32,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
@@ -3015,12 +3031,28 @@ impl Run {
             self.share_skipped += 1;
             return;
         };
+        // (`DS_NATIVE_PRESENT_WAIT=1`, diagnosis: the executor's work done before each copy, as
+        // the host form's readback made it.)
+        if present_wait() {
+            let _ = self.ex.wait_idle();
+        }
         let Some(img) = self.img.display_image(a) else { return };
         match self.ex.share_copy(img, slot) {
             Ok(v) => {
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
                 self.share_pending.push((slot, self.share_n, v, a));
+                // (Diagnosis: the first six, every 30th and the four after each sync or check read
+                // back too: their buffer's content.)
+                let after = self.sample_after > 0;
+                self.sample_after = self.sample_after.saturating_sub(1);
+                if self.share_n <= 6 || self.share_n % 30 == 0 || after {
+                    let at = self.img.at_base(a);
+                    if let Some((_, _, bgra)) = self.img.picture_at(&mut self.ex, a) {
+                        let (mean, dev) = super::present::stats(&bgra);
+                        crate::info!("native present: shared picture {} (flip {} of the executor's, buffer {a:#x}{}): mean {mean:.1}/255, deviation {dev:.1}{}; images there: {at}", self.share_n, self.flips, if after { ", after a sync or check" } else { "" }, if dev < 2.0 { " (flat)" } else { "" });
+                    }
+                }
             }
             Err(e) => {
                 crate::warn!("native present: a shared copy failed ({e}): pictures through host memory from here");
@@ -4335,7 +4367,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0 };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0, sample_after: 0 };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
@@ -4454,6 +4486,10 @@ fn run(rx: Receiver<Msg>) {
                     let reply = c.reply.clone();
                     let rep = r.check(*c, true);
                     let _ = reply.send(rep);
+                    // (`DS_NATIVE_PRESENT_SAMPLE_AFTER=1`, diagnosis: the four pictures after it read back.)
+                    if std::env::var("DS_NATIVE_PRESENT_SAMPLE_AFTER").ok().as_deref() == Some("1") {
+                        r.sample_after = 4;
+                    }
                 }
                 // (After the reply: pipelines made since saved to the cache's file.)
                 if let Some(n) = r.ex.gpu.save_pipeline_cache() {

@@ -196,6 +196,14 @@ pub fn write_shot(path: std::path::PathBuf, width: u32, height: u32, bgra: &[u8]
     });
 }
 
+/// A BGRA8 picture's mean and deviation (0-255) over every 1021st pixel: a flat one stands out.
+pub fn stats(bgra: &[u8]) -> (f64, f64) {
+    let px: Vec<f64> = bgra.chunks_exact(4).step_by(1021).map(|c| (c[0] as f64 + c[1] as f64 + c[2] as f64) / 3.0).collect();
+    let mean = px.iter().sum::<f64>() / px.len().max(1) as f64;
+    let var = px.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / px.len().max(1) as f64;
+    (mean, var.sqrt())
+}
+
 /// The executor's picture of a flipped display buffer (replacing an older one not yet shown).
 pub fn publish(p: Picture) {
     let mut s = SLOT.lock();
@@ -204,11 +212,8 @@ pub fn publish(p: Picture) {
         crate::info!("native present: the executor's first picture ({}); from now the window shows its pictures", if matches!(p.px, Pixels::Slot { .. }) { "shared" } else { "through host memory" });
     }
     if let (true, Pixels::Host(b)) = (s.published % 120 == 1, &p.px) {
-        // (A sample of every 1021st pixel: the picture's mean and spread, a flat one standing out.)
-        let px: Vec<u32> = b.chunks_exact(4).step_by(1021).map(|c| c[0] as u32 + c[1] as u32 + c[2] as u32).collect();
-        let mean = px.iter().map(|&v| v as f64).sum::<f64>() / px.len().max(1) as f64 / 3.0;
-        let var = px.iter().map(|&v| (v as f64 / 3.0 - mean).powi(2)).sum::<f64>() / px.len().max(1) as f64;
-        crate::info!("native present: picture {} (buffer {:#x}): mean {mean:.1}/255, deviation {:.1}", s.published, p.addr, var.sqrt());
+        let (mean, dev) = stats(b);
+        crate::info!("native present: picture {} (buffer {:#x}): mean {mean:.1}/255, deviation {dev:.1}", s.published, p.addr);
     }
     s.newest = Some(p);
     s.last = Some(Instant::now());

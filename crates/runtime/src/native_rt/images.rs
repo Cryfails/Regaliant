@@ -845,6 +845,17 @@ impl Reg {
         Ok(())
     }
 
+    /// The images the executor holds at `base` (diagnosis): size, format, levels, layers.
+    pub fn at_base(&self, base: u64) -> String {
+        let mut v: Vec<String> = self.images.keys().filter(|k| k.base == base).map(|k| format!("{}x{}x{} {:?} {} levels{}", k.width, k.height, k.layers, k.format, k.levels, if k.ty3d { " 3D" } else { "" })).collect();
+        v.sort();
+        if v.is_empty() {
+            "none".into()
+        } else {
+            v.join(", ")
+        }
+    }
+
     /// The executor's image of the display buffer at `base` (the largest 2D one there).
     pub fn display_image(&self, base: u64) -> Option<&::native::exec::NImage> {
         let key = self.images.keys().filter(|k| k.base == base && !k.ty3d).max_by_key(|k| k.width as u64 * k.height as u64)?;

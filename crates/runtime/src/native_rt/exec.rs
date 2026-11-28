@@ -294,14 +294,20 @@ const THROTTLE_AFTER: Duration = Duration::from_secs(120);
 const MAX_QUEUED_OPS: usize = 50_000;
 /// Every frame drawn: under this much available physical memory (MiB), or
 /// under `LOW_COMMIT_MIB` of available commit, the executor drops what it
-/// holds and stops for the rest of the run, the title drawing on alone. Its
-/// backlog of ~606,000 ops once grew the committed memory until the desktop
-/// stopped responding; the game alone leaves ~3 GB of a 32 GB PC free at
-/// the gate.
+/// holds and sits out frames (`EXEC_PAUSED`), the title drawing on alone,
+/// until there is `RESUME_MEMORY_MIB` and `RESUME_COMMIT_MIB` again for
+/// `RESUME_AFTER`; it rejoins at a sync. Its backlog of ~606,000 ops once
+/// grew the committed memory until the desktop stopped responding; the game
+/// alone leaves ~3 GB of a 32 GB PC free at the gate and ~1 GB loading.
 const LOW_MEMORY_MIB: u64 = 2048;
 const LOW_COMMIT_MIB: u64 = 10240;
-/// Set when the executor stopped for low memory: the title sends nothing more.
+const RESUME_MEMORY_MIB: u64 = 3072;
+const RESUME_COMMIT_MIB: u64 = 12288;
+const RESUME_AFTER: Duration = Duration::from_secs(10);
+/// Set when the executor stopped for good: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
+/// Set while the every-frame executor sits out frames for memory.
+static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
@@ -755,6 +761,16 @@ impl Rule {
         }
     }
 
+    /// Nothing known of the mirror any more (the uploads of the frames it sat
+    /// out dropped): every page hashed again and uploaded at its next use.
+    fn forget_all(&mut self) {
+        self.hashes.clear();
+        self.known.clear();
+        self.memo.clear();
+        self.checked = Pages::default();
+        self.synced.clear();
+    }
+
     /// A page whose copy in the mirror is not known any more (its upload
     /// dropped): hashed again and uploaded at its next use.
     fn forget(&mut self, p: u64) {
@@ -860,6 +876,9 @@ pub struct Front {
     resync: bool,
     /// The sync once the missed reply came.
     resync_now: bool,
+    /// The every-frame executor sits out frames for memory (`EXEC_PAUSED` as
+    /// the last flip found it).
+    paused: bool,
     /// The missed reply's receiver, while it has not come.
     pending: Option<Receiver<CheckRep>>,
     /// This frame is the compared one (since a sync): every page it names
@@ -926,7 +945,7 @@ impl Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1488,8 +1507,8 @@ impl Front {
     /// Whether the executor runs this frame's work (`continuous`).
     fn active(&self) -> bool {
         // (Every frame from the first sync on: walked from the boot, the executor built a backlog
-        // of ~2.1 M ops that the first sync dropped.)
-        self.exact || (continuous() && self.flips >= check_from())
+        // of ~2.1 M ops that the first sync dropped. Not while it sits out frames for memory.)
+        self.exact || (continuous() && self.flips >= check_from() && !self.paused)
     }
 
     pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {
@@ -2344,6 +2363,26 @@ impl Front {
 
     pub fn flip(&mut self) {
         self.flips += 1;
+        // (Every frame drawn: sitting out frames while memory is short, then rejoining with what
+        // the rule knew of the mirror forgotten (its uploads were dropped) and a sync.)
+        if continuous() {
+            let now = EXEC_PAUSED.load(Ordering::Relaxed);
+            if now && !self.paused {
+                self.paused = true;
+                self.exact = false;
+                self.compare_next = false;
+                self.check_due = None;
+                crate::info!("native exec: from flip {} the executor sits out frames for memory", self.flips);
+            } else if !now && self.paused {
+                self.paused = false;
+                self.rule.forget_all();
+                self.resync_now = true;
+                crate::info!("native exec: at flip {} the executor rejoins with a sync", self.flips);
+            }
+            if self.paused {
+                return;
+            }
+        }
         if self.active() {
             self.ops.push(Op::Flip);
             self.flips_sent += 1;
@@ -2552,6 +2591,8 @@ struct XStats {
     stuck_reports: u64,
     /// Times the executor stopped taking work with its queues full.
     full_stops: u64,
+    /// Ops dropped or discarded while it sat out frames for memory.
+    paused_drops: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -4156,15 +4197,30 @@ fn run(rx: Receiver<Msg>) {
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
     if continuous() {
-        let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(500));
-            if EXEC_STOP.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Some((phys, commit)) = avail_mib().filter(|&(p, c)| p < LOW_MEMORY_MIB || c < LOW_COMMIT_MIB) {
-                crate::warn!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor stops for the rest of the run");
-                EXEC_STOP.store(true, Ordering::Relaxed);
-                return;
+        let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
+            let mut good_since: Option<Instant> = None;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if EXEC_STOP.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some((phys, commit)) = avail_mib() else { continue };
+                if !EXEC_PAUSED.load(Ordering::Relaxed) {
+                    if phys < LOW_MEMORY_MIB || commit < LOW_COMMIT_MIB {
+                        crate::warn!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor sits out frames until there is more");
+                        EXEC_PAUSED.store(true, Ordering::Relaxed);
+                        good_since = None;
+                    }
+                } else if phys >= RESUME_MEMORY_MIB && commit >= RESUME_COMMIT_MIB {
+                    let since = *good_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= RESUME_AFTER {
+                        crate::info!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor rejoins at the next sync");
+                        EXEC_PAUSED.store(false, Ordering::Relaxed);
+                        good_since = None;
+                    }
+                } else {
+                    good_since = None;
+                }
             }
         });
     }
@@ -4176,6 +4232,47 @@ fn run(rx: Receiver<Msg>) {
             r.seqs.clear();
             r.pending_writes.clear();
             return;
+        }
+        if EXEC_PAUSED.load(Ordering::Relaxed) {
+            // (Sitting out frames for memory: what it holds dropped once, what comes discarded,
+            // its flips counted, a check answered as not taken; the title syncs it when it
+            // rejoins.)
+            if r.queues.values().any(|q| !q.is_empty()) {
+                let mut n = 0u64;
+                for q in r.queues.values_mut() {
+                    for o in q.drain(..) {
+                        if let Op::Upload(v) = &o {
+                            let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
+                            QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        }
+                        n += 1;
+                    }
+                }
+                r.seqs.clear();
+                r.pending_writes.clear();
+                r.blocked.clear();
+                r.stats.paused_drops += n;
+                crate::info!("native exec: sitting out frames: {n} queued ops dropped");
+            }
+            let discard = |r: &mut Run, s: Sub| {
+                QUEUED_BYTES.fetch_sub(s.upload_bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                r.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip)).count() as u64;
+                r.stats.paused_drops += s.ops.len() as u64;
+            };
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Msg::Sub(sub)) => discard(&mut r, sub),
+                Ok(Msg::Frame(v)) => {
+                    for sub in v {
+                        discard(&mut r, sub);
+                    }
+                }
+                Ok(Msg::Check(c)) => {
+                    let _ = c.reply.send(CheckRep { text: "not taken: the executor sat out frames for memory".to_string(), synced: false, dropped_pages: Vec::new(), sync_hashes: HashMap::new() });
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            continue;
         }
         loop {
             // (Every frame drawn: no more taken while its queues are full; with nothing to

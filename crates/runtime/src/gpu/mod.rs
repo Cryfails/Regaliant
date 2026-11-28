@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 194] = [
+    static ALL: [Tunable; 195] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -227,6 +227,7 @@ pub mod tune {
         Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "pkrtz_rtz", env: "DS_PKRTZ_RTZ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_gfx_fallback", env: "DS_ASYNC_GFX_FALLBACK", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "uncapped_hz", env: "DS_UNCAPPED_HZ", default: 1000, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1488,6 +1489,17 @@ pub mod tune {
     #[inline]
     pub fn async_gfx_fallback() -> bool {
         get(193) != 0
+    }
+
+    /// The vblank rate while the frame rate is uncapped (`uncapped`), in Hz, on the vblank
+    /// thread's own timer and not on the display's grid (clamped to 120..=2000 where it is
+    /// read): flips land on 1 ms steps instead of the display's 4.17 ms ones at 240 Hz (measured
+    /// 2026-11-28, RTX 4090, 240 Hz display: a 17 ms frame waited to 20.8 ms; at 1000 Hz the
+    /// frames were 16-19 ms). 0: as before, `videoout::UNCAPPED_HZ` (240) on the display's grid
+    /// (A/B). `DS_VBLANK_HZ`, when set, stays the rate. Live.
+    #[inline]
+    pub fn uncapped_hz() -> u64 {
+        get(194)
     }
 
     /// `forward_compute` is not 0.

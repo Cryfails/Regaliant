@@ -164,9 +164,13 @@ fn snaps_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SNAPS").ok().as_deref() != Some("0"))
 }
 
-const SNAP_RANGE_MAX_DEFAULT: u64 = 256 << 10;
+/// (64 MiB: the main menu movie's buffer, which the title's CPU decodes into after submitting
+/// its readers; at 256 KiB and at 16 MiB its pictures reached the executor half decoded, 0.5/255
+/// off with blocks wrong along the top; at 64 MiB 0.012/255, 2026-11-28. Its cost: ~90 MB a
+/// second copied at the menu.)
+const SNAP_RANGE_MAX_DEFAULT: u64 = 64 << 20;
 
-/// The largest range a snapshot takes (`DS_NATIVE_EXEC_SNAP_MAX_KIB`, diagnosis; 256 KiB).
+/// The largest range a snapshot takes (`DS_NATIVE_EXEC_SNAP_MAX_KIB` overrides; 64 MiB).
 fn snap_range_max() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SNAP_MAX_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(SNAP_RANGE_MAX_DEFAULT, |k| k << 10))

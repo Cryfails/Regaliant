@@ -678,7 +678,9 @@ impl Reg {
         }
         let r: Result<(), String> = (|| {
             let (s, c) = self.samplers.get(&i).copied().ok_or_else(|| format!("sampler {i} not given by the registry"))?;
-            let smp = ex.gpu.sampler_from(&s, c)?;
+            // (The player's texture filtering as main's samplers take it.)
+            let aniso_pc = crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32;
+            let smp = ex.gpu.sampler_from(&s, c, aniso_pc)?;
             ex.heap_put(HEAP_SAMPLERS, i, vk::ImageView::null(), smp);
             self.made_samplers.push(smp);
             self.stats.samplers += 1;

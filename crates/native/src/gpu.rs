@@ -44,6 +44,10 @@ pub struct Gpu {
     /// a marker after each dispatch and draw, read back when its work does
     /// not end (`Exec::checkpoint_report`).
     pub ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// The device's samplers may filter anisotropically and use
+    /// `MIRROR_CLAMP_TO_EDGE` (both enabled when it has them).
+    pub sampler_aniso: bool,
+    pub mirror_clamp: bool,
     /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
     /// without one, and whether pipelines were made since it was saved.
     pub pcache: vk::PipelineCache,
@@ -317,7 +321,8 @@ impl Gpu {
             .shader_storage_image_array_non_uniform_indexing(have12.shader_storage_image_array_non_uniform_indexing == vk::TRUE)
             .timeline_semaphore(true)
             .draw_indirect_count(have12.draw_indirect_count == vk::TRUE)
-            .scalar_block_layout(have12.scalar_block_layout == vk::TRUE);
+            .scalar_block_layout(have12.scalar_block_layout == vk::TRUE)
+            .sampler_mirror_clamp_to_edge(have12.sampler_mirror_clamp_to_edge == vk::TRUE);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(have13.maintenance4 == vk::TRUE);
         // Optional extensions the modules may use.
         let exts = vkr(unsafe { instance.enumerate_device_extension_properties(pick) }, "device extensions")?;
@@ -392,7 +397,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -613,15 +618,23 @@ impl Gpu {
     }
 
     /// The sampler an S# describes (`compare`: for depth-compare instructions),
-    /// as the translated renderer reads S#s (main's `gpu::images`).
-    pub fn sampler_from(&self, s: &[u32; 4], compare: bool) -> Result<vk::Sampler, String> {
+    /// as the translated renderer reads S#s (main's `gpu::images::sampler`):
+    /// anisotropic where the S# asks for it or the player's texture filtering
+    /// (`aniso_pc`, main's `ANISO`: 0 the title's own) raises the title's
+    /// mipmapped linear samplers, mirror-once as mirror-clamp, and a sampler
+    /// without mip filtering held to its base level. (Without these the
+    /// executor's surface textures came out softer than main's: the packed
+    /// G-buffer's fine detail 7-13% weaker.)
+    pub fn sampler_from(&self, s: &[u32; 4], compare: bool, aniso_pc: u32) -> Result<vk::Sampler, String> {
         let b = |v: u32, lo: u32, n: u32| (v >> lo) & ((1 << n) - 1);
+        let mirror_once = if self.mirror_clamp { vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE } else { vk::SamplerAddressMode::MIRRORED_REPEAT };
         let addr = |m: u32| match m {
             0 => vk::SamplerAddressMode::REPEAT,
             1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
             2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            3 => mirror_once,
             4 | 6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
-            _ => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            _ => mirror_once,
         };
         let filt = |m: u32| if m & 1 != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let mip = b(s[2], 26, 2);
@@ -641,6 +654,10 @@ impl Gpu {
             7 => vk::CompareOp::ALWAYS,
             _ => vk::CompareOp::NEVER,
         };
+        let aniso = b(s[0], 9, 3);
+        let raise = aniso_pc > 1 && !compare && mip == 2 && b(s[2], 22, 2) >= 1 && b(s[2], 20, 2) >= 1;
+        let min_lod = b(s[1], 0, 12) as f32 / 256.0;
+        let max_lod = b(s[1], 12, 12) as f32 / 256.0;
         let ci = vk::SamplerCreateInfo::default()
             .mag_filter(filt(b(s[2], 20, 2)))
             .min_filter(filt(b(s[2], 22, 2)))
@@ -649,10 +666,12 @@ impl Gpu {
             .address_mode_v(addr(b(s[0], 3, 3)))
             .address_mode_w(addr(b(s[0], 6, 3)))
             .mip_lod_bias(lod_bias.clamp(-15.0, 15.0))
+            .anisotropy_enable(self.sampler_aniso && ((aniso > 0 && b(s[2], 22, 2) >= 2) || raise))
+            .max_anisotropy(((1u32 << aniso.min(4)) as f32).max(if raise { aniso_pc as f32 } else { 1.0 }))
             .compare_enable(compare)
             .compare_op(cmp)
-            .min_lod(b(s[1], 0, 12) as f32 / 256.0)
-            .max_lod(b(s[1], 12, 12) as f32 / 256.0)
+            .min_lod(min_lod)
+            .max_lod(if mip == 0 { min_lod + 0.25 } else { max_lod.max(min_lod) })
             .border_color(border);
         vkr(unsafe { self.device.create_sampler(&ci, None) }, "sampler")
     }

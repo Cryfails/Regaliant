@@ -15,6 +15,10 @@ use rdna::translate::{native as nabi, BindingKind};
 /// Heap sizes (indices) per binding.
 pub const HEAP_SAMPLED_MAX: u32 = 1 << 16;
 pub const HEAP_STORAGE_MAX: u32 = 1 << 14;
+/// The top of each heap the title's registry leaves free: indices the executor gives T#s the
+/// title wrote after submitting (the runtime's `Reg::local_index`).
+pub const HEAP_SAMPLED_LOCAL: u32 = 8192;
+pub const HEAP_STORAGE_LOCAL: u32 = 2048;
 pub const HEAP_SAMPLERS_MAX: u32 = 1 << 11;
 /// Push-constant bytes every pipeline layout declares.
 pub const PUSH_BYTES: u32 = 128;

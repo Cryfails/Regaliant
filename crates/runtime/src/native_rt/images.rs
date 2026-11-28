@@ -69,6 +69,8 @@ pub struct IStats {
     pub feeds: u64,
     /// Every frame drawn: textures given back for want of use, and their bytes (`evict_unused`).
     pub evicted: u64,
+    /// Views made null descriptors for a T# of no known format (`make_view`).
+    pub null_tsharps: u64,
     pub evicted_bytes: u64,
 }
 
@@ -128,6 +130,10 @@ pub struct Reg {
     idx_flip: [Vec<u64>; 2],
     /// Images whose refill failed, tried again at the next flip (`refresh_inner`).
     refill_retry: HashSet<ImageKey>,
+    /// Indices of the executor's own for T#s the title wrote after submitting (`local_index`),
+    /// by T# identity and view, and the next free one from each heap's top (0: none taken).
+    local: HashMap<([u32; 8], View), u32>,
+    local_next: [u32; 2],
     view_users: HashMap<ImageKey, Vec<(u32, bool, Vec<vk::ImageView>)>>,
 }
 
@@ -585,7 +591,27 @@ impl Reg {
             return Err("multisampled".into());
         }
         let t = Tsharp::decode(&raw);
-        let tformat = Images::key_of(&t).map(|k| k.format).ok_or_else(|| format!("T# format {} unsupported", t.format))?;
+        let Some(tformat) = Images::key_of(&t).map(|k| k.format) else {
+            // (A T# of no format the executor knows: a null descriptor, its reads zeros, as a
+            // view of nothing reads on the GPU. Failing it failed the whole draw: at the gate's load
+            // the fog's vertex program (d0e2c01d5d45f0a9) was left out and the scene under the fog
+            // showed black, run -174146.)
+            let vt = match view.dim {
+                ImageDim::D3 => vk::ImageViewType::TYPE_3D,
+                ImageDim::Cube if !storage => vk::ImageViewType::CUBE,
+                ImageDim::CubeArray if !storage => vk::ImageViewType::CUBE_ARRAY,
+                ImageDim::Cube | ImageDim::CubeArray | ImageDim::D2Array | ImageDim::D1Array => vk::ImageViewType::TYPE_2D_ARRAY,
+                _ => vk::ImageViewType::TYPE_2D,
+            };
+            let v = self.dummy(ex, vt, storage, view.class)?;
+            let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
+            for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
+                ex.heap_put(binding, i + k, v, vk::Sampler::null());
+            }
+            self.dummy_at.insert((i, storage));
+            self.stats.null_tsharps += 1;
+            return Ok(());
+        };
         // (A stencil plane the draws bind, sampled as R8_UINT: the depth image's stencil aspect.)
         if !storage && tformat == vk::Format::R8_UINT {
             if let Some(dk) = self.stencil_of.get(&t.base).copied().filter(|k| self.images.contains_key(k)) {
@@ -755,6 +781,39 @@ impl Reg {
         self.stats.evicted += n;
         self.stats.evicted_bytes += bytes;
         (n, bytes)
+    }
+
+    /// The T# and view registered at heap index `i` (`storage`: the storage heap's).
+    pub fn registered(&self, i: u32, storage: bool) -> Option<([u32; 8], View)> {
+        if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.copied()
+    }
+
+    /// An index of the executor's own for a T# the title wrote after submitting
+    /// (`exec::Run::redo_tsharps`), from the top of the view's heap, which the title's registry
+    /// leaves free (`HEAP_SAMPLED_LOCAL`, `HEAP_STORAGE_LOCAL`): the same T# and view, the same
+    /// index. None once that part is full.
+    pub fn local_index(&mut self, raw: [u32; 8], view: View) -> Option<u32> {
+        use ::native::gpu::{HEAP_SAMPLED_LOCAL, HEAP_SAMPLED_MAX, HEAP_STORAGE_LOCAL, HEAP_STORAGE_MAX};
+        let key = (::native::record::image_identity(&raw), view);
+        if let Some(&i) = self.local.get(&key) {
+            return Some(i);
+        }
+        let s = view.storage as usize;
+        let n = if view.mips { MIP_VIEWS } else { 1 };
+        let (top, floor) = if view.storage { (HEAP_STORAGE_MAX, HEAP_STORAGE_MAX - HEAP_STORAGE_LOCAL) } else { (HEAP_SAMPLED_MAX, HEAP_SAMPLED_MAX - HEAP_SAMPLED_LOCAL) };
+        let next = if self.local_next[s] == 0 { top } else { self.local_next[s] };
+        if next < floor + n {
+            return None;
+        }
+        let i = next - n;
+        self.local_next[s] = i;
+        if view.storage {
+            self.storage.insert(i, (raw, view));
+        } else {
+            self.sampled.insert(i, (raw, view));
+        }
+        self.local.insert(key, i);
+        Some(i)
     }
 
     /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).

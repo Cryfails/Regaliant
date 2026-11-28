@@ -273,6 +273,34 @@ impl<'a> Writer<'a> {
         v
     }
 
+    /// The guest address each image handle's T# is read from (eight dwords in a row of one
+    /// pointer's memory), with the handle's first dword in the record and its kind (0 sampled,
+    /// 1 storage, 2 storage mips, 3 sampled 3D-or-2D: two indices). Tables and T#s from user data
+    /// are left out. The every-frame executor reads them again when the work runs: the title
+    /// writes some after submitting it.
+    pub fn image_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u8)> {
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut v = Vec::new();
+        for h in &self.layout.handles {
+            let kind = match h.kind {
+                HandleKind::Sampled { .. } => 0u8,
+                HandleKind::Storage { .. } => 1,
+                HandleKind::StorageMips { .. } => 2,
+                HandleKind::Sampled3dOr2d { .. } => 3,
+                _ => continue,
+            };
+            let Some(r) = self.plan.resources.get(h.resource) else { continue };
+            if let Some(Prov::Mem(p0, o0)) = r.dwords.first() {
+                if r.dwords.len() >= 8 && r.dwords.iter().take(8).enumerate().all(|(k, d)| matches!(d, Prov::Mem(p, o) if *o == o0 + 4 * k as u32 && p == p0)) {
+                    if let Some(a) = self.ptr(p0, &mut c).and_then(|b| b.checked_add(*o0 as u64)) {
+                        v.push((h.at, a, kind));
+                    }
+                }
+            }
+        }
+        v
+    }
+
     /// The dword offset of resource `r`'s address entry in the record
     /// (device address lo, hi, range, mark word).
     pub fn address_entry(&self, r: usize) -> usize {

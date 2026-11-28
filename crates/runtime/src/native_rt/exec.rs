@@ -361,6 +361,55 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
     SNAP_PAGES_COPIED.fetch_add(took, Ordering::Relaxed);
 }
 
+/// Guest memory for the work a wait's snapshot governs, read again when it runs
+/// (`Run::redo_tsharps`): the snapshot's copy of a page it copied, else guest memory now.
+struct SnapMem<'a> {
+    snap: Option<&'a Snap>,
+}
+
+impl SnapMem<'_> {
+    /// Eight dwords (a T#) at `a` as the work reads them: from the snapshot's copy of a page it
+    /// copied (changed between the walk and the wait's label); None else, the walk's T# standing.
+    /// (Guest memory when the work runs is no T#'s source: the title reuses the memory of its
+    /// descriptors by then, and T#s read from it named images of garbage sizes, ~10 GiB of them
+    /// made in seconds and the executor's device out of memory, run -171942.)
+    fn tsharp(&mut self, a: u64) -> Option<[u32; 8]> {
+        let s = self.snap?;
+        let o = (a & (PAGE - 1)) as usize;
+        let pg = s.copied.get(&(a >> 12))?;
+        if o + 32 > pg.len() {
+            return None;
+        }
+        let mut t = [0u32; 8];
+        for (k, w) in t.iter_mut().enumerate() {
+            let j = o + 4 * k;
+            *w = u32::from_le_bytes([pg[j], pg[j + 1], pg[j + 2], pg[j + 3]]);
+        }
+        Some(t)
+    }
+}
+
+impl ::native::record::Memory for SnapMem<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        if let Some(s) = self.snap {
+            let o = (addr & (PAGE - 1)) as usize;
+            let n = 4 * out.len();
+            if o + n <= PAGE as usize {
+                if let Some(pg) = s.copied.get(&(addr >> 12)) {
+                    if pg.len() >= o + n {
+                        for (k, w) in out.iter_mut().enumerate() {
+                            let j = o + 4 * k;
+                            *w = u32::from_le_bytes([pg[j], pg[j + 1], pg[j + 2], pg[j + 3]]);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        ::native::record::Memory::read(&mut super::shadow::Guest, addr, out)
+    }
+}
+
 /// Snapshot pages found as the walk knew them (not copied), and those copied.
 static SNAP_PAGES_SAME: AtomicU64 = AtomicU64::new(0);
 static SNAP_PAGES_COPIED: AtomicU64 = AtomicU64::new(0);
@@ -517,6 +566,14 @@ const RESUME_COMMIT_MIB: u64 = 8192;
 const RESUME_AFTER: Duration = Duration::from_secs(10);
 /// Set when the executor stopped for good: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
+/// Every frame drawn: set by the memory thread while video memory is above 90% of the budget or
+/// physical memory under `PRESSURE_MEMORY_MIB`: the executor gives back textures unused for 30
+/// flips every 30 (300 and 120 else), before it would sit out frames. At the gate with the user's
+/// programs open it sat out after ~50-150 gameplay flips (video memory 22.0 of 22.8 GB, ~2 GB of
+/// physical memory free, the executor's images ~6 GiB), run -173102.
+static MEM_PRESSURE: AtomicBool = AtomicBool::new(false);
+const PRESSURE_MEMORY_MIB: u64 = 4096;
+
 /// Set while the every-frame executor sits out frames for memory.
 static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
 /// Every frame drawn: the flips the executor has run or dropped (`Front::flip` bounds the
@@ -2261,6 +2318,12 @@ impl Front {
                         sr.push((base, size));
                     }
                 }
+                // (The T#s' pages too: the title writes some after submitting, `Run::redo_tsharps`.)
+                if continuous() {
+                    for (_, a, _) in w.image_sources(user, code, &mut super::shadow::Guest) {
+                        sr.push((a & !3, 32));
+                    }
+                }
                 self.snap_add(k, &sr);
                 (Some(k), loads)
             }
@@ -2700,6 +2763,13 @@ impl Front {
                     for &(r, base, size) in ranges {
                         if !s.prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
                             sr.push((base, size));
+                        }
+                    }
+                }
+                if continuous() {
+                    for s in &stages {
+                        for (_, a, _) in s.w.image_sources(&s.user, s.code, &mut super::shadow::Guest) {
+                            sr.push((a & !3, 32));
                         }
                     }
                 }
@@ -3515,11 +3585,20 @@ struct XStats {
     fliplog_last: (Duration, Duration, Duration),
     /// The ops that failed, by the start of their error (every frame drawn: in the time report).
     errors_by: BTreeMap<String, u64>,
-    /// Every frame drawn: flips counted at least 60 a second from the first (`img.now`), and the
-    /// last eviction's round (`evict_unused`, every 120 of them).
-    t_start: Option<Instant>,
-    vflip: u64,
+    /// Every frame drawn: handles' T#s read again when the work ran (`redo_tsharps`), those left
+    /// as the walk read them (a page under the snapshot unchanged since), those changed (made
+    /// again), changed to no format the executor knows, and those the local heap had no room for.
+    tsharp_checked: u64,
+    tsharp_bad_walk: u64,
+    /// Programs reported with a T# of no known format (`note_null_tsharps`).
+    null_reported: HashSet<u64>,
+    tsharp_walk: u64,
+    tsharp_redone: u64,
+    tsharp_bad: u64,
+    tsharp_full: u64,
+    /// Every frame drawn: the flip of the last eviction round (`evict_unused`).
     last_evict: u64,
+    evict_rounds: u64,
     /// Sitting out frames for memory: what it holds given back once (images, snapshots).
     released_for_pause: bool,
     fill_predicted: u64,
@@ -4128,7 +4207,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -4168,7 +4247,12 @@ impl Run {
                     v.sort_by(|a, b| b.1.cmp(a.1));
                     let s: Vec<String> = v.iter().take(4).map(|(k, n)| format!("{n} \"{k}\"")).collect();
                     if s.is_empty() { "none".to_string() } else { s.join(", ") }
-                }
+                },
+                self.stats.tsharp_checked,
+                self.stats.tsharp_walk,
+                self.stats.tsharp_redone,
+                self.stats.tsharp_bad,
+                self.stats.tsharp_full
             );
         }
         self.last_rep = Some(cur);
@@ -4351,21 +4435,20 @@ impl Run {
                 // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
                 if continuous() {
                     self.poll_probes();
-                    // (Flips counted at least 60 a second for the textures' last uses: at a load's
-                    // ~1-3 flips a second, 300 flips were minutes.)
-                    let start = *self.stats.t_start.get_or_insert_with(Instant::now);
-                    // (At most 60 a flip: a hold of seconds is not seconds of frames.)
-                    let by_time = start.elapsed().as_millis() as u64 * 6 / 100;
-                    self.stats.vflip = (self.stats.vflip + 1).max(by_time.min(self.stats.vflip + 60));
-                    self.img.now = self.stats.vflip;
+                    // (The textures' last uses in flips. Counted by time too (60 a second), under
+                    // memory pressure at the load's ~1-3 flips a second every texture looked unused
+                    // between two frames: ~20 GiB given back and filled again, run -173719.)
+                    self.img.now = self.flips;
                     // (Textures unused for 300 flips given back every 120: every frame drawn the
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)
-                    if self.stats.vflip / 120 != self.stats.last_evict {
-                        self.stats.last_evict = self.stats.vflip / 120;
-                        let (n, b) = self.img.evict_unused(&mut self.ex, 300);
-                        if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.last_evict % 10 == 0) {
-                            crate::info!("native exec: {n} textures unused for 300 flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
+                    let (every, keep) = if MEM_PRESSURE.load(Ordering::Relaxed) { (15, 30) } else { (120, 300) };
+                    if self.flips >= self.stats.last_evict + every {
+                        self.stats.last_evict = self.flips;
+                        let (n, b) = self.img.evict_unused(&mut self.ex, keep);
+                        self.stats.evict_rounds += 1;
+                        if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
+                            crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
                         }
                     }
                     EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
@@ -4449,6 +4532,103 @@ impl Run {
         }
         if let (Some(what), Some(wa)) = (watched, watch_at()) {
             self.watch(wa, q, &what);
+        }
+    }
+
+    /// A program's handle whose T# has no format the executor knows (a null descriptor then,
+    /// `Reg::make_view`): where its words came from, once a program (32 programs at most).
+    fn note_null_tsharps(&mut self, prog: &Prog, rec: &[u32]) {
+        use rdna::translate::native::HandleKind as H;
+        if self.stats.null_reported.len() >= 32 || self.stats.null_reported.contains(&prog.hash) {
+            return;
+        }
+        for h in &prog.layout.handles {
+            if matches!(h.kind, H::Sampler | H::Table { .. }) {
+                continue;
+            }
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let Some((raw, _)) = rec.get(h.at as usize).and_then(|&i| self.img.registered(i, storage)) else { continue };
+            let t = crate::gpu::desc::Tsharp::decode(&raw);
+            if crate::gpu::images::Images::key_of(&t).is_none() {
+                self.stats.null_reported.insert(prog.hash);
+                let words: Vec<String> = prog.plan.resources.get(h.resource).map(|r| r.dwords.iter().take(8).map(|d| format!("{d:?}")).collect()).unwrap_or_default();
+                crate::info!("native exec: program {:016x} at flip {}: the T# of its handle at {} has no known format ({}, words {:08x?}): a null descriptor; its words from {}", prog.hash, self.flips, h.at, t.format, raw, words.join(" "));
+                break;
+            }
+        }
+    }
+
+    /// Every frame drawn: the T#s of the work's image handles read again as memory holds them when
+    /// it runs (`SnapMem::tsharp`). The title writes some after submitting: read at the walk they
+    /// were zeros or garbage (formats 0, 240, 479, 504), and the gate's fog failed on them in
+    /// gameplay (run -170807). A T# changed since the walk gets an index of the executor's own
+    /// (`Reg::local_index`), the record that index.
+    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>) {
+        let nows: Vec<(u32, u8, Option<[u32; 8]>)> = {
+            let g = SNAPS.lock();
+            let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
+            let srcs = w.image_sources(&src.0, src.1, &mut m);
+            srcs.into_iter().map(|(at, a, kind)| (at, kind, m.tsharp(a))).collect()
+        };
+        for (at, kind, now) in nows {
+            self.stats.tsharp_checked += 1;
+            // (A T# of no known format at the walk: how the work runs it, the first few logged.)
+            let storage0 = kind == 1 || kind == 2;
+            if let Some((walk, _)) = rec.get(at as usize).and_then(|&i| self.img.registered(i, storage0)) {
+                if crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&walk)).is_none() {
+                    self.stats.tsharp_bad_walk += 1;
+                    if self.stats.tsharp_bad_walk <= 12 {
+                        let wt = crate::gpu::desc::Tsharp::decode(&walk);
+                        let srcs = {
+                            let g = SNAPS.lock();
+                            let s = snap.and_then(|k| g.get(&k));
+                            let mut m = SnapMem { snap: s.filter(|s| s.done) };
+                            w.image_sources(&src.0, src.1, &mut m).into_iter().find(|x| x.0 == at).map(|(_, a, _)| {
+                                let p = a >> 12;
+                                let state = match s {
+                                    None => "no snapshot".to_string(),
+                                    Some(s) => format!("a snapshot (done {}): its page {}", s.done, if s.copied.contains_key(&p) { "copied" } else if s.spans.iter().any(|&(p0, p1)| p0 <= p && p < p1) { "under it, unchanged" } else { "not under it" }),
+                                };
+                                let mut g8 = [0u32; 8];
+                                let now_ok = ::native::record::Memory::read(&mut super::shadow::Guest, a, &mut g8);
+                                format!("T# at {a:#x}, {state}; guest memory now {}", if now_ok { format!("format {} at {:#x}", crate::gpu::desc::Tsharp::decode(&g8).format, crate::gpu::desc::Tsharp::decode(&g8).base) } else { "unreadable".into() })
+                            })
+                        };
+                        crate::info!("native exec: a T# of no known format at the walk (format {}, base {:#x}) at flip {}, handle at {at}: {}", wt.format, wt.base, self.flips, srcs.unwrap_or_else(|| "its source not in memory".into()));
+                    }
+                }
+            }
+            let Some(now) = now else {
+                self.stats.tsharp_walk += 1;
+                continue;
+            };
+            let storage = kind == 1 || kind == 2;
+            for k in 0..if kind == 3 { 2 } else { 1 } {
+                let i = at as usize + k;
+                let Some(&idx) = rec.get(i) else { continue };
+                let Some((walk, view)) = self.img.registered(idx, storage) else { continue };
+                if ::native::record::image_identity(&walk) == ::native::record::image_identity(&now) {
+                    continue;
+                }
+                // (A T# main's cache holds no image at the base of is no T# main drew with.)
+                let Some(key) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&now)).filter(|k| crate::gpu::images::with(|im| !im.keys_at(k.base).is_empty())) else {
+                    self.stats.tsharp_bad += 1;
+                    continue;
+                };
+                let mut v = view;
+                v.class = super::images::natural_class(key.format);
+                match self.img.local_index(now, v) {
+                    Some(n) => {
+                        rec[i] = n;
+                        self.stats.tsharp_redone += 1;
+                        if self.stats.tsharp_redone <= 12 {
+                            let wt = crate::gpu::desc::Tsharp::decode(&walk);
+                            crate::info!("native exec: a T# changed since the walk at flip {} (handle at {i}): format {} at {:#x} {}x{} then, format {:?} at {:#x} {}x{} now (index {idx} -> {n})", self.flips, wt.format, wt.base, wt.width, wt.height, key.format, key.base, key.width, key.height);
+                        }
+                    }
+                    None => self.stats.tsharp_full += 1,
+                }
+            }
         }
     }
 
@@ -4661,7 +4841,11 @@ impl Run {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Disp) -> Result<(), String> {
+    fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
+        if continuous() && !d.prog.layout.handles.is_empty() {
+            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap);
+            self.note_null_tsharps(d.prog, &d.rec);
+        }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
@@ -4820,8 +5004,22 @@ impl Run {
         Ok(())
     }
 
-    fn draw(&mut self, d: DrawOp) -> Result<(), String> {
+    fn draw(&mut self, mut d: DrawOp) -> Result<(), String> {
         use std::hash::{Hash, Hasher};
+        if continuous() {
+            if !d.vs.0.layout.handles.is_empty() {
+                let src = d.vs_src.clone();
+                self.redo_tsharps(d.vs.1, &src, &mut d.vs.2, d.snap);
+                self.note_null_tsharps(d.vs.0, &d.vs.2);
+            }
+            if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.clone()) {
+                if !ps.0.layout.handles.is_empty() {
+                    self.redo_tsharps(ps.1, &src, &mut ps.2, d.snap);
+                    let (prog, rec) = (ps.0, ps.2.clone());
+                    self.note_null_tsharps(prog, &rec);
+                }
+            }
+        }
         let t0 = Instant::now();
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced pixel program's
         // draw, its depth and stencil state and the executor's stencil now.)
@@ -5635,6 +5833,11 @@ fn run(rx: Receiver<Msg>) {
                 }
                 let Some((phys, commit)) = avail_mib() else { continue };
                 ticks += 1;
+                let vram_hot = crate::gpu::vk::ctx().device_budget().is_some_and(|(u, b)| b > 0 && u * 10 > b * 9);
+                let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
+                if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) && ticks % 2 == 0 {
+                    crate::info!("native exec: memory pressure {} ({phys} MiB free, video memory near its budget {vram_hot})", if hot { "on: textures unused for 30 flips given back" } else { "off" });
+                }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
                 }

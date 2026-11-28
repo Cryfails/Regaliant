@@ -105,14 +105,14 @@ impl Registry for IdRegistry {
         let i = if view.storage {
             let n = if view.mips { rdna::translate::MIP_VIEWS } else { 1 };
             let i = self.next_storage.max(1);
-            if i + n > ::native::gpu::HEAP_STORAGE_MAX {
+            if i + n > ::native::gpu::HEAP_STORAGE_MAX - ::native::gpu::HEAP_STORAGE_LOCAL {
                 return Err("the storage view heap is full".into());
             }
             self.next_storage = i + n;
             i
         } else {
             let i = self.next_sampled.max(1);
-            if i >= ::native::gpu::HEAP_SAMPLED_MAX {
+            if i >= ::native::gpu::HEAP_SAMPLED_MAX - ::native::gpu::HEAP_SAMPLED_LOCAL {
                 return Err("the sampled view heap is full".into());
             }
             self.next_sampled = i + 1;

@@ -238,6 +238,12 @@ struct Snap {
 static OWN_RETURNED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 static SNAP_OWN_PAGES: AtomicU64 = AtomicU64::new(0);
 static SNAP_OWN_MISSED: AtomicU64 = AtomicU64::new(0);
+/// Each own page a snapshot took, the hash of its bytes then (`own_take`): the OS's marks stay
+/// until main takes them, so the same page, unchanged, was taken again at every submission and
+/// the snapshot thread fell behind (~240,000 pages in ~100 s, the executor's wait for snapshots
+/// 6 -> 64 ms a flip, then it stalled, run -204954). And those skipped so.
+static OWN_LAST: parking_lot::Mutex<Option<HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
+static SNAP_OWN_SAME: AtomicU64 = AtomicU64::new(0);
 
 /// The pages of `spans` (page intervals) the CPU wrote by the write watch (looked at in windows
 /// of a GiB, a few tries while one of main's takes is under way), copied into `copied` unless
@@ -272,9 +278,17 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
             SNAP_OWN_MISSED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        let mut last = OWN_LAST.lock();
+        let last = last.get_or_insert_with(HashMap::new);
         for &p in &dirty {
-            if inside(p) && !copied.contains_key(&p) {
+            if inside(p) && !copied.contains_key(&p) && readable(p << 12, PAGE) {
+                let h = page_hash(p << 12);
+                if last.get(&p) == Some(&h) {
+                    SNAP_OWN_SAME.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if let Some(b) = copy_page(p) {
+                    last.insert(p, h);
                     copied.insert(p, b);
                     back.push(p);
                 }
@@ -337,6 +351,8 @@ const SNAPS_MAX: usize = 16384;
 /// logo out of one native picture (flip 3003 of run -142442); main's command processor and the
 /// title wait for that label as long as it takes.
 const SNAP_WAIT: Duration = Duration::from_secs(1);
+/// How long the executor waits at a mark for a snapshot the snapshot thread is copying.
+const SNAP_TAKING_MAX: Duration = Duration::from_secs(2);
 
 /// `DS_NATIVE_EXEC_SNAPS_EVERY=0`: no wait snapshots while every frame is drawn (they are taken
 /// in held frames only, as until 2026-11-28).
@@ -822,6 +838,21 @@ fn drift_on_bad() -> u64 {
 
 /// `DS_NATIVE_EXEC_DRIFT_ON_BAD_FROM=<flip>`: no such check before the title's flip `<flip>` (the
 /// load's end's bad pairs then leave the checks to gameplay's).
+/// How long the title waits for a check's reply (`DS_NATIVE_EXEC_CHECK_WAIT_S`, default 25; the
+/// executor's own limit 5 s less). A gameplay check took longer than 25 s, runs -204954 to -210410.
+fn check_wait() -> Duration {
+    static N: OnceLock<u64> = OnceLock::new();
+    Duration::from_secs(*N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK_WAIT_S").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n >= 10).unwrap_or(25)))
+}
+
+/// `DS_NATIVE_EXEC_CHECK_NO_IMAGE_SYNC=1` (diagnosis, every frame drawn): a check's images not filled
+/// again from main's cache after it (its own pages and labels still are): the executor goes on
+/// with its own images, and the check spares the copies through host memory.
+fn check_no_image_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK_NO_IMAGE_SYNC").ok().as_deref() == Some("1"))
+}
+
 fn drift_on_bad_from() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT_ON_BAD_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -952,6 +983,18 @@ fn process_mib() -> (u64, u64) {
 
 /// Every frame drawn, every 10 s and when it sits out: the machine's memory, this process's,
 /// video memory, and the executor's own parts (images, mirror, snapshots held, queued uploads).
+/// What the executor's thread is doing now, since when, and a count of its changes (`doing`):
+/// the memory thread names it when it has stood 10 s (the executor stalled for a minute at
+/// gameplay's drift checks and said nothing, runs -204954, -205643).
+static EXEC_DOING: parking_lot::Mutex<(&'static str, Option<Instant>, u64)> = parking_lot::Mutex::new(("", None, 0));
+
+fn doing(what: &'static str) {
+    let mut g = EXEC_DOING.lock();
+    g.0 = what;
+    g.1 = Some(Instant::now());
+    g.2 += 1;
+}
+
 fn memory_line(phys: u64, commit: u64) -> String {
     let (private, resident) = process_mib();
     let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
@@ -3718,11 +3761,11 @@ impl Front {
         self.rule.origin_bases.clear();
         self.rule.taint_root.clear();
         let (reply, rx) = sync_channel(1);
-        let req = CheckReq { compare, written, log: self.rule.log.clone(), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), tainted_bases: std::mem::take(&mut self.rule.tainted_bases), deadline: Instant::now() + Duration::from_secs(20), reply };
+        let req = CheckReq { compare, written, log: self.rule.log.clone(), inputs: std::mem::take(&mut self.rule.inputs), synced: if compare { std::mem::take(&mut self.rule.synced) } else { HashMap::new() }, sync, tainted: std::mem::take(&mut self.rule.tainted), tainted_bases: std::mem::take(&mut self.rule.tainted_bases), deadline: Instant::now() + check_wait().saturating_sub(Duration::from_secs(5)), reply };
         if !self.send(Msg::Check(Box::new(req))) {
             return;
         }
-        let wait = Duration::from_secs(25);
+        let wait = check_wait();
         match rx.recv_timeout(wait) {
             Ok(rep) => {
                 if self.resync && !compare && rep.synced {
@@ -4429,6 +4472,13 @@ impl Run {
                         if sn.done {
                             break;
                         }
+                        // (Being copied by the snapshot thread for longer than `SNAP_TAKING_MAX`:
+                        // gone on without it, the work reading the mirror as it is. Waited for
+                        // without a limit, the executor stalled for a minute behind a snapshot
+                        // thread fallen behind, run -204954.)
+                        if sn.taking && t0.elapsed() > SNAP_TAKING_MAX {
+                            break;
+                        }
                         // (Not begun by the watcher: its label met now or late, or the limit
                         // reached, the executor copies it: what guest memory holds now.)
                         if !sn.taking {
@@ -4703,7 +4753,7 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             if own_ww() {
-                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} looks put off)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed));
+                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
                 crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);
@@ -4772,6 +4822,7 @@ impl Run {
     }
 
     fn run_op(&mut self, q: u32, o: Op) {
+        doing(OP_KINDS[op_kind(&o)]);
         let t0 = Instant::now();
         // (`DS_NATIVE_EXEC_WATCH`: what this op is, when it can write memory.)
         let watched = watch_at().and_then(|_| match &o {
@@ -4929,8 +4980,11 @@ impl Run {
                 }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
                 if continuous() {
+                    doing("a flip: images not yet filled");
                     self.img.fill_pending(&mut self.ex);
+                    doing("a flip: main's changed images");
                     self.img.refresh_changed(&mut self.ex);
+                    doing("a flip: after the images");
                 }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
                 if FLIPLOG_ON.load(Ordering::Relaxed) {
@@ -4943,7 +4997,9 @@ impl Run {
                 // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
                 if super::present::on() {
                     if let Some(a) = buffer {
+                        doing("a flip: the picture to the window");
                         self.present_flip(a, tag);
+                        doing("a flip: after the picture");
                     }
                 }
                 Ok(())
@@ -5961,6 +6017,7 @@ impl Run {
         let mut writer_words: HashMap<u64, (Vec<u32>, Vec<u32>)> = HashMap::new();
         let comparing = c.compare && drained;
         if comparing {
+            doing("a check: comparing pages");
             for (p0, n) in runs(&c.written) {
                 let (a, bytes) = (p0 << 12, n << 12);
                 let mut mine = vec![0u8; bytes as usize];
@@ -6038,6 +6095,7 @@ impl Run {
         // (And the writers of the images that differ most: a draw's inputs by its pixel stage's
         // program, or its vertex stage's when it has none.)
         let (img_rep, img_writers) = if comparing {
+            doing("a check: comparing images");
             let (r, w) = self.img.compare_written(&mut self.ex, &c.tainted_bases);
             (Some(r), w)
         } else {
@@ -6105,6 +6163,7 @@ impl Run {
         let mut sync_hashes: HashMap<u64, u64> = HashMap::new();
         let mut snap: Vec<u8> = Vec::new();
         let mut pieces: Vec<(u64, u64)> = Vec::new();
+        doing("a check: syncing own pages");
         for (p0, n) in runs(&c.sync) {
             pieces.clear();
             let a = p0 << 12;
@@ -6146,7 +6205,12 @@ impl Run {
             // hold): a check one flip after a sync kept one frame's images, and the intro's movie
             // went a flat grey 10-30 flips later, 2026-11-28.)
             if continuous() || std::env::var("DS_NATIVE_EXEC_KEEP_IMAGES").ok().as_deref() == Some("1") {
-                self.img.sync_all(&mut self.ex)
+                doing("a check: syncing images");
+                if check_no_image_sync() {
+                    (0, 0, 0)
+                } else {
+                    self.img.sync_all(&mut self.ex)
+                }
             } else {
                 self.img.release_unused(&mut self.ex)
             }
@@ -6303,6 +6367,7 @@ fn run(rx: Receiver<Msg>) {
     if continuous() {
         let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
             let mut good_since: Option<Instant> = None;
+            let mut stuck_said: u64 = 0;
             let mut ticks = 0u64;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
@@ -6318,6 +6383,15 @@ fn run(rx: Receiver<Msg>) {
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
+                }
+                {
+                    let (what, since, n) = *EXEC_DOING.lock();
+                    if let Some(t) = since.filter(|t| t.elapsed() >= Duration::from_secs(10)) {
+                        if stuck_said != n {
+                            stuck_said = n;
+                            crate::warn!("native exec: the executor's thread has been at \"{what}\" for {:.1} s", t.elapsed().as_secs_f64());
+                        }
+                    }
                 }
                 if !EXEC_PAUSED.load(Ordering::Relaxed) {
                     if phys < LOW_MEMORY_MIB || commit < LOW_COMMIT_MIB {
@@ -6442,6 +6516,7 @@ fn run(rx: Receiver<Msg>) {
             if let Some(c) = check.take() {
                 if Instant::now() < c.deadline {
                     let reply = c.reply.clone();
+                    doing("a check (its queues drained)");
                     let rep = r.check(*c, true);
                     let _ = reply.send(rep);
                     r.holds += 1;
@@ -6466,6 +6541,7 @@ fn run(rx: Receiver<Msg>) {
                 let c = check.take().unwrap();
                 if Instant::now() < c.deadline {
                     let reply = c.reply.clone();
+                    doing("a check (its queues blocked)");
                     let rep = r.check(*c, false);
                     let _ = reply.send(rep);
                     r.holds += 1;
@@ -6476,6 +6552,7 @@ fn run(rx: Receiver<Msg>) {
                 continue;
             }
         }
+        doing(if idle { "waiting for work" } else { "blocked waits" });
         let tw = Instant::now();
         let got = rx.recv_timeout(Duration::from_millis(if idle { 20 } else { 1 }));
         if idle {

@@ -230,6 +230,12 @@ struct Snap {
     /// memory again from then (`OWN_RETURNED`).
     own_spans: Vec<(u64, u64)>,
     own_seen: HashSet<(u64, u64)>,
+    /// Every frame drawn: own pages the work after it writes again, the CPU having written them
+    /// since (`Front::own_writes_to_snap`): taken unless unchanged since their last copy. (Their
+    /// write-watch marks are dropped when the walk meets the write, so the snapshot does not look
+    /// at those.)
+    own_force: Vec<u64>,
+    own_force_seen: HashSet<u64>,
 }
 
 /// Every frame drawn: own pages a snapshot took for a CPU write, for the walk to read from guest
@@ -300,6 +306,35 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
         OWN_RETURNED.lock().extend(back);
     }
 }
+
+/// Own pages the CPU wrote that the submission writes again (`Snap::own_force`): copied into
+/// `copied` unless there already or unchanged since their last copy (`OWN_LAST`). Not returned to
+/// the walk: the submission's work writes them, they stay the executor's.
+fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>) {
+    let mut last = OWN_LAST.lock();
+    let last = last.get_or_insert_with(HashMap::new);
+    let (mut took, mut same) = (0u64, 0u64);
+    for &p in pages {
+        if copied.contains_key(&p) || !readable(p << 12, PAGE) {
+            continue;
+        }
+        let h = page_hash(p << 12);
+        if last.get(&p) == Some(&h) {
+            same += 1;
+            continue;
+        }
+        if let Some(b) = copy_page(p) {
+            last.insert(p, h);
+            copied.insert(p, b);
+            took += 1;
+        }
+    }
+    SNAP_FORCE_PAGES.fetch_add(took, Ordering::Relaxed);
+    SNAP_FORCE_SAME.fetch_add(same, Ordering::Relaxed);
+}
+static SNAP_FORCE_PAGES: AtomicU64 = AtomicU64::new(0);
+static SNAP_FORCE_SAME: AtomicU64 = AtomicU64::new(0);
+static FORCE_LOOKS_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Every frame drawn: the largest range a submission's start snapshot takes (the CPU's per-frame
 /// allocations; whole vertex buffers stay the walk's; `DS_NATIVE_EXEC_SUB_SNAP_MAX_KIB`), and
@@ -445,8 +480,9 @@ fn watch() {
 /// in `todo`.
 fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>, poll: bool) {
     let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
-    let (mut hashes, mut own): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone())).unwrap_or_default();
+    let (mut hashes, mut own, mut force): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>, Vec<u64>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone(), s.own_force.clone())).unwrap_or_default();
     let mut own_done = 0;
+    let mut force_done = 0;
     let mut n = 0;
     let mut since = 0usize;
     let (mut same, mut took) = (0u64, 0u64);
@@ -476,12 +512,17 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
             own_take(&own[own_done..], &mut copied);
             own_done = own.len();
         }
+        if force.len() > force_done {
+            own_force_take(&force[force_done..], &mut copied);
+            force_done = force.len();
+        }
         let mut g = SNAPS.lock();
         let Some(s) = g.get_mut(&k) else { break };
-        if s.spans.len() > n || s.own_spans.len() > own_done {
+        if s.spans.len() > n || s.own_spans.len() > own_done || s.own_force.len() > force_done {
             spans = s.spans.clone();
             hashes = s.walk_hash.clone();
             own = s.own_spans.clone();
+            force = s.own_force.clone();
             continue;
         }
         s.copied.extend(copied.drain());
@@ -2225,7 +2266,7 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new() });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new() });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
@@ -2254,6 +2295,54 @@ impl Front {
     /// at by the walk at each read, the gate's gameplay ran ~1-2 flips a second, the title's side
     /// the limit, and the CPU's writes after the walk were missed: screen-wide triangles in some
     /// runs and not others, runs -193810, -200056.)
+    /// Every frame drawn, a write to pages [first, end): those already the executor's own from an
+    /// earlier frame (not written earlier in this one) that the write watch marks written by the
+    /// CPU, given to the submission's start snapshot to take when main's command processor begins
+    /// the submission (all of them when the write watch cannot tell now).
+    fn own_writes_to_snap(&mut self, first: u64, end: u64) {
+        // (The own parts of [first, end): what its gaps leave, less what this frame wrote.)
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        let mut cur = first;
+        for (g0, g1) in self.rule.own.gaps(first, end) {
+            if g0 > cur {
+                parts.extend(self.rule.own_now.gaps(cur, g0));
+            }
+            cur = g1;
+        }
+        if cur < end {
+            parts.extend(self.rule.own_now.gaps(cur, end));
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let mut pages: Vec<u64> = Vec::new();
+        let mut dirty: Vec<u64> = Vec::new();
+        for (a, b) in parts {
+            dirty.clear();
+            if super::ww::peek(a, b, &mut dirty) {
+                pages.extend(dirty.iter().copied());
+            } else {
+                FORCE_LOOKS_FAILED.fetch_add(1, Ordering::Relaxed);
+                pages.extend(a..b);
+            }
+        }
+        if pages.is_empty() {
+            return;
+        }
+        let Some(k) = self.sub_snap else { return };
+        let mut g = SNAPS.lock();
+        if let Some(s) = g.get_mut(&k) {
+            if s.done || s.taking {
+                return;
+            }
+            for p in pages {
+                if s.own_force_seen.insert(p) {
+                    s.own_force.push(p);
+                }
+            }
+        }
+    }
+
     fn own_to_snaps(&mut self, first: u64, end: u64) {
         let mut parts: Vec<(u64, u64)> = Vec::new();
         let mut cur = first;
@@ -2430,6 +2519,15 @@ impl Front {
             self.rule.written_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
             self.rule.log.push((first, end, writer));
             if own_ww() {
+                // (Pages already the executor's own from an earlier frame that the CPU wrote
+                // since: taken by the submission's start snapshot before its work writes them
+                // again. The marks dropped here were the only sign of those writes: a page holding
+                // a counter the light clusters' program bumps every frame and values the CPU writes
+                // for the HUD kept the HUD's values of the frame after a sync, the loading screen's
+                // clouds vanished a few frames after each sync, runs -222421, -222914.)
+                if !exact && sub_snaps() && self.sub_snap.is_some() && super::ww::on() && self.rule.own.overlaps(first, end) {
+                    self.own_writes_to_snap(first, end);
+                }
                 self.rule.own_now.add(first, end);
                 super::ww::forget(first, end);
             }
@@ -3596,7 +3694,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new() });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new() });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -4863,7 +4961,7 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             if own_ww() {
-                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed));
+                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
                 crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);
@@ -6240,6 +6338,16 @@ impl Run {
                 };
                 let (mut pages, mut diff_pages, mut diff_dw, mut unread_pages) = (0u64, 0u64, 0u64, 0u64);
                 let mut first = String::new();
+                // (Of the differing pages: those the executor holds as its own (its work wrote them
+                // in an earlier frame: the CPU's writes reach them only through the write watch at
+                // the snapshots), and the first of the others (the walk uploads them by their
+                // hashes).)
+                let own_iv = &c.sync;
+                let is_own = |pg: u64| {
+                    let i = own_iv.partition_point(|&(s0, _)| s0 <= pg);
+                    i > 0 && pg < own_iv[i - 1].1
+                };
+                let (mut diff_own, mut first_other) = (0u64, String::new());
                 for &(base, size) in ranges {
                     let (a0, a1) = (base & !(PAGE - 1), (base + size.max(1)).next_multiple_of(PAGE));
                     let mut mine = vec![0u8; (a1 - a0) as usize];
@@ -6258,6 +6366,15 @@ impl Run {
                             let d = ::native::check::compare(m, g);
                             diff_pages += 1;
                             diff_dw += d.dwords as u64;
+                            if is_own(pa >> 12) {
+                                diff_own += 1;
+                            } else if first_other.is_empty() {
+                                let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                                if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
+                                    let o = crate::engine::owner(pa);
+                                    first_other = format!("; the first not its own at {:#x}: native {:#x}, guest {:#x}, {}, {} dwords of the page", pa + 4 * i as u64, rd(m, i), rd(g, i), names.get(&o).cloned().unwrap_or_else(|| format!("owner {o}")), d.dwords);
+                                }
+                            }
                             if first.is_empty() {
                                 let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
                                 if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
@@ -6268,7 +6385,7 @@ impl Run {
                         }
                     }
                 }
-                inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords){first}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
+                inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords; {diff_own} of them the executor's own){first}{first_other}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
             }
         }
         let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;

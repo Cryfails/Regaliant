@@ -247,6 +247,11 @@ fn sync_why_status() -> String {
         draw::GFX_REPEAT_PAIRS[0].load(Ordering::Relaxed),
         draw::GFX_REPEAT_PAIRS[1].load(Ordering::Relaxed) / 1_000_000
     ) + &{
+        // (Only when the startup preload made some: `gpu::preload`.)
+        let p = |i: usize| PRELOAD_STATS[i].load(Ordering::Relaxed);
+        if p(0) > 0 { format!("    startup preload: {} made live, {} first used, {} evicted unused
+", p(0), p(1), p(2)) } else { String::new() }
+    } + &{
         let s = |i: usize| draw::ASYNC_GFX_STATS[i].load(Ordering::Relaxed);
         let w = |i: usize| draw::ASYNC_GFX_WAITED[i].load(Ordering::Relaxed);
         format!(
@@ -680,6 +685,12 @@ fn wanted_on() -> bool {
         Some(v) => v == "1",
         None => DEFAULT_ON.load(Ordering::Acquire),
     }
+}
+
+/// Whether GPU execution is wanted (the startup preload's gate, `gpu::preload`: `enabled` would
+/// start the resident and front-end machinery).
+pub(crate) fn wanted() -> bool {
+    wanted_on()
 }
 
 pub fn enabled() -> bool {
@@ -1175,6 +1186,17 @@ fn flip_now() -> u32 {
     super::FRAMES.load(Ordering::Relaxed) as u32
 }
 
+/// `PipeEntry.last` of a pipeline the startup preload made, until its first draw or dispatch
+/// (`gpu::preload`; 2026-11-28): never idle, evicted only after every idle one
+/// (`maybe_evict_pipes`).
+const PRELOADED: u32 = u32::MAX;
+thread_local! {
+    /// This thread is making a pipeline for the startup preload (`preload`, `keep_pipe`).
+    static PRELOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// [pipelines the startup preload made live, of them first used, evicted unused].
+pub(crate) static PRELOAD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Advances when pipelines leave `PIPES` or `GFX_PIPES` (`maybe_evict_pipes`): a recording
 /// thread's cache of them (`PIPE_TL`) holds none from before.
 static PIPES_GEN: AtomicU64 = AtomicU64::new(1);
@@ -1234,6 +1256,9 @@ fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64
         }
         None => {
             let r = map.lock().as_mut().and_then(|m| m.get_mut(&key)).map(|e| {
+                if e.last == PRELOADED {
+                    PRELOAD_STATS[1].fetch_add(1, Ordering::Relaxed);
+                }
                 e.last = now;
                 e.pipe
             });
@@ -1344,7 +1369,7 @@ const PIPE_IDLE_FLIPS: u32 = 3600;
 /// (`DS_PIPE_BUDGET`; default a quarter of the physical memory at the
 /// driver's host memory a pipeline: 2.65 MiB made from binaries, 0.47
 /// through cache files; FINDINGS.md 2026-11-09).
-fn pipe_budget() -> usize {
+pub(crate) fn pipe_budget() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
         if let Some(n) = std::env::var("DS_PIPE_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -1397,22 +1422,35 @@ fn maybe_evict_pipes() {
     let mut cands: Vec<(u32, bool, u64)> = Vec::new();
     for (gfx, map) in [(false, &PIPES), (true, &GFX_PIPES)] {
         if let Some(m) = map.lock().as_ref() {
-            cands.extend(m.iter().filter(|(_, e)| now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS).map(|(k, e)| (e.last, gfx, *k)));
+            cands.extend(m.iter().filter(|(_, e)| e.last != PRELOADED && now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS).map(|(k, e)| (e.last, gfx, *k)));
+        }
+    }
+    cands.sort_unstable_by_key(|c| std::cmp::Reverse(now.wrapping_sub(c.0)));
+    let need = (live - budget * 9 / 10).min(1000);
+    // (The startup preload's pipelines nothing has used yet go only after every idle one.)
+    if cands.len() < need {
+        for (gfx, map) in [(false, &PIPES), (true, &GFX_PIPES)] {
+            if let Some(m) = map.lock().as_ref() {
+                let more = need - cands.len();
+                cands.extend(m.iter().filter(|(_, e)| e.last == PRELOADED).map(|(k, e)| (e.last, gfx, *k)).take(more));
+            }
         }
     }
     if cands.is_empty() {
         return;
     }
-    cands.sort_unstable_by_key(|c| std::cmp::Reverse(now.wrapping_sub(c.0)));
-    let n = (live - budget * 9 / 10).min(cands.len()).min(1000);
+    let n = need.min(cands.len());
     let mut dead = Vec::with_capacity(n);
     for &(_, gfx, k) in &cands[..n] {
         let map = if gfx { &GFX_PIPES } else { &PIPES };
         let mut g = map.lock();
         let Some(m) = g.as_mut() else { continue };
         // (Used since it was picked: kept.)
-        if m.get(&k).is_some_and(|e| now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS) {
+        if m.get(&k).is_some_and(|e| e.last == PRELOADED || now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS) {
             if let Some(e) = m.remove(&k) {
+                if e.last == PRELOADED {
+                    PRELOAD_STATS[2].fetch_add(1, Ordering::Relaxed);
+                }
                 dead.push(DeadPipe { pipe: e.pipe, at: std::time::Instant::now(), generation: None, seq: None });
             }
         }
@@ -3755,7 +3793,7 @@ pub(crate) fn compute_pipe_in_flight(tr: &super::shaders::Translated) -> bool {
 }
 
 /// The graphics pipeline of a draw scanned ahead of its use (`draw`).
-pub(crate) use draw::{precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
+pub(crate) use draw::{gfx_hkey, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
 
 /// Creates the compute pipeline of a stage prepared ahead of its use
 /// (`gpu::compile` workers): Some(true) when it was created here,
@@ -3873,6 +3911,48 @@ pub(crate) fn precompile_or_warm(tr: &super::shaders::Translated, addr: u64, kee
     }
     PRECOMPILE_LIVE[1].fetch_add(1, Ordering::Relaxed);
     store_compute_pipeline(tr).ok().map(|_| true)
+}
+
+/// The key a compute translation's pipeline is kept under (`PIPES`): what its dispatches look up.
+pub(crate) fn compute_key(tr: &super::shaders::Translated) -> u64 {
+    push_key(tr.key, push_fits_tr(tr))
+}
+
+/// What the startup preload's making of one pipeline came to.
+pub(crate) enum Preloaded {
+    Made,
+    Had,
+    Skipped,
+    Failed(String),
+}
+
+/// Makes the pipeline of a candidate live for the startup preload (`gpu::preload`), unused:
+/// from its stored binaries, else compiled (the store refused them). One that crashed this
+/// driver before is left out.
+pub(crate) fn preload(item: &super::precompile::Item) -> Preloaded {
+    PRELOADING.with(|p| p.set(true));
+    let r = match item {
+        super::precompile::Item::C(tr) => preload_compute(tr),
+        super::precompile::Item::G(vs, ps, st) => draw::preload_gfx(vs, ps.as_deref(), st),
+    };
+    PRELOADING.with(|p| p.set(false));
+    r
+}
+
+fn preload_compute(tr: &super::shaders::Translated) -> Preloaded {
+    let key = compute_key(tr);
+    if PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
+        return Preloaded::Had;
+    }
+    if super::pcache::crashed_skip('c', key) {
+        return Preloaded::Skipped;
+    }
+    let created = std::cell::Cell::new(false);
+    match compute_pipe_with(tr, 0, &created) {
+        Ok(_) if created.get() => Preloaded::Made,
+        Ok(_) => Preloaded::Had,
+        Err(e) => Preloaded::Failed(e),
+    }
 }
 
 /// Whether a compute pipeline of this translation gets a push descriptor
@@ -4006,7 +4086,13 @@ fn keep_pipe(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe)
         }
         return x.pipe;
     }
-    m.insert(key, PipeEntry { pipe, last: flip_now() });
+    let last = if PRELOADING.with(|p| p.get()) {
+        PRELOAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        PRELOADED
+    } else {
+        flip_now()
+    };
+    m.insert(key, PipeEntry { pipe, last });
     pipe
 }
 
@@ -22288,6 +22374,7 @@ impl Exec {
                         }
                     }
                 }
+                crate::perfhud::note_shader(false);
                 FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                 FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 r?

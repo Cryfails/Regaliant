@@ -523,6 +523,7 @@ pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache
     CREATING.fetch_add(1, Ordering::Relaxed);
     let tc = std::time::Instant::now();
     if file.is_empty() {
+        crate::perfhud::note_shader(true);
         sim_compile_delay();
     }
     let r = create(cache);
@@ -589,6 +590,11 @@ pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache
     lap(5, &mut t);
     DATA.with(|b| *b.borrow_mut() = decoded);
     r
+}
+
+/// Stored binaries the driver refused (made anew; the startup preload counts them, `gpu::preload`).
+pub(crate) fn pb_refused() -> u64 {
+    PB[2].load(Ordering::Relaxed)
 }
 
 /// Whether the store holds what makes the pipeline of `key` without a
@@ -1195,6 +1201,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                         note_refusal();
                     }
                     if keep {
+                        crate::perfhud::note_shader(true);
                         CREATING.fetch_add(1, Ordering::Relaxed);
                         let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
                         CREATING.fetch_sub(1, Ordering::Relaxed);
@@ -1208,6 +1215,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     // (Made with CAPTURE_DATA, without a cache object (VUID 09617), its
     // binaries then captured from it: what the driver's internal cache holds,
     // when it holds it, `pbin::Fns::probe`, gives the same.)
+    crate::perfhud::note_shader(true);
     CREATING.fetch_add(1, Ordering::Relaxed);
     sim_compile_delay();
     let r = create(Via { cache: vk::PipelineCache::null(), capture: true, binaries: None });

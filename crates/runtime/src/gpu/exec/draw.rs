@@ -976,11 +976,9 @@ pub(crate) struct GfxState {
     pub depth_clamp: bool,
 }
 
-/// Creates the graphics pipeline of translations made ahead from shader
-/// objects (`gpu::precompile`) with `state`, under the key its draws look
-/// up: Some(true) when created here, Some(false) when it existed or was in
-/// flight, None when creating it failed.
-pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool) -> Option<bool> {
+/// The pipeline key, its map key (the state hash) and push mode of stages' translations with
+/// `state` (what the draws look up).
+fn gfx_key_of(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> (GfxKey, u64, bool) {
     let key = GfxKey {
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
@@ -995,6 +993,39 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= ctx().max_push;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
+    (key, hkey, push_mode)
+}
+
+/// The map key of a graphics pipeline made of these translations with `state`.
+pub(crate) fn gfx_hkey(vs: &super::super::shaders::Translated, ps: Option<&super::super::shaders::Translated>, state: &GfxState) -> u64 {
+    gfx_key_of((vs, 0), ps.map(|p| (p, 0)), state).1
+}
+
+/// The startup preload's making of a graphics pipeline (`exec::preload`): as `precompile_gfx_translations`
+/// keeping it, unused (shader objects do not exist yet: addresses 0, as the start-up jobs').
+pub(crate) fn preload_gfx(vs: &super::super::shaders::Translated, ps: Option<&super::super::shaders::Translated>, state: &GfxState) -> super::Preloaded {
+    let (vs, ps) = ((vs, 0), ps.map(|p| (p, 0)));
+    let (key, hkey, push_mode) = gfx_key_of(vs, ps, state);
+    if gfx_known(hkey) {
+        return super::Preloaded::Had;
+    }
+    if crate::gpu::pcache::crashed_skip('g', hkey) {
+        return super::Preloaded::Skipped;
+    }
+    let created = std::cell::Cell::new(false);
+    match gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created) {
+        Ok(_) if created.get() => super::Preloaded::Made,
+        Ok(_) => super::Preloaded::Had,
+        Err(e) => super::Preloaded::Failed(e),
+    }
+}
+
+/// Creates the graphics pipeline of translations made ahead from shader
+/// objects (`gpu::precompile`) with `state`, under the key its draws look
+/// up: Some(true) when created here, Some(false) when it existed or was in
+/// flight, None when creating it failed.
+pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool) -> Option<bool> {
+    let (key, hkey, push_mode) = gfx_key_of(vs, ps, state);
     if gfx_known(hkey) {
         return Some(false);
     }
@@ -1419,6 +1450,9 @@ fn async_gfx_queue(key: &GfxKey, hkey: u64, vs: &Prepared, ps: Option<&Prepared>
     ASYNC_GFX_CV.notify_one();
     if ahead.is_some() {
         return queued_now;
+    }
+    if queued_now {
+        crate::perfhud::note_shader(false);
     }
     ASYNC_GFX_STATS[0].fetch_add(1, Ordering::Relaxed);
     true
@@ -3083,6 +3117,7 @@ impl Exec {
                                 crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
                             }
                         }
+                        crate::perfhud::note_shader(false);
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         p

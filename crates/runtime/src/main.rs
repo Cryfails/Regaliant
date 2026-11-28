@@ -2738,6 +2738,16 @@ This happens when other software takes that range. Restart the PC and try again.
         let _ = std::fs::write(cfg.run_dir.join("unresolved.txt"), lines.join("\n") + "\n");
     }
     info!("load+link+patch took {:.1} ms; {} distinct unresolved function imports", t0.elapsed().as_secs_f64() * 1000.0, unresolved);
+    // The startup shader preload (2026-11-28): the pipelines recent sessions used, made live
+    // before the title starts, with a progress frame (`gpu::preload`).
+    match gpu::preload::skip_reason(cfg.headless) {
+        Some(why) => info!("startup preload: off ({why})"),
+        None => gpu::preload::run(),
+    }
+    if gpu::vk::window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+        info!("window closed during the startup preload");
+        shutdown(0);
+    }
 
     // Guest main thread.
     let (stack, name, prio) = read_proc_param(&eboot);

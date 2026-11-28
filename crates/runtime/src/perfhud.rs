@@ -21,7 +21,7 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// 0 Off, 1 Frame Rate (the first line), 2 Full.
@@ -96,6 +96,93 @@ pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
     let key = frame_h.min(0x7fff_ffff) | (hdr as u32) << 31;
     FRAME.store(key, Relaxed);
     PICTURE.lock().clone().filter(|p| p.frame == key)
+}
+
+/// The shader notice (2026-11-28; a box in the corner while shaders load or compile in play, so
+/// a stutter has a visible cause): process time (us) of the last shader event, and the events of
+/// this burst [loaded (first uses that found a stored pipeline), compiled]. A burst ends 1.5 s
+/// after its last event.
+static SHADER_AT: AtomicU64 = AtomicU64::new(0);
+static SHADER_N: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+const SHADER_SHOW_US: u64 = 1_500_000;
+/// The frame (as `FRAME`) the presenter asked the notice for, and its picture.
+static SHADER_FRAME: AtomicU32 = AtomicU32::new(0);
+static SHADER_PICTURE: Mutex<Option<Arc<Picture>>> = Mutex::new(None);
+
+/// `DS_SHADER_NOTICE`: 0 off, 1 compiles only, 2 compiles and first-use loads (default).
+fn shader_notice() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_SHADER_NOTICE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(2).min(2))
+}
+
+/// A pipeline was compiled (`compiled`) or a first use found its pipeline missing (made from
+/// the store, or left to a background thread). Not while the startup preload runs (its own
+/// frame). One atomic swap and one add; the picture is drawn by `shader_sampler`.
+#[inline]
+pub fn note_shader(compiled: bool) {
+    let n = shader_notice();
+    if n == 0 || (!compiled && n == 1) || crate::gpu::preload::ACTIVE.load(Relaxed) {
+        return;
+    }
+    let now = crate::log::elapsed_us().max(1);
+    if now.saturating_sub(SHADER_AT.swap(now, Relaxed)) > SHADER_SHOW_US {
+        SHADER_N[0].store(0, Relaxed);
+        SHADER_N[1].store(0, Relaxed);
+    }
+    SHADER_N[compiled as usize].fetch_add(1, Relaxed);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(e) = crate::thread::spawn_host("shader-notice", 1 << 20, Box::new(shader_sampler)) {
+            crate::warn!("shader notice: no drawing thread: {e}");
+        }
+    });
+}
+
+/// The notice's text now: its words and the count, None when no burst is on.
+fn shader_text() -> Option<(&'static str, u32)> {
+    let at = SHADER_AT.load(Relaxed);
+    if at == 0 || crate::log::elapsed_us().saturating_sub(at) > SHADER_SHOW_US {
+        return None;
+    }
+    let compiled = SHADER_N[1].load(Relaxed);
+    Some(if compiled > 0 { ("Compiling shaders  ", compiled) } else { ("Loading shaders  ", SHADER_N[0].load(Relaxed)) })
+}
+
+/// Draws the notice (text changes at most 4 times a second; off the presenter's thread).
+fn shader_sampler() {
+    crate::log::set_thread_name("shader-notice");
+    let mut last: Option<((&'static str, u32), u32)> = None;
+    let mut generation = 0u64;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (frame, Some(text)) = (SHADER_FRAME.load(Relaxed), shader_text()) else {
+            if last.take().is_some() {
+                *SHADER_PICTURE.lock() = None;
+            }
+            continue;
+        };
+        if frame == 0 || last == Some((text, frame)) {
+            continue;
+        }
+        let (h, hdr) = (frame & 0x7fff_ffff, frame >> 31 != 0);
+        let lines: Vec<Line> = vec![vec![(text.0.into(), false), (text.1.to_string(), true)]];
+        let (mut px, w, ph) = render(&lines, h);
+        if hdr {
+            crate::textbox::to_pq(&mut px, 203.0);
+        }
+        generation += 1;
+        *SHADER_PICTURE.lock() = Some(Arc::new(Picture { generation, frame, w, h: ph, px }));
+        last = Some((text, frame));
+    }
+}
+
+/// The shader notice to put over a frame `frame_h` lines high, None when no burst is on (one
+/// atomic load) or it is not drawn for this frame yet.
+pub fn shader_picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
+    shader_text()?;
+    let key = frame_h.min(0x7fff_ffff) | (hdr as u32) << 31;
+    SHADER_FRAME.store(key, Relaxed);
+    SHADER_PICTURE.lock().clone().filter(|p| p.frame == key)
 }
 
 /// The frame rate over the last second, and the 1% and 0.1% lows over the flips kept.
@@ -233,7 +320,7 @@ fn memory() -> (Option<u64>, Option<(u64, u64)>) {
 }
 
 /// A line's pieces: the text and whether it is a value (bright) or a label (dim).
-type Line = Vec<(String, bool)>;
+pub(crate) type Line = Vec<(String, bool)>;
 
 fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
@@ -334,7 +421,7 @@ fn sampler() {
 }
 
 /// The lines as top-down BGRA pixels for a frame `frame_h` lines high (designed at 1080).
-fn render(lines: &[Line], frame_h: u32) -> (Vec<u8>, u32, u32) {
+pub(crate) fn render(lines: &[Line], frame_h: u32) -> (Vec<u8>, u32, u32) {
     use windows_sys::Win32::Foundation::{RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::*;
     let s = (frame_h as f32 / 1080.0).max(0.6);

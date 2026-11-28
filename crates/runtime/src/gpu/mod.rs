@@ -2181,6 +2181,7 @@ pub mod kco;
 pub mod fe2census;
 pub mod precompile;
 pub mod pipeuse;
+pub mod preload;
 pub mod lockstat;
 pub mod exec;
 

@@ -22,7 +22,8 @@ static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 struct State {
     session: u64,
-    recent: HashSet<u64>,
+    /// The pipelines used in recent sessions, each with the last session that used it.
+    recent: HashMap<u64, u64>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -66,7 +67,7 @@ fn state() -> &'static State {
         }
         let session = top + 1;
         let keep = keep_sessions();
-        let recent: HashSet<u64> = last.iter().filter(|&(_, &s)| s + keep >= session).map(|(&k, _)| k).collect();
+        let recent: HashMap<u64, u64> = last.iter().filter(|&(_, &s)| s + keep >= session).map(|(&k, &s)| (k, s)).collect();
         // A file of many repeated or old lines is written again with each
         // key's last session (keys older than four times the window go).
         if lines > 2 * last.len() as u64 + 4096 {
@@ -96,7 +97,18 @@ fn state() -> &'static State {
 
 /// Whether a recent session used the pipeline of `key`.
 pub fn recent(key: u64) -> bool {
-    state().recent.contains(&key)
+    state().recent.contains_key(&key)
+}
+
+/// The last session that used the pipeline of `key`, if one of the recent ones did (the startup
+/// preload takes the latest first, `gpu::preload`; 2026-11-28).
+pub fn recent_session(key: u64) -> Option<u64> {
+    state().recent.get(&key).copied()
+}
+
+/// How many pipelines recent sessions used (the startup preload's line).
+pub fn recent_count() -> u64 {
+    state().recent.len() as u64
 }
 
 /// A draw or dispatch used the pipeline of `key`.

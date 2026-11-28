@@ -535,9 +535,9 @@ fn code_of(h: u64) -> Option<std::sync::Arc<Vec<u32>>> {
 /// Most pipelines queued at the start of a session (`early`).
 const EARLY_MAX: usize = 2500;
 
-/// Queues the learned pipelines whose programs' code is kept, by rank, up
-/// to EARLY_MAX (once, when the workers start).
-fn early() {
+/// Every learned pipeline job whose programs' code is kept, by rank (`early` takes the first
+/// EARLY_MAX; the startup preload, `gpu::preload`, all).
+fn learned_jobs() -> Vec<(u32, Job)> {
     load();
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let mut jobs: Vec<(u32, Job)> = Vec::new();
@@ -559,6 +559,13 @@ fn early() {
     // their objects are created, so a session holds at most EARLY_MAX
     // pipelines it may not need.
     jobs.sort_unstable();
+    jobs
+}
+
+/// Queues the learned pipelines whose programs' code is kept, by rank, up
+/// to EARLY_MAX (once, when the workers start).
+fn early() {
+    let mut jobs = learned_jobs();
     jobs.truncate(EARLY_MAX);
     {
         let mut q = QUEUED_HASHES.lock();
@@ -911,6 +918,28 @@ fn classify(addr: u64) {
     }
 }
 
+/// The translations of a learned graphics pipeline's stages (`run_gfx`; the startup preload,
+/// `preload_resolve`, with addresses 0: no objects yet): each from the kept code, else the
+/// object's program. Ok(None): no vertex spec.
+fn gfx_translations(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Result<Option<(std::sync::Arc<super::shaders::Translated>, Option<std::sync::Arc<super::shaders::Translated>>)>, String> {
+    let stage = |h: u64, addr: u64, spec: Spec| -> Result<std::sync::Arc<super::shaders::Translated>, String> {
+        match code_of(h) {
+            Some(code) => super::shaders::translate_code_for_spec(&code, h, spec),
+            None if addr != 0 => super::shaders::translate_for_spec(addr, spec),
+            None => Err("no code".into()),
+        }
+    };
+    let v = &r.vs_seen;
+    let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone()) else { return Ok(None) };
+    let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
+    let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.resources.clone(), measure);
+    let ps_tr = match &r.ps_seen {
+        Some(p) if r.ps != 0 => Some(stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?),
+        _ => None,
+    };
+    Ok(Some((vs_tr, ps_tr)))
+}
+
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
@@ -920,25 +949,10 @@ fn run_gfx(i: usize, keep_ok: bool) {
         let m = m.as_ref();
         (m.and_then(|m| m.get(&r.vs).copied()).unwrap_or(0), m.and_then(|m| m.get(&r.ps).copied()).unwrap_or(0))
     };
-    // A stage's translation: from the kept code, else the object's program.
-    let stage = |h: u64, addr: u64, spec: Spec| -> Result<std::sync::Arc<super::shaders::Translated>, String> {
-        match code_of(h) {
-            Some(code) => super::shaders::translate_code_for_spec(&code, h, spec),
-            None if addr != 0 => super::shaders::translate_for_spec(addr, spec),
-            None => Err("no code".into()),
-        }
-    };
     let t = std::time::Instant::now();
     let made = (|| -> Result<Option<bool>, String> {
-        let v = &r.vs_seen;
-        let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone()) else { return Ok(None) };
-        let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
-        let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.resources.clone(), measure);
-        let ps_tr = match &r.ps_seen {
-            Some(p) if r.ps != 0 => Some((stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?, ps_addr)),
-            _ => None,
-        };
-        let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok);
+        let Some((vs_tr, ps_tr)) = gfx_translations(&r, vs_addr, ps_addr)? else { return Ok(None) };
+        let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|t| (&**t, ps_addr)), &r.state, keep_ok);
         if made == Some(true) && r.ps_seen.as_ref().is_some_and(|p| p.lod_measure) {
             GFX_DONE[4].fetch_add(1, Ordering::Relaxed);
         }
@@ -957,6 +971,61 @@ fn run_gfx(i: usize, keep_ok: bool) {
                 crate::info!("gpu: precompile of graphics pipeline vs {:#x} ps {:#x} failed: {}", r.vs, r.ps, made.err().unwrap_or_default());
             }
         }
+    }
+}
+
+/// A learned job for the startup preload (`gpu::preload`): its rank and what it makes.
+pub(crate) struct PreJob(u32, Job);
+
+/// What a candidate of the startup preload makes: a compute translation, or a graphics pair
+/// with its state.
+pub(crate) enum Item {
+    C(std::sync::Arc<super::shaders::Translated>),
+    G(std::sync::Arc<super::shaders::Translated>, Option<std::sync::Arc<super::shaders::Translated>>, super::exec::GfxState),
+}
+
+/// A pipeline the startup preload may make live: a recent session used it and the store holds
+/// its binaries.
+pub(crate) struct Cand {
+    pub kind: char,
+    pub key: u64,
+    pub rank: u32,
+    pub last_session: u64,
+    pub item: Item,
+}
+
+/// Every learned job whose programs' code is kept, by rank (no `EARLY_MAX`; the jobs of
+/// `early` are among them and later find their pipelines made).
+pub(crate) fn preload_jobs() -> Vec<PreJob> {
+    learned_jobs().into_iter().map(|(r, j)| PreJob(r, j)).collect()
+}
+
+/// Translates a job (from the on-disk cache when it holds the translation) and keeps the
+/// pipelines a recent session used (`pipeuse`) whose binaries the store holds: a compile is left
+/// to play, a file read is not.
+pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
+    let rank = j.0;
+    let mut keep = |kind: char, key: u64, item: Item| {
+        if let Some(last_session) = super::pipeuse::recent_session(key) {
+            if super::pcache::stored_cheap(kind, key) {
+                out.push(Cand { kind, key, rank, last_session, item });
+            }
+        }
+    };
+    match j.1 {
+        Job::Code(h) => code_translations(h, |_, _, r| {
+            if let Ok(tr) = r {
+                keep('c', super::exec::compute_key(&tr), Item::C(tr));
+            }
+        }),
+        Job::Gfx(i) => {
+            let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return };
+            if let Ok(Some((vs, ps))) = gfx_translations(&r, 0, 0) {
+                let key = super::exec::gfx_hkey(&vs, ps.as_deref(), &r.state);
+                keep('g', key, Item::G(vs, ps, r.state));
+            }
+        }
+        Job::Addr(_) => {}
     }
 }
 
@@ -1180,8 +1249,10 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
     done
 }
 
-/// Makes the learned compute pipelines of a program from its kept code.
-fn run_code(h: u64) {
+/// Calls `each` with every translation of a program's learned specs, made from its kept code
+/// (`run_code`; the startup preload's scan, `preload_resolve`): the spec's number, when it
+/// began, the translation.
+fn code_translations(h: u64, mut each: impl FnMut(usize, std::time::Instant, Result<std::sync::Arc<super::shaders::Translated>, String>)) {
     let Some(code) = code_of(h) else { return };
     let seen = learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default();
     let insts = rdna::decode_program(&code).ok();
@@ -1212,27 +1283,34 @@ fn run_code(h: u64) {
                 continue;
             }
             done.push(spec.clone());
-            // (Under the validation layer its messages name the program and
-            // its learned spec: `DS_CB_HASHES` / `DS_CB_SPEC` of the compile
-            // bench.)
-            let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
-            let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm(&tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
-            match r {
-                Ok(true) => {
-                    DONE[0].fetch_add(1, Ordering::Relaxed);
-                    DONE[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
-                Ok(false) => {
-                    DONE[2].fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    if DONE[4].fetch_add(1, Ordering::Relaxed) < 8 {
-                        crate::info!("gpu: precompile of cs {h:#018x} from its kept code failed: {e}");
-                    }
+            each(n, t, super::shaders::translate_code_for_spec(&code, h, spec));
+        }
+    }
+}
+
+/// Makes the learned compute pipelines of a program from its kept code.
+fn run_code(h: u64) {
+    code_translations(h, |n, t, r| {
+        // (Under the validation layer its messages name the program and
+        // its learned spec: `DS_CB_HASHES` / `DS_CB_SPEC` of the compile
+        // bench.)
+        let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
+        let r = r.and_then(|tr| super::exec::precompile_or_warm(&tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
+        match r {
+            Ok(true) => {
+                DONE[0].fetch_add(1, Ordering::Relaxed);
+                DONE[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            Ok(false) => {
+                DONE[2].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                if DONE[4].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::info!("gpu: precompile of cs {h:#018x} from its kept code failed: {e}");
                 }
             }
         }
-    }
+    });
 }
 
 /// Compute objects in a loaded module's image whose guess was made (`run`, `in_module`).

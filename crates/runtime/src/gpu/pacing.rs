@@ -21,6 +21,9 @@ static STATE: Mutex<State> = Mutex::new(State { last: None, intervals: Vec::new(
 /// Flip `n` was presented at `us` (process time).
 pub fn note_flip(n: u64, us: u64) {
     let mut s = STATE.lock();
+    if s.last.is_none() {
+        crate::info!("first flip shown at process time {:.0} ms", crate::log::elapsed_ms());
+    }
     if let Some((t, _)) = s.last {
         let d = us.saturating_sub(t).min(u32::MAX as u64) as u32;
         if s.intervals.len() < 1 << 20 {

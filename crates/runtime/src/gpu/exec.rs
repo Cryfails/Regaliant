@@ -22133,7 +22133,8 @@ impl Exec {
         // checked as they are now. Moved since the preparation (the copy's entry was replaced),
         // or `tune forward_compute` 2 (check): the wait, and the words from memory compared.
         let mut fwd_words: Option<(Vec<u32>, bool)> = None;
-        if !redo && super::forward::took_cover() {
+        let covered = super::forward::took_cover();
+        if !redo && covered {
             let moved = !shaders::words_unchanged(&p);
             if moved || super::tune::forward_compute() == 2 {
                 fwd_words = Some((p.words.clone(), moved));
@@ -22141,7 +22142,15 @@ impl Exec {
                 self.sync_for_stage(&p.reads, SYNC_CS_READS);
                 redo = true;
             }
+        } else if redo && covered {
+            // Partly covered, the rest waited for: the cover was checked before that wait, so the
+            // preparation again (from memory) waits for the covered pieces too.
+            super::forward::suspend_stage();
+            self.sync_for_stage(&p.reads, SYNC_CS_READS);
         }
+        // (The rest of the stage, a preparation again included, reads memory: entries recorded
+        // during a wait were never checked against their writers.)
+        super::forward::suspend_stage();
         if redo {
             if self.stopped {
                 return Err(STOPPED.into());

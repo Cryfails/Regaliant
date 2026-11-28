@@ -213,11 +213,11 @@ thread_local! {
 /// thread sees it.
 pub fn describe(a: u64, n: u64) -> String {
     let here = match HERE.with(|h| h.get()) {
-        1 => "gfx",
+        1 => "true",
         2 if !super::tune::forward_compute_on() => "compute off",
         2 if SUSPEND.with(|s| s.get()) => "compute suspended",
         2 => "compute on",
-        _ => "none",
+        _ => "false",
     };
     let global: Vec<String> = ENTRIES.read().iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64).map(|e| format!("{:#x}+{:#x} batch {}", e.base, 4 * e.words.len(), e.seq)).collect();
     let local = if active() { with_local_span(|v, _| v.iter().filter(|e| e.0 < a + n && a < e.0 + e.1).count()) } else { 0 };

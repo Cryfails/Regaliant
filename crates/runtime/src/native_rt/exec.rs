@@ -867,6 +867,20 @@ fn drift_on_bad_from() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT_ON_BAD_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// `DS_NATIVE_EXEC_CHECK_INPUTS=<hash>,...` (diagnosis): programs (their full hash, or its top 32
+/// bits) whose read-only inputs a check compares, beside the most differing writers'.
+fn check_inputs() -> &'static [u64] {
+    static V: OnceLock<Vec<u64>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK_INPUTS").unwrap_or_default().split([',', '+']).filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect())
+}
+
+/// `DS_NATIVE_EXEC_SYNC_ON_BAD=<n>`: see `Front::flip`.
+fn sync_on_bad() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SYNC_ON_BAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+static SYNC_ONSETS: AtomicU64 = AtomicU64::new(0);
+
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -3717,6 +3731,14 @@ impl Front {
         // pictures right: NATIVE-TRIED.md 2026-11-28.)
         // (And the warm-up sync, 30 flips after the first check: the images made since the first
         // sync, which found none to fill, filled from main's.)
+        // (`DS_NATIVE_EXEC_SYNC_ON_BAD=<n>`, diagnosis with `DS_NATIVE_EXEC_HOLD_CHECKS=1`: up to n
+        // syncs, each when the comparison first sees a picture go wrong after right ones, and a held
+        // check of the frame after it: what one frame drawn from main's state gets wrong there.)
+        if continuous() && self.checks >= 2 && self.pending.is_none() && SYNC_ONSETS.load(Ordering::Relaxed) < sync_on_bad() && self.flips >= drift_on_bad_from() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 {
+            let n = SYNC_ONSETS.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::info!("native exec: the comparison saw a picture go wrong: a sync at flip {} and a held check of the frame after it ({n} of {})", self.flips + 1, sync_on_bad());
+            self.resync_now = true;
+        }
         let first = continuous() && (self.checks == 0 || (self.checks == if hold_checks() { 2 } else { 1 } && self.flips >= check_from() + 30));
         if self.pending.is_none() && self.flips >= check_from() && (first || self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
             self.check_due = Some(false);
@@ -6119,6 +6141,14 @@ impl Run {
             let mut top: Vec<(u64, u64)> = by_writer.iter().map(|(h, v)| (*h, v.0)).filter(|(h, _)| *h != 0).collect();
             top.sort_by(|a, b| b.1.cmp(&a.1));
             let mut hs: Vec<u64> = top.into_iter().take(6).map(|(h, _)| h).collect();
+            // (`DS_NATIVE_EXEC_CHECK_INPUTS=<hash>,...`: these programs' inputs compared too.)
+            for h in check_inputs() {
+                if let Some(&full) = c.inputs.keys().find(|k| **k == *h || **k >> 32 == *h) {
+                    if !hs.contains(&full) {
+                        hs.push(full);
+                    }
+                }
+            }
             for h in img_writers {
                 if !hs.contains(&h) {
                     hs.push(h);

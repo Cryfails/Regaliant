@@ -89,8 +89,13 @@ pub struct Mirror {
     next: u64,
     bound: Vec<u64>,
     pending: Vec<vk::SparseMemoryBind>,
-    /// Pages bound so far.
+    /// Pages bound now.
     pub pages: u64,
+    /// Each bound page's memory (its block's index, the offset there), each block's pages bound
+    /// now, and the slots pages given back left (`unclaim`), taken before new memory.
+    slot: std::collections::HashMap<u64, (u32, u64)>,
+    live: Vec<u32>,
+    free_slots: Vec<(u32, u64)>,
 }
 
 /// Device memory a mirror takes at once for its pages.
@@ -117,19 +122,84 @@ impl Mirror {
             if self.bound[w] & (1 << b) != 0 {
                 continue;
             }
-            if self.next + self.page > MIRROR_BLOCK {
-                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "mirror block")?;
-                self.blocks.push(m);
-                self.next = 0;
+            // (Given back and not yet unbound: the unbind dropped, the page bound again below.)
+            if let Some(i) = self.pending.iter().position(|x| x.resource_offset == p * self.page && x.memory == vk::DeviceMemory::null()) {
+                self.pending.remove(i);
             }
-            let memory = *self.blocks.last().unwrap();
-            self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory, memory_offset: self.next, flags: vk::SparseMemoryBindFlags::empty() });
-            self.next += self.page;
+            let (bi, off) = match self.free_slots.pop() {
+                Some(s) => s,
+                None => {
+                    if self.next + self.page > MIRROR_BLOCK {
+                        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                        let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "mirror block")?;
+                        self.blocks.push(m);
+                        self.live.push(0);
+                        self.next = 0;
+                    }
+                    let off = self.next;
+                    self.next += self.page;
+                    ((self.blocks.len() - 1) as u32, off)
+                }
+            };
+            let memory = self.blocks[bi as usize];
+            self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() });
+            self.slot.insert(p, (bi, off));
+            self.live[bi as usize] += 1;
             self.bound[w] |= 1 << b;
             self.pages += 1;
         }
         Ok(())
+    }
+
+    /// Pages (indices from the mirror's base) given back: unbound at the next bind, their slots
+    /// taken by later pages; the blocks no page uses any more returned, to be freed once the GPU
+    /// has passed the unbind (not the block new pages are taken from). Pages not bound are left.
+    pub fn unclaim(&mut self, pages: &[u64]) -> Vec<vk::DeviceMemory> {
+        for &p in pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if w >= self.bound.len() || self.bound[w] & (1 << b) == 0 {
+                continue;
+            }
+            let Some((bi, off)) = self.slot.remove(&p) else { continue };
+            // (Bound in this batch and not yet submitted: dropped instead.)
+            if let Some(i) = self.pending.iter().position(|x| x.resource_offset == p * self.page && x.memory != vk::DeviceMemory::null()) {
+                self.pending.remove(i);
+            } else {
+                self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+            }
+            self.bound[w] &= !(1 << b);
+            self.pages -= 1;
+            self.live[bi as usize] -= 1;
+            self.free_slots.push((bi, off));
+        }
+        let mut freed = Vec::new();
+        let last = self.blocks.len().saturating_sub(1);
+        for bi in 0..self.blocks.len() {
+            if bi != last && self.live[bi] == 0 && self.blocks[bi] != vk::DeviceMemory::null() {
+                freed.push(self.blocks[bi]);
+                self.blocks[bi] = vk::DeviceMemory::null();
+                self.free_slots.retain(|s| s.0 as usize != bi);
+            }
+        }
+        freed
+    }
+
+    /// The pages bound now (indices from the mirror's base).
+    pub fn bound_pages(&self) -> Vec<u64> {
+        let mut v = Vec::with_capacity(self.pages as usize);
+        for (w, &word) in self.bound.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                v.push(w as u64 * 64 + m.trailing_zeros() as u64);
+                m &= m - 1;
+            }
+        }
+        v
+    }
+
+    /// Device memory the mirror holds now (its blocks), bytes.
+    pub fn held_bytes(&self) -> u64 {
+        self.blocks.iter().filter(|m| **m != vk::DeviceMemory::null()).count() as u64 * MIRROR_BLOCK
     }
 
     /// Pages claimed and not yet bound.
@@ -209,7 +279,9 @@ impl Mirror {
                 gpu.device.destroy_buffer(self.buffer, None);
             }
             for m in self.blocks.drain(..) {
-                gpu.device.free_memory(m, None);
+                if m != vk::DeviceMemory::null() {
+                    gpu.device.free_memory(m, None);
+                }
             }
         }
         self.buffer = vk::Buffer::null();
@@ -734,7 +806,7 @@ impl Gpu {
         let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0 })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_slots: Vec::new() })
     }
 
     /// Records with `f`, submits and waits.

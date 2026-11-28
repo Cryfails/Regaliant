@@ -726,7 +726,7 @@ const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
 const FRAMES_IN_FLIGHT: usize = 2;
 
 /// The executor's ops by kind, for its time by kind (`Run::report_time`).
-const OP_KINDS: [&str; 14] = ["uploads", "dispatches", "CP writes", "waits", "fills", "fast clears", "image fills", "snapshot marks", "copies", "flips", "views", "barriers", "draws", "ends"];
+const OP_KINDS: [&str; 15] = ["uploads", "dispatches", "CP writes", "waits", "fills", "fast clears", "image fills", "snapshot marks", "copies", "flips", "views", "barriers", "draws", "ends", "mirror releases"];
 
 fn op_kind(o: &Op) -> usize {
     match o {
@@ -744,6 +744,7 @@ fn op_kind(o: &Op) -> usize {
         Op::Barrier => 11,
         Op::Draw(_) => 12,
         Op::End => 13,
+        Op::MirrorRelease(_) => 14,
     }
 }
 
@@ -759,7 +760,7 @@ struct TimeRep {
     flush_ns: u64,
     upload_bytes: u64,
     snap_bytes: u64,
-    kinds: [Duration; 14],
+    kinds: [Duration; 15],
     snap_apply: Duration,
     snap_wait: Duration,
     snaps_missed: u64,
@@ -888,6 +889,52 @@ static EXEC_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The executor's images over main's memory (`exec::shares_textures`), bytes.
 static EXEC_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXEC_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The mirror's blocks of device memory (`Mirror::held_bytes`), bytes.
+static EXEC_MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Every frame drawn: the title's flip (plus one; 0: never) at which the walk last read or wrote
+/// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
+/// back the mirror's pages untouched for long (`Run::mirror_trim`). And the walk's flip now.
+static TOUCH: OnceLock<Vec<std::sync::atomic::AtomicU32>> = OnceLock::new();
+static WALK_FLIP: AtomicU64 = AtomicU64::new(0);
+const TOUCH_SHIFT: u32 = 16;
+
+fn touch_map() -> &'static [std::sync::atomic::AtomicU32] {
+    TOUCH.get_or_init(|| (0..((SPAN_END - SPAN_BASE) >> TOUCH_SHIFT)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+}
+
+/// Guest bytes [a, b) touched by the walk at its flip now (`TOUCH`).
+fn mark_touch(a: u64, b: u64) {
+    if !mirror_trim_on() {
+        return;
+    }
+    let (a, b) = (a.max(SPAN_BASE), b.min(SPAN_END));
+    if b <= a {
+        return;
+    }
+    let t = touch_map();
+    let f = (WALK_FLIP.load(Ordering::Relaxed) + 1) as u32;
+    for g in ((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT) {
+        let e = &t[g as usize];
+        if e.load(Ordering::Relaxed) != f {
+            e.store(f, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The mirror's pages the executor proposes to give back, with the walk's flip (plus one) then
+/// (`Run::mirror_trim`; confirmed by the walk at its next submission, `Front::begin`).
+static MIRROR_PROPOSED: parking_lot::Mutex<Vec<(u64, Vec<u64>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// `DS_NATIVE_EXEC_MIRROR_TRIM=1` (every frame drawn): the mirror's pages the walk has not touched
+/// for long given back. Off: at the gate it unbound ~84,000 pages (5 GB) in a run and saved
+/// nothing: the walk touches the ranges commands declare, whole heaps of up to 256 MiB, so the
+/// pages bound stayed ~3.8 GB, the released ones bound again soon, and no 64 MiB block emptied,
+/// run -203953.
+fn mirror_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_MIRROR_TRIM").ok().as_deref() == Some("1"))
+}
 
 /// This process's committed (private) and resident memory in MiB.
 fn process_mib() -> (u64, u64) {
@@ -910,10 +957,11 @@ fn memory_line(phys: u64, commit: u64) -> String {
     let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
     let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory), its mirror's pages {} MiB, snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory), its mirror's pages {} MiB (in {} MiB of blocks), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
+        EXEC_MIRROR_HELD.load(Ordering::Relaxed) >> 20,
         snaps >> 20,
         QUEUED_BYTES.load(Ordering::Relaxed) >> 20
     )
@@ -1302,6 +1350,10 @@ enum Op {
     /// The work after it in its submission reads what snapshot `k` holds
     /// (`Snap`): made an Upload of it at the release.
     SnapMark(usize),
+    /// Every frame drawn: the mirror's pages (64 KiB from the span's base) the walk confirmed it
+    /// no longer counts on (`Front::begin`): unbound here, in the walk's order, so that work
+    /// walked before still finds them and work after uploads them again.
+    MirrorRelease(Vec<u64>),
     Copy { src: u64, dst: u64, bytes: u64 },
     /// The title's flip, with the flipped display buffer's address.
     /// The flipped display buffer, and the flip's tag (`compare`).
@@ -1522,6 +1574,8 @@ struct FStats {
     /// look or memory it cannot tell), pages hashed for being written and pages left as unchanged.
     ww_looks: u64,
     ww_fallbacks: u64,
+    /// The mirror's pages the walk let the executor give back (`Front::begin`).
+    mirror_released: u64,
     /// `own_ww`: own pages read from guest memory again for a CPU write, the looks put off for
     /// a take of main's under way, and the time the looks took.
     own_cpu: u64,
@@ -2029,6 +2083,37 @@ impl Front {
         // coming first in `gpu::submit`.)
         self.sub_index = crate::gpu::queue_counts(queue).map_or(0, |c| c.0) + 1;
         self.sub_snap = None;
+        // (The mirror's pages the executor proposes to give back, untouched since: the rule
+        // forgets them, so the walk uploads them again when next met, and the executor unbinds
+        // them in this submission's order, `Op::MirrorRelease`.)
+        if mirror_trim_on() && self.active() {
+            let props = std::mem::take(&mut *MIRROR_PROPOSED.lock());
+            let t = touch_map();
+            let mut confirmed: Vec<u64> = Vec::new();
+            for (at, gs) in props {
+                for g in gs {
+                    let last = t.get(g as usize).map_or(u32::MAX, |e| e.load(Ordering::Relaxed)) as u64;
+                    if last < at {
+                        confirmed.push(g);
+                    }
+                }
+            }
+            if !confirmed.is_empty() {
+                let per = 1u64 << (TOUCH_SHIFT - 12);
+                for &g in &confirmed {
+                    let p0 = (SPAN_BASE >> 12) + g * per;
+                    for p in p0..p0 + per {
+                        self.rule.hashes.remove(&p);
+                    }
+                    self.rule.own.remove(p0, p0 + per);
+                    self.rule.known.remove(&(p0 >> 8));
+                }
+                self.rule.memo.clear();
+                self.rule.samples.clear();
+                self.stats.mirror_released += confirmed.len() as u64;
+                self.ops.push(Op::MirrorRelease(confirmed));
+            }
+        }
         // (Own pages a snapshot took for a CPU write: guest memory's from here, unless the
         // executor's work wrote them again in this frame.)
         if own_ww() {
@@ -2244,6 +2329,7 @@ impl Front {
             return;
         }
         let (first, end) = (base.max(SPAN_BASE) >> 12, ((base + size - 1).min(SPAN_END - 1) >> 12) + 1);
+        mark_touch(first << 12, end << 12);
         let whole = readable(first << 12, (end - first) << 12);
         let exact = self.exact;
         // (Static pages kept as they are: outside the compared frame, unless the range's sample
@@ -3310,6 +3396,7 @@ impl Front {
 
     fn cp_write(&mut self, addr: u64, data: Vec<u32>) {
         let (first, n) = (data.first().copied(), data.len() as u64);
+        mark_touch(addr, addr + 4 * data.len() as u64);
         self.ops.push(Op::Write { addr, data });
         self.stats.writes += 1;
         self.fast_clears(addr, addr + 4 * n, first, 0);
@@ -3423,6 +3510,7 @@ impl Front {
                     2 => {
                         self.take(dst, bytes, true, 0, &mut ups);
                         self.upload(ups);
+                        mark_touch(dst, dst + bytes);
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
                         self.stats.fills += 1;
                         self.fast_clears(dst, dst + bytes, Some(src as u32), 0);
@@ -3432,6 +3520,8 @@ impl Front {
                         self.take(src, bytes, false, 0, &mut ups);
                         self.take(dst, bytes, true, 0, &mut ups);
                         self.upload(ups);
+                        mark_touch(src, src + bytes);
+                        mark_touch(dst, dst + bytes);
                         self.ops.push(Op::Copy { src, dst, bytes });
                         self.stats.copies += 1;
                         self.fast_clears(dst, dst + bytes, None, 1);
@@ -3451,6 +3541,7 @@ impl Front {
 
     pub fn flip(&mut self, buffer: Option<u64>, tag: u64) {
         self.flips += 1;
+        WALK_FLIP.store(self.flips, Ordering::Relaxed);
         if own_ww() {
             self.rule.own_now = Pages::default();
         }
@@ -3880,7 +3971,7 @@ struct XStats {
     waits_cpu: u64,
     /// The thread's time by kind of op (`OP_KINDS`), and the snapshots' applying before ops
     /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
-    t_kinds: [Duration; 14],
+    t_kinds: [Duration; 15],
     t_snap_apply: Duration,
     /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
     /// and checks skipped (no probe slot).
@@ -3915,6 +4006,11 @@ struct XStats {
     /// Every frame drawn: the flip of the last eviction round (`evict_unused`).
     last_evict: u64,
     evict_rounds: u64,
+    /// Every frame drawn: the mirror's pages proposed for giving back and unbound (`mirror_trim`),
+    /// and the flip of the last proposal.
+    mirror_proposed: u64,
+    mirror_unbound: u64,
+    last_mirror_trim: u64,
     /// Sitting out frames for memory: what it holds given back once (images, snapshots).
     released_for_pause: bool,
     fill_predicted: u64,
@@ -4510,6 +4606,40 @@ impl Run {
     /// Every frame drawn: the executor's time since its last report, a flip: by kind of op, the
     /// snapshots applied before ops, idle and blocked, its GPU waits and submissions within it,
     /// and what it uploaded.
+    /// Every frame drawn: the mirror's bound pages the walk has not touched in the last `keep` of
+    /// its flips (nor ever, unknown: kept), proposed for giving back (`MIRROR_PROPOSED`; the walk
+    /// confirms those still untouched and sends `Op::MirrorRelease`). One proposal at a time, at
+    /// most 64k pages (4 GiB).
+    fn mirror_trim(&mut self, keep: u64) {
+        if self.ex.mirror.base != SPAN_BASE || self.ex.mirror.page != 1 << TOUCH_SHIFT {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                crate::info!("native exec: the mirror's pages are not given back: its base {:#x} and page {} bytes are not the walk's ({:#x}, {})", self.ex.mirror.base, self.ex.mirror.page, SPAN_BASE, 1u64 << TOUCH_SHIFT);
+            }
+            return;
+        }
+        let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
+        if now <= keep || !MIRROR_PROPOSED.lock().is_empty() {
+            return;
+        }
+        let t = touch_map();
+        let cold: Vec<u64> = self
+            .ex
+            .mirror
+            .bound_pages()
+            .into_iter()
+            .filter(|&g| {
+                let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
+                last != 0 && last + keep < now
+            })
+            .take(1 << 16)
+            .collect();
+        if !cold.is_empty() {
+            self.stats.mirror_proposed += cold.len() as u64;
+            MIRROR_PROPOSED.lock().push((now, cold));
+        }
+    }
+
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
@@ -4518,7 +4648,7 @@ impl Run {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
             let ms = |a: Duration, b: Duration| a.saturating_sub(b).as_secs_f64() * 1e3 / fl;
-            let mut kinds: Vec<(f64, &str)> = (0..14).map(|i| (ms(cur.kinds[i], p.kinds[i]), OP_KINDS[i])).filter(|k| k.0 >= 0.01).collect();
+            let mut kinds: Vec<(f64, &str)> = (0..OP_KINDS.len()).map(|i| (ms(cur.kinds[i], p.kinds[i]), OP_KINDS[i])).filter(|k| k.0 >= 0.01).collect();
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
@@ -4574,6 +4704,9 @@ impl Run {
             }
             if own_ww() {
                 crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} looks put off)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed));
+            }
+            if mirror_trim_on() {
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);
             }
         }
         self.last_rep = Some(cur);
@@ -4731,6 +4864,11 @@ impl Run {
             // (Held frames: made an Upload at the release. Every frame drawn: applied before the
             // match, `snap_apply`.)
             Op::SnapMark(_) => Ok(()),
+            Op::MirrorRelease(gs) => {
+                let n = self.ex.mirror_release(&gs);
+                self.stats.mirror_unbound += n;
+                Ok(())
+            }
             Op::Flip(buffer, tag) => {
                 self.flips += 1;
                 // (Every frame drawn: at most `FRAMES_IN_FLIGHT` frames of its work queued on its
@@ -4772,8 +4910,18 @@ impl Run {
                             crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
                         }
                     }
+                    // (Every frame drawn: the mirror's pages the walk has not touched for long
+                    // proposed for giving back: 120 flips under memory pressure, else 1800.)
+                    if mirror_trim_on() {
+                        let (every_m, keep_m) = if MEM_PRESSURE.load(Ordering::Relaxed) { (30, 120) } else { (300, 1800) };
+                        if self.flips >= self.stats.last_mirror_trim + every_m {
+                            self.stats.last_mirror_trim = self.flips;
+                            self.mirror_trim(keep_m);
+                        }
+                    }
                     EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
                     EXEC_SHARED_BYTES.store(self.ex.images.shared_bytes, Ordering::Relaxed);
+                    EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                 }
                 if continuous() && (self.flips % 600 == 0 || self.last_rep.as_ref().is_some_and(|r| r.at.elapsed() >= Duration::from_secs(10))) {

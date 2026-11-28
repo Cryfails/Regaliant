@@ -191,6 +191,10 @@ pub struct Exec {
     /// after which the GPU is done with them (`retire_image`).
     retire_pending: Vec<(NImage, Vec<vk::ImageView>)>,
     retire_queue: VecDeque<(u64, NImage, Vec<vk::ImageView>)>,
+    /// Mirror blocks no page uses any more (`mirror_release`), freed once the GPU has passed the
+    /// submission after their pages' unbind.
+    retire_mem_pending: Vec<vk::DeviceMemory>,
+    retire_mem_queue: VecDeque<(u64, vk::DeviceMemory)>,
     free: Vec<vk::CommandBuffer>,
     pub stats: Stats,
     /// The memory of its images (`make_image`).
@@ -248,7 +252,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -339,6 +343,16 @@ impl Exec {
         Ok(())
     }
 
+    /// Mirror pages (indices from its base) given back: unbound with the next submission's binds
+    /// (no work since reads them: the caller's to ensure), the blocks they emptied freed once
+    /// the GPU has passed it. The pages unbound.
+    pub fn mirror_release(&mut self, pages: &[u64]) -> u64 {
+        let before = self.mirror.pages;
+        let freed = self.mirror.unclaim(pages);
+        self.retire_mem_pending.extend(freed);
+        before - self.mirror.pages
+    }
+
     /// Command buffers of completed submissions back to the free list (all
     /// of them, waiting for the last, when `all`).
     fn reclaim(&mut self, all: bool) -> Result<(), String> {
@@ -352,6 +366,10 @@ impl Exec {
             }
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
+        while self.retire_mem_queue.front().is_some_and(|r| r.0 <= done) {
+            let (_, m) = self.retire_mem_queue.pop_front().unwrap();
+            unsafe { self.gpu.device.free_memory(m, None) };
+        }
         while self.retire_queue.front().is_some_and(|r| r.0 <= done) {
             let (_, img, views) = self.retire_queue.pop_front().unwrap();
             unsafe {
@@ -528,6 +546,9 @@ impl Exec {
         self.in_flight.push_back(InFlight { value: self.value, cb });
         for (img, views) in self.retire_pending.drain(..) {
             self.retire_queue.push_back((self.value, img, views));
+        }
+        for m in self.retire_mem_pending.drain(..) {
+            self.retire_mem_queue.push_back((self.value, m));
         }
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);

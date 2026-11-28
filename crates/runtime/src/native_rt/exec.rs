@@ -417,8 +417,9 @@ static EXEC_FLIPS_DONE: AtomicU64 = AtomicU64::new(0);
 /// a flip (at most `LAG_WAIT_MAX` a flip, not while the executor's queued work waits for the
 /// title's). Unbounded, the title ran seconds ahead at the main menu: the wait snapshots of
 /// thousands of frames outgrew `SNAPS_MAX` (562,000 dropped, pictures 15/255 off) and the window
-/// showed the game seconds late.
-const LAG_FLIPS: u64 = 3;
+/// showed the game seconds late. At 3 the window showed each picture 4 flips after main showed
+/// the same flip, at 2 three, at the same ~30 flips a second (runs -135212, -135637).
+const LAG_FLIPS: u64 = 2;
 
 /// `LAG_FLIPS`, or `DS_NATIVE_EXEC_LAG=<n>` (diagnosis: the window's lag against the title's pace).
 fn lag_flips() -> u64 {

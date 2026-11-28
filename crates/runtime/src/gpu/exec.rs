@@ -249,8 +249,8 @@ fn sync_why_status() -> String {
     ) + &{
         // (Only when the startup preload made some: `gpu::preload`.)
         let p = |i: usize| PRELOAD_STATS[i].load(Ordering::Relaxed);
-        if p(0) > 0 { format!("    startup preload: {} made live, {} first used, {} evicted unused
-", p(0), p(1), p(2)) } else { String::new() }
+        if p(0) > 0 { format!("    startup preload: {} made live at startup, {} in the background, {} first used, {} evicted unused
+", p(0).saturating_sub(p(3)), p(3), p(1), p(2)) } else { String::new() }
     } + &{
         let s = |i: usize| draw::ASYNC_GFX_STATS[i].load(Ordering::Relaxed);
         let w = |i: usize| draw::ASYNC_GFX_WAITED[i].load(Ordering::Relaxed);
@@ -1195,8 +1195,14 @@ thread_local! {
     /// This thread is making a pipeline for the startup preload (`preload`, `keep_pipe`).
     static PRELOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// [pipelines the startup preload made live, of them first used, evicted unused].
-pub(crate) static PRELOAD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// [pipelines the startup preload made live (gate and background), of them first used, evicted
+/// unused, of the first made by the background threads after the first flip].
+pub(crate) static PRELOAD_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// How many pipelines are live (compute and graphics).
+pub(crate) fn live_pipes() -> usize {
+    PIPES.lock().as_ref().map_or(0, |m| m.len()) + GFX_PIPES.lock().as_ref().map_or(0, |m| m.len())
+}
 
 /// Advances when pipelines leave `PIPES` or `GFX_PIPES` (`maybe_evict_pipes`): a recording
 /// thread's cache of them (`PIPE_TL`) holds none from before.
@@ -3930,13 +3936,16 @@ pub(crate) enum Preloaded {
 /// Makes the pipeline of a candidate live for the startup preload (`gpu::preload`), unused:
 /// from its stored binaries, else compiled (the store refused them). One that crashed this
 /// driver before is left out.
-pub(crate) fn preload(item: &super::precompile::Item) -> Preloaded {
+pub(crate) fn preload(item: &super::precompile::Item, background: bool) -> Preloaded {
     PRELOADING.with(|p| p.set(true));
     let r = match item {
         super::precompile::Item::C(tr) => preload_compute(tr),
         super::precompile::Item::G(vs, ps, st) => draw::preload_gfx(vs, ps.as_deref(), st),
     };
     PRELOADING.with(|p| p.set(false));
+    if background && matches!(r, Preloaded::Made) {
+        PRELOAD_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
     r
 }
 

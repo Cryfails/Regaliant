@@ -984,13 +984,13 @@ pub(crate) enum Item {
     G(std::sync::Arc<super::shaders::Translated>, Option<std::sync::Arc<super::shaders::Translated>>, super::exec::GfxState),
 }
 
-/// A pipeline the startup preload may make live: a recent session used it and the store holds
-/// its binaries.
+/// A pipeline the startup preload may make live: the store holds its binaries (`last_session`:
+/// the latest recent session that used it, None when none of the recent ones did).
 pub(crate) struct Cand {
     pub kind: char,
     pub key: u64,
     pub rank: u32,
-    pub last_session: u64,
+    pub last_session: Option<u64>,
     pub item: Item,
 }
 
@@ -1028,15 +1028,13 @@ pub(crate) fn preload_jobs() -> Vec<PreJob> {
 }
 
 /// Translates a job (from the on-disk cache when it holds the translation) and keeps the
-/// pipelines a recent session used (`pipeuse`) whose binaries the store holds: a compile is left
-/// to play, a file read is not.
+/// pipelines whose binaries the store holds, those a recent session used (`pipeuse`) marked: a
+/// compile is left to play, a file read is not.
 pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
     let rank = j.0;
     let mut keep = |kind: char, key: u64, item: Item| {
-        if let Some(last_session) = super::pipeuse::recent_session(key) {
-            if super::pcache::stored_cheap(kind, key) {
-                out.push(Cand { kind, key, rank, last_session, item });
-            }
+        if super::pcache::stored_cheap(kind, key) {
+            out.push(Cand { kind, key, rank, last_session: super::pipeuse::recent_session(key), item });
         }
     };
     match j.1 {

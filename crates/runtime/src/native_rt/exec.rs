@@ -232,6 +232,15 @@ fn walk_order_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WALK_ORDER").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_EXEC_GUARD_READ=1`: indirect commands' records also read back
+/// to the CPU and judged there, with their lines (a GPU wait each). The guard
+/// pass on the executor's GPU (`Exec::guard_args`) zeroes such records either
+/// way; a traced program's dispatches are read back regardless.
+fn guard_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_GUARD_READ").ok().as_deref() == Some("1"))
+}
+
 fn check_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
@@ -3199,7 +3208,7 @@ impl Run {
         // groups it is not the console's work. In 2-1 such a dispatch ran the executor's GPU
         // for minutes and its device was then often lost: left out and said, the rest of the
         // frame run.)
-        if let Groups::Indirect(a) = d.groups {
+        if let (Groups::Indirect(a), true) = (d.groups, guard_read() || super::images::traced(d.prog.hash)) {
             let mut b = [0u8; 12];
             if self.ex.mirror.contains(a & !3, 12) && self.ex.read(a & !3, &mut b).is_ok() {
                 let g: Vec<u64> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).collect();
@@ -3434,7 +3443,7 @@ impl Run {
         // all (count times instances over the records its count lets run) it is not the
         // console's work. In 4-2 a shadow draw (8c3e2137be9ee141) ran the executor's GPU until
         // its device was lost: left out and said, as such dispatches are.)
-        if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, .. } = p.args {
+        if let (::native::exec::DrawArgs::Indirect { args, max, stride, count, .. }, true) = (p.args, guard_read()) {
             let n = (max as u64).min(4096);
             let len = ((n * stride as u64).min(1 << 16) as usize) & !3;
             let mut b = vec![0u8; len];
@@ -3915,7 +3924,7 @@ impl Run {
             None => head,
         };
         let text = format!(
-            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} indirect draws left out past 2^28 vertices, {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
+            "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} indirect draws left out past 2^28 vertices, {} indirect commands through the guard pass ({} dispatches and {} draw records zeroed), {} forced waits, {} waits passed on guest memory, {} ops queued at most, {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
             self.img.stats.sync_failed,
             self.img.line(),
@@ -3949,6 +3958,9 @@ impl Run {
             s.huge_groups,
             s.args_unlike,
             s.huge_draws,
+            x.guarded,
+            self.ex.guard_counts()[0],
+            self.ex.guard_counts()[1],
             s.forced,
             s.guest_passes,
             s.lag_max,

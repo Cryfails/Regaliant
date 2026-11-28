@@ -341,6 +341,13 @@ impl Exec {
                 self.mirror.claim(&self.gpu, a & !3, 4)?;
             }
         }
+        // (An indirect draw's records through the guard pass, outside the rendering
+        // instance: a record past 2^28 vertices (count times instances) is not the
+        // console's draw, and such a shadow draw lost 4-2's device.)
+        let guarded = match args {
+            DrawArgs::Indirect { args: a, max, stride, index, .. } if max > 0 => Some(self.guard_args(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?),
+            _ => None,
+        };
         let cb = self.cb()?;
         let copied = self.copy_rec_loads(cb, 0, at_v) | (ps_rec.is_some() && self.copy_rec_loads(cb, 1, at_p));
         self.rec_loads[1].clear();
@@ -420,17 +427,18 @@ impl Exec {
                     d.cmd_draw_indexed(cb, count, instances.max(1), 0, base_vertex, first_instance);
                 }
                 DrawArgs::Indirect { args: a, max, stride, count, index } => {
-                    let (m, o) = (self.mirror.buffer, a - self.mirror.base);
+                    let m = self.mirror.buffer;
+                    let (rb, ro) = guarded.unwrap_or((m, a - self.mirror.base));
                     if let Some((i, ty)) = index {
                         d.cmd_bind_index_buffer(cb, m, i - self.mirror.base, ty);
                         match count {
-                            Some(c) => d.cmd_draw_indexed_indirect_count(cb, m, o, m, c - self.mirror.base, max, stride),
-                            None => d.cmd_draw_indexed_indirect(cb, m, o, max, stride),
+                            Some(c) => d.cmd_draw_indexed_indirect_count(cb, rb, ro, m, c - self.mirror.base, max, stride),
+                            None => d.cmd_draw_indexed_indirect(cb, rb, ro, max, stride),
                         }
                     } else {
                         match count {
-                            Some(c) => d.cmd_draw_indirect_count(cb, m, o, m, c - self.mirror.base, max, stride),
-                            None => d.cmd_draw_indirect(cb, m, o, max, stride),
+                            Some(c) => d.cmd_draw_indirect_count(cb, rb, ro, m, c - self.mirror.base, max, stride),
+                            None => d.cmd_draw_indirect(cb, rb, ro, max, stride),
                         }
                     }
                     self.stats.indirect += 1;

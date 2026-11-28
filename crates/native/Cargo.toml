@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 rdna = { path = "../rdna" }
+rspirv = "0.13"
 spirv-tools = { version = "0.12", default-features = false, features = ["use-compiled-tools"], optional = true }
 
 # The offline tools (the validator); the runtime takes the library without them.

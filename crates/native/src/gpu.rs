@@ -412,7 +412,13 @@ impl Gpu {
     /// A buffer usable as storage and by device address; host-visible and
     /// mapped when `host`.
     pub fn buffer(&self, size: u64, host: bool) -> Result<Buffer, String> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER;
+        self.buffer_usage(size, host, vk::BufferUsageFlags::empty())
+    }
+
+    /// A buffer as `buffer` makes it, with `extra` usage beside (the guard's
+    /// scratch: indirect commands read it).
+    pub fn buffer_usage(&self, size: u64, host: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER | extra;
         let buffer = vkr(unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None) }, "buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let want = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };

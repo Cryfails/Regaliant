@@ -16,7 +16,9 @@ use crate::gpu::{Buffer, Gpu, Mirror};
 use crate::record::Writer;
 
 mod gfx;
+mod guard;
 mod images;
+pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
 pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
@@ -64,6 +66,8 @@ pub struct Stats {
     pub dispatches: u64,
     pub draws: u64,
     pub indirect: u64,
+    /// Indirect commands whose records the guard pass copied (`guard_args`).
+    pub guarded: u64,
     pub uploads: u64,
     pub upload_bytes: u64,
     pub writes: u64,
@@ -136,6 +140,8 @@ pub struct Exec {
     /// marker, and the markers set (`checkpoint`).
     marks: Vec<(u64, bool)>,
     marked: u64,
+    /// The indirect arguments' guard (`guard_args`), made at its first use.
+    guard: Option<guard::Guard>,
 }
 
 impl Exec {
@@ -156,7 +162,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0 })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -497,6 +503,12 @@ impl Exec {
                 self.mirror.claim(&self.gpu, a & !3, 4)?;
             }
         }
+        // (An indirect dispatch's group count through the guard pass: past 2^24 groups it
+        // is not the console's work, and such a dispatch ran the executor's GPU for minutes.)
+        let guarded = match groups {
+            Groups::Indirect(a) => Some(self.guard_args(a, 1, 12, 3, 1 << 24, GUARD_DISPATCH)?),
+            Groups::Direct(_) => None,
+        };
         let cb = self.cb()?;
         if self.copy_rec_loads(cb, 0, at) {
             self.full_barrier(cb);
@@ -511,7 +523,8 @@ impl Exec {
             match groups {
                 Groups::Direct(g) => d.cmd_dispatch(cb, g[0], g[1], g[2]),
                 Groups::Indirect(a) => {
-                    d.cmd_dispatch_indirect(cb, self.mirror.buffer, a - self.mirror.base);
+                    let (buf, off) = guarded.unwrap_or((self.mirror.buffer, a - self.mirror.base));
+                    d.cmd_dispatch_indirect(cb, buf, off);
                     self.stats.indirect += 1;
                 }
             }
@@ -634,6 +647,7 @@ impl Drop for Exec {
             d.destroy_semaphore(self.timeline, None);
             d.destroy_command_pool(self.pool, None);
         }
+        self.drop_guard();
         // (Images themselves are their owner's to destroy first; their memory goes here.)
         self.images.free(&self.gpu.device);
         let g = &self.gpu;

@@ -508,6 +508,12 @@ fn pair_thread(rx: Receiver<Pic>) {
     // every nth pair saved whatever it shows, `cmp-<flip>-at.png`.)
     let save_every = (env_f("DS_NATIVE_COMPARE_SAVE_EVERY", 1.0) as u64).max(1);
     let sample_every = env_f("DS_NATIVE_COMPARE_SAMPLE", 0.0) as u64;
+    // (`DS_NATIVE_COMPARE_SEQ_FROM=<flip>`, `DS_NATIVE_COMPARE_SEQ=<n>`: every pair from that flip
+    // on saved whatever it shows, `seq-<flip>.png`, n of them: consecutive frames, for what
+    // flickers from one frame to the next in one picture and not in the other.)
+    let seq_from = env_f("DS_NATIVE_COMPARE_SEQ_FROM", 0.0) as u64;
+    let seq_n = env_f("DS_NATIVE_COMPARE_SEQ", 0.0) as u64;
+    let mut seq_saved = 0u64;
     let mut mains: BTreeMap<u64, Pic> = BTreeMap::new();
     let mut natives: BTreeMap<u64, Pic> = BTreeMap::new();
     let mut st = PStats::default();
@@ -591,6 +597,10 @@ fn pair_thread(rx: Receiver<Pic>) {
                 }
             }
             if let Some(dir) = dir.as_ref() {
+                if seq_n > 0 && m >= seq_from && seq_saved < seq_n {
+                    seq_saved += 1;
+                    save(dir.join(format!("seq-{m}.png")), a, &n);
+                }
                 if st.pairs == 1 {
                     save(dir.join(format!("cmp-{m}-first.png")), a, &n);
                 } else if d.worst >= save_t {

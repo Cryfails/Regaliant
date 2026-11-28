@@ -268,6 +268,17 @@ const EXACT_CAP: u64 = 512 << 20;
 /// Upload bytes the executor may have queued before the title's
 /// submissions wait for it.
 const QUEUED_MAX: u64 = 1 << 30;
+/// The upload bytes queued for the executor before the title waits, every
+/// frame drawn (its uploads are its own memory beside the game's).
+const QUEUED_MAX_CONTINUOUS: u64 = 256 << 20;
+
+fn queued_max() -> u64 {
+    if continuous() {
+        QUEUED_MAX_CONTINUOUS
+    } else {
+        QUEUED_MAX
+    }
+}
 /// A wait blocked this long while nothing else runs passes if guest memory
 /// satisfies it (counted).
 const FORCE_AFTER: Duration = Duration::from_secs(2);
@@ -280,12 +291,12 @@ const THROTTLE_AFTER: Duration = Duration::from_secs(120);
 /// no more from the title (whose sends then wait). With ~2.1 M ops queued the
 /// PC ran short of memory (Windows compressing memory at 100-200% CPU, the
 /// system's shadow copies dropped "low on virtual memory").
-const MAX_QUEUED_OPS: usize = 200_000;
+const MAX_QUEUED_OPS: usize = 50_000;
 /// Every frame drawn: under this much available physical memory (MiB) the
 /// executor drops what it holds and stops for the rest of the run, the title
 /// drawing on alone (an every-frame run took the PC from ~16 GB free to under
 /// 0.5 GB in ~90 s, and an earlier one left the desktop unresponsive).
-const LOW_MEMORY_MIB: u64 = 8192;
+const LOW_MEMORY_MIB: u64 = 5120;
 /// Set when the executor stopped for low memory: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -1195,7 +1206,7 @@ impl Front {
         }
         let bytes: u64 = held.iter().map(|s| s.upload_bytes).sum();
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > queued_max() && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -1246,7 +1257,7 @@ impl Front {
     fn send_sub(&mut self, sub: Sub) {
         // (The executor's queued uploads bounded: the title waits for it.)
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > queued_max() && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(sub.upload_bytes, Ordering::Relaxed);
@@ -2729,6 +2740,13 @@ impl Run {
             if let Some(v) = self.wait_value(addr, wide) {
                 return ok(v);
             }
+        }
+        // (Every frame drawn: a label the executor holds no value for since the sync passes on
+        // the value the title saw when it submitted the wait. The graphics queue stood on a
+        // flag of queue 0x48's that the executor had not written since the sync (the walk's
+        // value 1, guest memory's 1), while 0x48 waited for the graphics queue's counter.)
+        if continuous() && self.wait_value(addr, wide).is_none() && walk.is_some_and(ok) {
+            return true;
         }
         // (A CP write to its label still queued on another queue and earlier in the walk's
         // order is its producer's signal, given before the title submitted this wait (main

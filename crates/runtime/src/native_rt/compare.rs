@@ -350,6 +350,7 @@ fn note_lag(at: u64) {
 pub fn native_shown(at: u64, tag: u64, slot: Option<(vk::Image, u32, u32)>) {
     SHOWING.store(tag, Relaxed);
     note_lag(at);
+    pace(at, tag, b'n');
     if let (Some((image, w, h)), true) = (slot, tag != 0) {
         copy(Pic { native: true, tag, shown_at: at, w, h, px: Vec::new(), t_ms: crate::log::elapsed_ms() }, image, vk::ImageLayout::GENERAL, w, h, true);
     } else if slot.is_none() {
@@ -362,12 +363,35 @@ pub fn native_shown(at: u64, tag: u64, slot: Option<(vk::Image, u32, u32)>) {
 pub fn kept(at: u64) {
     KEPT.fetch_add(1, Relaxed);
     note_lag(at);
+    pace(at, SHOWING.load(Relaxed), b'k');
 }
 
-/// Main's own picture shown at a flip (no native one fresh).
-pub fn main_shown() {
+/// Main's own picture shown at main's flip tagged `at` (no native one fresh).
+pub fn main_shown(at: u64) {
     MAIN_SHOWN.fetch_add(1, Relaxed);
     SHOWING.store(0, Relaxed);
+    pace(at, 0, b'm');
+}
+
+/// The window's pacing (`<run dir>/native-pace.csv`): at each of main's flips presented, the time
+/// (ms of the log), main's flip, the native picture's flip shown (0: none) and what it was:
+/// `n` a new native picture, `k` the last one kept, `m` main's own picture.
+fn pace(at: u64, shown: u64, kind: u8) {
+    static FILE: Mutex<Option<std::io::BufWriter<std::fs::File>>> = Mutex::new(None);
+    static ROWS: AtomicU64 = AtomicU64::new(0);
+    let mut g = FILE.lock();
+    if g.is_none() {
+        let Some(dir) = crate::run_dir() else { return };
+        let Ok(f) = std::fs::File::create(dir.join("native-pace.csv")) else { return };
+        let mut w = std::io::BufWriter::new(f);
+        let _ = writeln!(w, "t_ms,flip,shown,kind");
+        *g = Some(w);
+    }
+    let w = g.as_mut().unwrap();
+    let _ = writeln!(w, "{:.2},{at},{shown},{}", crate::log::elapsed_ms(), kind as char);
+    if ROWS.fetch_add(1, Relaxed) % 120 == 119 {
+        let _ = w.flush();
+    }
 }
 
 // The pairing thread.

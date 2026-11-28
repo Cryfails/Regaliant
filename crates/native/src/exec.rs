@@ -31,6 +31,48 @@ use std::time::{Duration, Instant};
 pub const RING_BYTES: u64 = 64 << 20;
 /// The staging ring's bytes (uploads and readbacks).
 pub const STAGING_BYTES: u64 = 256 << 20;
+/// A host-visible ring the GPU reads from (the staging ring, the records' ring): each submission
+/// that used it, its (lap, the ring's head after it, timeline value). Bytes the lap before wrote
+/// are written again once the submission that used them is done, not after all the executor's
+/// work: a wait for all of it at every wrap was ~8 ms a flip of the staging ring at the main
+/// menu (~25 MiB a flip through it), and ~33 ms every ~350 flips of the records' ring.
+#[derive(Default)]
+struct RingMarks {
+    lap: u64,
+    marked: u64,
+    marks: VecDeque<(u64, u64, u64)>,
+}
+
+impl RingMarks {
+    /// A submission (timeline value `value`) used the ring up to `head`.
+    fn submitted(&mut self, head: u64, value: u64) {
+        if head != self.marked {
+            self.marks.push_back((self.lap, head, value));
+            self.marked = head;
+        }
+    }
+
+    /// The ring starts its next lap.
+    fn wrap(&mut self) {
+        self.lap += 1;
+        self.marked = 0;
+    }
+
+    /// The timeline value to wait for before writing up to `hi` this lap: the lap before's first
+    /// submission whose head reached it (those before it are older), else its last.
+    fn need(&self, hi: u64) -> Option<u64> {
+        let prev = self.lap.wrapping_sub(1);
+        self.marks.iter().find(|m| m.0 == prev && m.1 >= hi).or_else(|| self.marks.iter().rev().find(|m| m.0 < self.lap)).map(|m| m.2)
+    }
+
+    /// The marks older than `v` (done) dropped.
+    fn passed(&mut self, v: u64) {
+        while self.marks.front().is_some_and(|m| m.2 < v) {
+            self.marks.pop_front();
+        }
+    }
+}
+
 /// Probes (`Exec::probe`): host-visible slots for reads of the mirror that do not wait.
 pub const PROBE_SLOTS: usize = 1024;
 pub const PROBE_BYTES: u64 = 256;
@@ -81,6 +123,9 @@ pub struct Stats {
     pub fills: u64,
     pub copies: u64,
     pub submits: u64,
+    /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
+    pub full_barriers: u64,
+    pub light_barriers: u64,
     /// Waits for all work because a ring wrapped.
     pub ring_waits: u64,
     pub readback_bytes: u64,
@@ -110,13 +155,9 @@ pub struct Exec {
     ring_head: u64,
     staging: Buffer,
     st_head: u64,
-    /// The staging ring's lap, its head at the last submission that used it, and each such
-    /// submission's (lap, head after it, timeline value): writing bytes a submission of the lap
-    /// before used waits for that submission only. (A wait for all the executor's work at every
-    /// wrap was ~8 ms a flip at the main menu, ~25 MiB a flip uploaded through it.)
-    st_lap: u64,
-    st_marked: u64,
-    st_marks: VecDeque<(u64, u64, u64)>,
+    /// The staging ring's and the records' ring's submissions (`RingMarks`).
+    st_marks: RingMarks,
+    ring_marks: RingMarks,
     pub zero: Buffer,
     gds: Buffer,
     /// The loop watchdog's flag (non-zero once a module's loop gave up).
@@ -124,8 +165,12 @@ pub struct Exec {
     debug: Buffer,
     pool: vk::CommandPool,
     cb: Option<vk::CommandBuffer>,
-    /// A command since the last barrier wrote memory.
+    /// A command since the last barrier wrote memory, and whether only uploads did (`need_light`).
     dirty: bool,
+    dirty_light: bool,
+    /// The barrier after uploads waits for their copies only (`DS_NATIVE_EXEC_LIGHT_UPLOADS=0`:
+    /// a full barrier, as before 2026-11-28).
+    pub light_uploads: bool,
     timeline: vk::Semaphore,
     value: u64,
     in_flight: VecDeque<InFlight>,
@@ -182,7 +227,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_lap: 0, st_marked: 0, st_marks: VecDeque::new(), zero, gds, watch, debug, pool, cb: None, dirty: false, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -296,6 +341,29 @@ impl Exec {
         Ok(())
     }
 
+    /// What is recorded next waits for everything recorded before (a full barrier).
+    fn need_full(&mut self) {
+        self.dirty = true;
+        self.dirty_light = false;
+    }
+
+    /// What is recorded next waits for the uploads' copies recorded before (a barrier from the
+    /// transfer stage): the snapshots' uploads at a wait's mark, ~270 a flip at the main menu,
+    /// each drained the GPU with a full barrier after it. Their ordering after the work before
+    /// the wait is the wait's own (`order`).
+    fn need_light(&mut self) {
+        if !self.dirty {
+            self.dirty_light = true;
+        }
+        self.dirty = true;
+    }
+
+    /// The barrier `need_light` asks for.
+    fn upload_barrier(&self, cb: vk::CommandBuffer) {
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
+        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+    }
+
     fn full_barrier(&self, cb: vk::CommandBuffer) {
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -308,8 +376,15 @@ impl Exec {
     fn cb(&mut self) -> Result<vk::CommandBuffer, String> {
         if let Some(cb) = self.cb {
             if self.dirty {
-                self.full_barrier(cb);
+                if self.dirty_light && self.light_uploads {
+                    self.upload_barrier(cb);
+                    self.stats.light_barriers += 1;
+                } else {
+                    self.full_barrier(cb);
+                    self.stats.full_barriers += 1;
+                }
                 self.dirty = false;
+                self.dirty_light = false;
             }
             return Ok(cb);
         }
@@ -320,7 +395,9 @@ impl Exec {
         };
         vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
         self.full_barrier(cb);
+        self.stats.full_barriers += 1;
         self.dirty = false;
+        self.dirty_light = false;
         self.cb = Some(cb);
         Ok(cb)
     }
@@ -399,10 +476,8 @@ impl Exec {
         let si = [si0.push_next(&mut ts)];
         vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
         self.in_flight.push_back(InFlight { value: self.value, cb });
-        if self.st_head != self.st_marked {
-            self.st_marks.push_back((self.st_lap, self.st_head, self.value));
-            self.st_marked = self.st_head;
-        }
+        self.st_marks.submitted(self.st_head, self.value);
+        self.ring_marks.submitted(self.ring_head, self.value);
         self.stats.submits += 1;
         self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
@@ -420,14 +495,18 @@ impl Exec {
             return Err(format!("a record of {bytes} bytes"));
         }
         if self.ring_head + n > RING_BYTES {
-            // Every record in the ring belongs to work recorded or in flight: all of it first.
-            self.wait_idle()?;
-            self.stats.ring_waits += 1;
+            // (The lap's last records submitted, then the next lap from the start.)
+            self.flush()?;
+            self.ring_marks.wrap();
             self.ring_head = 0;
         }
-        let at = self.ring_head;
-        self.ring_head += n;
-        Ok(at)
+        let (lo, hi) = (self.ring_head, self.ring_head + n);
+        if let Some(v) = self.ring_marks.need(hi) {
+            self.wait_ring(v)?;
+            self.ring_marks.passed(v);
+        }
+        self.ring_head = hi;
+        Ok(lo)
     }
 
     fn staging_alloc(&mut self, bytes: u64) -> Result<u64, String> {
@@ -435,30 +514,30 @@ impl Exec {
         if self.st_head + n > STAGING_BYTES {
             // (The lap's last uploads submitted, then the next lap from the start.)
             self.flush()?;
-            self.st_lap += 1;
+            self.st_marks.wrap();
             self.st_head = 0;
-            self.st_marked = 0;
         }
         let (lo, hi) = (self.st_head, self.st_head + n);
-        // The bytes at [lo, hi) the lap before wrote: its first submission whose head reached hi
-        // done (those before it, and older laps', are older still), else its last.
-        let prev = self.st_lap.wrapping_sub(1);
-        let need = self.st_marks.iter().find(|m| m.0 == prev && m.1 >= hi).or_else(|| self.st_marks.iter().rev().find(|m| m.0 < self.st_lap)).map(|m| m.2);
-        if let Some(v) = need {
-            if !self.done(v) {
-                let t = Instant::now();
-                let sems = [self.timeline];
-                let vals = [v];
-                vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the staging ring")?;
-                self.stats.wait_ns += t.elapsed().as_nanos() as u64;
-                self.stats.ring_waits += 1;
-            }
-            while self.st_marks.front().is_some_and(|m| m.2 < v) {
-                self.st_marks.pop_front();
-            }
+        if let Some(v) = self.st_marks.need(hi) {
+            self.wait_ring(v)?;
+            self.st_marks.passed(v);
         }
         self.st_head = hi;
         Ok(lo)
+    }
+
+    /// Waits for timeline value `v` before a ring's bytes are written again (`RingMarks`).
+    fn wait_ring(&mut self, v: u64) -> Result<(), String> {
+        if self.done(v) {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let sems = [self.timeline];
+        let vals = [v];
+        vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for a ring's bytes")?;
+        self.stats.wait_ns += t.elapsed().as_nanos() as u64;
+        self.stats.ring_waits += 1;
+        Ok(())
     }
 
     /// Copies guest bytes into the mirror: (guest address, bytes) each.
@@ -498,8 +577,9 @@ impl Exec {
         let cb = self.cb()?;
         unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, regions) };
         regions.clear();
-        // (The uploads are to disjoint pages: one barrier after them all.)
-        self.dirty = true;
+        // (The uploads are to disjoint pages: one barrier after them all, a light one: what
+        // comes next waits for the copies only, `need_light`.)
+        self.need_light();
         Ok(())
     }
 
@@ -593,7 +673,7 @@ impl Exec {
         self.end_when(cb, begun);
         // (Dispatches overlap as on the console unless the title orders them: `order`.)
         if self.serial {
-            self.dirty = true;
+            self.need_full();
         }
         self.stats.dispatches += 1;
         Ok(())
@@ -603,7 +683,7 @@ impl Exec {
     /// memory barrier before the next command): the title's partial flushes,
     /// cache operations, label writes and passed waits.
     pub fn order(&mut self) {
-        self.dirty = true;
+        self.need_full();
     }
 
     /// A CP write of dwords into the mirror.
@@ -619,7 +699,7 @@ impl Exec {
         let cb = self.cb()?;
         let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
         unsafe { self.gpu.device.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
-        self.dirty = true;
+        self.need_full();
         self.stats.writes += 1;
         Ok(())
     }
@@ -635,7 +715,7 @@ impl Exec {
         self.mirror.claim(&self.gpu, guest, bytes)?;
         let cb = self.cb()?;
         unsafe { self.gpu.device.cmd_fill_buffer(cb, self.mirror.buffer, guest - self.mirror.base, bytes, value) };
-        self.dirty = true;
+        self.need_full();
         self.stats.fills += 1;
         Ok(())
     }
@@ -663,7 +743,7 @@ impl Exec {
             let cb = self.cb()?;
             unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: t, size: bytes }]) };
         }
-        self.dirty = true;
+        self.need_full();
         self.stats.copies += 1;
         Ok(())
     }
@@ -678,10 +758,10 @@ impl Exec {
             let g = guest + (k * CHUNK) as u64;
             let at = self.staging_alloc(chunk.len() as u64)?;
             // (After all the work recorded before it.)
-            self.dirty = true;
+            self.need_full();
             let cb = self.cb()?;
             unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: g - self.mirror.base, dst_offset: at, size: chunk.len() as u64 }]) };
-            self.dirty = true;
+            self.need_full();
             self.wait_idle()?;
             unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), chunk.as_mut_ptr(), chunk.len()) };
             self.stats.readback_bytes += chunk.len() as u64;
@@ -698,7 +778,7 @@ impl Exec {
             return Err(format!("a probe of {len} bytes at {guest:#x}"));
         }
         let slot = self.probe_free.pop().ok_or("no probe slot free")?;
-        self.dirty = true;
+        self.need_full();
         let cb = match self.cb() {
             Ok(cb) => cb,
             Err(e) => {
@@ -707,7 +787,7 @@ impl Exec {
             }
         };
         unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * PROBE_BYTES, size: len }]) };
-        self.dirty = true;
+        self.need_full();
         // (The next submission signals the value after this one's, or the one after that when
         // a bind comes first.)
         Ok((slot, self.value + 2))

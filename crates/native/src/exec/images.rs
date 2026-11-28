@@ -150,7 +150,7 @@ impl Exec {
             .new_layout(vk::ImageLayout::GENERAL)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
-        self.dirty = true;
+        self.need_full();
         Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size })
     }
 
@@ -205,11 +205,11 @@ impl Exec {
             return Err(format!("a level of {} bytes", bytes.len()));
         }
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let region = [Self::level_region(img, level, layer, count, at)];
         unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &region) };
-        self.dirty = true;
+        self.need_full();
         self.stats.upload_bytes += bytes.len() as u64;
         Ok(())
     }
@@ -224,16 +224,16 @@ impl Exec {
             return Err(format!("a copy of {len} bytes"));
         }
         let at = self.staging_alloc(len)?;
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let a = [Self::level_region(src, 0, 0, layers, at)];
         unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, self.staging.buffer, &a) };
         // (The full barrier the next command buffer use records orders the two copies.)
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let b = [Self::level_region(dst, 0, 0, layers, at)];
         unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
-        self.dirty = true;
+        self.need_full();
         self.stats.copies += 1;
         Ok(())
     }
@@ -242,7 +242,7 @@ impl Exec {
     /// image's depth and stencil to `depth`, else its colour to `color` (the
     /// title's fast clears).
     pub fn clear_image(&mut self, img: &NImage, depth: Option<(f32, u32)>, color: Option<vk::ClearColorValue>, first: u32, count: u32) -> Result<(), String> {
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let f = img.desc.format;
         let aspect = match depth {
@@ -258,7 +258,7 @@ impl Exec {
                 _ => {}
             }
         }
-        self.dirty = true;
+        self.need_full();
         self.stats.clears += 1;
         Ok(())
     }
@@ -270,11 +270,11 @@ impl Exec {
         }
         let at = self.staging_alloc(len)?;
         // (After all the work recorded before it.)
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let region = [Self::level_region(img, level, layer, count, at)];
         unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
-        self.dirty = true;
+        self.need_full();
         self.wait_idle()?;
         let mut out = vec![0u8; len as usize];
         unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), out.as_mut_ptr(), len as usize) };
@@ -292,14 +292,14 @@ impl Exec {
             return Err(format!("a stencil level of {len} bytes"));
         }
         let at = self.staging_alloc(len)?;
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(at)
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: level, base_array_layer: layer, layer_count: 1 })
             .image_extent(vk::Extent3D { width: w as u32, height: h as u32, depth: 1 })];
         unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
-        self.dirty = true;
+        self.need_full();
         self.wait_idle()?;
         let mut out = vec![0u8; len as usize];
         unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), out.as_mut_ptr(), len as usize) };

@@ -448,7 +448,7 @@ impl Exec {
         }
         self.end_when(cb, begun);
         if self.serial {
-            self.dirty = true;
+            self.need_full();
         }
         self.stats.draws += 1;
         Ok(())

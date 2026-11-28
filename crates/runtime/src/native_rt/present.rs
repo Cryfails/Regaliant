@@ -19,6 +19,9 @@ use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// The done shared pictures the window may hold back to show them in order, one a flip (`take`).
+const BACKLOG: usize = 2;
+
 /// How long after the executor's last picture the window still waits for its next instead of
 /// showing the translated renderer's (a check holds the title for ~3-5 s, the executor's next
 /// picture coming after it: at 2 s the window showed the translated renderer's picture at each).
@@ -271,6 +274,13 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
     let fresh = s.last.is_some_and(|t| t.elapsed() < FRESH);
     if !fresh {
         // (The shared pictures queued are dropped: their slots go back to the executor.)
+        if !s.queued.is_empty() {
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                let ready: Vec<String> = s.queued.iter().map(|p| match p.px { Pixels::Slot { n, ready, .. } => format!("{n} (done at {ready}: {})", done_by(ready)), _ => String::new() }).collect();
+                crate::info!("native present: no new picture for {:?}: the window shows the translated renderer's; dropped unshown: {}", s.last.map(|t| t.elapsed()), ready.join(", "));
+            }
+        }
         for p in s.queued.drain(..) {
             if let Pixels::Slot { n, .. } = p.px {
                 STALE_UPTO.fetch_max(n, std::sync::atomic::Ordering::AcqRel);
@@ -282,10 +292,17 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
         }
         return None;
     }
-    // (Shared pictures: the newest whose copy is done, those before it passed over.)
+    // (Shared pictures in order, one a flip: the oldest whose copy is done; when more than
+    // `BACKLOG` done ones wait, the older ones passed over to catch up. The newest done at each
+    // flip left, with the executor's timing jitter, a flip with none new (the last one shown
+    // again) and the next with two (one passed over): ~12% of flips at the title, the stutter
+    // the user saw.)
     if !s.queued.is_empty() {
-        if let Some(i) = s.queued.iter().rposition(|p| matches!(p.px, Pixels::Slot { ready, .. } if done_by(ready))) {
-            s.queued.drain(..i);
+        let done = s.queued.iter().take_while(|p| matches!(p.px, Pixels::Slot { ready, .. } if done_by(ready))).count();
+        if done > 0 {
+            if done > BACKLOG {
+                s.queued.drain(..done - BACKLOG);
+            }
             s.newest = s.queued.pop_front();
         }
     }
@@ -309,18 +326,36 @@ pub fn slot_image(slot: usize) -> Option<(vk::Image, u32, u32)> {
     IMPORTED.lock().as_ref().and_then(|imp| imp.images.get(slot).map(|&i| (i, imp.width, imp.height)))
 }
 
-/// Shows a picture `take` gave (`hdr`: the display buffer's values are HDR10).
-pub fn show(p: Picture, hdr: bool) {
+/// Shows a picture `take` gave (`hdr`: the display buffer's values are HDR10); a shared one the
+/// window's present did not submit (its swapchain being made again: windows moved, resized)
+/// comes back, for `requeue`.
+pub fn show(p: Picture, hdr: bool) -> Option<Picture> {
     use crate::gpu::vk::present::{present, Source};
-    match p.px {
-        Pixels::Host(data) => {
-            present(Source::Pixels { data, width: p.width, height: p.height });
-        }
-        Pixels::Slot { slot, n, .. } => {
-            let src = IMPORTED.lock().as_ref().and_then(|imp| imp.images.get(slot).map(|&image| Source::Shared { image, format: imp.format, width: imp.width, height: imp.height, hdr, done: (imp.consumed, n) }));
-            if let Some(src) = src {
-                present(src);
+    if let Pixels::Slot { slot, n, .. } = p.px {
+        let src = IMPORTED.lock().as_ref().and_then(|imp| imp.images.get(slot).map(|&image| Source::Shared { image, format: imp.format, width: imp.width, height: imp.height, hdr, done: (imp.consumed, n) }));
+        if let Some(src) = src {
+            if !present(src) {
+                return Some(p);
             }
         }
+        return None;
     }
+    if let Pixels::Host(data) = p.px {
+        present(Source::Pixels { data, width: p.width, height: p.height });
+    }
+    None
+}
+
+/// A shared picture `show` could not present, first in the queue again: shown at the next flip
+/// or passed over for a newer one, whose present frees its slot. (Dropped, its slot stayed taken:
+/// after three such the executor had no free slot and the window kept the translated renderer's
+/// pictures for good, runs -150614 and -151403.)
+pub fn requeue(p: Picture) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        if let Pixels::Slot { n, .. } = p.px {
+            crate::info!("native present: picture {n} not presented (the window's swapchain made again): shown at the next flip");
+        }
+    }
+    SLOT.lock().queued.push_front(p);
 }

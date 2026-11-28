@@ -1033,8 +1033,9 @@ impl Reg {
                     *self.why.entry(format!("fill: {}", e.chars().take(40).collect::<String>())).or_insert(0) += 1;
                     return Err(e);
                 }
-                // (Each piece staged before the next.)
-                let _ = ex.wait_idle();
+                // (No wait for all the executor's work after each piece: the staging ring keeps
+                // its bytes until the submission that read them is done. A wait each made the
+                // first frame after the first sync take ~0.8 s.)
                 bytes += data.len() as u64;
                 layer += n;
             }

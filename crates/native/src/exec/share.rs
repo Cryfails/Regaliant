@@ -12,7 +12,7 @@ use std::time::Instant;
 use ash::vk;
 
 /// Slots: one being written, one offered, one being read.
-pub const SHARE_SLOTS: usize = 3;
+pub const SHARE_SLOTS: usize = 5;
 
 /// The usage of the slots' images (the importer creates its own the same).
 pub fn share_usage() -> vk::ImageUsageFlags {
@@ -105,7 +105,7 @@ impl Exec {
             (*sh.images.get(slot).ok_or("no such slot")?, sh.released[slot], sh.width, sh.height)
         };
         // (After everything recorded before it: a full barrier first.)
-        self.dirty = true;
+        self.need_full();
         let cb = self.cb()?;
         let family = self.gpu.family;
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
@@ -135,7 +135,7 @@ impl Exec {
             d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[copy]);
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[release]);
         }
-        self.dirty = true;
+        self.need_full();
         self.flush()?;
         if let Some(sh) = self.share.as_mut() {
             sh.released[slot] = true;

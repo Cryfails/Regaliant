@@ -733,7 +733,9 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
                     crate::native_rt::compare::native_shown(tag, p.tag, slot);
                 }
                 let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-                crate::native_rt::present::show(p, hdr);
+                if let Some(p) = crate::native_rt::present::show(p, hdr) {
+                    crate::native_rt::present::requeue(p);
+                }
                 return;
             }
             Some(None) => {
@@ -744,7 +746,7 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
             }
             None => {
                 if cmp {
-                    crate::native_rt::compare::main_shown();
+                    crate::native_rt::compare::main_shown(tag);
                 }
             }
         }

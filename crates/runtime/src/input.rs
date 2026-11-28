@@ -630,7 +630,7 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     }
     // The system text box (the character's name) or the save list: the pad is its alone while
     // it is open (`pad_state`).
-    if crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() {
+    if crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() || crate::testmenu::open() {
         return (phys, g.sThumbLX, g.sThumbLY);
     }
     // A controller binding being captured: the pad is the menu's alone (`pcsettings::bindings`);
@@ -1567,7 +1567,10 @@ pub fn pad_state() -> PadState {
     // press. The save list: Load Game's characters, `hle::libs::savedata`.)
     let ime = crate::hle::libs::ime_dialog::pad_input(phys | script_bits, lx, ly);
     let list = crate::hle::libs::savedata::list_pad_input(phys | script_bits, lx, ly);
-    if ime || list {
+    // (The test menu, Home: it sees every poll too; the name box or the list in front of it
+    // takes the pad first.)
+    let menu = crate::testmenu::pad_input(phys | script_bits, lx, ly, ime || list);
+    if ime || list || menu {
         SCRIPT_KEPT.store(script_bits, Relaxed);
         return PadState::default();
     }

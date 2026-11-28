@@ -41,6 +41,8 @@ pub fn skip_reason(headless: bool) -> Option<&'static str> {
         Some("headless")
     } else if std::env::var("DS_STARTUP_PRELOAD").ok().as_deref().map(str::trim) == Some("0") {
         Some("DS_STARTUP_PRELOAD=0")
+    } else if crate::testmenu::preload_off() {
+        Some("test menu: Startup shader preload Off")
     } else if !super::vk::present::active() {
         Some("no window")
     } else if super::tune::precompile() < 2 {

@@ -588,6 +588,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::hle::libs::savedata::list_click(msg == WM_LBUTTONDOWN);
             0
         }
+        // The test menu (Home, `testmenu`): the buttons and the wheel are its while it is open.
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if crate::testmenu::open() => {
+            crate::input::note_device(crate::input::DEVICE_KBM);
+            MOUSE_SWALLOW.fetch_or(if msg == WM_LBUTTONDOWN { 1 } else if msg == WM_RBUTTONDOWN { 2 } else { 4 }, Ordering::Relaxed);
+            0
+        }
+        WM_MOUSEWHEEL if crate::testmenu::open() => {
+            MOUSE_WHEEL.store(0, Ordering::Relaxed);
+            0
+        }
         WM_MOUSEWHEEL if crate::hle::libs::savedata::list_active() => {
             crate::input::note_device(crate::input::DEVICE_KBM);
             crate::hle::libs::savedata::list_wheel(((wp >> 16) & 0xFFFF) as i16 as i32);
@@ -666,6 +676,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     return 0;
                 }
+            }
+            // The test menu (Home) likewise; F1, F10 and F11 keep their actions.
+            if msg == WM_KEYDOWN && crate::testmenu::key_down(wp as u8, repeat) {
+                crate::input::note_device(crate::input::DEVICE_KBM);
+                if !crate::testmenu::open() {
+                    IME_SWALLOW.store(wp as u32, Ordering::Relaxed);
+                }
+                return 0;
             }
             if (wp as u16 == VK_RETURN_CODE && msg == WM_SYSKEYDOWN) || wp as u16 == VK_F11_CODE {
                 // Alt+Enter, F11: windowed / the last fullscreen mode.

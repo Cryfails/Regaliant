@@ -51,6 +51,7 @@ mod vrr;
 mod tls;
 mod prepplay;
 mod quit;
+mod testmenu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2529,6 +2530,9 @@ This happens when other software takes that range. Restart the PC and try again.
         log::flush();
         std::process::exit(code);
     }
+    // The test menu (Home): its saved choices applied before the device and the title read the
+    // switches (`testmenu`).
+    testmenu::init(&cfg.paths, cfg.headless, cfg.safe_mode);
     gpu::particles::start(game::source().clone());
     gpu::capture::init_from_env();
     gpu::start_profiler();

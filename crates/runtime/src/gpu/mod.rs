@@ -224,7 +224,7 @@ pub mod tune {
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_compute_at", env: "DS_ASYNC_COMPUTE_AT", default: 1800, value: AtomicU64::new(UNSET) },
-        Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1464,7 +1464,9 @@ pub mod tune {
     /// per frame gpu-acb0x38 waited 3.2-5.8 ms, 3.9 on average, for a 16-byte V# at 0x100ed7ff50
     /// that the graphics batch's copy kernel cs 0x1008881200 writes; 180815 of 180830 dispatch read
     /// waits found the words unchanged). 0: off (as before), 1: on, 2: check (forwarded, then the
-    /// wait too and the words compared: `forward::FOREIGN` counts the mismatches). Live.
+    /// wait too and the words compared: `forward::FOREIGN` counts the mismatches). Live. 0 the default: on
+    /// from boot, flips stopped counting at flip 2 (2026-11-28, a compute queue's WAIT_REG_MEM never
+    /// written); live from 0 to 1 in play: 3574 stage syncs forwarded, 0 mismatches, +0.5% flips/s.
     #[inline]
     pub fn forward_compute() -> u64 {
         get(191)

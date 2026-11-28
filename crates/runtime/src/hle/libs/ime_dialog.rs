@@ -48,6 +48,9 @@ struct Dialog {
     /// The keys (scan codes) pressed since the box opened: a key held from before (the one that
     /// opened it) does not type its repeats.
     fresh: Vec<u16>,
+    /// The port's own box (the test menu's name entry), not the title's: the title's calls see
+    /// none, and the host takes the result (`host_result`).
+    host: bool,
 }
 
 static DIALOG: Mutex<Option<Dialog>> = Mutex::new(None);
@@ -84,6 +87,53 @@ fn finish(d: &mut Dialog, text: Option<Vec<u16>>, end: i32) {
 /// The box is open (the window's keys and the pad are its).
 pub fn active() -> bool {
     DIALOG.lock().as_ref().is_some_and(|d| d.status == STATUS_RUNNING)
+}
+
+/// Opens a box of the port's own (`initial` typed, `max_len` characters) unless the title's box or
+/// another host box is open: false then. The title's `sceImeDialogInit` replaces it.
+pub fn open_host(title: &str, initial: &str, max_len: u32) -> bool {
+    let mut g = DIALOG.lock();
+    if g.is_some() {
+        return false;
+    }
+    let pad_mode = crate::input::last_device() == crate::input::DEVICE_PAD;
+    *g = Some(Dialog {
+        buf: 0,
+        max_len,
+        status: STATUS_RUNNING,
+        end: END_CANCELED,
+        text: None,
+        delivered: true,
+        edit: initial.encode_utf16().take(max_len as usize).collect(),
+        title: title.to_string(),
+        placeholder: String::new(),
+        opened: Instant::now(),
+        pad_mode,
+        sel: (1, 0),
+        shift: 0,
+        page: 0,
+        repeat: None,
+        fresh: Vec::new(),
+        host: true,
+    });
+    EDITS.fetch_add(1, Relaxed);
+    true
+}
+
+/// A host box is open or finished and not yet taken.
+pub fn host_busy() -> bool {
+    DIALOG.lock().as_ref().is_some_and(|d| d.host)
+}
+
+/// The finished host box's result, taken (the box is gone): Some(Some(text)) confirmed,
+/// Some(None) cancelled, None still open (or none).
+pub fn host_result() -> Option<Option<String>> {
+    let mut g = DIALOG.lock();
+    let d = g.as_ref().filter(|d| d.host && d.status == STATUS_FINISHED)?;
+    let out = (d.end == END_OK).then(|| String::from_utf16_lossy(d.text.as_ref().unwrap_or(&d.edit)));
+    *g = None;
+    EDITS.fetch_add(1, Relaxed);
+    Some(out)
 }
 
 /// A character typed in the game's window (WM_CHAR; `repeat`: its key held down, `scan`: its
@@ -490,6 +540,7 @@ sysv! {
             page: 0,
             repeat: None,
             fresh: Vec::new(),
+            host: false,
         };
         if let Ok(t) = std::env::var("DS_IME_TEXT") {
             crate::info!("ime dialog: text supplied by DS_IME_TEXT");
@@ -498,12 +549,18 @@ sysv! {
             crate::info!("ime dialog: a text box in the game's window (Enter confirms, Esc cancels; the controller's keyboard {})", if pad_mode { "shown" } else { "on its first press" });
             EDITS.fetch_add(1, Relaxed);
         }
-        *DIALOG.lock() = Some(d);
+        {
+            let mut g = DIALOG.lock();
+            if g.as_ref().is_some_and(|o| o.host) {
+                crate::info!("ime dialog: the title's text entry replaced the test menu's name box");
+            }
+            *g = Some(d);
+        }
         0
     }
     fn sceImeDialogGetStatus() -> i32 {
         let mut g = DIALOG.lock();
-        let Some(d) = g.as_mut() else { return STATUS_NONE };
+        let Some(d) = g.as_mut().filter(|d| !d.host) else { return STATUS_NONE };
         if d.status == STATUS_RUNNING {
             if let Some(t) = CONTROL_TEXT.lock().take() {
                 crate::info!("ime dialog: text supplied by control command");
@@ -523,7 +580,7 @@ sysv! {
     }
     fn sceImeDialogGetResult(result: *mut i32) -> i32 {
         let g = DIALOG.lock();
-        let end = g.as_ref().map(|d| d.end).unwrap_or(END_CANCELED);
+        let end = g.as_ref().filter(|d| !d.host).map(|d| d.end).unwrap_or(END_CANCELED);
         if !result.is_null() {
             std::ptr::write_bytes(result as *mut u8, 0, 16);
             *result = end;
@@ -531,12 +588,15 @@ sysv! {
         0
     }
     fn sceImeDialogTerm() -> i32 {
-        DIALOG.lock().take();
-        EDITS.fetch_add(1, Relaxed);
+        let mut g = DIALOG.lock();
+        if !g.as_ref().is_some_and(|d| d.host) {
+            g.take();
+            EDITS.fetch_add(1, Relaxed);
+        }
         0
     }
     fn sceImeDialogAbort() -> i32 {
-        if let Some(d) = DIALOG.lock().as_mut() {
+        if let Some(d) = DIALOG.lock().as_mut().filter(|d| !d.host) {
             finish(d, None, END_ABORTED);
         }
         0
@@ -569,6 +629,7 @@ mod tests {
             page: 0,
             repeat: None,
             fresh: Vec::new(),
+            host: false,
         });
     }
 
@@ -648,6 +709,21 @@ mod tests {
         tap(MENU);
         let end = DIALOG.lock().as_ref().unwrap().end;
         assert_eq!((end, text()), (END_OK, "Q".to_string()));
+        *DIALOG.lock() = None;
+        // A host box: typed text and Enter give the result; the title's calls see none.
+        assert!(open_host("Name", "ab", 6));
+        assert!(!open_host("Again", "", 6));
+        assert!(host_busy());
+        assert_eq!(unsafe { sceImeDialogGetStatus() }, STATUS_NONE);
+        assert!(char_typed(b'c' as u16, false, 1));
+        assert!(key_down(0x0D, false, false, 2));
+        assert_eq!(unsafe { sceImeDialogGetStatus() }, STATUS_NONE);
+        assert_eq!(host_result(), Some(Some("abc".to_string())));
+        assert!(!host_busy());
+        assert_eq!(host_result(), None);
+        assert!(open_host("Name", "", 6));
+        assert!(key_down(0x1B, false, false, 3));
+        assert_eq!(host_result(), Some(None));
         *DIALOG.lock() = None;
     }
 }

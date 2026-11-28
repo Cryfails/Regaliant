@@ -59,6 +59,8 @@ struct Presenter {
     perf_box: Option<TextBox>,
     /// The shader notice's picture (`crate::perfhud::shader_picture`), made on first use.
     shader_box: Option<TextBox>,
+    /// The test menu's copy notice (`crate::testmenu::notice_picture`), made on first use.
+    menu_box: Option<TextBox>,
     /// The last present's id on this swapchain (`DS_PRESENT_STATS=1`: `waiter`).
     present_id: u64,
 }
@@ -294,8 +296,8 @@ unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, 
     // A size whose image or staging buffers could not be made, and when: tried again after 2 s,
     // not every frame.
     static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
-    // (The text entry's box, or the save list's: `hle::libs::savedata`.)
-    let Some((generation, content)) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay) else { return };
+    // (The text entry's box, or the save list's: `hle::libs::savedata`, or the test menu's.)
+    let Some((generation, content)) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay).or_else(crate::testmenu::overlay) else { return };
     let c = ctx();
     let (rx, ry, rw, rh) = picture;
     let (w, h) = crate::textbox::size_for(rh, &content);
@@ -389,6 +391,36 @@ unsafe fn draw_shader_note(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usiz
         }
         barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, (rx + rw - margin - w, ry + rh - margin - raise - h, w, h));
+    }
+}
+
+/// Draws the test menu's copy notice (`crate::testmenu::notice_picture`) at the top of the
+/// picture, centred; one atomic load when no copy waits.
+unsafe fn draw_menu_note(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) {
+    static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
+    let (rx, ry, rw, rh) = picture;
+    let Some(pic) = crate::testmenu::notice_picture(rh, p.hdr) else { return };
+    let (w, h) = (pic.w, pic.h);
+    let margin = (rh / 90).max(6);
+    if w + 2 * margin > rw || h + 2 * margin > rh || FAILED.lock().is_some_and(|(s, at)| s == (w, h) && at.elapsed() < std::time::Duration::from_secs(2)) {
+        return;
+    }
+    let c = ctx();
+    unsafe {
+        if !ensure_box(&p.fences, slot, &mut p.menu_box, w, h, "test menu notice") {
+            if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
+                crate::warn!("test menu: no image of {w}x{h} for its notice (tried again every 2 s)");
+            }
+            return;
+        }
+        let t = p.menu_box.as_mut().unwrap();
+        let key = (pic.generation, pic.frame, false);
+        if t.key != Some(key) {
+            upload_box(cmd, t, slot, &pic.px);
+            t.key = Some(key);
+        }
+        barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, (rx + (rw - w) / 2, ry + margin, w, h));
     }
 }
 
@@ -865,6 +897,7 @@ pub fn init(title: &str) -> Result<(), String> {
             text_box: None,
             perf_box: None,
             shader_box: None,
+            menu_box: None,
             present_id: 0,
         };
         super::framewatch::init_from_env();
@@ -1048,6 +1081,8 @@ pub fn present(src: Source) -> bool {
         draw_perf(p, cmd, f, dst, (rx, ry, rw, rh));
         // The shader notice while shaders load or compile (`DS_SHADER_NOTICE`).
         draw_shader_note(p, cmd, f, dst, (rx, ry, rw, rh));
+        // The test menu's copy notice while a save copy waits (`testmenu`).
+        draw_menu_note(p, cmd, f, dst, (rx, ry, rw, rh));
         if p.logged != (sw, sh, p.extent.width, p.extent.height) {
             p.logged = (sw, sh, p.extent.width, p.extent.height);
             crate::info!("present: {sw}x{sh} frame into a {}x{} window at {rw}x{rh}+{rx}+{ry}: {level} halving(s), then {fw}x{fh} -> {rw}x{rh}", p.extent.width, p.extent.height);

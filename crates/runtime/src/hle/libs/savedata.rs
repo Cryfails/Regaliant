@@ -191,6 +191,106 @@ fn recover(dir: &Path) {
     }
 }
 
+/// The saves a copy for testing takes (the test menu, `testmenu`): every file under the title's
+/// save folder, each with its path relative to the saves root (`<user>/<title>/<dir>/...`).
+pub struct Snapshot {
+    pub files: Vec<(PathBuf, Vec<u8>)>,
+    /// The committed directory that triggered it ("" for the latest-committed fallback).
+    pub trigger: String,
+    /// The newest file's modification time (unix seconds).
+    pub newest: i64,
+}
+
+/// Set while a one-shot tap waits for a commit (`arm_commit_tap`).
+static TAP_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TAP: Mutex<Option<std::sync::mpsc::Sender<Snapshot>>> = Mutex::new(None);
+
+/// A commit must name this to trigger the tap: the character's save.
+const TAP_TRIGGER: &str = "PlayerProfile";
+
+/// Every file under `title_root` (skipping names that start with a dot: `.staging`, `.old`),
+/// relative to `base`; the newest modification time too.
+fn read_tree(base: &Path, title_root: &Path) -> Snapshot {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>, newest: &mut i64) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if e.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out, newest);
+            } else if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                    *newest = (*newest).max(secs);
+                }
+                out.push((p.strip_prefix(base).unwrap_or(&p).to_path_buf(), bytes));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut newest = 0;
+    walk(base, title_root, &mut files, &mut newest);
+    Snapshot { files, trigger: String::new(), newest }
+}
+
+/// Arms a one-shot tap: the next commit of a PlayerProfile directory sends a snapshot of the
+/// title's saves to `tx` (and disarms). A second call replaces the first.
+pub fn arm_commit_tap(tx: std::sync::mpsc::Sender<Snapshot>) {
+    *TAP.lock() = Some(tx);
+    TAP_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Disarms the tap (its sender is dropped: the receiver sees the channel close).
+pub fn disarm_commit_tap() {
+    TAP_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
+    TAP.lock().take();
+}
+
+/// A commit finished (`MOUNTS` held): fires the tap if one of the committed directories is a
+/// PlayerProfile one. Reads files only; the send does not block.
+fn tap_commit(dirs: &[PathBuf]) {
+    let base = ROOT.get().cloned().unwrap_or_default();
+    tap_commit_in(&base, dirs);
+}
+
+fn tap_commit_in(base: &Path, dirs: &[PathBuf]) {
+    let Some(dir) = dirs.iter().find(|d| dir_label(d).contains(TAP_TRIGGER)) else { return };
+    let Some(tx) = TAP.lock().take() else { return };
+    TAP_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let root = dir.parent().unwrap_or(dir);
+    let mut snap = read_tree(base, root);
+    snap.trigger = dir_label(dir);
+    let _ = tx.send(snap);
+}
+
+/// The latest committed saves as they are on disk, for a copy that waited in vain: `MOUNTS` taken
+/// (tried for 2 s, retried up to 10 s) so no commit replaces a directory meanwhile.
+pub fn snapshot_committed() -> Option<Snapshot> {
+    let root = ROOT.get()?;
+    let title = title_id();
+    // (The player's folder with the newest save under this title.)
+    let title_root = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&title))
+        .filter(|p| p.is_dir())
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(_m) = MOUNTS.try_lock_for(std::time::Duration::from_secs(2)) {
+            return Some(read_tree(root, &title_root));
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            crate::warn!("savedata: copy for testing: the save lock was not free in 10 s");
+            return None;
+        }
+    }
+}
+
 /// Backups kept per save directory (`backup_once`).
 const BACKUPS: usize = 8;
 /// The save directories backed up this session.
@@ -520,6 +620,7 @@ sysv! {
         let mode = *(param.add(4) as *const u32);
         let mut mounts = MOUNTS.lock();
         let mut done = Vec::new();
+        let mut done_dirs: Vec<PathBuf> = Vec::new();
         for (i, slot) in mounts.iter_mut().enumerate() {
             let Some(m) = slot.as_mut() else { continue };
             let Some((staging, r)) = m.staging.clone() else { continue };
@@ -531,6 +632,12 @@ sysv! {
             m.staging = None;
             crate::hle::kernel::fs::mount(&format!("/savedata{i}"), vec![m.dir.clone()], m.writable);
             done.push(dir_label(&m.dir));
+            done_dirs.push(m.dir.clone());
+        }
+        // (The test menu's one-shot copy of the committed save: one relaxed load when not armed;
+        // `MOUNTS` is still held, so no committed directory is being replaced.)
+        if TAP_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+            tap_commit(&done_dirs);
         }
         if done.is_empty() {
             crate::warn!("sceSaveDataCommit resource {resource} mode {mode:#x}: no prepared save directory");
@@ -704,7 +811,7 @@ fn field_text(b: &[u8]) -> String {
 }
 
 /// A save's time (seconds since 1970, UTC) as the local date and time.
-fn local_time(unix: i64) -> String {
+pub fn local_time(unix: i64) -> String {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     if unix <= 0 {
@@ -1108,6 +1215,33 @@ mod tests {
         }
         v.sort();
         v
+    }
+
+    #[test]
+    fn snapshot_and_tap() {
+        let base = std::env::temp_dir().join(format!("dsport-savetap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let title = base.join("1").join("T");
+        for d in ["SAVEDATA0PlayerProfile1", "SAVEDATA0OptionsProfile", ".staging/SAVEDATA0PlayerProfile1"] {
+            std::fs::create_dir_all(title.join(d).join("sce_sys")).unwrap();
+            std::fs::write(title.join(d).join("USR-DATA"), d).unwrap();
+        }
+        std::fs::write(title.join("SAVEDATA0PlayerProfile1.old"), "x").unwrap();
+        let snap = read_tree(&base, &title);
+        let names: Vec<String> = snap.files.iter().map(|(p, _)| p.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(names, vec!["1/T/SAVEDATA0OptionsProfile/USR-DATA", "1/T/SAVEDATA0PlayerProfile1/USR-DATA", "1/T/SAVEDATA0PlayerProfile1.old"]);
+        // (The tap fires once, only for a PlayerProfile commit.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        arm_commit_tap(tx);
+        tap_commit_in(&base, &[title.join("SAVEDATA0OptionsProfile")]);
+        assert!(rx.try_recv().is_err() && TAP_ARMED.load(std::sync::atomic::Ordering::Relaxed));
+        tap_commit_in(&base, &[title.join("SAVEDATA0PlayerProfile1")]);
+        let got = rx.try_recv().unwrap();
+        assert_eq!((got.trigger.as_str(), got.files.len()), ("SAVEDATA0PlayerProfile1", 3));
+        assert!(!TAP_ARMED.load(std::sync::atomic::Ordering::Relaxed));
+        tap_commit_in(&base, &[title.join("SAVEDATA0PlayerProfile1")]);
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

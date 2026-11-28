@@ -109,10 +109,28 @@ const SHADER_SHOW_US: u64 = 1_500_000;
 static SHADER_FRAME: AtomicU32 = AtomicU32::new(0);
 static SHADER_PICTURE: Mutex<Option<Arc<Picture>>> = Mutex::new(None);
 
-/// `DS_SHADER_NOTICE`: 0 off, 1 compiles only, 2 compiles and first-use loads (default).
-fn shader_notice() -> u8 {
-    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("DS_SHADER_NOTICE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(2).min(2))
+/// The notice's mode (u8::MAX: not read yet).
+static NOTICE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// `DS_SHADER_NOTICE`: 0 off, 1 compiles only, 2 compiles and first-use loads (default); the test
+/// menu (`testmenu`) changes it live (`set_shader_notice`).
+#[inline]
+pub fn shader_notice() -> u8 {
+    let v = NOTICE.load(Relaxed);
+    if v != u8::MAX {
+        return v;
+    }
+    let env = std::env::var("DS_SHADER_NOTICE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(2).min(2);
+    // (A mode set meanwhile stays.)
+    match NOTICE.compare_exchange(u8::MAX, env, Relaxed, Relaxed) {
+        Ok(_) => env,
+        Err(now) => now,
+    }
+}
+
+/// Sets the notice's mode (0 off, 1 compiles only, 2 all).
+pub fn set_shader_notice(v: u8) {
+    NOTICE.store(v.min(2), Relaxed);
 }
 
 /// A pipeline was compiled (`compiled`) or a first use found its pipeline missing (made from

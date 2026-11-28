@@ -164,7 +164,13 @@ fn snaps_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SNAPS").ok().as_deref() != Some("0"))
 }
 
-const SNAP_RANGE_MAX: u64 = 256 << 10;
+const SNAP_RANGE_MAX_DEFAULT: u64 = 256 << 10;
+
+/// The largest range a snapshot takes (`DS_NATIVE_EXEC_SNAP_MAX_KIB`, diagnosis; 256 KiB).
+fn snap_range_max() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SNAP_MAX_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(SNAP_RANGE_MAX_DEFAULT, |k| k << 10))
+}
 
 /// A wait of the held frame on a label in memory, and the pages the work
 /// after it reads (not the executor's own), copied when guest memory first
@@ -382,6 +388,14 @@ static EXEC_STARVED: AtomicBool = AtomicBool::new(false);
 fn hash_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_HASH_ALL").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_EXEC_DRIFT=<k>` (diagnosis, every frame drawn): every k flips a check of the
+/// next frame with no sync before it, what the executor's own state got wrong since the last
+/// hold (each hold ends synced).
+fn drift() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 /// `DS_NATIVE_PRESENT_WAIT=1` (diagnosis): the executor waits for its work before each shared
@@ -922,6 +936,8 @@ struct FStats {
     snaps_missed: u64,
     /// Every frame drawn: wait snapshots dropped past `SNAPS_MAX`.
     snaps_dropped: u64,
+    /// `DS_NATIVE_EXEC_DRIFT`: checks made without a sync before them.
+    drift_checks: u64,
     snap_words: u64,
     snap_bytes: u64,
     subs: u64,
@@ -1804,7 +1820,7 @@ impl Front {
                 let loads = w.load_sources(user, code, &mut super::shadow::Guest);
                 let mut sr: Vec<(u64, u64)> = loads.iter().map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
                 for &(r, base, size) in &ranges {
-                    if !prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= SNAP_RANGE_MAX {
+                    if !prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
                         sr.push((base, size));
                     }
                 }
@@ -2209,7 +2225,7 @@ impl Front {
                 let mut sr: Vec<(u64, u64)> = vl.iter().chain(&pl).map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
                 for s in &stages {
                     for (r, base, size) in s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest) {
-                        if !s.prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= SNAP_RANGE_MAX {
+                        if !s.prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
                             sr.push((base, size));
                         }
                     }
@@ -2536,11 +2552,19 @@ impl Front {
         // ~300 flat pictures in the window with checks every 600. A second sync right after the
         // first check, which fills the executor's images from main's, did not keep the intro's
         // pictures right: NATIVE-TRIED.md 2026-11-28.)
-        let first = continuous() && self.checks == 0;
+        // (And the warm-up sync, 30 flips after the first check: the images made since the first
+        // sync, which found none to fill, filled from main's.)
+        let first = continuous() && (self.checks == 0 || (self.checks == 2 && self.flips >= check_from() + 30));
         if self.pending.is_none() && self.flips >= check_from() && (first || self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
+        } else if drift() > 1 && continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && self.flips % drift() == 0 && (self.flips + 1) % check_every() > 1 {
+            // (A drift check: the frame ending at the next flip walked exactly and compared with
+            // no sync before it, the executor's state its own since the last hold.)
+            self.compare_next = true;
+            self.exact = true;
+            self.stats.drift_checks += 1;
         }
     }
 
@@ -2849,6 +2873,8 @@ struct Run {
     sample_after: u32,
     /// Every frame drawn: each queue's wait snapshot in force (`snap_apply`).
     cur_snap: HashMap<u32, usize>,
+    /// Holds (syncs and checks) answered.
+    holds: u64,
     /// A wait for its work timed out (its checkpoints reported once).
     timed_out: bool,
     /// The watched address's last dwords and the lines logged (`watch`).
@@ -3077,6 +3103,12 @@ impl Run {
     /// handed to the window (`present`). Shared where it can be (the slots opened at the first
     /// picture, at its size and format), else read back through host memory.
     fn present_flip(&mut self, a: u64) {
+        // (Every frame drawn: none before the fourth hold, the warm-up sync's check. The first
+        // sync finds no executor images to fill, those it makes before the warm-up sync start
+        // blank: until then the window shows the translated renderer's picture.)
+        if continuous() && self.holds < 4 {
+            return;
+        }
         if self.share_form == 0 {
             // (Decided at the first flip of a buffer the executor has drawn: its first flip after
             // the sync was of the other one, which it had not, and the host form stayed.)
@@ -4395,7 +4427,11 @@ impl Run {
             self.img.written.clear();
             (0, 0, 0)
         } else {
-            if std::env::var("DS_NATIVE_EXEC_KEEP_IMAGES").ok().as_deref() == Some("1") {
+            // (Every frame drawn: every image kept and filled again. Only those used since the
+            // last hold were, the others made again blank at their next use (filled at the next
+            // hold): a check one flip after a sync kept one frame's images, and the intro's movie
+            // went a flat grey 10-30 flips later, 2026-11-28.)
+            if continuous() || std::env::var("DS_NATIVE_EXEC_KEEP_IMAGES").ok().as_deref() == Some("1") {
                 self.img.sync_all(&mut self.ex)
             } else {
                 self.img.release_unused(&mut self.ex)
@@ -4541,7 +4577,7 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0, sample_after: 0, cur_snap: HashMap::new() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_pending: Vec::new(), share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0 };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
@@ -4660,6 +4696,7 @@ fn run(rx: Receiver<Msg>) {
                     let reply = c.reply.clone();
                     let rep = r.check(*c, true);
                     let _ = reply.send(rep);
+                    r.holds += 1;
                     // (`DS_NATIVE_PRESENT_SAMPLE_AFTER=1`, diagnosis: the four pictures after it read back.)
                     if std::env::var("DS_NATIVE_PRESENT_SAMPLE_AFTER").ok().as_deref() == Some("1") {
                         r.sample_after = 4;
@@ -4683,6 +4720,7 @@ fn run(rx: Receiver<Msg>) {
                     let reply = c.reply.clone();
                     let rep = r.check(*c, false);
                     let _ = reply.send(rep);
+                    r.holds += 1;
                 }
                 continue;
             }

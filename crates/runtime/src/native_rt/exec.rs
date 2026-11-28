@@ -2770,59 +2770,116 @@ impl Run {
 
     /// Runs every queue until each waits or is empty.
     fn step(&mut self) -> bool {
+        if continuous() {
+            return self.step_in_order();
+        }
         let mut any = false;
         let ids: Vec<u32> = self.queues.keys().copied().collect();
         for q in ids {
             loop {
                 let Some(o) = self.queues.get(&q).and_then(|v| v.front()) else { break };
                 if !self.passes(q, o) {
-                    if !self.blocked.contains_key(&q) {
-                        if let Op::Wait { addr, wide, epoch, .. } = *o {
-                            if self.cross(q, addr, wide) {
-                                self.stats.waits_cross += 1;
-                            } else if self.flips_in <= epoch {
-                                self.stats.waits_flip += 1;
-                            } else {
-                                self.stats.waits_cpu += 1;
-                            }
-                        }
-                        self.blocked.insert(q, Instant::now());
-                    }
+                    self.note_blocked(q);
                     break;
                 }
-                self.blocked.remove(&q);
-                if let Op::Wait { addr, wide, func, reference, mask, walk, .. } = *o {
-                    // (How it passed, for the guard's line: the label, its reference, the
-                    // executor's value, set in this frame, the walk's value, another queue's
-                    // label, guest memory now.)
-                    let how = format!("{addr:#x} func {func} ref {reference:#x}: own {:x?}{}, walk {:x?}, {}, guest now {:x?}", self.wait_value(addr, wide), if self.is_fresh(addr, wide) { " (this frame's)" } else { "" }, walk, if self.cross(q, addr, wide) { "another queue's" } else { "no other queue's" }, guest_value(addr, wide));
-                    self.last_wait.insert(q, how);
-                    if !self.wait_value(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)) {
-                        self.stats.guest_passes += 1;
-                        if !self.cross(q, addr, wide) {
-                            self.cpu_labels.insert(addr);
-                        }
-                    }
-                }
-                let o = self.queues.get_mut(&q).unwrap().pop_front().unwrap();
-                let seq = self.seqs.get_mut(&q).and_then(|v| v.pop_front());
-                if let (Op::Write { addr, data }, Some(s)) = (&o, seq) {
-                    for k in 0..data.len() as u64 {
-                        if let Some(set) = self.pending_writes.get_mut(&(addr + 4 * k)) {
-                            set.remove(&(s, q));
-                            if set.is_empty() {
-                                self.pending_writes.remove(&(addr + 4 * k));
-                            }
-                        }
-                    }
-                }
-                let t = Instant::now();
-                self.run_op(q, o);
-                self.stats.busy += t.elapsed();
+                self.run_front(q);
                 any = true;
             }
         }
         any
+    }
+
+    /// Every frame drawn: the queues run in the order the title submitted their
+    /// work, the earliest op that can run first, a queue going on only while its
+    /// ops come before every other queue's first. Each queue run as far as it could
+    /// let the graphics queue run frames ahead on its own labels' earlier values,
+    /// and the compute queues' waits for a counter to equal a value then found it
+    /// past (0x666 waited for, 0x674 there).
+    fn step_in_order(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            if EXEC_STOP.load(Ordering::Relaxed) {
+                return any;
+            }
+            let mut fronts: Vec<(u64, u32)> = self.queues.iter().filter(|(_, v)| !v.is_empty()).map(|(&q, _)| (self.seqs.get(&q).and_then(|v| v.front()).copied().unwrap_or(u64::MAX), q)).collect();
+            fronts.sort_unstable();
+            let mut chosen = None;
+            for &(_, q) in &fronts {
+                let pass = self.queues.get(&q).and_then(|v| v.front()).is_some_and(|o| self.passes(q, o));
+                if pass {
+                    chosen = Some(q);
+                    break;
+                }
+                self.note_blocked(q);
+            }
+            let Some(q) = chosen else { return any };
+            let limit = fronts.iter().filter(|&&(_, x)| x != q).map(|&(s, _)| s).min().unwrap_or(u64::MAX);
+            self.run_front(q);
+            any = true;
+            loop {
+                let Some(&next) = self.seqs.get(&q).and_then(|v| v.front()) else { break };
+                if next >= limit {
+                    break;
+                }
+                let pass = self.queues.get(&q).and_then(|v| v.front()).is_some_and(|o| self.passes(q, o));
+                if !pass {
+                    self.note_blocked(q);
+                    break;
+                }
+                self.run_front(q);
+            }
+        }
+    }
+
+    /// A queue whose first op cannot run yet: noted once, with the kind of
+    /// wait it is.
+    fn note_blocked(&mut self, q: u32) {
+        if self.blocked.contains_key(&q) {
+            return;
+        }
+        if let Some(&Op::Wait { addr, wide, epoch, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
+            if self.cross(q, addr, wide) {
+                self.stats.waits_cross += 1;
+            } else if self.flips_in <= epoch {
+                self.stats.waits_flip += 1;
+            } else {
+                self.stats.waits_cpu += 1;
+            }
+        }
+        self.blocked.insert(q, Instant::now());
+    }
+
+    /// Runs a queue's first op, which `passes` let through.
+    fn run_front(&mut self, q: u32) {
+        self.blocked.remove(&q);
+        if let Some(&Op::Wait { addr, wide, func, reference, mask, walk, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
+            // (How it passed, for the guard's line: the label, its reference, the
+            // executor's value, set in this frame, the walk's value, another queue's
+            // label, guest memory now.)
+            let how = format!("{addr:#x} func {func} ref {reference:#x}: own {:x?}{}, walk {:x?}, {}, guest now {:x?}", self.wait_value(addr, wide), if self.is_fresh(addr, wide) { " (this frame's)" } else { "" }, walk, if self.cross(q, addr, wide) { "another queue's" } else { "no other queue's" }, guest_value(addr, wide));
+            self.last_wait.insert(q, how);
+            if !self.wait_value(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)) {
+                self.stats.guest_passes += 1;
+                if !self.cross(q, addr, wide) {
+                    self.cpu_labels.insert(addr);
+                }
+            }
+        }
+        let Some(o) = self.queues.get_mut(&q).and_then(|v| v.pop_front()) else { return };
+        let seq = self.seqs.get_mut(&q).and_then(|v| v.pop_front());
+        if let (Op::Write { addr, data }, Some(s)) = (&o, seq) {
+            for k in 0..data.len() as u64 {
+                if let Some(set) = self.pending_writes.get_mut(&(addr + 4 * k)) {
+                    set.remove(&(s, q));
+                    if set.is_empty() {
+                        self.pending_writes.remove(&(addr + 4 * k));
+                    }
+                }
+            }
+        }
+        let t = Instant::now();
+        self.run_op(q, o);
+        self.stats.busy += t.elapsed();
     }
 
     /// A wait blocked over `FORCE_AFTER` while nothing runs passes when guest
@@ -4074,19 +4131,29 @@ fn run(rx: Receiver<Msg>) {
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
     let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
-    let mut mem_at = Instant::now();
-    loop {
-        if continuous() && mem_at.elapsed() >= Duration::from_secs(1) {
-            mem_at = Instant::now();
-            if let Some(mib) = avail_phys_mib().filter(|&m| m < LOW_MEMORY_MIB) {
-                let queued: usize = r.queues.values().map(|q| q.len()).sum();
-                crate::warn!("native exec: {mib} MiB of memory available: the every-frame executor stops for the rest of the run ({queued} ops queued dropped)");
-                EXEC_STOP.store(true, Ordering::Relaxed);
-                r.queues.clear();
-                r.seqs.clear();
-                r.pending_writes.clear();
+    // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
+    // of the executor's running for seconds at times.)
+    if continuous() {
+        let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if EXEC_STOP.load(Ordering::Relaxed) {
                 return;
             }
+            if let Some(mib) = avail_phys_mib().filter(|&m| m < LOW_MEMORY_MIB) {
+                crate::warn!("native exec: {mib} MiB of memory available: the every-frame executor stops for the rest of the run");
+                EXEC_STOP.store(true, Ordering::Relaxed);
+                return;
+            }
+        });
+    }
+    loop {
+        if EXEC_STOP.load(Ordering::Relaxed) {
+            let queued: usize = r.queues.values().map(|q| q.len()).sum();
+            crate::warn!("native exec: the executor stopped ({queued} ops queued dropped)");
+            r.queues.clear();
+            r.seqs.clear();
+            r.pending_writes.clear();
+            return;
         }
         loop {
             // (Every frame drawn: no more taken while its queues are full; with nothing to

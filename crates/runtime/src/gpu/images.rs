@@ -7138,6 +7138,33 @@ impl Images {
     /// whole, tightly packed (texels, blocks of compressed formats, the depth
     /// aspect of depth formats), and the key of the image read.
     pub fn read_level_for(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey), String> {
+        let LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size } = self.level_source(key, level, layer, count)?;
+        let c = ctx();
+        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.one_shot(|cmd| unsafe {
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: base, layer_count: n })
+                .image_extent(vk::Extent3D { width: w, height: h, depth });
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+            let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
+        });
+        let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.device.unmap_memory(mem);
+            c.device.free_memory(mem, None);
+        }
+        Ok((out, k))
+    }
+
+    /// What `read_level_for` reads, the uploads batched before it submitted and the image
+    /// marked used (not evicted meanwhile): for a reader that copies it with this cache's lock
+    /// released (the native line's fills of new images between its holds, which must not hold
+    /// the cache and main's queue through the copy's wait).
+    pub fn level_source(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<LevelSource, String> {
         // (Else an image at the same base of the same size and a texel of the same size, or both
         // depth: a render target's registers key it otherwise than this cache's surfaces.)
         let near = |m: &Self| -> Option<ImageKey> {
@@ -7161,6 +7188,7 @@ impl Images {
             return Err(format!("level {level} of {} levels", k.levels));
         }
         let image = self.map[&k].image;
+        self.map[&k].used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
         let (depth, base, n) = if k.ty3d { ((k.layers >> level).max(1), 0, 1) } else { (1, layer, count.max(1)) };
         let (aspect, unit) = if key.format == vk::Format::R8_UINT && has_stencil(k.format) {
@@ -7176,25 +7204,8 @@ impl Images {
         }
         let texels = if is_compressed(k.format) { (w as u64).div_ceil(4) * (h as u64).div_ceil(4) } else { w as u64 * h as u64 };
         let size = unit * texels * depth as u64 * n as u64;
-        let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
-        self.one_shot(|cmd| unsafe {
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: base, layer_count: n })
-                .image_extent(vk::Extent3D { width: w, height: h, depth });
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
-            let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
-        });
-        let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
-        }
-        Ok((out, k))
+        flush_uploads();
+        Ok(LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size })
     }
 
     /// Share of zero bytes in the cached image a T# resolves to, at the T#'s
@@ -8065,4 +8076,18 @@ fn left_to_fill(mode: u8, key: &ImageKey) -> bool {
         1 => key.layers > 1 && !key.ty3d,
         _ => false,
     }
+}
+
+/// Where a level readback of the cache reads (`Images::level_source`): the image (GENERAL),
+/// the cache's key of it, the aspect, the level's extent, the layers and the bytes.
+pub struct LevelSource {
+    pub image: vk::Image,
+    pub key: ImageKey,
+    pub aspect: vk::ImageAspectFlags,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub size: u64,
 }

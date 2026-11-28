@@ -104,6 +104,8 @@ struct Flip {
     ready: bool,
     /// Unique per reserved flip (0: submitted ready).
     ticket: u64,
+    /// The native line's tag of the flip packet (`native_rt::compare`; 0: none).
+    tag: u64,
 }
 
 pub struct Port {
@@ -313,6 +315,7 @@ fn vblank_thread() {
             }
         }
         let mut show: Option<DisplayBuffer> = None;
+        let mut show_tag = 0u64;
         let mut flipped = None;
         {
             let mut g = PORT.lock();
@@ -402,6 +405,7 @@ fn vblank_thread() {
                 }
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
+                    show_tag = f.tag;
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
@@ -423,7 +427,7 @@ fn vblank_thread() {
             maybe_screenshot(&b, n);
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             crate::displayclock::note_present();
-            present_buffer(&b);
+            present_buffer(&b, show_tag);
         }
     }
 }
@@ -445,7 +449,7 @@ pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
-pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
+pub fn submit_flip(handle: i32, index: i32, arg: i64, tag: u64) -> i32 {
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
             return ERR_INVALID_INDEX;
@@ -453,7 +457,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
         if p.pending.len() >= 16 {
             return ERR_FLIP_QUEUE_FULL;
         }
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0, tag });
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         FLIP_READY.wake();
         0
@@ -465,7 +469,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
 /// GPU queue's FLIP packet, `tune flip_async`: the GPU work before it is
 /// still running). It counts towards the queue's limit and keeps its buffer
 /// busy at once. Ok(ticket), or the error `submit_flip` would give.
-pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
+pub fn reserve_flip(handle: i32, index: i32, arg: i64, tag: u64) -> Result<u64, i32> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
@@ -475,7 +479,7 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket, tag });
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(ticket)
     })
@@ -640,7 +644,7 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
-        submit_flip(h, index, arg)
+        submit_flip(h, index, arg, 0)
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
         let _c = crate::hle::waitcensus::scope(|| "flip pending poll".into(), 0);
@@ -704,20 +708,45 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// Presents a flipped display buffer: the GPU image the title rendered at
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
-fn present_buffer(b: &DisplayBuffer) {
+fn present_buffer(b: &DisplayBuffer, tag: u64) {
     if crate::gpu::vk::try_ctx().is_none() {
         return;
     }
     // (The native renderer's picture instead, `DS_NATIVE_PRESENT=1`: native_rt::present.)
     if crate::native_rt::present::on() {
+        // (`DS_NATIVE_COMPARE=1`: main's picture of every flip shown, and each native picture
+        // the window shows, copied for their comparison by flip: native_rt::compare.)
+        let cmp = crate::native_rt::compare::on();
+        if cmp && crate::gpu::exec::enabled() {
+            let size = registered_size(b);
+            if let Some((image, _, w, h)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
+                crate::native_rt::compare::main_frame(tag, image, w, h);
+            }
+        }
         match crate::native_rt::present::take(b.addr) {
             Some(Some(p)) => {
+                if cmp {
+                    let slot = match p.px {
+                        crate::native_rt::present::Pixels::Slot { slot, .. } => crate::native_rt::present::slot_image(slot),
+                        crate::native_rt::present::Pixels::Host(_) => None,
+                    };
+                    crate::native_rt::compare::native_shown(tag, p.tag, slot);
+                }
                 let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
                 crate::native_rt::present::show(p, hdr);
                 return;
             }
-            Some(None) => return,
-            None => {}
+            Some(None) => {
+                if cmp {
+                    crate::native_rt::compare::kept(tag);
+                }
+                return;
+            }
+            None => {
+                if cmp {
+                    crate::native_rt::compare::main_shown();
+                }
+            }
         }
     }
     if crate::gpu::exec::enabled() {

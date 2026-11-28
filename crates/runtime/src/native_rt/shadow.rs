@@ -535,8 +535,10 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 Some(Command::Private { op: 1, args }) => {
                     // (The flip packet: handle, display buffer index, mode, argument.)
                     let buffer = args.get(1).and_then(|&i| crate::hle::libs::videoout::display_buffer(i as i32)).map(|(b, _)| b.addr);
+                    // (Its tag, for the comparison of the pictures by flip: `compare`.)
+                    let tag = super::compare::walked_flip(addr + 4 * p.at as u64);
                     if let Some(f) = st.exec.as_mut() {
-                        f.flip(buffer);
+                        f.flip(buffer, tag);
                     }
                     flip(st)
                 }

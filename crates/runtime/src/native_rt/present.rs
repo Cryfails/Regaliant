@@ -58,6 +58,8 @@ pub enum Pixels {
 /// A picture of the executor's, of the display buffer at `addr`.
 pub struct Picture {
     pub addr: u64,
+    /// The tag of the title's flip it is of (`compare`; 0 while the comparison is off).
+    pub tag: u64,
     pub width: u32,
     pub height: u32,
     pub px: Pixels,
@@ -245,6 +247,11 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
         }
     }
     Some(p)
+}
+
+/// A shared slot's image of main's device and its size (`compare` copies the pictures shown).
+pub fn slot_image(slot: usize) -> Option<(vk::Image, u32, u32)> {
+    IMPORTED.lock().as_ref().and_then(|imp| imp.images.get(slot).map(|&i| (i, imp.width, imp.height)))
 }
 
 /// Shows a picture `take` gave (`hdr`: the display buffer's values are HDR10).

@@ -7756,7 +7756,9 @@ impl Cp {
                 let index = a(1) as i32;
                 let arg = addr64(a(3), a(4)) as i64;
                 let len = 4 * (n + 3);
-                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                // (The native line's comparison of pictures by flip: the walk's tag of it.)
+                let tag = crate::native_rt::compare::cp_flip(at);
+                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg, tag);
                 if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
                     // (The open batch submitted first: the flips filling the queue commit once
                     // the batches holding them complete, and one may be this one: see below.)
@@ -7766,7 +7768,7 @@ impl Cp {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
                         std::thread::sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg, tag);
                     }
                     set_state(&self.name, "running".into());
                 }
@@ -7797,12 +7799,13 @@ impl Cp {
                 let arg = addr64(a(3), a(4)) as i64;
                 // A full flip queue stalls the queue (as on hardware), which
                 // paces the title through its label waits.
-                let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+                let tag = crate::native_rt::compare::cp_flip(at);
+                let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg, tag);
                 if r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
                         std::thread::sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+                        r = crate::hle::libs::videoout::submit_flip(handle, index, arg, tag);
                     }
                     set_state(&self.name, "running".into());
                 }

@@ -41,7 +41,7 @@ fn images_on() -> bool {
 /// the checked frame, between a held sync and its check: every sync resets
 /// its state, so the frames between were work only (with draws it rendered
 /// the whole scene beside main on one GPU and fell behind).
-fn continuous() -> bool {
+pub(crate) fn continuous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTINUOUS").ok().as_deref() == Some("1"))
 }
@@ -423,7 +423,7 @@ const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
 
 /// The flips among `ops`.
 fn flips_of<'a>(ops: impl IntoIterator<Item = &'a Op>) -> u64 {
-    ops.into_iter().filter(|o| matches!(o, Op::Flip(_))).count() as u64
+    ops.into_iter().filter(|o| matches!(o, Op::Flip(..))).count() as u64
 }
 /// Set while the executor has queued work none of which can run: it waits for
 /// the title's next submissions, which then go past the bound on queued
@@ -819,7 +819,8 @@ enum Op {
     SnapMark(usize),
     Copy { src: u64, dst: u64, bytes: u64 },
     /// The title's flip, with the flipped display buffer's address.
-    Flip(Option<u64>),
+    /// The flipped display buffer, and the flip's tag (`compare`).
+    Flip(Option<u64>, u64),
     /// Heap indices the title side's registry gave (`native_rt::images`).
     Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
     /// The title's ordering point (a partial flush or cache event,
@@ -2763,7 +2764,7 @@ impl Front {
         }
     }
 
-    pub fn flip(&mut self, buffer: Option<u64>) {
+    pub fn flip(&mut self, buffer: Option<u64>, tag: u64) {
         self.flips += 1;
         if continuous() {
             self.snap_of.clear();
@@ -2804,7 +2805,7 @@ impl Front {
                     }
                 }
             }
-            self.ops.push(Op::Flip(buffer));
+            self.ops.push(Op::Flip(buffer, tag));
             self.flips_sent += 1;
         }
         if self.exact && hold_frame() && !continuous() {
@@ -3169,7 +3170,7 @@ struct Run {
     /// out for want of a free slot.
     share_n: u64,
     share_slots: [u64; ::native::exec::SHARE_SLOTS],
-    share_pending: Vec<(usize, u64, u64, u64)>,
+    share_pending: Vec<(usize, u64, u64, u64, u64)>,
     share_skipped: u64,
     /// Diagnosis: shared pictures still to read back after a sync or check (`present_flip`).
     sample_after: u32,
@@ -3207,7 +3208,7 @@ impl Run {
                 }
             }
         }
-        self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip(_))).count() as u64;
+        self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip(..))).count() as u64;
         // (Heap indices registered as they arrive: another queue's dispatch may name them before
         // this queue runs, and a sync drops what was not run.)
         let mut ops = Vec::with_capacity(s.ops.len());
@@ -3404,7 +3405,7 @@ impl Run {
     /// `DS_NATIVE_PRESENT=1`: the executor's picture of the display buffer at `a`, flipped now,
     /// handed to the window (`present`). Shared where it can be (the slots opened at the first
     /// picture, at its size and format), else read back through host memory.
-    fn present_flip(&mut self, a: u64) {
+    fn present_flip(&mut self, a: u64, tag: u64) {
         // (Every frame drawn: none before the fourth hold, the warm-up sync's check. The first
         // sync finds no executor images to fill, those it makes before the warm-up sync start
         // blank: until then the window shows the translated renderer's picture.)
@@ -3439,7 +3440,7 @@ impl Run {
         }
         if self.share_form == 2 {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::publish(super::present::Picture { addr: a, width, height, px: super::present::Pixels::Host(bgra) });
+                super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Host(bgra) });
             }
             return;
         }
@@ -3466,7 +3467,7 @@ impl Run {
             Ok(v) => {
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
-                self.share_pending.push((slot, self.share_n, v, a));
+                self.share_pending.push((slot, self.share_n, v, a, tag));
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
                 let after = self.sample_after > 0;
@@ -3542,7 +3543,7 @@ impl Run {
                     }
                 }
             }
-            Op::Flip(_) => {
+            Op::Flip(..) => {
                 let ids: Vec<usize> = self.cur_snap.drain().map(|(_, k)| k).collect();
                 let mut g = SNAPS.lock();
                 for k in ids {
@@ -3556,20 +3557,20 @@ impl Run {
     /// Shared pictures: the newest copy done offered to the window (older ones done with it
     /// are passed over).
     fn share_poll(&mut self) {
-        let mut newest: Option<(u64, usize, u64)> = None;
+        let mut newest: Option<(u64, usize, u64, u64)> = None;
         let ex = &self.ex;
-        self.share_pending.retain(|&(slot, n, v, a)| {
+        self.share_pending.retain(|&(slot, n, v, a, tag)| {
             if ex.done(v) {
-                if newest.is_none_or(|(m, _, _)| n > m) {
-                    newest = Some((n, slot, a));
+                if newest.is_none_or(|(m, _, _, _)| n > m) {
+                    newest = Some((n, slot, a, tag));
                 }
                 false
             } else {
                 true
             }
         });
-        if let (Some((n, slot, a)), Some((width, height, _))) = (newest, self.ex.share_desc()) {
-            super::present::publish(super::present::Picture { addr: a, width, height, px: super::present::Pixels::Slot { slot, n } });
+        if let (Some((n, slot, a, tag)), Some((width, height, _))) = (newest, self.ex.share_desc()) {
+            super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Slot { slot, n } });
         }
     }
 
@@ -3720,13 +3721,17 @@ impl Run {
             // (Held frames: made an Upload at the release. Every frame drawn: applied before the
             // match, `snap_apply`.)
             Op::SnapMark(_) => Ok(()),
-            Op::Flip(buffer) => {
+            Op::Flip(buffer, tag) => {
                 self.flips += 1;
+                // (Every frame drawn: new images main's cache did not hold yet, tried again.)
+                if continuous() {
+                    self.img.fill_pending(&mut self.ex);
+                }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
                 // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
                 if super::present::on() {
                     if let Some(a) = buffer {
-                        self.present_flip(a);
+                        self.present_flip(a, tag);
                     }
                 }
                 Ok(())

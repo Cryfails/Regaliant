@@ -45,6 +45,12 @@ pub struct IStats {
     pub samplers: u64,
     pub failed: u64,
     pub first_syncs: u64,
+    /// Every frame drawn: new images filled from main's cache at first use (the cache's lock
+    /// held only to find them), their bytes and time, and fills that found none there yet.
+    pub now_fills: u64,
+    pub now_bytes: u64,
+    pub now_us: u64,
+    pub now_missed: u64,
     pub sync_failed: u64,
     pub dummies: u64,
     /// Sampled views made again over a depth surface made after them.
@@ -98,6 +104,9 @@ pub struct Reg {
     stores: u64,
     write_gen: HashMap<ImageKey, u64>,
     fed: HashMap<ImageKey, u64>,
+    /// Every frame drawn: new images not yet filled from main's cache (it held none yet), and
+    /// the flips each has been tried at; dropped once the executor draws or stores to them.
+    unfilled: HashMap<ImageKey, u32>,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -499,6 +508,11 @@ impl Reg {
         self.at_base.entry(base).or_default().push(grown);
         if first_fills() && self.sync_one(ex, &grown).is_ok() {
             self.stats.first_syncs += 1;
+        } else if super::exec::continuous() {
+            // (Every frame drawn: filled now from main's cache, not at the next hold. The main
+            // menu's highlight was missing from the native picture for 526 flips, from its
+            // texture's first use to the next sync, NATIVE-FINDINGS 2026-11-28.)
+            self.fill_now(ex, &grown);
         }
         Ok(grown)
     }
@@ -952,6 +966,11 @@ impl Reg {
     /// title held and main's queues idle, or as main has them now for a new
     /// image).
     pub fn sync_one(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<u64, String> {
+        self.sync_with(ex, key, |key, level, layer, n| crate::gpu::images::with(|im| im.read_level_for(key, level, layer, n)))
+    }
+
+    /// `sync_one` with the levels read by `read`.
+    fn sync_with(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey), String>) -> Result<u64, String> {
         let Some(img) = self.images.get_mut(key) else { return Err("no such image".into()) };
         let count = if key.ty3d { 1 } else { key.layers.max(1) };
         // (Depth formats: the depth aspect's bytes, as main's readback gives them.)
@@ -965,7 +984,7 @@ impl Reg {
             let mut layer = 0;
             while layer < count {
                 let n = step.min(count - layer);
-                let r = crate::gpu::images::with(|im| im.read_level_for(key, level, layer, n));
+                let r = read(key, level, layer, n);
                 let (data, main_key) = match r {
                     Ok(x) => x,
                     Err(e) => {
@@ -1001,6 +1020,46 @@ impl Reg {
         }
         img.synced = true;
         Ok(bytes)
+    }
+
+    /// Every frame drawn: a new image filled from main's cache now, the cache's lock held only to
+    /// find it (`read_main_unlocked`); kept to be tried again at the flips when the cache holds
+    /// none yet.
+    fn fill_now(&mut self, ex: &mut Exec, key: &ImageKey) -> bool {
+        let t0 = std::time::Instant::now();
+        match self.sync_with(ex, key, read_main_unlocked) {
+            Ok(b) => {
+                self.stats.now_fills += 1;
+                self.stats.now_bytes += b;
+                self.stats.now_us += t0.elapsed().as_micros() as u64;
+                self.unfilled.remove(key);
+                if self.stats.now_fills <= 8 {
+                    crate::info!("native exec: new image {:#x} {}x{}x{} {:?} ({} levels) filled from main's cache at its first use ({} KiB, {:.2} ms)", key.base, key.width, key.height, key.layers, key.format, key.levels, b >> 10, t0.elapsed().as_secs_f64() * 1e3);
+                }
+                true
+            }
+            Err(_) => {
+                self.stats.now_missed += 1;
+                *self.unfilled.entry(*key).or_insert(0) += 1;
+                false
+            }
+        }
+    }
+
+    /// Every frame drawn, at a flip: the new images not yet filled tried again (up to 120
+    /// flips each), unless the executor has drawn or stored to them since.
+    pub fn fill_pending(&mut self, ex: &mut Exec) {
+        if self.unfilled.is_empty() {
+            return;
+        }
+        let keys: Vec<ImageKey> = self.unfilled.keys().copied().collect();
+        for k in keys {
+            if !self.images.contains_key(&k) || self.written.contains_key(&k) || self.unfilled.get(&k).is_some_and(|&n| n >= 120) {
+                self.unfilled.remove(&k);
+                continue;
+            }
+            self.fill_now(ex, &k);
+        }
     }
 
     /// Every image synced from main's cache (at a held sync): (images, bytes, failed).
@@ -1209,6 +1268,7 @@ impl Reg {
     /// The attachment view a draw's target needs.
     pub fn target_view(&mut self, ex: &mut Exec, s: &super::draws::Surface) -> Result<vk::ImageView, String> {
         let k = self.target_image(ex, &s.key)?;
+        self.unfilled.remove(&k);
         let img = &self.images[&k];
         let level = s.mip.min(k.levels.max(1) - 1);
         let layer = if k.ty3d { 0 } else { s.slice.min(k.layers.max(1) - 1) };
@@ -1225,7 +1285,7 @@ impl Reg {
         let s = self.stats;
         let why: Vec<String> = self.why.iter().map(|(k, v)| format!("{k} {v}")).collect();
         format!(
-            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} images released at the syncs and {} made again, {} samplers, {} dummy views, {} first filled from main's cache, {} fills failed, {} views or samplers not made{}",
+            "{} images ({} MiB; {} replaced by a larger one of their memory, {} views made again over a new image of theirs, {} depth targets fed from colour stores), {} views ({} of stencil planes), {} images released at the syncs and {} made again, {} samplers, {} dummy views, {} first filled from main's cache, {} filled at their first use between holds ({} MiB, {:.1} ms; {} tries found none in main's cache, {} images left so), {} fills failed, {} views or samplers not made{}",
             s.images,
             ex_bytes(self) >> 20,
             s.superseded,
@@ -1238,6 +1298,11 @@ impl Reg {
             s.samplers,
             s.dummies,
             s.first_syncs,
+            s.now_fills,
+            s.now_bytes >> 20,
+            s.now_us as f64 / 1e3,
+            s.now_missed,
+            self.unfilled.len(),
             s.sync_failed,
             s.failed,
             if why.is_empty() { String::new() } else { format!(" ({})", why.join(", ")) }
@@ -1247,4 +1312,61 @@ impl Reg {
 
 fn ex_bytes(r: &Reg) -> u64 {
     r.images.values().map(|i| i.n.bytes).sum()
+}
+
+/// Main's texels of an image's level (layers `layer`..+`count`), read with main's image cache
+/// locked only to find them (`level_source`): the copy, on main's queue, and its wait outside the
+/// lock. (`sync_one`'s readback holds the cache and main's queue through the wait: filled so at
+/// first use, a draw cost 213 us instead of 4.2, 298cc403.)
+fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey), String> {
+    use parking_lot::Mutex;
+    struct Reader(vk::CommandBuffer, vk::Fence);
+    unsafe impl Send for Reader {}
+    static READER: Mutex<Option<Reader>> = Mutex::new(None);
+    let src = crate::gpu::images::with(|im| im.level_source(key, level, layer, count))?;
+    let c = crate::gpu::vk::ctx();
+    let mut g = READER.lock();
+    if g.is_none() {
+        unsafe {
+            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string())?;
+            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            *g = Some(Reader(cmd, fence));
+        }
+    }
+    let Reader(cmd, fence) = *g.as_ref().unwrap();
+    let (buf, mem, ptr) = c.host_buffer(src.size, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let free = || unsafe {
+        c.device.destroy_buffer(buf, None);
+        c.device.unmap_memory(mem);
+        c.device.free_memory(mem, None);
+    };
+    unsafe {
+        let r = (|| -> Result<(), String> {
+            c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
+            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: src.aspect, mip_level: level, base_array_layer: src.layer, layer_count: src.layers })
+                .image_extent(vk::Extent3D { width: src.width, height: src.height, depth: src.depth });
+            c.device.cmd_copy_image_to_buffer(cmd, src.image, vk::ImageLayout::GENERAL, buf, &[region]);
+            let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
+            c.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+            c.submit(cmd, &[], &[], fence)
+        })();
+        if let Err(e) = r {
+            free();
+            return Err(e);
+        }
+        if let Err(e) = c.device.wait_for_fences(&[fence], true, 5_000_000_000) {
+            // (Still in flight: its buffer is left, not freed under the GPU.)
+            return Err(format!("main's copy of a level did not end: {e}"));
+        }
+        let _ = c.device.reset_fences(&[fence]);
+    }
+    let out = unsafe { std::slice::from_raw_parts(ptr, src.size as usize).to_vec() };
+    free();
+    Ok((out, src.key))
 }

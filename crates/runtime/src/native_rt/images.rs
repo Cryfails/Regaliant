@@ -67,6 +67,9 @@ pub struct IStats {
     pub superseded: u64,
     /// Depth targets fed from a colour view's stores (`feed_depth`).
     pub feeds: u64,
+    /// Every frame drawn: textures given back for want of use, and their bytes (`evict_unused`).
+    pub evicted: u64,
+    pub evicted_bytes: u64,
 }
 
 #[derive(Default)]
@@ -118,6 +121,12 @@ pub struct Reg {
     /// and the images it drew to (their content its own from then).
     seqs: HashMap<ImageKey, u64>,
     drawn: HashSet<ImageKey>,
+    /// Every frame drawn: the executor's flip (set at its flips), the flip each heap index was
+    /// last made ready at (`ensure_view`), and each image's views with the index each serves
+    /// (`evict_unused`).
+    pub now: u64,
+    idx_flip: [Vec<u64>; 2],
+    view_users: HashMap<ImageKey, Vec<(u32, bool, Vec<vk::ImageView>)>>,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -357,13 +366,14 @@ impl Reg {
                 d.destroy_image(n.image, None);
             }
             self.dummy_at.clear();
-            for (_, img) in self.images.drain() {
-                d.destroy_image(img.n.image, None);
-            }
-            for img in self.retired.drain(..) {
-                d.destroy_image(img.n.image, None);
-            }
         }
+        for (_, img) in self.images.drain() {
+            ex.destroy_image_now(&img.n);
+        }
+        for img in self.retired.drain(..) {
+            ex.destroy_image_now(&img.n);
+        }
+        self.view_users.clear();
         ex.images.free(&ex.gpu.device);
         ex.images.bytes = 0;
         // (Samplers stay: views are made again as handles bind them.)
@@ -637,6 +647,7 @@ impl Reg {
         let base_level = t.base_level.min(levels_avail - 1);
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         let count = if view.mips { MIP_VIEWS } else { 1 };
+        let mut made_views: Vec<vk::ImageView> = Vec::new();
         for k in 0..count {
             let v = if !fits || (storage && !img_storage) {
                 // (Which views fall back to a dummy and why: stores to one land nowhere.)
@@ -663,12 +674,64 @@ impl Reg {
                 };
                 let v = ex.image_view(&img.n, vt, fmt, comps, bl, nl, base_layer, layers, storage)?;
                 self.views.push(v);
+                made_views.push(v);
                 self.stats.views += 1;
                 v
             };
             ex.heap_put(binding, i + k, v, vk::Sampler::null());
         }
+        self.view_users.entry(key).or_default().push((i, storage, made_views));
         Ok(())
+    }
+
+    /// Every frame drawn: the textures no heap index made ready in the last `keep` flips gave
+    /// back (their views and image retired once the GPU passes the work recorded so far; a later
+    /// use makes them again, filled from main's cache). Images the executor stores to, draws to
+    /// or feeds keep their content and stay. Returns the images and bytes given back.
+    pub fn evict_unused(&mut self, ex: &mut Exec, keep: u64) -> (u64, u64) {
+        let now = self.now;
+        if now <= keep {
+            return (0, 0);
+        }
+        let last = |idx: &[Vec<u64>; 2], i: u32, st: bool| idx[st as usize].get(i as usize).copied().unwrap_or(0);
+        let victims: Vec<ImageKey> = self
+            .images
+            .keys()
+            .filter(|k| !self.written.contains_key(k) && !self.drawn.contains(k) && !self.fed.contains_key(k) && !self.unfilled.contains_key(k))
+            .filter(|k| self.view_users.get(k).is_some_and(|v| !v.is_empty() && v.iter().all(|&(i, st, _)| last(&self.idx_flip, i, st) + keep < now)))
+            .copied()
+            .collect();
+        if victims.is_empty() {
+            return (0, 0);
+        }
+        let (mut n, mut bytes) = (0u64, 0u64);
+        let mut gone: HashSet<vk::ImageView> = HashSet::new();
+        for k in victims {
+            let Some(img) = self.images.remove(&k) else { continue };
+            let mut views = Vec::new();
+            for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
+                // (Made again at its next use.)
+                self.made.remove(&(i, st as u32));
+                for v in vs {
+                    if gone.insert(v) {
+                        views.push(v);
+                    }
+                }
+            }
+            self.alias.retain(|_, v| *v != k);
+            if let Some(v) = self.at_base.get_mut(&k.base) {
+                v.retain(|x| *x != k);
+            }
+            self.seqs.remove(&k);
+            self.used.remove(&k);
+            n += 1;
+            bytes += img.n.bytes;
+            ex.retire_image(img.n, views);
+        }
+        self.views.retain(|v| !gone.contains(v));
+        self.stats.evicted += n;
+        self.stats.evicted_bytes += bytes;
+        (n, bytes)
     }
 
     /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).
@@ -684,6 +747,11 @@ impl Reg {
             return Ok(());
         }
         let k = (i, storage as u32);
+        let slots = &mut self.idx_flip[storage as usize];
+        if slots.len() <= i as usize {
+            slots.resize((i as usize + 1).next_power_of_two(), 0);
+        }
+        slots[i as usize] = self.now;
         if let Some(r) = self.made.get(&k) {
             return r.clone();
         }

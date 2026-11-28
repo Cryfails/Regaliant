@@ -483,6 +483,8 @@ struct PStats {
     unpaired: u64,
     sizes: u64,
     saved: u32,
+    /// Pairs off by `save_t` or more, the saved ones among them every `save_every`th.
+    bad: u64,
     first: u64,
     last: u64,
 }
@@ -495,6 +497,10 @@ fn pair_thread(rx: Receiver<Pic>) {
     }
     let save_t = env_f("DS_NATIVE_COMPARE_SAVE", 16.0);
     let save_max = env_f("DS_NATIVE_COMPARE_SAVES", 40.0) as u32;
+    // (Long runs: every nth pair off saved, so the saves reach past a first bad stretch; and
+    // every nth pair saved whatever it shows, `cmp-<flip>-at.png`.)
+    let save_every = (env_f("DS_NATIVE_COMPARE_SAVE_EVERY", 1.0) as u64).max(1);
+    let sample_every = env_f("DS_NATIVE_COMPARE_SAMPLE", 0.0) as u64;
     let mut mains: BTreeMap<u64, Pic> = BTreeMap::new();
     let mut natives: BTreeMap<u64, Pic> = BTreeMap::new();
     let mut st = PStats::default();
@@ -556,9 +562,14 @@ fn pair_thread(rx: Receiver<Pic>) {
             if let Some(dir) = dir.as_ref() {
                 if st.pairs == 1 {
                     save(dir.join(format!("cmp-{m}-first.png")), a, &n);
-                } else if d.worst >= save_t && st.saved < save_max {
-                    st.saved += 1;
-                    save(dir.join(format!("cmp-{m}.png")), a, &n);
+                } else if d.worst >= save_t {
+                    st.bad += 1;
+                    if st.saved < save_max && (st.bad - 1) % save_every == 0 {
+                        st.saved += 1;
+                        save(dir.join(format!("cmp-{m}.png")), a, &n);
+                    }
+                } else if sample_every > 0 && st.pairs % sample_every == 0 {
+                    save(dir.join(format!("cmp-{m}-at.png")), a, &n);
                 }
             }
             if st.pairs % 300 == 0 {

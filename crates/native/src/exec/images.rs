@@ -35,12 +35,24 @@ pub struct NImage {
     pub aspect: vk::ImageAspectFlags,
     pub storage: bool,
     pub bytes: u64,
+    /// Memory of its own (images of `DEDICATED_MIN` or more), freed with it; else null (a
+    /// block's, freed with the blocks at a sync's release).
+    pub mem: vk::DeviceMemory,
 }
+
+/// Images of this size or more get memory of their own, so that an image the executor no
+/// longer uses gives its memory back (`Exec::retire_image`; every frame drawn, the gate's
+/// textures took ~6 GiB of video memory beside main's copies of them).
+const DEDICATED_MIN: u64 = 1 << 20;
 
 /// Image memory: blocks per memory type, each filled from its start.
 #[derive(Default)]
 pub struct ImageArena {
     blocks: Vec<(u32, vk::DeviceMemory, u64)>,
+    /// Images given memory of their own, and those retired (`retire_image`) and their bytes.
+    pub dedicated: u64,
+    pub retired: u64,
+    pub retired_bytes: u64,
     pub bytes: u64,
 }
 
@@ -114,9 +126,19 @@ impl Exec {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "image")?;
         let req = unsafe { self.gpu.device.get_image_memory_requirements(image) };
-        let placed = (|| -> Result<(), String> {
+        let placed = (|| -> Result<vk::DeviceMemory, String> {
             let mt = self.gpu.device_memory_type(req.memory_type_bits).ok_or("no device memory type for an image")?;
             let need = req.size;
+            if need >= DEDICATED_MIN {
+                let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let m = vkr(unsafe { self.gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(need).memory_type_index(mt).push_next(&mut ded), None) }, "image memory")?;
+                if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, m, 0) }, "bind image") {
+                    unsafe { self.gpu.device.free_memory(m, None) };
+                    return Err(e);
+                }
+                self.images.dedicated += 1;
+                return Ok(m);
+            }
             let at = self.images.blocks.iter_mut().rev().find(|b| b.0 == mt && b.2.next_multiple_of(req.alignment) + need <= IMAGE_BLOCK.max(need));
             let (memory, offset) = match at {
                 Some(b) => {
@@ -131,12 +153,16 @@ impl Exec {
                     (m, 0)
                 }
             };
-            vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, offset) }, "bind image")
+            vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, offset) }, "bind image")?;
+            Ok(vk::DeviceMemory::null())
         })();
-        if let Err(e) = placed {
-            unsafe { self.gpu.device.destroy_image(image, None) };
-            return Err(e);
-        }
+        let mem = match placed {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.gpu.device.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
         self.images.bytes += req.size;
         let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         // Into GENERAL before any use (the barrier recorded in the next work).
@@ -151,7 +177,26 @@ impl Exec {
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
         self.need_full();
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem })
+    }
+
+    /// An image and views of it no longer used: destroyed (its own memory freed) once the GPU has
+    /// passed the work recorded so far (`flush`, `reclaim`).
+    pub fn retire_image(&mut self, img: NImage, views: Vec<vk::ImageView>) {
+        self.images.bytes = self.images.bytes.saturating_sub(img.bytes);
+        self.images.retired += 1;
+        self.images.retired_bytes += img.bytes;
+        self.retire_pending.push((img, views));
+    }
+
+    /// Destroys an image now (the GPU done with it), its own memory freed.
+    pub fn destroy_image_now(&self, img: &NImage) {
+        unsafe {
+            self.gpu.device.destroy_image(img.image, None);
+            if img.mem != vk::DeviceMemory::null() {
+                self.gpu.device.free_memory(img.mem, None);
+            }
+        }
     }
 
     /// A view of `img` (`storage`: a storage view, else sampled).

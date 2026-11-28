@@ -556,6 +556,7 @@ struct TimeRep {
     frame_wait: Duration,
     full_barriers: u64,
     light_barriers: u64,
+    draw_parts: [Duration; 4],
 }
 
 /// The flips among `ops`.
@@ -600,6 +601,30 @@ fn present_wait() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PRESENT_WAIT").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_EXEC_FLIPLOG=<flip>` (diagnosis): from the title's flip `<flip>` for 40 flips,
+/// both sides of every flip logged: the title's wait for the executor and how it ended, the
+/// executor's receipt of flips, each flip it finishes (its busy and idle time since the last)
+/// and its waits for snapshots of 20 ms or more.
+fn fliplog_from() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_FLIPLOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Set while the title's flips are in `fliplog_from`'s window.
+static FLIPLOG_ON: AtomicBool = AtomicBool::new(false);
+
+/// `DS_NATIVE_EXEC_TRACE_READ=1` and `DS_NATIVE_EXEC_STENCIL_PROBE=1`, read once (they were
+/// looked up in the environment at every dispatch and draw).
+fn trace_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1"))
+}
+
+fn stencil_probe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1"))
+}
+
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
 fn avail_mib() -> Option<(u64, u64)> {
@@ -620,6 +645,39 @@ fn give_up_after() -> Duration {
 }
 
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Every frame drawn: the executor's image memory and its mirror's bound pages in bytes, set at
+/// its flips for the memory thread's report.
+static EXEC_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static EXEC_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// This process's committed (private) and resident memory in MiB.
+fn process_mib() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+    if ok == 0 {
+        (0, 0)
+    } else {
+        ((c.PrivateUsage >> 20) as u64, (c.WorkingSetSize >> 20) as u64)
+    }
+}
+
+/// Every frame drawn, every 10 s and when it sits out: the machine's memory, this process's,
+/// video memory, and the executor's own parts (images, mirror, snapshots held, queued uploads).
+fn memory_line(phys: u64, commit: u64) -> String {
+    let (private, resident) = process_mib();
+    let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
+    let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
+    format!(
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB, its mirror's pages {} MiB, snapshots held {} MiB, queued uploads {} MiB",
+        EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
+        EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
+        snaps >> 20,
+        QUEUED_BYTES.load(Ordering::Relaxed) >> 20
+    )
+}
 
 fn in_span(a: u64, n: u64) -> bool {
     a >= SPAN_BASE && a.saturating_add(n.max(1)) <= SPAN_END
@@ -2957,12 +3015,31 @@ impl Front {
             }
         }
         if self.active() {
+            if fliplog_from() > 0 {
+                FLIPLOG_ON.store(self.flips >= fliplog_from() && self.flips < fliplog_from() + 40, Ordering::Relaxed);
+            }
             if continuous() {
                 let t0 = Instant::now();
+                let done0 = EXEC_FLIPS_DONE.load(Ordering::Relaxed);
                 let mut waited = false;
                 while self.flips_sent > EXEC_FLIPS_DONE.load(Ordering::Relaxed) + lag_flips() && t0.elapsed() < LAG_WAIT_MAX && !EXEC_STOP.load(Ordering::Relaxed) && !EXEC_STARVED.load(Ordering::Relaxed) && !EXEC_PAUSED.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_micros(200));
                     waited = true;
+                }
+                if FLIPLOG_ON.load(Ordering::Relaxed) {
+                    let done = EXEC_FLIPS_DONE.load(Ordering::Relaxed);
+                    let why = if !waited {
+                        "no wait"
+                    } else if self.flips_sent <= done + lag_flips() {
+                        "caught up"
+                    } else if EXEC_STARVED.load(Ordering::Relaxed) {
+                        "the executor starved"
+                    } else if EXEC_PAUSED.load(Ordering::Relaxed) {
+                        "the executor paused"
+                    } else {
+                        "the limit"
+                    };
+                    crate::info!("native flip-log: title flip {}: {} sent, {} done ({} before), waited {:.1} ms, ended by {why}; this submission's ops so far {} ({} flips among them)", self.flips, self.flips_sent, done, done0, t0.elapsed().as_secs_f64() * 1e3, self.ops.len(), flips_of(self.ops.iter()));
                 }
                 if waited {
                     self.stats.lag_waits += 1;
@@ -3308,6 +3385,13 @@ struct XStats {
     t_frame_wait: Duration,
     long_ops: u64,
     slow_pipes: u64,
+    /// Every frame drawn: the draws' time by part (the pipeline's key and lookup, the programs'
+    /// records placed and their images made ready, the targets' views, the recording), and when
+    /// the last long op past the first 40 was logged (one every 5 s after them).
+    draw_parts: [Duration; 4],
+    last_long_log: Option<Instant>,
+    /// `DS_NATIVE_EXEC_FLIPLOG`: busy, idle and snapshot-wait time at the last flip logged.
+    fliplog_last: (Duration, Duration, Duration),
     fill_predicted: u64,
     clear_predicted: u64,
     probes_checked: u64,
@@ -3413,7 +3497,11 @@ impl Run {
                 }
             }
         }
-        self.flips_in += s.ops.iter().filter(|o| matches!(o, Op::Flip(..))).count() as u64;
+        let nf = s.ops.iter().filter(|o| matches!(o, Op::Flip(..))).count() as u64;
+        self.flips_in += nf;
+        if nf > 0 && FLIPLOG_ON.load(Ordering::Relaxed) {
+            crate::info!("native flip-log: executor received a submission of queue {:#x} with {nf} flips ({} ops; {} flips received in all, {} done)", s.queue, s.ops.len(), self.flips_in, self.flips);
+        }
         // (Heap indices registered as they arrive: another queue's dispatch may name them before
         // this queue runs, and a sync drops what was not run.)
         let mut ops = Vec::with_capacity(s.ops.len());
@@ -3741,6 +3829,10 @@ impl Run {
                 if took {
                     self.stats.snaps_by_executor += 1;
                 }
+                if FLIPLOG_ON.load(Ordering::Relaxed) && t0.elapsed() >= Duration::from_millis(20) {
+                    let what = SNAPS.lock().get(&k).map(|s| format!("label {:#x} func {} reference {:#x} mask {:#x}, at the walk {:x?}, guest now {:x?}, done {}", s.addr, s.func, s.reference, s.mask, s.walk_value, guest_value(s.addr, s.wide), s.done)).unwrap_or_else(|| "gone".into());
+                    crate::info!("native flip-log: executor waited {:.1} ms at a snapshot's mark (flip {}): {what}; copied by the executor {took}", t0.elapsed().as_secs_f64() * 1e3, self.flips);
+                }
                 self.stats.snap_wait += t0.elapsed();
                 if SNAPS.lock().get(&k).is_some_and(|s| !s.done) {
                     self.stats.snap_timeouts += 1;
@@ -3897,7 +3989,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -3906,7 +3998,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -3925,6 +4017,10 @@ impl Run {
                 cur.flush_ns.saturating_sub(p.flush_ns) as f64 / 1e6 / fl,
                 cur.full_barriers.saturating_sub(p.full_barriers) as f64 / fl,
                 cur.light_barriers.saturating_sub(p.light_barriers) as f64 / fl,
+                ms(cur.draw_parts[0], p.draw_parts[0]),
+                ms(cur.draw_parts[1], p.draw_parts[1]),
+                ms(cur.draw_parts[2], p.draw_parts[2]),
+                ms(cur.draw_parts[3], p.draw_parts[3]),
                 cur.upload_bytes.saturating_sub(p.upload_bytes) as f64 / 1048576.0 / fl,
                 cur.snap_bytes.saturating_sub(p.snap_bytes) as f64 / 1048576.0 / fl,
                 self.stats.fill_predicted,
@@ -4117,8 +4213,20 @@ impl Run {
                 // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
                 if continuous() {
                     self.poll_probes();
+                    self.img.now = self.flips;
+                    // (Textures unused for 300 flips given back every 120: every frame drawn the
+                    // executor's images only grew, ~6 GiB at the gate beside main's copies, and
+                    // with the user's programs open the GPU's memory ran out.)
+                    if self.flips % 120 == 0 {
+                        let (n, b) = self.img.evict_unused(&mut self.ex, 300);
+                        if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.flips % 1200 == 0) {
+                            crate::info!("native exec: {n} textures unused for 300 flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
+                        }
+                    }
+                    EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
+                    EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                 }
-                if continuous() && self.flips % 600 == 0 {
+                if continuous() && (self.flips % 600 == 0 || self.last_rep.as_ref().is_some_and(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
                 }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
@@ -4127,6 +4235,13 @@ impl Run {
                     self.img.refresh_changed(&mut self.ex);
                 }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
+                if FLIPLOG_ON.load(Ordering::Relaxed) {
+                    let (b, i, w) = (self.stats.busy, self.stats.idle, self.stats.snap_wait);
+                    let (pb, pi, pw) = self.stats.fliplog_last;
+                    let queued: usize = self.queues.values().map(|q| q.len()).sum();
+                    crate::info!("native flip-log: executor flip {} done: busy {:.1} ms, idle {:.1} ms, snapshot waits {:.1} ms since the last; {queued} ops queued", self.flips, (b - pb).as_secs_f64() * 1e3, (i - pi).as_secs_f64() * 1e3, (w - pw).as_secs_f64() * 1e3);
+                    self.stats.fliplog_last = (b, i, w);
+                }
                 // (`DS_NATIVE_PRESENT=1`: its picture of the flipped buffer to the window.)
                 if super::present::on() {
                     if let Some(a) = buffer {
@@ -4145,7 +4260,11 @@ impl Run {
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)
         if continuous() && tk.elapsed() >= Duration::from_millis(30) {
             self.stats.long_ops += 1;
-            if self.stats.long_ops <= 40 {
+            let due = self.stats.long_ops <= 40 || self.stats.last_long_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if due {
+                if self.stats.long_ops > 40 {
+                    self.stats.last_long_log = Some(Instant::now());
+                }
                 crate::info!(
                     "native exec: a long op at flip {} (queue {q:#x}): {} took {:.1} ms (in it: {} pipelines made, {} images filled, {} mirror binds, {:.1} ms waiting for its GPU, {:.1} ms of it for the frame before last)",
                     self.flips,
@@ -4398,7 +4517,7 @@ impl Run {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1") && super::images::traced(d.prog.hash) && self.stats.read_traces < 64 {
+        if trace_read() && super::images::traced(d.prog.hash) && self.stats.read_traces < 64 {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(&d.src.0, d.src.1, &mut super::shadow::Guest);
             let mut parts: Vec<String> = Vec::new();
@@ -4558,7 +4677,7 @@ impl Run {
         let t0 = Instant::now();
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced pixel program's
         // draw, its depth and stencil state and the executor's stencil now.)
-        if std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1") && d.ps.as_ref().is_some_and(|x| super::images::traced(x.0.hash)) {
+        if trace_read() && d.ps.as_ref().is_some_and(|x| super::images::traced(x.0.hash)) {
             let y = &d.plan.dynamic;
             let mut now = String::from("no depth-stencil target");
             if let Some((s, has_s)) = d.plan.depth.as_ref() {
@@ -4689,6 +4808,7 @@ impl Run {
             self.stats.draws_no_pipe += 1;
             return Ok(());
         }
+        let t_key = Instant::now();
         let mut vrec = d.vs.2;
         self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
         if !d.vs.0.layout.handles.is_empty() {
@@ -4705,6 +4825,7 @@ impl Run {
             }
             None => None,
         };
+        let t_prep = Instant::now();
         let mut colors = [None; 8];
         for (n, c) in p.colors.iter().enumerate() {
             if let Some(s) = c {
@@ -4771,16 +4892,22 @@ impl Run {
                 }
             }
         }
+        let t_tgt = Instant::now();
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
         self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
         // (`DS_NATIVE_EXEC_STENCIL_PROBE=1` with a traced pixel program: its first draw a checked
         // frame clears a 64x64 corner of its stencil inside the rendering, and the stencil is read
         // after it.)
-        let probe = std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1") && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
+        let probe = stencil_probe_on() && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
         self.ex.stencil_probe = probe;
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
         self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
+        let t_rec = Instant::now();
+        self.stats.draw_parts[0] += t_key - t0;
+        self.stats.draw_parts[1] += t_prep - t_key;
+        self.stats.draw_parts[2] += t_tgt - t_prep;
+        self.stats.draw_parts[3] += t_rec - t_tgt;
         self.ex.stencil_probe = false;
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
@@ -5348,15 +5475,20 @@ fn run(rx: Receiver<Msg>) {
     if continuous() {
         let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
             let mut good_since: Option<Instant> = None;
+            let mut ticks = 0u64;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if EXEC_STOP.load(Ordering::Relaxed) {
                     return;
                 }
                 let Some((phys, commit)) = avail_mib() else { continue };
+                ticks += 1;
+                if ticks % 20 == 0 {
+                    crate::info!("native exec: memory: {}", memory_line(phys, commit));
+                }
                 if !EXEC_PAUSED.load(Ordering::Relaxed) {
                     if phys < LOW_MEMORY_MIB || commit < LOW_COMMIT_MIB {
-                        crate::warn!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor sits out frames until there is more");
+                        crate::warn!("native exec: {}: the every-frame executor sits out frames until there is more", memory_line(phys, commit));
                         EXEC_PAUSED.store(true, Ordering::Relaxed);
                         good_since = None;
                     }

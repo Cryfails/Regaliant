@@ -292,20 +292,24 @@ const THROTTLE_AFTER: Duration = Duration::from_secs(120);
 /// PC ran short of memory (Windows compressing memory at 100-200% CPU, the
 /// system's shadow copies dropped "low on virtual memory").
 const MAX_QUEUED_OPS: usize = 50_000;
-/// Every frame drawn: under this much available physical memory (MiB) the
-/// executor drops what it holds and stops for the rest of the run, the title
-/// drawing on alone (an every-frame run took the PC from ~16 GB free to under
-/// 0.5 GB in ~90 s, and an earlier one left the desktop unresponsive).
-const LOW_MEMORY_MIB: u64 = 5120;
+/// Every frame drawn: under this much available physical memory (MiB), or
+/// under `LOW_COMMIT_MIB` of available commit, the executor drops what it
+/// holds and stops for the rest of the run, the title drawing on alone. Its
+/// backlog of ~606,000 ops once grew the committed memory until the desktop
+/// stopped responding; the game alone leaves ~3 GB of a 32 GB PC free at
+/// the gate.
+const LOW_MEMORY_MIB: u64 = 2560;
+const LOW_COMMIT_MIB: u64 = 10240;
 /// Set when the executor stopped for low memory: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
 
-/// The machine's available physical memory in MiB (None if unknown).
-fn avail_phys_mib() -> Option<u64> {
+/// The machine's available physical memory and available commit in MiB
+/// (None if unknown).
+fn avail_mib() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPhys >> 20)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20))
 }
 
 /// How long the title waits for the executor before dropping (`THROTTLE_AFTER`
@@ -4157,8 +4161,8 @@ fn run(rx: Receiver<Msg>) {
             if EXEC_STOP.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(mib) = avail_phys_mib().filter(|&m| m < LOW_MEMORY_MIB) {
-                crate::warn!("native exec: {mib} MiB of memory available: the every-frame executor stops for the rest of the run");
+            if let Some((phys, commit)) = avail_mib().filter(|&(p, c)| p < LOW_MEMORY_MIB || c < LOW_COMMIT_MIB) {
+                crate::warn!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor stops for the rest of the run");
                 EXEC_STOP.store(true, Ordering::Relaxed);
                 return;
             }

@@ -20,7 +20,7 @@ use ::native::exec::{Exec, Groups, Pipe};
 use ::native::pm4::op;
 use ::native::record::{View, Writer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -281,6 +281,21 @@ const THROTTLE_AFTER: Duration = Duration::from_secs(120);
 /// PC ran short of memory (Windows compressing memory at 100-200% CPU, the
 /// system's shadow copies dropped "low on virtual memory").
 const MAX_QUEUED_OPS: usize = 200_000;
+/// Every frame drawn: under this much available physical memory (MiB) the
+/// executor drops what it holds and stops for the rest of the run, the title
+/// drawing on alone (an every-frame run took the PC from ~16 GB free to under
+/// 0.5 GB in ~90 s, and an earlier one left the desktop unresponsive).
+const LOW_MEMORY_MIB: u64 = 8192;
+/// Set when the executor stopped for low memory: the title sends nothing more.
+static EXEC_STOP: AtomicBool = AtomicBool::new(false);
+
+/// The machine's available physical memory in MiB (None if unknown).
+fn avail_phys_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPhys >> 20)
+}
 
 /// How long the title waits for the executor before dropping (`THROTTLE_AFTER`
 /// while every frame is drawn).
@@ -1180,7 +1195,7 @@ impl Front {
         }
         let bytes: u64 = held.iter().map(|s| s.upload_bytes).sum();
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -1231,7 +1246,7 @@ impl Front {
     fn send_sub(&mut self, sub: Sub) {
         // (The executor's queued uploads bounded: the title waits for it.)
         let t0 = Instant::now();
-        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() {
+        while QUEUED_BYTES.load(Ordering::Relaxed) > QUEUED_MAX && t0.elapsed() < give_up_after() && !EXEC_STOP.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(500));
         }
         QUEUED_BYTES.fetch_add(sub.upload_bytes, Ordering::Relaxed);
@@ -1242,6 +1257,10 @@ impl Front {
     }
 
     fn send(&mut self, m: Msg) -> bool {
+        if EXEC_STOP.load(Ordering::Relaxed) {
+            self.dead = true;
+            return false;
+        }
         let t0 = Instant::now();
         let mut m = m;
         loop {
@@ -1249,7 +1268,7 @@ impl Front {
                 Ok(()) => return true,
                 Err(TrySendError::Full(back)) => {
                     // (Behind after a missed reply: dropped at once, the title not slowed.)
-                    if t0.elapsed() > give_up_after() || self.pending.is_some() {
+                    if t0.elapsed() > give_up_after() || self.pending.is_some() || EXEC_STOP.load(Ordering::Relaxed) {
                         self.stats.dropped += 1;
                         if self.stats.dropped == 1 {
                             crate::warn!("native exec: the executor is behind by 4096 submissions: a submission dropped (its results diverge from here)");
@@ -4044,7 +4063,20 @@ fn run(rx: Receiver<Msg>) {
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
     let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default() };
     let mut check: Option<Box<CheckReq>> = None;
+    let mut mem_at = Instant::now();
     loop {
+        if continuous() && mem_at.elapsed() >= Duration::from_secs(1) {
+            mem_at = Instant::now();
+            if let Some(mib) = avail_phys_mib().filter(|&m| m < LOW_MEMORY_MIB) {
+                let queued: usize = r.queues.values().map(|q| q.len()).sum();
+                crate::warn!("native exec: {mib} MiB of memory available: the every-frame executor stops for the rest of the run ({queued} ops queued dropped)");
+                EXEC_STOP.store(true, Ordering::Relaxed);
+                r.queues.clear();
+                r.seqs.clear();
+                r.pending_writes.clear();
+                return;
+            }
+        }
         loop {
             // (Every frame drawn: no more taken while its queues are full; with nothing to
             // run it still takes one message at a time below, a wait's producer among them.)

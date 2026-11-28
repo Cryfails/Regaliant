@@ -1371,7 +1371,9 @@ pub static ASYNC_GFX_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// the 4 frames before, (measuring LOD statistics: left out, its textures
 /// carried), a GPU-resolved pair's draw, a mode that records every draw
 /// (sync, capture, verify, replay)].
-pub static ASYNC_GFX_WAITED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub static ASYNC_GFX_WAITED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// (Index 6: LOD-measuring draws drawn with their non-measuring pipeline while the measuring one
+/// is made, `tune async_gfx_fallback`.)
 
 /// The time first draws spent making stored graphics pipelines themselves this frame
 /// (`tune async_gfx_inline`): (frame, ns); and [pipelines made so, their ns, stored ones left
@@ -1402,6 +1404,23 @@ fn inline_spent(frame: u64, ns: u64) {
 /// Leaves a draw out while its pipeline is made in the background: true when
 /// it is (queued now or before), false when the draw must make or wait for
 /// it itself (its creation failed in the background, or it is made now).
+/// A draw that was to measure LOD statistics and whose pipeline is being made: the pipeline of the
+/// same draw without measuring (the stage prepared plain, its key), when it exists already. None:
+/// the draw is left out as before.
+fn lod_fallback<R: shaders::RegRead + ?Sized>(cp: &R, vs: &Prepared, rect: bool, key: &GfxKey) -> Option<(Prepared, GfxKey, u64, Pipe)> {
+    let p2 = shaders::prepare_ps(cp).ok()?;
+    let mut key2 = *key;
+    key2.ps = p2.tr.key;
+    if key2.ps == key.ps {
+        return None;
+    }
+    key2.rect_gs = rect.then(|| rect_gs_mask(vs.tr.out.param_mask, p2.tr.out.in_mask));
+    let push_mode = super::push_fits(&[vs, &p2]);
+    let hkey = super::push_key(hash_gfx_key(&key2), push_mode);
+    let pipe = gfx_pipe_use(hkey)?;
+    Some((p2, key2, hkey, pipe))
+}
+
 fn async_gfx_submit(key: &GfxKey, hkey: u64, vs: &Prepared, ps: Option<&Prepared>, push_mode: bool) -> bool {
     async_gfx_queue(key, hkey, vs, ps, push_mode, None)
 }
@@ -2787,7 +2806,7 @@ impl Exec {
         // state (`delta_holds`); 2 runs the full path and compares.
         let delta_mode = super::super::tune::buffer_delta();
         let mut sig = std::mem::take(&mut self.delta_sig);
-        let keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
+        let mut keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
         let has_sig = delta_mode != 0 && !batched && gpu_pair.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
         let mut delta = if has_sig { self.delta_check(delta_at, keys, &sig, a.index.is_some()) } else { None };
         if delta.is_some() && self.held {
@@ -3011,7 +3030,7 @@ impl Exec {
                 }
                 // Pipeline.
                 let depth_clamp = clip & (3 << 26) != 0;
-                let key = GfxKey {
+                let mut key = GfxKey {
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
                     rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.as_ref().map_or(0, |p| p.tr.out.in_mask))),
@@ -3029,7 +3048,7 @@ impl Exec {
                 // Consecutive draws mostly share their pipeline state: the key's
                 // hash (also the persistent cache file's name, so its hasher stays)
                 // is computed again only when the key changed on this thread.
-                let hkey = {
+                let mut hkey = {
                     let last = LAST_GFX_KEY.with(|c| c.get()).filter(|(k, _)| *k == key).map(|(_, h)| h);
                     let h = last.unwrap_or_else(|| {
                         let h = hash_gfx_key(&key);
@@ -3043,6 +3062,8 @@ impl Exec {
                 let Pipe { pipeline, layout, set_layout, push } = match cached {
                     Some(x) => x,
                     None => {
+                        // (`tune async_gfx_fallback`: the pipeline of the draw's other LOD mode, below.)
+                        let mut fallback: Option<(Prepared, GfxKey, u64, Pipe)> = None;
                         // A first use. A draw that changes nothing lasting is
                         // left out while its pipeline is made in the
                         // background (`tune async_gfx`): no memory writes, no
@@ -3088,9 +3109,20 @@ impl Exec {
                                             if let Some(p) = &ps {
                                                 super::super::lodstats::carry(&p.resources);
                                             }
-                                            ASYNC_GFX_WAITED[3].fetch_add(1, Ordering::Relaxed);
+                                            // It was drawn in earlier frames without measuring:
+                                            // that pipeline, when it exists, draws it now
+                                            // (`tune async_gfx_fallback`) instead of leaving it
+                                            // out for the 73-676 ms the measuring one takes.
+                                            if super::super::tune::async_gfx_fallback() {
+                                                fallback = lod_fallback(cp, &vs, rect, &key);
+                                            }
+                                            if fallback.is_none() {
+                                                ASYNC_GFX_WAITED[3].fetch_add(1, Ordering::Relaxed);
+                                            }
                                         }
-                                        return Ok(false);
+                                        if fallback.is_none() {
+                                            return Ok(false);
+                                        }
                                     }
                                 }
                                 Some(w) => {
@@ -3103,6 +3135,16 @@ impl Exec {
                                 }
                             }
                         }
+                        if let Some((p2, key2, hkey2, pipe2)) = fallback {
+                            // (Everything after takes the non-measuring stage: its pipeline's
+                            // layout, its keys for a buffer-delta draw to come.)
+                            keys[1] = p2.tr.key;
+                            ps = Some(p2);
+                            key = key2;
+                            hkey = hkey2;
+                            ASYNC_GFX_WAITED[6].fetch_add(1, Ordering::Relaxed);
+                            pipe2
+                        } else {
                         let t = std::time::Instant::now();
                         let created = std::cell::Cell::new(false);
                         let p = gfx_pipe_with(&key, hkey, (&**vs.tr, vs.addr), ps.as_ref().map(|p| (&**p.tr, p.addr)), push_mode, &created)?;
@@ -3121,6 +3163,7 @@ impl Exec {
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         p
+                        }
                     }
                 };
                 super::super::pipeuse::note(hkey);

@@ -98,7 +98,7 @@ const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 7] = [
+static ROWS: [Row; 8] = [
     Row {
         key: "async_compute",
         label: "Async compute",
@@ -146,6 +146,14 @@ static ROWS: [Row; 7] = [
         kind: Kind::Toggle,
         read: read_pkrtz,
         write: write_pkrtz,
+    },
+    Row {
+        key: "async_gfx_fallback",
+        label: "Fallback draw while shaders compile",
+        hint: "Draws with the other mode's shader instead of leaving the object out",
+        kind: Kind::Toggle,
+        read: read_fallback,
+        write: write_fallback,
     },
     Row {
         key: "copy_save",
@@ -263,6 +271,17 @@ fn write_pkrtz(on: bool) {
     crate::info!("menu: tune pkrtz_rtz = {} at flip {} (next start)", on as u8, flip());
 }
 
+fn read_fallback() -> Val {
+    match tune::value("async_gfx_fallback") {
+        None => Val::new(false, "Not in this build"),
+        Some(v) => Val::onoff(v != 0),
+    }
+}
+
+fn write_fallback(on: bool) {
+    set_tune("async_gfx_fallback", on as u64);
+}
+
 fn read_copy() -> Val {
     if ARMED.load(Relaxed) {
         Val::new(false, "Waiting... (Enter cancels)")
@@ -352,6 +371,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "shader_notice" => push(if env_set("DS_SHADER_NOTICE") { Boot::EnvWins("DS_SHADER_NOTICE") } else { Boot::Notice(if on { 2 } else { 0 }) }),
             "startup_preload" if !on => push(if env_set("DS_STARTUP_PRELOAD") { Boot::EnvWins("DS_STARTUP_PRELOAD") } else { Boot::PreloadOff }),
             "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
+            "async_gfx_fallback" => push(if env_set("DS_ASYNC_GFX_FALLBACK") { Boot::EnvWins("DS_ASYNC_GFX_FALLBACK") } else { Boot::Tune("async_gfx_fallback", on as u64) }),
             _ => {}
         }
     }
@@ -1058,6 +1078,7 @@ mod tests {
         assert!(steps(saved("startup_preload", true), &none).is_empty());
         assert_eq!(steps(saved("pkrtz_rtz", false), &none), vec![Boot::Tune("pkrtz_rtz", 0)]);
         assert_eq!(steps(saved("pkrtz_rtz", true), &|e| e == "DS_PKRTZ_RTZ"), vec![Boot::EnvWins("DS_PKRTZ_RTZ")]);
+        assert_eq!(steps(saved("async_gfx_fallback", false), &none), vec![Boot::Tune("async_gfx_fallback", 0)]);
     }
 
     #[test]

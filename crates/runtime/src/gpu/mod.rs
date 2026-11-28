@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 193] = [
+    static ALL: [Tunable; 194] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -226,6 +226,7 @@ pub mod tune {
         Tunable { name: "async_compute_at", env: "DS_ASYNC_COMPUTE_AT", default: 1800, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "pkrtz_rtz", env: "DS_PKRTZ_RTZ", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_gfx_fallback", env: "DS_ASYNC_GFX_FALLBACK", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1480,6 +1481,13 @@ pub mod tune {
     #[inline]
     pub fn pkrtz_rtz_on() -> bool {
         get(192) != 0
+    }
+
+    /// A draw whose pipeline is still compiling (`async_gfx`) uses the pipeline of its other
+    /// measuring mode when that one exists, instead of being left out. Live.
+    #[inline]
+    pub fn async_gfx_fallback() -> bool {
+        get(193) != 0
     }
 
     /// `forward_compute` is not 0.

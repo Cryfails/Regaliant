@@ -7508,7 +7508,7 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// while the batches of the others execute. A queue reuses a slot only after
 /// its batch completed, so more slots let a command processor run further
 /// ahead of the GPU. Slots are created when first used.
-pub const MAX_SLOTS: usize = 8;
+pub const MAX_SLOTS: usize = 16;
 
 /// Largest read-only binding of memory the driver cannot import that is
 /// copied by the CPU (`Exec::snapshot`) instead of bound as zeros.

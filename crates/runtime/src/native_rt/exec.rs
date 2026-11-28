@@ -224,6 +224,67 @@ struct Snap {
     cp: Option<(u32, u64)>,
     label: bool,
     max_range: u64,
+    /// Every frame drawn: the executor's own pages (its work wrote them) the work after it reads
+    /// and that work's frame had not written before (`Front::own_to_snaps`): those of them the
+    /// write watch marks written by the CPU are taken too, and the walk reads them from guest
+    /// memory again from then (`OWN_RETURNED`).
+    own_spans: Vec<(u64, u64)>,
+    own_seen: HashSet<(u64, u64)>,
+}
+
+/// Every frame drawn: own pages a snapshot took for a CPU write, for the walk to read from guest
+/// memory again (drained at each submission, `Front::begin`); the count of them and of the looks
+/// put off for a take of main's under way.
+static OWN_RETURNED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+static SNAP_OWN_PAGES: AtomicU64 = AtomicU64::new(0);
+static SNAP_OWN_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// The pages of `spans` (page intervals) the CPU wrote by the write watch (looked at in windows
+/// of a GiB, a few tries while one of main's takes is under way), copied into `copied` unless
+/// there already; returned to the walk as guest memory's (`OWN_RETURNED`).
+fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>) {
+    let mut sorted = spans.to_vec();
+    sorted.sort_unstable();
+    let mut windows: Vec<(u64, u64)> = Vec::new();
+    for &(a, b) in &sorted {
+        match windows.last_mut() {
+            Some(w) if a >> 18 == w.0 >> 18 => w.1 = w.1.max(b),
+            _ => windows.push((a, b)),
+        }
+    }
+    let inside = |p: u64| -> bool {
+        let i = sorted.partition_point(|&(a, _)| a <= p);
+        i > 0 && sorted[..i].iter().rev().take(64).any(|&(a, b)| a <= p && p < b)
+    };
+    let mut dirty: Vec<u64> = Vec::new();
+    let mut back: Vec<u64> = Vec::new();
+    for (w0, w1) in windows {
+        let mut ok = false;
+        for _ in 0..8 {
+            dirty.clear();
+            if super::ww::peek(w0, w1, &mut dirty) {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        if !ok {
+            SNAP_OWN_MISSED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        for &p in &dirty {
+            if inside(p) && !copied.contains_key(&p) {
+                if let Some(b) = copy_page(p) {
+                    copied.insert(p, b);
+                    back.push(p);
+                }
+            }
+        }
+    }
+    if !back.is_empty() {
+        SNAP_OWN_PAGES.fetch_add(back.len() as u64, Ordering::Relaxed);
+        OWN_RETURNED.lock().extend(back);
+    }
 }
 
 /// Every frame drawn: the largest range a submission's start snapshot takes (the CPU's per-frame
@@ -368,7 +429,8 @@ fn watch() {
 /// in `todo`.
 fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>, poll: bool) {
     let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
-    let mut hashes: Vec<std::sync::Arc<Vec<u64>>> = SNAPS.lock().get(&k).map(|s| s.walk_hash.clone()).unwrap_or_default();
+    let (mut hashes, mut own): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone())).unwrap_or_default();
+    let mut own_done = 0;
     let mut n = 0;
     let mut since = 0usize;
     let (mut same, mut took) = (0u64, 0u64);
@@ -394,11 +456,16 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
             }
         }
         n = spans.len();
+        if own.len() > own_done {
+            own_take(&own[own_done..], &mut copied);
+            own_done = own.len();
+        }
         let mut g = SNAPS.lock();
         let Some(s) = g.get_mut(&k) else { break };
-        if s.spans.len() > n {
+        if s.spans.len() > n || s.own_spans.len() > own_done {
             spans = s.spans.clone();
             hashes = s.walk_hash.clone();
+            own = s.own_spans.clone();
             continue;
         }
         s.copied.extend(copied.drain());
@@ -1604,8 +1671,9 @@ pub struct Front {
     pending_views: (Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
     /// Each queue's latest wait's snapshot in the held frame (`SNAPS`).
     snap_of: HashMap<u32, usize>,
-    /// The submission walked: its index on main's queue (`Snap::cp`).
+    /// The submission walked: its index on main's queue (`Snap::cp`), and its start snapshot.
     sub_index: u64,
+    sub_snap: Option<usize>,
     dead: bool,
     stats: FStats,
 }
@@ -1618,7 +1686,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1953,6 +2021,19 @@ impl Front {
         // (Main's index for this submission: its queue's count when the walk began, the walk
         // coming first in `gpu::submit`.)
         self.sub_index = crate::gpu::queue_counts(queue).map_or(0, |c| c.0) + 1;
+        self.sub_snap = None;
+        // (Own pages a snapshot took for a CPU write: guest memory's from here, unless the
+        // executor's work wrote them again in this frame.)
+        if own_ww() {
+            let back = std::mem::take(&mut *OWN_RETURNED.lock());
+            for p in back {
+                if self.rule.own.contains(p) && !self.rule.own_now.contains(p) {
+                    self.rule.own.remove(p, p + 1);
+                    self.rule.hashes.remove(&p);
+                    self.stats.own_cpu += 1;
+                }
+            }
+        }
         // (Every frame drawn: a snapshot at the submission's start, taken when main's command
         // processor begins it: the CPU writes some of what its work reads after submitting, with
         // no wait before that work: 316 record words patched by them at the gate's load, run
@@ -1964,13 +2045,14 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max() });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new() });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
             }
             drop(g);
             self.snap_of.insert(queue, k);
+            self.sub_snap = Some(k);
             self.ops.push(Op::SnapMark(k));
         }
     }
@@ -1984,6 +2066,45 @@ impl Front {
     /// the frame's reads, the load's geometry broke again, run -194922; once a frame before the
     /// reads: the CPU's later writes in the frame slipped through, screen-wide triangles again in
     /// gameplay, run -195545.)
+    /// Every frame drawn (`own_ww`), a read of pages [first, end): those that are the executor's
+    /// own and its work did not write earlier in the frame, given to the submission's start
+    /// snapshot (and to the wait's snapshot under way, if not taken yet): the snapshot thread
+    /// takes those the CPU wrote when main's command processor begins the submission (`own_take`),
+    /// which is when main reads them; the walk no longer looks at the write watch itself. (Looked
+    /// at by the walk at each read, the gate's gameplay ran ~1-2 flips a second, the title's side
+    /// the limit, and the CPU's writes after the walk were missed: screen-wide triangles in some
+    /// runs and not others, runs -193810, -200056.)
+    fn own_to_snaps(&mut self, first: u64, end: u64) {
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        let mut cur = first;
+        for (g0, g1) in self.rule.own.gaps(first, end) {
+            if g0 > cur {
+                parts.extend(self.rule.own_now.gaps(cur, g0));
+            }
+            cur = g1;
+        }
+        if cur < end {
+            parts.extend(self.rule.own_now.gaps(cur, end));
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let cur_snap = self.snap_of.get(&self.queue).copied();
+        let mut g = SNAPS.lock();
+        for k in [self.sub_snap, cur_snap.filter(|c| Some(*c) != self.sub_snap)].into_iter().flatten() {
+            if let Some(s) = g.get_mut(&k) {
+                if s.done || s.taking {
+                    continue;
+                }
+                for &sp in &parts {
+                    if s.own_seen.insert(sp) {
+                        s.own_spans.push(sp);
+                    }
+                }
+            }
+        }
+    }
+
     fn own_cpu_read(&mut self, first: u64, end: u64) {
         let mut parts: Vec<(u64, u64)> = Vec::new();
         let mut cur = first;
@@ -2164,7 +2285,11 @@ impl Front {
         // per page, a map of them per MiB).
         let mut all_kept = keep_static;
         if own_ww() && !exact && ww_wanted() && super::ww::on() && self.rule.own.overlaps(first, end) {
-            self.own_cpu_read(first, end);
+            if sub_snaps() && self.sub_snap.is_some() {
+                self.own_to_snaps(first, end);
+            } else {
+                self.own_cpu_read(first, end);
+            }
         }
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (o0, o1) in self.rule.own.gaps(first, end) {
@@ -3262,7 +3387,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new() });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -4439,6 +4564,9 @@ impl Run {
             );
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
+            }
+            if own_ww() {
+                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} looks put off)", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed));
             }
         }
         self.last_rep = Some(cur);

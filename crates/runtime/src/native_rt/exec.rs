@@ -2509,6 +2509,8 @@ struct XStats {
     args_unlike: u64,
     /// Indirect draws left out for past 2^28 vertices in the executor's memory.
     huge_draws: u64,
+    /// Holds whose stuck queues were described (`check`).
+    stuck_reports: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -3638,6 +3640,32 @@ impl Run {
         let mut dropped = 0u64;
         let mut dropped_pages: Vec<u64> = Vec::new();
         if !drained {
+            // (What each queue left stood at: the wait it could not pass, its label as the
+            // executor and guest memory hold it, who writes it; with every frame drawn, the
+            // syncs dropped ~80,000-110,000 ops a time while a save loaded.)
+            let mut stuck: Vec<String> = Vec::new();
+            for (q, ops) in self.queues.iter().filter(|(_, v)| !v.is_empty()).take(8) {
+                let front = match ops.front() {
+                    Some(Op::Wait { addr, wide, func, reference, mask, epoch, walk }) => format!(
+                        "a wait on {addr:#x} func {func} ref {reference:#x} mask {mask:#x} (epoch {epoch}, the executor at flip {}): own {:x?}{}, walk {:x?}, guest now {:x?}, {}, its writers {:x?}, queued writes {}",
+                        self.flips_in,
+                        self.wait_value(*addr, *wide),
+                        if self.is_fresh(*addr, *wide) { " (since the sync)" } else { "" },
+                        walk,
+                        guest_value(*addr, *wide),
+                        if self.cross(*q, *addr, *wide) { "another queue's label" } else { "no other queue's" },
+                        self.writers.get(addr),
+                        self.pending_writes.get(addr).map_or(0, |s| s.len())
+                    ),
+                    Some(_) => "not a wait".to_string(),
+                    None => continue,
+                };
+                stuck.push(format!("queue {q:#x}: {} ops, the first {front}", ops.len()));
+            }
+            if !stuck.is_empty() && self.stats.stuck_reports < 24 {
+                self.stats.stuck_reports += 1;
+                crate::info!("native exec: at the hold, queues not run to their end: {}", stuck.join("; "));
+            }
             for v in self.seqs.values_mut() {
                 v.clear();
             }

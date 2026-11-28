@@ -351,7 +351,11 @@ impl Exec {
             DrawArgs::Indirect { args: a, max, stride, index, .. } if max > 0 => Some(self.guard_args(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?),
             _ => None,
         };
-        let cb = self.cb()?;
+        // (The open rendering instance continued unless the records' loads are copied first or
+        // the draw is conditional: copies go outside it, and conditional rendering is begun
+        // outside it and ended after it.)
+        let copies = !self.rec_loads[0].is_empty() || (ps_rec.is_some() && !self.rec_loads[1].is_empty());
+        let cb = self.cb_in(!copies && self.when.is_none())?;
         let copied = self.copy_rec_loads(cb, 0, at_v) | (ps_rec.is_some() && self.copy_rec_loads(cb, 1, at_p));
         self.rec_loads[1].clear();
         if copied {
@@ -381,8 +385,20 @@ impl Exec {
         let push = [(at_v / 4) as u32, (at_p / 4) as u32];
         let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
         let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
+        let mut key = super::PassKey { colors: [vk::ImageView::null(); 8], n: colors.len(), depth: t.depth.map_or(vk::ImageView::null(), |(v, _)| v), stencil: stencil.is_some(), extent: t.extent };
+        for (k, c) in t.colors.iter().enumerate().take(8) {
+            key.colors[k] = c.unwrap_or(vk::ImageView::null());
+        }
+        let reuse = !begun && self.open_pass == Some(key);
+        if !reuse {
+            self.end_pass(cb);
+        }
+        let d = &self.gpu.device;
         unsafe {
-            d.cmd_begin_rendering(cb, &ri);
+            if !reuse {
+                d.cmd_begin_rendering(cb, &ri);
+                self.stats.passes += 1;
+            }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &[p.set, self.gpu.heap_set], &[]);
             d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push_bytes);
@@ -447,7 +463,12 @@ impl Exec {
                     self.stats.indirect += 1;
                 }
             }
-            d.cmd_end_rendering(cb);
+            if begun {
+                d.cmd_end_rendering(cb);
+            }
+        }
+        if !begun {
+            self.open_pass = Some(key);
         }
         self.end_when(cb, begun);
         if self.serial {

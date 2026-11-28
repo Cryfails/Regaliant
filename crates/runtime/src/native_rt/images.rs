@@ -702,10 +702,16 @@ impl Reg {
             return (0, 0);
         }
         let last = |idx: &[Vec<u64>; 2], i: u32, st: bool| idx[st as usize].get(i as usize).copied().unwrap_or(0);
+        // (Never an image the executor draws to or stores to: a sync clears `drawn` and `written`,
+        // and after a drift check's 5.7 s hold a round gave back 45 images, render targets among
+        // them; the next draws rendered through their cached attachment views into freed memory
+        // and the executor's device was lost, run -162812.)
+        let targets: HashSet<ImageKey> = self.att.keys().map(|a| a.0).collect();
+        let stored: HashSet<ImageKey> = self.view_users.iter().filter(|(_, v)| v.iter().any(|u| u.1)).map(|(k, _)| *k).collect();
         let victims: Vec<ImageKey> = self
             .images
             .keys()
-            .filter(|k| !self.written.contains_key(k) && !self.drawn.contains(k) && !self.fed.contains_key(k) && !self.unfilled.contains_key(k))
+            .filter(|k| !targets.contains(k) && !stored.contains(k) && !self.written.contains_key(k) && !self.drawn.contains(k) && !self.fed.contains_key(k) && !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
             .filter(|k| self.view_users.get(k).is_some_and(|v| !v.is_empty() && v.iter().all(|&(i, st, _)| last(&self.idx_flip, i, st) + keep < now)))
             .copied()
             .collect();
@@ -721,6 +727,15 @@ impl Reg {
                 // (Made again at its next use.)
                 self.made.remove(&(i, st as u32));
                 for v in vs {
+                    if gone.insert(v) {
+                        views.push(v);
+                    }
+                }
+            }
+            // (Its attachment views too, should it have any.)
+            let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == k).copied().collect();
+            for a in att {
+                if let Some(v) = self.att.remove(&a) {
                     if gone.insert(v) {
                         views.push(v);
                     }

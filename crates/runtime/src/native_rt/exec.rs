@@ -4248,7 +4248,9 @@ impl Run {
                     // (Flips counted at least 60 a second for the textures' last uses: at a load's
                     // ~1-3 flips a second, 300 flips were minutes.)
                     let start = *self.stats.t_start.get_or_insert_with(Instant::now);
-                    self.stats.vflip = (self.stats.vflip + 1).max(start.elapsed().as_millis() as u64 * 6 / 100);
+                    // (At most 60 a flip: a hold of seconds is not seconds of frames.)
+                    let by_time = start.elapsed().as_millis() as u64 * 6 / 100;
+                    self.stats.vflip = (self.stats.vflip + 1).max(by_time.min(self.stats.vflip + 60));
                     self.img.now = self.stats.vflip;
                     // (Textures unused for 300 flips given back every 120: every frame drawn the
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and

@@ -31,6 +31,16 @@ use std::time::{Duration, Instant};
 pub const RING_BYTES: u64 = 64 << 20;
 /// The staging ring's bytes (uploads and readbacks).
 pub const STAGING_BYTES: u64 = 256 << 20;
+/// A rendering instance's targets (`Exec::open_pass`): draws with equal keys share one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PassKey {
+    colors: [vk::ImageView; 8],
+    n: usize,
+    depth: vk::ImageView,
+    stencil: bool,
+    extent: (u32, u32),
+}
+
 /// A host-visible ring the GPU reads from (the staging ring, the records' ring): each submission
 /// that used it, its (lap, the ring's head after it, timeline value). Bytes the lap before wrote
 /// are written again once the submission that used them is done, not after all the executor's
@@ -113,6 +123,8 @@ pub enum Groups {
 pub struct Stats {
     /// Pictures copied into the shared slots (`share_copy`).
     pub shared_copies: u64,
+    /// Rendering instances begun (`draw`: consecutive draws with the same targets share one).
+    pub passes: u64,
     pub dispatches: u64,
     pub draws: u64,
     pub indirect: u64,
@@ -200,6 +212,10 @@ pub struct Exec {
     /// The next draw clears its stencil attachment's top-left 64x64 texels
     /// to 0x5A inside its rendering instance (diagnosis, set by the caller).
     pub stencil_probe: bool,
+    /// The rendering instance left open after the last draw: the next draw with the same
+    /// targets records into it (`draw`); anything else recorded ends it first (`cb`). A
+    /// begin and end around every draw was ~9,800 rendering instances a frame at the gate.
+    open_pass: Option<PassKey>,
     /// The checkpoints' ring: the program (and whether a draw) of each
     /// marker, and the markers set (`checkpoint`).
     marks: Vec<(u64, bool)>,
@@ -232,7 +248,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -389,7 +405,23 @@ impl Exec {
     /// The command buffer being recorded (begun with a full barrier: the
     /// work of earlier submissions comes first).
     fn cb(&mut self) -> Result<vk::CommandBuffer, String> {
+        self.cb_in(false)
+    }
+
+    /// Ends the rendering instance left open (`open_pass`).
+    fn end_pass(&mut self, cb: vk::CommandBuffer) {
+        if self.open_pass.take().is_some() {
+            unsafe { self.gpu.device.cmd_end_rendering(cb) };
+        }
+    }
+
+    /// `cb`; `keep_pass`: a draw that may continue the open rendering instance (ended all the
+    /// same when a barrier is due: none is recorded inside one).
+    fn cb_in(&mut self, keep_pass: bool) -> Result<vk::CommandBuffer, String> {
         if let Some(cb) = self.cb {
+            if !keep_pass || self.dirty {
+                self.end_pass(cb);
+            }
             if self.dirty {
                 if self.dirty_light && self.light_uploads {
                     self.upload_barrier(cb);
@@ -461,6 +493,9 @@ impl Exec {
     /// Submits the command buffer being recorded (the mirror's claimed pages
     /// bound first).
     pub fn flush(&mut self) -> Result<(), String> {
+        if let Some(cb) = self.cb {
+            self.end_pass(cb);
+        }
         let Some(cb) = self.cb.take() else { return Ok(()) };
         let t0 = Instant::now();
         self.dirty = false;

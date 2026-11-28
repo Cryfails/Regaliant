@@ -40,7 +40,7 @@ pub struct Gpu {
     pub cond: Option<ash::ext::conditional_rendering::Device>,
     /// VK_EXT_device_fault: what the driver says about a lost device.
     pub fault: Option<ash::ext::device_fault::Device>,
-    /// VK_NV_device_diagnostic_checkpoints (`DS_NATIVE_EXEC_CHECKPOINTS=1`):
+    /// VK_NV_device_diagnostic_checkpoints (off with `DS_NATIVE_EXEC_CHECKPOINTS=0`):
     /// a marker after each dispatch and draw, read back when its work does
     /// not end (`Exec::checkpoint_report`).
     pub ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
@@ -347,7 +347,9 @@ impl Gpu {
         if want_fault {
             ext_names.push(ash::ext::device_fault::NAME.as_ptr());
         }
-        let want_ckpt = has_ext(ash::nv::device_diagnostic_checkpoints::NAME) && std::env::var("DS_NATIVE_EXEC_CHECKPOINTS").ok().as_deref() == Some("1");
+        // (On unless `DS_NATIVE_EXEC_CHECKPOINTS=0`: a hang or a lost device then names its
+        // dispatch or draw; the checked frames' holds took as long with them in 4-2.)
+        let want_ckpt = has_ext(ash::nv::device_diagnostic_checkpoints::NAME) && std::env::var("DS_NATIVE_EXEC_CHECKPOINTS").ok().as_deref() != Some("0");
         if want_ckpt {
             ext_names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }

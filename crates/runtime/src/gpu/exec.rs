@@ -3686,7 +3686,10 @@ static GROUP_KEYS: Mutex<Option<std::collections::HashMap<u64, u8>>> = Mutex::ne
 /// queued, so that the worker's release cannot come first.
 fn group_hold(g: u8, key: u64) {
     let g = g as usize;
-    if GROUP_KEYS.lock().get_or_insert_with(Default::default).insert(key, g as u8).is_none() {
+    // (The count and the ready flip change under the keys' lock: a release's `READY_AT` store cannot
+    // land after a new hold's `u64::MAX` and resume the group while that key still compiles.)
+    let mut keys = GROUP_KEYS.lock();
+    if keys.get_or_insert_with(Default::default).insert(key, g as u8).is_none() {
         let now = super::FRAMES.load(Ordering::Relaxed);
         if GROUP_PEND[g].fetch_add(1, Ordering::AcqRel) == 0 {
             // (A pause still in its 2 flips keeps its start.)
@@ -3703,7 +3706,8 @@ fn group_hold(g: u8, key: u64) {
 /// The pipeline `key` is made or failed: its group runs again 2 flips later when it was the last one
 /// (never mid-frame; a failed one makes the next dispatch compile where it is and report).
 fn group_release(key: u64) {
-    let Some(g) = GROUP_KEYS.lock().as_mut().and_then(|m| m.remove(&key)) else { return };
+    let mut keys = GROUP_KEYS.lock();
+    let Some(g) = keys.as_mut().and_then(|m| m.remove(&key)) else { return };
     let g = g as usize;
     if GROUP_PEND[g].fetch_sub(1, Ordering::AcqRel) == 1 {
         let at = super::FRAMES.load(Ordering::Relaxed) + 2;
@@ -3721,7 +3725,8 @@ fn group_key_held(key: u64) -> bool {
 #[inline]
 fn group_paused(code_hash: u64) -> Option<usize> {
     let mask = GROUP_MASK.load(Ordering::Relaxed);
-    if mask == 0 {
+    // (Switched off live: nothing is left out, as before the switch.)
+    if mask == 0 || !super::tune::async_cs_groups() {
         return None;
     }
     let g = super::particles::safe_group(code_hash)? as usize;

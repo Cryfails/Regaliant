@@ -126,6 +126,8 @@ pub struct Reg {
     /// (`evict_unused`).
     pub now: u64,
     idx_flip: [Vec<u64>; 2],
+    /// Images whose refill failed, tried again at the next flip (`refresh_inner`).
+    refill_retry: HashSet<ImageKey>,
     view_users: HashMap<ImageKey, Vec<(u32, bool, Vec<vk::ImageView>)>>,
 }
 
@@ -350,6 +352,12 @@ impl Reg {
     /// of video memory and its frames were damaged.
     /// (`DS_NATIVE_EXEC_KEEP_IMAGES=1`: every image kept and synced, as
     /// before.)
+    /// The working set forgotten: the next `release_unused` keeps nothing (the executor sitting
+    /// out frames for memory gives its images back).
+    pub fn clear_used(&mut self) {
+        self.used.clear();
+    }
+
     pub fn release_unused(&mut self, ex: &mut Exec) -> (u64, u64, u64) {
         let keep: Vec<ImageKey> = self.used.drain().filter(|k| self.images.contains_key(k)).collect();
         let released = self.images.len() as u64;
@@ -1150,7 +1158,16 @@ impl Reg {
     }
 
     fn refresh_inner(&mut self, ex: &mut Exec) {
-        let keys: Vec<ImageKey> = self.seqs.keys().filter(|k| self.images.contains_key(k) && !self.written.contains_key(k) && !self.drawn.contains(k)).copied().collect();
+        // (Only the images at the bases main changed since the last flip, and those whose refill
+        // failed: every image's sequence read under main's lock at each flip was ~120 ms a flip
+        // at the gate's load.)
+        let (bases, all) = crate::gpu::images::take_content_changes();
+        if bases.is_empty() && !all && self.refill_retry.is_empty() {
+            return;
+        }
+        let set: HashSet<u64> = bases.into_iter().collect();
+        let retry = std::mem::take(&mut self.refill_retry);
+        let keys: Vec<ImageKey> = self.seqs.keys().filter(|k| (all || set.contains(&k.base) || retry.contains(*k)) && self.images.contains_key(k) && !self.written.contains_key(k) && !self.drawn.contains(k)).copied().collect();
         if keys.is_empty() {
             return;
         }
@@ -1175,6 +1192,7 @@ impl Reg {
                 }
                 Err(_) => {
                     // (Tried again at the next flip.)
+                    self.refill_retry.insert(*k);
                 }
             }
         }

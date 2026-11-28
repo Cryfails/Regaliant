@@ -195,6 +195,11 @@ struct Snap {
     /// ~14 ms a flip at the main menu.)
     spans: Vec<(u64, u64)>,
     seen: HashSet<(u64, u64)>,
+    /// Each span's pages' hashes as the walk knew the mirror's copies (0: unknown), beside
+    /// `spans`: a page still the same when the label is met is not copied (the walk's upload,
+    /// or the mirror, holds it already). Every frame drawn at the gate the snapshots copied ~310
+    /// MB a flip, most of it unchanged since the walk.
+    walk_hash: Vec<std::sync::Arc<Vec<u64>>>,
     /// When the walk made it (`watch`: a write since then that met the wait, in main's command
     /// processors' history, takes it late), and the label's value then.
     created: Instant,
@@ -314,14 +319,22 @@ fn watch() {
 /// in `todo`.
 fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>, poll: bool) {
     let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
+    let mut hashes: Vec<std::sync::Arc<Vec<u64>>> = SNAPS.lock().get(&k).map(|s| s.walk_hash.clone()).unwrap_or_default();
     let mut n = 0;
     let mut since = 0usize;
+    let (mut same, mut took) = (0u64, 0u64);
     loop {
-        for &(p0, p1) in &spans[n..] {
+        for (si, &(p0, p1)) in spans.iter().enumerate().skip(n) {
+            let hv = hashes.get(si).cloned();
             for p in p0..p1 {
                 if !copied.contains_key(&p) {
-                    if let Some(b) = copy_page(p) {
+                    // (As the walk knew it: not copied.)
+                    let wh = hv.as_ref().and_then(|h| h.get((p - p0) as usize)).copied().unwrap_or(0);
+                    if wh != 0 && readable(p << 12, PAGE) && page_hash(p << 12) == wh {
+                        same += 1;
+                    } else if let Some(b) = copy_page(p) {
                         copied.insert(p, b);
+                        took += 1;
                     }
                 }
                 since += 1;
@@ -336,6 +349,7 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
         let Some(s) = g.get_mut(&k) else { break };
         if s.spans.len() > n {
             spans = s.spans.clone();
+            hashes = s.walk_hash.clone();
             continue;
         }
         s.copied.extend(copied.drain());
@@ -343,7 +357,13 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
         s.done = true;
         break;
     }
+    SNAP_PAGES_SAME.fetch_add(same, Ordering::Relaxed);
+    SNAP_PAGES_COPIED.fetch_add(took, Ordering::Relaxed);
 }
+
+/// Snapshot pages found as the walk knew them (not copied), and those copied.
+static SNAP_PAGES_SAME: AtomicU64 = AtomicU64::new(0);
+static SNAP_PAGES_COPIED: AtomicU64 = AtomicU64::new(0);
 
 /// Pages the watcher copies between two polls of the labels (~1 MiB).
 const POLL_PAGES: usize = 256;
@@ -1450,6 +1470,7 @@ impl Front {
                     continue;
                 }
                 s.spans.push(sp);
+                s.walk_hash.push(std::sync::Arc::new((sp.0..sp.1).map(|p| self.rule.hashes.get(&p).copied().unwrap_or(0)).collect()));
                 if s.done {
                     for p in sp.0..sp.1 {
                         if let Some(b) = copy_page(p) {
@@ -2934,7 +2955,7 @@ impl Front {
                     });
                     let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value: guest_value(addr, wide), spans: Vec::new(), seen: HashSet::new(), copied: HashMap::new(), taking: false, done: false });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value: guest_value(addr, wide), spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -3000,6 +3021,8 @@ impl Front {
             let now = EXEC_PAUSED.load(Ordering::Relaxed);
             if now && !self.paused {
                 self.paused = true;
+                self.snap_of.clear();
+                SNAPS.lock().clear();
                 self.exact = false;
                 self.compare_next = false;
                 self.check_due = None;
@@ -3392,6 +3415,13 @@ struct XStats {
     last_long_log: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: busy, idle and snapshot-wait time at the last flip logged.
     fliplog_last: (Duration, Duration, Duration),
+    /// Every frame drawn: flips counted at least 60 a second from the first (`img.now`), and the
+    /// last eviction's round (`evict_unused`, every 120 of them).
+    t_start: Option<Instant>,
+    vflip: u64,
+    last_evict: u64,
+    /// Sitting out frames for memory: what it holds given back once (images, snapshots).
+    released_for_pause: bool,
     fill_predicted: u64,
     clear_predicted: u64,
     probes_checked: u64,
@@ -3998,7 +4028,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -4009,6 +4039,8 @@ impl Run {
                 cur.snaps_missed.saturating_sub(p.snaps_missed),
                 SNAP_LATE.load(Ordering::Relaxed),
                 self.stats.snaps_by_executor,
+                SNAP_PAGES_COPIED.load(Ordering::Relaxed),
+                SNAP_PAGES_SAME.load(Ordering::Relaxed),
                 self.img.stats.refresh_us as f64 / 1e3,
                 ms(cur.idle, p.idle),
                 ms(cur.blocked, p.blocked),
@@ -4213,13 +4245,18 @@ impl Run {
                 // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
                 if continuous() {
                     self.poll_probes();
-                    self.img.now = self.flips;
+                    // (Flips counted at least 60 a second for the textures' last uses: at a load's
+                    // ~1-3 flips a second, 300 flips were minutes.)
+                    let start = *self.stats.t_start.get_or_insert_with(Instant::now);
+                    self.stats.vflip = (self.stats.vflip + 1).max(start.elapsed().as_millis() as u64 * 6 / 100);
+                    self.img.now = self.stats.vflip;
                     // (Textures unused for 300 flips given back every 120: every frame drawn the
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)
-                    if self.flips % 120 == 0 {
+                    if self.stats.vflip / 120 != self.stats.last_evict {
+                        self.stats.last_evict = self.stats.vflip / 120;
                         let (n, b) = self.img.evict_unused(&mut self.ex, 300);
-                        if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.flips % 1200 == 0) {
+                        if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.last_evict % 10 == 0) {
                             crate::info!("native exec: {n} textures unused for 300 flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
                         }
                     }
@@ -5467,6 +5504,10 @@ fn run(rx: Receiver<Msg>) {
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     ex.light_uploads = std::env::var("DS_NATIVE_EXEC_LIGHT_UPLOADS").ok().as_deref() != Some("0");
+    // (Every frame drawn: main logs the bases whose texels it changes, for the refills.)
+    if continuous() {
+        crate::gpu::images::content_changes_on();
+    }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
     let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
@@ -5514,6 +5555,21 @@ fn run(rx: Receiver<Msg>) {
             r.seqs.clear();
             r.pending_writes.clear();
             return;
+        }
+        if !EXEC_PAUSED.load(Ordering::Relaxed) {
+            r.stats.released_for_pause = false;
+        }
+        if EXEC_PAUSED.load(Ordering::Relaxed) && !r.stats.released_for_pause {
+            // (Sitting out frames for memory: the snapshots held and its images given back, ~0.6
+            // GiB and ~3 GiB at the gate's load: they stayed while it sat out, and the PC ran out
+            // of memory all the same. The rejoin's sync makes the images again.)
+            r.stats.released_for_pause = true;
+            SNAPS.lock().clear();
+            if r.ex.wait_idle().is_ok() {
+                r.img.clear_used();
+                let (_, _, _) = r.img.release_unused(&mut r.ex);
+                crate::info!("native exec: sitting out frames: its snapshots and images given back");
+            }
         }
         if EXEC_PAUSED.load(Ordering::Relaxed) {
             // (Sitting out frames for memory: what it holds dropped once, what comes discarded,

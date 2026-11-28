@@ -1448,8 +1448,11 @@ struct FStats {
     /// look or memory it cannot tell), pages hashed for being written and pages left as unchanged.
     ww_looks: u64,
     ww_fallbacks: u64,
-    /// `own_ww`: own pages read from guest memory again for a CPU write.
+    /// `own_ww`: own pages read from guest memory again for a CPU write, the looks put off for
+    /// a take of main's under way, and the time the looks took.
     own_cpu: u64,
+    own_looks_missed: u64,
+    ns_own_cpu: u64,
     ww_written: u64,
     ww_unchanged: u64,
     /// Diagnosis: queries of the write watch over large hashed ranges, the pages they covered and
@@ -1972,6 +1975,47 @@ impl Front {
         }
     }
 
+    /// `own_ww`, before a read of pages [first, end): those of them that are the executor's own
+    /// (its work wrote them), in one look at the write watch that does not wait for main's takes
+    /// (`ww::peek`), else, one under way, in looks that wait (`ww::dirty`); those the CPU wrote
+    /// and the executor's work did not in this frame are read from guest memory again. (A look
+    /// with waits for each own part of each range read: the gate's gameplay ran ~1 flip a second,
+    /// the executor idle three quarters of it, run -193213. Looked at once a flip: too late for
+    /// the frame's reads, the load's geometry broke again, run -194922; once a frame before the
+    /// reads: the CPU's later writes in the frame slipped through, screen-wide triangles again in
+    /// gameplay, run -195545.)
+    fn own_cpu_read(&mut self, first: u64, end: u64) {
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        let mut cur = first;
+        for (g0, g1) in self.rule.own.gaps(first, end) {
+            if g0 > cur {
+                parts.push((cur, g0));
+            }
+            cur = g1;
+        }
+        if cur < end {
+            parts.push((cur, end));
+        }
+        let (Some(&(lo, _)), Some(&(_, hi))) = (parts.first(), parts.last()) else { return };
+        let t0 = Instant::now();
+        let mut dirty: Vec<u64> = Vec::new();
+        if !super::ww::peek(lo, hi, &mut dirty) {
+            self.stats.own_looks_missed += 1;
+            dirty.clear();
+            for &(a, b) in &parts {
+                let _ = super::ww::dirty(a, b, &mut dirty);
+            }
+        }
+        for &p in &dirty {
+            if self.rule.own.contains(p) && !self.rule.own_now.contains(p) {
+                self.rule.own.remove(p, p + 1);
+                self.rule.hashes.remove(&p);
+                self.stats.own_cpu += 1;
+            }
+        }
+        self.stats.ns_own_cpu += t0.elapsed().as_nanos() as u64;
+    }
+
     /// The submission ends: its ops go to the executor.
     pub fn end(&mut self) {
         if self.dead || self.ops.is_empty() {
@@ -2120,30 +2164,7 @@ impl Front {
         // per page, a map of them per MiB).
         let mut all_kept = keep_static;
         if own_ww() && !exact && ww_wanted() && super::ww::on() && self.rule.own.overlaps(first, end) {
-            let mut parts: Vec<(u64, u64)> = Vec::new();
-            let mut cur = first;
-            for (g0, g1) in self.rule.own.gaps(first, end) {
-                if g0 > cur {
-                    parts.push((cur, g0));
-                }
-                cur = g1;
-            }
-            if cur < end {
-                parts.push((cur, end));
-            }
-            let mut dirty: Vec<u64> = Vec::new();
-            for (o0, o1) in parts {
-                dirty.clear();
-                if super::ww::dirty(o0, o1, &mut dirty) {
-                    for &p in &dirty {
-                        if !self.rule.own_now.contains(p) {
-                            self.rule.own.remove(p, p + 1);
-                            self.rule.hashes.remove(&p);
-                            self.stats.own_cpu += 1;
-                        }
-                    }
-                }
-            }
+            self.own_cpu_read(first, end);
         }
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (o0, o1) in self.rule.own.gaps(first, end) {
@@ -3592,7 +3613,7 @@ impl Front {
                 top.join("; ")
             );
             if own_ww() {
-                crate::info!("native exec: the last {} flips: {} own pages read from guest memory again for a CPU write", check_every(), st.own_cpu);
+                crate::info!("native exec: the last {} flips: {} own pages read from guest memory again for a CPU write ({:.1} ms of looks, {} put off)", check_every(), st.own_cpu, st.ns_own_cpu as f64 / 1e6, st.own_looks_missed);
             }
         }
         if s.held_records > 0 {

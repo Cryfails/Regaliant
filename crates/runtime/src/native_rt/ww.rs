@@ -72,6 +72,46 @@ pub fn host_written(base: u64, len: u64) {
     mark((base >> 12)..((base + len - 1) >> 12) + 1);
 }
 
+/// The pages of [p0, p1) (page numbers) the CPU wrote by the OS's marks and those here, into
+/// `out` (in order, without repeats), nothing taken, in one look that does not wait: false when
+/// one of main's takes is under way (look again later) or the write watch cannot tell.
+pub fn peek(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
+    let Some(bits) = BITS.get() else { return false };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    let (p0, p1) = (p0.max(b), p1.min(e));
+    if p1 <= p0 || IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
+    let e0 = ENDED.load(Ordering::SeqCst);
+    let mut os: Vec<u64> = Vec::new();
+    if crate::mem::written_pages(p0 << 12, p1 << 12, &mut os).is_none() {
+        return false;
+    }
+    let mut v: Vec<u64> = os.iter().map(|a| a >> 12).filter(|&p| p >= p0 && p < p1).collect();
+    let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);
+    for (w, word) in bits.iter().enumerate().take(w1 + 1).skip(w0) {
+        let mut m = word.load(Ordering::SeqCst);
+        let lo = b + 64 * w as u64;
+        if lo < p0 {
+            m &= !0u64 << (p0 - lo);
+        }
+        if lo + 64 > p1 {
+            m &= !0u64 >> (lo + 64 - p1);
+        }
+        while m != 0 {
+            v.push(lo + m.trailing_zeros() as u64);
+            m &= m - 1;
+        }
+    }
+    if IN_FLIGHT.load(Ordering::SeqCst) != 0 || ENDED.load(Ordering::SeqCst) != e0 {
+        return false;
+    }
+    v.sort_unstable();
+    v.dedup();
+    out.extend(v);
+    true
+}
+
 /// Pages [p0, p1) (page numbers) seen as they are now: the marks here for them are dropped (the
 /// executor's own work wrote them; a CPU write after this marks them again).
 pub fn forget(p0: u64, p1: u64) {

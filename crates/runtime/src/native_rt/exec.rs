@@ -254,6 +254,33 @@ static SNAP_OWN_SAME: AtomicU64 = AtomicU64::new(0);
 /// The pages of `spans` (page intervals) the CPU wrote by the write watch (looked at in windows
 /// of a GiB, a few tries while one of main's takes is under way), copied into `copied` unless
 /// there already; returned to the walk as guest memory's (`OWN_RETURNED`).
+/// The engine's frame allocators (TaggedArena, Frame...), a bit an allocator id (`Front` sets it
+/// at its syncs; read by the snapshot thread, `own_take`).
+static FRAME_OWNERS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static FRAME_OWNERS_SET: AtomicBool = AtomicBool::new(false);
+/// Own pages of the frame allocators taken for being unlike their last copy (`own_take`).
+static SNAP_FRAME_PAGES: AtomicU64 = AtomicU64::new(0);
+
+fn note_frame_owners(ids: &[u8]) {
+    let mut w = [0u64; 4];
+    for &i in ids {
+        w[(i >> 6) as usize] |= 1 << (i & 63);
+    }
+    for (k, v) in w.iter().enumerate() {
+        FRAME_OWNERS[k].store(*v, Ordering::Relaxed);
+    }
+    FRAME_OWNERS_SET.store(true, Ordering::Release);
+}
+
+fn frame_owned(addr: u64) -> bool {
+    if !FRAME_OWNERS_SET.load(Ordering::Acquire) {
+        let ids: Vec<u8> = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
+        note_frame_owners(&ids);
+    }
+    let o = crate::engine::owner(addr);
+    o != 0 && FRAME_OWNERS[(o >> 6) as usize].load(Ordering::Relaxed) & (1 << (o & 63)) != 0
+}
+
 fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>) {
     let mut sorted = spans.to_vec();
     sorted.sort_unstable();
@@ -300,6 +327,37 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
                 }
             }
         }
+    }
+    // (Own pages of the frame allocators: taken when unlike their last copy, marks or not. The
+    // frame allocators' memory is the CPU's again a few frames after the executor's work wrote
+    // it, and the write watch's marks of the CPU's writes there were lost at times: the loading
+    // screen's UI quads read their vertex and constant data from such pages, 23 of 25 of them
+    // unlike guest memory at a check while the clouds were missing, run -234158.)
+    {
+        let mut last = OWN_LAST.lock();
+        let last = last.get_or_insert_with(HashMap::new);
+        let mut took = 0u64;
+        for &(a, b) in &sorted {
+            if b - a > 1024 || !frame_owned(a << 12) {
+                continue;
+            }
+            for p in a..b {
+                if copied.contains_key(&p) || !readable(p << 12, PAGE) {
+                    continue;
+                }
+                let h = page_hash(p << 12);
+                if last.get(&p) == Some(&h) {
+                    continue;
+                }
+                if let Some(bp) = copy_page(p) {
+                    last.insert(p, h);
+                    copied.insert(p, bp);
+                    back.push(p);
+                    took += 1;
+                }
+            }
+        }
+        SNAP_FRAME_PAGES.fetch_add(took, Ordering::Relaxed);
     }
     if !back.is_empty() {
         SNAP_OWN_PAGES.fetch_add(back.len() as u64, Ordering::Relaxed);
@@ -945,6 +1003,31 @@ fn log_skips() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LOG_SKIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 static SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_EXEC_TRACE_TARGET=<hex base>` (diagnosis, every frame drawn): from the walk's flip
+/// `DS_NATIVE_EXEC_TRACE_TARGET_FROM` on, at most `DS_NATIVE_EXEC_TRACE_TARGET_N` lines (300) of
+/// what touches that surface: its fast clears, the fills reaching its base and the draws into it
+/// (programs, blend, write mask, format).
+fn trace_target() -> (u64, u64, u64) {
+    static V: OnceLock<(u64, u64, u64)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let base = std::env::var("DS_NATIVE_EXEC_TRACE_TARGET").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        let from = std::env::var("DS_NATIVE_EXEC_TRACE_TARGET_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let n = std::env::var("DS_NATIVE_EXEC_TRACE_TARGET_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        (base, from, n)
+    })
+}
+static TRACE_TARGET_LINES: AtomicU64 = AtomicU64::new(0);
+/// The draws into the traced target since the walk's last flip, by (vs, ps, CB_BLEND, mask),
+/// with their count and the first one's order among them (`trace_target`, summed a flip).
+static TRACE_TARGET_SUM: parking_lot::Mutex<Vec<(u64, u64, u32, u8, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
+static TRACE_TARGET_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a trace-target line may be written now (the walk at `flips`).
+fn trace_target_on(flips: u64) -> bool {
+    let (base, from, n) = trace_target();
+    base != 0 && flips >= from && TRACE_TARGET_LINES.fetch_add(1, Ordering::Relaxed) < n
+}
 
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -3156,6 +3239,26 @@ impl Front {
             super::draws::plan(regs, ds, cmd, ps.map(|i| super::draws::mrt_mask(&stages[i].prog.insts)), writes)
         };
         let plan = match plan {
+            Ok(p) if trace_target().0 != 0 && p.colors.iter().any(|c| c.is_some_and(|c| c.key.base == trace_target().0)) => {
+                if self.flips >= trace_target().1 && self.flips < trace_target().1 + 40 {
+                    let t = trace_target().0;
+                    let (vh, ph) = (vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash));
+                    let i = p.colors.iter().position(|c| c.is_some_and(|c| c.key.base == t)).unwrap_or(0);
+                    let (b, m) = (p.desc.blend[i], p.desc.masks[i]);
+                    let seq = TRACE_TARGET_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+                    let mut g = TRACE_TARGET_SUM.lock();
+                    match g.iter_mut().find(|e| e.0 == vh && e.1 == ph && e.2 == b && e.3 == m) {
+                        Some(e) => e.4 += 1,
+                        None => g.push((vh, ph, b, m, 1, seq)),
+                    }
+                }
+                if trace_target_on(self.flips) {
+                    let t = trace_target().0;
+                    let parts: Vec<String> = p.colors.iter().enumerate().filter_map(|(i, c)| c.filter(|c| c.key.base == t).map(|c| format!("MRT{i} {:?} {}x{} mip {} slice {}, CB_BLEND {:#x}, mask {:#x}", c.key.format, c.key.width, c.key.height, c.mip, c.slice, p.desc.blend[i], p.desc.masks[i]))).collect();
+                    crate::info!("native exec: trace target at flip {}: a draw, vs {:016x} ps {:016x}: {}; depth {:?}; extent {:?}", self.flips, vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash), parts.join("; "), p.depth.as_ref().map(|(d, _)| (d.key.base, d.key.format)), p.extent);
+                }
+                p
+            }
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
@@ -3613,6 +3716,9 @@ impl Front {
             }
         }
         for (meta, key, clear, layers) in hits {
+            if key.base == trace_target().0 && trace_target_on(self.flips) {
+                crate::info!("native exec: trace target at flip {}: a fast clear of {:#x} {}x{}x{} {:?} by a write of [{b:#x}, {e:#x}) (metadata {meta:#x}, clear words {:#x} {:#x}, the fill's value {known:?}, layers {layers:#x}, writer {writer:016x})", self.flips, key.base, key.width, key.height, key.layers, key.format, clear[0], clear[1]);
+            }
             self.ops.push(Op::FastClear(Box::new(FastClearOp { key, meta, clear, known, layers, writer })));
             self.stats.fast_clears += 1;
         }
@@ -3621,6 +3727,12 @@ impl Front {
     /// A write or fill of [b, b + n) that reaches an image's base: an op the
     /// executor decides on with its images (`Run::image_fill`).
     fn image_fills(&mut self, b: u64, n: u64, value: Option<u32>, writer: u64) {
+        {
+            let t = trace_target().0;
+            if t != 0 && b <= t && t < b.saturating_add(n) && trace_target_on(self.flips) {
+                crate::info!("native exec: trace target at flip {}: a write or fill of [{b:#x}, +{n:#x}) over its base (value {value:?}, writer {writer:016x})", self.flips);
+            }
+        }
         if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
             self.ops.push(Op::ImageFill { base: b, len: n, value, writer });
         }
@@ -3772,6 +3884,15 @@ impl Front {
     }
 
     pub fn flip(&mut self, buffer: Option<u64>, tag: u64) {
+        if trace_target().0 != 0 {
+            let mut g = TRACE_TARGET_SUM.lock();
+            if !g.is_empty() {
+                let parts: Vec<String> = g.iter().map(|e| format!("#{} vs {:016x} ps {:016x} CB_BLEND {:#x} mask {:#x}: {} draws", e.5, e.0, e.1, e.2, e.3, e.4)).collect();
+                crate::info!("native exec: trace target, the frame ending at flip {}: draws into it by program: {}", self.flips + 1, parts.join("; "));
+                g.clear();
+            }
+            TRACE_TARGET_SEQ.store(0, Ordering::Relaxed);
+        }
         self.flips += 1;
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
         if own_ww() {
@@ -4041,6 +4162,7 @@ impl Front {
                         }
                     }
                     self.frame_ids = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
+                    note_frame_owners(&self.frame_ids);
                 }
             }
             Err(_) => {
@@ -4980,7 +5102,7 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             if own_ww() {
-                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed));
+                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
                 crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);
@@ -6367,6 +6489,7 @@ impl Run {
                     i > 0 && pg < own_iv[i - 1].1
                 };
                 let (mut diff_own, mut first_other) = (0u64, String::new());
+                let mut own_detail: Vec<String> = Vec::new();
                 for &(base, size) in ranges {
                     let (a0, a1) = (base & !(PAGE - 1), (base + size.max(1)).next_multiple_of(PAGE));
                     let mut mine = vec![0u8; (a1 - a0) as usize];
@@ -6387,6 +6510,22 @@ impl Run {
                             diff_dw += d.dwords as u64;
                             if is_own(pa >> 12) {
                                 diff_own += 1;
+                                // (The first three: whether the write watch marks them now, and
+                                // whether the last copy a snapshot took of them is as guest memory
+                                // is now.)
+                                if own_detail.len() < 3 {
+                                    let pg = pa >> 12;
+                                    let mut d = Vec::new();
+                                    let marked = if super::ww::peek(pg, pg + 1, &mut d) { if d.is_empty() { "unmarked" } else { "marked" } } else { "unknown" };
+                                    let last = OWN_LAST.lock().as_ref().and_then(|m| m.get(&pg).copied());
+                                    let now = page_hash(pa);
+                                    let lastw = match last {
+                                        None => "never taken",
+                                        Some(h) if h == now => "last taken as it is now",
+                                        Some(_) => "last taken otherwise",
+                                    };
+                                    own_detail.push(format!("{pa:#x} {marked}, {lastw}, {} dwords", d.len().max(0) + ::native::check::compare(m, g).dwords as usize - d.len()));
+                                }
                             } else if first_other.is_empty() {
                                 let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
                                 if let Some(i) = (0..(PAGE / 4) as usize).find(|&i| rd(m, i) != rd(g, i)) {
@@ -6404,7 +6543,8 @@ impl Run {
                         }
                     }
                 }
-                inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords; {diff_own} of them the executor's own){first}{first_other}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
+                let od = if own_detail.is_empty() { String::new() } else { format!("; own ones: {}", own_detail.join(", ")) };
+                inputs_rep.push(format!("{:08x}: {} ranges, {pages} pages: {diff_pages} differ ({diff_dw} dwords; {diff_own} of them the executor's own){first}{first_other}{od}, {unread_pages} unreadable now, {unr} unreadable at the walk", h >> 32, ranges.len()));
             }
         }
         let cmp_ms = t0.elapsed().as_secs_f64() * 1e3;

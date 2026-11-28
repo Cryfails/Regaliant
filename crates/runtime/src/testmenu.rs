@@ -95,13 +95,13 @@ pub struct Row {
 }
 
 #[cfg(test)]
-const LABEL_MAX: usize = 36;
+const LABEL_MAX: usize = 42;
 #[cfg(test)]
 const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 10] = [
+static ROWS: [Row; 11] = [
     Row {
         key: "async_compute",
         label: "Async compute",
@@ -165,6 +165,14 @@ static ROWS: [Row; 10] = [
         kind: Kind::Toggle,
         read: read_uncapped_hz,
         write: write_uncapped_hz,
+    },
+    Row {
+        key: "async_cs_groups",
+        label: "Background compute shaders (visual passes)",
+        hint: "Lighting, fog and post passes skip frames instead of stalling",
+        kind: Kind::Toggle,
+        read: read_cs_groups,
+        write: write_cs_groups,
     },
     Row {
         key: "lod_stats",
@@ -301,6 +309,17 @@ fn write_fallback(on: bool) {
     set_tune("async_gfx_fallback", on as u64);
 }
 
+fn read_cs_groups() -> Val {
+    match tune::value("async_cs_groups") {
+        None => Val::new(false, "Not in this build"),
+        Some(v) => Val::onoff(v != 0),
+    }
+}
+
+fn write_cs_groups(on: bool) {
+    set_tune("async_cs_groups", on as u64);
+}
+
 fn read_uncapped_hz() -> Val {
     match tune::value("uncapped_hz") {
         None => Val::new(false, "Not in this build"),
@@ -424,6 +443,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "startup_preload" if !on => push(if env_set("DS_STARTUP_PRELOAD") { Boot::EnvWins("DS_STARTUP_PRELOAD") } else { Boot::PreloadOff }),
             "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
             "uncapped_hz" => push(if env_set("DS_UNCAPPED_HZ") { Boot::EnvWins("DS_UNCAPPED_HZ") } else { Boot::Tune("uncapped_hz", if on { 1000 } else { 0 }) }),
+            "async_cs_groups" => push(if env_set("DS_ASYNC_CS_GROUPS") { Boot::EnvWins("DS_ASYNC_CS_GROUPS") } else { Boot::Tune("async_cs_groups", on as u64) }),
             "lod_stats" => push(if env_set("DS_LOD_STATS") { Boot::EnvWins("DS_LOD_STATS") } else { Boot::Tune("lod_stats", if on { 1 } else { 3 }) }),
             "async_gfx_fallback" => push(if env_set("DS_ASYNC_GFX_FALLBACK") { Boot::EnvWins("DS_ASYNC_GFX_FALLBACK") } else { Boot::Tune("async_gfx_fallback", on as u64) }),
             _ => {}

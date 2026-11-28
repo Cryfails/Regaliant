@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 195] = [
+    static ALL: [Tunable; 196] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -228,6 +228,7 @@ pub mod tune {
         Tunable { name: "pkrtz_rtz", env: "DS_PKRTZ_RTZ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_gfx_fallback", env: "DS_ASYNC_GFX_FALLBACK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "uncapped_hz", env: "DS_UNCAPPED_HZ", default: 1000, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_cs_groups", env: "DS_ASYNC_CS_GROUPS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1505,6 +1506,17 @@ pub mod tune {
     #[inline]
     pub fn uncapped_hz() -> u64 {
         get(194)
+    }
+
+    /// A first use of a per-frame visual compute program (lighting, fog, AO and reflections, post,
+    /// exposure, ambient: `particles::SAFE_GROUPS`) compiles its pipeline in the background, and
+    /// every program of its group is left out until 2 frames after the last such compile is made,
+    /// instead of the command processor stopping for it (`exec::GROUP_READY_AT`). Programs that
+    /// persist state, cull, feed indirect arguments or have no known origin still block as before.
+    /// 0: as before. Live.
+    #[inline]
+    pub fn async_cs_groups() -> bool {
+        get(195) != 0
     }
 
     /// `forward_compute` is not 0.

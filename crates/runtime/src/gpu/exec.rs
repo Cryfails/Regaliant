@@ -3655,7 +3655,7 @@ fn cached_compute_pipe(p: &Prepared) -> Option<Pipe> {
 /// async_particles`): jobs (translation, program address, pipeline key),
 /// the keys queued or failed, workers started, and [dispatches left out,
 /// pipelines made, ns of compiles, failures].
-static ASYNC_JOBS: Mutex<std::collections::VecDeque<(std::sync::Arc<super::shaders::Translated>, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+static ASYNC_JOBS: Mutex<std::collections::VecDeque<(std::sync::Arc<super::shaders::Translated>, u64, u64, Option<u8>)>> = Mutex::new(std::collections::VecDeque::new());
 static ASYNC_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static ASYNC_QUEUED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_FAILED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -3663,6 +3663,80 @@ static ASYNC_WORKERS: AtomicU64 = AtomicU64::new(0);
 pub static ASYNC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The error of a dispatch left out while its pipeline compiles.
 pub(super) const ASYNC_PENDING: &str = "a particle program's pipeline compiles in the background (its dispatches are left out until then)";
+
+/// The error of a dispatch of a skip-safe group left out while a program of the group compiles.
+pub(super) const GROUP_PENDING: &str = "a visual compute pass's group waits for a pipeline compiling in the background (`tune async_cs_groups`)";
+const NGROUPS: usize = super::particles::SAFE_GROUPS.len();
+/// Groups with a pause in effect (bit per group; cleared lazily by the first dispatch to find it over):
+/// the only cost of the switch while nothing is pending is this one relaxed load per dispatch.
+static GROUP_MASK: AtomicU64 = AtomicU64::new(0);
+/// Per group: compiles pending, the flip from which it runs again (`u64::MAX` while pending), the flip
+/// its pause began, dispatches left out, the longest pause in flips.
+static GROUP_PEND: [AtomicU64; NGROUPS] = [const { AtomicU64::new(0) }; NGROUPS];
+static GROUP_READY_AT: [AtomicU64; NGROUPS] = [const { AtomicU64::new(0) }; NGROUPS];
+static GROUP_SINCE: [AtomicU64; NGROUPS] = [const { AtomicU64::new(0) }; NGROUPS];
+static GROUP_SKIPS: [AtomicU64; NGROUPS] = [const { AtomicU64::new(0) }; NGROUPS];
+static GROUP_PAUSE_MAX: [AtomicU64; NGROUPS] = [const { AtomicU64::new(0) }; NGROUPS];
+/// Compiles moved to the background for a group.
+static GROUP_BG: AtomicU64 = AtomicU64::new(0);
+/// The pipeline keys pending for a group.
+static GROUP_KEYS: Mutex<Option<std::collections::HashMap<u64, u8>>> = Mutex::new(None);
+
+/// A group's pipeline `key` starts compiling: the group is left out from now. Called before its job is
+/// queued, so that the worker's release cannot come first.
+fn group_hold(g: u8, key: u64) {
+    let g = g as usize;
+    if GROUP_KEYS.lock().get_or_insert_with(Default::default).insert(key, g as u8).is_none() {
+        let now = super::FRAMES.load(Ordering::Relaxed);
+        if GROUP_PEND[g].fetch_add(1, Ordering::AcqRel) == 0 {
+            // (A pause still in its 2 flips keeps its start.)
+            if GROUP_READY_AT[g].load(Ordering::Relaxed) <= now {
+                GROUP_SINCE[g].store(now, Ordering::Relaxed);
+            }
+            GROUP_READY_AT[g].store(u64::MAX, Ordering::Release);
+        }
+        GROUP_MASK.fetch_or(1 << g, Ordering::AcqRel);
+        GROUP_BG.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The pipeline `key` is made or failed: its group runs again 2 flips later when it was the last one
+/// (never mid-frame; a failed one makes the next dispatch compile where it is and report).
+fn group_release(key: u64) {
+    let Some(g) = GROUP_KEYS.lock().as_mut().and_then(|m| m.remove(&key)) else { return };
+    let g = g as usize;
+    if GROUP_PEND[g].fetch_sub(1, Ordering::AcqRel) == 1 {
+        let at = super::FRAMES.load(Ordering::Relaxed) + 2;
+        GROUP_PAUSE_MAX[g].fetch_max(at.saturating_sub(GROUP_SINCE[g].load(Ordering::Relaxed)), Ordering::Relaxed);
+        GROUP_READY_AT[g].store(at, Ordering::Release);
+    }
+}
+
+/// Whether a background compile for a group is pending on this key.
+fn group_key_held(key: u64) -> bool {
+    GROUP_KEYS.lock().as_ref().is_some_and(|m| m.contains_key(&key))
+}
+
+/// The group the program is of while that group is paused (None when nothing is: one relaxed load).
+#[inline]
+fn group_paused(code_hash: u64) -> Option<usize> {
+    let mask = GROUP_MASK.load(Ordering::Relaxed);
+    if mask == 0 {
+        return None;
+    }
+    let g = super::particles::safe_group(code_hash)? as usize;
+    if super::FRAMES.load(Ordering::Relaxed) < GROUP_READY_AT[g].load(Ordering::Acquire) {
+        return Some(g);
+    }
+    if mask & (1 << g) != 0 {
+        GROUP_MASK.fetch_and(!(1 << g), Ordering::AcqRel);
+        // (Raced with a new pause of the group: its bit back.)
+        if GROUP_PEND[g].load(Ordering::Acquire) != 0 {
+            GROUP_MASK.fetch_or(1 << g, Ordering::AcqRel);
+        }
+    }
+    None
+}
 
 /// Whether the background compile of a prepared stage's pipeline is queued
 /// (its dispatches are left out until it is made; each would scan the
@@ -3677,6 +3751,12 @@ fn async_queued(p: &Prepared) -> bool {
 /// it is (the store holds it, or a background compile of it failed and
 /// that reports the error).
 fn compile_in_background(p: &Prepared) -> bool {
+    compile_in_background_g(p, None)
+}
+
+/// As `compile_in_background`; with a group (`tune async_cs_groups`) the group is held until the
+/// compile is made.
+fn compile_in_background_g(p: &Prepared, group: Option<u8>) -> bool {
     let key = push_key(p.tr.key, push_fits(&[p]));
     if ASYNC_FAILED.lock().as_ref().is_some_and(|s| s.contains(&key)) {
         return false;
@@ -3692,7 +3772,10 @@ fn compile_in_background(p: &Prepared) -> bool {
     if compute_pipe_known(p) || !ASYNC_QUEUED.lock().get_or_insert_with(HashSet::new).insert(key) {
         return true;
     }
-    ASYNC_JOBS.lock().push_back((p.found.tr.0.clone(), p.addr, key));
+    if let Some(g) = group {
+        group_hold(g, key);
+    }
+    ASYNC_JOBS.lock().push_back((p.found.tr.0.clone(), p.addr, key, group));
     if compile_trace() {
         let from = super::particles::origin(p.code_hash).map(|d| format!(" (from {d})")).unwrap_or_default();
         crate::info!("background compile: cs {:#x} key {key:#x} queued{from}", p.addr);
@@ -3718,7 +3801,7 @@ fn async_worker(name: String) {
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
     }
     loop {
-        let (tr, addr, key) = {
+        let (tr, addr, key, _group) = {
             let mut g = ASYNC_JOBS.lock();
             loop {
                 if let Some(j) = g.pop_front() {
@@ -3749,13 +3832,18 @@ fn async_worker(name: String) {
         if let Some(s) = ASYNC_QUEUED.lock().as_mut() {
             s.remove(&key);
         }
+        group_release(key);
     }
 }
 
 /// Status line: particle programs and their background compiles.
 pub fn async_line() -> String {
     let v: Vec<u64> = ASYNC_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    format!(
+    let groups: Vec<String> = (0..NGROUPS)
+        .map(|g| format!("{} {} left out/{} flips max", super::particles::SAFE_GROUPS[g].0, GROUP_SKIPS[g].load(Ordering::Relaxed), GROUP_PAUSE_MAX[g].load(Ordering::Relaxed)))
+        .collect();
+    let groups = format!("    visual compute groups (`async_cs_groups`): {} compiles moved to the background; {}\n", GROUP_BG.load(Ordering::Relaxed), groups.join(", "));
+    groups + &format!(
         "    particle programs (`async_particles`): {} known from the game files; {} dispatches left out while their pipeline compiled, {} pipelines made in the background ({:.1} s), {} failed; {} queued now\n",
         super::particles::known(),
         v[0],
@@ -22414,7 +22502,15 @@ impl Exec {
             }
         }
         lap.mark(3);
+        // A group of visual passes paused for a pipeline compiling in the background (`tune
+        // async_cs_groups`): its ready members are left out too, else they would run on a skipped
+        // member's stale output. (A member with no pipeline yet goes on to queue its compile.)
+        let paused = group_paused(p.code_hash);
         let Pipe { pipeline, layout, set_layout, push } = match cached_compute_pipe(&p) {
+            Some(_) if paused.is_some() => {
+                GROUP_SKIPS[paused.unwrap_or(0)].fetch_add(1, Ordering::Relaxed);
+                return Err(GROUP_PENDING.into());
+            }
             Some(x) => {
                 if compile_trace() {
                     let key = push_key(p.tr.key, push_fits(&[&p]));
@@ -22440,6 +22536,15 @@ impl Exec {
                 // FINDINGS.md 2026-10-23). The effect shows up that much
                 // later; effects whose state persists break (FINDINGS.md
                 // 2026-10-24).
+                if super::tune::async_cs_groups() {
+                    if let Some(g) = super::particles::safe_group(p.code_hash) {
+                        let key = push_key(p.tr.key, push_fits(&[&p]));
+                        if compile_in_background_g(&p, Some(g)) && group_key_held(key) {
+                            GROUP_SKIPS[g as usize].fetch_add(1, Ordering::Relaxed);
+                            return Err(GROUP_PENDING.into());
+                        }
+                    }
+                }
                 let mode = super::tune::async_particles();
                 if mode != 0 && super::shaders::program_hash(p.addr).is_ok_and(|h| super::particles::in_background(h, mode == 1)) && compile_in_background(&p) {
                     ASYNC_STATS[0].fetch_add(1, Ordering::Relaxed);

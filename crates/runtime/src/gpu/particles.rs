@@ -35,6 +35,33 @@ static HASHES: RwLock<Option<HashSet<u64>>> = RwLock::new(None);
 static ENGINE: RwLock<Option<HashMap<u64, Arc<str>>>> = RwLock::new(None);
 /// Engine programs compiled in the background (`DS_ASYNC_ENGINE`).
 static ENGINE_ASYNC: RwLock<Option<HashSet<u64>>> = RwLock::new(None);
+/// Engine programs of the skip-safe visual groups (`tune async_cs_groups`) by code hash: the index in
+/// `SAFE_GROUPS`.
+static GROUP: RwLock<Option<HashMap<u64, u8>>> = RwLock::new(None);
+
+/// Skip-safe groups: per-frame visual passes whose outputs are rewritten every frame and read only by
+/// visuals, so a whole group left out for a few frames only dims or holds the picture. A name ending
+/// in `*` matches by prefix. Persistent simulation, culling, indirect arguments, GI, copies and UI are
+/// not here (they block at first use), nor is a program with no known origin.
+pub const SAFE_GROUPS: &[(&str, &[&str])] = &[
+    ("lighting", &["runtimelightingcomputeprep", "runtimelightingcompute", "pertiledepthrange", "lightresolve"]),
+    ("fog", &["fogscatterclear", "fogscatter", "fograymarch", "fogmedia", "fogmediacull", "fogapply", "fogaudit"]),
+    ("ao-ssr", &["hbao", "saoblur", "ssractivetiles", "ssrcreaterays", "ssrraymarch", "ssrhelpers"]),
+    ("post", &["bloom", "depthoffield", "motionblur*", "fullscreenblur", "distortion", "depthawareupsample", "postprocessing", "preparereactivemask"]),
+    ("exposure", &["exposuredownsample", "exposurehistogram*", "exposure"]),
+    ("ambient", &["girender_ambient", "iblfullscreen", "ambientshadows", "sunshadowresolve", "spotshadowcombinebaked"]),
+];
+
+/// The skip-safe group of an engine directory.
+fn group_of(dir: &str) -> Option<u8> {
+    let d = dir.to_ascii_lowercase();
+    SAFE_GROUPS.iter().position(|(_, names)| names.iter().any(|n| n.strip_suffix('*').map_or(d == *n, |p| d.starts_with(p)))).map(|i| i as u8)
+}
+
+/// The skip-safe group of the program with this code hash (None: must-run, or of no known origin).
+pub fn safe_group(code_hash: u64) -> Option<u8> {
+    GROUP.read().as_ref().and_then(|m| m.get(&code_hash).copied())
+}
 /// [bundles read, programs hashed, bundles not understood, ms taken,
 /// programs whose last instruction ends before their code size].
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -76,6 +103,7 @@ fn scan_engine(src: &dsconfig::zar::Source) {
     let dirs: Vec<String> = std::env::var("DS_ASYNC_ENGINE").unwrap_or_else(|_| "particle-lightmap-update".into()).split(',').map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect();
     let mut map: HashMap<u64, Arc<str>> = HashMap::new();
     let mut slow = HashSet::new();
+    let mut groups: HashMap<u64, u8> = HashMap::new();
     let (mut files, mut odd) = (0u64, 0u64);
     let mut stack: Vec<(String, Option<Arc<str>>)> = vec![(ENGINE_SHADERS.to_string(), None)];
     while let Some((d, top)) = stack.pop() {
@@ -93,6 +121,9 @@ fn scan_engine(src: &dsconfig::zar::Source) {
                             if dirs.iter().any(|x| **x == *dir) {
                                 slow.insert(prog.hash);
                             }
+                            if let Some(g) = group_of(&dir) {
+                                groups.insert(prog.hash, g);
+                            }
                             map.insert(prog.hash, dir.clone());
                         }
                     }
@@ -102,6 +133,8 @@ fn scan_engine(src: &dsconfig::zar::Source) {
         }
     }
     crate::info!("particles: the engine's shaders: {} programs in {files} files ({odd} not understood) read in {} ms; {} of them compiled in the background ({})", map.len(), t0.elapsed().as_millis(), slow.len(), dirs.join(", "));
+    crate::info!("particles: {} engine programs in skip-safe groups (`async_cs_groups`)", groups.len());
+    *GROUP.write() = Some(groups);
     *ENGINE.write() = Some(map);
     *ENGINE_ASYNC.write() = Some(slow);
 }
@@ -179,4 +212,23 @@ pub fn origin(code_hash: u64) -> Option<Arc<str>> {
 /// Programs known (status lines).
 pub fn known() -> u64 {
     STATS[1].load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn safe_groups_by_directory() {
+        assert_eq!(group_of("runtimelightingcompute"), Some(0));
+        assert_eq!(group_of("FogScatter"), Some(1));
+        assert_eq!(group_of("motionblurtiles"), Some(3));
+        assert_eq!(group_of("exposurehistogramsort"), Some(4));
+        assert_eq!(group_of("exposure"), Some(4));
+        // Must-run and unknown directories never skip.
+        for d in ["follicle-update", "virtualgeometryspawngroup", "depthmips", "temporalaa", "giprobe_update", "particle-sort-x", "particle-lightmap-update", ""] {
+            assert_eq!(group_of(d), None, "{d}");
+        }
+        assert_eq!(safe_group(0xdead_beef), None);
+    }
 }

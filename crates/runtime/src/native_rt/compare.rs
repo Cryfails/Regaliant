@@ -495,6 +495,8 @@ pub static BAD_ONSET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 fn pair_thread(rx: Receiver<Pic>) {
     let mut was_good = true;
+    // (The last 30 pairs' means short of an onset: the baseline the next is judged against.)
+    let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
     let dir = crate::run_dir().map(|d| d.to_path_buf());
     let mut csv = dir.as_ref().and_then(|d| std::fs::File::create(d.join("native-compare.csv")).ok()).map(std::io::BufWriter::new);
     if let Some(f) = csv.as_mut() {
@@ -526,15 +528,29 @@ fn pair_thread(rx: Receiver<Pic>) {
                 continue;
             }
             let d = diff(&a.px, &n.px, a.w, a.h);
-            // (Whole pictures gone wrong, a mean of 8/255 or more after one under 2: a block's
-            // spike at the title took the checks before the load, run -175807.)
-            if d.mean >= 8.0 && was_good {
+            // (Whole pictures gone wrong: a mean of 8/255 or more, and four times the recent
+            // pairs' median and 4 more, after one under 2 or twice that median: a block's spike at
+            // the title took the checks before the load, run -175807; gameplay's pairs stay 3-6/255,
+            // so judged against 2 alone its exposure going wrong never counted, run -202423.)
+            let base = {
+                let mut v: Vec<f64> = recent.iter().copied().collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                v.get(v.len() / 2).copied().unwrap_or(0.0)
+            };
+            let (bad_at, good_under) = (8.0f64.max(4.0 * base + 4.0), 2.0f64.max(2.0 * base));
+            if d.mean >= bad_at && was_good {
                 BAD_ONSET.store(m, std::sync::atomic::Ordering::Relaxed);
             }
-            if d.mean >= 8.0 {
+            if d.mean >= bad_at {
                 was_good = false;
-            } else if d.mean < 2.0 {
+            } else if d.mean < good_under {
                 was_good = true;
+            }
+            if d.mean < bad_at {
+                recent.push_back(d.mean);
+                if recent.len() > 30 {
+                    recent.pop_front();
+                }
             }
             // (Against main's neighbours: the first pairs, and those worst off.)
             let mut best = (0i64, d.mean, d.worst);

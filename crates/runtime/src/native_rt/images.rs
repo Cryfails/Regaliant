@@ -69,6 +69,9 @@ pub struct Reg {
     att: HashMap<(ImageKey, i32, u32, u32), vk::ImageView>,
     made_samplers: Vec<vk::Sampler>,
     dummies: HashMap<(i32, bool, u8), (NImage, vk::ImageView)>,
+    /// The heap indices (and whether storage) a dummy view was put at since
+    /// the last sync (the trace's lines say so).
+    dummy_at: HashSet<(u32, bool)>,
     /// Images the executor's dispatches bound for storage since the last
     /// sync, and the program that last did.
     pub written: HashMap<ImageKey, u64>,
@@ -333,6 +336,7 @@ impl Reg {
                 d.destroy_image_view(v, None);
                 d.destroy_image(n.image, None);
             }
+            self.dummy_at.clear();
             for (_, img) in self.images.drain() {
                 d.destroy_image(img.n.image, None);
             }
@@ -521,6 +525,9 @@ impl Reg {
             _ => (false, false, 1),
         };
         let n = ex.make_image(&ImageDesc { format, width: 1, height: 1, layers, levels: 1, ty3d, cube })?;
+        // (Zero, as main's dummies: an image's memory is the executor's earlier images', and a
+        // dummy read what they left, NaNs among it.)
+        ex.clear_image(&n, None, Some(vk::ClearColorValue { uint32: [0; 4] }), 0, layers)?;
         let v = ex.image_view(&n, vt, format, vk::ComponentMapping::default(), 0, 1, 0, layers, storage)?;
         self.stats.dummies += 1;
         self.dummies.insert((vt.as_raw(), storage, c), (n, v));
@@ -619,6 +626,7 @@ impl Reg {
                     }
                     crate::info!("native exec: view {i} ({}) of {:#x} {}x{}x{} {:?} made a dummy: view type {vt:?} fits {fits}, the image {}", if storage { "storage" } else { "sampled" }, key.base, key.width, key.height, key.layers, key.format, if img_storage { "takes storage" } else { "takes no storage" });
                 }
+                self.dummy_at.insert((i + k, storage));
                 self.dummy(ex, vt, storage, view.class)?
             } else {
                 let img = &self.images[&key];
@@ -803,8 +811,9 @@ impl Reg {
                         None => "not registered".to_string(),
                     };
                     // (The T#'s swizzle, x y z w: 0 zero, 1 one, 4-7 its R G B A.)
-                    let sel = raw.map(|r| Tsharp::decode(&r).dst_sel).map_or(String::new(), |d| format!(", dst_sel {} {} {} {}", d & 7, (d >> 3) & 7, (d >> 6) & 7, (d >> 9) & 7));
-                    v.push(format!("{} {i} at {}: {what}{sel}", if storage { "storage" } else { "sampled" }, h.at));
+                    let sel = raw.map(|r| Tsharp::decode(&r)).map_or(String::new(), |t| format!(", dst_sel {} {} {} {}, type {}", t.dst_sel & 7, (t.dst_sel >> 3) & 7, (t.dst_sel >> 6) & 7, (t.dst_sel >> 9) & 7, t.ty));
+                    let dummy = if self.dummy_at.contains(&(i, storage)) { " (a dummy view)" } else { "" };
+                    v.push(format!("{} {i} at {}: {what}{sel}{dummy}", if storage { "storage" } else { "sampled" }, h.at));
                 }
             }
             crate::info!("native exec: trace {writer:016x}: {}", v.join("; "));
@@ -836,7 +845,29 @@ impl Reg {
             }
             if let Ok(b) = ex.read_level(&img.n, 0, 0, count, len) {
                 let nz = b.iter().filter(|&&x| x != 0).count();
-                v.push(format!("storage {i} {:#x} {}x{} {:?}: {nz} of {} bytes non-zero", rk.base, rk.width, rk.height, rk.format, b.len()));
+                // (Float images: their NaN and infinite values, half or single.)
+                let bad = match rk.format {
+                    vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT => {
+                        let h = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                        let (mut nan, mut inf) = (0u64, 0u64);
+                        for x in h {
+                            if x & 0x7C00 == 0x7C00 {
+                                if x & 0x3FF != 0 { nan += 1 } else { inf += 1 }
+                            }
+                        }
+                        format!(", {nan} NaN and {inf} infinite halves")
+                    }
+                    vk::Format::R32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32G32B32A32_SFLOAT => {
+                        let f = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                        let (mut nan, mut inf) = (0u64, 0u64);
+                        for x in f {
+                            if x.is_nan() { nan += 1 } else if x.is_infinite() { inf += 1 }
+                        }
+                        format!(", {nan} NaN and {inf} infinite floats")
+                    }
+                    _ => String::new(),
+                };
+                v.push(format!("storage {i} {:#x} {}x{} {:?}: {nz} of {} bytes non-zero{bad}", rk.base, rk.width, rk.height, rk.format, b.len()));
             }
         }
         crate::info!("native exec: trace {writer:016x} after it ran: {}", v.join("; "));

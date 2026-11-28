@@ -1008,6 +1008,34 @@ impl Front {
         }
         self.traced_ranges.clear();
         let mut held = std::mem::take(&mut self.held);
+        // (Pages it read that changed after the walk hashed them, not its own: found and copied
+        // before the frame's own uploads are refreshed. Those run after these (each queue's
+        // first submission takes these first), so a page's hash is then that of its refreshed
+        // bytes; found after the refresh, a page it refreshed no longer looked changed and a
+        // queue that read it before its upload's place read the mirror's older copy: 4-2's
+        // output went from ~0.5/255 to ~3/255.)
+        let mut ups: Vec<u64> = Vec::new();
+        for (p0, p1) in self.frame_read.intervals() {
+            for (g0, g1) in self.rule.own.gaps(p0, p1) {
+                for p in g0..g1 {
+                    let a = p << 12;
+                    if readable(a, PAGE) {
+                        let h = page_hash(a);
+                        if self.rule.hashes.get(&p) != Some(&h) {
+                            ups.push(p);
+                            self.rule.set_hash(p, h);
+                        }
+                    }
+                }
+            }
+        }
+        self.frame_read = Pages::default();
+        let late_pages = ups.len() as u64;
+        let saved = std::mem::take(&mut self.ops);
+        let saved_bytes = self.upload_bytes;
+        self.upload(ups);
+        let late: Vec<(u64, Vec<u8>)> = std::mem::replace(&mut self.ops, saved).into_iter().flat_map(|o| if let Op::Upload(v) = o { v } else { Vec::new() }).collect();
+        self.upload_bytes = saved_bytes;
         let (mut recs, mut changed, mut refreshed) = (0u64, 0u64, 0u64);
         let mut buf: Vec<u32> = Vec::new();
         let mut redo = |w: &'static Writer<'static>, src: &(Vec<u32>, u64), rec: &mut Vec<u32>| {
@@ -1052,23 +1080,6 @@ impl Front {
                 }
             }
         }
-        // (Pages it read that changed after the walk hashed them, not its own.)
-        let mut ups: Vec<u64> = Vec::new();
-        for (p0, p1) in self.frame_read.intervals() {
-            for (g0, g1) in self.rule.own.gaps(p0, p1) {
-                for p in g0..g1 {
-                    let a = p << 12;
-                    if readable(a, PAGE) {
-                        let h = page_hash(a);
-                        if self.rule.hashes.get(&p) != Some(&h) {
-                            ups.push(p);
-                            self.rule.set_hash(p, h);
-                        }
-                    }
-                }
-            }
-        }
-        self.frame_read = Pages::default();
         // (The parts of pages the frame's work writes that none of its writes cover, uploaded
         // again before any of its work on a queue of their own the executor steps first (the
         // title's are 0x20 and up and the graphics ring's u32::MAX): their bytes are the same
@@ -1099,12 +1110,6 @@ impl Front {
             self.stats.held_first += first.len() as u64;
             held.insert(0, Sub { queue: 0, ops: vec![Op::Upload(first)], upload_bytes: bytes });
         }
-        let late_pages = ups.len() as u64;
-        let saved = std::mem::take(&mut self.ops);
-        let saved_bytes = self.upload_bytes;
-        self.upload(ups);
-        let late: Vec<(u64, Vec<u8>)> = std::mem::replace(&mut self.ops, saved).into_iter().flat_map(|o| if let Op::Upload(v) = o { v } else { Vec::new() }).collect();
-        self.upload_bytes = saved_bytes;
         // (Each queue's first held submission takes them first.)
         let mut seen: HashSet<u32> = HashSet::new();
         for sub in held.iter_mut() {

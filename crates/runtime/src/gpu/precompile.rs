@@ -994,6 +994,33 @@ pub(crate) struct Cand {
     pub item: Item,
 }
 
+/// Jobs the startup preload skipped because a stage's kept code is not a program (`real_program`).
+static PRELOAD_NO_CODE: AtomicU64 = AtomicU64::new(0);
+
+/// How many jobs the startup preload skipped for a stage without its real code.
+pub(crate) fn preload_no_code() -> u64 {
+    PRELOAD_NO_CODE.load(Ordering::Relaxed)
+}
+
+/// Whether `code` is a program: it decodes, every instruction is known and it ends in s_endpgm.
+fn is_program(code: &[u32]) -> bool {
+    rdna::decode_program(code).is_ok_and(|i| i.last().is_some_and(|l| l.is_endpgm()) && i.iter().all(|x| x.name().is_some()))
+}
+
+/// Whether the kept code of `h` is a program: it decodes, every instruction is known and it ends
+/// in s_endpgm (9 of 6,711 records of the dev store are not: 136 words of padding, zeros or float
+/// data, the span of a stale shader size at a reused address; decoded they warn "unsupported
+/// <unknown>" at every word). Decided once per hash.
+fn real_program(h: u64) -> bool {
+    static MEMO: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+    if let Some(&v) = MEMO.lock().as_ref().and_then(|m| m.get(&h)) {
+        return v;
+    }
+    let ok = code_of(h).is_some_and(|code| is_program(&code));
+    MEMO.lock().get_or_insert_with(HashMap::new).insert(h, ok);
+    ok
+}
+
 /// Every learned job whose programs' code is kept, by rank (no `EARLY_MAX`; the jobs of
 /// `early` are among them and later find their pipelines made).
 pub(crate) fn preload_jobs() -> Vec<PreJob> {
@@ -1020,6 +1047,12 @@ pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
         }),
         Job::Gfx(i) => {
             let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return };
+            // (The gate has no objects: a stage whose kept words are not a program, e.g. the padding
+            // or data a stale shader size covered, would be decoded as one, every word unknown.)
+            if !real_program(r.vs) || (r.ps != 0 && !real_program(r.ps)) {
+                PRELOAD_NO_CODE.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             if let Ok(Some((vs, ps))) = gfx_translations(&r, 0, 0) {
                 let key = super::exec::gfx_hkey(&vs, ps.as_deref(), &r.state);
                 keep('g', key, Item::G(vs, ps, r.state));
@@ -1762,6 +1795,18 @@ mod tests {
         f = [code_record(&a), code_record(&b)[..10].to_vec()].concat();
         let (codes, _, _) = parse_codes(&f);
         assert_eq!(codes.len(), 1);
+    }
+
+    /// The startup preload's test of kept code: a program ends in s_endpgm; padding, zeros and
+    /// float data (the dev store's stale-size records) do not.
+    #[test]
+    fn kept_code_must_be_a_program() {
+        assert!(is_program(&[0xbf81_0000]));
+        assert!(!is_program(&[]));
+        assert!(!is_program(&[0xbf80_0000; 136]));
+        assert!(!is_program(&[0x3f12_6c78, 0x3e9b_6f64, 0x3f43_0903, 0xbebb_03ce, 0x3f64_7d23, 0x3dec_ebbd]));
+        assert!(!is_program(&[0; 136]));
+        assert!(!is_program(&[0xbf80_0000, 0xbf80_0000]));
     }
 
     #[test]

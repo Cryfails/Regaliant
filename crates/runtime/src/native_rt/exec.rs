@@ -209,7 +209,48 @@ struct Snap {
     /// The label set and the copy under way (outside the lock); `done` once it is complete.
     taking: bool,
     done: bool,
+    /// Every frame drawn, a submission's start (`Front::begin`): taken only once main's command
+    /// processor has begun the submission (queue, its index there): the CPU writes some of what
+    /// the work reads after submitting, with no wait before that work. `label`: a wait's (its
+    /// label met). And the largest range it takes.
+    cp: Option<(u32, u64)>,
+    label: bool,
+    max_range: u64,
 }
+
+/// Every frame drawn: the largest range a submission's start snapshot takes (the CPU's per-frame
+/// allocations; whole vertex buffers stay the walk's; `DS_NATIVE_EXEC_SUB_SNAP_MAX_KIB`), and
+/// the switch (`DS_NATIVE_EXEC_SUB_SNAPS=0` off).
+fn sub_snap_range_max() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SUB_SNAP_MAX_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(1 << 20, |k| k << 10))
+}
+
+/// `DS_NATIVE_EXEC_GATE_MET=1` (every frame drawn): waits met at the walk wait for main's start
+/// of their submission too (`Front::effect`).
+fn gate_met() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| continuous() && sub_snaps() && std::env::var("DS_NATIVE_EXEC_GATE_MET").ok().as_deref() == Some("1"))
+}
+
+fn sub_snaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_SUB_SNAPS").ok().as_deref() != Some("0"))
+}
+
+/// Whether snapshot `s`'s submission has been begun by main's command processor (or it has none).
+fn cp_started(s: &Snap) -> bool {
+    s.cp.is_none_or(|(q, i)| crate::gpu::queue_counts(q).is_none_or(|c| c.1 >= i))
+}
+
+/// Whether snapshot `s`'s moment has come: its submission begun by main, and its label met now.
+fn snap_met_now(s: &Snap) -> bool {
+    cp_started(s) && (!s.label || guest_value(s.addr, s.wide).is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask)))
+}
+
+/// Drift checks taken at pictures gone wrong (`DS_NATIVE_EXEC_DRIFT_ON_BAD`; kept apart from the
+/// walk's statistics, which each check's report starts afresh).
+static ONSET_CHECKS: AtomicU64 = AtomicU64::new(0);
 
 static SNAPS: parking_lot::Mutex<BTreeMap<usize, Snap>> = parking_lot::Mutex::new(BTreeMap::new());
 /// Snapshots taken late (`watch`).
@@ -424,6 +465,17 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
     let mut g = SNAPS.lock();
     for (k, s) in g.iter_mut().filter(|(_, s)| !s.done && !s.taking) {
         pending = true;
+        // (A submission's start: not before main's command processor has begun it. Waits' labels
+        // gated so too made the title and the menu glitch for two flips at a time, eight pairs
+        // off by up to 61/255 where none had been, run -183439: their moment stays the label's.)
+        if !cp_started(s) {
+            continue;
+        }
+        if !s.label {
+            s.taking = true;
+            todo.push_back((*k, s.spans.clone()));
+            continue;
+        }
         let cur = guest_value(s.addr, s.wide);
         let now = cur.is_some_and(|v| compare(s.func, v & s.mask, s.reference & s.mask));
         // (An equality wait on a counter the title's CPU counts: below the value at the walk, a
@@ -663,6 +715,15 @@ fn hash_all() -> bool {
 /// Every frame drawn: the walk's change detector is the guest write watch (`ww`) unless
 /// `DS_NATIVE_EXEC_WW=0`: a read range's pages hashed are those written since it last looked and
 /// those never hashed, for spans of `WW_MIN_PAGES` or more (smaller ones hashed whole).
+/// `DS_NATIVE_EXEC_OWN_WW=1` (every frame drawn): the executor's own pages (its work wrote them)
+/// that the CPU wrote since, by the write watch, and not its work in this frame, read from guest
+/// memory again where the walk meets them. Kept as its own until a sync, the zero-fill kernel's
+/// pages (d5c64cacc06f6307) differed from main's where the CPU had written data into them.
+fn own_ww() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_OWN_WW").ok().as_deref() == Some("1"))
+}
+
 fn ww_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_WW").ok().as_deref() != Some("0"))
@@ -1227,6 +1288,9 @@ enum Msg {
 #[derive(Default)]
 struct Rule {
     own: Pages,
+    /// `own_ww`: the pages the executor's work wrote in this frame (their write-watch marks
+    /// dropped then).
+    own_now: Pages,
     /// Pages not owned: the hash of the mirror's copy (0: unreadable).
     hashes: HashMap<u64, u64>,
     /// Pages checked in this submission (intervals: many of its commands
@@ -1369,6 +1433,8 @@ struct FStats {
     /// look or memory it cannot tell), pages hashed for being written and pages left as unchanged.
     ww_looks: u64,
     ww_fallbacks: u64,
+    /// `own_ww`: own pages read from guest memory again for a CPU write.
+    own_cpu: u64,
     ww_written: u64,
     ww_unchanged: u64,
     /// Diagnosis: queries of the write watch over large hashed ranges, the pages they covered and
@@ -1430,8 +1496,6 @@ struct FStats {
     ns_upload_draws: u64,
     /// Of the hook's time: sending submissions to the executor (its waits for room among it).
     ns_send: u64,
-    /// `DS_NATIVE_EXEC_DRIFT_ON_BAD`: drift checks taken at pictures gone wrong.
-    onset_checks: u64,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
     fliplog_at: Option<Instant>,
@@ -1522,6 +1586,8 @@ pub struct Front {
     pending_views: (Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
     /// Each queue's latest wait's snapshot in the held frame (`SNAPS`).
     snap_of: HashMap<u32, usize>,
+    /// The submission walked: its index on main's queue (`Snap::cp`).
+    sub_index: u64,
     dead: bool,
     stats: FStats,
 }
@@ -1534,7 +1600,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), dead: false, stats: FStats::default() }
+        Front { tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -1549,9 +1615,10 @@ impl Front {
     /// Returns true when the snapshot, its label not yet set, took them (every frame drawn): the
     /// walk then need not hash those it reads.
     fn snap_add(&mut self, k: usize, ranges: &[(u64, u64)]) -> bool {
+        let max = SNAPS.lock().get(&k).map_or(u64::MAX, |s| s.max_range);
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for &(a, n) in ranges {
-            if n == 0 || !in_span(a, n) {
+            if n == 0 || n > max || !in_span(a, n) {
                 continue;
             }
             let (p0, p1) = (a >> 12, ((a + n - 1) >> 12) + 1);
@@ -1865,6 +1932,29 @@ impl Front {
         self.ops.clear();
         self.upload_bytes = 0;
         self.rule.checked = Pages::default();
+        // (Main's index for this submission: its queue's count when the walk began, the walk
+        // coming first in `gpu::submit`.)
+        self.sub_index = crate::gpu::queue_counts(queue).map_or(0, |c| c.0) + 1;
+        // (Every frame drawn: a snapshot at the submission's start, taken when main's command
+        // processor begins it: the CPU writes some of what its work reads after submitting, with
+        // no wait before that work: 316 record words patched by them at the gate's load, run
+        // -181500, 43 before.)
+        if continuous() && self.active() && sub_snaps() {
+            WATCHER.get_or_init(|| {
+                std::thread::Builder::new().name("native-snaps".into()).spawn(watch).expect("snapshot watcher");
+            });
+            let index = self.sub_index;
+            let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
+            let mut g = SNAPS.lock();
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max() });
+            while g.len() > SNAPS_MAX {
+                g.pop_first();
+                self.stats.snaps_dropped += 1;
+            }
+            drop(g);
+            self.snap_of.insert(queue, k);
+            self.ops.push(Op::SnapMark(k));
+        }
     }
 
     /// The submission ends: its ops go to the executor.
@@ -1978,6 +2068,10 @@ impl Front {
             self.rule.written.add(first, end);
             self.rule.written_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
             self.rule.log.push((first, end, writer));
+            if own_ww() {
+                self.rule.own_now.add(first, end);
+                super::ww::forget(first, end);
+            }
             for (g0, g1) in self.rule.own.gaps(first, end) {
                 for (h0, h1) in self.rule.checked.gaps(g0, g1) {
                     for p in h0..h1 {
@@ -2010,6 +2104,32 @@ impl Front {
         // engine's other allocators that are hashed already are left as they are (a bit
         // per page, a map of them per MiB).
         let mut all_kept = keep_static;
+        if own_ww() && !exact && ww_wanted() && super::ww::on() && self.rule.own.overlaps(first, end) {
+            let mut parts: Vec<(u64, u64)> = Vec::new();
+            let mut cur = first;
+            for (g0, g1) in self.rule.own.gaps(first, end) {
+                if g0 > cur {
+                    parts.push((cur, g0));
+                }
+                cur = g1;
+            }
+            if cur < end {
+                parts.push((cur, end));
+            }
+            let mut dirty: Vec<u64> = Vec::new();
+            for (o0, o1) in parts {
+                dirty.clear();
+                if super::ww::dirty(o0, o1, &mut dirty) {
+                    for &p in &dirty {
+                        if !self.rule.own_now.contains(p) {
+                            self.rule.own.remove(p, p + 1);
+                            self.rule.hashes.remove(&p);
+                            self.stats.own_cpu += 1;
+                        }
+                    }
+                }
+            }
+        }
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (o0, o1) in self.rule.own.gaps(first, end) {
             spans.extend(self.rule.checked.gaps(o0, o1));
@@ -3098,8 +3218,15 @@ impl Front {
                         std::thread::Builder::new().name("native-snaps".into()).spawn(watch).expect("snapshot watcher");
                     });
                     let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
+                    // (`DS_NATIVE_EXEC_GATE_MET=1`: a wait whose label is set already at the walk
+                    // taken only once main's command processor has begun its submission: else
+                    // the watcher takes it at once, and the work after it reads what the walk
+                    // read. Waits not met at the walk keep their label's moment.)
+                    let walk_value = guest_value(addr, wide);
+                    let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
+                    let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value: guest_value(addr, wide), spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -3156,6 +3283,9 @@ impl Front {
 
     pub fn flip(&mut self, buffer: Option<u64>, tag: u64) {
         self.flips += 1;
+        if own_ww() {
+            self.rule.own_now = Pages::default();
+        }
         if continuous() {
             self.snap_of.clear();
         }
@@ -3281,11 +3411,11 @@ impl Front {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
-        } else if continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && (self.flips + 1) % check_every() > 1 && ((drift() > 1 && self.flips % drift() == 0) || (self.stats.onset_checks < drift_on_bad() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 && {
+        } else if continuous() && self.checks >= 2 && self.pending.is_none() && self.flips >= check_from() && (self.flips + 1) % check_every() > 1 && ((drift() > 1 && self.flips % drift() == 0) || (ONSET_CHECKS.load(Ordering::Relaxed) < drift_on_bad() && super::compare::BAD_ONSET.swap(0, Ordering::Relaxed) != 0 && {
             // (`DS_NATIVE_EXEC_DRIFT_ON_BAD=<n>`: a drift check when the comparison first sees a
             // picture go wrong after right ones: what went wrong since the last hold, a few flips.)
-            self.stats.onset_checks += 1;
-            crate::info!("native exec: the comparison saw a picture go wrong: a drift check at flip {} ({} of {})", self.flips + 1, self.stats.onset_checks, drift_on_bad());
+            let n = ONSET_CHECKS.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::info!("native exec: the comparison saw a picture go wrong: a drift check at flip {} ({n} of {})", self.flips + 1, drift_on_bad());
             true
         })) {
             // (A drift check: the frame ending at the next flip walked exactly and compared with
@@ -3446,6 +3576,9 @@ impl Front {
                 (st.ww_unchanged * PAGE) as f64 / 1048576.0 / fl,
                 top.join("; ")
             );
+            if own_ww() {
+                crate::info!("native exec: the last {} flips: {} own pages read from guest memory again for a CPU write", check_every(), st.own_cpu);
+            }
         }
         if s.held_records > 0 {
             crate::info!("native exec: the checked frame held until its flip: {} records written again, {} of them otherwise than at the walk; {} uploads copied again; {} pages it read changed after the walk (uploaded before its work); {} unwritten parts of pages its work writes uploaded before it; waits' snapshots {} taken, {} never set, {} record words and {} upload bytes from them", s.held_records, s.held_changed, s.held_refreshed, s.held_late_pages, s.held_first, s.snaps_taken, s.snaps_missed, s.snap_words, s.snap_bytes);
@@ -4035,8 +4168,7 @@ impl Run {
                         // (Not begun by the watcher: its label met now or late, or the limit
                         // reached, the executor copies it: what guest memory holds now.)
                         if !sn.taking {
-                            let cur = guest_value(sn.addr, sn.wide);
-                            let met = cur.is_some_and(|v| compare(sn.func, v & sn.mask, sn.reference & sn.mask));
+                            let met = snap_met_now(sn);
                             if met || t0.elapsed() > SNAP_WAIT {
                                 sn.taking = true;
                                 todo.push_back((k, sn.spans.clone()));

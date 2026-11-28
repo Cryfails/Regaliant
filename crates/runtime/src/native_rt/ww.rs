@@ -72,6 +72,23 @@ pub fn host_written(base: u64, len: u64) {
     mark((base >> 12)..((base + len - 1) >> 12) + 1);
 }
 
+/// Pages [p0, p1) (page numbers) seen as they are now: the marks here for them are dropped (the
+/// executor's own work wrote them; a CPU write after this marks them again).
+pub fn forget(p0: u64, p1: u64) {
+    let Some(bits) = BITS.get() else { return };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    let (p0, p1) = (p0.max(b), p1.min(e));
+    let mut p = p0;
+    while p < p1 {
+        let i = (p - b) as usize;
+        let (w, o) = (i / 64, i % 64);
+        let n = (64 - o as u64).min(p1 - p);
+        let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << o };
+        bits[w].fetch_and(!m, Ordering::SeqCst);
+        p += n;
+    }
+}
+
 fn mark(pages: impl Iterator<Item = u64>) {
     let Some(bits) = BITS.get() else { return };
     let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);

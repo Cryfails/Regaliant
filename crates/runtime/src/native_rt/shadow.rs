@@ -256,6 +256,17 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         }
         let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
         let p: &'static Prog = Box::leak(Box::new(Prog { hash, insts, plan, spec, layout }));
+        // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
+        // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
+        // programs not in the game's shader library have no other record.)
+        if super::images::traced(hash) {
+            if let Some(dir) = crate::run_dir() {
+                let _ = std::fs::write(dir.join(format!("prog-{hash:016x}.bin")), unsafe { std::slice::from_raw_parts(addr as *const u8, 4 * end) });
+            }
+            for (i, r) in p.plan.resources.iter().enumerate() {
+                crate::info!("native exec: traced program {hash:016x} at {addr:#x} ({end} words, kind {kind}, {user_sgprs} user SGPRs): resource {i}: {:?}, written {}, read {}, formatted {}, atomic {}, table {:?}, extent {:?}, dwords {:?}", r.kind, r.written, r.read, r.formatted, r.atomic, r.table, r.extent, r.dwords);
+            }
+        }
         let w: &'static Writer<'static> = Box::leak(Box::new(Writer::new(&p.plan, &p.spec, &p.layout)));
         Ok((p, w))
     })();

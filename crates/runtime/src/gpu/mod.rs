@@ -2789,8 +2789,9 @@ struct Queue {
     cv: Condvar,
     /// Submissions completed (diagnostics, backpressure).
     done: AtomicU64,
-    /// Submissions queued so far.
+    /// Submissions queued so far, and those the command processor has begun.
     submitted: AtomicU64,
+    started: AtomicU64,
     /// Signalled when a submission completes.
     done_cv: Condvar,
     /// The command processor is polling a label.
@@ -2800,6 +2801,13 @@ struct Queue {
 }
 
 static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
+
+/// Queue `id`'s submissions queued so far and those its command processor has begun (the native
+/// line's snapshots at a submission's start, `native_rt::exec`).
+/// None for a queue not made yet (none is made here: the snapshots' watcher asks too).
+pub fn queue_counts(id: u32) -> Option<(u64, u64)> {
+    QUEUES.lock().iter().find(|q| q.id == id).map(|q| (q.submitted.load(Ordering::SeqCst), q.started.load(Ordering::SeqCst)))
+}
 
 fn queue(id: u32) -> &'static Queue {
     let mut qs = QUEUES.lock();
@@ -2812,6 +2820,7 @@ fn queue(id: u32) -> &'static Queue {
         cv: Condvar::new(),
         done: AtomicU64::new(0),
         submitted: AtomicU64::new(0),
+        started: AtomicU64::new(0),
         done_cv: Condvar::new(),
         cp_waiting: std::sync::atomic::AtomicBool::new(false),
         tid: std::sync::atomic::AtomicU32::new(0),
@@ -2852,6 +2861,7 @@ fn worker(q: &'static Queue, name: &str) {
             let mut since: Option<std::time::Instant> = None;
             let b = loop {
                 if let Some(b) = g.pop_front() {
+                    q.started.fetch_add(1, Ordering::SeqCst);
                     break b;
                 }
                 idle = idle.or_else(timeline::mark);

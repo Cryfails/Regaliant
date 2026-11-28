@@ -3333,7 +3333,12 @@ impl Run {
                 if total > 1 << 28 {
                     self.stats.huge_draws += 1;
                     if self.stats.huge_draws <= 16 {
-                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1);
+                        // (Beside them, the first record in guest memory now (main's) and in the
+                        // executor's, and the queues whose CP writes target it.)
+                        let mine: Vec<String> = (0..5).map(|k| format!("{:08x}", w(4 * k))).collect();
+                        let guest = if readable(args & !3, 20) { unsafe { std::slice::from_raw_parts((args & !3) as *const u32, 5) }.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ") } else { "unreadable".to_string() };
+                        let cp = self.writers.get(&(args & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));
+                        crate::warn!("native exec: draw vs {:016x} ps {:016x} at flip {}: its indirect records at {args:#x} hold {total} vertices in all in the executor's memory ({draws} records, the largest {} x {} instances; the first [{}], guest memory now [{guest}], CP writers {cp}): left out", d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), self.flips, worst.0, worst.1, mine.join(" "));
                     }
                     return Ok(());
                 }

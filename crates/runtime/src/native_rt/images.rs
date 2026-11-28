@@ -907,17 +907,23 @@ impl Reg {
                 return Ok(());
             }
         }
-        let key = self.image_for(ex, &raw)?;
-        // (Stored to: the executor's own image, never main's texture's memory.)
-        let key = if storage { self.writable(ex, &key)? } else { key };
         // (A texture over a depth surface the executor draws: its depth aspect, as main samples
-        // rendered depth; the image of the T#'s own format would never see those draws.)
+        // rendered depth; the image of the T#'s own format would never see those draws. Found
+        // before that image is made: the shadow atlas's R32 image, 1024x1024x80, took 320 MiB
+        // and a fill from main's cache, and nothing read it.)
         let depth_key = if storage {
             None
         } else {
-            self.at_base.get(&key.base).and_then(|v| v.iter().filter(|k| crate::gpu::images::is_depth(k.format) && k.width == key.width && k.height == key.height).max_by_key(|k| k.layers).copied())
+            Images::key_of(&t).and_then(|tk| self.at_base.get(&tk.base).and_then(|v| v.iter().filter(|k| crate::gpu::images::is_depth(k.format) && k.width == tk.width && k.height == tk.height && self.images.contains_key(k)).max_by_key(|k| k.layers).copied()))
         };
-        let key = depth_key.unwrap_or(key);
+        let key = match depth_key {
+            Some(k) => k,
+            None => {
+                let key = self.image_for(ex, &raw)?;
+                // (Stored to: the executor's own image, never main's texture's memory.)
+                if storage { self.writable(ex, &key)? } else { key }
+            }
+        };
         self.used.insert(key);
         let img_storage = self.images[&key].n.storage;
         let fmt0 = if storage { storage_format(tformat) } else { tformat };

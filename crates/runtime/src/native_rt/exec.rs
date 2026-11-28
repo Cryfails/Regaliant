@@ -706,6 +706,15 @@ const LOW_MEMORY_MIB: u64 = 2048;
 const LOW_COMMIT_MIB: u64 = 6144;
 const RESUME_MEMORY_MIB: u64 = 3072;
 const RESUME_COMMIT_MIB: u64 = 8192;
+/// `DS_NATIVE_EXEC_LOW_MEMORY_MIB=<n>` (diagnosis, a PC with nothing else open): the physical
+/// memory under which the executor sits out frames, `LOW_MEMORY_MIB` else (resuming 1 GiB above
+/// it). The game alone left ~1.2-2 GB of the 32 GB PC free in the gate's gameplay with nothing else
+/// open, and the executor sat out from the flip its drift check was due, run -213837.
+fn low_memory_mib() -> (u64, u64) {
+    static N: OnceLock<u64> = OnceLock::new();
+    let low = *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LOW_MEMORY_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(LOW_MEMORY_MIB));
+    (low, if low == LOW_MEMORY_MIB { RESUME_MEMORY_MIB } else { low + 1024 })
+}
 const RESUME_AFTER: Duration = Duration::from_secs(10);
 /// Set when the executor stopped for good: the title sends nothing more.
 static EXEC_STOP: AtomicBool = AtomicBool::new(false);
@@ -6394,12 +6403,12 @@ fn run(rx: Receiver<Msg>) {
                     }
                 }
                 if !EXEC_PAUSED.load(Ordering::Relaxed) {
-                    if phys < LOW_MEMORY_MIB || commit < LOW_COMMIT_MIB {
+                    if phys < low_memory_mib().0 || commit < LOW_COMMIT_MIB {
                         crate::warn!("native exec: {}: the every-frame executor sits out frames until there is more", memory_line(phys, commit));
                         EXEC_PAUSED.store(true, Ordering::Relaxed);
                         good_since = None;
                     }
-                } else if phys >= RESUME_MEMORY_MIB && commit >= RESUME_COMMIT_MIB {
+                } else if phys >= low_memory_mib().1 && commit >= RESUME_COMMIT_MIB {
                     let since = *good_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= RESUME_AFTER {
                         crate::info!("native exec: {phys} MiB of memory and {commit} MiB of commit available: the every-frame executor rejoins at the next sync");

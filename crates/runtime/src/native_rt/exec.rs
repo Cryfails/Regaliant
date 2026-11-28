@@ -463,8 +463,8 @@ fn check_from() -> u64 {
 /// The span the executor mirrors: main's GPU span (0x10_0000_0000 to 0x18_0000_0000) and as
 /// much again above it. Its mirror is sparse (only pages its work touches are bound): in 4-2 a
 /// compute program's buffers lay above main's span and its work was left out.
-const SPAN_BASE: u64 = 0x10_0000_0000;
-const SPAN_END: u64 = 0x20_0000_0000;
+pub(super) const SPAN_BASE: u64 = 0x10_0000_0000;
+pub(super) const SPAN_END: u64 = 0x20_0000_0000;
 const PAGE: u64 = 4096;
 /// A bound range larger than this is taken at this size by the memory rule
 /// (counted), in the compared frame `EXACT_CAP`.
@@ -1167,7 +1167,10 @@ struct Rule {
     /// origin (bit 63: a root, the left-out work's label; else the tainted
     /// program whose output it is), each tainted program's root, the roots'
     /// labels.
-    origins: Vec<(u64, u64, (bool, u64))>,
+    /// The origin of the taint of each 64 KiB chunk tainted (its first). A list of every taint's
+    /// range, scanned for each tainted command's ranges, took ~575 ms a flip of the title's walk
+    /// in gameplay at the gate (100,000 entries, ~15,000 commands a frame), run -163925.
+    origin_chunks: HashMap<u64, (bool, u64)>,
     origin_bases: HashMap<u64, (bool, u64)>,
     taint_root: HashMap<u64, u32>,
     root_labels: Vec<String>,
@@ -1333,6 +1336,11 @@ struct FStats {
     /// Of `ns`: draws' rule and copies (`ns_take` and `ns_upload` are dispatches').
     ns_take_draws: u64,
     ns_upload_draws: u64,
+    /// Of the hook's time: sending submissions to the executor (its waits for room among it).
+    ns_send: u64,
+    /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
+    fliplog_prev: [u64; 13],
+    fliplog_at: Option<Instant>,
 
     walked_w: u64,
     walked_r: u64,
@@ -1778,7 +1786,9 @@ impl Front {
             self.held.push(sub);
             return;
         }
+        let ts = Instant::now();
         self.send_sub(sub);
+        self.stats.ns_send += ts.elapsed().as_nanos() as u64;
     }
 
     fn send_sub(&mut self, sub: Sub) {
@@ -2352,8 +2362,10 @@ impl Front {
 
     fn taint_range(&mut self, a: u64, b: u64, origin: (bool, u64)) {
         self.rule.tainted.add(a, b);
-        if self.rule.origins.len() < 100_000 {
-            self.rule.origins.push((a, b, origin));
+        if b > a && self.rule.origin_chunks.len() < 1 << 20 {
+            for c in (a >> 4)..=((b - 1) >> 4) {
+                self.rule.origin_chunks.entry(c).or_insert(origin);
+            }
         }
     }
 
@@ -2365,8 +2377,12 @@ impl Front {
     /// The origin of the taint an input of these pages or image bases carries.
     fn origin_of(&self, pages: &[(u64, u64)], bases: &[u64]) -> Option<(bool, u64)> {
         for &(a, b) in pages {
-            if let Some(o) = self.rule.origins.iter().find(|o| o.0 < b && a < o.1) {
-                return Some(o.2);
+            if b > a {
+                for c in (a >> 4)..=((b - 1) >> 4) {
+                    if let Some(o) = self.rule.origin_chunks.get(&c) {
+                        return Some(*o);
+                    }
+                }
             }
         }
         bases.iter().find_map(|b| self.rule.origin_bases.get(b).copied())
@@ -3041,6 +3057,39 @@ impl Front {
             if fliplog_from() > 0 {
                 FLIPLOG_ON.store(self.flips >= fliplog_from() && self.flips < fliplog_from() + 40, Ordering::Relaxed);
             }
+            // (Every frame drawn, every 600 flips: what the walk leaves out, and the taint's roots.)
+            if continuous() && self.flips % 600 == 0 {
+                let sk: Vec<String> = self.stats.skipped.iter().map(|(k, n)| format!("{k} {n}")).collect();
+                crate::info!("native exec: the walk at flip {}: left out so far: {}; tainted programs by their root: {}", self.flips, if sk.is_empty() { "nothing".to_string() } else { sk.join(", ") }, self.taint_report());
+            }
+            // (The title's side of the flip: its walk's time since the last flip, by part.)
+            if FLIPLOG_ON.load(Ordering::Relaxed) {
+                use super::shadow::{SUBMIT_LOCK_NS, SUBMIT_N, SUBMIT_NS};
+                let s = &self.stats;
+                let now = [s.ns, s.ns_ranges, s.ns_take, s.ns_upload, s.ns_snap, s.ns_own, s.ns_fill, s.ns_take_draws, s.ns_upload_draws, s.ns_send, SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_LOCK_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed)];
+                let p = s.fliplog_prev;
+                let d = |i: usize| now[i].saturating_sub(p[i]) as f64 / 1e6;
+                let ago = s.fliplog_at.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                crate::info!(
+                    "native flip-log: title flip {} walked: since the last flip ({ago:.1} ms ago) the walk's hook {:.1} ms over {} submissions (waiting for its lock {:.1}); the front's commands {:.1} (ranges {:.1}, rule {:.1}, copies {:.1}, snapshots {:.1}, own loads {:.1}, fills {:.1}, draws' rule {:.1}, draws' copies {:.1}), sends {:.1}",
+                    self.flips,
+                    d(10),
+                    now[12].saturating_sub(p[12]),
+                    d(11),
+                    d(0),
+                    d(1),
+                    d(2),
+                    d(3),
+                    d(4),
+                    d(5),
+                    d(6),
+                    d(7),
+                    d(8),
+                    d(9)
+                );
+                self.stats.fliplog_prev = now;
+                self.stats.fliplog_at = Some(Instant::now());
+            }
             if continuous() {
                 let t0 = Instant::now();
                 let done0 = EXEC_FLIPS_DONE.load(Ordering::Relaxed);
@@ -3142,7 +3191,7 @@ impl Front {
         let written = self.rule.written.intervals();
         let sync = self.rule.own.intervals();
         let taint_line = if compare { self.taint_report() } else { String::new() };
-        self.rule.origins.clear();
+        self.rule.origin_chunks.clear();
         self.rule.origin_bases.clear();
         self.rule.taint_root.clear();
         let (reply, rx) = sync_channel(1);
@@ -3415,6 +3464,8 @@ struct XStats {
     last_long_log: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: busy, idle and snapshot-wait time at the last flip logged.
     fliplog_last: (Duration, Duration, Duration),
+    /// The ops that failed, by the start of their error (every frame drawn: in the time report).
+    errors_by: BTreeMap<String, u64>,
     /// Every frame drawn: flips counted at least 60 a second from the first (`img.now`), and the
     /// last eviction's round (`evict_unused`, every 120 of them).
     t_start: Option<Instant>,
@@ -4028,7 +4079,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -4062,7 +4113,13 @@ impl Run {
                 self.stats.probes_skipped,
                 self.share_n,
                 self.share_skipped,
-                super::present::consumed()
+                super::present::consumed(),
+                {
+                    let mut v: Vec<(&String, &u64)> = self.stats.errors_by.iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(a.1));
+                    let s: Vec<String> = v.iter().take(4).map(|(k, n)| format!("{n} \"{k}\"")).collect();
+                    if s.is_empty() { "none".to_string() } else { s.join(", ") }
+                }
             );
         }
         self.last_rep = Some(cur);
@@ -4327,6 +4384,9 @@ impl Run {
         }
         if let Err(e) = r {
             self.stats.errors += 1;
+            if self.stats.errors_by.len() < 64 || self.stats.errors_by.contains_key(&e.chars().take(72).collect::<String>()) {
+                *self.stats.errors_by.entry(e.chars().take(72).collect()).or_insert(0) += 1;
+            }
             if e.contains("DEVICE_LOST") {
                 if self.lost.is_none() {
                     self.lost = Some(self.flips);

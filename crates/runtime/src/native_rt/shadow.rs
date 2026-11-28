@@ -136,7 +136,18 @@ impl Registry for IdRegistry {
         Ok(i)
     }
     fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
-        (0x10_0000_0000..0x18_0000_0000).contains(&addr).then(|| (addr, 0x18_0000_0000 - addr))
+        // (The executor's span, `exec::SPAN_BASE`..`SPAN_END`: placing only main's span (up to
+        // 0x18_0000_0000) left out a program whose buffers lay above it at the gate, and its
+        // taint spread to ~280 programs every frame drawn: the scene unlit, run -163209.)
+        use super::exec::{SPAN_BASE, SPAN_END};
+        // (A null buffer, address 0: none of its bytes available, so that its reads are zeros and
+        // its writes go nowhere, as main runs it. Counted unplaced, its program was left out at
+        // the gate (b65ee39a31c6fa92, a buffer of 0x15000 bytes at 0) and the taint spread from
+        // it to ~280 programs every frame drawn: the scene unlit, run -163925.)
+        if addr == 0 {
+            return Some((0, 0));
+        }
+        (SPAN_BASE..SPAN_END).contains(&addr).then(|| (addr, SPAN_END - addr))
     }
     fn zero_page(&self) -> u64 {
         0
@@ -621,9 +632,24 @@ fn flip(st: &mut State) {
     st.frame = Frame::default();
 }
 
+/// The hook's time on the title's thread (its lock's wait among it) and the submissions walked
+/// (`DS_NATIVE_EXEC_FLIPLOG`'s lines).
+pub static SUBMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SUBMIT_LOCK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SUBMIT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `gpu::submit`'s hook: the native front end's walk of one submission.
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
+    let t_in = std::time::Instant::now();
     let mut g = STATE.lock();
+    SUBMIT_LOCK_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    submit_locked(&mut g, queue, buffers);
+    drop(g);
+    SUBMIT_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    SUBMIT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
     let st = g.get_or_insert_with(|| {
         crate::info!("native shadow: on (the native front end walks every submission beside the translated one, executes nothing; status every {} flips)", every());
         State::default()

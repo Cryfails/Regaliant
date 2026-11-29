@@ -3406,7 +3406,7 @@ impl Cp {
     fn end_copy_scope_after_wait(&mut self, a: u64, wide: bool) {
         if !valid(a, if wide { 8 } else { 4 }) || (self.held.is_some() && self.past.is_none() && self.past_wait.is_none()) {
             // (A compute queue's view: the epoch now, whatever the label.)
-            super::subsnap::note_release();
+            super::subsnap::note_release(!self.compute);
             self.fe2_sync(None);
             return;
         }
@@ -3419,6 +3419,8 @@ impl Cp {
             // starts again, `passed_again`.)
             self.passed.remove(&(a & !7));
             EPOCH_GPU_WAITS.fetch_add(1, Ordering::Relaxed);
+            // (`tune sub_snap`: the writer may have passed a wait the CPU released since.)
+            super::subsnap::note_gpu_wait(!self.compute);
             self.fe2_adopt_epoch(if self.last_wait_kind == b'P' { self.last_wait_epoch } else { super::precache::epoch() as u32 });
             return;
         }
@@ -3435,6 +3437,10 @@ impl Cp {
         let by_gpu = last.as_ref().is_some_and(|(q, v, _)| q.starts_with("gpu-") && if wide { *v == now } else { *v as u32 == now as u32 });
         if by_gpu {
             self.passed.remove(&(a & !7));
+            // (`tune sub_snap`: another queue's write may follow a wait the CPU released there.)
+            if !last.as_ref().is_some_and(|w| w.0 == self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0)) {
+                super::subsnap::note_gpu_wait(!self.compute);
+            }
             self.fe2_adopt(last.as_ref().map(|w| w.0.as_str()));
         } else if quiet && self.passed_again(a, now) {
             // The value this queue passed on last time at this counter
@@ -3444,7 +3450,7 @@ impl Cp {
             QUIET_WAITS[0].fetch_add(1, Ordering::Relaxed);
         } else {
             super::precache::end_scope(1);
-            super::subsnap::note_release();
+            super::subsnap::note_release(!self.compute);
             self.fe2_sync(None);
             if super::exec::profiling_on() {
                 let what = match last_write_at(a) {
@@ -7962,7 +7968,7 @@ impl Cp {
             op::REWIND => {
                 if !self.compute {
                     super::precache::end_scope(2);
-                    super::subsnap::note_release();
+                    super::subsnap::note_release(true);
                     self.fe2_sync(None);
                 }
                 // The parser stalls until the CPU marks the packet valid.

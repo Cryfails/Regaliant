@@ -1278,7 +1278,15 @@ static FLIPLOG_ON: AtomicBool = AtomicBool::new(false);
 /// looked up in the environment at every dispatch and draw).
 fn trace_read() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref(), Some("1") | Some("2")))
+}
+
+/// `DS_NATIVE_EXEC_TRACE_READ=2`: the traced dispatches' buffer inputs and load words alone (no
+/// image read back, which slowed the executor to 0.1-0.3 flips a second for two traced fog
+/// programs, run -065803), up to 400 dispatches.
+fn trace_read_light() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("2"))
 }
 
 fn stencil_probe_on() -> bool {
@@ -6261,7 +6269,7 @@ impl Run {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < 64 {
+        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < if trace_read_light() { 400 } else { 64 } {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(&d.src.0, d.src.1, &mut super::shadow::Guest);
             let mut parts: Vec<String> = Vec::new();

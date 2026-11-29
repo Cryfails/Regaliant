@@ -325,7 +325,8 @@ fn own_same(last: &HashMap<u64, (u64, u32)>, p: u64, h: u64) -> bool {
                 0 => true,
                 1 => k0 >= exec_write_seq(p),
                 2 => k0 >= exec_write_seq(p) || recent_exec_write(p),
-                _ => k0 >= exec_write_seq(p) || !tagged_owned(p << 12),
+                3 => k0 >= exec_write_seq(p) || !tagged_owned(p << 12),
+                _ => k0 >= exec_write_seq(p) || recent_exec_write(p) || !tagged_owned(p << 12),
             }
     })
 }
@@ -333,7 +334,7 @@ fn own_same(last: &HashMap<u64, (u64, u32)>, p: u64, h: u64) -> bool {
 /// `DS_NATIVE_EXEC_OWN_SEQ`: 0 (default) a copy stands while its bytes are unchanged, 1 also only
 /// while no write of the executor's work came after it, 2 that or the executor's work last
 /// wrote its 64 KiB in the walk's last flip or this one, 3 rule 1 for the TaggedArenas' pages
-/// alone.
+/// alone, 4 rule 2 for the TaggedArenas' pages alone.
 fn own_seq() -> u8 {
     static N: OnceLock<u8> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_SEQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0))

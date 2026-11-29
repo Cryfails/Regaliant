@@ -7399,6 +7399,14 @@ impl Images {
     /// Diagnosis (`imgpng <address> <name>`): the largest GPU-written color image at `base`
     /// (mip 0, layer 0) to `<dir>/<name>.png`; its description.
     pub fn dump_one(&mut self, base: u64, dir: &std::path::Path, name: &str) -> Result<String, String> {
+        // A depth surface's stencil plane (the TAA reads it as an R8_UINT image of its own base,
+        // `stencil_of`): its stencil aspect as `<name>_stencil.png` (a test tool's fix).
+        if let Some(k) = self.stencil_of.get(&base).copied().filter(|k| self.map.contains_key(k) && has_stencil(k.format)) {
+            let raw = self.read_back_aspect(self.map[&k].image, k.format, vk::ImageAspectFlags::STENCIL, k.width, k.height)?;
+            let gray: Vec<u8> = raw.iter().flat_map(|&v| [v, v, v, 255]).collect();
+            std::fs::write(dir.join(format!("{name}_stencil.png")), super::png::encode(k.width, k.height, &gray)).map_err(|e| e.to_string())?;
+            return Ok(format!("{}x{} {:?} stencil plane of {:#x}", k.width, k.height, k.format, k.base));
+        }
         // A depth surface: its depth as R32 floats (`<name>.raw`).
         if let Some(k) = self.map.values().filter(|i| i.key.base == base && is_depth(i.key.format)).max_by_key(|i| i.gpu_written).map(|i| i.key) {
             // (Also when the color images there were never written by the GPU: a depth

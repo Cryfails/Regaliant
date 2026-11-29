@@ -33,7 +33,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 200] = [
+    static ALL: [Tunable; 201] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -234,6 +234,7 @@ pub mod tune {
     Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "take_by_alloc", env: "DS_TAKE_BY_ALLOC", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "upscale_mask", env: "DS_UPSCALE_MASK", default: 100, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1551,6 +1552,16 @@ pub mod tune {
     #[inline]
     pub fn take_by_alloc() -> u64 {
         get(199)
+    }
+
+    /// The upscalers get a particle / transparency mask (the title's TAA mask, resource 8: smoke
+    /// and spark particles write no depth and no motion vectors) as an R8 hint: DLSS's bias-current-
+    /// colour, FSR's reactive mask, XeSS's responsive mask. The value is the gain in percent
+    /// (100: the mask as is, 200: doubled); 0: no mask, as before. Costs about 0.05 ms at 4K, only
+    /// while an upscaler is on. Live for DLSS; FSR and XeSS make a new context when it toggles.
+    #[inline]
+    pub fn upscale_mask() -> u64 {
+        get(200)
     }
 
     /// `forward_compute` is not 0.

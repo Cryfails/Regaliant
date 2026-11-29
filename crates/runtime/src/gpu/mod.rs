@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 224] = [
+    static ALL: [Tunable; 226] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -259,6 +259,9 @@ pub mod tune {
     Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_sample", env: "DS_CMD_SAMPLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 1, value: AtomicU64::new(UNSET) },
+    // (Placeholder for P1's `late_place` at 224, built in another branch: renumbered at merge.)
+    Tunable { name: "p1_slot", env: "DS_P1_SLOT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "draw_join", env: "DS_DRAW_JOIN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1814,6 +1817,17 @@ pub mod tune {
         get(223) != 0
     }
 
+    /// P2 draw joins (`gpu::joins`, temp/perf-runs/design-p2.md): a later draw of a run (nothing
+    /// recorded since the draw before) takes its run's first draw's prepared stages, re-reading
+    /// only the chains under user-data pointers that differ (`shaders::join_graphics`), and binds
+    /// as before. 0 off (the default, exactly as before); 1 census (the join tried and counted,
+    /// the full preparation used); 2 on; 3 check (the full preparation made as well and compared,
+    /// and used). Live.
+    #[inline]
+    pub fn draw_join() -> u64 {
+        get(225)
+    }
+
     /// `forward_compute` is not 0.
     #[inline]
     pub fn forward_compute_on() -> bool {
@@ -2571,6 +2585,8 @@ pub mod flightrec;
 pub mod replay;
 pub mod reuse;
 pub mod stagereuse;
+// P2 draw joins (`tune draw_join`).
+pub mod joins;
 pub mod threadcpu;
 
 /// Fast non-cryptographic hashing for maps on the command processors' hot

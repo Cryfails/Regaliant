@@ -172,6 +172,8 @@ pub(super) struct DrawDelta {
     /// (`images::LOOKUP_GEN`, `track::GEN`, the frame: `exec::bind_gens`).
     bind: [BoundImages; 2],
     bind_gens: Option<[u64; 3]>,
+    /// P2 draw joins (`tune draw_join`): the run's first draw's stages (`gpu::joins`).
+    pub(super) join: crate::gpu::joins::DrawJoin,
 }
 
 /// A stage's bound images and samplers (`Bound`'s).
@@ -254,8 +256,12 @@ fn delta_mismatch(kind: usize, vs: u64, ps: u64) {
     }
 }
 
-/// Status part: `DELTA`, `DELTA_VERIFY`.
+/// Status part: `DELTA`, `DELTA_VERIFY`; and P2's draw joins (`gpu::joins`).
 pub(super) fn delta_line() -> String {
+    delta_line_base() + &crate::gpu::joins::line()
+}
+
+fn delta_line_base() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let d: Vec<u64> = DELTA.iter().map(|c| c.load(Relaxed)).collect();
     if d[0] == 0 {
@@ -2443,6 +2449,49 @@ impl Exec {
         Ok(f)
     }
 
+    /// P2 draw joins (`tune draw_join`, `gpu::joins`): stage `k` (0 vertex, 1 pixel) of this
+    /// draw taken from its run's first draw's when the stage is a live one this path stands for
+    /// (`live`), the executor and the run allow it and the join succeeds; else `full` (the
+    /// preparation as before). Mode 1 tries and counts, mode 3 compares with `full` as well;
+    /// both use `full`, and keep the base as mode 2 would.
+    fn draw_join(&mut self, cp: &Cp, k: usize, live: bool, full: impl FnOnce() -> Result<Prepared, String>) -> Result<Prepared, String> {
+        use crate::gpu::joins;
+        let mode = super::super::tune::draw_join();
+        if mode == 0 {
+            return full();
+        }
+        let t0 = joins::now();
+        let j = if !live {
+            Err(joins::SHAPE)
+        } else if !self.recording || self.held || !self.cpw_open.is_empty() || sync_mode() || super::super::tune::race_checks() || super::super::tune::gpu_stage_words() != 0 || super::super::tune::stage_reuse() != 0 || super::super::reuse::on() {
+            Err(joins::EXEC)
+        } else if !self.delta.join.run_ok(self.batch_count, self.cmd_uses.get()) {
+            Err(joins::CHAIN)
+        } else {
+            self.delta.join.try_stage(k, cp)
+        };
+        let t1 = joins::now();
+        joins::outcome(k, &j, t1.wrapping_sub(t0));
+        match j {
+            Err(_) => full(),
+            Ok((p, _, _)) if mode == 2 => {
+                joins::note_images(&p);
+                self.delta.join.used_by(k, &p);
+                Ok(p)
+            }
+            Ok((p, _, _)) => {
+                let f = full();
+                if mode == 3 {
+                    joins::check(k, &p, f.as_ref().ok(), t1.wrapping_sub(t0), joins::now().wrapping_sub(t1));
+                }
+                if let Ok(f) = &f {
+                    self.delta.join.used_by(k, f);
+                }
+                f
+            }
+        }
+    }
+
     /// `delta_holds`, counted (`DELTA`).
     fn delta_check(&mut self, at: Option<(u64, u64)>, keys: [u64; 2], sig: &[(u32, [u32; 8])], indexed: bool) -> Option<Fixed> {
         let r = self.delta_holds(at, keys, sig, indexed);
@@ -2457,6 +2506,8 @@ impl Exec {
 
     /// Records the draw; Ok(false) when it has no effect here.
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
+        // (P2: every draw counted, so one that returns early ends a join run.)
+        self.delta.join.enter();
         self.fe2_min_want = u32::MAX;
         self.sw_hits.clear();
         self.sw_n = 0;
@@ -2554,11 +2605,16 @@ impl Exec {
         let memo = super::super::tune::prep_memo();
         let memo = memo != 0 && super::super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
         let memo_extra = base_slot.map_or(0, |s| s as u64 + 1) | (batched as u64) << 32;
-        let mut vs = match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
-            Some(p) => p,
-            None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp))?,
-            None => prep_vs(cp)?,
-        };
+        // (P2: a live stage of a later draw of a run, taken from its run's first draw's,
+        // `draw_join`.)
+        let vs_live = pre_vs.is_none() && base_slot.is_none() && !batched && !memo;
+        let mut vs = self.draw_join(cp, 0, vs_live, || {
+            Ok(match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
+                Some(p) => p,
+                None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp))?,
+                None => prep_vs(cp)?,
+            })
+        })?;
         if let Some(slot) = base_slot {
             if shaders::uses_user_word(&vs, slot) {
                 shaders::note_cpu_args_program(vs.addr);
@@ -2578,6 +2634,7 @@ impl Exec {
         };
         let (taken, compare) = if super::super::tune::buffer_delta() == 2 { (None, taken) } else { (taken, None) };
         let ps_taken = taken.is_some();
+        let ps_live = pre_ps.is_none() && !batched && !memo;
         let mut ps = if ps_addr != 0 {
             match taken {
                 Some(p) => {
@@ -2586,11 +2643,14 @@ impl Exec {
                     }
                     Some(p)
                 }
-                None => match pre_ps.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
-                    Some(p) => Some(p),
-                    None if memo => Some(shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Pixel, cp.packet_addr(), cp, memo_extra), || shaders::prepare_ps(cp))?),
-                    None => Some(shaders::prepare_ps(cp)?),
-                },
+                // (P2: as the vertex stage, `draw_join`.)
+                None => Some(self.draw_join(cp, 1, ps_live, || {
+                    Ok(match pre_ps.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
+                        Some(p) => p,
+                        None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Pixel, cp.packet_addr(), cp, memo_extra), || shaders::prepare_ps(cp))?,
+                        None => shaders::prepare_ps(cp)?,
+                    })
+                })?),
             }
         } else {
             None
@@ -3323,6 +3383,12 @@ impl Exec {
             }
         }
         lap.mark(9);
+        // P2: this draw's stages as they were prepared, for its run's later draws (`gpu::joins`).
+        if super::super::tune::draw_join() != 0 {
+            let may = !batched && gpu_pair.is_none() && self.recording && !self.held;
+            self.delta.join.snapshot(0, Some(&vs), may && base_slot.is_none(), cp);
+            self.delta.join.snapshot(1, ps.as_ref(), may && !lod_rotated, cp);
+        }
         // The vector is kept for the next draw (empty: it drains at the end).
         let mut bounds = std::mem::take(&mut self.draw_bounds);
         bounds.clear();
@@ -3975,6 +4041,10 @@ impl Exec {
         // (After everything this draw recorded.)
         self.repeat = repeat.map(|r| Repeat { uses: self.cmd_uses.get(), ..r });
         self.last_draw_end = (self.batch_count, self.cmd_uses.get());
+        // P2: the run goes on from this draw (`gpu::joins`).
+        if super::super::tune::draw_join() != 0 {
+            self.delta.join.commit(self.batch_count, self.cmd_uses.get());
+        }
         // What a buffer-delta draw after this one takes over.
         if expect.is_some() {
             DELTA_VERIFY[0].fetch_add(1, Ordering::Relaxed);

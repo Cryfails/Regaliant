@@ -740,6 +740,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
 /// pointer chains held.
 pub(in crate::gpu) struct JoinFirst {
     pub user: [u32; 16],
+    /// Its user words (a compute stage's 16, a graphics stage's 32: `tune draw_join`).
+    all: [u32; 32],
+    n: u8,
     vals: [u64; MAX_NODES],
     have: u64,
     ready: bool,
@@ -747,7 +750,20 @@ pub(in crate::gpu) struct JoinFirst {
 
 impl JoinFirst {
     pub fn new(user: [u32; 16]) -> JoinFirst {
-        JoinFirst { user, vals: [0; MAX_NODES], have: 0, ready: false }
+        let mut all = [0u32; 32];
+        all[..16].copy_from_slice(&user);
+        JoinFirst { user, all, n: 16, vals: [0; MAX_NODES], have: 0, ready: false }
+    }
+
+    /// A graphics stage's (`gpu::joins`): its 32 user words.
+    pub fn new_gfx(user: &[u32; 32]) -> JoinFirst {
+        let mut u = [0u32; 16];
+        u.copy_from_slice(&user[..16]);
+        JoinFirst { user: u, all: *user, n: 32, vals: [0; MAX_NODES], have: 0, ready: false }
+    }
+
+    fn words(&self) -> &[u32] {
+        &self.all[..self.n as usize]
     }
 }
 
@@ -757,7 +773,7 @@ struct JNodes<'a> {
     vals: [u64; MAX_NODES],
     have: u64,
     same: u64,
-    user: &'a [u32; 16],
+    user: &'a [u32],
     first: &'a JoinFirst,
 }
 
@@ -798,7 +814,8 @@ fn jroot(r: Root, nodes: &[(Ptr, Node)], s: &mut JNodes, rd: &mut Reader, code_b
         Root::User(k) => {
             let k = k as usize;
             let (lo, hi) = (*s.user.get(k)?, *s.user.get(k + 1)?);
-            let eq = s.first.user[k] == lo && s.first.user[k + 1] == hi;
+            let fw = s.first.words();
+            let eq = fw.get(k) == Some(&lo) && fw.get(k + 1) == Some(&hi);
             Some(((lo as u64) | ((hi as u64) << 32), eq))
         }
         Root::Pc(o) => Some((code_base + o, true)),
@@ -854,8 +871,19 @@ pub(in crate::gpu) fn join_content() -> u64 {
 /// another format): the full preparation runs.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
+    join_core(Stage::Compute, addr, code_hash, user, user_sgprs, user_base, first, jf, block, items, None, reads, None)
+}
+
+/// `join_items` for a stage of kind `stage` under `user` (its 16 or 32 words, as many as `jf`
+/// holds); `srcs`: each item's descriptor address, beside `items`; `words_out`: the words read,
+/// in the order of `reads`.
+#[allow(clippy::too_many_arguments)]
+fn join_core(stage: Stage, addr: u64, code_hash: u64, user: &[u32], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, mut srcs: Option<&mut Vec<Option<u64>>>, reads: &mut Vec<(u64, u64)>, words_out: Option<&mut Vec<u32>>) -> Option<u64> {
+    if user.len() > translate::SGPR_DATA_USER as usize || jf.n as usize != user.len() {
+        return None;
+    }
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
-    let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
+    let lp = plan_for(plan_key, &first.insts, stage)?;
     if !lp.ok {
         return None;
     }
@@ -866,9 +894,13 @@ pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], us
     if te.sgpr_dwords != block.len() || nodes.len() > MAX_NODES || lp.res.len() != first.resources.len() {
         return None;
     }
-    let put = |rd: Reader| -> (Vec<(u64, u64)>, bool) {
+    let put = |rd: Reader, out: Option<&mut Vec<u32>>| -> (Vec<(u64, u64)>, bool) {
         let Reader { reads, words, unread, chain_vals, .. } = rd;
         let ok = unread.is_empty();
+        if let Some(o) = out {
+            o.clear();
+            o.extend_from_slice(&words);
+        }
         pool::put_words(words);
         pool::put_pairs(unread);
         pool::put_addrs(chain_vals);
@@ -879,21 +911,25 @@ pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], us
         let mut v = Vals { v: [std::mem::MaybeUninit::uninit(); MAX_NODES], have: 0 };
         let mut rd0 = Reader::lean(addr, [0; 3]);
         rd0.load_spans();
+        let (fu, fnum) = (jf.all, jf.n as usize);
         for i in 0..nodes.len() {
-            if let Some(x) = node_val(i, &lp, nodes, &mut v, &mut rd0, &jf.user, addr) {
+            if let Some(x) = node_val(i, &lp, nodes, &mut v, &mut rd0, &fu[..fnum], addr) {
                 jf.vals[i] = x;
             }
         }
         jf.have = v.have;
         jf.ready = true;
-        pool::put_pairs(put(rd0).0);
+        pool::put_pairs(put(rd0, None).0);
     }
     let mut rd = Reader::lean(addr, lp.hints.get());
     rd.load_spans();
     let mut s = JNodes { vals: [0; MAX_NODES], have: 0, same: 0, user, first: jf };
-    let out = join_items_in(addr, &lp, nodes, te, first, &mut s, &mut rd, block, items);
+    if let Some(v) = srcs.as_deref_mut() {
+        v.clear();
+    }
+    let out = join_items_in(addr, &lp, nodes, te, first, &mut s, &mut rd, block, items, srcs);
     rd.save_spans();
-    let (r, ok) = put(rd);
+    let (r, ok) = put(rd, words_out);
     reads.clear();
     reads.extend_from_slice(&r);
     pool::put_pairs(r);
@@ -904,8 +940,92 @@ pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], us
     }
 }
 
+thread_local! {
+    /// `join_graphics`' items and their descriptor addresses (the vectors reused).
+    static GFX_ITEMS: RefCell<(Vec<(usize, Resolved)>, Vec<Option<u64>>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// P2 (`tune draw_join`, `gpu::joins`): a graphics stage made from its run's first draw's
+/// stage `base` (as prepared, before binding) under this draw's user data `user`, as
+/// `join_items` makes a compute stage: the base's SGPR data with these user words and the scalar
+/// loads under differing pointers written in, the base's resources with the differing read-only
+/// buffers (and their descriptor addresses) replaced, the base's reads and words followed by
+/// what was read now; the base's `Found` itself when nothing differs and nothing was read.
+/// With the mask of the resources replaced. None: the full preparation runs (`join_core`'s
+/// refusals).
+pub(in crate::gpu) fn join_graphics(base: &Prepared, jf: &mut JoinFirst, user: &[u32; 32]) -> Option<(Prepared, u64)> {
+    let (us, ub) = (base.found.tr.spec.user_sgprs, base.found.tr.spec.user_base);
+    let mut block = pool::words(base.sgpr_data.len());
+    block.extend_from_slice(&base.sgpr_data);
+    let mut reads = pool::pairs(8);
+    let mut words = pool::words(16);
+    let (mut items, mut srcs) = GFX_ITEMS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mask = join_core(base.stage, base.addr, base.code_hash, user, us, ub, &base.found, jf, &mut block, &mut items, Some(&mut srcs), &mut reads, Some(&mut words));
+    let give_back = |mut items: Vec<(usize, Resolved)>, srcs: Vec<Option<u64>>| {
+        items.clear();
+        GFX_ITEMS.with(|c| *c.borrow_mut() = (items, srcs));
+    };
+    let Some(mask) = mask else {
+        give_back(items, srcs);
+        pool::put_words(block);
+        pool::put_pairs(reads);
+        pool::put_words(words);
+        return None;
+    };
+    let b = &base.found;
+    let found = if mask == 0 && reads.is_empty() {
+        pool::put_pairs(reads);
+        pool::put_words(words);
+        b.clone()
+    } else {
+        let n = b.resources.len();
+        let mut resources = pool::resolved(n);
+        resources.extend_from_slice(&b.resources);
+        let mut res_addrs = pool::addrs(n);
+        res_addrs.extend_from_slice(&b.res_addrs);
+        for (k, (i, r)) in items.drain(..).enumerate() {
+            if let Some(x) = res_addrs.get_mut(i) {
+                *x = srcs.get(k).copied().flatten();
+            }
+            if let Some(x) = resources.get_mut(i) {
+                *x = r;
+            }
+        }
+        let mut all_reads = pool::pairs(b.reads.len() + reads.len());
+        all_reads.extend_from_slice(&b.reads);
+        all_reads.extend_from_slice(&reads);
+        pool::put_pairs(reads);
+        let mut all_words = pool::words(b.words.len() + words.len());
+        all_words.extend_from_slice(&b.words);
+        all_words.extend_from_slice(&words);
+        pool::put_words(words);
+        let mut unread = pool::pairs(b.unread.len());
+        unread.extend_from_slice(&b.unread);
+        let mut data_loads = pool::loads(b.data_loads.len());
+        data_loads.extend_from_slice(&b.data_loads);
+        Arc::new(Found { insts: b.insts.clone(), tr: b.tr.clone(), resources, res_addrs, reads: all_reads, words: all_words, unread, data_loads })
+    };
+    give_back(items, srcs);
+    Some((
+        Prepared {
+            stage: base.stage,
+            addr: base.addr,
+            found,
+            sgpr_data: block,
+            user: UserData::new(user),
+            map_gen: crate::mem::MAP_GEN.load(Ordering::Acquire),
+            images_gen: super::super::images::GPU_IMAGES_GEN.load(Ordering::Acquire),
+            cmp_images: base.cmp_images,
+            cmp_depth: base.cmp_depth,
+            code_hash: base.code_hash,
+            ahead: 1,
+        },
+        mask,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, first: &Found, s: &mut JNodes, rd: &mut Reader, block: &mut [u32], items: &mut Vec<(usize, Resolved)>) -> Option<u64> {
+fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, first: &Found, s: &mut JNodes, rd: &mut Reader, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, mut srcs: Option<&mut Vec<Option<u64>>>) -> Option<u64> {
     let mut mask = 0u64;
     items.clear();
     for (i, r) in lp.res.iter().enumerate() {
@@ -922,7 +1042,7 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
         };
         for k in 0..n {
             match r.words[k] {
-                Word::User(u) => same &= s.user.get(u as usize) == s.first.user.get(u as usize),
+                Word::User(u) => same &= s.user.get(u as usize) == s.first.words().get(u as usize),
                 Word::Const(_) => {}
                 Word::Mem(rt, _) | Word::PtrLo(rt, _) | Word::PtrHi(rt, _) => same &= jroot(rt, nodes, s, rd, addr)?.1,
                 Word::Bad => return None,
@@ -953,13 +1073,16 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
         } else {
             items.push((i, Resolved::Global(w[0] as u64 | ((w[1] as u64) << 32), r.extent)));
         }
+        if let Some(v) = srcs.as_deref_mut() {
+            v.push(src);
+        }
         mask |= 1 << i;
     }
     // This command's user words, and the loads under differing pointers.
     if block.len() < translate::SGPR_DATA_USER as usize {
         return None;
     }
-    block[..16].copy_from_slice(&s.user[..]);
+    block[..s.user.len()].copy_from_slice(s.user);
     let mut at = translate::SGPR_DATA_USER as usize;
     let keys = join_keys_on();
     let mut content = 0u64;

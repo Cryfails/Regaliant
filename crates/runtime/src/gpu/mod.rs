@@ -33,7 +33,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 200] = [
+    static ALL: [Tunable; 201] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -234,6 +234,7 @@ pub mod tune {
     Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "take_by_alloc", env: "DS_TAKE_BY_ALLOC", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "log_scan", env: "DS_LOG_SCAN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1551,6 +1552,14 @@ pub mod tune {
     #[inline]
     pub fn take_by_alloc() -> u64 {
         get(199)
+    }
+
+    /// Write-log lock (`ranges`): 0 as before; bit 0 (1) bounded scan in `SeqRanges::latest` (the same answer,
+    /// fewer batches visited); bit 1 (2) a batch's first insert clones the union (shorter exclusive hold);
+    /// bit 2 (4) verify (runs the full scan too, counts mismatches; diagnosis only).
+    #[inline]
+    pub fn log_scan() -> u64 {
+        get(200)
     }
 
     /// `forward_compute` is not 0.

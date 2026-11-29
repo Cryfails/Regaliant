@@ -5,6 +5,7 @@
 //! keeps a few entries, and an overlap test is one ordered lookup.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Union of half-open ranges [start, end), kept disjoint and coalesced.
 ///
@@ -282,28 +283,63 @@ impl SeqRanges {
 
     pub fn insert_all(&mut self, seq: u64, r: &Ranges) {
         if !r.is_empty() {
-            self.by_seq.entry(seq).or_default().extend(r);
+            let t = census::start_note();
+            // log_scan bit 1: a batch's first insert clones the union (one bulk copy)
+            // instead of rebuilding it range by range. The clone may carry stale filter
+            // bits or big entries, which only send a check to the ordered lookup.
+            if super::tune::log_scan() & 2 != 0 && !self.by_seq.contains_key(&seq) {
+                self.by_seq.insert(seq, r.clone());
+            } else {
+                self.by_seq.entry(seq).or_default().extend(r);
+            }
             for (a, n) in r.iter() {
                 self.summarize(seq, a, n);
             }
+            census::end_note(t, r.len() as u64);
         }
     }
 
     /// Drops the batches up to `done` (completed).
     pub fn prune(&mut self, done: u64) {
+        let t = census::start_prune();
+        let mut dropped = 0u64;
         while let Some((&s, _)) = self.by_seq.first_key_value() {
             if s > done {
                 break;
             }
             self.by_seq.pop_first();
+            dropped += 1;
         }
         if self.big.iter().any(|&(_, _, q)| q <= done) {
             self.big.retain(|&(_, _, q)| q > done);
         }
+        census::end_prune(t, dropped);
     }
 
     /// The latest batch after `done` that writes into any of `reads`.
+    /// `log_scan` (see `tune`): bit 0 bounds the scan, bit 2 checks it against
+    /// the full scan.
     pub fn latest(&self, reads: &[(u64, u64)], done: u64) -> Option<u64> {
+        let mode = super::tune::log_scan();
+        if mode == 0 && !census::on() {
+            return self.latest_plain(reads, done);
+        }
+        let t = census::start_lookup();
+        let mut c = census::Scan::default();
+        let r = if mode & 1 != 0 { self.latest_bounded(reads, done, Some(&mut c)) } else { self.latest_plain_counted(reads, done, &mut c) };
+        if mode & 4 != 0 {
+            let want = self.latest_plain(reads, done);
+            if want != r {
+                census::mismatch(reads, r, want, done);
+            }
+        }
+        census::end_lookup(t, &c);
+        r
+    }
+
+    /// The scan as it was before `log_scan`: every unfinished batch, newest
+    /// first, against every read.
+    pub fn latest_plain(&self, reads: &[(u64, u64)], done: u64) -> Option<u64> {
         if !self.may_overlap(reads, done) {
             return None;
         }
@@ -318,6 +354,99 @@ impl SeqRanges {
         None
     }
 
+    /// `latest_plain` with the census counts.
+    fn latest_plain_counted(&self, reads: &[(u64, u64)], done: u64, c: &mut census::Scan) -> Option<u64> {
+        if !self.may_overlap(reads, done) {
+            return None;
+        }
+        c.scanned = true;
+        for (&s, r) in self.by_seq.iter().rev() {
+            if s <= done {
+                break;
+            }
+            c.visited += 1;
+            c.tests += reads.len() as u64;
+            if r.overlaps_any(reads) {
+                c.first = c.visited == 1;
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// The same answer as `latest_plain` (log_scan bit 0). For each read, an
+    /// upper bound on the newest batch that can write into it: the largest
+    /// summary bucket over its pages and the seq of each large range it
+    /// overlaps (every write of batch s raised one of those to at least s in
+    /// the same exclusive section as its `by_seq` insert, and they are never
+    /// lowered). Only batches up to the largest bound are visited, each
+    /// tested against the reads whose bound reaches it.
+    pub fn latest_bounded(&self, reads: &[(u64, u64)], done: u64, mut c: Option<&mut census::Scan>) -> Option<u64> {
+        const MAXR: usize = 64;
+        if reads.len() > MAXR {
+            return match c {
+                Some(c) => self.latest_plain_counted(reads, done, c),
+                None => self.latest_plain(reads, done),
+            };
+        }
+        let mut hi = [0u64; MAXR];
+        let mut top = 0u64;
+        for (i, &(a, n)) in reads.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let end = a.saturating_add(n);
+            let mut h = 0u64;
+            for &(s, e, q) in &self.big {
+                if q > done && s < end && a < e && q > h {
+                    h = q;
+                }
+            }
+            let (first, last) = (a >> SUMMARY_SHIFT, (end - 1) >> SUMMARY_SHIFT);
+            if last - first >= BIG_PAGES {
+                h = u64::MAX;
+            } else if !self.summary.is_empty() {
+                for page in first..=last {
+                    let v = self.summary[summary_bucket(page)];
+                    if v > h {
+                        h = v;
+                    }
+                }
+            }
+            if h > done {
+                hi[i] = h;
+                if h > top {
+                    top = h;
+                }
+            }
+        }
+        if top <= done || done == u64::MAX {
+            return None;
+        }
+        if let Some(c) = c.as_deref_mut() {
+            c.scanned = true;
+        }
+        for (&s, r) in self.by_seq.range(done + 1..=top).rev() {
+            if let Some(c) = c.as_deref_mut() {
+                c.visited += 1;
+            }
+            for (i, &(a, n)) in reads.iter().enumerate() {
+                if hi[i] >= s {
+                    if let Some(c) = c.as_deref_mut() {
+                        c.tests += 1;
+                    }
+                    if r.overlaps(a, n) {
+                        if let Some(c) = c.as_deref_mut() {
+                            c.first = c.visited == 1;
+                        }
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn clear(&mut self) {
         self.by_seq.clear();
         self.summary.clear();
@@ -327,6 +456,153 @@ impl SeqRanges {
     /// Total disjoint ranges over all batches (diagnostics).
     pub fn ranges(&self) -> usize {
         self.by_seq.values().map(Ranges::len).sum()
+    }
+}
+
+/// `DS_LOG_STATS=1` census of the logs' locked lookups and notes (diagnosis;
+/// off: one load of a flag, no counters).
+pub mod census {
+    use super::*;
+    use std::time::Instant;
+
+    pub fn on() -> bool {
+        static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *W.get_or_init(|| std::env::var("DS_LOG_STATS").ok().as_deref() == Some("1"))
+    }
+
+    /// One lookup's counts.
+    #[derive(Default)]
+    pub struct Scan {
+        pub scanned: bool,
+        pub visited: u64,
+        pub tests: u64,
+        pub first: bool,
+    }
+
+    static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+    static SCANNED: AtomicU64 = AtomicU64::new(0);
+    static VISITED: AtomicU64 = AtomicU64::new(0);
+    static TESTS: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static LOOK_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static LOOK_NS: AtomicU64 = AtomicU64::new(0);
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    static INSERTED: AtomicU64 = AtomicU64::new(0);
+    static NOTE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static NOTE_NS: AtomicU64 = AtomicU64::new(0);
+    static PRUNES: AtomicU64 = AtomicU64::new(0);
+    static PRUNED: AtomicU64 = AtomicU64::new(0);
+    static PRUNE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static PRUNE_NS: AtomicU64 = AtomicU64::new(0);
+    /// Bit 2 mismatches: always counted.
+    static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+    /// One in 64 is timed (`n` is the running count of the event).
+    #[inline]
+    fn sampled(n: u64) -> Option<Instant> {
+        if n % 64 == 0 { Some(Instant::now()) } else { None }
+    }
+
+    pub fn start_lookup() -> Option<Instant> {
+        if !on() {
+            return None;
+        }
+        sampled(LOOKUPS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn end_lookup(t: Option<Instant>, c: &Scan) {
+        if !on() {
+            return;
+        }
+        if c.scanned {
+            SCANNED.fetch_add(1, Ordering::Relaxed);
+            VISITED.fetch_add(c.visited, Ordering::Relaxed);
+            TESTS.fetch_add(c.tests, Ordering::Relaxed);
+            if c.first {
+                FIRST.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if let Some(t) = t {
+            LOOK_SAMPLES.fetch_add(1, Ordering::Relaxed);
+            LOOK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn start_note() -> Option<Instant> {
+        if !on() {
+            return None;
+        }
+        sampled(NOTES.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn end_note(t: Option<Instant>, ranges: u64) {
+        if !on() {
+            return;
+        }
+        INSERTED.fetch_add(ranges, Ordering::Relaxed);
+        if let Some(t) = t {
+            NOTE_SAMPLES.fetch_add(1, Ordering::Relaxed);
+            NOTE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn start_prune() -> Option<Instant> {
+        if !on() {
+            return None;
+        }
+        sampled(PRUNES.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn end_prune(t: Option<Instant>, dropped: u64) {
+        if !on() {
+            return;
+        }
+        PRUNED.fetch_add(dropped, Ordering::Relaxed);
+        if let Some(t) = t {
+            PRUNE_SAMPLES.fetch_add(1, Ordering::Relaxed);
+            PRUNE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cold]
+    pub fn mismatch(reads: &[(u64, u64)], got: Option<u64>, want: Option<u64>, done: u64) {
+        let n = MISMATCHES.fetch_add(1, Ordering::Relaxed);
+        if n < 20 {
+            eprintln!("log_scan MISMATCH #{n}: bounded {got:?}, full scan {want:?}, done {done}, reads {reads:x?}");
+        }
+    }
+
+    pub fn reset() {
+        for a in [&LOOKUPS, &SCANNED, &VISITED, &TESTS, &FIRST, &LOOK_SAMPLES, &LOOK_NS, &NOTES, &INSERTED, &NOTE_SAMPLES, &NOTE_NS, &PRUNES, &PRUNED, &PRUNE_SAMPLES, &PRUNE_NS, &MISMATCHES] {
+            a.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn avg(ns: u64, n: u64) -> u64 {
+        if n == 0 { 0 } else { ns / n }
+    }
+
+    /// The status-line part ("" when neither the census nor bit 2 has anything).
+    pub fn part() -> String {
+        let mm = MISMATCHES.load(Ordering::Relaxed);
+        if !on() {
+            return if mm != 0 { format!("    log_scan mismatches {mm}\n") } else { String::new() };
+        }
+        let (look, scanned) = (LOOKUPS.load(Ordering::Relaxed), SCANNED.load(Ordering::Relaxed));
+        let per = |v: &AtomicU64| v.load(Ordering::Relaxed) as f64 / scanned.max(1) as f64;
+        format!(
+            "    write logs census: locked lookups {look}, ordered {scanned} (batches visited {:.2}, read-vs-batch tests {:.1}, first batch hit {}; sampled hold {} ns); notes {} ({} ranges; sampled {} ns), prune calls {} ({} batches freed; sampled {} ns); log_scan mismatches {mm}\n",
+            per(&VISITED),
+            per(&TESTS),
+            FIRST.load(Ordering::Relaxed),
+            avg(LOOK_NS.load(Ordering::Relaxed), LOOK_SAMPLES.load(Ordering::Relaxed)),
+            NOTES.load(Ordering::Relaxed),
+            INSERTED.load(Ordering::Relaxed),
+            avg(NOTE_NS.load(Ordering::Relaxed), NOTE_SAMPLES.load(Ordering::Relaxed)),
+            PRUNES.load(Ordering::Relaxed),
+            PRUNED.load(Ordering::Relaxed),
+            avg(PRUNE_NS.load(Ordering::Relaxed), PRUNE_SAMPLES.load(Ordering::Relaxed)),
+        )
     }
 }
 
@@ -350,6 +626,105 @@ mod summary_tests {
         s.prune(6);
         assert_eq!(s.latest(&[(0x2_0800_0000, 4)], 6), None);
         assert!(s.big.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    /// An address window small enough to collide, in a few areas (one at the
+    /// top of the space); sizes from a word to a pointer window (big).
+    fn rand_range(g: &mut Rng) -> (u64, u64) {
+        let area = [0x1_0000_0000u64, 0x2_0000_0000, 0x3_8000_0000, u64::MAX - 0x2000_0000][g.below(4) as usize];
+        let a = (area + g.below(0x0400_0000)) & !3;
+        let n = match g.below(10) {
+            0 => 0,
+            1..=5 => 1 + g.below(256),
+            6..=7 => 1 + g.below(0x2_0000),
+            8 => 1 + g.below(0x40_0000),
+            _ => 0x40_0000 + g.below(0x1000_0000),
+        };
+        (a, n)
+    }
+
+    /// Bounded and full scans agree over random writes, prunes and reads,
+    /// with the rebuilt and the cloned insert.
+    #[test]
+    fn bounded_latest_matches_full_scan() {
+        let mut g = Rng(0x1234_5678_9abc_def1);
+        let (mut found, mut none) = (0u64, 0u64);
+        for round in 0..300 {
+            let mut s = SeqRanges::new();
+            let mut done = 0u64;
+            let mut seq = 0u64;
+            let clone_path = round % 2 == 1;
+            for _step in 0..80 {
+                match g.below(10) {
+                    0..=4 => {
+                        seq += 1 + g.below(2);
+                        let mut r = Ranges::default();
+                        for _ in 0..1 + g.below(6) {
+                            let (a, n) = rand_range(&mut g);
+                            r.insert(a, n);
+                        }
+                        if clone_path {
+                            s.by_seq.insert(seq, r.clone());
+                            for (a, n) in r.iter() {
+                                s.summarize(seq, a, n);
+                            }
+                        } else {
+                            s.insert_all(seq, &r);
+                        }
+                        if g.below(4) == 0 {
+                            let (a, n) = rand_range(&mut g);
+                            s.insert(seq, a, n);
+                        }
+                    }
+                    5 => {
+                        done = done.max(seq.saturating_sub(g.below(6)));
+                        s.prune(done);
+                    }
+                    6 => done = done.max(seq.saturating_sub(g.below(8))), // done ahead of the prune
+                    _ => {}
+                }
+                for _ in 0..4 {
+                    let nreads = match g.below(8) {
+                        0 => 0,
+                        1 => 65 + g.below(8) as usize,
+                        2 => 64,
+                        _ => 1 + g.below(12) as usize,
+                    };
+                    let reads: Vec<(u64, u64)> = (0..nreads).map(|_| rand_range(&mut g)).collect();
+                    let want = s.latest_plain(&reads, done);
+                    assert_eq!(s.latest_bounded(&reads, done, None), want, "reads {reads:x?} done {done}");
+                    let mut c = census::Scan::default();
+                    assert_eq!(s.latest_bounded(&reads, done, Some(&mut c)), want);
+                    if want.is_some() {
+                        found += 1;
+                    } else {
+                        none += 1;
+                    }
+                }
+            }
+        }
+        assert!(found > 500 && none > 500, "weak coverage: {found} hits, {none} misses");
+        // The empty log.
+        assert_eq!(SeqRanges::new().latest_bounded(&[(0, 4)], 0, None), None);
+        assert_eq!(SeqRanges::new().latest_bounded(&[(0, 4)], u64::MAX, None), None);
     }
 }
 

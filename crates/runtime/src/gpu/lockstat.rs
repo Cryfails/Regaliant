@@ -10,11 +10,14 @@ pub struct LockStat {
     name: &'static str,
     waits: AtomicU64,
     ns: AtomicU64,
+    /// Shared (`read`) waits, apart from the exclusive ones above.
+    swaits: AtomicU64,
+    sns: AtomicU64,
 }
 
 impl LockStat {
     pub const fn new(name: &'static str) -> LockStat {
-        LockStat { name, waits: AtomicU64::new(0), ns: AtomicU64::new(0) }
+        LockStat { name, waits: AtomicU64::new(0), ns: AtomicU64::new(0), swaits: AtomicU64::new(0), sns: AtomicU64::new(0) }
     }
 
     /// `m.lock()`, counting the wait when another thread holds it.
@@ -38,8 +41,8 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.read();
-        self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.swaits.fetch_add(1, Ordering::Relaxed);
+        self.sns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         g
     }
 
@@ -57,12 +60,19 @@ impl LockStat {
     }
 
     fn part(&self) -> String {
-        format!("{} {} ({} ms)", self.name, self.waits.load(Ordering::Relaxed), self.ns.load(Ordering::Relaxed) / 1_000_000)
+        let (sw, sns) = (self.swaits.load(Ordering::Relaxed), self.sns.load(Ordering::Relaxed));
+        if sw == 0 {
+            return format!("{} {} ({} ms)", self.name, self.waits.load(Ordering::Relaxed), self.ns.load(Ordering::Relaxed) / 1_000_000);
+        }
+        // Exclusive waits first, then the shared ones.
+        format!("{} {} ({} ms; shared {}, {} ms)", self.name, self.waits.load(Ordering::Relaxed), self.ns.load(Ordering::Relaxed) / 1_000_000, sw, sns / 1_000_000)
     }
 
     fn reset(&self) {
         self.waits.store(0, Ordering::Relaxed);
         self.ns.store(0, Ordering::Relaxed);
+        self.swaits.store(0, Ordering::Relaxed);
+        self.sns.store(0, Ordering::Relaxed);
     }
 }
 
@@ -88,10 +98,11 @@ pub fn reset_stats() {
         s.reset();
     }
     super::images::reset_holds();
+    super::ranges::census::reset();
 }
 
 /// One status line.
 pub fn status() -> String {
     let parts: Vec<String> = ALL.iter().map(|s| s.part()).collect();
-    format!("    contended global locks (waits, time waited): {}{}\n", parts.join(", "), super::images::holds_part())
+    format!("    contended global locks (waits, time waited): {}{}\n{}", parts.join(", "), super::images::holds_part(), super::ranges::census::part())
 }

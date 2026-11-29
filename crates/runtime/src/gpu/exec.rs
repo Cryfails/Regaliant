@@ -13968,6 +13968,8 @@ fn vg_clear_on() -> bool {
     })
 }
 const TAA_RES: [usize; 4] = [1, 2, 4, 9];
+/// The title's TAA mask (RGBA8; written by the particle draws), its resource 8 (cs 0x100893aa00).
+const TAA_MASK_RES: usize = 8;
 
 /// Diagnosis (`DS_TAA_PROBE=<n>`): the title's TAA dispatch (cs 0x100893aa00) for its first
 /// `n` frames: its resources and its constant buffer's words (the jitter's source).
@@ -21553,6 +21555,34 @@ impl Exec {
         } else {
             None
         };
+        // The title's TAA mask (resource 8: RGBA8, B = particle coverage, R = sparks) as an R8 hint
+        // for the upscalers (`tune upscale_mask`, the gain in percent, read each frame: 0, or any
+        // failure, leaves them as before). Guarded on the resource's format, swizzle and size: the
+        // index is the title's (TAA_CS, 01.007.000).
+        let mask_gain = super::tune::upscale_mask();
+        let mask = if mask_gain != 0 {
+            let t8 = match p.resources.get(TAA_MASK_RES) {
+                Some(Resolved::Image(t)) if t.dst_sel == 0xFAC => Some(t.clone()),
+                _ => None,
+            };
+            let src = t8.and_then(|t8| super::images::with(|im| im.upscale_tex(&t8, false, frame)).ok()).filter(|m| m.format == vk::Format::R8G8B8A8_UNORM && m.size == (tc.width, tc.height) && m.usage.contains(vk::ImageUsageFlags::SAMPLED));
+            match src.ok_or_else(|| "resource 8 is not the RGBA8 mask at the render size".to_string()).and_then(|s| super::upmerge::mask_tex(tc.width, tc.height).map(|d| (s, d))) {
+                Ok((s, dst)) => {
+                    let cap = if super::upscale::choice() == super::upscale::Kind::Fsr { 0.9 } else { 1.0 };
+                    let (gain, view, w, h) = (mask_gain as f32 / 100.0, s.view, tc.width, tc.height);
+                    super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record_mask(cb, view, &dst, w, h, gain, cap)));
+                    self.dyncache = Default::default();
+                    Some(dst)
+                }
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("upscaler: no mask ({e}): the upscalers run without one"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let inp = super::upscale::Inputs {
             color,
             depth,
@@ -21564,6 +21594,7 @@ impl Exec {
             height: uh,
             ldr: false,
             exposure: exposure_tex,
+            mask,
             jitter_x: j.map_or(0.0, |j| j.x),
             jitter_y: j.map_or(0.0, |j| j.y),
         };

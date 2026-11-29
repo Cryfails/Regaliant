@@ -2056,6 +2056,9 @@ const LABEL_LOG_CAP: usize = 1 << 15;
 
 fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, packet: u64) {
     let a = addr & !7;
+    if matches!(kind, b'I' | b'P' | b'M' | b'K' | b'E' | b'L') && queue == "gpu-gfx" && super::drawtrace::mode() != 0 {
+        super::drawtrace::note_wait(a, value, kind);
+    }
     if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains(&a)) {
         return;
     }
@@ -3509,6 +3512,9 @@ impl Cp {
     /// graphics queue are dropped (`gpu::precache`).
     pub fn new_submission(&mut self) {
         CUR_SUB.with(|c| c.set(self.sub_index));
+        if self.main_gfx && super::drawtrace::mode() != 0 {
+            super::drawtrace::note_submission(self.sub_index);
+        }
         if self.held.is_none() || self.past.is_some() || self.past_wait.is_some() {
             super::precache::end_scope(0);
             self.fe2_sync(None);

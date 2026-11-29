@@ -248,7 +248,7 @@ pub mod tune {
     Tunable { name: "slot_lead", env: "DS_SLOT_LEAD", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "submit_lanes", env: "DS_SUBMIT_LANES", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "foreign_gpu_wait", env: "DS_FOREIGN_GPU_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 20, value: AtomicU64::new(UNSET) },
@@ -259,7 +259,7 @@ pub mod tune {
     Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_sample", env: "DS_CMD_SAMPLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 1, value: AtomicU64::new(UNSET) },
-    Tunable { name: "late_place", env: "DS_LATE_PLACE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "late_place", env: "DS_LATE_PLACE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "draw_join", env: "DS_DRAW_JOIN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 

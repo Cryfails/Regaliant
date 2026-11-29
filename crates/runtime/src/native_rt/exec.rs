@@ -1826,6 +1826,23 @@ pub fn request_frame_dump() {
     FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
 }
 
+/// `native watchfrom` (control): the traces (`DS_NATIVE_EXEC_TRACE`) and the NaN watch
+/// (`DS_NATIVE_EXEC_NAN_WATCH`) start at the executor's next flip, whatever their `_FROM` says: a
+/// gate state's flip differs from run to run.
+pub fn request_watch_from() {
+    WATCH_FROM_REQ.store(true, Ordering::Relaxed);
+}
+
+static WATCH_FROM_REQ: AtomicBool = AtomicBool::new(false);
+
+/// The NaN watch's first flip (`native watchfrom`, else `DS_NATIVE_EXEC_DEPTH_WATCH_FROM`).
+fn nan_watch_from() -> u64 {
+    match super::images::WATCH_FROM.load(Ordering::Relaxed) {
+        0 => depth_watch().1,
+        w => w,
+    }
+}
+
 /// `native syncups` (control; diagnosis, alone mode): from now on each upload and each wait's
 /// snapshot first lets the work before it finish and its effects (write-backs) reach guest memory,
 /// then reads guest memory (`Run::drain_guest`): uploads that cannot bring guest memory's older
@@ -6801,6 +6818,11 @@ impl Run {
                     // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
                     // (Alone mode, no comparison: the flips carry no tag, the executor's own count.)
                     self.img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
+                    if WATCH_FROM_REQ.swap(false, Ordering::Relaxed) {
+                        let at = if alone() { self.flips + 1 } else { tag + 1 };
+                        super::images::WATCH_FROM.store(at, Ordering::Relaxed);
+                        crate::info!("native exec: traces and the NaN watch from flip {at} (`native watchfrom`)");
+                    }
                     // (`DS_NATIVE_EXEC_DEPTH_WATCH=<hex base>`, diagnosis: from the title's flip
                     // `DS_NATIVE_EXEC_DEPTH_WATCH_FROM` on, the executor's depth image at that base read
                     // back after each flip's work: the share of its texels at 0 and at 1 and their
@@ -6810,7 +6832,8 @@ impl Run {
                     // RGBA16F images at those bases (all layers) after each flip's work, a line a flip
                     // in nan-watch.csv; a rise of more than 2000 over the lowest of the last 30 flips
                     // asks for a drift check, `NAN_ONSET`.)
-                    if !nan_watch().is_empty() && tag >= depth_watch().1 {
+                    // (Alone mode: from the executor's flip, its flips carrying no tag.)
+                    if !nan_watch().is_empty() && (if alone() { self.flips } else { tag }) >= nan_watch_from() {
                         let mut counts: Vec<u64> = Vec::new();
                         // (Per image: NaN, infinite and huge (4096 or more) halves, and the box of
                         // texels holding any of them, x, y and z or layer: where the garbage is.)
@@ -6877,7 +6900,8 @@ impl Run {
                         if let Some(dir) = crate::run_dir() {
                             use std::io::Write;
                             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("nan-watch.csv")) {
-                                let _ = writeln!(f, "{tag},{},{}", counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","), details.join(","));
+                                let at = if alone() { self.flips } else { tag };
+                                let _ = writeln!(f, "{at},{},{}", counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","), details.join(","));
                             }
                         }
                     }

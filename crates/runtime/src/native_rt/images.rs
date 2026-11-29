@@ -220,11 +220,20 @@ pub fn traced(h: u64) -> bool {
 }
 
 /// `DS_NATIVE_EXEC_TRACE_FROM=<flip>`: traced programs' images logged from that flip of the
-/// executor's on (`prepare`).
+/// executor's on (`prepare`); `native watchfrom` (control) sets it to the executor's next flip
+/// (`WATCH_FROM`).
 pub fn trace_from() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let w = WATCH_FROM.load(std::sync::atomic::Ordering::Relaxed);
+    if w != 0 {
+        return w;
+    }
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
+
+/// The executor's flip `native watchfrom` asked the traces and the NaN watch to start at (0: their
+/// switches' own).
+pub static WATCH_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lines `DS_NATIVE_EXEC_IMAGE_USERS` has written (at most 400, from `DS_NATIVE_EXEC_TRACE_FROM`).
 static USERS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

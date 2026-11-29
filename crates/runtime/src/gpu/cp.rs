@@ -460,6 +460,43 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
     firsts.windows(2).all(|w| w[1] >= w[0] + min).then_some(firsts)
 }
 
+/// The main command processor's own commands of a run of `n` split for `m` workers' chunks of
+/// at least `min` commands (`Cp::plan_chunks`): `w` (`par::main_weight`) times a worker's share
+/// by count, at most `cap` with `tune main_share` (0: no cap), and at least one (the command the
+/// run is planned at, which this command processor executes next).
+fn main_part(n: usize, m: usize, w: f64, min: usize, cap: usize) -> usize {
+    let by_weight = ((n as f64 * w / (w + m as f64)).round() as usize).clamp(min, n - m * min);
+    if cap > 0 {
+        by_weight.min(cap)
+    } else {
+        by_weight
+    }
+}
+
+/// The run's costs with its workers' commands [main_n, n) that were never measured (a chunk's
+/// rest after a stop, recorded by the main command processor) at 1.25x the mean of those
+/// measured: a high estimate, so a chunk with unknown commands gets fewer (`tune main_share`).
+fn fill_unknown_costs(costs: &[f32], main_n: usize, n: usize) -> Vec<f32> {
+    let mut v = costs.to_vec();
+    let Some(region) = v.get_mut(main_n..n) else { return v };
+    let (sum, known) = region.iter().filter(|c| c.is_finite()).fold((0.0f64, 0usize), |(s, k), &c| (s + c as f64, k + 1));
+    if known == 0 {
+        return v;
+    }
+    let est = (1.25 * sum / known as f64) as f32;
+    for c in region.iter_mut().filter(|c| !c.is_finite()) {
+        *c = est;
+    }
+    v
+}
+
+/// `tune main_share`'s counters (the graphics command processor): [0 runs planned, 1 its own
+/// commands by `par_weight` alone, 2 its own commands as planned, 3 runs whose own part was
+/// capped, 4 runs with no workers' command measured (cost-table misses), 5 some measured, 6 all,
+/// 7 unknown commands filled at the high estimate, 8 ns from a run's plan to its own part's end,
+/// 9 own parts timed so, 10 the flip count at the last reset].
+pub static MAIN_SHARE: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
 /// The planned recording cost (TSC cycles) of each worker chunk of a run split at `firsts`
 /// (`cost_firsts`; `n` commands): the flight recorder's longest chunk against its plan.
 fn chunk_cost_sums(costs: &[f32], firsts: &[usize], n: usize) -> Vec<u64> {
@@ -3959,7 +3996,20 @@ impl Cp {
         // times a worker's), then equal ones for the workers' queue.
         let m = chunks - 1;
         let w = super::par::main_weight();
-        let main_n = ((n as f64 * w / (w + m as f64)).round() as usize).clamp(chunk_min, n - m * chunk_min);
+        // (`tune main_share`: the graphics command processor's own part at most that many
+        // commands, the rest to the workers' chunks.)
+        let gfx = self.main_gfx && !self.compute;
+        let cap = if gfx { super::tune::main_share() as usize } else { 0 };
+        let by_weight = main_part(n, m, w, chunk_min, 0);
+        let main_n = main_part(n, m, w, chunk_min, cap);
+        if gfx {
+            MAIN_SHARE[0].fetch_add(1, Ordering::Relaxed);
+            MAIN_SHARE[1].fetch_add(by_weight as u64, Ordering::Relaxed);
+            MAIN_SHARE[2].fetch_add(main_n as u64, Ordering::Relaxed);
+            if main_n < by_weight {
+                MAIN_SHARE[3].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let per = (n - main_n) / m;
         // At equal recording cost when the run was measured before, else at
         // equal command counts.
@@ -3973,12 +4023,36 @@ impl Cp {
             let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], seen: frame });
             rc.seen = frame;
             if rc.costs.len() == n {
-                cost_firsts(&rc.costs, main_n, n, m, chunk_min).map(|fs| {
+                // (The cost table for the workers' commands: none measured (a run not seen
+                // before: its packets' signature or length changed), some, or all.)
+                let region = &rc.costs[main_n..n];
+                let known = region.iter().filter(|c| c.is_finite()).count();
+                if gfx {
+                    let k = if known == 0 {
+                        4
+                    } else if known < region.len() {
+                        5
+                    } else {
+                        6
+                    };
+                    MAIN_SHARE[k].fetch_add(1, Ordering::Relaxed);
+                }
+                // (`tune main_share`: with half of them measured or more, the others at a high
+                // estimate, `fill_unknown_costs`, instead of an equal-count split.)
+                let filled = (cap > 0 && known > 0 && known < region.len() && known * 2 >= region.len()).then(|| {
+                    MAIN_SHARE[7].fetch_add((region.len() - known) as u64, Ordering::Relaxed);
+                    fill_unknown_costs(&rc.costs, main_n, n)
+                });
+                let costs: &[f32] = filled.as_deref().unwrap_or(rc.costs.as_slice());
+                cost_firsts(costs, main_n, n, m, chunk_min).map(|fs| {
                     // (The flight recorder's longest chunk against its plan.)
-                    let expect = if super::flightrec::on() { chunk_cost_sums(&rc.costs, &fs, n) } else { Vec::new() };
+                    let expect = if super::flightrec::on() { chunk_cost_sums(costs, &fs, n) } else { Vec::new() };
                     (fs, expect)
                 })
             } else {
+                if gfx {
+                    MAIN_SHARE[4].fetch_add(1, Ordering::Relaxed);
+                }
                 None
             }
         };
@@ -4590,6 +4664,9 @@ impl Cp {
         if i == 0 && super::runcensus::on() {
             run.census_main_end();
         }
+        if i == 0 {
+            self.note_main_own(&run);
+        }
         // (`tune run_events`: what it recorded since the last collect is part i, before the chunk's
         // turn checks its reads.)
         if let Some(pr) = self.par.as_mut() {
@@ -4678,6 +4755,9 @@ impl Cp {
             pr.next += 1;
             (pr.run.clone(), i, pr.starts[i], if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len(), pr.unheld.is_some())
         };
+        if i == 0 {
+            self.note_main_own(&run);
+        }
         // Its own work before the chunk: closed, a segment of the stretch's commit (or, the
         // stretch settled, to the GPU).
         let marker = if unheld {
@@ -5256,6 +5336,7 @@ impl Cp {
         if pr.sync {
             self.fence_pending = true;
         }
+        self.note_main_own(&pr.run);
         if self.shape() {
             crate::info!("cb shape: past a run of {} chunks from {:#x} to {:#x}, depth {}", pr.starts.len(), pr.starts.first().copied().unwrap_or(0), pr.end, self.depth);
         }
@@ -5275,6 +5356,16 @@ impl Cp {
         }
         super::par::PAST[0].fetch_add(1, Ordering::Relaxed);
         end
+    }
+
+    /// The graphics command processor's own part of `run` ended (its first collect, or going
+    /// past the run): its time from the plan (`tune main_share`'s counters; not a pipelined
+    /// run's, whose first collect waits for the stretch before it to settle).
+    fn note_main_own(&self, run: &super::par::Run) {
+        if self.main_gfx && !self.compute && run.gated == 0 {
+            MAIN_SHARE[8].fetch_add(run.age_ns(), Ordering::Relaxed);
+            MAIN_SHARE[9].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Recording past a run stopped (`HeldCp::stop`): the run's chunks are
@@ -8913,5 +9004,38 @@ mod tests {
             *x = 1.0;
         }
         assert_eq!(cost_firsts(&g, 4, 16, 3, 2), Some(vec![4, 8, 12]));
+    }
+
+    /// `tune main_share`: the main command processor's own part of a long run is capped (the
+    /// rest to the workers), a short run's is left as `par_weight` makes it, and 0 changes
+    /// nothing.
+    #[test]
+    fn par_main_share_caps_main_part() {
+        // A 1,900-command run, eight workers, weight 0.5: ~112 commands by weight alone.
+        assert_eq!(main_part(1900, 8, 0.5, 21, 0), 112);
+        assert_eq!(main_part(1900, 8, 0.5, 21, 32), 32);
+        // A run whose own part is below the cap, and one at the chunk minimum: as before.
+        assert_eq!(main_part(400, 8, 0.5, 21, 32), 24);
+        assert_eq!(main_part(64, 2, 0.5, 21, 32), 21);
+        // A cap below the chunk minimum still leaves at least one command.
+        assert_eq!(main_part(64, 2, 0.5, 21, 1), 1);
+        // The workers' chunks keep their minimum size with main's part capped.
+        let mut c = vec![1.0f32; 64];
+        let fs = cost_firsts(&c, main_part(64, 2, 0.5, 21, 8), 64, 2, 21).unwrap();
+        assert_eq!(fs, vec![8, 36]);
+        // Unknown commands among measured ones: at 1.25x the mean measured, so the chunk holding
+        // them gets fewer; main's own part (unmeasured) stays out of it.
+        for x in c.iter_mut().take(8) {
+            *x = f32::NAN;
+        }
+        for x in c.iter_mut().skip(56) {
+            *x = f32::NAN;
+        }
+        assert_eq!(cost_firsts(&c, 8, 64, 2, 21), None, "unknown commands: no split by cost");
+        let f = fill_unknown_costs(&c, 8, 64);
+        assert!(f[..8].iter().all(|x| x.is_nan()));
+        assert!(f[56..].iter().all(|&x| x == 1.25));
+        // 48 known at 1 + 8 at 1.25 = 58: the cut at 29.
+        assert_eq!(cost_firsts(&f, 8, 64, 2, 21), Some(vec![8, 37]));
     }
 }

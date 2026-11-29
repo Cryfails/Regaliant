@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 219] = [
+    static ALL: [Tunable; 220] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -254,6 +254,7 @@ pub mod tune {
     Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 20, value: AtomicU64::new(UNSET) },
     Tunable { name: "gpu_stage_words", env: "DS_GPU_STAGE_WORDS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cp_phases", env: "DS_CP_PHASES", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "main_share", env: "DS_MAIN_SHARE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1746,6 +1747,18 @@ pub mod tune {
     #[inline]
     pub fn cp_phases() -> u64 {
         get(218)
+    }
+
+    /// The graphics command processor's own part of a split run (`Cp::plan_chunks`): at most
+    /// this many commands, the rest handed to the workers' chunks (by `par_weight` alone it is
+    /// n x w / (w + workers), ~110 commands of a 1,900-command run, which the turning frames'
+    /// heavy views have ~5 more of a flip: design-mainshare.md). With it on, a run whose costs
+    /// are measured but for some commands (a chunk's rest after a stop, never measured) is still
+    /// split at equal cost, those commands at 1.25x the measured mean (a high estimate), when at
+    /// least half are measured. 0 off (the default, as before); e.g. 32 or 48.
+    #[inline]
+    pub fn main_share() -> u64 {
+        get(219)
     }
 
     /// `forward_compute` is not 0.

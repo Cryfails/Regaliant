@@ -8816,6 +8816,20 @@ fn f7_hash(a: u64, n: u64) -> u64 {
     h
 }
 
+/// `f7_hash` of bytes held in `b` (the same value as `f7_hash` over memory holding them).
+fn f7_hash_bytes(b: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mut c = b.chunks_exact(8);
+    for x in &mut c {
+        let w = u64::from_le_bytes([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]);
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+    }
+    for &x in c.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
 /// `foreign_gpu_wait` 2: `reads`, waited for on the GPU after batch `seq`, as guest memory holds
 /// them now (what a CPU reader of them would have used).
 fn f7_verify_note(seq: u64, reads: &[(u64, u64)]) {
@@ -20166,6 +20180,8 @@ impl Exec {
     /// which is recorded again from memory as it is then (`Exec::past_drop`). Err: not taken (a
     /// home, unreadable memory, too many ranges), the CPU waits.
     fn sw_speculate(&mut self, reads: &[(u64, u64)]) -> Result<(), ()> {
+        // SAFETY: as `sw_classify` (set by the caller for the whole `sync_for_stage` call).
+        let p: &Prepared = unsafe { &*(self.sw_prep as *const Prepared) };
         let done = done_seq();
         let mut add: Vec<(u64, u64, u64, u64)> = Vec::new();
         for &(a, n) in reads {
@@ -20175,7 +20191,28 @@ impl Exec {
                 SW4[6].fetch_add(1, Ordering::Relaxed);
                 return Err(());
             }
-            add.push((w, a, n, f7_hash(a, n)));
+            // The hash is of the words the preparation used (`Found::words`, in the order of
+            // `Found::reads`), not of memory now: the writer runs, and memory may have changed
+            // since the preparation read it.
+            let end = a + n;
+            let mut k = 0usize;
+            for &(ra, rn) in p.found.reads.iter() {
+                let m = (rn / 4) as usize;
+                let (x, y) = (ra.max(a), ra.saturating_add(rn).min(end));
+                if x < y {
+                    let Some(ws) = p.found.words.get(k..k + m) else {
+                        SW4[6].fetch_add(1, Ordering::Relaxed);
+                        return Err(());
+                    };
+                    let bytes: Vec<u8> = ws.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let Some(b) = bytes.get((x - ra) as usize..(y - ra) as usize) else {
+                        SW4[6].fetch_add(1, Ordering::Relaxed);
+                        return Err(());
+                    };
+                    add.push((w, x, y - x, f7_hash_bytes(b)));
+                }
+                k += m;
+            }
         }
         if add.is_empty() || self.sw_spec.len() + add.len() > SW_SPEC_MAX {
             SW4[6].fetch_add(1, Ordering::Relaxed);

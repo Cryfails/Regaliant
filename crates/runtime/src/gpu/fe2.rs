@@ -978,7 +978,13 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
                 let earlier = old >> 24 == r && (old >> 16 & 0xff) as u32 <= chunk && old & 0xffff == g;
                 (!earlier).then_some(new)
             })
-            .is_ok();
+            ;
+        if let Ok(old) = won {
+            if old >> 24 == r && (old >> 16 & 0xff) as u32 > chunk && old & 0xffff == g {
+                TAKE_OVERS.with(|c| c.set(c.get() + 1));
+            }
+        }
+        let won = won.is_ok();
         if won {
             claimed += 1;
             push(p, p + PAGE);
@@ -1094,7 +1100,20 @@ static RUN_ANS: [Mutex<RaSlot>; RA_SLOTS] = [const { Mutex::new(RaSlot { run: 0,
 /// race), with work and uploaded with the key unmoved (unexplained, the gate), stores refused because a lacking page was left to a
 /// run claim at the copy or copied by the CPU (`tune ra_claims`), with work and uploaded over a later
 /// part's claim (check mode)].
-pub static RUN_ANS_C: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
+/// Then: stores refused because the placement's uploads merged into the previous run (27), claims taken
+/// over from a later chunk of the same run (28), with work and uploaded with the key read after the check
+/// unlike the one before it (29), with work and uploaded but the pages current as they now stand (30).
+pub static RUN_ANS_C: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
+
+thread_local! {
+    static TAKE_OVERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The pages this thread's `run_claim` took over from a later chunk of the same run, so far.
+#[inline]
+pub fn take_overs() -> u64 {
+    TAKE_OVERS.with(|c| c.get())
+}
 
 thread_local! {
     static LAST_RA_KEY: std::cell::Cell<Option<(u32, u64, u64)>> = const { std::cell::Cell::new(None) };
@@ -1212,7 +1231,7 @@ fn run_ans_line() -> String {
         c[0], c[1], c[10], c[11], c[12], c[13], c[2], c[3], c[4], c[5], c[6], c[7], c[25], c[8], c[9]
     );
     if c[18] != 0 {
-        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded after the key moved before the check {}, uploaded over a later part's claim {}, uploaded and unexplained {})", c[18], c[19], c[20], c[21], c[22], c[23], c[26], c[24]);
+        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded after the key moved before the check {}, uploaded over a later part's claim {}, uploaded and unexplained {}; of the uploaded: key read after the check unlike the one before {}, pages current as they now stand {}); {} stores refused for uploads merged into the previous run, {} claims taken over from a later part", c[18], c[19], c[20], c[21], c[22], c[23], c[26], c[24], c[29], c[30], c[27], c[28]);
     }
     if c[15] != 0 && c[17] != 0 {
         let (hit, full) = (c[14] as f64 / c[15] as f64, c[16] as f64 / c[17] as f64);

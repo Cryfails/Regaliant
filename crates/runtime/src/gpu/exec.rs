@@ -26932,6 +26932,7 @@ pub fn status() -> String {
         + &const_snap_line()
         + &rec_up_line()
         + &super::stagerep::line()
+        + &super::shaders::recycle_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

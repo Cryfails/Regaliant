@@ -759,7 +759,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     if reuse.is_none() {
         STATS[0].fetch_add(1, Ordering::Relaxed);
     }
-    let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
+    let found = super::new_found(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
     mark(4);
     if phases {
         PHASE_LOCAL.with(|c| {
@@ -777,7 +777,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     Some(Ok(Prepared {
         stage,
         addr,
-        found,
+        found: found.into(),
         sgpr_data,
         user: UserData::new(user),
         map_gen,
@@ -1030,7 +1030,7 @@ pub(in crate::gpu) fn join_graphics(base: &Prepared, jf: &mut JoinFirst, user: &
     let found = if mask == 0 && reads.is_empty() {
         pool::put_pairs(reads);
         pool::put_words(words);
-        b.clone()
+        Arc::clone(b)
     } else {
         let n = b.resources.len();
         let mut resources = pool::resolved(n);
@@ -1057,14 +1057,14 @@ pub(in crate::gpu) fn join_graphics(base: &Prepared, jf: &mut JoinFirst, user: &
         unread.extend_from_slice(&b.unread);
         let mut data_loads = pool::loads(b.data_loads.len());
         data_loads.extend_from_slice(&b.data_loads);
-        Arc::new(Found { insts: b.insts.clone(), tr: b.tr.clone(), resources, res_addrs, reads: all_reads, words: all_words, unread, data_loads })
+        super::new_found(Found { insts: b.insts.clone(), tr: b.tr.clone(), resources, res_addrs, reads: all_reads, words: all_words, unread, data_loads })
     };
     give_back(items, srcs);
     Some((
         Prepared {
             stage: base.stage,
             addr: base.addr,
-            found,
+            found: found.into(),
             sgpr_data: block,
             user: UserData::new(user),
             map_gen: crate::mem::MAP_GEN.load(Ordering::Acquire),

@@ -90,7 +90,7 @@ pub mod tune {
         Tunable { name: "data_snapshots", env: "DS_DATA_SNAPSHOTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_copies", env: "DS_FORWARD_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "sync_cs", env: "DS_SYNC_CS_ON", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_min", env: "DS_PAR_MIN", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_min", env: "DS_PAR_MIN", default: 64, value: AtomicU64::new(UNSET) },
         Tunable { name: "label_early", env: "DS_LABEL_EARLY", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_min_compute", env: "DS_PAR_MIN_COMPUTE", default: 192, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_memo", env: "DS_CHAIN_MEMO", default: 1, value: AtomicU64::new(UNSET) },
@@ -230,8 +230,8 @@ pub mod tune {
         Tunable { name: "uncapped_hz", env: "DS_UNCAPPED_HZ", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_cs_groups", env: "DS_ASYNC_CS_GROUPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "upscale_exposure", env: "DS_UPSCALE_EXPOSURE", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every

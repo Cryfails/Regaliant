@@ -134,7 +134,7 @@ const HINT_MAX: usize = 70;
 #[cfg(test)]
 const NOTE_MAX: usize = 30;
 
-static ROWS: [Row; 12] = [
+static ROWS: [Row; 15] = [
     Row {
         key: "async_compute",
         label: "Async compute",
@@ -174,6 +174,36 @@ static ROWS: [Row; 12] = [
         choices: None,
         read: read_cs_groups,
         write: write_cs_groups,
+    },
+    Row {
+        key: "par_min",
+        label: "Bigger helper runs",
+        hint: "Graphics helpers take runs of 64 commands or more (Off: any size)",
+        kind: Kind::Toggle,
+        section: "CPU threads",
+        choices: None,
+        read: read_par_min,
+        write: write_par_min,
+    },
+    Row {
+        key: "turn_wake",
+        label: "Helper turn wake-up",
+        hint: "Wakes only the helper whose turn it is, ready ahead (Off: all)",
+        kind: Kind::Toggle,
+        section: "CPU threads",
+        choices: None,
+        read: read_turn_wake,
+        write: write_turn_wake,
+    },
+    Row {
+        key: "read_wait_narrow",
+        label: "Narrow read wait",
+        hint: "A read waits for its one writer batch and keeps recording",
+        kind: Kind::Toggle,
+        section: "CPU threads",
+        choices: None,
+        read: read_narrow,
+        write: write_narrow,
     },
     Row {
         key: "shader_notice",
@@ -385,6 +415,38 @@ fn write_cs_groups(on: bool) {
     set_tune("async_cs_groups", on as u64);
 }
 
+fn read_on_tune(name: &str) -> Val {
+    match tune::value(name) {
+        None => Val::new(false, "Not in this build"),
+        Some(v) => Val::onoff(v != 0),
+    }
+}
+
+fn read_par_min() -> Val {
+    read_on_tune("par_min")
+}
+
+fn write_par_min(on: bool) {
+    set_tune("par_min", if on { 64 } else { 0 });
+}
+
+fn read_turn_wake() -> Val {
+    read_on_tune("turn_wake")
+}
+
+fn write_turn_wake(on: bool) {
+    // (Live: read once per run.)
+    set_tune("turn_wake", if on { 2 } else { 0 });
+}
+
+fn read_narrow() -> Val {
+    read_on_tune("read_wait_narrow")
+}
+
+fn write_narrow(on: bool) {
+    set_tune("read_wait_narrow", on as u64);
+}
+
 fn read_uncapped_hz() -> Val {
     match tune::value("uncapped_hz") {
         None => Val::new(false, "Not in this build"),
@@ -523,6 +585,9 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
             "async_cs_groups" => push(if env_set("DS_ASYNC_CS_GROUPS") { Boot::EnvWins("DS_ASYNC_CS_GROUPS") } else { Boot::Tune("async_cs_groups", on as u64) }),
             "upscale_exposure" => push(if env_set("DS_UPSCALE_EXPOSURE") { Boot::EnvWins("DS_UPSCALE_EXPOSURE") } else { Boot::Tune("upscale_exposure", on as u64) }),
             "lod_stats" => push(if env_set("DS_LOD_STATS") { Boot::EnvWins("DS_LOD_STATS") } else { Boot::Tune("lod_stats", if on { 1 } else { 3 }) }),
+            "par_min" => push(if env_set("DS_PAR_MIN") { Boot::EnvWins("DS_PAR_MIN") } else { Boot::Tune("par_min", if on { 64 } else { 0 }) }),
+            "turn_wake" => push(if env_set("DS_TURN_WAKE") { Boot::EnvWins("DS_TURN_WAKE") } else { Boot::Tune("turn_wake", if on { 2 } else { 0 }) }),
+            "read_wait_narrow" => push(if env_set("DS_READ_WAIT_NARROW") { Boot::EnvWins("DS_READ_WAIT_NARROW") } else { Boot::Tune("read_wait_narrow", on as u64) }),
             "async_gfx_fallback" => push(if env_set("DS_ASYNC_GFX_FALLBACK") { Boot::EnvWins("DS_ASYNC_GFX_FALLBACK") } else { Boot::Tune("async_gfx_fallback", on as u64) }),
             _ => {}
         }
@@ -1757,7 +1822,8 @@ mod tests {
                 assert!(rl.note_x + menubox::text_w(note) <= menubox::W - 8.0, "{}: {note}", r.label);
             }
         }
-        assert!(l.h < 700.0, "{}", l.h);
+        // (BBFSS's window is at most 820 units high at 1080 lines.)
+        assert!(l.h < 820.0, "{}", l.h);
         // Disabled rows are the ones not in this build; the others are not.
         assert!(v.rows.iter().all(|r| r.disabled == (r.note == NOT_BUILT)));
         // The title and the footer fit.

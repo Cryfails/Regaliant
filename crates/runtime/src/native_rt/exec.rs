@@ -244,6 +244,9 @@ struct Snap {
     own_merge: Vec<(u64, Vec<(u32, u32)>)>,
     own_merge_seen: HashSet<u64>,
     merged: Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)>,
+    /// Taken late by the watcher (the label met and moved on between two looks): logged where
+    /// the executor applies it, with the title's flip (diagnosis of single wrong frames).
+    late: bool,
 }
 
 /// Every frame drawn: own pages a snapshot took for a CPU write, for the walk to read from guest
@@ -864,6 +867,7 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
         if now || late {
             if late {
                 SNAP_LATE.fetch_add(1, Ordering::Relaxed);
+                s.late = true;
             }
             s.taking = true;
             todo.push_back((*k, s.spans.clone()));
@@ -1229,6 +1233,13 @@ static WALK_OWN_NS: AtomicU64 = AtomicU64::new(0);
 /// Of the pages hashed: those of small spans (hashed whole) and those the write watch marked.
 static WALK_HASH_SMALL: AtomicU64 = AtomicU64::new(0);
 static WALK_HASH_MARKED: AtomicU64 = AtomicU64::new(0);
+/// The rest of the rule's reads: the spans worked out (the own and checked pages' gaps), the
+/// large spans' pages looked at one by one against the write watch's marks and the hashes known
+/// (time, pages), the hashes judged after hashing (time).
+static WALK_SPANS_NS: AtomicU64 = AtomicU64::new(0);
+static WALK_SCAN_NS: AtomicU64 = AtomicU64::new(0);
+static WALK_SCAN_PAGES: AtomicU64 = AtomicU64::new(0);
+static WALK_JUDGE_NS: AtomicU64 = AtomicU64::new(0);
 /// The flip log's marked pages hashed by their owning allocator (id: pages), and how many of them
 /// were the executor's own once (`OWN_RETURNED`'s pages, `Rule::returned`).
 static WALK_MARKED_OWNERS: parking_lot::Mutex<Option<HashMap<u8, u64>>> = parking_lot::Mutex::new(None);
@@ -1897,8 +1908,10 @@ struct Rule {
     /// The bytes the executor's work wrote in this frame (guest addresses): kept when a snapshot's
     /// copy of such a page is applied (`Snap::own_merge`).
     own_now_bytes: Pages,
-    /// Pages not owned: the hash of the mirror's copy (0: unreadable).
-    hashes: HashMap<u64, u64>,
+    /// Pages not owned: the hash of the mirror's copy (0: unreadable). Looked up for every page
+    /// the walk's large spans and the snapshots' spans hold: a fast hasher, as main's command
+    /// processors' hot maps. Never iterated: the order changes nothing.
+    hashes: crate::gpu::fx::Map<u64, u64>,
     /// Pages checked in this submission (intervals: many of its commands
     /// name the same large ranges).
     checked: Pages,
@@ -1915,7 +1928,7 @@ struct Rule {
     /// walked or kept.
     samples: HashMap<(u64, u64), u64>,
     /// Per MiB: a bit for each of its pages that is hashed or owned.
-    known: HashMap<u64, [u64; 4]>,
+    known: crate::gpu::fx::Map<u64, [u64; 4]>,
     /// The hash of each page the last sync wrote into the mirror.
     synced: HashMap<u64, u64>,
     /// The compared frame: each program's first dispatch's read-only ranges
@@ -2111,7 +2124,7 @@ struct FStats {
     ns_send: u64,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
-    fliplog_parts: [u64; 7],
+    fliplog_parts: [u64; 11],
     fliplog_at: Option<Instant>,
 
     walked_w: u64,
@@ -2610,7 +2623,7 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
@@ -3008,10 +3021,12 @@ impl Front {
                 WALK_OWN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
+        let t_spans = Instant::now();
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (o0, o1) in self.rule.own.gaps(first, end) {
             spans.extend(self.rule.checked.gaps(o0, o1));
         }
+        WALK_SPANS_NS.fetch_add(t_spans.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // (Every frame drawn, outside the compared frame: large spans by the write watch, the
         // pages written since the walk last looked and those never hashed. ~182 MiB a flip was
         // hashed at the main menu, of which the write watch marked ~3% written.)
@@ -3035,6 +3050,7 @@ impl Front {
                     continue;
                 }
                 self.stats.ww_looks += 1;
+                let t_scan = Instant::now();
                 let mut d = dirty.iter().peekable();
                 for p in g0..g1 {
                     let written = d.next_if(|&&x| x == p).is_some();
@@ -3058,6 +3074,8 @@ impl Front {
                         self.stats.ww_unchanged += 1;
                     }
                 }
+                WALK_SCAN_NS.fetch_add(t_scan.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                WALK_SCAN_PAGES.fetch_add(g1 - g0, Ordering::Relaxed);
                 self.rule.checked.add(g0, g1);
             }
             // (Small spans: every page hashed.)
@@ -3080,12 +3098,14 @@ impl Front {
             WALK_HASH_NS.fetch_add(th.elapsed().as_nanos() as u64, Ordering::Relaxed);
             WALK_HASH_PAGES.fetch_add(todo.len() as u64, Ordering::Relaxed);
             self.stats.hashed += PAGE * todo.len() as u64;
+            let t_judge = Instant::now();
             for (&p, &h) in todo.iter().zip(&hashes) {
                 if self.rule.hashes.get(&p) != Some(&h) {
                     ups.push(p);
                     self.rule.set_hash(p, h);
                 }
             }
+            WALK_JUDGE_NS.fetch_add(t_judge.elapsed().as_nanos() as u64, Ordering::Relaxed);
             self.last_unreadable = unreadable;
             return;
         }
@@ -4213,7 +4233,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -4346,10 +4366,10 @@ impl Front {
                     d(8),
                     d(9)
                 );
-                let parts = [WALK_WW_NS.load(Ordering::Relaxed), WALK_WW_N.load(Ordering::Relaxed), WALK_HASH_NS.load(Ordering::Relaxed), WALK_HASH_PAGES.load(Ordering::Relaxed), WALK_OWN_NS.load(Ordering::Relaxed), WALK_HASH_SMALL.load(Ordering::Relaxed), WALK_HASH_MARKED.load(Ordering::Relaxed)];
+                let parts = [WALK_WW_NS.load(Ordering::Relaxed), WALK_WW_N.load(Ordering::Relaxed), WALK_HASH_NS.load(Ordering::Relaxed), WALK_HASH_PAGES.load(Ordering::Relaxed), WALK_OWN_NS.load(Ordering::Relaxed), WALK_HASH_SMALL.load(Ordering::Relaxed), WALK_HASH_MARKED.load(Ordering::Relaxed), WALK_SPANS_NS.load(Ordering::Relaxed), WALK_SCAN_NS.load(Ordering::Relaxed), WALK_SCAN_PAGES.load(Ordering::Relaxed), WALK_JUDGE_NS.load(Ordering::Relaxed)];
                 let pp = self.stats.fliplog_parts;
                 let dp = |i: usize| parts[i].saturating_sub(pp[i]);
-                crate::info!("native flip-log: title flip {} the rule's parts: write-watch looks {:.1} ms ({} of them), pages hashed {:.1} ms ({} pages: {} of small spans, {} marked written, the rest never hashed), own pages {:.1} ms", self.flips, dp(0) as f64 / 1e6, dp(1), dp(2) as f64 / 1e6, dp(3), dp(5), dp(6), dp(4) as f64 / 1e6);
+                crate::info!("native flip-log: title flip {} the rule's parts: write-watch looks {:.1} ms ({} of them), pages hashed {:.1} ms ({} pages: {} of small spans, {} marked written, the rest never hashed), own pages {:.1} ms; the spans worked out {:.1} ms, large spans' pages looked at one by one {:.1} ms ({} pages), hashes judged {:.1} ms", self.flips, dp(0) as f64 / 1e6, dp(1), dp(2) as f64 / 1e6, dp(3), dp(5), dp(6), dp(4) as f64 / 1e6, dp(7) as f64 / 1e6, dp(8) as f64 / 1e6, dp(9), dp(10) as f64 / 1e6);
                 if let Some(m) = WALK_MARKED_OWNERS.lock().take() {
                     let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
                     let mut v: Vec<(u8, u64)> = m.into_iter().collect();
@@ -4724,6 +4744,8 @@ struct XStats {
     /// itself at its mark (the watcher had not begun them).
     snap_timeouts: u64,
     snaps_by_executor: u64,
+    /// Late snapshots logged (`snap_apply`).
+    late_logged: u64,
     /// Images cleared by zero fills or stores over their memory, and the
     /// fills that covered one with other data or with no span known
     /// (`image_fill`).
@@ -5266,6 +5288,14 @@ impl Run {
                 }
                 if took {
                     self.stats.snaps_by_executor += 1;
+                }
+                // (Diagnosis: a snapshot the watcher took late, with the title's flip of the work
+                // after it, at most 300 lines.)
+                if self.stats.late_logged < 300 {
+                    if let Some(s) = SNAPS.lock().get(&k).filter(|s| s.late) {
+                        self.stats.late_logged += 1;
+                        crate::info!("native exec: a snapshot taken late applied at title flip {} (the executor's {}): label {:#x} func {} reference {:#x} mask {:#x}, at the walk {:x?}, guest now {:x?}, {:.1} ms after the walk made it", self.img.title_flip, self.flips, s.addr, s.func, s.reference, s.mask, s.walk_value, guest_value(s.addr, s.wide), s.created.elapsed().as_secs_f64() * 1e3);
+                    }
                 }
                 if fliplog && t0.elapsed() >= Duration::from_millis(20) {
                     let what = SNAPS.lock().get(&k).map(|s| format!("label {:#x} func {} reference {:#x} mask {:#x}, at the walk {:x?}, guest now {:x?}, done {}", s.addr, s.func, s.reference, s.mask, s.walk_value, guest_value(s.addr, s.wide), s.done)).unwrap_or_else(|| "gone".into());

@@ -612,7 +612,12 @@ impl<'a> Reader<'a> {
             let (g2, lo, hi, n, r) = super::forward::view_ranges();
             let c = (g2, ep, lo, hi, n, r);
             READ_LEAN[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            FWD_SNAP.with(|s| s.set(c));
+            // (Forwarding inactive here skips nothing; not kept, so a later active stage at the
+            // same generation and epoch, after `suspend_stage` or before `stage_begin`, takes its
+            // own ranges.)
+            if !(lo == 0 && hi == u64::MAX && n > 8) {
+                FWD_SNAP.with(|s| s.set(c));
+            }
             c
         };
         self.fgen = c.0;

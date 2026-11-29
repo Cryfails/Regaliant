@@ -14,6 +14,7 @@ mod cpucheck;
 mod exception;
 mod gpu;
 mod guestprof;
+mod hostprof;
 mod heap;
 mod heapsites;
 mod hosted;
@@ -2562,6 +2563,7 @@ This happens when other software takes that range. Restart the PC and try again.
     gpu::capture::init_from_env();
     gpu::start_profiler();
     guestprof::start();
+    hostprof::start();
     hostload::start();
     if std::env::var_os("DS_TEST_FAULT").is_some() {
         info!("DS_TEST_FAULT: writing to an invalid address from host code");

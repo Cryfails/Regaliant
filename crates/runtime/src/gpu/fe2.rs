@@ -760,6 +760,7 @@ pub fn note_place_parts(map: u64, begin: u64, batch: u64, after: u64) {
 
 /// Clears the checks by caller (`profile reset`).
 pub fn reset_callers() {
+    super::takealloc::reset();
     reset_up_census();
     take_census_reset();
     for c in BY_CALLER.iter().flatten().chain(BY_CALLER_FIRST.iter().flatten()).chain(QUIET_TAKES.iter().flatten()).chain(BY_SOURCE.iter().flatten()) {

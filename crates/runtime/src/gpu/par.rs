@@ -234,6 +234,21 @@ pub struct Run {
     /// A graphics run that goes across events (`tune run_events`): what its parts write on
     /// the GPU (None: it goes across none).
     pub ev: Option<Arc<RunWrites>>,
+    /// Each worker chunk's planned recording cost (TSC cycles; empty: not split at measured
+    /// costs or the flight recorder off): the flight recorder's longest chunk against its plan.
+    pub expect: Box<[u64]>,
+    /// `tune chunk_steal` as the run was planned (0: its chunks never split; set only for the
+    /// graphics queue's runs that are not held, gated or across events).
+    pub steal: u32,
+    /// Per chunk, its split once it made one (`Splitter`), the recorders of the run waiting
+    /// for a share (`linger`), the chunks whose recording has not ended, and the recording
+    /// time (TSC cycles) and count of the chunks that ended unsplit (the run's mean chunk).
+    steals: Box<[std::sync::OnceLock<Arc<Steal>>]>,
+    idle: AtomicUsize,
+    recording: AtomicUsize,
+    fin: [AtomicU64; 2],
+    steal_lock: Mutex<()>,
+    steal_cv: Condvar,
 }
 
 /// A gated run's chunk dropped at its turn (`Run::gated`): posted stopped at its start, the
@@ -278,6 +293,185 @@ impl RunWrites {
 
 /// Why a chunk of a run across events was dropped at its turn (`RunWrites`).
 pub const EV_DROP: &str = "read an earlier part's GPU writes after an event (dropped at its turn)";
+
+/// Why a split chunk (`tune chunk_steal`) is posted stopped before its end with shares after
+/// the stop that went: the main command processor records on from the stop and cancels the rest
+/// of the run (later parts may have left pages to those shares' claims), as for `EV_DROP`.
+pub const STEAL_DROP: &str = "a share of a split chunk stopped or failed (the shares after it dropped)";
+
+/// The most shares a chunk's split hands to idle recorders, and the front end 2 part ids per
+/// chunk of a run with `tune chunk_steal` (its first share and the others, in turn order:
+/// `Exec::fe2_share`'s claims follow the parts' order).
+pub const MAX_STOLEN: usize = 3;
+const PART_STRIDE: usize = MAX_STOLEN + 1;
+
+/// A share's claim (`Steal::claim`): open, taken by an idle recorder, merged into the recording of
+/// the share before it (its recorder came to its start before any idle recorder took it).
+const SHARE_OPEN: u8 = 0;
+const SHARE_TAKEN: u8 = 1;
+const SHARE_MERGED: u8 = 2;
+
+/// The front end 2 part of share `b` of chunk `i` (`Exec::fe2_share`: main's own part 0; chunk i
+/// part i + 1, or with `tune chunk_steal` i * PART_STRIDE + 1 + b).
+fn part_of(run: &Run, i: usize, b: usize) -> usize {
+    if run.steal != 0 { i * PART_STRIDE + 1 + b } else { i + 1 }
+}
+
+/// A chunk's split (`tune chunk_steal`): its shares in program order, share 0 the rest of its
+/// own recording, the others with the state at their start (walked as the planner walks chunk
+/// starts), each claimed once; the shares' recorders submit in order (`turn`: shares committed),
+/// the last one posts the chunk (`segment_post`).
+pub struct Steal {
+    /// The chunk's recording start (TSC): its wall time once all its shares are recorded.
+    t0: u64,
+    shares: Vec<Share>,
+    claim: Vec<std::sync::atomic::AtomicU8>,
+    turn: AtomicUsize,
+    /// A share stopped or failed before the chunk's end: the shares after it are dropped.
+    abandoned: AtomicBool,
+    acc: Mutex<StealAcc>,
+}
+
+struct Share {
+    from: u64,
+    to: u64,
+    state: Mutex<Option<Box<ChunkState>>>,
+}
+
+/// What the shares committed so far add up to, in program order: their per-command costs, writes,
+/// last batch, recording cycles, latest recording end (TSC) and the cycles idle recorders took.
+#[derive(Default)]
+struct StealAcc {
+    costs: Vec<u32>,
+    writes: super::ranges::Ranges,
+    last: Option<u64>,
+    rec: u64,
+    end: u64,
+    moved: u64,
+}
+
+impl Steal {
+    fn new(t0: u64, shares: Vec<Share>) -> Steal {
+        let claim = (0..shares.len()).map(|b| std::sync::atomic::AtomicU8::new(if b == 0 { SHARE_MERGED } else { SHARE_OPEN })).collect();
+        Steal { t0, shares, claim, turn: AtomicUsize::new(0), abandoned: AtomicBool::new(false), acc: Mutex::new(StealAcc::default()) }
+    }
+}
+
+/// The share boundaries of what a chunk has left (`tune chunk_steal`): its commands' ends from
+/// where it is (`ends`) split into `p` + 1 shares of equal command counts; the starts of shares
+/// 1..=p (each the end of a command, as the planner's chunk starts).
+fn share_starts(ends: &[u64], p: usize) -> Vec<u64> {
+    let q = ends.len() / (p + 1);
+    if p == 0 || q == 0 {
+        return Vec::new();
+    }
+    (1..=p).map(|j| ends[j * q - 1]).collect()
+}
+
+/// A worker's chunk while it records (`Cp::run_chunk`; `tune chunk_steal`): past its budget (the
+/// factor times the run's mean unsplit chunk so far) with a recorder of the run idle, what it has
+/// left splits once (`split`); at the end of its share it takes the next one no idle recorder took
+/// (`extend`). An idle recorder's share has one too, never splitting.
+pub struct Splitter {
+    run: Arc<Run>,
+    i: usize,
+    t0: u64,
+    tried: bool,
+    steal: Option<Arc<Steal>>,
+    /// The last share this recording covers.
+    last: usize,
+}
+
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+impl Splitter {
+    fn chunk(run: Arc<Run>, i: usize) -> Splitter {
+        Splitter { run, i, t0: tsc(), tried: false, steal: None, last: 0 }
+    }
+
+    fn share(run: Arc<Run>, i: usize, steal: Arc<Steal>, b: usize) -> Splitter {
+        Splitter { run, i, t0: tsc(), tried: true, steal: Some(steal), last: b }
+    }
+
+    /// Whether the chunk is past its budget with an idle recorder (`cmds`: commands recorded).
+    #[inline]
+    pub fn want(&mut self, cmds: u64) -> bool {
+        if self.tried || cmds < 2 {
+            return false;
+        }
+        let n = self.run.fin[1].load(Ordering::Relaxed);
+        if n == 0 {
+            return false;
+        }
+        let el = tsc().wrapping_sub(self.t0);
+        if (el as u128) * (n as u128) * 10 <= (self.run.steal as u128) * (self.run.fin[0].load(Ordering::Relaxed) as u128) {
+            return false;
+        }
+        self.run.idle.load(Ordering::Relaxed) > 0
+    }
+
+    /// Splits what is left from `cur` (the next command, not recorded) to `to` among this
+    /// recording and up to `MAX_STOLEN` idle recorders (`st`: the state at `cur`): the end of
+    /// this recording's own share, or None (too little left; tried once a chunk).
+    pub fn split(&mut self, st: ChunkState, cur: u64, to: u64, cmds: u64, compute: bool) -> Option<u64> {
+        self.tried = true;
+        let ends = super::cp::chunk_command_ends(cur, to, compute);
+        let el = tsc().wrapping_sub(self.t0);
+        let rest = el / cmds.max(1) * ends.len() as u64;
+        let hz = super::threadcpu::tsc_hz();
+        let (min_rest, min_share) = ((hz * 150e-6) as u64, (hz * 60e-6) as u64);
+        let idle = self.run.idle.load(Ordering::Acquire);
+        let p = idle.min(MAX_STOLEN).min((rest / min_share.max(1)).saturating_sub(1) as usize).min((ends.len() / 2).saturating_sub(1));
+        let starts = share_starts(&ends, p);
+        if rest < min_rest || starts.is_empty() {
+            STEAL[10].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let mut shares = Vec::with_capacity(starts.len() + 1);
+        shares.push(Share { from: cur, to: starts[0], state: Mutex::new(None) });
+        let mut st = st;
+        let mut at = cur;
+        for (j, &s) in starts.iter().enumerate() {
+            super::cp::walk_chunk_state(&mut st, at, s);
+            at = s;
+            let end = starts.get(j + 1).copied().unwrap_or(to);
+            shares.push(Share { from: s, to: end, state: Mutex::new(Some(Box::new(st.clone()))) });
+        }
+        let steal = Arc::new(Steal::new(self.t0, shares));
+        if self.run.steals[self.i].set(steal.clone()).is_err() {
+            return None;
+        }
+        self.steal = Some(steal);
+        self.last = 0;
+        STEAL[0].fetch_add(1, Ordering::Relaxed);
+        STEAL[1].fetch_add(starts.len() as u64, Ordering::Relaxed);
+        self.run.steal_notify();
+        Some(starts[0])
+    }
+
+    /// At the end of this recording's shares: the next share's end when no idle recorder took
+    /// it (merged into this recording), else None.
+    pub fn extend(&mut self) -> Option<u64> {
+        let s = self.steal.as_ref()?;
+        let nx = self.last + 1;
+        if nx < s.shares.len() && s.claim[nx].compare_exchange(SHARE_OPEN, SHARE_MERGED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.last = nx;
+            s.shares[nx].state.lock().take();
+            STEAL[3].fetch_add(1, Ordering::Relaxed);
+            return Some(s.shares[nx].to);
+        }
+        None
+    }
+}
+
+/// Chunk steals (`tune chunk_steal`): [0 chunks split, 1 shares split off, 2 shares idle
+/// recorders took, 3 shares merged back into the recording before, 4 TSC cycles the idle
+/// recorders recorded, 5 the split chunks' recording summed (one recorder's length), 6 their
+/// wall time (start to the last share's end), 7 the most of 5, 8 the most of 6, 9 split chunks
+/// dropped (`STEAL_DROP`), 10 splits refused (too little left), 11 split chunks posted].
+pub static STEAL: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// Run ids (`Run::id`; 0: none).
 static RUN_IDS: AtomicU64 = AtomicU64::new(1);
@@ -327,7 +521,60 @@ impl Run {
             prior: std::sync::OnceLock::new(),
             prev: 0,
             ev: None,
+            expect: Box::new([]),
+            steal: 0,
+            steals: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+            idle: AtomicUsize::new(0),
+            recording: AtomicUsize::new(n),
+            fin: [AtomicU64::new(0), AtomicU64::new(0)],
+            steal_lock: Mutex::new(()),
+            steal_cv: Condvar::new(),
         }
+    }
+
+    /// Wakes the recorders waiting in the run for a share or for their share's turn (`tune
+    /// chunk_steal`).
+    fn steal_notify(&self) {
+        let _g = self.steal_lock.lock();
+        self.steal_cv.notify_all();
+    }
+
+    /// Waits until `ready` holds (a share's turn; `tune chunk_steal`).
+    fn steal_wait(&self, ready: impl Fn() -> bool) {
+        if ready() {
+            return;
+        }
+        let mut spins = 0;
+        let limit = super::tune::par_spins();
+        while spins < limit && !ready() {
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        let mut g = self.steal_lock.lock();
+        while !ready() {
+            let _ = self.steal_cv.wait_for(&mut g, std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A share of a chunk's split no recorder has taken, claimed for this one: (chunk, split,
+    /// share).
+    fn take_share(&self) -> Option<(usize, Arc<Steal>, usize)> {
+        for (i, slot) in self.steals.iter().enumerate() {
+            let Some(s) = slot.get() else { continue };
+            if s.abandoned.load(Ordering::Acquire) {
+                continue;
+            }
+            for b in 1..s.shares.len() {
+                if s.claim[b].compare_exchange(SHARE_OPEN, SHARE_TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    return Some((i, s.clone(), b));
+                }
+            }
+        }
+        None
+    }
+
+    fn has_open_share(&self) -> bool {
+        self.steals.iter().filter_map(|x| x.get()).any(|s| !s.abandoned.load(Ordering::Acquire) && s.claim.iter().any(|c| c.load(Ordering::Acquire) == SHARE_OPEN))
     }
 
     /// A gated run's `prior` (`Cp::past_settle`, `Cp::par_plan`'s census): once, before any turn.
@@ -539,6 +786,9 @@ impl Run {
             unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(w.as_ptr() as *const core::ffi::c_void) };
         }
         self.notify();
+        if self.steal != 0 {
+            self.steal_notify();
+        }
         let t = std::time::Instant::now();
         let mut logged = false;
         while self.active.load(Ordering::SeqCst) != 0 {
@@ -890,7 +1140,7 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
 
 /// Records, submits and posts chunks of `run` until none is left or the run
 /// is cancelled.
-fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
+fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool) {
     let mut first = true;
     let lap = |k: usize, t: &mut std::time::Instant| {
         let now = std::time::Instant::now();
@@ -904,7 +1154,13 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             return;
         }
         let i = run.next.fetch_add(1, Ordering::AcqRel);
-        let Some((state, from, to)) = run.chunks.get(i) else { return };
+        let Some((state, from, to)) = run.chunks.get(i) else {
+            // (`tune chunk_steal`: an idle recorder of the run while its chunks record.)
+            if run.steal != 0 && k == 0 {
+                linger(w, run);
+            }
+            return;
+        };
         let Some(state) = state.lock().take() else { return };
         let (from, to) = (*from, *to);
         let rc = super::runcensus::on();
@@ -929,7 +1185,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         cp.chunk_waits = run.passed_waits.clone();
         cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
-        cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
+        cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { part_of(run, i, 0) });
         cp.chunk_start();
         cp.ev_chunk_begin(run.ev.clone(), i + 1, from);
         if run.held {
@@ -938,10 +1194,36 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             cp.gated_chunk_begin(run.held_writes.clone(), run.held_keys.clone());
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
+        // (`tune chunk_steal`: the chunk may split once it overruns, `Splitter`.)
+        let steal = run.steal != 0 && k == 0;
+        if steal {
+            cp.chunk_split = Some(Box::new(Splitter::chunk(run.clone(), i)));
+        }
         lap(1, &mut t);
         let fr = if k == 0 && super::flightrec::on() { super::flightrec::now() } else { 0 };
+        let c0 = if steal { tsc() } else { 0 };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
-        super::flightrec::chunk(fr);
+        let c1 = if steal { tsc() } else { 0 };
+        // (Its split, if it made one: the shares it covers; else its time counts for the run's mean.)
+        // (A recording that panicked lost its splitter: a split it made is still posted, dropped.)
+        let seg = cp.chunk_split.take().and_then(|sp| {
+            let last = sp.last;
+            sp.steal.map(|s| (s, last, c1.wrapping_sub(c0), c1))
+        });
+        let seg = if steal && seg.is_none() && r.is_err() { run.steals[i].get().map(|s| (s.clone(), 0, c1.wrapping_sub(c0), c1)) } else { seg };
+        if fr != 0 {
+            let (slow, op, _) = cp.chunk_slow;
+            super::flightrec::chunk_detail(fr, super::flightrec::ChunkDetail { cmds: cp.chunk_cmds as u32, first: from, slow_op: op, slow_cyc: slow, expect_cyc: run.expect.get(i).copied().unwrap_or(0), kind: seg.is_some() as u8 });
+        }
+        if steal {
+            if seg.is_none() {
+                run.fin[0].fetch_add(c1.wrapping_sub(c0), Ordering::Relaxed);
+                run.fin[1].fetch_add(1, Ordering::Relaxed);
+            }
+            if run.recording.fetch_sub(1, Ordering::AcqRel) == 1 {
+                run.steal_notify();
+            }
+        }
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         let rec_ns = if rc { t.elapsed().as_nanos() as u64 } else { 0 };
@@ -1038,7 +1320,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             }
         }
         let tc = rc.then(std::time::Instant::now);
-        commit(run, i, cp, stopped, failed, state, pre, from, gated);
+        commit(run, i, cp, stopped, failed, state, pre, from, gated, seg);
         if let Some(tc) = tc {
             super::runcensus::chunk_end(run.id, tc.elapsed().as_nanos() as u64, rec_ns);
         }
@@ -1106,8 +1388,10 @@ fn gate_drop(run: &Run, h: &super::exec::HeldChunk) -> bool {
 /// record, `Run::gated`) is checked first (`gate_drop`): dropped, it is discarded and posted
 /// stopped at its start `from` (`GATED_DROP`); else its image notes go to the image cache and its
 /// forwarded copies become everyone's, in turn order, before its batches are submitted.
+/// A chunk that split (`tune chunk_steal`; `seg`: its split, the last share it recorded, its
+/// recording's TSC cycles and end) posts once its last share is committed (`segment_post`).
 #[allow(clippy::too_many_arguments)]
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>) {
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>, seg: Option<(Arc<Steal>, usize, u64, u64)>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     // (`tune run_events`: at its turn every earlier part's writes are known; a CPU read after an
@@ -1115,7 +1399,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     // start, `RunWrites`.)
     let ev_drop = granted && !failed && run.ev.is_some() && cp.ev_validate(true);
     let stopped = if ev_drop { Some(from) } else { stopped };
-    if run.turn_mode == 2 && granted && !failed && !ev_drop && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if run.turn_mode == 2 && granted && !failed && !ev_drop && seg.is_none() && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // The next chunk spins through this commit and takes its turn without a wake-up.
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(run.words[i + 1].as_ptr() as *const core::ffi::c_void) };
         TURNQ[7].fetch_add(1, Ordering::Relaxed);
@@ -1160,6 +1444,11 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     };
     let stopped = done.stopped;
     drop(cp);
+    if let Some((s, last, rec, end)) = seg {
+        segment_post(run, i, &s, last, done, rec, end, false);
+        lap4(&mut t);
+        return;
+    }
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
     // (The next chunk follows this one's end directly; else the notify is main's, for the posting.)
@@ -1167,6 +1456,151 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         run.notify();
     }
     lap4(&mut t);
+}
+
+/// A recording of shares [.., `last`] of chunk `i`'s split `s` committed (`done`: what it
+/// submitted; `rec`, `end`: its recording's TSC cycles and end; `thief`: an idle recorder's): its
+/// costs, writes and last batch join the chunk's. One that ran to its end before the chunk's
+/// end passes the shares' turn on; the last share, or one that stopped or failed, posts the
+/// chunk: stopped before the chunk's end with shares after it, as `STEAL_DROP` (those shares go,
+/// the main command processor records on from the stop and cancels the rest of the run).
+#[allow(clippy::too_many_arguments)]
+fn segment_post(run: &Run, i: usize, s: &Steal, last: usize, done: Done, rec: u64, end: u64, thief: bool) {
+    let final_share = last + 1 >= s.shares.len();
+    let mut acc = s.acc.lock();
+    acc.costs.extend_from_slice(&done.costs);
+    if !done.writes.is_empty() {
+        acc.writes.extend(&done.writes);
+    }
+    acc.last = acc.last.max(done.last);
+    acc.rec += rec;
+    acc.end = acc.end.max(end);
+    if thief {
+        acc.moved += rec;
+    }
+    if done.stopped.is_none() && !final_share {
+        drop(acc);
+        s.turn.store(last + 1, Ordering::Release);
+        run.steal_notify();
+        return;
+    }
+    let a = std::mem::take(&mut *acc);
+    drop(acc);
+    let why = if final_share {
+        done.why
+    } else {
+        s.abandoned.store(true, Ordering::Release);
+        STEAL[9].fetch_add(1, Ordering::Relaxed);
+        STEAL_DROP
+    };
+    let wall = a.end.saturating_sub(s.t0);
+    STEAL[4].fetch_add(a.moved, Ordering::Relaxed);
+    STEAL[5].fetch_add(a.rec, Ordering::Relaxed);
+    STEAL[6].fetch_add(wall, Ordering::Relaxed);
+    STEAL[7].fetch_max(a.rec, Ordering::Relaxed);
+    STEAL[8].fetch_max(wall, Ordering::Relaxed);
+    STEAL[11].fetch_add(1, Ordering::Relaxed);
+    super::flightrec::stolen(a.moved);
+    let stopped = done.stopped;
+    run.results.lock()[i] = Some(Done { stopped, state: done.state, last: a.last, why, costs: a.costs, writes: a.writes, held: None, worker: 0 });
+    run.posted.store(i + 1, Ordering::Release);
+    if !(stopped.is_none() && run.pass_turn(i + 2, false)) {
+        run.notify();
+    }
+    if !final_share {
+        run.steal_notify();
+    }
+}
+
+/// A worker without a chunk of `run` (`tune chunk_steal`): an idle recorder of it, taking the
+/// shares chunks split off (`record_share`) until no chunk records any more (none can split
+/// then), the run is cancelled or done, another run waits for it, or 50 ms.
+fn linger(w: &Worker, run: &Arc<Run>) {
+    run.idle.fetch_add(1, Ordering::AcqRel);
+    let t = std::time::Instant::now();
+    loop {
+        if run.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some((i, s, b)) = run.take_share() {
+            run.idle.fetch_sub(1, Ordering::AcqRel);
+            record_share(w, run, i, s, b);
+            run.idle.fetch_add(1, Ordering::AcqRel);
+            continue;
+        }
+        if run.recording.load(Ordering::Acquire) == 0 || run.posted.load(Ordering::Acquire) >= run.chunks.len() || w.has_job.load(Ordering::Acquire) || t.elapsed() > std::time::Duration::from_millis(50) {
+            break;
+        }
+        let mut g = run.steal_lock.lock();
+        if run.cancelled.load(Ordering::Acquire) || run.recording.load(Ordering::Acquire) == 0 || run.has_open_share() {
+            continue;
+        }
+        let _ = run.steal_cv.wait_for(&mut g, std::time::Duration::from_millis(1));
+    }
+    run.idle.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Share `b` of chunk `i`'s split `s` recorded by this idle recorder (`tune chunk_steal`) from
+/// its walked start state, with the shares after it that no other took (`Splitter::extend`), as
+/// its own part of the run (`part_of`); submitted once the shares before it are, then `segment_post`.
+fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
+    let share = &s.shares[b];
+    let (from, to) = (share.from, share.to);
+    let state = share.state.lock().take().expect("a chunk's share taken twice");
+    let mut cp = w.cp.lock();
+    cp.set_chunk_state(&state);
+    cp.set_hs_seg(run.hs_seg);
+    cp.chunk_waits = run.passed_waits.clone();
+    cp.set_run_writes(run.cp_writes.iter().filter(|x| x.0 < from).map(|x| (x.1, x.2)).collect());
+    cp.fe2_set_view(run.fe2_view);
+    cp.fe2_set_run(run.id, part_of(run, i, b));
+    cp.chunk_start();
+    cp.ev_chunk_begin(None, i + 1, from);
+    cp.chunk_costs = Some(Vec::with_capacity(256));
+    cp.chunk_split = Some(Box::new(Splitter::share(run.clone(), i, s.clone(), b)));
+    let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
+    let c0 = tsc();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+    let c1 = tsc();
+    let last = cp.chunk_split.take().map_or(b, |sp| sp.last);
+    if fr != 0 {
+        let (slow, op, _) = cp.chunk_slow;
+        super::flightrec::chunk_detail(fr, super::flightrec::ChunkDetail { cmds: cp.chunk_cmds as u32, first: from, slow_op: op, slow_cyc: slow, expect_cyc: 0, kind: 2 });
+    }
+    STEAL[2].fetch_add(1, Ordering::Relaxed);
+    let failed = r.is_err();
+    let stopped = r.unwrap_or(Some(from));
+    cp.chunk_finish();
+    cp.fe2_set_run(0, 0);
+    // (Its result before its turn: what reads only this worker's state.)
+    let pre = (!failed).then(|| {
+        let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+        let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
+        let mut costs = cp.chunk_costs.take().unwrap_or_default();
+        // (Its first command carries the recording's setup: the mean of the others in its place.)
+        if costs.len() >= 2 {
+            let m = costs[1..].iter().map(|&c| c as u64).sum::<u64>() / (costs.len() - 1) as u64;
+            costs[0] = m as u32;
+        }
+        Pre { writes, why, state: cp.chunk_state(), costs }
+    });
+    run.steal_wait(|| s.turn.load(Ordering::Acquire) >= b || s.abandoned.load(Ordering::Acquire) || run.cancelled.load(Ordering::Acquire));
+    if run.cancelled.load(Ordering::Acquire) || s.abandoned.load(Ordering::Acquire) {
+        cp.worker_discard();
+        return;
+    }
+    let done = match pre {
+        None => {
+            cp.worker_discard();
+            Done { stopped: Some(from), state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        }
+        Some(p) => {
+            let last_seq = submit_timed(&mut cp);
+            Done { stopped, state: p.state, last: last_seq, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
+        }
+    };
+    drop(cp);
+    segment_post(run, i, &s, last, done, c1.wrapping_sub(c0), c1, true);
 }
 
 /// A gated run's chunk kept at its turn: its image notes go to the image cache (in turn order,
@@ -1270,6 +1704,9 @@ pub fn reset_stats() {
     }
     PIPE_NOT.lock().clear();
     for c in &TURNQ {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in &STEAL {
         c.store(0, Ordering::Relaxed);
     }
     for c in IDLE.iter().flatten() {
@@ -1391,7 +1828,33 @@ pub fn status() -> String {
             )
         }
     };
-    past + &turns + &format!(
+    let steals = {
+        let v = |i: usize| STEAL[i].load(Ordering::Relaxed);
+        if super::tune::chunk_steal() == 0 && v(0) == 0 {
+            String::new()
+        } else {
+            let ms = |c: u64| c as f64 * 1e3 / super::threadcpu::tsc_hz();
+            let n = v(11).max(1);
+            format!(
+                "    chunk steals (`tune chunk_steal` {}): {} chunks split past {:.1}x their run's mean ({} shares split off: {} taken by idle recorders, {} merged back into the recording before), {:.1} ms recorded by the idle recorders; split chunks posted {}, dropped {} (a share stopped or failed); a split chunk's length on one recorder {:.2} ms on average (most {:.2}), as recorded {:.2} ms (most {:.2}); splits refused {} (too little left)\n",
+                super::tune::chunk_steal(),
+                v(0),
+                super::tune::chunk_steal() as f64 / 10.0,
+                v(1),
+                v(2),
+                v(3),
+                ms(v(4)),
+                v(11),
+                v(9),
+                ms(v(5)) / n as f64,
+                ms(v(7)),
+                ms(v(6)) / n as f64,
+                ms(v(8)),
+                v(10)
+            )
+        }
+    };
+    past + &turns + &steals + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),
@@ -1431,4 +1894,52 @@ pub fn status() -> String {
                 )
             }
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn par_share_starts_equal_counts() {
+        let ends: Vec<u64> = (1..=10).map(|k| k * 0x10).collect();
+        assert_eq!(share_starts(&ends, 1), vec![0x50]);
+        assert_eq!(share_starts(&ends, 3), vec![0x20, 0x40, 0x60]);
+        assert!(share_starts(&ends, 0).is_empty());
+        assert!(share_starts(&ends[..2], 3).is_empty());
+    }
+
+    #[test]
+    fn par_steal_share_claimed_once() {
+        let run = Arc::new(Run::new(Vec::new()));
+        let shares = (0..4u64).map(|b| Share { from: b * 16, to: b * 16 + 16, state: Mutex::new(None) }).collect();
+        let s = Arc::new(Steal::new(0, shares));
+        // (The chunk's own recording at the end of share 0; an idle recorder took share 2.)
+        let mut own = Splitter::share(run.clone(), 0, s.clone(), 0);
+        assert!(s.claim[2].compare_exchange(SHARE_OPEN, SHARE_TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        assert_eq!(own.extend(), Some(32));
+        assert_eq!(own.last, 1);
+        assert_eq!(own.extend(), None);
+        // (The idle recorder of share 2 merges share 3, which no one took.)
+        let mut thief = Splitter::share(run.clone(), 0, s.clone(), 2);
+        assert_eq!(thief.extend(), Some(64));
+        assert_eq!(thief.last, 3);
+        assert_eq!(thief.extend(), None);
+        assert!(s.claim.iter().all(|c| c.load(Ordering::Acquire) != SHARE_OPEN));
+    }
+
+    #[test]
+    fn par_steal_parts_in_turn_order() {
+        let mut run = Run::new(Vec::new());
+        assert_eq!((part_of(&run, 0, 0), part_of(&run, 3, 0)), (1, 4));
+        run.steal = 20;
+        let mut prev = 0;
+        for i in 0..8 {
+            for b in 0..=MAX_STOLEN {
+                let p = part_of(&run, i, b);
+                assert!(p > prev);
+                prev = p;
+            }
+        }
+    }
 }

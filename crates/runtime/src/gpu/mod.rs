@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 216] = [
+    static ALL: [Tunable; 217] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -251,6 +251,7 @@ pub mod tune {
     Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "foreign_gpu_wait", env: "DS_FOREIGN_GPU_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1702,6 +1703,19 @@ pub mod tune {
     #[inline]
     pub fn run_events() -> u64 {
         get(215)
+    }
+
+    /// F5: a graphics worker's chunk that records longer than this many tenths of its run's mean
+    /// chunk (the run's chunks that ran to their end so far) while a recorder of the run is idle
+    /// splits what it has left at command boundaries: it keeps the first share, the idle recorders
+    /// (workers that finished their chunks, or were given the run without one) take the others,
+    /// recorded at once from walked start states and submitted in turn order after it, before the
+    /// next chunk (`par::Splitter`, `par::Steal`). Not in held, gated (`pipe_runs`) or
+    /// event-crossing (`run_events`) runs, nor on the compute queues. 0 off (the default, as
+    /// before); e.g. 20: at 2x the mean.
+    #[inline]
+    pub fn chunk_steal() -> u64 {
+        get(216)
     }
 
     /// `forward_compute` is not 0.

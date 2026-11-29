@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 224] = [
+    static ALL: [Tunable; 227] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -259,6 +259,10 @@ pub mod tune {
     Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_sample", env: "DS_CMD_SAMPLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 1, value: AtomicU64::new(UNSET) },
+    // (224 and 225: placeholders for P1 `late_place` and P2, renumbered at the merge.)
+    Tunable { name: "reserved_224", env: "DS_RESERVED_224", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_225", env: "DS_RESERVED_225", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "overlap", env: "DS_OVERLAP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1812,6 +1816,20 @@ pub mod tune {
     #[inline]
     pub fn cmd_trim() -> bool {
         get(223) != 0
+    }
+
+    /// P3 frame overlap (design-p3.md, `exec::overlap`): a compute command processor whose
+    /// dispatch would wait on the CPU for another queue's unfinished batch writing the words its
+    /// preparation read goes on past the wait instead, held (`Cp::ov_started`): its stages are
+    /// prepared with the words as read (their written ranges hashed), and the stretch settles as
+    /// soon as the writers completed or at a stop (a label wait, a buffer's end, a packet held
+    /// recording refuses): committed when every such word is the same then and no batch
+    /// submitted meanwhile wrote what it read on the CPU, else dropped and recorded again. 0 off
+    /// (the default, as before); 1 census (counted, waits as before); 2 on; 3 check (on, and every
+    /// CPU read of a stretch compared at its settle). Live.
+    #[inline]
+    pub fn overlap() -> u64 {
+        get(226)
     }
 
     /// `forward_compute` is not 0.

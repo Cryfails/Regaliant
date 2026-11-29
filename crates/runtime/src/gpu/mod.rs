@@ -1716,6 +1716,9 @@ pub mod tune {
     /// before); e.g. 20: at 2x the mean.
     #[inline]
     pub fn chunk_steal() -> u64 {
+        get(216)
+    }
+
     /// A stage's data loads (`Plan::load_data`: words only copied into its SGPR data) over a
     /// range an unfinished batch of another queue writes: copied into the stage's SGPR data on
     /// the GPU (`Exec::stage_words_on_gpu`: from front end 2's mirror or the guest memory
@@ -1725,7 +1728,7 @@ pub mod tune {
     /// read once the writer completed compared with what the GPU copied).
     #[inline]
     pub fn gpu_stage_words() -> u64 {
-        get(216)
+        get(217)
     }
 
     /// `forward_compute` is not 0.

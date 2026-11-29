@@ -298,6 +298,12 @@ pub struct TrDerived {
 impl Translated {
     /// The constants, computed from the translation itself (what the uncached path evaluates).
     pub fn derive(&self) -> TrDerived {
+        TrDerived { user_deps: user_deps(&self.plan), ..self.derive_bind() }
+    }
+
+    /// What `bind_stage` evaluated before the cache (`derive` without `user_deps`, 0 here, which
+    /// it does not read): modes 0 and 1 cost what they did.
+    pub fn derive_bind(&self) -> TrDerived {
         TrDerived {
             res_info: rdna::translate::res_info_offset(&self.plan),
             addr_info: rdna::translate::addr_info_offset(&self.plan),
@@ -305,7 +311,7 @@ impl Translated {
             zero_page: self.spec.addresses || self.spec.gpu_loads != 0 || self.spec.gpu_res != 0 || self.out.bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Address(_))),
             gpu_res: self.spec.gpu_res,
             gpu_loads: self.spec.gpu_loads,
-            user_deps: user_deps(&self.plan),
+            user_deps: 0,
         }
     }
 

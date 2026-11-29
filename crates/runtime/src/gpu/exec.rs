@@ -1543,6 +1543,82 @@ pub fn const_snap_line() -> String {
     out
 }
 
+/// `tune rec_up`'s read-only vertex-stage bindings: [bindings, pages, bytes (the dirty runs front end 2
+/// uploads for them), staged runs that fell back to the import copy (mode 2), check: runs compared,
+/// differing words found by queueing, differing words that appeared between queueing and completion,
+/// differences logged].
+pub(crate) static REC_UPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// The bindings by program hash: (bindings, bytes uploaded).
+static REC_UP_PROGS: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+/// Most draw-time words kept by `tune rec_up` 3 for one upload call (1 MiB).
+const REC_UP_CHECK_WORDS: usize = 1 << 18;
+
+/// Status line of `tune rec_up` (empty when off and nothing counted).
+pub fn rec_up_line() -> String {
+    let mode = super::tune::rec_up();
+    let v: Vec<u64> = REC_UPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let mut out = format!(
+        "    `rec_up` (mode {mode}): {} read-only vertex-stage bindings, {} dirty pages / {} bytes uploaded for them (mode 2: staged by the CPU at the draw); {} runs fell back to the import copy; check: {} runs compared, {} differing words by queueing, {} more by completion\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6]
+    );
+    if let Some(m) = REC_UP_PROGS.lock().as_ref() {
+        let mut p: Vec<_> = m.iter().collect();
+        p.sort_by_key(|(h, e)| (std::cmp::Reverse(e.1), **h));
+        for (h, (n, b)) in p.into_iter().take(8) {
+            out.push_str(&format!("      program {h:#018x}: {n} bindings, {b} bytes\n"));
+        }
+    }
+    out
+}
+
+/// `tune rec_up` 3: the draw-time words of `c` against guest memory (at queueing, or at completion).
+/// What differs is counted and the kept words updated, so the completion's check reports only what
+/// changed after queueing.
+fn rec_up_compare(c: &mut RaceCheck, queued: bool) {
+    if !super::cp::guest_readable(c.base, 4 * c.words.len() as u64) {
+        return;
+    }
+    if queued {
+        REC_UPS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    for j in 0..c.words.len() {
+        let a = c.base + 4 * j as u64;
+        let now = unsafe { std::ptr::read_volatile(a as *const u32) };
+        if now == c.words[j] {
+            continue;
+        }
+        REC_UPS[if queued { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
+        if REC_UPS[7].fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::info!(
+                "gpu: rec_up check: {} program {:#018x} {a:#x} (page {:#x}, word {}) (flip {}, batch {}): {:#x} -> {now:#x}, changed {}",
+                c.queue,
+                c.shader,
+                a & !4095,
+                (a & 4095) / 4,
+                c.flip,
+                c.seq,
+                c.words[j],
+                if queued { "by queueing" } else { "between queueing and completion" }
+            );
+        }
+        c.words[j] = now;
+    }
+}
+
+/// Queues `races` for the check at their batch's completion (`tune rec_up` 3's are compared with
+/// guest memory now).
+fn race_queued(mut races: Vec<RaceCheck>, seq: u64, cpw_submit: u64) {
+    for c in races.iter_mut() {
+        if c.why & 0x200 != 0 {
+            rec_up_compare(c, true);
+        }
+    }
+    RACE_CHECKS.lock().extend(races.into_iter().map(|c| RaceCheck { seq, cpw_submit, ..c }));
+}
+
 /// Snapshots by held executors (`Exec::snapshot_as`): [taken under `tune held_snap`, refused as
 /// held (past a label wait, or the switch off)].
 pub(crate) static HELD_SNAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -9423,7 +9499,7 @@ struct RaceCheck {
     /// after it), 2 unfinished GPU work writing it, 4 a buffer binding (else
     /// a data-only load); 16 << placement (0 in place, 1 VRAM mirror or
     /// resident shadow, 2 batch-start copy, 3 video-memory home); 0x100 a `tune const_snap` 3
-    /// check (the words at the draw; `check_races` compares them).
+    /// check (the words at the draw; `check_races` compares them); 0x200 a `tune rec_up` 3 check.
     why: u16,
     /// CPU-performed CP writes so far when recorded and when submitted
     /// (`cp::CPW_SEQ`).
@@ -9553,6 +9629,11 @@ fn check_races(done: u64) {
         due
     };
     for c in due {
+        if c.why & 0x200 != 0 {
+            let mut c = c;
+            rec_up_compare(&mut c, false);
+            continue;
+        }
         if c.why & 0x100 != 0 {
             // `tune const_snap` 3: the words at the draw against guest memory now.
             if super::cp::guest_readable(c.base, c.len) {
@@ -13966,6 +14047,10 @@ pub struct Exec {
     /// a held batch is passed over for a free or new one (up to
     /// HELD_SLOTS) instead of stopping.
     past_grow: bool,
+    /// `tune rec_up`: its mode while a read-only vertex-stage binding is being placed (0 else), and
+    /// that binding's program.
+    rec_up: u8,
+    rec_up_prog: u64,
     /// The oldest epoch front end 2's checks needed since the stretch past
     /// a label wait began (u32::MAX: none; `past_checks_want`).
     past_want_min: u32,
@@ -15788,6 +15873,8 @@ impl Exec {
                 held_kinds: Vec::new(),
                 cp_written: Vec::new(),
                 past_grow: false,
+                rec_up: 0,
+                rec_up_prog: 0,
                 past_want_min: u32::MAX,
                 past_ranges: Vec::new(),
                 past_up: HashSet::new(),
@@ -16679,7 +16766,7 @@ impl Exec {
         self.stage_used = 0;
         if !self.race_pending.is_empty() {
             let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
-            RACE_CHECKS.lock().extend(self.race_pending.drain(..).map(|c| RaceCheck { seq, cpw_submit, ..c }));
+            race_queued(std::mem::take(&mut self.race_pending), seq, cpw_submit);
         }
         if !self.dt_pending.is_empty() {
             super::drawtrace::submitted(seq, std::mem::take(&mut self.dt_pending));
@@ -17521,6 +17608,8 @@ impl Exec {
             || super::fe2::slow_place_us() != 0
             || watch_range().is_some()
             || place_census_mode() != 0
+            // (`tune rec_up`: a binding it covers is placed at the draw.)
+            || self.rec_up != 0
             // (Not in sampled mode: every first command of a chunk is sampled, and was refused.)
             || (laps() && LAPS_MODE.load(Ordering::Relaxed) != LAPS_SAMPLED)
         {
@@ -18518,6 +18607,44 @@ impl Exec {
         }
     }
 
+    /// `tune rec_up`: one dirty run [cx, ce) of a read-only vertex-stage binding's upload. Counted;
+    /// in mode 2 copied from guest memory into the batch's staging now, page by page; in mode 3 its
+    /// words at the draw are kept for the checks at queueing and completion. Returns the first
+    /// address the import copy must still cover (`ce`: none).
+    fn rec_up_run(&mut self, mbuf: vk::Buffer, cx: u64, ce: u64, chk_words: &mut usize) -> u64 {
+        use super::resident::PAGE;
+        let n = ce - cx;
+        REC_UPS[1].fetch_add(n.div_ceil(PAGE).max(1), Ordering::Relaxed);
+        REC_UPS[2].fetch_add(n, Ordering::Relaxed);
+        REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(self.rec_up_prog).or_insert((0, 0)).1 += n;
+        if self.rec_up == 3 {
+            if cx % 4 == 0 && n % 4 == 0 && *chk_words + (n / 4) as usize <= REC_UP_CHECK_WORDS && super::cp::guest_readable(cx, n) {
+                *chk_words += (n / 4) as usize;
+                let words = (0..n / 4).map(|j| unsafe { std::ptr::read_volatile((cx + 4 * j) as *const u32) }).collect();
+                self.race_pending.push(RaceCheck { seq: 0, shader: self.rec_up_prog, base: cx, words, len: n, hash: 0, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why: 0x200, cpw: 0, cpw_submit: 0 });
+            }
+            return cx;
+        }
+        if self.rec_up != 2 {
+            return cx;
+        }
+        // (Not whole dwords, or memory the CPU cannot read: the import copy.)
+        if cx % 4 != 0 || ce % 4 != 0 || !(crate::mem::rg_readable(cx, n) == Some(true) || (cx..ce).step_by(PAGE as usize).all(|p| crate::mem::os_readable(p, 1))) {
+            REC_UPS[3].fetch_add(1, Ordering::Relaxed);
+            return cx;
+        }
+        let mut pg = cx & !(PAGE - 1);
+        while pg < ce {
+            let (s, e) = (cx.max(pg), ce.min(pg + PAGE));
+            if !self.mirror_stage_runs(mbuf, pg, &[(((s - pg) / 4) as u32, ((e - s) / 4) as u32)]) {
+                REC_UPS[3].fetch_add(1, Ordering::Relaxed);
+                return s;
+            }
+            pg += PAGE;
+        }
+        ce
+    }
+
     /// Records the copy of guest [a, b) into the mirror at its offset, in
     /// the batch's prologue: from the import windows over it (those runs
     /// appended to `up`: current once the batch is queued), else, for
@@ -18547,7 +18674,9 @@ impl Exec {
             self.note_upload_hazard(a, b);
         }
         let _ = self.open_pre();
-        let run = self.fe2_share();
+        // (`tune rec_up`: no other part's copy serves these pages, nor are they claimed for later parts.)
+        let run = if self.rec_up != 0 { (0, 0) } else { self.fe2_share() };
+        let mut chk_words = 0usize;
         let mut x = a;
         while x < b {
             let e = ((x & !(window_bytes() - 1)) + window_bytes()).min(b);
@@ -18585,7 +18714,13 @@ impl Exec {
                         super::fe2::trace_event(p, &format!("{}: an upload of {x:#x}..{e:#x} {}", self.name, if here { "copies it in this batch's prologue" } else { "leaves it out (another part's copy or held)" }));
                     }
                     for &(cx, ce) in &runs {
-                        self.pre_copies.push((buf, mbuf, vk::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
+                        let mut from = cx;
+                        if self.rec_up != 0 {
+                            from = self.rec_up_run(mbuf, cx, ce, &mut chk_words);
+                        }
+                        if from < ce {
+                            self.pre_copies.push((buf, mbuf, vk::BufferCopy { src_offset: from - start, dst_offset: from - MIRROR_BASE, size: ce - from }));
+                        }
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
                         let merge = up.len() > self.fe2_up_floor;
@@ -23308,7 +23443,7 @@ impl Exec {
             super::forward::submitted(&b.forward_ids, seq);
             if !b.races.is_empty() {
                 let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
-                RACE_CHECKS.lock().extend(b.races.into_iter().map(|c| RaceCheck { seq, cpw_submit, ..c }));
+                race_queued(b.races, seq, cpw_submit);
             }
             if !b.dt.is_empty() {
                 super::drawtrace::submitted(seq, b.dt);
@@ -23718,8 +23853,17 @@ impl Exec {
                                 }
                             }
                             self.fe2_unsized = matches!(*res_i, Resolved::Global(_, None));
+                            // (`tune rec_up`: a read-only vertex-stage binding's uploads are staged now. 0: this one load.)
+                            let ru = super::tune::rec_up();
+                            if ru != 0 && p.stage == rdna::translate::Stage::Vertex && read_only && !self.compute_cp && !self.past_grow && (!self.held || super::tune::held_snap()) {
+                                self.rec_up = ru.min(3) as u8;
+                                self.rec_up_prog = p.code_hash;
+                                REC_UPS[0].fetch_add(1, Ordering::Relaxed);
+                                REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert((0, 0)).0 += 1;
+                            }
                             self.late_ok = true;
                             let r = self.fe2_place(base, size, found.tr.plan.resources[i].written);
+                            self.rec_up = 0;
                             self.late_ok = false;
                             self.fe2_unsized = false;
                             r
@@ -26699,6 +26843,7 @@ pub fn status() -> String {
         + &draw::fwd_order_line()
         + &cold_chunk_line()
         + &const_snap_line()
+        + &rec_up_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

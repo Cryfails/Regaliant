@@ -1338,7 +1338,7 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
-pub(super) use lean::{join_content, join_items, join_keys_on, JoinFirst};
+pub(super) use lean::{join_content, join_graphics, join_items, join_keys_on, JoinFirst};
 
 /// What a compute stage's template is checked against besides its registers (`tune join`:
 /// a joined run's later commands are prepared from its first while these stand): the
@@ -3040,6 +3040,25 @@ pub(super) fn reuse_gate<R: RegRead + ?Sized>(kind: StageKind, cp: &R) -> bool {
         && lean_now()
         && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed)
         && !prep_laps_env()
+        && GPU_DRAW_MASKS.with(|c| c.get()).is_none()
+        && !batched_draw_now()
+        && !fmt_census_on()
+        && !super::slotcensus::on()
+        && !armed_census_on();
+    match kind {
+        StageKind::Pixel => common && !super::exec::profiling_on() && !mrtz_census(),
+        StageKind::Vertex => common && super::capture::vs_dump_for(ngg_addr_of(cp)).is_none(),
+        StageKind::Compute => false,
+    }
+}
+
+/// `tune draw_join` (`gpu::joins`): whether a graphics stage of `kind` would go R2's template
+/// and the lean lane's way now, as `reuse_gate` asks, but open with the step laps (R2 and the
+/// lean lane run with them; the A/B measures with them on).
+pub(super) fn join_gate<R: RegRead + ?Sized>(kind: StageKind, cp: &R) -> bool {
+    let common = super::tune::r2()
+        && lean_now()
+        && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed)
         && GPU_DRAW_MASKS.with(|c| c.get()).is_none()
         && !batched_draw_now()
         && !fmt_census_on()

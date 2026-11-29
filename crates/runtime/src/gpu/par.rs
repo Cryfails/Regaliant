@@ -797,7 +797,11 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
                 TURN_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let now = run.born.elapsed().as_nanos() as u64;
                 let wait = now.saturating_sub(own_end);
-                TURNQ[2].fetch_add(now.saturating_sub(run.turn_at[i].load(Ordering::Relaxed)), Ordering::Relaxed);
+                // (0: cancelled, or the turn seen before `pass_turn` stored its time: no sample.)
+                let at = run.turn_at[i].load(Ordering::Relaxed);
+                if at != 0 {
+                    TURNQ[2].fetch_add(now.saturating_sub(at), Ordering::Relaxed);
+                }
                 if run.by_main[i].load(Ordering::Relaxed) || i == 0 {
                     TURNQ[3].fetch_add(wait, Ordering::Relaxed);
                 } else {

@@ -8327,6 +8327,11 @@ static XQ_LAST: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// The latest batch submitted to the compute family's queue (page-table
 /// updates wait for it: its shaders read the old entries).
 static XQ_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// `XQ_SUBMITTED` (0: none yet): a texture re-upload waits for it when a compute batch read the texture.
+pub(super) fn xq_submitted() -> u64 {
+    XQ_SUBMITTED.load(Ordering::Acquire)
+}
 /// Why a main-queue batch waits for a compute batch: a label wait passed
 /// on its promise, a label read from memory it promised or writes, uploads
 /// into pages it writes, indirect arguments the GPU reads that it writes,
@@ -20738,6 +20743,7 @@ impl Exec {
             self.note_kinds(2, found.reads.len());
         }
         super::images::BINDING_SHADER.with(|s| s.set(p.addr));
+        super::images::BINDING_C.with(|c| c.set(self.batch_c));
         let res_info = rdna::translate::res_info_offset(&found.tr.plan) as usize;
         let nb = found.tr.out.bindings.len();
         // A recycled binding's vectors keep their capacity (`recycle`).
@@ -23900,6 +23906,8 @@ pub fn status() -> String {
         + &super::trcache::status()
         + &super::images::scrub_status()
         + &super::images::stream_status()
+        + &super::images::lod_churn_status()
+        + &super::images::xq_wait_status()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::homes::status()

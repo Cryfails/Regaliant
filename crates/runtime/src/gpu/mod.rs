@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 203] = [
+    static ALL: [Tunable; 207] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -238,6 +238,10 @@ pub mod tune {
     Tunable { name: "log_scan", env: "DS_LOG_SCAN", default: 3, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_answers", env: "DS_RUN_ANSWERS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "upscale_mask", env: "DS_UPSCALE_MASK", default: 100, value: AtomicU64::new(UNSET) },
+    Tunable { name: "tex_chunk_mark", env: "DS_TEX_CHUNK_MARK", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "scrub_hot", env: "DS_SCRUB_HOT", default: 48, value: AtomicU64::new(UNSET) },
+    Tunable { name: "lod_hold", env: "DS_LOD_HOLD", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "upload_xq_wait", env: "DS_UPLOAD_XQ_WAIT", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1580,6 +1584,30 @@ pub mod tune {
     #[inline]
     pub fn upscale_mask() -> u64 {
         get(202)
+    }
+
+    /// 1 marks a streamed chunk's texture regions dirty when its data is final.
+    #[inline]
+    pub fn tex_chunk_mark() -> u64 {
+        get(203)
+    }
+
+    /// textures used in the last 2 flips scanned first per scrub tick (0 as before).
+    #[inline]
+    pub fn scrub_hot() -> u64 {
+        get(204)
+    }
+
+    /// 1 holds a texture's last LOD measurement for ~2 s under lod_stats 3/4.
+    #[inline]
+    pub fn lod_hold() -> u64 {
+        get(205)
+    }
+
+    /// 1 makes a re-upload of a compute-read image wait for that compute batch.
+    #[inline]
+    pub fn upload_xq_wait() -> u64 {
+        get(206)
     }
 
     /// `forward_compute` is not 0.

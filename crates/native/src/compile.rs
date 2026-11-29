@@ -77,6 +77,11 @@ pub fn resources_for(insts: &[rdna::Inst], plan: &Plan) -> Vec<ResSpec> {
                 // texture so: with a 3D variable alone it read a dummy's zeros and wrote NaN in
                 // every texel, and the sky grew colour glows, run -223917.)
                 let dim = if dim == ImageDim::D3 && r.kind == ResKind::Image && !r.written { ImageDim::D3OrD2 } else { dim };
+                // (And one addressed as a cube: cube or 2D. The sky's scattering program samples a
+                // 4x4 2D texture with cube addressing, and the depth pyramid is read so too: a
+                // cube variable alone made dummies of zeros there, and the scattering volumes came
+                // out NaN, the seed of the fog's NaN that spread, run -012545.)
+                let dim = if dim == ImageDim::Cube && r.kind == ResKind::Image && !r.written { ImageDim::CubeOr2D } else { dim };
                 ResSpec::Image { dim, class: NumClass::Float, depth: false }
             }
         })

@@ -2255,7 +2255,7 @@ fn coord_count(dim: ImageDim) -> u32 {
     match dim {
         ImageDim::D1 => 1,
         ImageDim::D2 | ImageDim::D1Array => 2,
-        ImageDim::D3 | ImageDim::D3OrD2 | ImageDim::Cube | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::CubeArray => 3,
+        ImageDim::D3 | ImageDim::D3OrD2 | ImageDim::Cube | ImageDim::CubeOr2D | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::CubeArray => 3,
         ImageDim::D2MsaaArray => 4,
     }
 }
@@ -2437,7 +2437,8 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
-    // (word 3 bits 28-31) is 3D (10), else its 2D one.
+    // (word 3 bits 28-31) is 3D (10), else its 2D one; `ImageDim::CubeOr2D`: the
+    // cube variable when it is a cube (11).
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
         if let Some(alt) = tr.image_alts.get(&ri).copied() {
             let main = tr.images[&ri];
@@ -2445,8 +2446,8 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
             let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
             let k28 = tr.u(28);
             let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
-            let k10 = tr.u(10);
-            let is3d = e(tr.b.i_equal(bt, None, ty, k10))?;
+            let kt = tr.u(if main.dim == ImageDim::Cube { 11 } else { 10 });
+            let is3d = e(tr.b.i_equal(bt, None, ty, kt))?;
             let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;

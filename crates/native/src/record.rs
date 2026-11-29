@@ -412,9 +412,9 @@ impl<'a> Writer<'a> {
                         out[at] = reg.image(&t, View { dim, class, depth, storage, mips })?;
                     }
                 }
-                HandleKind::Sampled3dOr2d { class, depth } => {
+                HandleKind::Sampled3dOr2d { class, depth, cube } => {
                     if let Some(t) = self.descriptor::<8>(&r.dwords, c) {
-                        out[at] = reg.image(&t, View { dim: ImageDim::D3, class, depth, storage: false, mips: false })?;
+                        out[at] = reg.image(&t, View { dim: if cube { ImageDim::Cube } else { ImageDim::D3 }, class, depth, storage: false, mips: false })?;
                         out[at + 1] = reg.image(&t, View { dim: ImageDim::D2, class, depth, storage: false, mips: false })?;
                     }
                 }

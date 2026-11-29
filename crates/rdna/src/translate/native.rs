@@ -141,9 +141,9 @@ pub enum HandleKind {
     /// One sampled view of the dimension the host binds (1D as 2D), class
     /// and kind (`depth`: a depth/stencil view, for depth comparisons).
     Sampled { dim: ImageDim, class: NumClass, depth: bool },
-    /// An `ImageDim::D3OrD2` resource: two indices, its 3D view, then its 2D
-    /// view (the module picks by the T#'s type).
-    Sampled3dOr2d { class: NumClass, depth: bool },
+    /// An `ImageDim::D3OrD2` resource (`cube`: `ImageDim::CubeOr2D`): two indices, its 3D (cube)
+    /// view, then its 2D view (the module picks by the T#'s type).
+    Sampled3dOr2d { class: NumClass, depth: bool, cube: bool },
     /// One storage view.
     Storage { dim: ImageDim, class: NumClass },
     /// [`super::MIP_VIEWS`] storage views, one per mip level from the T#'s
@@ -191,7 +191,7 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
     for (i, r) in plan.resources.iter().enumerate() {
         let kind = match (r.kind, spec.resources.get(i)) {
             (ResKind::Buffer | ResKind::Global, _) => continue,
-            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => HandleKind::Sampled3dOr2d { class: *class, depth: *depth },
+            (ResKind::Image, Some(ResSpec::Image { dim: d @ (ImageDim::D3OrD2 | ImageDim::CubeOr2D), class, depth })) if !r.written => HandleKind::Sampled3dOr2d { class: *class, depth: *depth, cube: *d == ImageDim::CubeOr2D },
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 if r.written {
                     if spec.mip_views && mips.contains(&i) {
@@ -289,7 +289,7 @@ fn image_type(tr: &mut T, dim: ImageDim, class: NumClass, storage: bool) -> Word
     let (sd, arrayed, ms) = match dim {
         ImageDim::D1 | ImageDim::D2 => (spirv::Dim::Dim2D, 0, 0),
         ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0, 0),
-        ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
+        ImageDim::Cube | ImageDim::CubeOr2D => (spirv::Dim::DimCube, 0, 0),
         ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
         ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
         ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 1),
@@ -316,8 +316,8 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
     }
     let h = heap(tr)?.handle(i)?;
     match h.kind {
-        HandleKind::Sampled3dOr2d { class, depth } => {
-            for (alt, dim) in [(false, ImageDim::D3), (true, ImageDim::D2)] {
+        HandleKind::Sampled3dOr2d { class, depth, cube } => {
+            for (alt, dim) in [(false, if cube { ImageDim::Cube } else { ImageDim::D3 }), (true, ImageDim::D2)] {
                 let img_ty = image_type(tr, dim, class, false);
                 let ph = placeholder(tr, img_ty, false, h.at + alt as u32)?;
                 let res = ImageRes { var: ph, img_ty, dim, class, storage: false, depth, mips: false };

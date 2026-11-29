@@ -105,6 +105,11 @@ pub enum ImageDim {
     /// TYPE when it runs; a 2D texture is addressed at (x, y), as the
     /// hardware's address unit does. The runtime binds the other one null.
     D3OrD2,
+    /// A sampled image its instructions address as a cube: a cube variable and a 2D one, the
+    /// module picking by the T#'s TYPE when it runs (11, a cube: the cube one); a 2D texture is
+    /// addressed at the instruction's first two coordinates, as main reads it with a 2D variable
+    /// (main keys its images by their T#'s type).
+    CubeOr2D,
 }
 
 impl ImageDim {
@@ -2933,14 +2938,15 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
                 tr.buffer_binding.insert(v, bnd);
                 tr.buffers.insert(i, v);
             }
-            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
+            (ResKind::Image, Some(ResSpec::Image { dim: dd @ (ImageDim::D3OrD2 | ImageDim::CubeOr2D), class, depth })) if !r.written => {
                 let (class, depth) = (*class, *depth);
+                let (main_sd, main_dim) = if *dd == ImageDim::CubeOr2D { (spirv::Dim::DimCube, ImageDim::Cube) } else { (spirv::Dim::Dim3D, ImageDim::D3) };
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
                 };
-                for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
+                for (alt, sd, dim) in [(false, main_sd, main_dim), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
                     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
                     let v = tr.global_var(pt, StorageClass::UniformConstant);
@@ -2966,7 +2972,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
                 let (sd, arrayed, ms) = match dim {
                     ImageDim::D1 | ImageDim::D2 => (spirv::Dim::Dim2D, 0, 0),
                     ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0, 0),
-                    ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
+                    ImageDim::Cube | ImageDim::CubeOr2D => (spirv::Dim::DimCube, 0, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
                     ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
                     ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 1),
@@ -3014,7 +3020,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
                     ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
-                    ImageDim::Cube => (spirv::Dim::DimCube, 0),
+                    ImageDim::Cube | ImageDim::CubeOr2D => (spirv::Dim::DimCube, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
                     ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
                 };
@@ -4646,6 +4652,7 @@ impl Spec {
             ImageDim::D2MsaaArray => 7,
             ImageDim::CubeArray => 8,
             ImageDim::D3OrD2 => 9,
+            ImageDim::CubeOr2D => 10,
         };
         let class = |c: NumClass| match c {
             NumClass::Float => 0,
@@ -4769,6 +4776,7 @@ impl Spec {
                 7 => ImageDim::D2MsaaArray,
                 8 => ImageDim::CubeArray,
                 9 => ImageDim::D3OrD2,
+                10 => ImageDim::CubeOr2D,
                 _ => return None,
             })
         };

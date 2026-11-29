@@ -5019,7 +5019,7 @@ impl Images {
         let (vt, layers, ty3d) = match dim {
             D::D1 | D::D2 | D::D2Msaa => (vk::ImageViewType::TYPE_2D, 1, false),
             D::D1Array | D::D2Array | D::D2MsaaArray => (vk::ImageViewType::TYPE_2D_ARRAY, 1, false),
-            D::Cube => (vk::ImageViewType::CUBE, 6, false),
+            D::Cube | D::CubeOr2D => (vk::ImageViewType::CUBE, 6, false),
             D::CubeArray => (vk::ImageViewType::CUBE_ARRAY, 6, false),
             D::D3 | D::D3OrD2 => (vk::ImageViewType::TYPE_3D, 1, true),
         };

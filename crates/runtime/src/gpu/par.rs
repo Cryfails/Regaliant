@@ -31,7 +31,7 @@
 
 use super::cp::{ChunkState, Cp};
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Chunk workers wanted (`tune par`; 0: runs are recorded by the command
@@ -202,6 +202,17 @@ pub struct Run {
     pub held_keys: Arc<std::collections::HashMap<super::images::ImageKey, u8>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
+    /// `tune turn_wake` as this run started (0 as before; 1 per-chunk turn words; 2 also the
+    /// pre-wake): fixed for the run so it never mixes methods.
+    turn_mode: u8,
+    /// Per chunk (empty at mode 0): the word its worker sleeps on while waiting for its turn:
+    /// 0 asleep, 1 turn given, 2 turn soon (spin).
+    words: Box<[AtomicU32]>,
+    /// Per chunk (empty at mode 0): when the chunk was closed (ns since `born`), when its turn
+    /// was given, and whether the main command processor gave it (the census).
+    rec_end: Box<[AtomicU64]>,
+    turn_at: Box<[AtomicU64]>,
+    by_main: Box<[AtomicBool]>,
 }
 
 /// Run ids (`Run::id`; 0: none).
@@ -217,6 +228,8 @@ impl Run {
     /// The run of `chunks` ([start state, first packet, end]).
     pub fn new(chunks: Vec<(Box<ChunkState>, u64, u64)>) -> Run {
         let n = chunks.len();
+        let turn_mode = super::tune::turn_wake().min(2) as u8;
+        let m = if turn_mode != 0 { n } else { 0 };
         Run {
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
             next: AtomicUsize::new(0),
@@ -239,6 +252,11 @@ impl Run {
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            turn_mode,
+            words: (0..m).map(|_| AtomicU32::new(0)).collect(),
+            rec_end: (0..m).map(|_| AtomicU64::new(0)).collect(),
+            turn_at: (0..m).map(|_| AtomicU64::new(0)).collect(),
+            by_main: (0..m).map(|_| AtomicBool::new(false)).collect(),
         }
     }
 
@@ -290,20 +308,98 @@ impl Run {
             spins += 1;
         }
         if !ready() {
+            TURNQ[1].fetch_add(1, Ordering::Relaxed);
             let mut g = self.lock.lock();
             while !ready() {
                 self.cv.wait(&mut g);
+                if !ready() {
+                    TURNQ[5].fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         t.elapsed().as_nanos() as u64
     }
 
+    /// The turn moves to `upto` (all chunks below it may submit); at turn mode 1 and 2 wakes
+    /// exactly the chunks it frees, and always main's collect. True if it moved the turn.
+    fn pass_turn(&self, upto: usize, by_main: bool) -> bool {
+        let old = self.turn.fetch_max(upto, Ordering::AcqRel);
+        if old >= upto {
+            return false;
+        }
+        if self.turn_mode != 0 {
+            let at = self.born.elapsed().as_nanos() as u64;
+            for j in old..upto.min(self.chunks.len()) {
+                self.turn_at[j].store(at, Ordering::Relaxed);
+                self.by_main[j].store(by_main, Ordering::Relaxed);
+                // (The turn first, then the word, then the wake: a waiter tests the turn, then
+                // the kernel compares the word, so no wake is lost.)
+                self.words[j].store(1, Ordering::Release);
+                unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(self.words[j].as_ptr() as *const core::ffi::c_void) };
+            }
+        }
+        self.notify();
+        true
+    }
+
+    /// Turn mode 1 and 2: waits on chunk `i`'s own word until `ready` holds (a 100 ms cap per
+    /// sleep, counted: a safety net, not a mechanism).
+    fn wait_turn(&self, i: usize, ready: impl Fn() -> bool) {
+        let word = &self.words[i];
+        let addr = word.as_ptr() as *const core::ffi::c_void;
+        let mut slept = false;
+        loop {
+            if ready() {
+                break;
+            }
+            match word.load(Ordering::Acquire) {
+                2 => {
+                    // The previous chunk's commit started: its end gives the turn at once.
+                    let t = std::time::Instant::now();
+                    let mut hit = false;
+                    loop {
+                        if ready() {
+                            hit = true;
+                            break;
+                        }
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
+                        if t.elapsed() > std::time::Duration::from_micros(100) {
+                            break;
+                        }
+                    }
+                    TURNQ[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if hit {
+                        TURNQ[8].fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    // (Fails if the turn came meanwhile: the next test sees it.)
+                    let _ = word.compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+                0 => {
+                    slept = true;
+                    let zero = 0u32;
+                    let ok = unsafe { windows_sys::Win32::System::Threading::WaitOnAddress(addr, &zero as *const u32 as *const core::ffi::c_void, 4, 100) };
+                    if ok == 0 && !ready() {
+                        TURNQ[10].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                _ => {}
+            }
+            if !ready() {
+                TURNQ[5].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if slept {
+            TURNQ[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Chunk `i` may submit (the main command processor's work before it went
     /// to the GPU).
     pub fn grant(&self, i: usize) {
-        if self.turn.fetch_max(i + 1, Ordering::AcqRel) <= i {
-            self.notify();
-        }
+        self.pass_turn(i + 1, true);
     }
 
     /// Waits for chunk `i` to be posted: it and how long the wait took (ns).
@@ -348,6 +444,10 @@ impl Run {
     /// workers; returns once every worker left it.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        for w in self.words.iter() {
+            w.store(1, Ordering::Release);
+            unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(w.as_ptr() as *const core::ffi::c_void) };
+        }
         self.notify();
         let t = std::time::Instant::now();
         let mut logged = false;
@@ -408,6 +508,12 @@ pub static CANCELLED: AtomicU64 = AtomicU64::new(0);
 static IDLE: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
 static IDLE_BASE: Mutex<([u64; 2], u64)> = Mutex::new(([0; 2], 0));
 static STOP_WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+/// Chunks' turn waits (`tune turn_wake`): [0 waits, 1 of them slept, 2 ns from the turn given to
+/// running, 3 ns waiting for main's part or grant, 4 ns while an earlier chunk was still recording,
+/// 5 futile wake-ups, 6 ns preparing the result before the turn, 7 pre-wakes, 8 pre-wake spins that
+/// hit, 9 ns spun, 10 capped (100 ms) waits, 11 ns of chain (commits and wakes)]. Lag and the
+/// split are counted at modes 1 and 2 only.
+static TURNQ: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// Recording past runs (`tune past_runs`): [runs gone past, committed,
 /// dropped, commands recorded past them, ns from going past to the stop,
@@ -660,17 +766,52 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             continue;
         }
         lap(3, &mut t);
+        let mode = run.turn_mode;
+        let own_end = if mode != 0 { run.born.elapsed().as_nanos() as u64 } else { 0 };
+        if mode != 0 {
+            run.rec_end[i].store(own_end, Ordering::Relaxed);
+        }
+        // The result built before the wait (what only reads this worker's own state: the closed
+        // batches' writes, why it stopped, the registers at its end, the timings).
+        let pre = if mode != 0 && !failed {
+            let tp = std::time::Instant::now();
+            let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+            let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
+            let state = cp.chunk_state();
+            let costs = cp.chunk_costs.take().unwrap_or_default();
+            TURNQ[6].fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            Some(Pre { writes, why, state, costs })
+        } else {
+            None
+        };
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tl = super::timeline::mark();
             let c0 = if census { super::threadcpu::own_cycles() } else { 0 };
-            TURN_NS.fetch_add(run.wait_until(ready), Ordering::Relaxed);
+            TURNQ[0].fetch_add(1, Ordering::Relaxed);
+            if mode == 0 {
+                TURN_NS.fetch_add(run.wait_until(ready), Ordering::Relaxed);
+            } else {
+                let tw = std::time::Instant::now();
+                run.wait_turn(i, ready);
+                TURN_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let now = run.born.elapsed().as_nanos() as u64;
+                let wait = now.saturating_sub(own_end);
+                TURNQ[2].fetch_add(now.saturating_sub(run.turn_at[i].load(Ordering::Relaxed)), Ordering::Relaxed);
+                if run.by_main[i].load(Ordering::Relaxed) || i == 0 {
+                    TURNQ[3].fetch_add(wait, Ordering::Relaxed);
+                } else {
+                    let imb = run.rec_end[i - 1].load(Ordering::Relaxed).saturating_sub(own_end).min(wait);
+                    TURNQ[4].fetch_add(imb, Ordering::Relaxed);
+                    TURNQ[11].fetch_add(wait - imb, Ordering::Relaxed);
+                }
+            }
             if census {
                 IDLE[k][3].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
             }
             super::timeline::end(name, tl, || "wait: chunk turn".into());
         }
-        commit(run, i, cp, stopped, failed, state);
+        commit(run, i, cp, stopped, failed, state, pre);
     }
 }
 
@@ -678,9 +819,14 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
 /// before its turn: discarded, not posted): submitted and posted, or
 /// discarded and posted for the main command processor to record again;
 /// one that ran to its end gives the next chunk its turn.
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>) {
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
+    if run.turn_mode == 2 && granted && !failed && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        // The next chunk spins through this commit and takes its turn without a wake-up.
+        unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(run.words[i + 1].as_ptr() as *const core::ffi::c_void) };
+        TURNQ[7].fetch_add(1, Ordering::Relaxed);
+    }
     if !granted || failed {
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
@@ -691,6 +837,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     }
     let done = if failed {
         Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+    } else if let Some(p) = pre {
+        let last = cp.worker_submit();
+        Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
         let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
         let last = cp.worker_submit();
@@ -701,11 +850,10 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     drop(cp);
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
-    if stopped.is_none() {
-        // The next chunk follows this one's end directly.
-        run.turn.fetch_max(i + 2, Ordering::AcqRel);
+    // (The next chunk follows this one's end directly; else the notify is main's, for the posting.)
+    if !(stopped.is_none() && run.pass_turn(i + 2, false)) {
+        run.notify();
     }
-    run.notify();
     lap4(&mut t);
 }
 
@@ -736,6 +884,14 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
     run.recorded[i].store(true, Ordering::Release);
     run.notify();
     lap4(&mut t);
+}
+
+/// A chunk's result built before its turn (turn mode 1 and 2): all but `last`.
+struct Pre {
+    writes: super::ranges::Ranges,
+    why: &'static str,
+    state: ChunkState,
+    costs: Vec<u32>,
 }
 
 fn lap4(t: &mut std::time::Instant) {
@@ -773,6 +929,9 @@ pub fn reset_stats() {
     }
     PAST_STOPS.lock().clear();
     PAST_DROPS.lock().clear();
+    for c in &TURNQ {
+        c.store(0, Ordering::Relaxed);
+    }
     for c in IDLE.iter().flatten() {
         c.store(0, Ordering::Relaxed);
     }
@@ -866,7 +1025,32 @@ pub fn status() -> String {
     } else {
         String::new()
     };
-    past + &format!(
+    let turns = {
+        let q = |i: usize| TURNQ[i].load(Ordering::Relaxed);
+        let w = q(0);
+        if w == 0 {
+            String::new()
+        } else {
+            let per = |ns: u64| ns as f64 / 1e3 / w as f64;
+            let chunks = CHUNKS.load(Ordering::Relaxed).max(1) as f64;
+            format!(
+                "    chunk turns (mode {}): waited {w} ({} slept), lag from turn passed to running {:.1} us, waits split: main's part or grant {:.1} us, earlier chunk still recording {:.1} us, chain (commits + wakes) {:.1} us, per waiting chunk; futile wakes {:.2} a chunk; prepared before the turn {:.1} us; pre-wakes {} (spin hit {}, spin {:.0} us); capped waits {}\n",
+                super::tune::turn_wake(),
+                q(1),
+                per(q(2)),
+                per(q(3)),
+                per(q(4)),
+                per(q(11)),
+                q(5) as f64 / chunks,
+                q(6) as f64 / 1e3 / chunks,
+                q(7),
+                q(8),
+                q(9) as f64 / 1e3,
+                q(10)
+            )
+        }
+    };
+    past + &turns + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),

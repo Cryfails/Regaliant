@@ -1080,6 +1080,11 @@ fn trace_target_on(flips: u64) -> bool {
     base != 0 && flips >= from && TRACE_TARGET_LINES.fetch_add(1, Ordering::Relaxed) < n
 }
 
+fn evict_keep() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_EVICT_KEEP").ok().and_then(|v| v.parse().ok()))
+}
+
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -5432,6 +5437,9 @@ impl Run {
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)
                     let (every, keep) = if MEM_PRESSURE.load(Ordering::Relaxed) { (15, 30) } else { (120, 300) };
+                    // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
+                    // kept, under memory pressure too.)
+                    let keep = evict_keep().unwrap_or(keep);
                     if self.flips >= self.stats.last_evict + every {
                         self.stats.last_evict = self.flips;
                         let (n, b) = self.img.evict_unused(&mut self.ex, keep);

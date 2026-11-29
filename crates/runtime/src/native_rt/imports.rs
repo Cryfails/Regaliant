@@ -29,6 +29,11 @@ static ASKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Guest ranges whose mappings changed since the last service.
 static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Whether the imports exist (`Imports::new`).
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// A guest address whose block is wanted imported (nothing before the imports exist).
 pub fn ask(addr: u64) {
     if !ON.load(Ordering::Relaxed) {

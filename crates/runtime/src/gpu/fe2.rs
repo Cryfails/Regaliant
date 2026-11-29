@@ -1099,6 +1099,7 @@ fn ra_home(base: u64, size: u64) -> usize {
 
 /// The answer length for a read-only range of run `run` under this key: `Ok(len)`, or `Err(reason)`
 /// (0: no entry, 1: key differs).
+#[allow(clippy::too_many_arguments)]
 pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, with_ep: bool) -> Result<u64, u8> {
     let s = RUN_ANS[(run & (RA_SLOTS as u64 - 1)) as usize].lock();
     if s.run != run {
@@ -1122,6 +1123,7 @@ pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_ge
 }
 
 /// Stores an answer of run `run`.
+#[allow(clippy::too_many_arguments)]
 pub fn run_ans_store(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, len: u64) {
     let mut s = RUN_ANS[(run & (RA_SLOTS as u64 - 1)) as usize].lock();
     if s.run != run {

@@ -5052,6 +5052,10 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if e.sw_spec_changed() {
+            // (`tune gpu_stage_words` 4: words read with another queue's batch writing them, not
+            // the same once it completed.)
+            Some("words read on speculation changed")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -5295,6 +5299,9 @@ impl Cp {
             Some("end state")
         } else if writes.overlaps_any(e.held_reads()) {
             Some("read the run's writes")
+        } else if e.sw_spec_changed() {
+            // (`tune gpu_stage_words` 4, as `past_wait_settle`.)
+            Some("words read on speculation changed")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))

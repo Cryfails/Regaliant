@@ -1637,6 +1637,12 @@ type CpwEntry = (u64, u64, Arc<str>, u64, u32);
 static CPW_LOG: parking_lot::Mutex<Option<HashMap<u64, CpwEntry>>> = parking_lot::Mutex::new(None);
 
 thread_local! {
+    /// The sizes of the last long run's scan (`Cp::plan_scan`): its commands and its indirect
+    /// arguments, to size the next scan's vectors.
+    static SCAN_HINT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+thread_local! {
     /// The batch whose deferred CP effects this thread is performing (the
     /// completion thread; 0 elsewhere).
     static AFTER_BATCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3843,8 +3849,10 @@ impl Cp {
     /// timestamps written as it passes them (`run_pass`).
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
-        let mut ends: Vec<u64> = Vec::new();
-        let mut args: Vec<(u64, u64)> = Vec::new();
+        // (Sized as the last long scan's, so they do not grow by doubling.)
+        let (ends_hint, args_hint) = SCAN_HINT.with(|h| h.get());
+        let mut ends: Vec<u64> = Vec::with_capacity(ends_hint);
+        let mut args: Vec<(u64, u64)> = Vec::with_capacity(args_hint);
         let (mut draw_base, mut disp_base) = (self.draw_indirect_base, self.dispatch_indirect_base);
         let mut c = from;
         let mut why = 0x130usize;
@@ -4016,6 +4024,9 @@ impl Cp {
         if crossed && seg < seg_min {
             serial += seg;
         }
+        if ends.len() >= 64 {
+            SCAN_HINT.with(|h| h.set((ends.len().min(4096), args.len().min(4096))));
+        }
         PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev }
     }
 
@@ -4099,7 +4110,7 @@ impl Cp {
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
         // The state at each chunk's start.
         let mut st = self.chunk_state();
-        let mut states: Vec<Box<ChunkState>> = Vec::new();
+        let mut states: Vec<Box<ChunkState>> = Vec::with_capacity(starts.len());
         let mut c = from;
         // (`tune plan_check`: the same a register at a time.)
         let mut check = super::tune::plan_check().then(|| self.chunk_state());
@@ -6598,7 +6609,7 @@ impl Cp {
     /// repeat of the draw before when it can be (`tune draw_repeat`), else
     /// recorded in full; a vertex stage that needs the word on the CPU gets
     /// it in its register as before. The outcome.
-    fn draw_cpu_args_base(&mut self, w: [u32; 5], sz: u32, inst_loc: u32) -> String {
+    fn draw_cpu_args_base(&mut self, w: [u32; 5], sz: u32, inst_loc: u32) -> std::borrow::Cow<'static, str> {
         const GS_USER_DATA: u32 = 0x8C;
         let index = (self.index_base + w[2] as u64 * sz as u64, sz);
         let laps = (!self.compute && super::tune::cp_classes()).then(Instant::now);
@@ -6615,7 +6626,7 @@ impl Cp {
                     self.repeat_ok = true;
                     self.split_if_due();
                     idraw_part(2, laps);
-                    return "drawn (repeating the draw before)".into();
+                    return std::borrow::Cow::Borrowed("drawn (repeating the draw before)");
                 }
             }
         }
@@ -6625,10 +6636,10 @@ impl Cp {
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
             self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None });
-            return std::mem::take(&mut self.last_draw).into_owned();
+            return std::mem::take(&mut self.last_draw);
         }
         self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
-        std::mem::take(&mut self.last_draw).into_owned()
+        std::mem::take(&mut self.last_draw)
     }
 
     /// Whether this (main) command processor is recording its own chunk of a
@@ -7602,7 +7613,7 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::exec::draw::TRACE_DRAW.with(|c| c.set(false));
                 let instances = self.num_instances;
-                let mut multi: Option<String> = None;
+                let mut multi: Option<std::borrow::Cow<'static, str>> = None;
                 let mut indirect: Option<String> = None;
                 let args = match opcode {
                     op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None }),
@@ -7682,7 +7693,7 @@ impl Cp {
                         })
                     }
                     op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => {
-                        multi = Some(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p));
+                        multi = Some(std::borrow::Cow::Owned(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p)));
                         None
                     }
                     _ => {
@@ -7696,7 +7707,7 @@ impl Cp {
                         super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), opcode as u64, [a.count, a.instances, 0, 0, 0], a.index.map_or(0, |i| i.0), self.index_count);
                     }
                 }
-                self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
+                self.last_draw = multi.take().unwrap_or(std::borrow::Cow::Borrowed("not executed"));
                 let args_checked = self.args_checked.take();
                 match args {
                     Some(a) => {

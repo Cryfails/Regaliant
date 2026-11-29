@@ -479,6 +479,14 @@ pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// flips is `QUEUED_FLIP` minus this (`tune slot_lead`).
 pub static READY_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Raises `READY_FLIP` to the end of the queue's ready prefix: a flip counts as ready only once
+/// every flip queued before it is (a CPU flip or a later commit behind a reserved flip still
+/// running would otherwise hide that flip's lead).
+fn note_ready(p: &Port) {
+    let k = p.pending.iter().position(|f| !f.ready).unwrap_or(p.pending.len());
+    READY_FLIP.fetch_max(p.count as u64 + k as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
 pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
@@ -491,7 +499,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
         }
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        READY_FLIP.fetch_max(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        note_ready(p);
         if crate::gpu::flightrec::on() {
             crate::gpu::flightrec::flip_queued(p.count as u64 + p.pending.len() as u64, true);
         }
@@ -531,7 +539,7 @@ pub fn commit_flip(ticket: u64) {
     if let Some(p) = g.as_mut() {
         if let Some(k) = p.pending.iter().position(|f| f.ticket == ticket) {
             p.pending[k].ready = true;
-            READY_FLIP.fetch_max(p.count as u64 + k as u64 + 1, std::sync::atomic::Ordering::Relaxed);
+            note_ready(p);
             if crate::gpu::flightrec::on() {
                 crate::gpu::flightrec::flip_ready(p.count as u64 + k as u64 + 1, crate::gpu::cp::after_batch());
             }

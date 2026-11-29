@@ -1307,6 +1307,11 @@ fn in_window(base: u64, size: u64) -> bool {
 /// A record's load words read from guest memory now (`exec_takes`, in place of a snapshot's
 /// copy): the words changed.
 fn patch_from_guest(rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
+    // (`DS_NATIVE_ALONE_GUEST_WORDS=0`, diagnosis: the walk's words kept.)
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("DS_NATIVE_ALONE_GUEST_WORDS").ok().as_deref() == Some("0")) {
+        return 0;
+    }
     let mut words = 0;
     for &(at, a, n) in loads {
         let a = a & !3;

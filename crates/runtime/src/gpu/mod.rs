@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 212] = [
+    static ALL: [Tunable; 213] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -247,6 +247,7 @@ pub mod tune {
     Tunable { name: "ra_claims", env: "DS_RA_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "slot_lead", env: "DS_SLOT_LEAD", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "submit_lanes", env: "DS_SUBMIT_LANES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1657,6 +1658,14 @@ pub mod tune {
     #[inline]
     pub fn ring_cap_gfx() -> u64 {
         get(211)
+    }
+
+    /// Two ordered submission lanes (`exec::submitter_thread`): 0 one submission thread (the default), 1 two
+    /// lanes replay recorded lists in parallel while vkQueueSubmit stays serial and in sequence order.
+    /// Read once when the submission threads start.
+    #[inline]
+    pub fn submit_lanes() -> u64 {
+        get(212)
     }
 
     /// `forward_compute` is not 0.

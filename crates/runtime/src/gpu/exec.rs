@@ -5348,7 +5348,7 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// barrier cut (the last batch's covers the submission), and the later one's
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
-fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::CommandBuffer) -> Option<vk::CommandBuffer> {
+fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::CommandBuffer, cross_pre: Option<bool>) -> Option<vk::CommandBuffer> {
     let light = true;
     use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     use ash::vk::Handle;
@@ -5385,8 +5385,15 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
     // (The group's first batch after its run's previous part handed over
     // earlier: `cross_seam`; not when a prologue, with its own leading
     // barrier, comes first.)
-    let cross = host.is_none() && cross_seam(&seams[0]);
-    note_run_order(&seams);
+    // (`submit_lanes`: noted already, in sequence order, by `plan_lane`.)
+    let cross = match cross_pre {
+        Some(c) => c,
+        None => {
+            let c = host.is_none() && cross_seam(&seams[0]);
+            note_run_order(&seams);
+            c
+        }
+    };
     SEAMS[4].fetch_add(seams.iter().filter(|s| s.pure_run != 0).count() as u64, Ordering::Relaxed);
     // Write-backs left to a later one: a pure batch's, when a later batch of
     // the group writes back.
@@ -5489,6 +5496,17 @@ fn cross_seam(s: &super::vk::defer::Seams) -> bool {
 /// (an attachment-only one by region in its place) when `cross_seam` and it
 /// has no prologue.
 fn replay_main(l: super::vk::defer::Lists, has_pre: bool) {
+    let cuts = main_cuts(&l, has_pre);
+    if cuts.is_empty() {
+        l.replay();
+    } else {
+        l.replay_cut(&cuts);
+    }
+}
+
+/// The cuts of a main-queue batch's replay (`replay_main`), with the order-dependent
+/// run state noted (`note_run_order`): call in sequence order.
+fn main_cuts(l: &super::vk::defer::Lists, has_pre: bool) -> Vec<super::vk::defer::Cut> {
     use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB};
     let s = l.seams();
     let mut cuts: Vec<Cut> = Vec::new();
@@ -5501,11 +5519,7 @@ fn replay_main(l: super::vk::defer::Lists, has_pre: bool) {
         SEAMS[5].fetch_add(1, Ordering::Relaxed);
     }
     note_run_order(&[s]);
-    if cuts.is_empty() {
-        l.replay();
-    } else {
-        l.replay_cut(&cuts);
-    }
+    cuts
 }
 
 /// Seamless chunks' census: main-queue batches as they are handed over in
@@ -5612,7 +5626,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             // buffer, then the batches' commands with the seams between a
             // run's pure parts cut: `seamless_replay`.)
             let lists: Vec<super::vk::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
-            let group_pre: Option<Option<vk::CommandBuffer>> = Some(seamless_replay(lists, first_cmd));
+            let group_pre: Option<Option<vk::CommandBuffer>> = Some(seamless_replay(lists, first_cmd, None));
             let c = ctx();
             if let Err(e) = super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire)) {
                 fail(e, &specs[i].1.name);
@@ -9069,7 +9083,11 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
-        crate::thread::spawn_host("gpu-submit", 1 << 20, Box::new(submitter_thread)).expect("gpu submission thread");
+        LANES_ON.store(super::tune::submit_lanes() != 0, Ordering::Relaxed);
+        crate::thread::spawn_host("gpu-submit", 1 << 20, Box::new(|| submitter_thread(0))).expect("gpu submission thread");
+        if lanes_on() {
+            crate::thread::spawn_host("gpu-submit2", 1 << 20, Box::new(|| submitter_thread(1))).expect("gpu submission thread");
+        }
         crate::thread::spawn_host("gpu-release", 1 << 20, Box::new(|| releaser_thread(0))).expect("gpu release thread");
         crate::thread::spawn_host("gpu-release-c", 1 << 20, Box::new(|| releaser_thread(1))).expect("gpu release thread");
     });
@@ -9091,8 +9109,8 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     // The submission thread submits in sequence order; inline only while
     // nothing is queued for it (the order holds when the switch changes).
     let mut sq = SUBMIT_Q.lock();
-    if super::tune::submit_thread() || !sq.is_empty() {
-        sq.push_back((seq, Box::new(submit)));
+    if super::tune::submit_thread() || !sq.is_empty() || lanes_on() {
+        sq.push_back((seq, Box::new(submit), std::time::Instant::now()));
         drop(sq);
         SUBMIT_CV.notify_one();
     } else {
@@ -9127,7 +9145,7 @@ thread_local! {
 /// processors (~7% of the graphics command processor's busy samples, ~220
 /// batches per courtyard frame; profile run 20261012-001629).
 type SubmitJob = Box<dyn FnOnce(u64) -> Option<SubmitSpec> + Send>;
-static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, SubmitJob)>> = Mutex::new(std::collections::VecDeque::new());
+static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, SubmitJob, std::time::Instant)>> = Mutex::new(std::collections::VecDeque::new());
 static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// Highest batch sequence submitted to Vulkan (the completion thread waits
 /// for a fence only once its batch was submitted).
@@ -9142,19 +9160,58 @@ fn note_submitted(seq: u64) {
     SUBMITTED_CV.notify_all();
 }
 
-fn submitter_thread() {
-    crate::log::set_thread_name("gpu-submit");
-    super::profile_this_thread("submit");
+/// `tune submit_lanes`, read once when the submission threads start.
+static LANES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn lanes_on() -> bool {
+    LANES_ON.load(Ordering::Relaxed)
+}
+
+/// Submission lanes' census: [replay ns, batches replayed] of each lane; [ns a group waited for the
+/// group before it to submit, groups]; [ns from a batch's close to its vkQueueSubmit returned, batches].
+pub static LANE_REPLAY: [[AtomicU64; 2]; 2] = [[AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]];
+pub static LANE_WAIT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub static LANE_PATH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The next group's ticket (taken with the group, under the queue's lock).
+static LANE_TICKET: AtomicU64 = AtomicU64::new(0);
+
+/// Lets groups through one at a time in ticket order.
+struct Gate {
+    next: Mutex<u64>,
+    cv: parking_lot::Condvar,
+}
+impl Gate {
+    const fn new() -> Gate {
+        Gate { next: Mutex::new(0), cv: parking_lot::Condvar::new() }
+    }
+    fn wait(&self, ticket: u64) {
+        let mut g = self.next.lock();
+        while *g != ticket {
+            self.cv.wait(&mut g);
+        }
+    }
+    fn done(&self) {
+        *self.next.lock() += 1;
+        self.cv.notify_all();
+    }
+}
+/// Groups whose batches were made and their cuts decided (in order), and groups submitted (in order).
+static GATE_PLAN: Gate = Gate::new();
+static GATE_SUBMIT: Gate = Gate::new();
+
+fn submitter_thread(lane: usize) {
+    crate::log::set_thread_name(if lane == 0 { "gpu-submit" } else { "gpu-submit2" });
+    super::profile_this_thread(if lane == 0 { "submit" } else { "submit2" });
     loop {
         super::prio::apply();
         // The jobs queued (up to `tune submit_coalesce`): their batches are
         // finished first, then submitted together where they can be.
-        let jobs: Vec<(u64, SubmitJob)> = {
+        let (jobs, ticket): (Vec<(u64, SubmitJob, std::time::Instant)>, u64) = {
             let mut q = SUBMIT_Q.lock();
             loop {
                 if !q.is_empty() {
                     let n = q.len().min((super::tune::submit_coalesce() as usize).max(1));
-                    break q.drain(..n).collect();
+                    let t = if lanes_on() { LANE_TICKET.fetch_add(1, Ordering::Relaxed) } else { 0 };
+                    break (q.drain(..n).collect(), t);
                 }
                 SUBMIT_CV.wait(&mut q);
             }
@@ -9162,23 +9219,272 @@ fn submitter_thread() {
         let tl = super::timeline::mark();
         let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
         let fr_seqs: Vec<u64> = if fr != 0 { jobs.iter().map(|j| j.0).collect() } else { Vec::new() };
+        let closed: Vec<std::time::Instant> = jobs.iter().map(|j| j.2).collect();
+        let lanes = lanes_on();
+        if lanes {
+            GATE_PLAN.wait(ticket);
+        }
         SUBMIT_KIND.with(|k| k.set(0));
         let mut specs = Vec::with_capacity(jobs.len());
         let mut last = 0;
         let first = jobs[0].0;
-        for (seq, job) in jobs {
+        for (seq, job, _) in jobs {
             last = seq;
             if let Some(s) = job(seq) {
                 specs.push((seq, s));
             }
         }
-        submit_specs(specs);
+        if lanes {
+            // Replay on this lane while the other lane replays its group; the
+            // submissions stay in sequence order (a ticket per group).
+            let mut steps = plan_lane(&mut specs, ticket);
+            GATE_PLAN.done();
+            // (`submit_fuse` 2's batch alone on an idle queue: planned only when every
+            // earlier group was submitted, so this lane's turn has come; it and the steps
+            // before it go to the GPU before the rest of the group is replayed, as in
+            // `submit_specs`.)
+            let mut turn = false;
+            if let Some(k) = steps.iter().position(|s| matches!(s, Step::One { alone: true, .. })) {
+                let rest = steps.split_off(k + 1);
+                let head = replay_lane(lane, &specs, steps);
+                GATE_SUBMIT.wait(ticket);
+                LANE_WAIT[1].fetch_add(1, Ordering::Relaxed);
+                SUBMIT_KIND.with(|k| k.set(0));
+                submit_lane(&mut specs, head);
+                turn = true;
+                steps = rest;
+            }
+            let steps = replay_lane(lane, &specs, steps);
+            if !turn {
+                let tw = std::time::Instant::now();
+                GATE_SUBMIT.wait(ticket);
+                LANE_WAIT[0].fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                LANE_WAIT[1].fetch_add(1, Ordering::Relaxed);
+                SUBMIT_KIND.with(|k| k.set(0));
+            }
+            submit_lane(&mut specs, steps);
+        } else {
+            submit_specs(specs);
+        }
         if fr != 0 {
             super::flightrec::submitted(&fr_seqs, fr);
         }
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });
         note_submitted(last);
+        let now = std::time::Instant::now();
+        for c in &closed {
+            LANE_PATH[0].fetch_add(now.duration_since(*c).as_nanos() as u64, Ordering::Relaxed);
+        }
+        LANE_PATH[1].fetch_add(closed.len() as u64, Ordering::Relaxed);
+        if lanes {
+            GATE_SUBMIT.done();
+        }
     }
+}
+
+/// One step of a group's submission (`plan_lane`): the lists of its batches, already cut.
+enum Step {
+    /// One batch (`alone`: the group's first, alone because the main queue was idle).
+    One { i: usize, lists: Option<super::vk::defer::Lists>, cuts: Vec<super::vk::defer::Cut>, alone: bool },
+    /// Batches `i..j` fused into the first one's buffer (`pre_cb`: the prologues' buffer, once replayed).
+    Fuse { i: usize, j: usize, lists: Vec<super::vk::defer::Lists>, cross: bool, pre_cb: Option<vk::CommandBuffer> },
+    /// Batches `i..j` in one vkQueueSubmit2.
+    Many { i: usize, j: usize, lists: Vec<(Option<super::vk::defer::Lists>, Vec<super::vk::defer::Cut>)> },
+}
+
+/// `submit_specs`' decisions for a group, in sequence order (the cuts' run state, the idle check):
+/// what is replayed and how, and how it is submitted. The replay itself comes after (`replay_lane`).
+fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
+    let mut steps = Vec::new();
+    if specs.is_empty() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return steps;
+    }
+    let plain = |s: &SubmitSpec| s.xpre.is_none() && !s.on_c && s.cpu_wait == 0;
+    let max = (super::tune::submit_coalesce() as usize).max(1);
+    let mut i = 0;
+    // (A main-queue step planned earlier in this group: not submitted yet, so the queue is not idle.)
+    let mut main_ahead = false;
+    while i < specs.len() {
+        if DEVICE_LOST.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut j = i + 1;
+        if plain(&specs[i].1) {
+            while j < specs.len() && j - i < max && plain(&specs[j].1) {
+                j += 1;
+            }
+        }
+        if j - i == 1 {
+            let on_c = specs[i].1.on_c;
+            let has_pre = specs[i].1.pre.is_some() || specs[i].1.xpre.is_some();
+            let lists = specs[i].1.lists.take();
+            let cuts = match &lists {
+                Some(l) if !on_c => main_cuts(l, has_pre),
+                _ => Vec::new(),
+            };
+            steps.push(Step::One { i, lists, cuts, alone: false });
+            main_ahead |= !on_c;
+            i = j;
+            continue;
+        }
+        // (A group still in the other lane is not idle: its batches are not submitted yet.)
+        if super::tune::submit_fuse_mode() == 2 && !main_ahead && *GATE_SUBMIT.next.lock() == ticket && ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
+            let has_pre = specs[i].1.pre.is_some();
+            let lists = specs[i].1.lists.take();
+            let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
+            steps.push(Step::One { i, lists, cuts, alone: true });
+            main_ahead = true;
+            i += 1;
+            if j - i < 2 {
+                continue;
+            }
+        }
+        main_ahead = true;
+        let cdone_now = if ctx().compute.is_some() { ctx().batch_value_c() } else { 0 };
+        let copied_now = ctx().copy.as_ref().map_or(u64::MAX, |q| unsafe { ctx().device.get_semaphore_counter_value(q.copied) }.unwrap_or(0));
+        if super::tune::submit_fuse() && specs[i..j].iter().all(|(_, s)| s.lists.as_ref().is_some_and(|l| l.has_main())) && specs[i + 1..j].iter().all(|(_, s)| s.xwait <= cdone_now && s.wait <= copied_now) {
+            let lists: Vec<super::vk::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
+            let seams: Vec<super::vk::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
+            let cross = lists.iter().all(|l| l.pre_raw() == 0) && cross_seam(&seams[0]);
+            note_run_order(&seams);
+            steps.push(Step::Fuse { i, j, lists, cross, pre_cb: None });
+            i = j;
+            continue;
+        }
+        let mut ls = Vec::with_capacity(j - i);
+        for k in i..j {
+            let has_pre = specs[k].1.pre.is_some();
+            let lists = specs[k].1.lists.take();
+            let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
+            ls.push((lists, cuts));
+        }
+        steps.push(Step::Many { i, j, lists: ls });
+        i = j;
+    }
+    steps
+}
+
+/// A group's lists played into their command buffers (this lane's thread; the other lane does the
+/// same for its group meanwhile: each slot has its own command pools).
+fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -> Vec<Step> {
+    let t = std::time::Instant::now();
+    let mut n = 0u64;
+    let play = |l: Option<super::vk::defer::Lists>, cuts: &[super::vk::defer::Cut]| {
+        if let Some(l) = l {
+            if cuts.is_empty() {
+                l.replay();
+            } else {
+                l.replay_cut(cuts);
+            }
+            1
+        } else {
+            0
+        }
+    };
+    for st in steps.iter_mut() {
+        match st {
+            Step::One { lists, cuts, .. } => n += play(lists.take(), cuts),
+            Step::Fuse { i, lists, cross, pre_cb, .. } => {
+                n += lists.len() as u64;
+                *pre_cb = seamless_replay(std::mem::take(lists), specs[*i].1.cmd, Some(*cross));
+            }
+            Step::Many { lists, .. } => {
+                for (l, cuts) in lists.iter_mut() {
+                    n += play(l.take(), cuts);
+                }
+            }
+        }
+    }
+    LANE_REPLAY[lane][0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    LANE_REPLAY[lane][1].fetch_add(n, Ordering::Relaxed);
+    steps
+}
+
+/// The group's submissions (`submit_specs` after the replay), in plan order.
+fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
+    let fail = |e: String, name: &str| {
+        if lose_device() {
+            crate::error!("gpu[{name}]: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+        }
+    };
+    for st in steps {
+        if DEVICE_LOST.load(Ordering::Relaxed) {
+            return;
+        }
+        match st {
+            Step::One { i, alone, .. } => {
+                let (seq, s) = &specs[i];
+                if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+                    fail(e, &s.name);
+                }
+                if alone {
+                    LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+                    FUSED[2].fetch_add(1, Ordering::Relaxed);
+                } else if !s.on_c {
+                    LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+                }
+            }
+            Step::Fuse { i, j, pre_cb, .. } => {
+                let first_cmd = specs[i].1.cmd;
+                let c = ctx();
+                if let Err(e) = super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire)) {
+                    fail(e, &specs[i].1.name);
+                    return;
+                }
+                super::images::flush_uploads();
+                let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
+                let cmds: Vec<vk::CommandBuffer> = pre_cb.into_iter().chain([first_cmd]).collect();
+                let wait = specs[i..j].iter().map(|(_, s)| s.wait).max().unwrap_or(0);
+                let xwait = specs[i..j].iter().map(|(_, s)| s.xwait).max().unwrap_or(0);
+                let last = specs[j - 1].0;
+                FUSED[0].fetch_add(1, Ordering::Relaxed);
+                FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
+                if let Err(e) = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], vk::Fence::null()) {
+                    fail(e, &specs[i].1.name);
+                    return;
+                }
+                LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
+            }
+            Step::Many { i, j, .. } => {
+                let c = ctx();
+                if let Err(e) = super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire)) {
+                    fail(e, &specs[i].1.name);
+                    return;
+                }
+                super::images::flush_uploads();
+                let cmds: Vec<Vec<vk::CommandBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
+                let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
+                let list: Vec<(&[vk::CommandBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
+                COALESCED[0].fetch_add(1, Ordering::Relaxed);
+                COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
+                if let Err(e) = c.submit_batches(&list, vk::Fence::null()) {
+                    fail(e, &specs[i].1.name);
+                    return;
+                }
+                LAST_MAIN_SUBMITTED.fetch_max(specs[j - 1].0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn lanes_line() -> String {
+    let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+    let n = |a: &AtomicU64| a.load(Ordering::Relaxed).max(1) as f64;
+    format!(
+        "    submission lanes (`tune submit_lanes` {}): replay lane 0 {:.1} ms for {} batches ({:.1} us each), lane 1 {:.1} ms for {} ({:.1} us each); {} groups waited {:.1} ms in all ({:.1} us each) for the group before to submit; close to vkQueueSubmit returned: {:.1} us per batch over {}\n",
+        super::tune::submit_lanes(),
+        ms(&LANE_REPLAY[0][0]),
+        LANE_REPLAY[0][1].load(Ordering::Relaxed),
+        ms(&LANE_REPLAY[0][0]) * 1e3 / n(&LANE_REPLAY[0][1]),
+        ms(&LANE_REPLAY[1][0]),
+        LANE_REPLAY[1][1].load(Ordering::Relaxed),
+        ms(&LANE_REPLAY[1][0]) * 1e3 / n(&LANE_REPLAY[1][1]),
+        LANE_WAIT[1].load(Ordering::Relaxed),
+        ms(&LANE_WAIT[0]),
+        ms(&LANE_WAIT[0]) * 1e3 / n(&LANE_WAIT[1]),
+        ms(&LANE_PATH[0]) * 1e3 / n(&LANE_PATH[1]),
+        LANE_PATH[1].load(Ordering::Relaxed)
+    )
 }
 
 /// Blocks until batch `seq` was submitted to Vulkan.
@@ -23962,6 +24268,7 @@ pub fn status() -> String {
             FUSED[1].load(Ordering::Relaxed),
             FUSED[2].load(Ordering::Relaxed)
         )
+        + &lanes_line()
         + &format!(
             "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
             SEAMS[0].load(Ordering::Relaxed),

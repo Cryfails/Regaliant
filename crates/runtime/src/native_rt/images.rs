@@ -568,6 +568,28 @@ impl Reg {
         // (Every frame drawn, `exec::shares_textures`: a texture main uploaded is an image over
         // main's memory of it: no copy, no fill. One the executor writes gets its own first,
         // `writable`.)
+        // (Alone mode: main's cache makes no image on its own, nothing drawing through it: asked
+        // for this texture from a T# of it the title registered, its uploads submitted and waited
+        // for, so that it can be shared. Not for images the executor writes.)
+        if super::exec::alone() && super::exec::shares_textures() && !self.no_share.contains(&grown) && !self.written.contains_key(&grown) {
+            let raw = self.sampled.values().map(|(r, _)| r.clone()).find(|r| {
+                let t = Tsharp::decode(r);
+                t.base == key.base && Images::key_of(&t).is_some_and(|k| k.width == key.width && k.height == key.height && k.format == key.format)
+            });
+            if let Some(raw) = raw {
+                let t = Tsharp::decode(&raw);
+                let frame = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                let made = crate::gpu::images::with(|im| im.view_as(&t, false, frame, None).is_ok());
+                if made {
+                    crate::gpu::images::flush_uploads_wait();
+                }
+                static LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 10 || n.is_power_of_two() {
+                    crate::info!("native exec: alone mode: texture {:#x} {}x{} {:?} asked of main's cache ({}; {} so far)", key.base, key.width, key.height, key.format, if made { "made" } else { "not made" }, n + 1);
+                }
+            }
+        }
         let shared_from = if super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
         let (n, share_at) = match shared_from {
             Some(Ok((n, at))) => (n, Some(at)),

@@ -2079,6 +2079,18 @@ pub fn flush_uploads() {
     b.reap(u64::MAX);
 }
 
+/// The native line's alone mode: the shared uploads submitted and waited for, so that a texture
+/// its executor asked the cache for is whole before the executor's device reads it.
+pub fn flush_uploads_wait() {
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut g = BATCHED.lock();
+    let Some(b) = g.as_mut() else { return };
+    b.submit_open();
+    b.reap(0);
+}
+
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
 /// slices, one slice per frame (a change is seen within SLICES frames).
 const SLICES: usize = 8;

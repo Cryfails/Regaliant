@@ -13,6 +13,7 @@ pub mod desc;
 pub mod emucheck;
 pub mod drawring;
 pub mod drawtrace;
+pub mod subsnap;
 pub mod frameprobe;
 pub mod slotcensus;
 pub mod hitch;
@@ -35,7 +36,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 240] = [
+    static ALL: [Tunable; 241] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -276,6 +277,7 @@ pub mod tune {
     Tunable { name: "read_lean", env: "DS_READ_LEAN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_238", env: "DS_RESERVED_238", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "sub_snap", env: "DS_SUB_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1938,6 +1940,16 @@ pub mod tune {
         get(239)
     }
 
+    /// The pages vertex-stage bindings read, as of the title's submission (design-slabspike.md round 4,
+    /// `gpu::subsnap`; needs `rec_up` 1 or more). 0 off (as before: one load per graphics submission);
+    /// 1 census (sampled hashes at `submit()` and at the draw, counted by program); 2 on (the hot pages
+    /// are copied at `submit()` and the staged pages come from that copy); 3 check (as 2, but the pages
+    /// are staged from memory as now; the copy and memory are compared at the draw). Live.
+    #[inline]
+    pub fn sub_snap() -> u64 {
+        get(240)
+    }
+
     /// `forward_compute` is not 0.
     #[inline]
     pub fn forward_compute_on() -> bool {
@@ -2797,6 +2809,7 @@ pub mod census;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Flips presented so far (VideoOut).
 pub static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -2830,6 +2843,8 @@ struct Submission {
     ctl: Option<Ctl>,
     /// The queue's submission count when it was queued (its number).
     index: u64,
+    /// `tune sub_snap`: the pages as of the title's submit (graphics queue; None when off).
+    snap: Option<Arc<subsnap::Img>>,
 }
 
 /// Work for a queue's command processor besides command buffers (frame
@@ -2850,7 +2865,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
     let q = queue(queue_id);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index });
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, snap: None });
     drop(g);
     q.cv.notify_one();
 }
@@ -3429,7 +3444,9 @@ fn worker(q: &'static Queue, name: &str) {
             timeline::span_back(&format!("{name} queued"), batch.at.elapsed(), || format!("sub {} queued ({} buffers, {dwords} dwords, {behind} behind)", batch.index, batch.bufs.len()));
         }
         let snap = (q.id == GFX && snap_range().is_some()).then(|| (SNAP.lock().as_mut().and_then(|m| m.remove(&batch.index)), snap_hash()));
+        subsnap::enter(&batch.snap, batch.index);
         run_submission(&mut cp, &batch, name);
+        subsnap::leave();
         if let Some((Some(h_sub), h_begin)) = snap {
             let h_end = snap_hash();
             SNAP_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -3767,6 +3784,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     let q = queue(queue_id);
     let hashes = if check_submit() { buffers.iter().map(|&(a, n)| buffer_hash(a, n)).collect() } else { Vec::new() };
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
+    let snap = if queue_id == GFX { subsnap::at_submit() } else { None };
     let mut g = q.pending.lock();
     if throttle() {
         let t0 = std::time::Instant::now();
@@ -3809,7 +3827,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
-    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index });
+    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
     // diagnostic: the submit returns once its work completed (no CPU/GPU

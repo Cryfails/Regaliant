@@ -3406,6 +3406,7 @@ impl Cp {
     fn end_copy_scope_after_wait(&mut self, a: u64, wide: bool) {
         if !valid(a, if wide { 8 } else { 4 }) || (self.held.is_some() && self.past.is_none() && self.past_wait.is_none()) {
             // (A compute queue's view: the epoch now, whatever the label.)
+            super::subsnap::note_release();
             self.fe2_sync(None);
             return;
         }
@@ -3443,6 +3444,7 @@ impl Cp {
             QUIET_WAITS[0].fetch_add(1, Ordering::Relaxed);
         } else {
             super::precache::end_scope(1);
+            super::subsnap::note_release();
             self.fe2_sync(None);
             if super::exec::profiling_on() {
                 let what = match last_write_at(a) {
@@ -7960,6 +7962,7 @@ impl Cp {
             op::REWIND => {
                 if !self.compute {
                     super::precache::end_scope(2);
+                    super::subsnap::note_release();
                     self.fe2_sync(None);
                 }
                 // The parser stalls until the CPU marks the packet valid.

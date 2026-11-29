@@ -256,7 +256,7 @@ pub mod tune {
     Tunable { name: "cp_phases", env: "DS_CP_PHASES", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "main_share", env: "DS_MAIN_SHARE", default: 32, value: AtomicU64::new(UNSET) },
     Tunable { name: "spike_snap", env: "DS_SPIKE_SNAP", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_sample", env: "DS_CMD_SAMPLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 0, value: AtomicU64::new(UNSET) },
     ];

@@ -720,6 +720,10 @@ pub struct Inputs {
     /// The game's exposure, a 1x1 R32F image (the TAA's exposure, `upmerge::exposure_tex`; None:
     /// the upscalers' own auto exposure).
     pub exposure: Option<Tex>,
+    /// The particle / transparency mask, an R8 image at the render size (`upmerge::mask_tex`):
+    /// 0 for the scene, up to 1 where particles and fog puffs are drawn, which write no depth and
+    /// no motion vectors (None: the upscalers get no hint, as before).
+    pub mask: Option<Tex>,
     /// The frame's jitter, in pixels of the render size (the title's, `crate::jitter`).
     pub jitter_x: f32,
     pub jitter_y: f32,
@@ -1009,7 +1013,7 @@ unsafe extern "C" fn xess_log(msg: *const c_char, level: i32) {
 /// The context, made at the first use for its sizes.
 struct XessState {
     ctx: Handle,
-    key: (u32, u32, u32, u32, bool, bool),
+    key: (u32, u32, u32, u32, bool, bool, bool),
     frame: u32,
     /// The flip it last ran at (`free_retired`: one left unused while another Anti-Aliasing is
     /// chosen).
@@ -1026,10 +1030,12 @@ fn xess_quality(ratio: f32) -> i32 {
 }
 
 const XESS_INIT_FLAG_LDR_INPUT_COLOR: u32 = 1 << 6;
-/// The depth is reversed (near 1, far 0). (Bit 3 asks for a responsive-pixel mask.)
+/// The depth is reversed (near 1, far 0).
 const XESS_INIT_FLAG_INVERTED_DEPTH: u32 = 1 << 1;
 /// The exposure comes as a 1x1 texture (`XessExecute::exposure`; xess.h).
 const XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+/// A responsive-pixel mask comes as a texture (`XessExecute::responsive`; xess.h).
+const XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 
 // SAFETY: the context handle is used under this mutex and on the recorder.
 unsafe impl Send for XessState {}
@@ -1042,7 +1048,7 @@ fn xess_view(t: &Tex, w: u32, h: u32) -> XessView {
 
 fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     let Some(x) = xess() else { return false };
-    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr, inp.exposure.is_some());
+    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr, inp.exposure.is_some(), inp.mask.is_some());
     let mut st = XESS_STATE.lock();
     if st.as_ref().is_some_and(|s| s.key != key) {
         // (Other sizes: a new context, the old one freed a few frames later: `retire`.)
@@ -1060,7 +1066,7 @@ fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         }
         unsafe { (x.logging)(h, 2, xess_log) };
         let quality = xess_quality(inp.ratio());
-        let flags = (if inp.ldr { XESS_INIT_FLAG_LDR_INPUT_COLOR } else { 0 }) | XESS_INIT_FLAG_INVERTED_DEPTH | if inp.exposure.is_some() { XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE } else { 0 };
+        let flags = (if inp.ldr { XESS_INIT_FLAG_LDR_INPUT_COLOR } else { 0 }) | XESS_INIT_FLAG_INVERTED_DEPTH | if inp.exposure.is_some() { XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE } else { 0 } | if inp.mask.is_some() { XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK } else { 0 };
         let init = XessInit { output: Xess2d { x: inp.width, y: inp.height }, quality, flags, ..Default::default() };
         let r = unsafe { (x.init)(h, &init) };
         if r != 0 {
@@ -1089,6 +1095,7 @@ fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         velocity: xess_view(&inp.velocity, w, h),
         depth: xess_view(&inp.depth, w, h),
         exposure: inp.exposure.as_ref().map_or_else(XessView::default, |e| xess_view(e, 1, 1)),
+        responsive: inp.mask.as_ref().map_or_else(XessView::default, |m| xess_view(m, w, h)),
         output: xess_view(&inp.output, inp.width, inp.height),
         jitter_x: jx * sx,
         jitter_y: jy * sy,
@@ -1171,6 +1178,10 @@ const SL_SCALING_INPUT_COLOR: u32 = 3;
 const SL_SCALING_OUTPUT_COLOR: u32 = 4;
 /// kBufferTypeExposure (sl_core_types.h of Streamline: `constexpr BufferType kBufferTypeExposure = 13;`).
 const SL_EXPOSURE: u32 = 13;
+/// kBufferTypeBiasCurrentColorHint (sl_core_types.h of Streamline: lerp(history, current, bias),
+/// 1 rejects the history). Confirmed in the shipped sl.dlss.dll: its buffer-type name switch maps
+/// 29 to kBufferTypeBiasCurrentColorHint (and 13 to kBufferTypeExposure).
+const SL_BIAS_CURRENT_COLOR: u32 = 29;
 /// ResourceLifecycle::eValidUntilEvaluate.
 const SL_VALID_UNTIL_EVALUATE: u32 = 2;
 /// DLSSMode::eDLAA.
@@ -2125,6 +2136,7 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     };
     let res = [sl_resource(&inp.depth), sl_resource(&inp.velocity), sl_resource(&inp.color), sl_resource(&inp.output)];
     let expo_res = inp.exposure.as_ref().map(sl_resource);
+    let mask_res = inp.mask.as_ref().map(sl_resource);
     let extent = SlExtent { top: 0, left: 0, width: inp.in_width, height: inp.in_height };
     let out_extent = SlExtent { top: 0, left: 0, width: inp.width, height: inp.height };
     let (frame_token, set_constants, evaluate) = (s.frame_token, s.set_constants, s.evaluate);
@@ -2161,8 +2173,13 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             let tags = [tag(0, SL_DEPTH), tag(1, SL_MOTION_VECTORS), tag(2, SL_SCALING_INPUT_COLOR), tag(3, SL_SCALING_OUTPUT_COLOR)];
             // (The exposure's tag: the whole 1x1 image.)
             let expo_tag = expo_res.as_ref().map(|r| SlResourceTag { base: SlBase::new(SL_RESOURCE_TAG, 1), resource: r, ty: SL_EXPOSURE, lifecycle: SL_VALID_UNTIL_EVALUATE, extent: SlExtent { top: 0, left: 0, width: 1, height: 1 } });
+            // (The mask's tag: the render extent; DLSS reads its red channel.)
+            let mask_tag = mask_res.as_ref().map(|r| SlResourceTag { base: SlBase::new(SL_RESOURCE_TAG, 1), resource: r, ty: SL_BIAS_CURRENT_COLOR, lifecycle: SL_VALID_UNTIL_EVALUATE, extent });
             let mut inputs: Vec<*const SlBase> = vec![&viewport.base, &tags[0].base, &tags[1].base, &tags[2].base, &tags[3].base];
             if let Some(t) = &expo_tag {
+                inputs.push(&t.base);
+            }
+            if let Some(t) = &mask_tag {
                 inputs.push(&t.base);
             }
             let r = evaluate(SL_FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, cb);
@@ -2429,6 +2446,8 @@ fn ffx_format(f: vk::Format) -> u32 {
         vk::Format::A2B10G10R10_UNORM_PACK32 => 17,
         vk::Format::R16G16_SFLOAT => 18,
         vk::Format::R16_UNORM | vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => 23,
+        // (FFX_API_SURFACE_FORMAT_R8_UNORM, the mask's; to confirm against ffx_api_types.h 2.4.0.)
+        vk::Format::R8_UNORM => 25,
         vk::Format::R32_SFLOAT | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => 28,
         _ => 0,
     }
@@ -2458,7 +2477,7 @@ fn ffx_resource(t: &Tex, state: u32) -> FfxResource {
 /// The context (made at the first use for its sizes) and the frame clock.
 struct FsrState {
     ctx: usize,
-    key: (u32, u32, u32, u32, bool, bool),
+    key: (u32, u32, u32, u32, bool, bool, bool),
     frame: u32,
     last: std::time::Instant,
     /// The flip it last ran at (`free_retired`).
@@ -2469,13 +2488,13 @@ static FSR_STATE: Mutex<Option<FsrState>> = Mutex::new(None);
 
 fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     let Some(f) = ffx() else { return false };
-    for t in [&inp.color, &inp.depth, &inp.velocity, &inp.output] {
+    for t in [&inp.color, &inp.depth, &inp.velocity, &inp.output].into_iter().chain(inp.mask.as_ref()) {
         if ffx_format(t.format) == 0 {
             fail(Kind::Fsr, format!("no FSR format for {:?}", t.format));
             return false;
         }
     }
-    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr, inp.exposure.is_some());
+    let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr, inp.exposure.is_some(), inp.mask.is_some());
     let mut st = FSR_STATE.lock();
     if st.as_ref().is_some_and(|s| s.key != key) {
         // (Other sizes: a new context, the old one freed a few frames later: `retire`.)
@@ -2553,7 +2572,7 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         depth: ffx_resource(&inp.depth, FFX_STATE_COMPUTE_READ),
         motion_vectors: ffx_resource(&inp.velocity, FFX_STATE_COMPUTE_READ),
         exposure: inp.exposure.as_ref().map_or_else(FfxResource::default, |e| ffx_resource(e, FFX_STATE_COMPUTE_READ)),
-        reactive: FfxResource::default(),
+        reactive: inp.mask.as_ref().map_or_else(FfxResource::default, |m| ffx_resource(m, FFX_STATE_COMPUTE_READ)),
         transparency_and_composition: FfxResource::default(),
         output: ffx_resource(&inp.output, FFX_STATE_UNORDERED_ACCESS),
         // (FSR's jitter: the image's shift, as rendered.)

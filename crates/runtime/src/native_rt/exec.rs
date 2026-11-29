@@ -5225,6 +5225,12 @@ impl Run {
                 }
                 let t0 = Instant::now();
                 let mut took = false;
+                // (Diagnosis, the flip log: main's command processor's place at the wait's start,
+                // its queue's submissions handed over and begun against this one's index, and
+                // when the snapshot's moment came.)
+                let fliplog = FLIPLOG_ON.load(Ordering::Relaxed);
+                let cp0 = if fliplog { SNAPS.lock().get(&k).and_then(|s| s.cp).and_then(|(cq, i)| crate::gpu::queue_counts(cq).map(|c| (c.0, c.1, i))) } else { None };
+                let mut met_at: Option<Duration> = None;
                 loop {
                     let mut todo: VecDeque<(usize, Vec<(u64, u64)>)> = VecDeque::new();
                     {
@@ -5246,6 +5252,7 @@ impl Run {
                             let met = snap_met_now(sn);
                             if met || t0.elapsed() > SNAP_WAIT {
                                 sn.taking = true;
+                                met_at = Some(t0.elapsed());
                                 todo.push_back((k, sn.spans.clone()));
                             }
                         }
@@ -5260,9 +5267,10 @@ impl Run {
                 if took {
                     self.stats.snaps_by_executor += 1;
                 }
-                if FLIPLOG_ON.load(Ordering::Relaxed) && t0.elapsed() >= Duration::from_millis(20) {
+                if fliplog && t0.elapsed() >= Duration::from_millis(20) {
                     let what = SNAPS.lock().get(&k).map(|s| format!("label {:#x} func {} reference {:#x} mask {:#x}, at the walk {:x?}, guest now {:x?}, done {}", s.addr, s.func, s.reference, s.mask, s.walk_value, guest_value(s.addr, s.wide), s.done)).unwrap_or_else(|| "gone".into());
-                    crate::info!("native flip-log: executor waited {:.1} ms at a snapshot's mark (flip {}): {what}; copied by the executor {took}", t0.elapsed().as_secs_f64() * 1e3, self.flips);
+                    let met = met_at.map_or("not by the executor".to_string(), |d| format!("{:.1} ms", d.as_secs_f64() * 1e3));
+                    crate::info!("native flip-log: executor waited {:.1} ms at a snapshot's mark (flip {}): {what}; copied by the executor {took}, its moment came after {met}; main's command processor at the start (handed over, begun, this one's index): {cp0:?}", t0.elapsed().as_secs_f64() * 1e3, self.flips);
                 }
                 self.stats.snap_wait += t0.elapsed();
                 if SNAPS.lock().get(&k).is_some_and(|s| !s.done) {

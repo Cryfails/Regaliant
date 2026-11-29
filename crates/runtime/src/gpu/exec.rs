@@ -15828,7 +15828,7 @@ impl Exec {
     /// The run answer table's lookup (`fe2::run_ans_lookup`): the answer as a full placement of this
     /// part would return it, with what the full path does once per batch, or `None` (a miss).
     #[allow(clippy::too_many_arguments)]
-    fn run_ans_hit(&mut self, run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, with_ep: bool, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn run_ans_hit(&mut self, run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, ra: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
         use super::fe2::ra_count;
         use super::resident::{MIRROR_BASE, PAGE};
         let end = base.checked_add(size)?;
@@ -15837,11 +15837,13 @@ impl Exec {
         }
         let lo = base & !(PAGE - 1);
         let top = end.next_multiple_of(PAGE);
-        let gens = super::fe2::run_ans_gens(lo, top)?;
         let t = super::runcensus::on().then(std::time::Instant::now);
+        let gens = super::fe2::run_ans_gens(lo, top)?;
+        let chk = page_memo_check_on();
+        let arm = if ra == 3 || chk { super::fe2::run_ans_arm(lo, top)? } else { 0 };
         ra_count(0, 1);
-        let len = match super::fe2::run_ans_lookup(run, base, size, want, ep, map_gen, gens, with_ep) {
-            Ok(len) => len,
+        let (len, stored_arm) = match super::fe2::run_ans_lookup(run, base, size, want, ep, map_gen, gens, arm, ra) {
+            Ok(v) => v,
             Err(r) => {
                 ra_count(2 + r as usize, 1);
                 return None;
@@ -15859,10 +15861,14 @@ impl Exec {
         ra_count(if !self.recording || self.batch_shaders.is_empty() { 12 } else { 13 }, 1);
         if page_memo_check_on() {
             // (Diagnosis: the full placement as well, compared.)
+            let ups = self.fe2_up.len();
             let full = self.fe2_place_timed(base, size, written);
             ra_count(18, 1);
             if super::fe2::last_fine() == 2 {
                 ra_count(20, 1);
+                // (Split: nothing uploaded, a disarm or a take only; uploaded after the arming changed
+                // since the store, a write after the view began; uploaded and unexplained.)
+                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else { 23 }, 1);
             }
             if full != Some(result) && super::fe2::RUN_ANS_C[19].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: run answer check: {base:#x}+{size:#x} answered {result:x?}, placed {full:x?}", self.name);
@@ -15873,7 +15879,7 @@ impl Exec {
             self.cpu_wait = self.cpu_wait.max(fb);
         }
         self.fe2_memo_answer(base, size, written, want);
-        if let Some(t) = t.filter(|_| !page_memo_check_on()) {
+        if let Some(t) = t.filter(|_| !chk) {
             ra_count(14, t.elapsed().as_nanos() as u64);
             ra_count(15, 1);
         }
@@ -16097,7 +16103,7 @@ impl Exec {
             if ra != 0 && !written && !self.held && watch_range().is_none() {
                 let run = self.fe2_share().0;
                 if run != 0 {
-                    if let Some(result) = self.run_ans_hit(run, base, size, want, ep, map_gen, ra == 1, written) {
+                    if let Some(result) = self.run_ans_hit(run, base, size, want, ep, map_gen, ra, written) {
                         let k = self.place_memo_slot(set, found);
                         self.place_memo[k] = PlaceMemo { base, size, batch: self.batch_count, ep, want, written, map_gen, result, gens };
                         if pm {
@@ -16309,7 +16315,10 @@ impl Exec {
         // (The run answer table's key, read before the check: `tune run_answers`, `fe2::run_ans_gens`.)
         let ra_run = if ra != 0 && !self.held && !self.past_grow { self.fe2_share().0 } else { 0 };
         let ra_gens = if ra_run != 0 && !written { super::fe2::run_ans_gens(lo, end.next_multiple_of(PAGE)) } else { None };
+        let ra_arm = if ra_gens.is_some() && (ra == 3 || page_memo_check_on()) { super::fe2::run_ans_arm(lo, end.next_multiple_of(PAGE)).unwrap_or(0) } else { 0 };
         let ra_own = std::cell::Cell::new(false);
+        // (Lever E's census: the bytes this binding reads, for the take(s) inside `ensure`.)
+        super::epochcensus::set_bound(hi - lo);
         let m1 = rd();
         let r = super::fe2::ensure(
             lo,
@@ -16389,6 +16398,7 @@ impl Exec {
                 p += PAGE;
             }
         }
+        super::epochcensus::set_bound(0);
         if ra_run != 0 {
             // (The run's answer: nothing uploaded, no page answered by this batch's own uploads or
             // another part's claim, read-only, not past a label wait, not held.)
@@ -16404,7 +16414,7 @@ impl Exec {
                 None
             };
             match (refused, ra_gens) {
-                (None, Some(g)) => super::fe2::run_ans_store(ra_run, base, size, want, ep, ra_map, g, hi - base),
+                (None, Some(g)) => super::fe2::run_ans_store(ra_run, base, size, want, ep, ra_map, g, ra_arm, hi - base),
                 (Some(k), _) => super::fe2::ra_count(k, 1),
                 _ => {}
             }

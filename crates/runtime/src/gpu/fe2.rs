@@ -492,6 +492,30 @@ pub fn cpu_written_within(base: u64, size: u64, flips: u64) -> bool {
     false
 }
 
+/// The newest recording flip a page of [base, base+size) was found written by the CPU at, within
+/// the last `flips` flips (`gpu::drawtrace`; the same pages as `cpu_written_within`).
+pub fn cpu_written_flip(base: u64, size: u64, flips: u64) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let (lo, hi) = (base & !(PAGE - 1), (base + size).next_multiple_of(PAGE));
+    let mut p = lo;
+    let mut n = 0;
+    let mut best = None;
+    while p < hi && n < 1024 {
+        if let Some(c) = chunk(p, false) {
+            let w = c.wrote[idx(p)].load(Ordering::Relaxed) as u64;
+            if w != 0 && frame.saturating_sub(w - 1) < flips {
+                best = best.max(Some(w - 1));
+            }
+        }
+        p += PAGE;
+        n += 1;
+    }
+    best
+}
+
 /// How the last `ensure` on this thread was answered (`LAST_FINE`).
 pub fn last_fine() -> u8 {
     LAST_FINE.with(|c| c.get())

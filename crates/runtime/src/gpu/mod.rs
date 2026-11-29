@@ -12,6 +12,7 @@ pub mod cp;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
+pub mod drawtrace;
 pub mod frameprobe;
 pub mod slotcensus;
 pub mod hitch;
@@ -34,7 +35,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 230] = [
+    static ALL: [Tunable; 231] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -265,6 +266,7 @@ pub mod tune {
     Tunable { name: "fwd_order", env: "DS_FWD_ORDER", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "cold_chunk", env: "DS_COLD_CHUNK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "const_snap", env: "DS_CONST_SNAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "draw_trace", env: "DS_DRAW_TRACE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1886,6 +1888,18 @@ pub mod tune {
     #[inline]
     pub fn const_snap() -> u64 {
         get(229)
+    }
+
+    /// Draw trace (design-slabspike.md round 2, `gpu::drawtrace`): the last 8 flips' draws with a
+    /// volatile input (pages the CPU wrote within 8 flips, a writer pending, a refused copy, an
+    /// index buffer that is not a home), written to `spike_<flip>_draws.txt` by a spike capture
+    /// (`DS_SPIKE_CAP`). 0 off (one load per draw); 1 on (hashes at the draw and at the batch's
+    /// completion; indices out of range and writers nothing waits for logged); 2 also the GPU's own
+    /// view (a copy at the end of the batch prologue, inputs of 64 KiB or less); 3 as 2 for every
+    /// draw (heavy). Live. Diagnosis only.
+    #[inline]
+    pub fn draw_trace() -> u64 {
+        get(230)
     }
 
     /// `forward_compute` is not 0.

@@ -511,6 +511,8 @@ impl Watch {
             self.spk_skip = 2;
             return;
         }
+        // (`tune draw_trace`: the ring's draws around the spike are copied now; the dump is some flips away.)
+        crate::gpu::drawtrace::freeze(event_flip, event_flip.saturating_sub(3), event_flip + bad.len() as u64 + 1);
         self.spk_pending = Some(SpikePending { bad, flip: event_flip, line });
     }
 
@@ -537,9 +539,18 @@ impl Watch {
                 let _ = std::fs::write(&path, crate::gpu::png::encode(w, h, &px));
             });
         }
+        // (`tune draw_trace`: the draws with a volatile input of recording flips event-3 to event+1 (and the
+        // spike's own frames), inputs whose hashes disagree first.)
+        let mut draws = String::new();
+        if let Some(text) = crate::gpu::drawtrace::dump(p.flip, p.flip.saturating_sub(3), p.flip + p.bad.len() as u64 + 1) {
+            let name = format!("spike_{}_draws.txt", p.flip);
+            if std::fs::write(dir.join(&name), text).is_ok() {
+                draws = format!(" and {name}");
+            }
+        }
         self.spk_dumps += 1;
         SPIKE_STATS[1].fetch_add(1, Relaxed);
-        crate::info!("{}; dump {} saved {} frames ({})", p.line, self.spk_dumps, names.len(), names.join(" "));
+        crate::info!("{}; dump {} saved {} frames ({}){draws}", p.line, self.spk_dumps, names.len(), names.join(" "));
     }
 
     /// Reads slot `slot`'s copy (its fence waited for) and checks the frame before it.

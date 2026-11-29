@@ -9228,14 +9228,31 @@ fn submitter_thread(lane: usize) {
         if lanes {
             // Replay on this lane while the other lane replays its group; the
             // submissions stay in sequence order (a ticket per group).
-            let steps = plan_lane(&mut specs, ticket);
+            let mut steps = plan_lane(&mut specs, ticket);
             GATE_PLAN.done();
+            // (`submit_fuse` 2's batch alone on an idle queue: planned only when every
+            // earlier group was submitted, so this lane's turn has come; it and the steps
+            // before it go to the GPU before the rest of the group is replayed, as in
+            // `submit_specs`.)
+            let mut turn = false;
+            if let Some(k) = steps.iter().position(|s| matches!(s, Step::One { alone: true, .. })) {
+                let rest = steps.split_off(k + 1);
+                let head = replay_lane(lane, &specs, steps);
+                GATE_SUBMIT.wait(ticket);
+                LANE_WAIT[1].fetch_add(1, Ordering::Relaxed);
+                SUBMIT_KIND.with(|k| k.set(0));
+                submit_lane(&mut specs, head);
+                turn = true;
+                steps = rest;
+            }
             let steps = replay_lane(lane, &specs, steps);
-            let tw = std::time::Instant::now();
-            GATE_SUBMIT.wait(ticket);
-            LANE_WAIT[0].fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            LANE_WAIT[1].fetch_add(1, Ordering::Relaxed);
-            SUBMIT_KIND.with(|k| k.set(0));
+            if !turn {
+                let tw = std::time::Instant::now();
+                GATE_SUBMIT.wait(ticket);
+                LANE_WAIT[0].fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                LANE_WAIT[1].fetch_add(1, Ordering::Relaxed);
+                SUBMIT_KIND.with(|k| k.set(0));
+            }
             submit_lane(&mut specs, steps);
         } else {
             submit_specs(specs);
@@ -9276,6 +9293,8 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
     let plain = |s: &SubmitSpec| s.xpre.is_none() && !s.on_c && s.cpu_wait == 0;
     let max = (super::tune::submit_coalesce() as usize).max(1);
     let mut i = 0;
+    // (A main-queue step planned earlier in this group: not submitted yet, so the queue is not idle.)
+    let mut main_ahead = false;
     while i < specs.len() {
         if DEVICE_LOST.load(Ordering::Relaxed) {
             break;
@@ -9295,20 +9314,23 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
                 _ => Vec::new(),
             };
             steps.push(Step::One { i, lists, cuts, alone: false });
+            main_ahead |= !on_c;
             i = j;
             continue;
         }
         // (A group still in the other lane is not idle: its batches are not submitted yet.)
-        if super::tune::submit_fuse_mode() == 2 && *GATE_SUBMIT.next.lock() == ticket && ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
+        if super::tune::submit_fuse_mode() == 2 && !main_ahead && *GATE_SUBMIT.next.lock() == ticket && ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
             let has_pre = specs[i].1.pre.is_some();
             let lists = specs[i].1.lists.take();
             let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
             steps.push(Step::One { i, lists, cuts, alone: true });
+            main_ahead = true;
             i += 1;
             if j - i < 2 {
                 continue;
             }
         }
+        main_ahead = true;
         let cdone_now = if ctx().compute.is_some() { ctx().batch_value_c() } else { 0 };
         let copied_now = ctx().copy.as_ref().map_or(u64::MAX, |q| unsafe { ctx().device.get_semaphore_counter_value(q.copied) }.unwrap_or(0));
         if super::tune::submit_fuse() && specs[i..j].iter().all(|(_, s)| s.lists.as_ref().is_some_and(|l| l.has_main())) && specs[i + 1..j].iter().all(|(_, s)| s.xwait <= cdone_now && s.wait <= copied_now) {

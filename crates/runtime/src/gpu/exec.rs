@@ -21501,6 +21501,14 @@ impl Exec {
         if CP_WRITES.latest(&r).is_some() || INFLIGHT.latest(&r).is_some() || self.overlaps_pending(&r) {
             return None;
         }
+        // (A gated run's chunk, `held_snap`: what the stretch's held work before its run writes is
+        // neither submitted nor covered by the check at its turn (`par::gate_drop` checks the run
+        // before's writes only), nor are its run's earlier chunks' CP writes; `sync_for` stops on
+        // both. The mirror, ordered after them on the GPU, instead.)
+        if held_ok && (self.held_run_writes.as_ref().is_some_and(|w| w.overlaps_any(&r)) || self.run_writes.iter().any(|&(w, m)| base < w + m && w < base + size)) {
+            HELD_SNAPS[1].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let al = base & !15;
         let bias = base - al;
         if let (true, Some(&at), Some((buf, _))) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {

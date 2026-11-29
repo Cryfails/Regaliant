@@ -6586,7 +6586,8 @@ impl Run {
                     self.img.now = self.flips;
                     // (The title's flip this one is, the numbering the comparison and the traces'
                     // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
-                    self.img.title_flip = tag;
+                    // (Alone mode, no comparison: the flips carry no tag, the executor's own count.)
+                    self.img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
                     // (`DS_NATIVE_EXEC_DEPTH_WATCH=<hex base>`, diagnosis: from the title's flip
                     // `DS_NATIVE_EXEC_DEPTH_WATCH_FROM` on, the executor's depth image at that base read
                     // back after each flip's work: the share of its texels at 0 and at 1 and their

@@ -2347,7 +2347,7 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
     // The take: pages written since their last take lose their valid bit
     // (`marks_taken`, for any take's pages).
     written.clear();
-    super::takealloc::predict(ta, tb, frame, caller_class());
+    let census = super::takealloc::predict(ta, tb, frame, caller_class());
     let quiet = quiet_census_on().then(|| quiet_range(ta, tb, frame));
     hole_snapshot(ta, tb);
     let tt = std::time::Instant::now();
@@ -2370,7 +2370,9 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
     }
     super::hitch::note_since(super::hitch::Kind::Mirror, tt, || format!("take of {ta:#x}..{tb:#x} ({} pages, {} written)", (tb - ta) / PAGE, written.len()));
     let tns = tt.elapsed().as_nanos() as u64;
-    super::takealloc::compare(written, tns, r.is_some());
+    if census {
+        super::takealloc::compare(written, tns, r.is_some());
+    }
     STATS[S_TAKE_NS].fetch_add(tns, Ordering::Relaxed);
     STATS[S_TAKES].fetch_add(1, Ordering::Relaxed);
     c2_note(0);

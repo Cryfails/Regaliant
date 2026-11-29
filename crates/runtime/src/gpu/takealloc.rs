@@ -182,14 +182,18 @@ static MISMATCH_LOGGED: AtomicU64 = AtomicU64::new(0);
 static PLACES: [AtomicU64; KINDS * 4] = [const { AtomicU64::new(0) }; KINDS * 4];
 
 /// Before a take of [ta, tb) (`fe2::take_run`): the prediction. `kind`: the caller class (`fe2`).
-pub fn predict(ta: u64, tb: u64, frame: u64, kind: usize) {
+/// Returns whether `compare` must follow (false with the switch off: one relaxed load).
+pub fn predict(ta: u64, tb: u64, frame: u64, kind: usize) -> bool {
+    if !on() {
+        return false;
+    }
     PEND.with(|p| p.borrow_mut().on = false);
     if tb <= ta || !active() {
-        return;
+        return true;
     }
     let arena = crate::engine::arena_owner();
     if arena == 0 {
-        return;
+        return true;
     }
     let t = tables();
     PEND.with(|p| {
@@ -251,6 +255,7 @@ pub fn predict(ta: u64, tb: u64, frame: u64, kind: usize) {
         };
         p.quiet_run = p.arena_pages != 0 && p.quiet_pages == p.arena_pages;
     });
+    true
 }
 
 /// After the take: counts what it found against the prediction and stores the snapshots.
@@ -459,7 +464,13 @@ pub fn report() -> String {
     let (missed, compared) = crate::engine::table_misses();
     let mut out = format!(
         "    take_by_alloc census (`DS_TAKE_BY_ALLOC`): {}; allocations the table missed (ADV[4]) {missed} of {compared} cursors compared; arena pages predicted quiet {}, fresh {} (fresh found written {}); mismatches (pages written where quiet was predicted) {}\n",
-        if active() { "running" } else { "gated off (hooks not applied or table misses)" },
+        if !active() {
+            "gated off (hooks not applied or table misses)"
+        } else if crate::engine::census_on() {
+            "running"
+        } else {
+            "running, table misses not measured (`DS_ENGINE_CENSUS` off)"
+        },
         g(&EXTRA[0]),
         g(&EXTRA[1]),
         g(&EXTRA[2]),

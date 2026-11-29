@@ -580,6 +580,70 @@ pub fn memo_stats_line() -> String {
     )
 }
 
+/// `tune img_once` counters: [view lookups the thread's memo missed (not memoized or another
+/// frame), looked for in the shared views, found valid there, check mismatches, key batches,
+/// key batches that hit, block-copy checks without a vector].
+pub static IMG_ONCE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Status line of `tune img_once` (empty when off and nothing counted).
+pub fn img_once_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = super::tune::img_once();
+    let c: Vec<u64> = IMG_ONCE.iter().map(|x| x.load(Relaxed)).collect();
+    if mode == 0 && c.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!(
+        "    `img_once` (mode {mode}): {} sampled-view lookups missed this thread's memo, {} of them looked for in the shared views and {} valid there (mode 2: no image-cache lock); {} draws' key batches, {} all from the memo; {} block-copy checks without a vector; check: {} differing views\n",
+        c[0], c[1], c[2], c[4], c[5], c[6], c[3]
+    )
+}
+
+/// Views other threads made valid for a frame (`Images::view_as` publishes one after the lookup
+/// under the cache's lock, when no re-upload of its image is left for after the lock), read
+/// without that lock (`view_hit_m`, `tune img_once` 2): the memo's own test (frame, the image
+/// cache's generation, the T#'s base generation, the region's) decides.
+static SHARED_VIEWS: parking_lot::RwLock<Option<HashMap<[u32; 8], ViewMemo>>> = parking_lot::RwLock::new(None);
+
+/// `Images::view` from this thread's memo (sampled views only), under the switch `tune img_once`
+/// as `mode` (read by the caller once for its stage).
+pub fn view_hit_m(t: &Tsharp, frame: u64, mode: u64) -> Option<(vk::ImageView, vk::Image)> {
+    let r = view_hit(t, frame);
+    if r.is_some() || mode == 0 {
+        return r;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    IMG_ONCE[0].fetch_add(1, Relaxed);
+    // Another thread's view, valid for this frame (no lock): taken into this thread's memo as the
+    // locked lookup's hit would.
+    let mk = memo_raw(t);
+    let shared = SHARED_VIEWS.try_read().and_then(|g| g.as_ref().and_then(|m| m.get(&mk).copied()));
+    IMG_ONCE[1].fetch_add(1, Relaxed);
+    let m = shared.filter(|m| m.miss(t, frame, scrubbing()) == 0)?;
+    IMG_ONCE[2].fetch_add(1, Relaxed);
+    match mode {
+        1 => None,
+        2 => {
+            m.used.stamp(frame);
+            tls(|tm| {
+                if tm.views.len() >= tm.cap {
+                    tm.views.clear();
+                }
+                tm.views.insert(mk, ViewMemo { frame, ..m });
+            });
+            Some((m.view, m.image))
+        }
+        _ => {
+            // Check: the locked lookup too, compared (its answer stands).
+            let old = with(|im| im.view(t, false, frame)).ok()?;
+            if old != (m.view, m.image) && IMG_ONCE[3].fetch_add(1, Relaxed) < 8 {
+                eprintln!("gpu: img_once check: view of {:#x} differs from the locked lookup", t.base);
+            }
+            Some(old)
+        }
+    }
+}
+
 /// `Images::view` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, frame: u64) -> Option<(vk::ImageView, vk::Image)> {
     let any_frame = scrubbing();
@@ -697,6 +761,55 @@ pub fn key_hit(t: &Tsharp, storage: bool) -> Option<Option<ImageKey>> {
     let r = tls(|m| m.keys.get(&(memo_raw(t), storage)).copied()).filter(|e| e.1 == GPU_IMAGES_GEN.load(Acquire) && e.2 == base_gen(t.base).load(Acquire)).map(|e| e.0);
     memo_note(if r.is_some() { 5 } else { 6 });
     r
+}
+
+/// `key_hit` for all of a draw's textures under one borrow of this thread's memos and one read of
+/// the generations (`tune img_once` 2 and 3): the keys pushed to `v`, true when every one hit
+/// (else `v` is as it was).
+pub fn key_hit_many<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)>, v: &mut Vec<ImageKey>) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let keep = v.len();
+    let ggen = GPU_IMAGES_GEN.load(Acquire);
+    let ok = tls(|m| {
+        for (t, storage) in ts {
+            match m.keys.get(&(memo_raw(t), storage)) {
+                Some(e) if e.1 == ggen && e.2 == base_gen(t.base).load(Acquire) => v.extend(e.0),
+                _ => return false,
+            }
+        }
+        true
+    });
+    if !ok {
+        v.truncate(keep);
+    }
+    IMG_ONCE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ok {
+        IMG_ONCE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
+}
+
+/// `block_copies_possible` without the candidates' vector while this thread's memo knows them all
+/// (`tune img_once` 2 and 3); the same answers.
+pub fn block_copies_possible_lean(keys: &[ImageKey]) -> bool {
+    let known: Option<(bool, bool)> = tls(|m| {
+        let (mut any_c, mut any) = (false, false);
+        for k in keys.iter().filter(|k| is_compressed(k.format) && !k.ty3d) {
+            any_c = true;
+            match m.gpu_base.get(&k.base) {
+                Some(&x) => any |= x,
+                None => return None,
+            }
+        }
+        Some((any_c, any))
+    });
+    match known {
+        Some((_, any)) => {
+            IMG_ONCE[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            any
+        }
+        None => block_copies_possible(keys),
+    }
 }
 
 /// `Images::target`, from this thread's memo when it holds.
@@ -7907,6 +8020,16 @@ impl Images {
             }
             tm.views.insert(mk, m);
         });
+        // `tune img_once`: published for the other threads unless it is good for this call only
+        // or its image's upload is left for after the lock.
+        if super::tune::img_once() >= 2 && !m.stale && !self.upload_pending(m.image) {
+            let mut g = SHARED_VIEWS.write();
+            let sv = g.get_or_insert_with(memo_map);
+            if sv.len() >= MEMO_CAP {
+                sv.clear();
+            }
+            sv.insert(mk, m);
+        }
         Ok((r.0, r.1))
     }
 

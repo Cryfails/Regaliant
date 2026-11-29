@@ -26931,6 +26931,7 @@ pub fn status() -> String {
         + &cold_chunk_line()
         + &const_snap_line()
         + &rec_up_line()
+        + &super::stagerep::line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

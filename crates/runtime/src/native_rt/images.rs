@@ -75,6 +75,8 @@ pub struct IStats {
     pub outside_tsharps: u64,
     /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
     pub null_retries: u64,
+    /// New images main's cache did not hold yet, cleared to zeros meanwhile (`fill_now`).
+    pub unfilled_zeroed: u64,
     /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
     /// those that could not be, those given up for a write of the executor's (`writable`) and
     /// for main's image of them gone or moved, and imports given back.
@@ -199,6 +201,11 @@ fn trace_from() -> u64 {
 
 /// Lines `DS_NATIVE_EXEC_IMAGE_USERS` has written (at most 400, from `DS_NATIVE_EXEC_TRACE_FROM`).
 static USERS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A block-compressed format (BC1-BC7): images of it cannot be cleared.
+fn block_format(f: vk::Format) -> bool {
+    (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&f.as_raw())
+}
 
 /// Whether main's cache holds an image of exactly `key` (its memory may be given back since).
 fn main_holds(key: &ImageKey) -> bool {
@@ -1513,7 +1520,25 @@ impl Reg {
             }
             Err(_) => {
                 self.stats.now_missed += 1;
+                let first_miss = !self.unfilled.contains_key(key);
                 *self.unfilled.entry(*key).or_insert(0) += 1;
+                // (Zeros until main's cache holds it, as guest memory gives main's own new images:
+                // the memory a new image is given held the executor's earlier images', NaN among
+                // it, and a volume the sky's scattering program reads back and accumulates into kept
+                // that NaN for good, run -013905. Block-compressed textures are left: they cannot
+                // be cleared, and main uploads them.)
+                if first_miss && !block_format(key.format) {
+                    if let Some(img) = self.images.get(key) {
+                        let r = if crate::gpu::images::is_depth(key.format) {
+                            ex.clear_image(&img.n, Some((0.0, 0)), None, 0, vk::REMAINING_ARRAY_LAYERS)
+                        } else {
+                            ex.clear_image(&img.n, None, Some(vk::ClearColorValue { uint32: [0; 4] }), 0, vk::REMAINING_ARRAY_LAYERS)
+                        };
+                        if r.is_ok() {
+                            self.stats.unfilled_zeroed += 1;
+                        }
+                    }
+                }
                 false
             }
         }

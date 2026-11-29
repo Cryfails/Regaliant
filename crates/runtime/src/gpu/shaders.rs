@@ -103,6 +103,11 @@ pub fn uses_user_word(p: &Prepared, slot: u16) -> bool {
     user_deps(&p.tr.plan) & (1u32 << slot.min(31)) != 0
 }
 
+/// `uses_user_word` from the translation's cached constants (`tune draw_snap` 2).
+pub fn uses_user_word_cached(p: &Prepared, slot: u16) -> bool {
+    p.tr.derived().user_deps & (1u32 << slot.min(31)) != 0
+}
+
 /// NGG programs whose CPU-resolved inputs depend on the start-instance
 /// word: their indirect draws read their arguments on the CPU.
 static CPU_ARGS_PROGRAMS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
@@ -270,6 +275,51 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
+    /// Per-translation constants the draw path derives from `plan`, `out` and `spec` (`tune
+    /// draw_snap`): computed on first use.
+    pub derived: std::sync::OnceLock<TrDerived>,
+}
+
+/// What `bind_stage` and the draw path recompute from a translation on every call (`tune
+/// draw_snap`): the SGPR data buffer's offsets, whether the stage has written-bit marks, whether
+/// its address block needs the zero page, the page-table masks and the user-data words the CPU
+/// resolved inputs depend on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrDerived {
+    pub res_info: u32,
+    pub addr_info: u32,
+    pub has_marks: bool,
+    pub zero_page: bool,
+    pub gpu_res: u64,
+    pub gpu_loads: u64,
+    pub user_deps: u32,
+}
+
+impl Translated {
+    /// The constants, computed from the translation itself (what the uncached path evaluates).
+    pub fn derive(&self) -> TrDerived {
+        TrDerived { user_deps: user_deps(&self.plan), ..self.derive_bind() }
+    }
+
+    /// What `bind_stage` evaluated before the cache (`derive` without `user_deps`, 0 here, which
+    /// it does not read): modes 0 and 1 cost what they did.
+    pub fn derive_bind(&self) -> TrDerived {
+        TrDerived {
+            res_info: rdna::translate::res_info_offset(&self.plan),
+            addr_info: rdna::translate::addr_info_offset(&self.plan),
+            has_marks: self.out.bindings.iter().any(|b| b.kind == rdna::translate::BindingKind::Marks),
+            zero_page: self.spec.addresses || self.spec.gpu_loads != 0 || self.spec.gpu_res != 0 || self.out.bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Address(_))),
+            gpu_res: self.spec.gpu_res,
+            gpu_loads: self.spec.gpu_loads,
+            user_deps: 0,
+        }
+    }
+
+    /// The constants, cached (`tune draw_snap` 2).
+    #[inline]
+    pub fn derived(&self) -> &TrDerived {
+        self.derived.get_or_init(|| self.derive())
+    }
 }
 
 pub(crate) fn hash_words(w: &[u32]) -> u64 {
@@ -4224,7 +4274,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, derived: std::sync::OnceLock::new() }
 }
 
 /// `translate_code_for_spec` keeping neither the translation nor its plan,

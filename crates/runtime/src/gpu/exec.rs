@@ -22,6 +22,25 @@ use rdna::translate::{BindingKind, RES_INFO_DWORDS};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// A diagnostic switch's value for the draw being recorded (`tune draw_snap`): modes 0 and 1 read it
+/// live (as before), 2 from the batch's snapshot (`DrawSnap`), 3 live, the snapshot's value compared
+/// and a difference counted.
+macro_rules! dsw {
+    ($s:expr, $f:ident, $live:expr) => {{
+        match $s.dsnap_mode {
+            0 | 1 => $live,
+            2 => $s.dsnap.$f,
+            _ => {
+                let l = $live;
+                if l != $s.dsnap.$f {
+                    dsnap_diff(stringify!($f));
+                }
+                l
+            }
+        }
+    }};
+}
+
 pub mod draw;
 // P3 frame overlap (`tune overlap`, design-p3.md).
 pub(super) mod overlap;
@@ -1573,6 +1592,127 @@ pub fn rec_up_line() -> String {
         }
     }
     out
+}
+
+/// `tune draw_snap`: [mode 1 draws, sampled, sampled ns, mode 2 draws, sampled, sampled ns, mode 3
+/// draws, switch reads that differed from the snapshot, snapshots taken, translation constants
+/// compared, of those differing].
+pub(crate) static DSNAP: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Every 64th draw is timed by `tune draw_snap` 1 and 2.
+const DSNAP_SAMPLE: u32 = 64;
+
+/// The diagnostic switches the draw path reads, as of a batch (`tune draw_snap`; design-perdraw.md
+/// K4). Every one is either fixed for the process (an environment variable read once) or a switch
+/// of the tune table, whose changes bump `tune::generation()`: a snapshot holds while neither the
+/// generation nor the batch moved.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct DrawSnap {
+    profiling: bool,
+    sync_mode: bool,
+    verify: bool,
+    census: bool,
+    slotcensus: bool,
+    xwait: bool,
+    smalltrack: bool,
+    runprobe: bool,
+    hscensus: bool,
+    itemcensus: bool,
+    drawcensus: bool,
+    run_census: bool,
+    write_journal: bool,
+    trace_large: bool,
+    replay_census: bool,
+    reuse: bool,
+    imm_state: bool,
+    watch: bool,
+    race_checks: bool,
+    held_snap: bool,
+    copy_snap: bool,
+    data_snapshots: bool,
+    pre_cs: bool,
+    unb_bound: bool,
+    cmd_trim: bool,
+    scratch_writes: bool,
+    scratch_all: bool,
+    spike_snap: u64,
+    const_snap: u64,
+    rec_up: u64,
+    race_max: u64,
+    shadow_max: u64,
+}
+
+impl DrawSnap {
+    /// The switches as they read now.
+    fn read() -> DrawSnap {
+        DrawSnap {
+            profiling: profiling(),
+            sync_mode: sync_mode(),
+            verify: verify::enabled(),
+            census: super::census::on(),
+            slotcensus: super::slotcensus::on(),
+            xwait: super::xwait::on(),
+            smalltrack: super::smalltrack::on(),
+            runprobe: super::runprobe::on(),
+            hscensus: super::hscensus::on(),
+            itemcensus: super::itemcensus::on(),
+            drawcensus: super::drawcensus::on(),
+            run_census: super::gpures::census_on(),
+            write_journal: write_journal_on(),
+            trace_large: trace_large(),
+            replay_census: replay_census_on(),
+            reuse: super::reuse::on(),
+            imm_state: imm_state_on(),
+            watch: watch_range().is_some(),
+            race_checks: super::tune::race_checks(),
+            held_snap: super::tune::held_snap(),
+            copy_snap: super::tune::copy_snap(),
+            data_snapshots: super::tune::data_snapshots(),
+            pre_cs: super::tune::pre_cs(),
+            unb_bound: super::tune::unb_bound(),
+            cmd_trim: super::tune::cmd_trim(),
+            scratch_writes: super::tune::scratch_writes(),
+            scratch_all: super::tune::scratch_all(),
+            spike_snap: super::tune::spike_snap(),
+            const_snap: super::tune::const_snap(),
+            rec_up: super::tune::rec_up(),
+            race_max: super::tune::race_max(),
+            shadow_max: super::tune::shadow_max(),
+        }
+    }
+}
+
+/// `tune draw_snap` 3: a switch read live that differs from the snapshot (the first 20 logged).
+#[cold]
+fn dsnap_diff(name: &str) {
+    let n = DSNAP[7].fetch_add(1, Ordering::Relaxed);
+    if n < 20 {
+        crate::info!("gpu: draw_snap check: switch `{name}` read live differs from the batch's snapshot");
+    }
+}
+
+/// `tune draw_snap` 3: a translation's cached constants against a fresh derivation.
+fn dsnap_check_derived(tr: &super::shaders::Translated) {
+    DSNAP[9].fetch_add(1, Ordering::Relaxed);
+    if *tr.derived() != tr.derive() {
+        let n = DSNAP[10].fetch_add(1, Ordering::Relaxed);
+        if n < 20 {
+            crate::info!("gpu: draw_snap check: cached constants of translation {:#018x} differ from a fresh derivation", tr.key);
+        }
+    }
+}
+
+/// Status line of `tune draw_snap` (empty when off and nothing counted).
+pub fn draw_snap_line() -> String {
+    let mode = super::tune::draw_snap();
+    let v: Vec<u64> = DSNAP.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let avg = |n: u64, ns: u64| if n == 0 { 0 } else { ns / n };
+    format!(
+        "    `draw_snap` (mode {mode}): {} draws on live reads (sampled {}, {} ns a draw), {} on the snapshot (sampled {}, {} ns a draw); {} snapshots taken; check: {} draws, {} switch reads differing, {} translation constants compared, {} differing\n",
+        v[0], v[1], avg(v[1], v[2]), v[3], v[4], avg(v[4], v[5]), v[8], v[6], v[7], v[9], v[10]
+    )
 }
 
 /// `tune rec_up` 1 and 2 at the queueing of batch slot `slot`'s uploads `up`, their word generations
@@ -14090,6 +14230,12 @@ pub struct Exec {
     /// that binding's program.
     rec_up: u8,
     rec_up_prog: u64,
+    /// `tune draw_snap`: the switches' snapshot, what it was taken under (`tune::generation`, batch),
+    /// its mode while a draw is recorded (0 else) and the draws counted for sampling.
+    dsnap: DrawSnap,
+    dsnap_key: (u64, u64),
+    dsnap_mode: u8,
+    dsnap_n: u32,
     /// `tune rec_up` 1 and 2: (slot, page, its word generation at the draw, staged) of the pages
     /// counted or staged for the batches not yet queued (`rec_up_poison`).
     rec_up_gens: Vec<(usize, u64, u32, bool)>,
@@ -15917,6 +16063,10 @@ impl Exec {
                 past_grow: false,
                 rec_up: 0,
                 rec_up_prog: 0,
+                dsnap: DrawSnap::default(),
+                dsnap_key: (u64::MAX, 0),
+                dsnap_mode: 0,
+                dsnap_n: 0,
                 rec_up_gens: Vec::new(),
                 past_want_min: u32::MAX,
                 past_ranges: Vec::new(),
@@ -17397,6 +17547,54 @@ impl Exec {
         let nothing = !take && C2_UP.with(|c| c.get()) == u0;
         super::runcensus::note_place(first, full, take, nothing, base, size, g, ns);
         r
+    }
+
+    /// `tune draw_snap`: the snapshot for the draw about to be recorded, taken again when a switch
+    /// changed (`tune::generation`) or a batch began since; the mode it is used in.
+    #[inline]
+    pub(super) fn dsnap_begin(&mut self, mode: u64) {
+        let key = (super::tune::generation(), self.batch_count);
+        if self.dsnap_key != key {
+            self.dsnap = DrawSnap::read();
+            self.dsnap_key = key;
+            DSNAP[8].fetch_add(1, Ordering::Relaxed);
+        }
+        self.dsnap_mode = mode.min(3) as u8;
+    }
+
+    /// `draw_inner` with `tune draw_snap` on (modes 1 to 3).
+    #[inline(never)]
+    pub(super) fn draw_inner_snap(&mut self, cp: &Cp, a: &DrawArgs, mode: u64) -> Result<bool, String> {
+        self.dsnap_begin(mode);
+        // Modes 1 and 2: every 64th draw timed.
+        self.dsnap_n = self.dsnap_n.wrapping_add(1);
+        let lane = if mode == 2 { 3 } else { 0 };
+        let r = if mode <= 2 && self.dsnap_n % DSNAP_SAMPLE == 0 {
+            let t = std::time::Instant::now();
+            let r = self.draw_inner_body(cp, a);
+            DSNAP[lane + 1].fetch_add(1, Ordering::Relaxed);
+            DSNAP[lane + 2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            r
+        } else {
+            self.draw_inner_body(cp, a)
+        };
+        DSNAP[if mode >= 3 { 6 } else { lane }].fetch_add(1, Ordering::Relaxed);
+        self.dsnap_mode = 0;
+        r
+    }
+
+    /// The translation's constants for `bind_stage` and the draw path: cached (`tune draw_snap` 2),
+    /// or derived as before (modes 0, 1; mode 3 also compares the cache with the derivation).
+    #[inline]
+    pub(super) fn tr_consts(&self, tr: &super::shaders::Translated) -> super::shaders::TrDerived {
+        match self.dsnap_mode {
+            0 | 1 => tr.derive(),
+            2 => *tr.derived(),
+            _ => {
+                dsnap_check_derived(tr);
+                tr.derive()
+            }
+        }
     }
 
     fn fe2_place_body(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
@@ -20690,18 +20888,18 @@ impl Exec {
                 return true;
             }
         }
-        if self.hs_seg != 0 && super::hscensus::on() {
+        if self.hs_seg != 0 && dsw!(self, hscensus, super::hscensus::on()) {
             super::hscensus::reads(reads, self.hs_seg, why, self.sync_readers[0]);
         }
         note_read_census(reads, why);
         super::fe2::note_wb_reads(reads);
-        if super::runprobe::on() && self.name == "gpu-gfx" {
+        if dsw!(self, runprobe, super::runprobe::on()) && self.name == "gpu-gfx" {
             super::runprobe::reads(reads);
         }
-        if super::xwait::on() {
+        if dsw!(self, xwait, super::xwait::on()) {
             super::xwait::note_reads(&self.name, reads, why);
         }
-        if super::smalltrack::on() {
+        if dsw!(self, smalltrack, super::smalltrack::on()) {
             super::smalltrack::cpu_read(reads, why, &self.name);
         }
         // DS_TRACE_SYNC=1: the first 400 waits, with the read that collided
@@ -23659,10 +23857,10 @@ impl Exec {
     /// Buffer, image and sampler bindings of a stage; fills the resource
     /// info blocks of its SGPR data.
     fn bind_stage(&mut self, p: &mut Prepared, allow_shadow: bool) -> Result<Bound, String> {
-        if replay_census_on() {
+        if dsw!(self, replay_census, replay_census_on()) {
             replay_census(p, self.deferred);
         }
-        if super::reuse::on() {
+        if dsw!(self, reuse, super::reuse::on()) {
             super::reuse::note(p, self.c2_kind(), CUR_PACKET.with(|c| c.get()), super::FRAMES.load(Ordering::Relaxed));
         }
         // (Its placements counted by where the stage was made, for
@@ -23681,7 +23879,8 @@ impl Exec {
         }
         super::images::BINDING_SHADER.with(|s| s.set(p.addr));
         super::images::BINDING_C.with(|c| c.set(self.batch_c));
-        let res_info = rdna::translate::res_info_offset(&found.tr.plan) as usize;
+        let tc = self.tr_consts(&found.tr);
+        let res_info = tc.res_info as usize;
         let nb = found.tr.out.bindings.len();
         // A recycled binding's vectors keep their capacity (`recycle`).
         let mut bound = self.bound_pool.pop().unwrap_or_default();
@@ -23697,18 +23896,17 @@ impl Exec {
         {
             // Address-mode translations: the zero page in the address block's
             // header (`Spec::addresses`).
-            let addr_at = rdna::translate::addr_info_offset(&found.tr.plan) as usize;
-            let has_marks = found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks);
+            let addr_at = tc.addr_info as usize;
+            let has_marks = tc.has_marks;
             // (Every address-mode or GPU-resolved stage reads it: a GPU-resolved scalar load
             // outside the guest span reads the zero page, buffers or none. Before 2026-11-18 only
             // stages with address-mode buffers had it, and a block's dwords start at zero.)
-            let spec = &found.tr.spec;
-            if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Address(_))) {
+            if tc.zero_page {
                 p.sgpr_data[addr_at] = fx.zero_va as u32;
                 p.sgpr_data[addr_at + 1] = (fx.zero_va >> 32) as u32;
             }
-            let gpu_res = found.tr.spec.gpu_res;
-            if gpu_res != 0 || found.tr.spec.gpu_loads != 0 {
+            let gpu_res = tc.gpu_res;
+            if gpu_res != 0 || tc.gpu_loads != 0 {
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
@@ -23752,7 +23950,7 @@ impl Exec {
                         // allocator's record holding it (`engine::record_extent`,
                         // checked live), not 256 MiB (FINDINGS.md 2026-11-09
                         // night: the vista x1.023, the swamp level).
-                        if !sized_by && size > 0 && super::tune::unb_bound() {
+                        if !sized_by && size > 0 && dsw!(self, unb_bound, super::tune::unb_bound()) {
                             use crate::engine as en;
                             match en::record_extent(base) {
                                 Some(e) if e - base < size => {
@@ -23765,10 +23963,10 @@ impl Exec {
                                 None => en::unb_count(en::UNB_LEFT, 1),
                             }
                         }
-                        if size >= 16 << 20 && trace_large() {
+                        if size >= 16 << 20 && dsw!(self, trace_large, trace_large()) {
                             note_large_binding(&self.name, p, i, base, size, sized_by);
                         }
-                        if super::slotcensus::on() && size > 0 {
+                        if dsw!(self, slotcensus, super::slotcensus::on()) && size > 0 {
                             super::slotcensus::note(if self.compute_cp { 2 } else if self.deferred { 1 } else { 0 }, p.addr, i as u32, base, size);
                         }
                         BindClock::mark(&mut clk, 0);
@@ -23783,7 +23981,7 @@ impl Exec {
                         // bytes (data loads read by the shader).
                         let sized = matches!(*res_i, Resolved::Buffer(_) | Resolved::Global(_, Some(_)));
                         let read_only = size > 0 && !found.tr.plan.resources[i].written && sized;
-                        if size > 0 && super::census::on() {
+                        if size > 0 && dsw!(self, census, super::census::on()) {
                             use super::census::{RO, RO_UNSIZED, WRITTEN};
                             super::census::note(base, size, if found.tr.plan.resources[i].written { WRITTEN } else if sized { RO } else { RO_UNSIZED });
                         }
@@ -23801,7 +23999,7 @@ impl Exec {
                         // (`tune spike_snap`: every read-only vertex-stage buffer of a draw whose
                         // vertices are bounded, from a copy taken now; 1 only over pages the CPU
                         // wrote lately.)
-                        let ss = super::tune::spike_snap();
+                        let ss = dsw!(self, spike_snap, super::tune::spike_snap());
                         // (The bytes the draw's vertices read from this binding, when bounded.)
                         let vbytes = if ss != 0 || super::vk::framewatch::SPIKE.load(Ordering::Relaxed) {
                             match (res_i, SNAP_VERTS.with(|c| c.get())) {
@@ -23828,7 +24026,7 @@ impl Exec {
                             && (ss >= 2 || super::fe2::cpu_written_within(base, vbytes.unwrap_or(size).min(spike_snap_max()), 8));
                         // (`tune const_snap`: a read-only raw vertex-stage buffer of at most 64 KiB on
                         // pages the CPU wrote lately, the whole range, never truncated. 0: this one load.)
-                        let cm = super::tune::const_snap();
+                        let cm = dsw!(self, const_snap, super::tune::const_snap());
                         let cs = cm != 0
                             && !listed
                             && !spike
@@ -23869,7 +24067,7 @@ impl Exec {
                         if let Some(n) = imm {
                             size = size.min(n.next_multiple_of(16));
                         }
-                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        let mut tiny = if (tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
                         if cs && cm == 2 {
                             CONST_SNAPS[if tiny.is_some() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
                         }
@@ -23939,8 +24137,8 @@ impl Exec {
                             }
                             self.fe2_unsized = matches!(*res_i, Resolved::Global(_, None));
                             // (`tune rec_up`: a read-only vertex-stage binding's uploads are staged now. 0: this one load.)
-                            let ru = super::tune::rec_up();
-                            if ru != 0 && p.stage == rdna::translate::Stage::Vertex && read_only && !self.compute_cp && !self.past_grow && (!self.held || super::tune::held_snap()) {
+                            let ru = dsw!(self, rec_up, super::tune::rec_up());
+                            if ru != 0 && p.stage == rdna::translate::Stage::Vertex && read_only && !self.compute_cp && !self.past_grow && (!self.held || dsw!(self, held_snap, super::tune::held_snap())) {
                                 self.rec_up = ru.min(3) as u8;
                                 self.rec_up_prog = p.code_hash;
                                 REC_UPS[0].fetch_add(1, Ordering::Relaxed);
@@ -24000,7 +24198,7 @@ impl Exec {
                         let data_load = read_only && matches!(*res_i, Resolved::Global(_, Some(_)));
                         let snap = if tiny.is_some() {
                             tiny
-                        } else if read_only && resident.is_none() && home.is_none() && data_load && super::tune::data_snapshots() {
+                        } else if read_only && resident.is_none() && home.is_none() && data_load && dsw!(self, data_snapshots, super::tune::data_snapshots()) {
                             self.snapshot_exact(base, size)
                         } else {
                             None
@@ -24011,16 +24209,16 @@ impl Exec {
                         BindClock::mark(&mut clk, 4);
                         // Other read-only buffers: a copy made at the batch's start
                         // (dispatches only with `tune pre_cs`).
-                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
+                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || dsw!(self, pre_cs, super::tune::pre_cs())) { self.pre_copy(base, size) } else { None };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
                         }
                         BindClock::mark(&mut clk, 5);
                         // Diagnosis: ranges read when the batch executes.
-                        if read_only && super::tune::race_checks() && size <= 1 << 28 {
+                        if read_only && dsw!(self, race_checks, super::tune::race_checks()) && size <= 1 << 28 {
                             self.note_open_read(p.addr, base, size);
                         }
-                        if read_only && (snap.is_none() || pre.is_some()) && size <= super::tune::race_max() && size % 4 == 0 && super::tune::race_checks() && !self.pending.overlaps(base, size) && super::cp::guest_readable(base, size) {
+                        if read_only && (snap.is_none() || pre.is_some()) && size <= dsw!(self, race_max, super::tune::race_max()) && size % 4 == 0 && dsw!(self, race_checks, super::tune::race_checks()) && !self.pending.overlaps(base, size) && super::cp::guest_readable(base, size) {
                             let r = [(base, size)];
                             let mut why = if CP_WRITES.latest(&r).is_some() { 1 } else { 0 } | if INFLIGHT.latest(&r).is_some() { 2 } else { 0 } | if data_load { 0 } else { 4 };
                             why |= 16 << if home.is_some() { 3 } else if pre.is_some() { 2 } else if mirrored.is_some() { 1 } else { 0 };
@@ -24046,7 +24244,7 @@ impl Exec {
                             }
                         }
                         BindClock::mark(&mut clk, 6);
-                        if super::tune::race_checks() && size > 0 && snap.is_none() && mirrored.is_none() && (home.is_some() || span.is_some()) {
+                        if dsw!(self, race_checks, super::tune::race_checks()) && size > 0 && snap.is_none() && mirrored.is_none() && (home.is_some() || span.is_some()) {
                             let unbounded = matches!(*res_i, Resolved::Global(_, None));
                             let kind = if found.tr.plan.resources[i].written { 1 } else { 0 } | if data_load { 2 } else { 0 } | if unbounded { 4 } else { 0 };
                             bound.in_place.push((base, size, kind));
@@ -24063,13 +24261,13 @@ impl Exec {
                             info = vk::DescriptorBufferInfo { buffer: hbuf, offset: off, range: (bias + size).next_multiple_of(4).min(bias + avail) };
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
-                                trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if dsw!(self, watch, watch_range().is_some()) { watch_resources(p) } else { String::new() }), base, size);
                                 bound.writes.push((base, size));
-                                if write_journal_on() {
+                                if dsw!(self, write_journal, write_journal_on()) {
                                     let marks = found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks);
                                     journal_write(base, size, &self.name, p.addr, i as u32, if from_mirror.is_some() { "mirrored" } else { "home" }, marks && from_mirror.is_some());
                                 }
-                                if super::xwait::on() {
+                                if dsw!(self, xwait, super::xwait::on()) {
                                     super::xwait::note_write(&self.name, base, size);
                                 }
                                 if matches!(*res_i, Resolved::Buffer(_)) {
@@ -24114,12 +24312,12 @@ impl Exec {
                                         self.submit_after = self.submit_after.max(s);
                                     }
                                     if found.tr.plan.resources[i].written {
-                                        trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                        trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if dsw!(self, watch, watch_range().is_some()) { watch_resources(p) } else { String::new() }), base, size);
                                         bound.writes.push((base, size));
-                                        if write_journal_on() {
+                                        if dsw!(self, write_journal, write_journal_on()) {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
                                         }
-                                        if super::xwait::on() {
+                                        if dsw!(self, xwait, super::xwait::on()) {
                                             super::xwait::note_write(&self.name, base, size);
                                         }
                                         if matches!(*res_i, Resolved::Buffer(_)) {
@@ -24132,8 +24330,8 @@ impl Exec {
                                     let s_off = self.shadow_used.next_multiple_of(256);
                                     let span = range.next_multiple_of(256);
                                     let res = &found.tr.plan.resources[i];
-                                    let all_scratch = res.written && range <= SCRATCH_BYTES && super::tune::scratch_all();
-                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && range <= super::tune::shadow_max() && (res.atomic || range >= shadow_min());
+                                    let all_scratch = res.written && range <= SCRATCH_BYTES && dsw!(self, scratch_all, super::tune::scratch_all());
+                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && range <= dsw!(self, shadow_max, super::tune::shadow_max()) && (res.atomic || range >= shadow_min());
                                     let window = (base - bias, range);
                                     let reuse = if want { self.resident.iter().position(|r| r.host == buffer && r.host_off == off && r.range == range) } else { None };
                                     if reuse.is_none() && self.resident.iter().any(|r| r.guest < window.0 + window.1 && window.0 < r.guest + r.range) {
@@ -24173,7 +24371,7 @@ impl Exec {
                                         placement = Placement::Shadow;
                                         info = vk::DescriptorBufferInfo { buffer: self.shadow(), offset: s_off, range };
                                         SHADOWED.fetch_add(1, Ordering::Relaxed);
-                                    } else if all_scratch || (res.written && range > super::tune::shadow_max() && range <= SCRATCH_BYTES && super::tune::scratch_writes()) {
+                                    } else if all_scratch || (res.written && range > dsw!(self, shadow_max, super::tune::shadow_max()) && range <= SCRATCH_BYTES && dsw!(self, scratch_writes, super::tune::scratch_writes())) {
                                         if let Some(sb) = scratch_buffer() {
                                             placement = Placement::Scratch;
                                             info = vk::DescriptorBufferInfo { buffer: sb, offset: 0, range };
@@ -24203,7 +24401,7 @@ impl Exec {
                                 }
                             }
                         }
-                        if profiling() {
+                        if dsw!(self, profiling, profiling()) {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
@@ -24224,7 +24422,7 @@ impl Exec {
                                 super::drawtrace::note_binding(d, &b);
                             }
                         }
-                        if super::smalltrack::on() {
+                        if dsw!(self, smalltrack, super::smalltrack::on()) {
                             let k = PLACEMENTS.iter().position(|&x| x == placement).unwrap_or(7);
                             super::smalltrack::bound(base, size, found.tr.plan.resources[i].written, k, &self.name, p.addr, matches!(*res_i, Resolved::Global(_, None)));
                         }
@@ -24277,7 +24475,7 @@ impl Exec {
                             // (`tune cmd_trim`: the mirror's address is fixed for the process, its
                             // buffer never destroyed: the same value without the Vulkan call.)
                             let buffer_va = |b: vk::Buffer| {
-                                if super::tune::cmd_trim() && super::resident::mirror_buffer().is_some_and(|(m, _)| m == b) {
+                                if dsw!(self, cmd_trim, super::tune::cmd_trim()) && super::resident::mirror_buffer().is_some_and(|(m, _)| m == b) {
                                     hot_add(Hot::MirrorVa, 1);
                                     super::resident::mirror_address()
                                 } else {
@@ -26931,6 +27129,7 @@ pub fn status() -> String {
         + &cold_chunk_line()
         + &const_snap_line()
         + &rec_up_line()
+        + &draw_snap_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

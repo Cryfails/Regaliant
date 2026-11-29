@@ -35,7 +35,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 233] = [
+    static ALL: [Tunable; 240] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -269,6 +269,13 @@ pub mod tune {
     Tunable { name: "draw_trace", env: "DS_DRAW_TRACE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_231", env: "DS_RESERVED_231", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rec_up", env: "DS_REC_UP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_233", env: "DS_RESERVED_233", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_234", env: "DS_RESERVED_234", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "slot_rep", env: "DS_SLOT_REP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "draw_snap", env: "DS_DRAW_SNAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_237", env: "DS_RESERVED_237", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_238", env: "DS_RESERVED_238", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_239", env: "DS_RESERVED_239", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1913,6 +1920,23 @@ pub mod tune {
     #[inline]
     pub fn rec_up() -> u64 {
         get(232)
+    }
+
+    /// Binding placement repeat (design-perdraw.md K3): a read-only binding that repeats a range bound
+    /// earlier in the batch reuses its placement while the placement memo's own validity test holds.
+    /// 0 off (as before); 1 census (repeats, would-hit); 2 on; 3 check (the full placement is done
+    /// too and compared). Live.
+    #[inline]
+    pub fn slot_rep() -> u64 {
+        get(235)
+    }
+
+    /// Batch switch snapshot (design-perdraw.md K4): the diagnostic switches the draw path reads are
+    /// read once per batch, and per-translation offsets and `user_deps` are cached. 0 off (as
+    /// before); 1 census; 2 on; 3 check (snapshot against live reads, differences counted). Live.
+    #[inline]
+    pub fn draw_snap() -> u64 {
+        get(236)
     }
 
     /// `forward_compute` is not 0.

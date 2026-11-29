@@ -1222,11 +1222,17 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
             }
         }
     }
+    // (Exact write-backs: the map's window written back by the gather, dword by dword.)
+    if exact_wb() {
+        let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
+        out.retain(|&(a, n)| a + n <= MARKS_BASE || a >= end);
+    }
     out
 }
 
 /// Alone mode's exact write-backs (NATIVE-DESIGN.md 7k): the modules mark the dwords they store in
-/// a written-bit map over [`MARKS_BASE`, +32 GiB) (`DS_NATIVE_ALONE_EXACT=0`: off).
+/// a written-bit map over [`MARKS_BASE`, +32 GiB), gathered and written to guest memory
+/// (`DS_NATIVE_ALONE_EXACT=1`: on; off by default until the gathers are coarser).
 pub(super) const MARKS_BASE: u64 = 0x10_0000_0000;
 
 fn exact_wb() -> bool {
@@ -1241,6 +1247,45 @@ fn alone_wb_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_WB").ok().as_deref() != Some("0"))
 }
+
+/// Exact write-backs, on the guest thread: the gather ring's records from the last consumed to its
+/// head written to guest memory (each page's marked dwords, runs of them at a time), then marked
+/// consumed (the GPU's next gathers may reuse their slots).
+fn wb_apply(ptr: usize) {
+    let hdr = ptr as *mut u32;
+    let (head, consumed) = unsafe { (std::ptr::read_volatile(hdr), std::ptr::read_volatile(hdr.add(1))) };
+    let n = ::native::exec::WB_RING_RECORDS;
+    let rec_dw = rdna::kernels::WB_GATHER_RECORD_DWORDS as usize;
+    let (mut pages, mut dwords) = (0u64, 0u64);
+    let mut slot = consumed;
+    while slot != head {
+        let rec = unsafe { hdr.add(rdna::kernels::WB_GATHER_HEADER_DWORDS as usize + (slot & (n - 1)) as usize * rec_dw) };
+        let page = unsafe { std::ptr::read_volatile(rec) } as u64;
+        let base = MARKS_BASE + page * 4096;
+        for w in 0..32usize {
+            let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
+            while m != 0 {
+                let b = m.trailing_zeros();
+                let run = (!(m >> b)).trailing_zeros().min(32 - b);
+                let d0 = w * 32 + b as usize;
+                let vals: Vec<u32> = (0..run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + d0 + k)) }).collect();
+                crate::gpu::cp::native_guest_write(base + 4 * d0 as u64, &vals);
+                dwords += run as u64;
+                m = if b + run >= 32 { 0 } else { m & !(((1u32 << run) - 1) << b) };
+            }
+        }
+        pages += 1;
+        slot = slot.wrapping_add(1);
+    }
+    unsafe { std::ptr::write_volatile(hdr.add(1), head) };
+    WB_APPLIED[0].fetch_add(pages, Ordering::Relaxed);
+    WB_APPLIED[1].fetch_add(dwords, Ordering::Relaxed);
+    WB_APPLIED[2].store(unsafe { std::ptr::read_volatile(hdr.add(2)) } as u64, Ordering::Relaxed);
+}
+
+/// Exact write-backs: pages and dwords written to guest memory, and the pages the gather dropped (its
+/// ring full), so far.
+static WB_APPLIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Alone mode: waits until the submissions that last wrote `ranges` (among the ranges written
 /// back) are done and written back, at most `limit`: None when none was pending, else whether
@@ -1325,6 +1370,9 @@ enum GuestDone {
     WriteBacks(usize, Vec<(u64, u64, u64)>, std::sync::Arc<AtomicU64>, u64),
     /// A queue's submission (its number) done, its write-backs made (`alone_wait_writes`).
     SubEnd(u32, u64),
+    /// Exact write-backs: the gather's ring (its mapped address): the records up to its head
+    /// written to guest memory, then marked consumed.
+    Gather(usize),
 }
 
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
@@ -1376,6 +1424,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Lod(buf, _) => format!("texture LOD statistics {buf:#x}"),
                             GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
                             GuestDone::SubEnd(q, n) => format!("submission {n} of queue {q:#x} done"),
+                            GuestDone::Gather(_) => "the gathered dwords".to_string(),
                         }).collect();
                         crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
                     }
@@ -1393,6 +1442,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             }
                             // (Main's stand-in for the hardware counters: every bank reported as
                             // sampled, so the title streams its textures' finer mips.)
+                            GuestDone::Gather(ptr) => wb_apply(ptr),
                             GuestDone::SubEnd(q, n) => {
                                 let mut d = ALONE_DONE.lock();
                                 let e = d.entry(q).or_insert(0);
@@ -5485,6 +5535,8 @@ struct Run {
     wb_pending: Vec<(u64, u64)>,
     /// Alone mode: each queue's submissions run to their end (`alone_wait_writes`).
     alone_ends: HashMap<u32, u64>,
+    /// Exact write-backs: work that may have stored since the last gather.
+    gather_due: bool,
     /// Each queued op's arrival order (the walk's, across queues), parallel
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
@@ -6428,11 +6480,22 @@ impl Run {
         if let Some(e) = extra {
             acts.push(e);
         }
-        if acts.is_empty() && wbs.is_empty() {
+        // (Exact write-backs: the dwords the work since the last effect stored, gathered after it
+        // and written to guest memory first, NATIVE-DESIGN.md 7k.)
+        let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
+        if gathered {
+            self.ex.wb_gather(MARKS_BASE)?;
+        }
+        if acts.is_empty() && wbs.is_empty() && !gathered {
             return Ok(());
         }
         self.ex.flush()?;
         let (dev, sem, v) = self.ex.timeline_info();
+        if gathered {
+            if let Some(g) = self.ex.wbg.as_ref() {
+                acts.insert(0, GuestDone::Gather(g.ring.ptr as usize));
+            }
+        }
         if !wbs.is_empty() {
             self.ex.wb_assign(v);
             static WB_REP: parking_lot::Mutex<Option<(Instant, u64, u64, u64, u64, u64)>> = parking_lot::Mutex::new(None);
@@ -6441,8 +6504,7 @@ impl Run {
             let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             if t.elapsed() >= Duration::from_secs(10) {
                 if exact_wb() {
-                    let listed = self.ex.marks_word(rdna::kernels::MARK_LIST_AT).unwrap_or(u32::MAX);
-                    crate::info!("native exec: alone mode: the written-bit map's touched pages listed: {listed}");
+                    crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed));
                 }
                 crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit)", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
@@ -6509,6 +6571,9 @@ impl Run {
                 if alone() && !d.wb.is_empty() {
                     self.wb_pending.extend_from_slice(&d.wb);
                 }
+                if exact_wb() && d.prog.plan.resources.iter().any(|r| r.written) {
+                    self.gather_due = true;
+                }
                 self.dispatch(*d)
             }
             Op::Write { addr, data } => {
@@ -6548,6 +6613,9 @@ impl Run {
                 self.seq += 1;
                 if alone() && !d.wb.is_empty() {
                     self.wb_pending.extend_from_slice(&d.wb);
+                }
+                if exact_wb() && (d.vs.0.plan.resources.iter().any(|r| r.written) || d.ps.as_ref().is_some_and(|p| p.0.plan.resources.iter().any(|r| r.written))) {
+                    self.gather_due = true;
                 }
                 if d.plan.depth.as_ref().is_some_and(|(s, _)| trace_depth() != 0 && s.key.base == trace_depth()) {
                     self.order.push((self.seq, q, "draw".to_string()));
@@ -8216,7 +8284,9 @@ fn run(rx: Receiver<Msg>) {
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
     // (Alone mode's exact write-backs: the written-bit map, then the modules mark their stores.)
-    if alone() && std::env::var("DS_NATIVE_ALONE_EXACT").ok().as_deref() != Some("0") {
+    // (Opt-in while the gathers are made coarser: one at every effect held the boot to ~1 flip in
+    // 1.4 s, run -150849, NATIVE-FINDINGS.md.)
+    if alone() && std::env::var("DS_NATIVE_ALONE_EXACT").ok().as_deref() == Some("1") {
         match ex.enable_marks() {
             Ok(()) => {
                 ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
@@ -8226,7 +8296,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

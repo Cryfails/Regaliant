@@ -468,6 +468,250 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// Dwords per record of `native_wb_gather`: the page's index, its 32 mask words and its 1,024
+/// dwords.
+pub const WB_GATHER_RECORD_DWORDS: u32 = 1 + 32 + 1024;
+/// Dwords before `native_wb_gather`'s ring of records: the records taken so far (the ring's head,
+/// counting up), the records the host consumed (it writes it), the pages dropped (the ring full),
+/// the touched-page list's count at the last gather.
+pub const WB_GATHER_HEADER_DWORDS: u32 = 4;
+
+/// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
+/// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
+/// MARK_LIST_CAP it does nothing; workgroup 0 copies the count to output dword 3). A page with
+/// marked dwords takes the ring's next record (output dword 0, counting up; record slot & `mask`)
+/// unless the ring holds more than half its `mask` + 1 records unconsumed by the host (output
+/// dword 1; the room checked before a slot is taken, so every slot taken is written, half the ring
+/// kept for the workgroups checking at once): its index,
+/// its 32 mask words and its 1,024 dwords read from the mirror at `mirror` + page * 4096 (the
+/// device address of the map window's first byte in the mirror); else it is counted dropped
+/// (output dword 2). Its mask words and touched bit are cleared either way. Workgroups of
+/// GATHER_LOCAL_SIZE: invocation t takes mask word t and its 32 dwords. Binding 0 the written-bit
+/// map, binding 1 the host output (records from dword WB_GATHER_HEADER_DWORDS). Push constants
+/// `{mask, mirror (low, high), unused}`.
+pub fn native_wb_gather() -> Vec<u32> {
+    build_wb_gather().expect("native write-back gather kernel")
+}
+
+fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformVote);
+    b.capability(Capability::GroupNonUniformBallot);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct([u32t, u32t, u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    for (k, off) in [0u32, 4, 8, 12].into_iter().enumerate() {
+        b.member_decorate(pc, k as u32, Decoration::Offset, [lit(off)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let lid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+    let wid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+    let mut bufs = [0; 2];
+    for (i, v) in bufs.iter_mut().enumerate() {
+        *v = global(&mut b, p_st, StorageClass::StorageBuffer);
+        b.decorate(*v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(*v, Decoration::Binding, [lit(i as u32)]);
+    }
+    let (marks, out) = (bufs[0], bufs[1]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (c0, c1, c2, c3, c5, c31, c32, c33) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 5), c(&mut b, 31), c(&mut b, 32), c(&mut b, 33));
+    let c32_64 = b.constant_bit64(u64t, 32);
+    let c4096_64 = b.constant_bit64(u64t, 4096);
+    let c128_64 = b.constant_bit64(u64t, 128);
+    let list_at = c(&mut b, MARK_LIST_AT);
+    let list_first = c(&mut b, MARK_LIST_AT + 4);
+    let list_cap = c(&mut b, MARK_LIST_CAP);
+    let bits_at = c(&mut b, MARK_PAGE_BITS_AT);
+    let rec_dw = c(&mut b, WB_GATHER_RECORD_DWORDS);
+    let hdr = c(&mut b, WB_GATHER_HEADER_DWORDS);
+    let scope_sg = c(&mut b, 3);
+    let scope_dev = c(&mut b, 1);
+    let sem_none = c0;
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let l = b.load(v3, None, lid_v, None, [])?;
+    let lid = b.composite_extract(u32t, None, l, [0])?;
+    let w = b.load(v3, None, wid_v, None, [])?;
+    let g = b.composite_extract(u32t, None, w, [0])?;
+    let pc_at = |b: &mut Builder, k: Word| -> Result<Word, rspirv::dr::Error> {
+        let p = b.access_chain(p_pcu, None, pcv, [k])?;
+        b.load(u32t, None, p, None, [])
+    };
+    let mask = pc_at(&mut b, c0)?;
+    let mlo = pc_at(&mut b, c1)?;
+    let mhi = pc_at(&mut b, c2)?;
+    let lo64 = b.u_convert(u64t, None, mlo)?;
+    let hi64 = b.u_convert(u64t, None, mhi)?;
+    let hi64 = b.shift_left_logical(u64t, None, hi64, c32_64)?;
+    let mirror = b.bitwise_or(u64t, None, lo64, hi64)?;
+    let is0 = b.i_equal(bool_, None, lid, c0)?;
+    let pcount = b.access_chain(p_u, None, marks, [c0, list_at])?;
+    let lcount = b.load(u32t, None, pcount, None, [])?;
+    // Workgroup 0 copies the list's count out.
+    let g0 = b.i_equal(bool_, None, g, c0)?;
+    let copy_count = b.logical_and(bool_, None, g0, is0)?;
+    let (l_cc, l_ccd) = (b.id(), b.id());
+    b.selection_merge(l_ccd, SelectionControl::NONE)?;
+    b.branch_conditional(copy_count, l_cc, l_ccd, [])?;
+    b.begin_block(Some(l_cc))?;
+    let po3 = b.access_chain(p_u, None, out, [c0, c3])?;
+    b.store(po3, lcount, None, [])?;
+    b.branch(l_ccd)?;
+    b.begin_block(Some(l_ccd))?;
+    let under = b.u_less_than(bool_, None, lcount, list_cap)?;
+    let limit = b.select(u32t, None, under, lcount, list_cap)?;
+    let inside = b.u_less_than(bool_, None, g, limit)?;
+    let (l_in, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_in, l_end, [])?;
+    b.begin_block(Some(l_in))?;
+    let li = b.i_add(u32t, None, list_first, g)?;
+    let pli = b.access_chain(p_u, None, marks, [c0, li])?;
+    let page = b.load(u32t, None, pli, None, [])?;
+    let p32 = b.i_mul(u32t, None, page, c32)?;
+    let wi = b.i_add(u32t, None, p32, lid)?;
+    let pm = b.access_chain(p_u, None, marks, [c0, wi])?;
+    let mw = b.load(u32t, None, pm, None, [])?;
+    let nz = b.i_not_equal(bool_, None, mw, c0)?;
+    let any = b.group_non_uniform_any(bool_, None, scope_sg, nz)?;
+    // The page's touched bit, cleared (it is listed again at its next store).
+    let (l_pb, l_pbd) = (b.id(), b.id());
+    b.selection_merge(l_pbd, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_pb, l_pbd, [])?;
+    b.begin_block(Some(l_pb))?;
+    let pw = b.shift_right_logical(u32t, None, page, c5)?;
+    let pwi = b.i_add(u32t, None, bits_at, pw)?;
+    let pbit = b.bitwise_and(u32t, None, page, c31)?;
+    let pmask = b.shift_left_logical(u32t, None, c1, pbit)?;
+    let pinv = b.not(u32t, None, pmask)?;
+    let ppb = b.access_chain(p_u, None, marks, [c0, pwi])?;
+    b.atomic_and(u32t, None, ppb, scope_dev, sem_none, pinv)?;
+    b.branch(l_pbd)?;
+    b.begin_block(Some(l_pbd))?;
+    let (l_rec, l_recd) = (b.id(), b.id());
+    b.selection_merge(l_recd, SelectionControl::NONE)?;
+    b.branch_conditional(any, l_rec, l_recd, [])?;
+    b.begin_block(Some(l_rec))?;
+    // Lane 0 takes a record; the others learn its slot.
+    let (l_t, l_td) = (b.id(), b.id());
+    b.selection_merge(l_td, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_t, l_td, [])?;
+    b.begin_block(Some(l_t))?;
+    let pcnt = b.access_chain(p_u, None, out, [c0, c0])?;
+    let pcons = b.access_chain(p_u, None, out, [c0, c1])?;
+    let head = b.atomic_load(u32t, None, pcnt, scope_dev, sem_none)?;
+    let consumed = b.atomic_load(u32t, None, pcons, scope_dev, sem_none)?;
+    let inflight = b.i_sub(u32t, None, head, consumed)?;
+    let half = b.shift_right_logical(u32t, None, mask, c1)?;
+    let ok = b.u_less_than_equal(bool_, None, inflight, half)?;
+    let (l_take, l_taken) = (b.id(), b.id());
+    b.selection_merge(l_taken, SelectionControl::NONE)?;
+    b.branch_conditional(ok, l_take, l_taken, [])?;
+    b.begin_block(Some(l_take))?;
+    let s_taken = b.atomic_i_add(u32t, None, pcnt, scope_dev, sem_none, c1)?;
+    b.branch(l_taken)?;
+    b.begin_block(Some(l_taken))?;
+    let none = b.constant_bit32(u32t, u32::MAX);
+    let s_lane0 = b.phi(u32t, None, [(s_taken, l_take), (none, l_t)])?;
+    b.branch(l_td)?;
+    b.begin_block(Some(l_td))?;
+    let s_phi = b.phi(u32t, None, [(s_lane0, l_taken), (c0, l_rec)])?;
+    let slot = b.group_non_uniform_broadcast_first(u32t, None, scope_sg, s_phi)?;
+    let room = b.i_not_equal(bool_, None, slot, none)?;
+    let (l_r, l_drop, l_rd) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_rd, SelectionControl::NONE)?;
+    b.branch_conditional(room, l_r, l_drop, [])?;
+    b.begin_block(Some(l_r))?;
+    let sm = b.bitwise_and(u32t, None, slot, mask)?;
+    let sr = b.i_mul(u32t, None, sm, rec_dw)?;
+    let rec = b.i_add(u32t, None, hdr, sr)?;
+    let (l_h, l_hd) = (b.id(), b.id());
+    b.selection_merge(l_hd, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_h, l_hd, [])?;
+    b.begin_block(Some(l_h))?;
+    let ph = b.access_chain(p_u, None, out, [c0, rec])?;
+    b.store(ph, page, None, [])?;
+    b.branch(l_hd)?;
+    b.begin_block(Some(l_hd))?;
+    let r1 = b.i_add(u32t, None, rec, c1)?;
+    let ri = b.i_add(u32t, None, r1, lid)?;
+    let pr = b.access_chain(p_u, None, out, [c0, ri])?;
+    b.store(pr, mw, None, [])?;
+    // Its mask word's 32 dwords from the mirror: mirror + page * 4096 + t * 128 + 4 j.
+    let page64 = b.u_convert(u64t, None, page)?;
+    let pofs = b.i_mul(u64t, None, page64, c4096_64)?;
+    let lid64 = b.u_convert(u64t, None, lid)?;
+    let lofs = b.i_mul(u64t, None, lid64, c128_64)?;
+    let base = b.i_add(u64t, None, mirror, pofs)?;
+    let base = b.i_add(u64t, None, base, lofs)?;
+    let r33 = b.i_add(u32t, None, rec, c33)?;
+    let lw = b.i_mul(u32t, None, lid, c32)?;
+    let vbase = b.i_add(u32t, None, r33, lw)?;
+    for j in 0..32u32 {
+        let off = b.constant_bit64(u64t, 4 * j as u64);
+        let a = b.i_add(u64t, None, base, off)?;
+        let ptr = b.convert_u_to_ptr(p_dev, None, a)?;
+        let v = b.load(u32t, None, ptr, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let kj = c(&mut b, j);
+        let oi = b.i_add(u32t, None, vbase, kj)?;
+        let po = b.access_chain(p_u, None, out, [c0, oi])?;
+        b.store(po, v, None, [])?;
+    }
+    b.branch(l_rd)?;
+    // Past the capacity: counted dropped (its dwords not written back).
+    b.begin_block(Some(l_drop))?;
+    let (l_dc, l_dcd) = (b.id(), b.id());
+    b.selection_merge(l_dcd, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_dc, l_dcd, [])?;
+    b.begin_block(Some(l_dc))?;
+    let pdrop = b.access_chain(p_u, None, out, [c0, c2])?;
+    b.atomic_i_add(u32t, None, pdrop, scope_dev, sem_none, c1)?;
+    b.branch(l_dcd)?;
+    b.begin_block(Some(l_dcd))?;
+    b.branch(l_rd)?;
+    b.begin_block(Some(l_rd))?;
+    // The mask word cleared (bits a store sets meanwhile stay).
+    let inv = b.not(u32t, None, mw)?;
+    let pm2 = b.access_chain(p_u, None, marks, [c0, wi])?;
+    b.atomic_and(u32t, None, pm2, scope_dev, sem_none, inv)?;
+    b.branch(l_recd)?;
+    b.begin_block(Some(l_recd))?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [GATHER_LOCAL_SIZE, 1, 1]);
+    Ok(b.module().assemble())
+}
+
 /// Counters of `mirror_scatter` (binding 1): pages written back, dwords,
 /// pages with marks but no guest page-table entry (their dwords are lost to
 /// guest memory), scatters that found the touched-page list past
@@ -1727,6 +1971,16 @@ mod tests {
     }
 
     #[test]
+    fn wb_gather_kernel_assembles() {
+        let w = super::native_wb_gather();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("native_wb_gather.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
     fn gather_kernel_assembles() {
         let w = super::mirror_gather();
         assert_eq!(w[0], 0x0723_0203);
@@ -1858,24 +2112,6 @@ mod tests {
         if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
             let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("shadow_merge.spv"), bytes).unwrap();
-        }
-    }
-    #[test]
-    fn rgb_merge_kernel_assembles() {
-        let w = super::rgb_merge();
-        assert_eq!(w[0], 0x0723_0203);
-        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
-            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::write(std::path::Path::new(&dir).join("rgb_merge.spv"), bytes).unwrap();
-        }
-    }
-    #[test]
-    fn rgb_merge_up_kernel_assembles() {
-        let w = super::rgb_merge_up();
-        assert_eq!(w[0], 0x0723_0203);
-        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
-            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::write(std::path::Path::new(&dir).join("rgb_merge_up.spv"), bytes).unwrap();
         }
     }
     #[test]
@@ -2177,14 +2413,10 @@ pub const SHARPEN_LOCAL: u32 = 8;
 /// moves away from the mean of its four neighbours by `amount` times the difference, kept within
 /// the range of its 3x3 neighbourhood (so edges get no halo); alpha 1.
 /// The upscalers' merge (`gpu::upscale`): each pixel of the title's TAA output (binding 1,
-/// RGBA16F storage image) takes the upscaler's colour times the exposure the TAA applies to its
-/// input (the first float of binding 2, a storage buffer: the TAA's output is pre-exposed) and
-/// keeps its own alpha, which the TAA packs with per-pixel data later passes read. The
-/// upscaler's output at the TAA output's size is read pixel for pixel (binding 0, a storage
-/// image); at a smaller size (the screen's, below the title's output) it is sampled at each
-/// pixel's place with the linear sampler of binding 3 (a combined image sampler of the same
-/// image). Push constants: the TAA output's width and height, the upscaler output's width and
-/// height.
+/// RGBA16F storage image) takes the upscaler's colour (binding 0) times the exposure the TAA
+/// applies to its input (the first float of binding 2, a storage buffer: the TAA's output is
+/// pre-exposed) and keeps its own alpha, which the TAA packs with per-pixel data later passes
+/// read. Push constants: width, height.
 pub fn rgb_merge() -> Vec<u32> {
     build_rgb_merge().expect("rgb merge kernel")
 }
@@ -2192,11 +2424,8 @@ pub fn rgb_merge() -> Vec<u32> {
 /// The merge kernel's workgroup side.
 pub const RGB_MERGE_LOCAL: u32 = 8;
 
-/// The merge kernel's push constants (bytes).
-pub const RGB_MERGE_PC_BYTES: u32 = 16;
-
 fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
-    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
+    use rspirv::spirv::{Dim, ImageFormat};
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -2209,18 +2438,13 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     let f32t = b.type_float(32, None);
     let v3u = b.type_vector(u32t, 3);
     let v2i = b.type_vector(i32t, 2);
-    let v2f = b.type_vector(f32t, 2);
     let v4f = b.type_vector(f32t, 4);
     let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Rgba16f, None);
     let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
-    let simg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
-    let sampled = b.type_sampled_image(simg);
-    let p_sampled = b.type_pointer(None, StorageClass::UniformConstant, sampled);
-    let pc = b.type_struct([u32t, u32t, u32t, u32t]);
+    let pc = b.type_struct([u32t, u32t]);
     b.decorate(pc, Decoration::Block, []);
-    for (m, off) in [(0, 0), (1, 4), (2, 8), (3, 12)] {
-        b.member_decorate(pc, m, Decoration::Offset, [lit(off)]);
-    }
+    b.member_decorate(pc, 0, Decoration::Offset, [lit(0)]);
+    b.member_decorate(pc, 1, Decoration::Offset, [lit(4)]);
     let rta = b.type_runtime_array(f32t);
     b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
     let sb = b.type_struct([rta]);
@@ -2244,26 +2468,18 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.decorate(expo, Decoration::DescriptorSet, [lit(0)]);
     b.decorate(expo, Decoration::Binding, [lit(2)]);
     b.decorate(expo, Decoration::NonWritable, []);
-    let src_s = global(&mut b, p_sampled, StorageClass::UniformConstant);
-    b.decorate(src_s, Decoration::DescriptorSet, [lit(0)]);
-    b.decorate(src_s, Decoration::Binding, [lit(3)]);
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
-    let (u0, u1, u2, u3) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2), b.constant_bit32(u32t, 3));
-    let (f0, fhalf) = (b.constant_bit32(f32t, 0f32.to_bits()), b.constant_bit32(f32t, 0.5f32.to_bits()));
+    let (u0, u1) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1));
     let fty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
     let g = b.load(v3u, None, gid, None, [])?;
     let gx = b.composite_extract(u32t, None, g, [0])?;
     let gy = b.composite_extract(u32t, None, g, [1])?;
-    let pcload = |b: &mut Builder, i: Word| -> Result<Word, rspirv::dr::Error> {
-        let p = b.access_chain(p_pcu, None, pcv, [i])?;
-        b.load(u32t, None, p, None, [])
-    };
-    let w = pcload(&mut b, u0)?;
-    let h = pcload(&mut b, u1)?;
-    let sw = pcload(&mut b, u2)?;
-    let sh = pcload(&mut b, u3)?;
+    let p_w = b.access_chain(p_pcu, None, pcv, [u0])?;
+    let w = b.load(u32t, None, p_w, None, [])?;
+    let p_h = b.access_chain(p_pcu, None, pcv, [u1])?;
+    let h = b.load(u32t, None, p_h, None, [])?;
     let in_x = b.u_less_than(bool_, None, gx, w)?;
     let in_y = b.u_less_than(bool_, None, gy, h)?;
     let inside = b.logical_and(bool_, None, in_x, in_y)?;
@@ -2274,32 +2490,8 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     let x = b.bitcast(i32t, None, gx)?;
     let y = b.bitcast(i32t, None, gy)?;
     let at = b.composite_construct(v2i, None, [x, y])?;
-    // (The same size: the pixel itself; a smaller one: sampled where the pixel's centre falls.)
-    let same_w = b.i_equal(bool_, None, sw, w)?;
-    let same_h = b.i_equal(bool_, None, sh, h)?;
-    let same = b.logical_and(bool_, None, same_w, same_h)?;
-    let (l_same, l_scaled, l_join) = (b.id(), b.id(), b.id());
-    b.selection_merge(l_join, SelectionControl::NONE)?;
-    b.branch_conditional(same, l_same, l_scaled, [])?;
-    b.begin_block(Some(l_same))?;
-    let si = b.load(img, None, src, None, [])?;
-    let s_same = b.image_read(v4f, None, si, at, None, [])?;
-    b.branch(l_join)?;
-    b.begin_block(Some(l_scaled))?;
-    let fx = b.convert_u_to_f(f32t, None, gx)?;
-    let fy = b.convert_u_to_f(f32t, None, gy)?;
-    let fw = b.convert_u_to_f(f32t, None, w)?;
-    let fh = b.convert_u_to_f(f32t, None, h)?;
-    let fx = b.f_add(f32t, None, fx, fhalf)?;
-    let fy = b.f_add(f32t, None, fy, fhalf)?;
-    let u = b.f_div(f32t, None, fx, fw)?;
-    let v = b.f_div(f32t, None, fy, fh)?;
-    let uv = b.composite_construct(v2f, None, [u, v])?;
-    let ss = b.load(sampled, None, src_s, None, [])?;
-    let s_scaled = b.image_sample_explicit_lod(v4f, None, ss, uv, ImageOperands::LOD, [Operand::IdRef(f0)])?;
-    b.branch(l_join)?;
-    b.begin_block(Some(l_join))?;
-    let s = b.phi(v4f, None, [(s_same, l_same), (s_scaled, l_scaled)])?;
+    let simg = b.load(img, None, src, None, [])?;
+    let s = b.image_read(v4f, None, simg, at, None, [])?;
     let dimg = b.load(img, None, dst, None, [])?;
     let d = b.image_read(v4f, None, dimg, at, None, [])?;
     let p_e = b.access_chain(p_sbf, None, expo, [u0, u0])?;
@@ -2313,126 +2505,6 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     let a = b.composite_extract(f32t, None, d, [3])?;
     let out = b.composite_construct(v4f, None, [r, gg, bb, a])?;
     b.image_write(dimg, at, out, None, [])?;
-    b.branch(l_end)?;
-    b.begin_block(Some(l_end))?;
-    b.ret()?;
-    b.end_function()?;
-    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
-    b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
-}
-
-/// The upscalers' output made ready for the title's composite at the output's size
-/// (`gpu::upcomp`): in place in the upscaler's image (binding 0, RGBA16F storage, the output's
-/// size), the colour times the exposure the TAA applies to its input (the first float of binding
-/// 2, a storage buffer) and the alpha of the TAA output's pixel under it (binding 1, RGBA16F
-/// storage, the render size: the TAA packs per-pixel data there that the composite reads). Push
-/// constants: the output's width and height, the render size's width and height.
-pub fn rgb_merge_up() -> Vec<u32> {
-    build_rgb_merge_up().expect("rgb merge-up kernel")
-}
-
-fn build_rgb_merge_up() -> Result<Vec<u32>, rspirv::dr::Error> {
-    use rspirv::spirv::{Dim, ImageFormat};
-    let lit = Operand::LiteralBit32;
-    let mut b = Builder::new();
-    b.set_version(1, 3);
-    b.capability(Capability::Shader);
-    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
-    let void = b.type_void();
-    let bool_ = b.type_bool();
-    let u32t = b.type_int(32, 0);
-    let i32t = b.type_int(32, 1);
-    let f32t = b.type_float(32, None);
-    let v3u = b.type_vector(u32t, 3);
-    let v2i = b.type_vector(i32t, 2);
-    let v4f = b.type_vector(f32t, 4);
-    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Rgba16f, None);
-    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
-    let pc = b.type_struct([u32t, u32t, u32t, u32t]);
-    b.decorate(pc, Decoration::Block, []);
-    for (m, off) in [(0, 0), (1, 4), (2, 8), (3, 12)] {
-        b.member_decorate(pc, m, Decoration::Offset, [lit(off)]);
-    }
-    let rta = b.type_runtime_array(f32t);
-    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
-    let sb = b.type_struct([rta]);
-    b.decorate(sb, Decoration::Block, []);
-    b.member_decorate(sb, 0, Decoration::Offset, [lit(0)]);
-    let p_sb = b.type_pointer(None, StorageClass::StorageBuffer, sb);
-    let p_sbf = b.type_pointer(None, StorageClass::StorageBuffer, f32t);
-    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
-    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
-    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
-    let gid = global(&mut b, p_in, StorageClass::Input);
-    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
-    let io = global(&mut b, p_img, StorageClass::UniformConstant);
-    b.decorate(io, Decoration::DescriptorSet, [lit(0)]);
-    b.decorate(io, Decoration::Binding, [lit(0)]);
-    let taa = global(&mut b, p_img, StorageClass::UniformConstant);
-    b.decorate(taa, Decoration::DescriptorSet, [lit(0)]);
-    b.decorate(taa, Decoration::Binding, [lit(1)]);
-    b.decorate(taa, Decoration::NonWritable, []);
-    let expo = global(&mut b, p_sb, StorageClass::StorageBuffer);
-    b.decorate(expo, Decoration::DescriptorSet, [lit(0)]);
-    b.decorate(expo, Decoration::Binding, [lit(2)]);
-    b.decorate(expo, Decoration::NonWritable, []);
-    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
-    let (u0, u1, u2, u3) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2), b.constant_bit32(u32t, 3));
-    let fty = b.type_function(void, []);
-    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
-    b.begin_block(None)?;
-    let g = b.load(v3u, None, gid, None, [])?;
-    let gx = b.composite_extract(u32t, None, g, [0])?;
-    let gy = b.composite_extract(u32t, None, g, [1])?;
-    let pcload = |b: &mut Builder, i: Word| -> Result<Word, rspirv::dr::Error> {
-        let p = b.access_chain(p_pcu, None, pcv, [i])?;
-        b.load(u32t, None, p, None, [])
-    };
-    let ow = pcload(&mut b, u0)?;
-    let oh = pcload(&mut b, u1)?;
-    let rw = pcload(&mut b, u2)?;
-    let rh = pcload(&mut b, u3)?;
-    let in_x = b.u_less_than(bool_, None, gx, ow)?;
-    let in_y = b.u_less_than(bool_, None, gy, oh)?;
-    let inside = b.logical_and(bool_, None, in_x, in_y)?;
-    let (l_body, l_end) = (b.id(), b.id());
-    b.selection_merge(l_end, SelectionControl::NONE)?;
-    b.branch_conditional(inside, l_body, l_end, [])?;
-    b.begin_block(Some(l_body))?;
-    let x = b.bitcast(i32t, None, gx)?;
-    let y = b.bitcast(i32t, None, gy)?;
-    let at = b.composite_construct(v2i, None, [x, y])?;
-    // The render-size pixel whose area holds this one's centre: ((2x + 1) * rw) / (2 * ow).
-    let two = b.constant_bit32(u32t, 2);
-    let x2 = b.i_mul(u32t, None, gx, two)?;
-    let x2 = b.i_add(u32t, None, x2, u1)?;
-    let xn = b.i_mul(u32t, None, x2, rw)?;
-    let ow2 = b.i_mul(u32t, None, ow, two)?;
-    let xr = b.u_div(u32t, None, xn, ow2)?;
-    let y2 = b.i_mul(u32t, None, gy, two)?;
-    let y2 = b.i_add(u32t, None, y2, u1)?;
-    let yn = b.i_mul(u32t, None, y2, rh)?;
-    let oh2 = b.i_mul(u32t, None, oh, two)?;
-    let yr = b.u_div(u32t, None, yn, oh2)?;
-    let xr = b.bitcast(i32t, None, xr)?;
-    let yr = b.bitcast(i32t, None, yr)?;
-    let at_r = b.composite_construct(v2i, None, [xr, yr])?;
-    let iimg = b.load(img, None, io, None, [])?;
-    let c = b.image_read(v4f, None, iimg, at, None, [])?;
-    let timg = b.load(img, None, taa, None, [])?;
-    let t = b.image_read(v4f, None, timg, at_r, None, [])?;
-    let p_e = b.access_chain(p_sbf, None, expo, [u0, u0])?;
-    let e = b.load(f32t, None, p_e, None, [])?;
-    let r = b.composite_extract(f32t, None, c, [0])?;
-    let gg = b.composite_extract(f32t, None, c, [1])?;
-    let bb = b.composite_extract(f32t, None, c, [2])?;
-    let r = b.f_mul(f32t, None, r, e)?;
-    let gg = b.f_mul(f32t, None, gg, e)?;
-    let bb = b.f_mul(f32t, None, bb, e)?;
-    let a = b.composite_extract(f32t, None, t, [3])?;
-    let out = b.composite_construct(v4f, None, [r, gg, bb, a])?;
-    b.image_write(iimg, at, out, None, [])?;
     b.branch(l_end)?;
     b.begin_block(Some(l_end))?;
     b.ret()?;
@@ -2564,89 +2636,5 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
-    Ok(b.module().assemble())
-}
-
-/// Workgroup side of `fg_ui_alpha`.
-pub const FG_UI_ALPHA_LOCAL: u32 = 8;
-
-/// Frame generation's UI alpha (`gpu::upscale::framegen`): each pixel of binding 1 (an R32F
-/// storage image, the title's interface layer's size) takes the alpha of the same pixel of
-/// binding 0 (the interface layer as the output pass samples it: a sampled image, fetched).
-/// Push constants: width, height.
-pub fn fg_ui_alpha() -> Vec<u32> {
-    build_fg_ui_alpha().expect("frame generation UI alpha kernel")
-}
-
-fn build_fg_ui_alpha() -> Result<Vec<u32>, rspirv::dr::Error> {
-    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
-    let lit = Operand::LiteralBit32;
-    let mut b = Builder::new();
-    b.set_version(1, 3);
-    b.capability(Capability::Shader);
-    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
-    let void = b.type_void();
-    let bool_ = b.type_bool();
-    let u32t = b.type_int(32, 0);
-    let i32t = b.type_int(32, 1);
-    let f32t = b.type_float(32, None);
-    let v3u = b.type_vector(u32t, 3);
-    let v2i = b.type_vector(i32t, 2);
-    let v4f = b.type_vector(f32t, 4);
-    let simg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
-    let p_simg = b.type_pointer(None, StorageClass::UniformConstant, simg);
-    let oimg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::R32f, None);
-    let p_oimg = b.type_pointer(None, StorageClass::UniformConstant, oimg);
-    let pc = b.type_struct([u32t, u32t]);
-    b.decorate(pc, Decoration::Block, []);
-    b.member_decorate(pc, 0, Decoration::Offset, [lit(0)]);
-    b.member_decorate(pc, 1, Decoration::Offset, [lit(4)]);
-    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
-    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
-    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
-    let gid = global(&mut b, p_in, StorageClass::Input);
-    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
-    let src = global(&mut b, p_simg, StorageClass::UniformConstant);
-    b.decorate(src, Decoration::DescriptorSet, [lit(0)]);
-    b.decorate(src, Decoration::Binding, [lit(0)]);
-    let dst = global(&mut b, p_oimg, StorageClass::UniformConstant);
-    b.decorate(dst, Decoration::DescriptorSet, [lit(0)]);
-    b.decorate(dst, Decoration::Binding, [lit(1)]);
-    b.decorate(dst, Decoration::NonReadable, []);
-    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
-    let (u0, u1) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1));
-    let (i0, f0) = (b.constant_bit32(i32t, 0), b.constant_bit32(f32t, 0f32.to_bits()));
-    let fty = b.type_function(void, []);
-    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
-    b.begin_block(None)?;
-    let g = b.load(v3u, None, gid, None, [])?;
-    let gx = b.composite_extract(u32t, None, g, [0])?;
-    let gy = b.composite_extract(u32t, None, g, [1])?;
-    let pw = b.access_chain(p_pcu, None, pcv, [u0])?;
-    let w = b.load(u32t, None, pw, None, [])?;
-    let ph = b.access_chain(p_pcu, None, pcv, [u1])?;
-    let h = b.load(u32t, None, ph, None, [])?;
-    let in_x = b.u_less_than(bool_, None, gx, w)?;
-    let in_y = b.u_less_than(bool_, None, gy, h)?;
-    let inside = b.logical_and(bool_, None, in_x, in_y)?;
-    let (l_body, l_end) = (b.id(), b.id());
-    b.selection_merge(l_end, SelectionControl::NONE)?;
-    b.branch_conditional(inside, l_body, l_end, [])?;
-    b.begin_block(Some(l_body))?;
-    let x = b.bitcast(i32t, None, gx)?;
-    let y = b.bitcast(i32t, None, gy)?;
-    let at = b.composite_construct(v2i, None, [x, y])?;
-    let si = b.load(simg, None, src, None, [])?;
-    let s = b.image_fetch(v4f, None, si, at, Some(ImageOperands::LOD), [Operand::IdRef(i0)])?;
-    let a = b.composite_extract(f32t, None, s, [3])?;
-    let out = b.composite_construct(v4f, None, [a, f0, f0, f0])?;
-    let oi = b.load(oimg, None, dst, None, [])?;
-    b.image_write(oi, at, out, None, [])?;
-    b.branch(l_end)?;
-    b.begin_block(Some(l_end))?;
-    b.ret()?;
-    b.end_function()?;
-    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
-    b.execution_mode(f, ExecutionMode::LocalSize, [FG_UI_ALPHA_LOCAL, FG_UI_ALPHA_LOCAL, 1]);
     Ok(b.module().assemble())
 }

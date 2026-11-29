@@ -31,6 +31,18 @@ use std::time::{Duration, Instant};
 pub const RING_BYTES: u64 = 64 << 20;
 /// Alone mode's write-back ring (`wb_copy_many`).
 const WB_BYTES: u64 = 32 << 20;
+/// Exact write-backs: the gather's ring of records (`rdna::kernels::native_wb_gather`), a power of
+/// two (~69 MB of host memory).
+pub const WB_RING_RECORDS: u32 = 16384;
+
+/// Exact write-backs: the gather's pipeline and its ring (host-visible: the header's head,
+/// consumed, dropped and list count, then the records).
+pub struct WbGather {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+    pub ring: Buffer,
+}
 /// The staging ring's bytes (uploads and readbacks).
 pub const STAGING_BYTES: u64 = 256 << 20;
 /// A rendering instance's targets (`Exec::open_pass`): draws with equal keys share one.
@@ -163,6 +175,8 @@ pub struct Stats {
     pub wb_waits: u64,
     pub wb_wait_ns: u64,
     pub wb_stuck: u64,
+    /// Exact write-backs: gathers recorded (`wb_gather`).
+    pub wb_gathers: u64,
 }
 
 struct InFlight {
@@ -259,6 +273,7 @@ pub struct Exec {
     /// Exact write-backs: the written-bit map the modules' store marks set (front end 2's layout,
     /// `rdna::kernels::MARK_*`), made by `enable_marks`.
     pub wmarks: Option<Buffer>,
+    pub wbg: Option<WbGather>,
     wb_head: u64,
     wb_inflight: VecDeque<(u64, u64, u64)>,
     wb_released: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -294,7 +309,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -557,7 +572,48 @@ impl Exec {
         let cb = self.cb()?;
         unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
         self.need_full();
+        // (The touched-page list's header is an indirect dispatch's arguments: [count, 1, 1, 0].)
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
+        self.need_full();
+        // The gather: its ring, layout, set and pipeline.
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + WB_RING_RECORDS as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
+        let ring = self.gpu.buffer(ring_bytes, true)?;
+        unsafe { std::ptr::write_bytes(ring.ptr, 0, 64) };
+        let binds = [rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Marks }, rdna::translate::Binding { binding: 1, kind: rdna::translate::BindingKind::Debug }];
+        let (set_layout, layout) = self.gpu.module_layout(&binds)?;
+        let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size)])?;
+        let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
         self.wmarks = Some(b);
+        self.wbg = Some(WbGather { pipeline, layout, set, ring });
+        Ok(())
+    }
+
+    /// Exact write-backs: the gather recorded after the work so far (an indirect dispatch over the
+    /// touched-page list), then the list emptied; `window` the guest address of the map's first
+    /// byte. The records land in the ring (`WbGather::ring`) once the GPU has run it.
+    pub fn wb_gather(&mut self, window: u64) -> Result<(), String> {
+        let (Some(g), Some(m)) = (self.wbg.as_ref(), self.wmarks.as_ref()) else { return Ok(()) };
+        let (pipeline, layout, set, marks) = (g.pipeline, g.layout, g.set, m.buffer);
+        let at = self.mirror.address + (window - self.mirror.base);
+        let pc = [WB_RING_RECORDS - 1, at as u32, (at >> 32) as u32, 0];
+        let pcb: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = rdna::kernels::MARK_LIST_AT as u64 * 4;
+        self.need_full();
+        let cb = self.cb()?;
+        let heap = self.gpu.heap_set;
+        unsafe {
+            let d = &self.gpu.device;
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set, heap], &[]);
+            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, &pcb);
+            d.cmd_dispatch_indirect(cb, marks, list);
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_fill_buffer(cb, marks, list, 4, 0) };
+        self.need_full();
+        self.stats.wb_gathers += 1;
         Ok(())
     }
 

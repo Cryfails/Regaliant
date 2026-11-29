@@ -468,6 +468,30 @@ pub fn word_gen(p: u64) -> u32 {
     chunk(p, false).map_or(0, |c| c.wgen[idx(p) / 64].load(Ordering::Acquire))
 }
 
+/// Whether a page of [base, base+size) was found written by the CPU (a take, an invalidation or
+/// its first sight) within the last `flips` flips (`tune spike_snap` 1; at most 1024 pages looked
+/// at).
+pub fn cpu_written_within(base: u64, size: u64, flips: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let (lo, hi) = (base & !(PAGE - 1), (base + size).next_multiple_of(PAGE));
+    let mut p = lo;
+    let mut n = 0;
+    while p < hi && n < 1024 {
+        if let Some(c) = chunk(p, false) {
+            let w = c.wrote[idx(p)].load(Ordering::Relaxed) as u64;
+            if w != 0 && frame.saturating_sub(w - 1) < flips {
+                return true;
+            }
+        }
+        p += PAGE;
+        n += 1;
+    }
+    false
+}
+
 /// How the last `ensure` on this thread was answered (`LAST_FINE`).
 pub fn last_fine() -> u8 {
     LAST_FINE.with(|c| c.get())

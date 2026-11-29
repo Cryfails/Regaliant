@@ -1350,6 +1350,26 @@ fn snap_prog(h: u64) -> bool {
 /// `snap_prog`'s programs' vertex buffers: [not bound from a snapshot, bound from one].
 pub(crate) static SNAP_PROG_BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `tune spike_snap`'s vertex-stage bindings: [bound from a copy taken at the draw, vertices not
+/// bounded or over `DS_SPIKE_SNAP_MAX`, refused (a held executor, pending GPU or CP writes, or
+/// the slot's snapshot space full)].
+pub(crate) static SPIKE_SNAPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_SPIKE_SNAP_MAX`: the most bytes `tune spike_snap` copies for one binding (256 KiB).
+fn spike_snap_max() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_SPIKE_SNAP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 10))
+}
+
+/// Status line of `tune spike_snap` (empty when it never bound anything).
+pub fn spike_snap_line() -> String {
+    let v: Vec<u64> = SPIKE_SNAPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    spike snapshots (`tune spike_snap`): {} vertex-stage bindings from a copy taken at their draw, {} with vertices not bounded or over the limit (the mirror), {} refused (held, pending writes or no space: the mirror)\n", v[0], v[1], v[2])
+}
+
 thread_local! {
     /// The draw being recorded, when it is non-indexed and of one instance: its first vertex
     /// and vertex count (`exec/draw.rs` sets it around the draw): the bytes a vertex buffer
@@ -22617,9 +22637,34 @@ impl Exec {
                         // The immediate-mode program's vertex buffers (`snap_prog`): a snapshot of
                         // the bytes the draw reads (its vertices by their index), at most 4 KiB.
                         let listed = snap_prog(p.code_hash) && read_only && super::fe2::on() && !super::resident::mirror_mode();
-                        let imm = if listed {
+                        // (`tune spike_snap`: every read-only vertex-stage buffer of a draw whose
+                        // vertices are bounded, from a copy taken now; 1 only over pages the CPU
+                        // wrote lately.)
+                        let ss = super::tune::spike_snap();
+                        // (The bytes the draw's vertices read from this binding, when bounded.)
+                        let vbytes = if ss != 0 || super::vk::framewatch::SPIKE.load(Ordering::Relaxed) {
                             match (res_i, SNAP_VERTS.with(|c| c.get())) {
-                                (Resolved::Buffer(v), Some((first, count))) => Some((first + count) * v.stride as u64).filter(|&n| n > 0 && n <= 4096),
+                                (Resolved::Buffer(v), Some((first, count))) => Some(((first + count) * v.stride as u64).min(size)).filter(|&n| n > 0),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let spike = !listed
+                            && ss != 0
+                            && !self.compute_cp
+                            && p.stage == rdna::translate::Stage::Vertex
+                            && read_only
+                            && found.tr.plan.resources[i].formatted
+                            && matches!(*res_i, Resolved::Buffer(_))
+                            && super::fe2::on()
+                            && !super::resident::mirror_mode()
+                            && super::fe2::in_span(base, size)
+                            && (ss >= 2 || super::fe2::cpu_written_within(base, vbytes.unwrap_or(size).min(spike_snap_max()), 8));
+                        let snap_max = if spike { spike_snap_max() } else { 4096 };
+                        let imm = if listed || spike {
+                            match (res_i, SNAP_VERTS.with(|c| c.get())) {
+                                (Resolved::Buffer(v), Some((first, count))) => Some((first + count) * v.stride as u64).filter(|&n| n > 0 && n <= snap_max),
                                 _ => None,
                             }
                         } else {
@@ -22628,7 +22673,22 @@ impl Exec {
                         if let Some(n) = imm {
                             size = size.min(n.next_multiple_of(16));
                         }
-                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, 4096, false) } else { None };
+                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else { None };
+                        if spike {
+                            // [bound from a copy, vertices not bounded (or over the limit), refused: held,
+                            // pending GPU or CP writes, or no space]
+                            SPIKE_SNAPS[if tiny.is_some() { 0 } else if imm.is_none() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if super::vk::framewatch::SPIKE.load(Ordering::Relaxed)
+                            && !self.compute_cp
+                            && p.stage == rdna::translate::Stage::Vertex
+                            && read_only
+                            && super::fe2::on()
+                            && super::fe2::in_span(base, size)
+                            && super::fe2::cpu_written_within(base, vbytes.unwrap_or(size).min(1 << 20), 2)
+                        {
+                            super::vk::framewatch::note_cpu_vertex_draw(p.code_hash, tiny.is_some());
+                        }
                         if listed {
                             let k = SNAP_PROG_BINDS[tiny.is_some() as usize].fetch_add(1, Ordering::Relaxed);
                             if k < 4 {

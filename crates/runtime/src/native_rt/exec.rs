@@ -1147,6 +1147,13 @@ fn nan_watch() -> &'static [u64] {
     static V: OnceLock<Vec<u64>> = OnceLock::new();
     V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
 }
+/// `DS_NATIVE_EXEC_NAN_WATCH_R=1`: the watch counts (and its rise is) the texels NaN in their
+/// first channel alone.
+fn nan_watch_r_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_R").ok().as_deref() == Some("1"))
+}
+
 /// The flip at which the NaN watch saw the rise (0: none yet), for the walk's drift check.
 static NAN_ONSET: AtomicU64 = AtomicU64::new(0);
 static NAN_ONSET_SENT: AtomicBool = AtomicBool::new(false);
@@ -5575,6 +5582,16 @@ impl Run {
                                 let len = k.width as u64 * k.height as u64 * depth * 8;
                                 if let Ok(b) = self.ex.read_level(&self.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
                                     let (mut n, mut inf, mut huge) = (0u64, 0u64, 0u64);
+                                    // (Texels NaN in their first channel alone: the native's own, main's
+                                    // NaN in these volumes being all four channels, run -031631.)
+                                    let mut r_only = 0u64;
+                                    for t in b.chunks_exact(8) {
+                                        let h0 = u16::from_le_bytes([t[0], t[1]]);
+                                        let h1 = u16::from_le_bytes([t[2], t[3]]);
+                                        if h0 & 0x7C00 == 0x7C00 && h0 & 0x03FF != 0 && !(h1 & 0x7C00 == 0x7C00 && h1 & 0x03FF != 0) {
+                                            r_only += 1;
+                                        }
+                                    }
                                     let (w, h) = (k.width as u64, k.height as u64);
                                     let mut bx = [u64::MAX, u64::MAX, u64::MAX, 0, 0, 0];
                                     for (i, c) in b.chunks_exact(2).enumerate() {
@@ -5595,8 +5612,8 @@ impl Run {
                                             bx = [bx[0].min(x), bx[1].min(y), bx[2].min(z), bx[3].max(x), bx[4].max(y), bx[5].max(z)];
                                         }
                                     }
-                                    nan = n + inf + huge;
-                                    detail = if nan == 0 { format!("{n}/{inf}/{huge}") } else { format!("{n}/{inf}/{huge} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
+                                    nan = if nan_watch_r_only() { r_only } else { n + inf + huge };
+                                    detail = if n + inf + huge == 0 { format!("{n}/{inf}/{huge} r-only {r_only}") } else { format!("{n}/{inf}/{huge} r-only {r_only} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
                                 }
                             }
                             counts.push(nan);
@@ -5608,7 +5625,7 @@ impl Run {
                             self.stats.nan_hist.pop_front();
                         }
                         let low = self.stats.nan_hist.iter().copied().min().unwrap_or(total);
-                        if total > low + 2000 && !NAN_ONSET_SENT.swap(true, Ordering::Relaxed) {
+                        if total > low + if nan_watch_r_only() { 200 } else { 2000 } && !NAN_ONSET_SENT.swap(true, Ordering::Relaxed) {
                             NAN_ONSET.store(tag, Ordering::Relaxed);
                             crate::info!("native exec: NaN watch: {total} NaN, infinite or huge halves at flip {tag}, {} over the lowest of the last 30 flips: a drift check asked for ({})", total - low, details.join("; "));
                         }

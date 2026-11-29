@@ -53,7 +53,6 @@
 //! here would. Pages another armed through the host (front end 2) are
 //! joined, not taken for read-only to the guest (`host_mark`).
 
-use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -1594,8 +1593,7 @@ fn refill_spare(m: &Mirror) {
     let c = ctx();
     // (Not inside the refusal window after a failure, `Ctx::refuse_alloc`: every placement over
     // pages not yet backed comes here, and while memory was out each made a failing driver call.)
-    // (Nor past this process's budget, `Ctx::past_budget`: issue #27.)
-    if !c.refuse_alloc(m.mem_type, BLOCK) && !c.past_budget(m.mem_type, BLOCK) {
+    if !c.refuse_alloc(m.mem_type, BLOCK) {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
@@ -1605,7 +1603,6 @@ fn refill_spare(m: &Mirror) {
         SPARE_ALLOCATING.store(false, Release);
         if let Ok(mem) = r {
             super::vk::note_alloc("a spare mirror block", BLOCK, ta);
-            super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
             let mut g = m.blocks.lock();
             if g.spare.is_none() {
                 g.spare = Some(mem);
@@ -1613,7 +1610,7 @@ fn refill_spare(m: &Mirror) {
                 SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
             } else {
                 drop(g);
-                unsafe { c.device.free_tracked(mem, None) };
+                unsafe { c.device.free_memory(mem, None) };
             }
         } else {
             c.note_alloc_fail(m.mem_type, BLOCK);
@@ -1673,16 +1670,11 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
                 if c.refuse_alloc(m.mem_type, BLOCK) {
                     return Err(format!("vkAllocateMemory (mirror block): {} (refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB)", super::vk::SIM_OOM));
                 }
-                // (Past this process's budget: refused rather than overcommitting the card, issue #27.)
-                if c.past_budget(m.mem_type, BLOCK) {
-                    return Err(format!("vkAllocateMemory (mirror block): {} (refused: past this process's video memory budget)", super::vk::SIM_OOM));
-                }
                 let mem = unsafe { c.device.allocate_memory(&ai, None) }.map_err(|e| {
                     c.note_alloc_fail(m.mem_type, BLOCK);
                     format!("vkAllocateMemory (mirror block): {e}")
                 })?;
                 super::vk::note_alloc("a mirror block", BLOCK, ta);
-                super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
                 *alloc_ns += ta.elapsed().as_nanos() as u64;
                 mem
             };
@@ -2407,7 +2399,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             for b in 0..g.mems.len() {
                 if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != vk::DeviceMemory::null() {
                     g.free.retain(|&(fb, _)| fb != b);
-                    unsafe { c.device.free_tracked(g.mems[b], None) };
+                    unsafe { c.device.free_memory(g.mems[b], None) };
                     g.mems[b] = vk::DeviceMemory::null();
                     freed += 1;
                 }
@@ -2488,7 +2480,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     });
     unsafe {
         c.device.destroy_buffer(sbuf, None);
-        c.device.free_tracked(smem, None);
+        c.device.free_memory(smem, None);
     }
     STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
     r
@@ -2505,7 +2497,7 @@ pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
     unsafe {
         c.device.destroy_buffer(dbuf, None);
-        c.device.free_tracked(dmem, None);
+        c.device.free_memory(dmem, None);
     }
     STATS[S_READBACKS].fetch_add(1, Ordering::Relaxed);
     out
@@ -2695,7 +2687,7 @@ fn mixed_test() -> Result<String, String> {
                 Ok(())
             })();
             c.device.destroy_buffer(buf, None);
-            c.device.free_tracked(mem, None);
+            c.device.free_memory(mem, None);
             r.map(|_| out.join("; "))
         })();
         VirtualFree(base, 0, MEM_RELEASE);
@@ -2765,7 +2757,7 @@ fn section_test() -> Result<String, String> {
                 Ok(())
             })();
             c.device.destroy_buffer(buf, None);
-            c.device.free_tracked(mem, None);
+            c.device.free_memory(mem, None);
             r.map(|_| out.join("; "))
         })();
         UnmapViewOfFile2(GetCurrentProcess(), a, MEM_PRESERVE_PLACEHOLDER);
@@ -2812,7 +2804,7 @@ fn section_test() -> Result<String, String> {
                     }
                 });
                 c.device.destroy_buffer(buf, None);
-                c.device.free_tracked(mem, None);
+                c.device.free_memory(mem, None);
                 r?;
                 if !(0..4usize).all(|i| std::ptr::read_volatile(((at + i * piece) + 4092) as *const u32) == 0xC0DE_0000 + i as u32) {
                     return Err("GPU fills across views landed wrong".into());
@@ -2942,7 +2934,7 @@ fn protect_test() -> Result<String, String> {
                 let f = one_off(|cmd| unsafe { c.device.cmd_fill_buffer(cmd, b, PART as u64, PART as u64, 0x77) });
                 unsafe {
                     c.device.destroy_buffer(b, None);
-                    c.device.free_tracked(m, None);
+                    c.device.free_memory(m, None);
                 }
                 match f {
                     Ok(()) => "imported, GPU fill done".to_string(),
@@ -2974,7 +2966,7 @@ fn protect_test() -> Result<String, String> {
     });
     unsafe {
         c.device.destroy_buffer(buf, None);
-        c.device.free_tracked(mem, None);
+        c.device.free_memory(mem, None);
         VirtualFree(base as _, 0, MEM_RELEASE);
     }
     r
@@ -3254,7 +3246,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     if x.stage.3 < bytes {
         unsafe {
             c.device.destroy_buffer(x.stage.0, None);
-            c.device.free_tracked(x.stage.1, None);
+            c.device.free_memory(x.stage.1, None);
         }
         let capb = bytes.next_power_of_two();
         match c.host_buffer(capb, vk::BufferUsageFlags::TRANSFER_DST) {
@@ -3841,6 +3833,16 @@ fn note_writeback(page: u64, seq: u64, masks: &[u32]) {
         e.pop_front();
     }
     e.push_back((t, seq, n, first));
+}
+
+/// Whether GPU work's dwords were written back into the page holding `addr` within the last `ms`
+/// milliseconds: a page the GPU still writes, its data the GPU's (read by the native line's
+/// executor, `native_rt::exec::own_same`); true when the log is busy.
+pub fn written_back_within(addr: u64, ms: u64) -> bool {
+    let Some(g) = WB_LOG.try_lock() else { return true };
+    let Some(m) = g.as_ref() else { return false };
+    let now = crate::log::elapsed_ms() as u64;
+    m.get(&(addr & !(PAGE - 1))).and_then(|e| e.back()).is_some_and(|e| now.saturating_sub(e.0) <= ms)
 }
 
 /// The write-backs into the page holding `addr` (fault reports).

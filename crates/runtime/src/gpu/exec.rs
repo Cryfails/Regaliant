@@ -5688,6 +5688,15 @@ const RING_VRAM_SEG: u64 = 512 << 10;
 /// (By class: [the graphics queue's executors, the compute queues'], so
 /// neither takes the other's share whichever starts first.)
 const BAR_RING_CAP: [u64; 2] = [24 << 20, 16 << 20];
+/// The budget of a class (`tune ring_cap_gfx` raises the graphics queue's).
+fn bar_ring_cap(class: usize) -> u64 {
+    match super::tune::ring_cap_gfx() {
+        mib if mib != 0 && class == 0 => mib << 20,
+        _ => BAR_RING_CAP[class],
+    }
+}
+/// Commands whose slot has no video-memory SGPR ring because their executor's try failed.
+static RING_SLOT_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static BAR_RING_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Commands whose SGPR data went to the system-memory ring because the
 /// slot's video-memory ring had no room left (`tune ring_vram`).
@@ -9529,7 +9538,7 @@ fn slot_mem_line() -> String {
         .map(|(k, n)| format!("{n} {}/{} KiB", SEG_MAX[k][0].load(Ordering::Relaxed) >> 10, SEG_MAX[k][1].load(Ordering::Relaxed) >> 10))
         .collect();
     format!(
-        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start
+        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there, {} of them with no video-memory ring in their slot); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start
 ",
         v[0],
         device >> 20,
@@ -9538,6 +9547,7 @@ fn slot_mem_line() -> String {
         v[3] >> 20,
         v[4] >> 20,
         RING_FALLBACK.load(Ordering::Relaxed),
+        RING_SLOT_FALLBACK.load(Ordering::Relaxed),
         v[5] >> 20,
         v[6] >> 20,
         ctx().bar_room().map(|r| format!("{} MiB", r >> 20)).unwrap_or_else(|| "unknown".into()),
@@ -14597,6 +14607,25 @@ impl Exec {
         // The slot's previous batch must have been released before reuse: its
         // GPU work completed and the slot reset by its queue's releaser
         // (`releaser_thread`; not every earlier batch's CP effects).
+        if super::tune::slot_lead() != 0 && self.name == "gpu-gfx" && !self.held && !self.past && !self.deferred && self.cur < self.slots.len() && self.slots.len() < MAX_SLOTS.min(self.slot_limit) {
+            // The next slot is still executing: while the command processor is at most
+            // `slot_lead` flips ahead of the GPU, record into a new slot (the lead in frames,
+            // not a fixed count of batches) rather than wait for it.
+            let s = &self.slots[self.cur];
+            if s.seq != 0 && !slot_free(s) {
+                use crate::hle::libs::videoout::{QUEUED_FLIP, READY_FLIP};
+                let lead = QUEUED_FLIP.load(Ordering::Relaxed).saturating_sub(READY_FLIP.load(Ordering::Relaxed));
+                if lead <= super::tune::slot_lead() {
+                    match Slot::new(self.family, self.xfamily, self.cfamily) {
+                        Ok(s) => {
+                            self.slots.push(s);
+                            self.cur = self.slots.len() - 1;
+                        }
+                        Err(_) => self.slot_limit = self.slots.len(),
+                    }
+                }
+            }
+        }
         let slot = &self.slots[self.cur];
         if slot.seq != 0 {
             if !slot_free(slot) {
@@ -15202,7 +15231,11 @@ impl Exec {
         self.recording = false;
         // The graphics queue's batches wait for slots most (`tune slots_gfx`).
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
-        let n = (want as usize).clamp(2, MAX_SLOTS).min(self.slot_limit);
+        let mut n = (want as usize).clamp(2, MAX_SLOTS).min(self.slot_limit);
+        if super::tune::slot_lead() != 0 && self.name == "gpu-gfx" && !self.held && !self.past && !self.deferred {
+            // (Slots made for the lead stay in the rotation.)
+            n = n.max(self.slots.len().min(MAX_SLOTS));
+        }
         self.cur = (self.cur + 1) % n;
         self.ring_used = [0; 2];
         self.snap_used = 0;
@@ -21517,13 +21550,16 @@ impl Exec {
             4 => super::tune::ring_range().contains(&p.addr),
             _ => false,
         };
+        if vram && self.slots[self.cur].rings[1].is_none() && self.vram_ring_failed {
+            RING_SLOT_FALLBACK.fetch_add(1, Ordering::Relaxed);
+        }
         if vram && self.slots[self.cur].rings[1].is_none() && !self.vram_ring_failed {
             // (Within the budget: at most BAR_RING_CAP of the CPU-visible
             // heap, its room kept at BAR_RESERVE; past it this executor's
             // slots keep their system-memory rings.)
             let class = self.compute_cp as usize;
             let before = BAR_RING_BYTES[class].fetch_add(RING_VRAM_SEG, Ordering::Relaxed);
-            let room = before + RING_VRAM_SEG <= BAR_RING_CAP[class] && ctx().bar_room().is_none_or(|r| r >= RING_VRAM_SEG + BAR_RESERVE);
+            let room = before + RING_VRAM_SEG <= bar_ring_cap(class) && ctx().bar_room().is_none_or(|r| r >= RING_VRAM_SEG + BAR_RESERVE);
             match room.then(|| ctx().bar_buffer(RING_VRAM_SEG, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER)) {
                 Some(Ok((b, _m, p))) => {
                     SLOT_MEM[4].fetch_add(RING_VRAM_SEG, Ordering::Relaxed);

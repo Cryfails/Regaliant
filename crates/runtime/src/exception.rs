@@ -95,7 +95,7 @@ pub fn frame_label(addr: u64) -> String {
 
 /// The module containing `addr` and the offset into it (another module's
 /// address in a fatal report: a driver's own frames).
-fn module_offset(addr: u64) -> Option<(String, u64)> {
+pub(crate) fn module_offset(addr: u64) -> Option<(String, u64)> {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
     unsafe {
         let mut m = std::ptr::null_mut();

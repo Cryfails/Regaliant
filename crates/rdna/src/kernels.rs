@@ -655,8 +655,15 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     {
         let page64 = b.u_convert(u64t, None, page)?;
         let pofs = b.i_mul(u64t, None, page64, c4096_64)?;
+        // (Line by line, the wave together: at step s lane l copies dword l of the page's line s,
+        // its bit taken from line s's mark word (lane s's), so that a line's stores are one run of
+        // 128 bytes. Each lane copying its own line dword by dword made 32 stores 128 bytes apart
+        // at each step, none of them joined: ~600 MiB a gameplay flip went to guest memory as
+        // single dwords, 2026-11-29.)
         let lid64 = b.u_convert(u64t, None, lid)?;
-        let lofs = b.i_mul(u64t, None, lid64, c128_64)?;
+        let c4_64 = b.constant_bit64(u64t, 4);
+        let lofs = b.i_mul(u64t, None, lid64, c4_64)?;
+        let _ = c128_64;
         let sbase = b.i_add(u64t, None, mirror, pofs)?;
         let sbase = b.i_add(u64t, None, sbase, lofs)?;
         let c3_32 = c(&mut b, 3);
@@ -667,14 +674,15 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         let dbase = b.i_add(u64t, None, dbase, lofs)?;
         for j in 0..32u32 {
             let kj = c(&mut b, j);
-            let sh = b.shift_right_logical(u32t, None, mw, kj)?;
+            let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
+            let sh = b.shift_right_logical(u32t, None, wj, lid)?;
             let bit = b.bitwise_and(u32t, None, sh, c1)?;
             let set = b.i_not_equal(bool_, None, bit, c0)?;
             let (l_s, l_sd) = (b.id(), b.id());
             b.selection_merge(l_sd, SelectionControl::NONE)?;
             b.branch_conditional(set, l_s, l_sd, [])?;
             b.begin_block(Some(l_s))?;
-            let off = b.constant_bit64(u64t, 4 * j as u64);
+            let off = b.constant_bit64(u64t, 128 * j as u64);
             let sa = b.i_add(u64t, None, sbase, off)?;
             let sp = b.convert_u_to_ptr(p_dev, None, sa)?;
             let v = b.load(u32t, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;

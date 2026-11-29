@@ -19,6 +19,11 @@ struct Profile {
 
 static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 
+/// `DS_PROFILE_GUEST_DUMP=1` (the native line's diagnosis): from `profile reset` to `profile report`
+/// every sample in our code written raw to the run's profile-samples.txt (its thread kind, the CPU
+/// cycles it stands for and its host frames as module+offset, innermost first), to name offline.
+static DUMP: Mutex<Option<std::io::BufWriter<std::fs::File>>> = Mutex::new(None);
+
 /// Starts the sampler if `DS_PROFILE_GUEST=1`.
 pub fn start() {
     if std::env::var("DS_PROFILE_GUEST").ok().as_deref() != Some("1") {
@@ -44,6 +49,8 @@ fn sampler() {
     // host tid -> (handle, last cycle count)
     let mut handles: HashMap<u32, (windows_sys::Win32::Foundation::HANDLE, u64)> = HashMap::new();
     let mut guest_labels: HashMap<u64, String> = HashMap::new();
+    let inner = std::env::var("DS_PROFILE_GUEST_INNER").ok().as_deref() == Some("1");
+    let mut frame_names: HashMap<u64, String> = HashMap::new();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let threads: Vec<(u32, String)> = match crate::thread::THREADS.try_lock() {
@@ -71,6 +78,26 @@ fn sampler() {
                 continue;
             }
             let Some((host, guest)) = crate::exception::sample_frames(tid, 1) else { continue };
+            // (`DS_PROFILE_GUEST_INNER=1`, the native line's diagnosis: host samples by the innermost
+            // frame, in any module, and the innermost function of ours under it.)
+            if DUMP.lock().is_some() && host.iter().any(|&a| a >= ours_lo && a < ours_hi) {
+                let frames: Vec<String> = host
+                    .iter()
+                    .map(|&a| {
+                        frame_names.entry(a).or_insert_with(|| if a >= ours_lo && a < ours_hi { format!("dsport+{:x}", a - ours_lo) } else { crate::exception::module_offset(a).map_or(format!("{a:x}"), |(m, o)| format!("{m}+{o:x}")) }).clone()
+                    })
+                    .collect();
+                use std::io::Write as _;
+                if let Some(f) = DUMP.lock().as_mut() {
+                    let _ = writeln!(f, "{}	{used}	{}", kind_of(&name), frames.join(" "));
+                }
+            }
+            if inner && host.iter().any(|&a| a >= ours_lo && a < ours_hi) {
+                let i = crate::exception::frame_label(host[0]);
+                let o = host.iter().find(|&&a| a >= ours_lo && a < ours_hi).map(|&a| crate::exception::frame_label(a)).unwrap_or_default();
+                samples.push((kind_of(&name), if i == o { format!("host {i}") } else { format!("host {i} < {o}") }, used));
+                continue;
+            }
             let label = match host.iter().rev().find(|&&a| a >= ours_lo && a < ours_hi) {
                 // In our code: the outermost function of ours (the HLE call).
                 Some(&a) => format!("host {}", crate::exception::frame_label(a)),
@@ -95,6 +122,13 @@ fn sampler() {
 
 /// Clears the samples (`profile reset`).
 pub fn reset() {
+    if std::env::var("DS_PROFILE_GUEST_DUMP").ok().as_deref() == Some("1") {
+        if let Some(dir) = crate::run_dir() {
+            if let Ok(f) = std::fs::File::create(dir.join("profile-samples.txt")) {
+                *DUMP.lock() = Some(std::io::BufWriter::new(f));
+            }
+        }
+    }
     if let Some(p) = PROFILE.lock().as_mut() {
         p.labels.clear();
         p.kinds.clear();
@@ -106,6 +140,10 @@ pub fn reset() {
 /// CPUs' worth over the window), then the CPU time by label overall and for
 /// the busiest kinds.
 pub fn report() -> String {
+    if let Some(mut f) = DUMP.lock().take() {
+        use std::io::Write as _;
+        let _ = f.flush();
+    }
     let g = PROFILE.lock();
     let Some(p) = g.as_ref() else { return String::new() };
     let secs = p.since.elapsed().as_secs_f64().max(1e-3);
@@ -124,7 +162,7 @@ pub fn report() -> String {
     let mut v: Vec<(&String, u64)> = all.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     s.push_str("    guest profile by label (share of the title's CPU):\n");
-    for (l, c) in v.iter().take(40) {
+    for (l, c) in v.iter().take(70) {
         s.push_str(&format!("      {:5.1}%  {l}\n", *c as f64 * 100.0 / total as f64));
     }
     for (k, kc) in kinds.iter().take(3) {

@@ -1183,11 +1183,15 @@ pub fn alone() -> bool {
 
 /// Alone mode: the title's unfenced reads of GPU results (`cullread`'s cull counts and view masks)
 /// wait for the submissions that write them (`alone_wait_writes`), as main's reads wait for its
-/// executor: per queue the submissions the walk ended (`ALONE_WALKED`), each 64 KiB block's latest
-/// writer among the ranges written back (queue, its submission's number: `ALONE_WRITERS`), and the
-/// submissions whose work and write-backs are done (`ALONE_DONE`, set by the guest thread).
+/// executor: per queue the submissions the walk ended (`ALONE_WALKED`), the writers among the ranges
+/// written back (`ALONE_WRITERS`, `note_writers`), and the submissions whose work and write-backs
+/// are done (`ALONE_DONE`, set by the guest thread).
 static ALONE_WALKED: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::new(BTreeMap::new());
-static ALONE_WRITERS: parking_lot::Mutex<Option<HashMap<u64, (u32, u64)>>> = parking_lot::Mutex::new(None);
+/// Each 64 KiB block's writers not yet done: (start, end, queue, its submission's number), exact
+/// ranges. (A block's latest writer stood for every byte of it until 2026-11-29: the title's read
+/// of its readback slot, 144 bytes the CP's copies fill, waited ~120 ms each frame for the
+/// submission it had just made, which wrote elsewhere in the block, run -192238.)
+static ALONE_WRITERS: parking_lot::Mutex<Option<HashMap<u64, Vec<(u64, u64, u32, u64)>>>> = parking_lot::Mutex::new(None);
 static ALONE_DONE: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::new(BTreeMap::new());
 /// Alone mode's reads that waited, their time (us) and those that reached the limit.
 static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1215,17 +1219,53 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
             out.push((lo, hi - lo));
         }
     }
-    if !out.is_empty() {
-        let next = ALONE_WALKED.lock().get(&queue).copied().unwrap_or(0) + 1;
-        let mut g = ALONE_WRITERS.lock();
-        let m = g.get_or_insert_with(HashMap::new);
+    // (`DS_NATIVE_ALONE_WB_WATCH=<hex address>`, diagnosis: the written ranges noted over that
+    // address, with their queue and submission, the first 400.)
+    static WATCH: OnceLock<u64> = OnceLock::new();
+    let watch = *WATCH.get_or_init(|| std::env::var("DS_NATIVE_ALONE_WB_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    if watch != 0 {
+        static N: AtomicU64 = AtomicU64::new(0);
         for &(a, n) in &out {
-            for b in (a >> 16)..=((a + n - 1) >> 16) {
-                m.insert(b, (queue, next));
+            if a <= watch && watch < a + n && N.fetch_add(1, Ordering::Relaxed) < 400 {
+                let next = ALONE_WALKED.lock().get(&queue).copied().unwrap_or(0) + 1;
+                crate::info!("native exec: alone mode: a written range [{a:#x}, +{n:#x}) over the watched {watch:#x}: queue {queue:#x} submission {next}");
             }
         }
     }
+    note_writers(&out, queue);
     out
+}
+
+/// Alone mode: `ranges` written by the work of `queue`'s submission being walked, for the title's
+/// reads (`alone_wait_writes`): each block's entries of this queue the range covers replaced, those
+/// of submissions done dropped; past 256 entries a block keeps one a queue over all of it.
+fn note_writers(ranges: &[(u64, u64)], queue: u32) {
+    if ranges.is_empty() {
+        return;
+    }
+    let next = ALONE_WALKED.lock().get(&queue).copied().unwrap_or(0) + 1;
+    let done = ALONE_DONE.lock().clone();
+    let mut g = ALONE_WRITERS.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    for &(a, n) in ranges {
+        if n == 0 {
+            continue;
+        }
+        for b in (a >> 16)..=((a + n - 1) >> 16) {
+            let (lo, hi) = (a.max(b << 16), (a + n).min((b + 1) << 16));
+            let v = m.entry(b).or_default();
+            v.retain(|&(s0, e0, q, i)| !(q == queue && lo <= s0 && e0 <= hi) && done.get(&q).is_none_or(|&d| d < i));
+            v.push((lo, hi, queue, next));
+            if v.len() > 256 {
+                let mut per: BTreeMap<u32, u64> = BTreeMap::new();
+                for &(_, _, q, i) in v.iter() {
+                    let e = per.entry(q).or_insert(0);
+                    *e = (*e).max(i);
+                }
+                *v = per.into_iter().map(|(q, i)| (b << 16, (b + 1) << 16, q, i)).collect();
+            }
+        }
+    }
 }
 
 /// Exact write-backs, where the work's pipeline is known: a marked pipeline's ranges in the map's
@@ -1259,6 +1299,15 @@ pub(super) const MARKS_BASE: u64 = 0x10_0000_0000;
 
 fn exact_wb() -> bool {
     EXACT_ON.load(Ordering::Relaxed)
+}
+
+/// Alone mode's coherence model, on by default since 2026-11-29 (the gate's picture as main's, the
+/// main menu's text drawn, the opening at speed once the gather's stores were joined): exact
+/// write-backs (`DS_NATIVE_ALONE_EXACT`), guest memory imported (`DS_NATIVE_ALONE_IMPORTS`), the
+/// model from the first frame (`DS_NATIVE_ALONE_COHERENT`) and the takes at execution
+/// (`DS_NATIVE_ALONE_EXEC_TAKES`); each off with `=0` (diagnosis).
+fn alone_default(name: &str) -> bool {
+    std::env::var(name).ok().as_deref() != Some("0")
 }
 
 /// `DS_NATIVE_ALONE_NO_OWN=1` (with `DS_NATIVE_ALONE_EXACT_ALL`; diagnosis): no page becomes the
@@ -1296,7 +1345,7 @@ static COHERENT: AtomicBool = AtomicBool::new(false);
 /// guest memory as the executor runs them.
 fn exec_takes() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
-    alone() && COHERENT.load(Ordering::Relaxed) && super::imports::on() && *ENV.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXEC_TAKES").ok().as_deref() == Some("1"))
+    alone() && COHERENT.load(Ordering::Relaxed) && super::imports::on() && *ENV.get_or_init(|| alone_default("DS_NATIVE_ALONE_EXEC_TAKES"))
 }
 
 /// `exec_takes`: records' load words in pages GPU work wrote since the last drain come from the
@@ -1308,6 +1357,14 @@ fn exec_takes() -> bool {
 fn mirror_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MIRROR_LOADS").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_ALONE_LOADS_WATCH=<hex program hash>` (diagnosis, `exec_takes`): that program's first
+/// dispatch each flip, its records' load words logged as the record holds them (read from guest
+/// memory now) and, for those copied from the mirror, the mirror's and guest memory's words.
+fn loads_watch() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_ALONE_LOADS_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0))
 }
 
 /// `DS_NATIVE_ALONE_TAKE_CHECK=<n>` (diagnosis, `exec_takes`): every n-th take, the pages of its
@@ -1455,9 +1512,11 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
                 continue;
             }
             for b in (a >> 16)..=((a + n - 1) >> 16) {
-                if let Some(&(q, i)) = m.get(&b) {
-                    let e = need.entry(q).or_insert(0);
-                    *e = (*e).max(i);
+                for &(s0, e0, q, i) in m.get(&b).map_or(&[][..], |v| &v[..]) {
+                    if s0 < a + n && a < e0 {
+                        let e = need.entry(q).or_insert(0);
+                        *e = (*e).max(i);
+                    }
                 }
             }
         }
@@ -1531,6 +1590,11 @@ enum GuestDone {
     WriteBacks(usize, Vec<(u64, u64, u64)>, std::sync::Arc<AtomicU64>, u64),
     /// A queue's submission (its number) done, its write-backs made (`alone_wait_writes`).
     SubEnd(u32, u64),
+    /// Guest ranges GPU work wrote since the last gather, its dwords now in guest memory: main's
+    /// write tracking told (`track::cpu_range`), so that its texture cache uploads the textures
+    /// there again. The gather's stores into imported memory leave no write-watch mark: a face the
+    /// title makes on the GPU at the load stayed garbage blocks, 2026-11-29.
+    Written(Vec<(u64, u64)>),
     /// Exact write-backs: the gather's ring and heads (their mapped addresses) and the gather's
     /// number: the records up to its head written to guest memory, then marked consumed.
     Gather(usize, usize, u64),
@@ -1585,6 +1649,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Lod(buf, _) => format!("texture LOD statistics {buf:#x}"),
                             GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
                             GuestDone::SubEnd(q, n) => format!("submission {n} of queue {q:#x} done"),
+                            GuestDone::Written(v) => format!("{} written ranges told to main", v.len()),
                             GuestDone::Gather(..) => "the gathered dwords".to_string(),
                         }).collect();
                         crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
@@ -1608,6 +1673,11 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 let mut d = ALONE_DONE.lock();
                                 let e = d.entry(q).or_insert(0);
                                 *e = (*e).max(n);
+                            }
+                            GuestDone::Written(v) => {
+                                for (b, n) in v {
+                                    crate::gpu::track::cpu_range(b, n, None);
+                                }
                             }
                             GuestDone::WriteBacks(base, list, rel, v) => {
                                 if base != 0 {
@@ -4979,6 +5049,9 @@ impl Front {
     fn cp_write(&mut self, addr: u64, data: Vec<u32>) {
         let (first, n) = (data.first().copied(), data.len() as u64);
         mark_touch(addr, addr + 4 * data.len() as u64);
+        if alone() {
+            note_writers(&[(addr, 4 * data.len() as u64)], self.queue);
+        }
         self.ops.push(Op::Write { addr, data });
         self.stats.writes += 1;
         self.fast_clears(addr, addr + 4 * n, first, 0);
@@ -5115,6 +5188,9 @@ impl Front {
                         self.take(dst, bytes, true, 0, &mut ups);
                         self.upload(ups);
                         mark_touch(dst, dst + bytes);
+                        if alone() {
+                            note_writers(&[(dst, bytes)], self.queue);
+                        }
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
                         if alone() && bytes <= 64 {
                             alone_dma_log("fill", dst, bytes, src);
@@ -5130,6 +5206,9 @@ impl Front {
                         self.upload(ups);
                         mark_touch(src, src + bytes);
                         mark_touch(dst, dst + bytes);
+                        if alone() {
+                            note_writers(&[(dst, bytes)], self.queue);
+                        }
                         self.ops.push(Op::Copy { src, dst, bytes });
                         // (Alone mode: the copy's destination written back from the executor's
                         // results at the next effect, `Run::guest`: the engine's readback helper
@@ -5676,6 +5755,8 @@ struct XStats {
     /// `DS_NATIVE_ALONE_TAKE_CHECK`: takes checked, pages compared, pages that differed, and of
     /// those: marked by the write watch at the take, marked after it, marked by neither.
     take_checks: u64,
+    /// `DS_NATIVE_ALONE_LOADS_WATCH`: the flip last logged.
+    loads_watch_flip: u64,
     /// `exec_takes`: records' load words copied from the mirror (GPU-written pages).
     mirror_words: u64,
     check_pages: u64,
@@ -6496,6 +6577,10 @@ impl Run {
                     let loads = std::mem::take(&mut d.loads);
                     let (gpu, cpu) = self.mirror_split(d.w, &d.src, loads);
                     self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu);
+                    if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
+                        self.stats.loads_watch_flip = self.flips;
+                        self.loads_watch_log(&d.rec, &gpu, &cpu);
+                    }
                     d.own_loads.extend(gpu);
                 }
             }
@@ -6896,8 +6981,16 @@ impl Run {
         // (Exact write-backs: the dwords the work since the last gather stored, gathered after it
         // and written to guest memory first, NATIVE-DESIGN.md 7k.)
         let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
+        let mut written: Vec<(u64, u64)> = Vec::new();
         if gathered {
-            self.dirty_gather = Pages::default();
+            let d = std::mem::take(&mut self.dirty_gather);
+            // (`DS_NATIVE_ALONE_TELL_MAIN=1`, diagnosis: told to main's write tracking. On by default it
+            // made the gameplay picture far worse, a green face, blue stone, the screen white then
+            // blue, run -202618: main's cache reloaded images whose truth is the executor's.)
+            static TELL: OnceLock<bool> = OnceLock::new();
+            if *TELL.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TELL_MAIN").ok().as_deref() == Some("1")) {
+                written = d.0.into_iter().map(|(a, b)| (a << 12, (b - a) << 12)).collect();
+            }
         }
         let gather_k = if gathered { Some(self.ex.wb_gather(MARKS_BASE)?) } else { None };
         if acts.is_empty() && wbs.is_empty() && !gathered {
@@ -6907,6 +7000,9 @@ impl Run {
         let (dev, sem, v) = self.ex.timeline_info();
         if let (Some(k), Some(g)) = (gather_k, self.ex.wbg.as_ref()) {
             acts.insert(0, GuestDone::Gather(g.ring.ptr as usize, g.heads.ptr as usize, k));
+            if !written.is_empty() {
+                acts.insert(1, GuestDone::Written(written));
+            }
         }
         if !wbs.is_empty() {
             self.ex.wb_assign(v);
@@ -7089,6 +7185,24 @@ impl Run {
             self.take_check_now(&check);
         }
         Ok(())
+    }
+
+    /// `DS_NATIVE_ALONE_LOADS_WATCH`: one dispatch's load words, the record's (from guest memory) and
+    /// the mirror's for those the GPU copies (read back: waits for the work so far).
+    fn loads_watch_log(&mut self, rec: &[u32], gpu: &[(u32, u64, u32)], cpu: &[(u32, u64, u32)]) {
+        let hexf = |v: &[u32]| v.iter().map(|w| format!("{w:08x}({:.4})", f32::from_bits(*w))).collect::<Vec<_>>().join(" ");
+        let mut parts = Vec::new();
+        for &(at, a, n) in cpu {
+            let r: Vec<u32> = (0..n as usize).filter_map(|k| rec.get(at as usize + k).copied()).collect();
+            parts.push(format!("guest {a:#x}+{n}: {}", hexf(&r)));
+        }
+        for &(_, a, n) in gpu {
+            let mut b = vec![0u8; 4 * n as usize];
+            let m: Vec<u32> = if self.ex.read(a, &mut b).is_ok() { b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() } else { Vec::new() };
+            let g: Vec<u32> = if readable(a, 4 * n as u64) { (0..n as u64).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }).collect() } else { Vec::new() };
+            parts.push(format!("mirror {a:#x}+{n}: {} | guest now: {}", hexf(&m), hexf(&g)));
+        }
+        crate::info!("native exec: loads watch at executor flip {}: {}", self.flips, parts.join("; "));
     }
 
     /// `exec_takes`: a record's load words split into those copied from the mirror on the GPU (in
@@ -7562,7 +7676,7 @@ impl Run {
                     EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                 }
-                if continuous() && (self.flips % 600 == 0 || self.last_rep.as_ref().is_some_and(|r| r.at.elapsed() >= Duration::from_secs(10))) {
+                if continuous() && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
                 }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
@@ -9074,12 +9188,12 @@ fn run(rx: Receiver<Msg>) {
     // (Alone mode's exact write-backs: the written-bit map, then the modules mark their stores.)
     // (Opt-in while the gathers are made coarser: one at every effect held the boot to ~1 flip in
     // 1.4 s, run -150849, NATIVE-FINDINGS.md.)
-    if alone() && std::env::var("DS_NATIVE_ALONE_EXACT").ok().as_deref() == Some("1") {
+    if alone() && alone_default("DS_NATIVE_ALONE_EXACT") {
         // (Every page wanted, `DS_NATIVE_ALONE_EXACT_ALL`: a ring four times as large, ~277 MiB;
         // 16,384 records dropped 260,622 pages in the title's first 254 gathers, run -171219.)
         // (`=later`: the large ring for `native coherent`.)
         // (With imports the gather stores most pages straight into guest memory: the ring as usual.)
-        let all = matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) && std::env::var("DS_NATIVE_ALONE_IMPORTS").ok().as_deref() != Some("1");
+        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !alone_default("DS_NATIVE_ALONE_IMPORTS");
         match ex.enable_marks(if all { 4 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS }) {
             Ok(()) => {
                 ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
@@ -9102,7 +9216,7 @@ fn run(rx: Receiver<Msg>) {
     let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: HashMap::new(), take_epoch: 1, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
-    if exact_wb() && std::env::var("DS_NATIVE_ALONE_IMPORTS").ok().as_deref() == Some("1") && r.ex.gpu.ext_host.is_some() {
+    if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {
         if let Some(g) = r.ex.wbg.as_ref() {
             r.imports = Some(super::imports::Imports::new(g.table.ptr, MARKS_BASE, rdna::kernels::MARK_SPAN_BYTES));
             crate::info!("native exec: alone mode: guest memory imported on demand (alignment {:#x})", r.ex.gpu.import_align);
@@ -9110,7 +9224,7 @@ fn run(rx: Receiver<Msg>) {
     }
     // (`DS_NATIVE_ALONE_COHERENT=1`: the whole coherence model from the start, as `native
     // coherent` switches it on mid-run.)
-    if exact_wb() && std::env::var("DS_NATIVE_ALONE_COHERENT").ok().as_deref() == Some("1") {
+    if exact_wb() && alone_default("DS_NATIVE_ALONE_COHERENT") {
         request_coherent();
     }
     let mut check: Option<Box<CheckReq>> = None;

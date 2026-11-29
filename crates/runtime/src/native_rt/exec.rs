@@ -1229,6 +1229,9 @@ static WALK_OWN_NS: AtomicU64 = AtomicU64::new(0);
 /// Of the pages hashed: those of small spans (hashed whole) and those the write watch marked.
 static WALK_HASH_SMALL: AtomicU64 = AtomicU64::new(0);
 static WALK_HASH_MARKED: AtomicU64 = AtomicU64::new(0);
+/// The flip log's marked pages hashed by their owning allocator (id: pages), and how many of them
+/// were the executor's own once (`OWN_RETURNED`'s pages, `Rule::returned`).
+static WALK_MARKED_OWNERS: parking_lot::Mutex<Option<HashMap<u8, u64>>> = parking_lot::Mutex::new(None);
 
 /// `DS_NATIVE_EXEC_WATCH_WRITE=<hex address>` (diagnosis).
 fn watch_write() -> Option<u64> {
@@ -1506,13 +1509,25 @@ fn hash_pages(pages: &[u64]) -> Vec<u64> {
 /// The hash `page_hash` gives a page of these bytes (never 0: that marks an
 /// unreadable page).
 fn bytes_hash(b: &[u8]) -> u64 {
+    // (Four independent chains: the multiplies' latency bounded two chains at ~8 GB/s, and the
+    // walk hashed ~700 MB a gameplay flip, ~86 ms of its ~400, run -053024. A whole page is a
+    // multiple of 32 bytes; a tail is folded in by the two-chain loop.)
     let w: &[u64] = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u64, b.len() / 8) };
     let (mut x, mut y) = (0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4Fu64);
-    for c in w.chunks_exact(2) {
+    let (mut u, mut v) = (0x1656_67B1_9E37_79F9u64, 0x27D4_EB2F_1656_67C5u64);
+    let quads = w.chunks_exact(4);
+    let rest = quads.remainder();
+    for c in quads {
+        x = (x ^ c[0]).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+        y = (y ^ c[1]).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
+        u = (u ^ c[2]).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(27);
+        v = (v ^ c[3]).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(33);
+    }
+    for c in rest.chunks_exact(2) {
         x = (x ^ c[0]).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
         y = (y ^ c[1]).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
     }
-    (x ^ y.rotate_left(17)).max(1)
+    (x ^ y.rotate_left(17) ^ u.rotate_left(41) ^ v.rotate_left(53)).max(1)
 }
 
 fn compare(func: u32, v: u64, r: u64) -> bool {
@@ -3015,6 +3030,9 @@ impl Front {
                             if written {
                                 self.stats.ww_written += 1;
                                 WALK_HASH_MARKED.fetch_add(1, Ordering::Relaxed);
+                                if FLIPLOG_ON.load(Ordering::Relaxed) {
+                                    *WALK_MARKED_OWNERS.lock().get_or_insert_with(HashMap::new).entry(crate::engine::owner(p << 12)).or_insert(0) += 1;
+                                }
                             }
                         } else {
                             self.stats.unreadable += 1;
@@ -4317,6 +4335,13 @@ impl Front {
                 let pp = self.stats.fliplog_parts;
                 let dp = |i: usize| parts[i].saturating_sub(pp[i]);
                 crate::info!("native flip-log: title flip {} the rule's parts: write-watch looks {:.1} ms ({} of them), pages hashed {:.1} ms ({} pages: {} of small spans, {} marked written, the rest never hashed), own pages {:.1} ms", self.flips, dp(0) as f64 / 1e6, dp(1), dp(2) as f64 / 1e6, dp(3), dp(5), dp(6), dp(4) as f64 / 1e6);
+                if let Some(m) = WALK_MARKED_OWNERS.lock().take() {
+                    let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
+                    let mut v: Vec<(u8, u64)> = m.into_iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(&a.1));
+                    let top: Vec<String> = v.iter().take(6).map(|(o, n)| format!("{} {n}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")))).collect();
+                    crate::info!("native flip-log: title flip {} marked pages hashed by allocator: {}", self.flips, top.join(", "));
+                }
                 self.stats.fliplog_parts = parts;
                 self.stats.fliplog_prev = now;
                 self.stats.fliplog_at = Some(Instant::now());

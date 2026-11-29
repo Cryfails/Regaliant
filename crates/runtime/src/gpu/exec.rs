@@ -10286,6 +10286,7 @@ fn completion_thread() {
         DONE_CV.notify_all();
         after_completion();
         check_races(b.seq);
+        super::drawtrace::completed(b.seq);
         super::forward::completed(b.seq);
     }
 }
@@ -14054,6 +14055,9 @@ pub struct Exec {
     draw_run: Option<draw::DrawRun>,
     /// Race checks of the batch being recorded (`tune race_checks`).
     race_pending: Vec<RaceCheck>,
+    /// The draw being recorded (`tune draw_trace`) and the batch's draws with a volatile input.
+    dt: Option<Box<super::drawtrace::Draw>>,
+    dt_pending: Vec<super::drawtrace::Draw>,
     race_id: u64,
     race_name: std::sync::Arc<str>,
     /// Forwarded copies recorded into the batch being recorded (`gpu::forward`).
@@ -15295,6 +15299,8 @@ struct Closed {
     /// `Exec::watch_tags` of the batch.
     watch_tags: Vec<String>,
     races: Vec<RaceCheck>,
+    /// `Exec::dt_pending` of the batch.
+    dt: Vec<super::drawtrace::Draw>,
     /// Checks of the buffer updates recorded in it (`forward::add_check`).
     forward_ids: Vec<u64>,
     /// Its barrier segments' marks (`seg_stamps`).
@@ -15824,6 +15830,8 @@ impl Exec {
                 last_draw_where: (None, None),
                 draw_run: None,
                 race_pending: Vec::new(),
+                dt: None,
+                dt_pending: Vec::new(),
                 race_id: RACE_IDS.fetch_add(1, Ordering::Relaxed),
                 race_name: name.into(),
                 forward_ids: Vec::new(),
@@ -16546,7 +16554,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -16673,6 +16681,9 @@ impl Exec {
             let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
             RACE_CHECKS.lock().extend(self.race_pending.drain(..).map(|c| RaceCheck { seq, cpw_submit, ..c }));
         }
+        if !self.dt_pending.is_empty() {
+            super::drawtrace::submitted(seq, std::mem::take(&mut self.dt_pending));
+        }
         if !self.forward_ids.is_empty() {
             super::forward::submitted(&std::mem::take(&mut self.forward_ids), seq);
         }
@@ -16755,6 +16766,8 @@ impl Exec {
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
+        self.dt_pending.clear();
+        self.dt = None;
         if super::tune::race_checks() {
             self.clear_open_writes(None);
         }
@@ -17093,6 +17106,10 @@ impl Exec {
     /// Ends the batch's copy prologue, if it was begun: the copies complete
     /// before the batch's work (which begins with a full barrier).
     fn end_pre(&mut self) -> Option<vk::CommandBuffer> {
+        // (`tune draw_trace` 2: the GPU's copies of the draws' inputs are made at its end.)
+        if !self.dt_pending.is_empty() && super::drawtrace::wants_prologue(&self.dt_pending) {
+            self.open_pre();
+        }
         if !std::mem::take(&mut self.pre_open) {
             self.pre_copies.clear();
             self.pre_after.clear();
@@ -17106,6 +17123,9 @@ impl Exec {
         if !self.pre_after.is_empty() {
             global_barrier(pre);
             record_copies(pre, &mut self.pre_after);
+        }
+        if !self.dt_pending.is_empty() {
+            super::drawtrace::record(pre, &mut self.dt_pending);
         }
         unsafe {
             if mark {
@@ -23290,6 +23310,9 @@ impl Exec {
                 let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
                 RACE_CHECKS.lock().extend(b.races.into_iter().map(|c| RaceCheck { seq, cpw_submit, ..c }));
             }
+            if !b.dt.is_empty() {
+                super::drawtrace::submitted(seq, b.dt);
+            }
             super::precache::submitted(&b.shared, seq);
             super::resident::submitted(&b.res_pages, seq);
             INFLIGHT.note_ranges(seq, &b.writes);
@@ -23953,6 +23976,23 @@ impl Exec {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
+                        // (`tune draw_trace`: the draw being recorded notes this input if it is volatile.)
+                        if self.dt.is_some() && read_only && !self.compute_cp && matches!(p.stage, rdna::translate::Stage::Vertex | rdna::translate::Stage::Fragment) {
+                            let (stride, limit) = match res_i {
+                                Resolved::Buffer(v) => (v.stride, v.index_limit()),
+                                _ => (0, u32::MAX),
+                            };
+                            let len = super::drawtrace::span_len(self.dt.as_ref().unwrap(), formatted, stride, size);
+                            let r = [(base, len)];
+                            let (gw, cw) = (INFLIGHT.latest(&r).unwrap_or(0), CP_WRITES.latest(&r).unwrap_or(0));
+                            let own = gw != 0 && self.slots.iter().any(|x| x.seq == gw);
+                            let place = format!("{placement:?}");
+                            let src = (info.buffer != fx.dummy).then_some((info.buffer, info.offset + bias));
+                            let b = super::drawtrace::Bind { stage: (p.stage == rdna::translate::Stage::Fragment) as u8, prog: p.code_hash, base, size, formatted, stride, limit, place: &place, src, refused: (spike || cs) && tiny.is_none(), gpu_writer: gw, cp_writer: cw, own_writer: own, xq_dep: self.xq_dep, submit_after: self.submit_after };
+                            if let Some(d) = self.dt.as_mut() {
+                                super::drawtrace::note_binding(d, &b);
+                            }
+                        }
                         if super::smalltrack::on() {
                             let k = PLACEMENTS.iter().position(|&x| x == placement).unwrap_or(7);
                             super::smalltrack::bound(base, size, found.tr.plan.resources[i].written, k, &self.name, p.addr, matches!(*res_i, Resolved::Global(_, None)));

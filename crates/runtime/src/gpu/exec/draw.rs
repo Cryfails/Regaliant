@@ -1938,7 +1938,22 @@ impl Exec {
         });
         // (`tune cmd_sample`: whether this draw's steps are timed; its kind as `draw_inner`'s.)
         let sample = super::LapSample::begin(self.batch_shaders.is_empty(), if self.deferred { 2 } else if cp.in_parallel_run() { 1 } else { 0 });
+        // (`tune draw_trace`: this draw's volatile inputs are noted while it is recorded.)
+        if crate::gpu::tune::draw_trace() != 0 {
+            let first = args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32);
+            let verts = if args.index.is_none() {
+                Some((first.max(0) as u64, args.count as u64))
+            } else {
+                args.index.and_then(|(addr, size)| max_index(addr, size, args.count)).map(|m| (first.max(0) as u64, m + 1))
+            };
+            self.dt = Some(Box::new(super::super::drawtrace::Draw::new(self.race_name.clone(), args.count, args.instances, first, args.first_instance, args.index.is_some(), verts)));
+        }
         let r = self.draw_inner(cp, &args);
+        if let Some(d) = self.dt.take() {
+            if matches!(r, Ok(true)) {
+                super::super::drawtrace::finish(d, self.batch_shaders.len().saturating_sub(1) as u32, &mut self.dt_pending);
+            }
+        }
         drop(sample);
         set_snap_verts(None);
         self.ui_sub = None;
@@ -3965,12 +3980,28 @@ impl Exec {
                     super::super::census::note(addr, a.count as u64 * size as u64, super::super::census::INDEX);
                 }
             }
-            let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).or_else(|| {
+            // (`ix_how` for `tune draw_trace`: 1 a home, 2 a batch-start copy, 3 a snapshot, 0 in place.)
+            let mut ix_how = 0u8;
+            let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).inspect(|_| ix_how = 1).or_else(|| {
                 a.index.and_then(|(addr, size)| {
                     let bytes = a.count as u64 * size as u64;
-                    self.pre_copy(addr, bytes).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index()))
+                    self.pre_copy(addr, bytes).inspect(|_| ix_how = 2).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index()).inspect(|_| ix_how = 3))
                 })
             });
+            if let Some(d) = self.dt.as_mut() {
+                d.vs = vs.code_hash;
+                d.ps = ps.as_ref().map_or(0, |p| p.code_hash);
+                d.depth_only = !colors.iter().any(|c| c.is_some());
+            }
+            if let (Some(d), Some((addr, size))) = (self.dt.as_mut(), a.index) {
+                let bytes = a.count as u64 * size as u64;
+                let r = [(addr, bytes)];
+                let (gw, cw) = (super::INFLIGHT.latest(&r).unwrap_or(0), super::CP_WRITES.latest(&r).unwrap_or(0));
+                let own = gw != 0 && self.slots.iter().any(|x| x.seq == gw);
+                let src = snap.map(|(b, o, bias)| (b, o + bias)).or_else(|| super::span(addr, bytes).map(|(b, start, _)| (b, addr - start)));
+                let mx = max_index(addr, size, a.count);
+                super::super::drawtrace::note_index(d, addr, size, ix_how, src, gw, cw, own, self.xq_dep, self.submit_after, mx);
+            }
             // A batched pair's draw opens a run (`DrawRun`): one multi-draw
             // whose count, arguments and table the CPU appends to.
             let run_index = if batched {

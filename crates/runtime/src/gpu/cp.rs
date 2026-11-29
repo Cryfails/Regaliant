@@ -1125,6 +1125,21 @@ fn addr64(lo: u32, hi: u32) -> u64 {
     lo as u64 | ((hi as u64 & 0xFFFF_FFFF) << 32)
 }
 
+/// The native line's alone mode (`native_rt::exec::alone`): its executor's command processor
+/// effects in guest memory, made as this command processor makes them (`wr32`, `cpu_timestamp`).
+pub fn native_guest_write(a: u64, data: &[u32]) {
+    if !valid(a, 4 * data.len() as u64) {
+        return;
+    }
+    for (k, &v) in data.iter().enumerate() {
+        unsafe { wr32(a + 4 * k as u64, v) };
+    }
+}
+
+pub fn native_timestamp(a: u64) {
+    cpu_timestamp(a)
+}
+
 /// Guest addresses the command processor may touch.
 pub(crate) fn valid(a: u64, len: u64) -> bool {
     a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)

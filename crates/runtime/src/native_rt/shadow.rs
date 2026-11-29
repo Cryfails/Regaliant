@@ -538,6 +538,12 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 // the title sets a pass's viewport depth range inside a push, and without the pop
                 // the scene's material pass kept it and its EQUAL depth test failed everywhere.)
                 Some(Command::ClearState) => clear_context(&mut regs),
+                // (Alone mode: GetLodStats, the title's texture streaming feedback.)
+                Some(Command::Private { op: 10, args }) if super::exec::alone() => {
+                    if let Some(f) = st.exec.as_mut() {
+                        f.lod_stats(&args);
+                    }
+                }
                 Some(Command::Private { op: 12, args }) => {
                     let stack = st.ctx_stacks.entry(queue).or_default();
                     match args.first().copied() {
@@ -559,8 +565,10 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                     let buffer = args.get(1).and_then(|&i| crate::hle::libs::videoout::display_buffer(i as i32)).map(|(b, _)| b.addr);
                     // (Its tag, for the comparison of the pictures by flip: `compare`.)
                     let tag = super::compare::walked_flip(addr + 4 * p.at as u64);
+                    // (Handle, display buffer index and argument, for alone mode's flips.)
+                    let fa = (args.len() >= 5).then(|| (args[0] as i32, args[1] as i32, (args[3] as u64 | (args[4] as u64) << 32) as i64));
                     if let Some(f) = st.exec.as_mut() {
-                        f.flip(buffer, tag);
+                        f.flip(buffer, tag, fa);
                     }
                     flip(st)
                 }

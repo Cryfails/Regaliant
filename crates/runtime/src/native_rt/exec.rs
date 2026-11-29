@@ -955,6 +955,10 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
     let mut g = SNAPS.lock();
     for (k, s) in g.iter_mut().filter(|(_, s)| !s.done && !s.taking) {
         pending = true;
+        // (Alone mode: a submission's start snapshot is the executor's, at its mark.)
+        if alone() && !s.label {
+            continue;
+        }
         // (A submission's start: not before main's command processor has begun it. Waits' labels
         // gated so too made the title and the menu glitch for two flips at a time, eight pairs
         // off by up to 61/255 where none had been, run -183439: their moment stays the label's.)
@@ -1151,7 +1155,123 @@ const LAG_WAIT_MAX: Duration = Duration::from_secs(1);
 const FRAMES_IN_FLIGHT: usize = 2;
 
 /// The executor's ops by kind, for its time by kind (`Run::report_time`).
-const OP_KINDS: [&str; 15] = ["uploads", "dispatches", "CP writes", "waits", "fills", "fast clears", "image fills", "snapshot marks", "copies", "flips", "views", "barriers", "draws", "ends", "mirror releases"];
+const OP_KINDS: [&str; 16] = ["uploads", "dispatches", "CP writes", "waits", "fills", "fast clears", "image fills", "snapshot marks", "copies", "flips", "views", "barriers", "draws", "ends", "mirror releases", "guest effects"];
+
+/// `DS_NATIVE_ALONE=1`: alone mode (NATIVE-DESIGN.md 7j). The executor is the GPU: `gpu::submit`
+/// gives main's queues nothing, the executor draws from the first frame with no syncs or checks,
+/// and makes the command processor's effects in guest memory (labels, timestamps, interrupts,
+/// flips) once its GPU has passed the work before them (`Run::guest`).
+pub fn alone() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE").ok().as_deref() == Some("1"))
+}
+
+/// Alone mode: a command processor effect for guest memory and the title (`Op::Guest`).
+pub(super) struct GuestOp {
+    addr: u64,
+    /// A label's dwords (none: no write).
+    data: Vec<u32>,
+    /// The GPU clock written at `addr`.
+    timestamp: bool,
+    /// `agcdriver::raise_eop` with this context.
+    interrupt: Option<u32>,
+    /// A flip: handle, display buffer index, argument and the walk's tag.
+    flip: Option<(i32, i32, i64, u64)>,
+    /// A small DMA copy's source and size: guest memory's bytes copied to `addr` (labels one queue
+    /// sets for another, DMA_DATA).
+    copy: Option<(u64, u64)>,
+    /// GetLodStats (the title's texture streaming feedback): its buffer, size and flags.
+    lod: Option<(u64, u64, u32)>,
+}
+
+/// What the guest thread does once the GPU has passed a value (`Run::guest`).
+enum GuestDone {
+    Write(u64, Vec<u32>),
+    Clock(u64),
+    Eop(u32),
+    Commit(u64),
+    Copy(u64, u64, u64),
+    Lod(u64, bool),
+}
+
+/// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
+/// first 30 of each logged), and the last time the scheduler's blocked queues were logged.
+static GUEST_SENT: AtomicU64 = AtomicU64::new(0);
+/// Labels read back from the mirror for a wait (alone mode).
+static MIRROR_LABELS: AtomicU64 = AtomicU64::new(0);
+static GUEST_MADE: AtomicU64 = AtomicU64::new(0);
+static ALONE_BLOCK_LOG: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+
+/// Alone mode's diagnosis: the first 40 small DMA fills and copies the walk sends for guest memory.
+fn alone_dma_log(what: &str, dst: u64, bytes: u64, src: u64) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!("native exec: alone mode: a DMA {what} of {dst:#x}+{bytes:#x} (source or value {src:#x}) for guest memory");
+    }
+}
+
+static GUEST_TX: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<GuestDone>)>>> = OnceLock::new();
+
+/// Alone mode's guest thread: each batch of effects made in order once the executor's timeline
+/// semaphore reaches its value.
+fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<GuestDone>) {
+    let tx = GUEST_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<GuestDone>)>();
+        std::thread::Builder::new()
+            .name("native-guest".into())
+            .spawn(move || {
+                while let Ok((v, acts)) = rx.recv() {
+                    let (sems, vals) = ([sem], [v]);
+                    loop {
+                        match unsafe { dev.wait_semaphores(&ash::vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 100_000_000) } {
+                            Ok(()) => break,
+                            Err(ash::vk::Result::TIMEOUT) if !crate::gpu::shutting_down() => continue,
+                            Err(e) => {
+                                crate::warn!("native exec: alone mode's guest thread: waiting for the GPU failed ({e:?})");
+                                break;
+                            }
+                        }
+                    }
+                    let n = GUEST_MADE.fetch_add(1, Ordering::Relaxed);
+                    if n < 30 {
+                        let what: Vec<String> = acts.iter().map(|a| match a {
+                            GuestDone::Write(addr, d) => format!("write {addr:#x} {d:x?}"),
+                            GuestDone::Clock(addr) => format!("timestamp {addr:#x}"),
+                            GuestDone::Eop(c) => format!("interrupt {c:#x}"),
+                            GuestDone::Commit(t) => format!("flip commit {t}"),
+                            GuestDone::Copy(src, dst, n) => format!("copy {src:#x} to {dst:#x}+{n:#x}"),
+                            GuestDone::Lod(buf, _) => format!("texture LOD statistics {buf:#x}"),
+                        }).collect();
+                        crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
+                    }
+                    for a in acts {
+                        match a {
+                            GuestDone::Write(addr, data) => crate::gpu::cp::native_guest_write(addr, &data),
+                            GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
+                            GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
+                            GuestDone::Commit(t) => crate::hle::libs::videoout::commit_flip(t),
+                            // (Main's stand-in for the hardware counters: every bank reported as
+                            // sampled, so the title streams its textures' finer mips.)
+                            GuestDone::Lod(buf, reset) => {
+                                if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
+                                    unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
+                                }
+                            }
+                            GuestDone::Copy(src, dst, n) => {
+                                if crate::gpu::cp::guest_readable(src, n) {
+                                    let words: Vec<u32> = (0..n / 4).map(|k| unsafe { std::ptr::read_volatile((src + 4 * k) as *const u32) }).collect();
+                                    crate::gpu::cp::native_guest_write(dst, &words);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("native guest thread");
+        parking_lot::Mutex::new(tx)
+    });
+    let _ = tx.lock().send((v, acts));
+}
 
 fn op_kind(o: &Op) -> usize {
     match o {
@@ -1170,6 +1290,7 @@ fn op_kind(o: &Op) -> usize {
         Op::Draw(_) => 12,
         Op::End => 13,
         Op::MirrorRelease(_) => 14,
+        Op::Guest(_) => 15,
     }
 }
 
@@ -1188,7 +1309,7 @@ struct TimeRep {
     flush_ns: u64,
     upload_bytes: u64,
     snap_bytes: u64,
-    kinds: [Duration; 15],
+    kinds: [Duration; 16],
     snap_apply: Duration,
     snap_wait: Duration,
     snaps_missed: u64,
@@ -1962,6 +2083,9 @@ enum Op {
     /// no longer counts on (`Front::begin`): unbound here, in the walk's order, so that work
     /// walked before still finds them and work after uploads them again.
     MirrorRelease(Vec<u64>),
+    /// Alone mode (`alone`): what the command processor's effect makes in guest memory and for
+    /// the title once the work before it is done.
+    Guest(Box<GuestOp>),
     Copy { src: u64, dst: u64, bytes: u64 },
     /// The title's flip, with the flipped display buffer's address.
     /// The flipped display buffer, and the flip's tag (`compare`).
@@ -3497,7 +3621,7 @@ impl Front {
     fn active(&self) -> bool {
         // (Every frame from the first sync on: walked from the boot, the executor built a backlog
         // of ~2.1 M ops that the first sync dropped. Not while it sits out frames for memory.)
-        self.exact || (continuous() && self.flips >= check_from() && !self.paused)
+        self.exact || (continuous() && (alone() || self.flips >= check_from()) && !self.paused)
     }
 
     pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {
@@ -4389,6 +4513,24 @@ impl Front {
                     3 | 4 => self.stats.timestamps += 1,
                     _ => {}
                 }
+                // (Alone mode: the label, timestamp and interrupt for guest memory and the title.)
+                if alone() {
+                    let int_sel = (w(1) >> 24) & 7;
+                    static RM_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if RM_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                        crate::info!("native exec: alone mode: RELEASE_MEM at walk flip {} queue {:#x}: int_sel {int_sel}, data_sel {data_sel}, address {a:#x}, data {data:#x}, context {:#x}", self.flips, self.queue, w(6));
+                    }
+                    let interrupt = (int_sel != 0 && int_sel != 3).then_some(w(6));
+                    let data_v = match data_sel {
+                        1 => vec![data as u32],
+                        2 => vec![data as u32, (data >> 32) as u32],
+                        _ => Vec::new(),
+                    };
+                    let ts = matches!(data_sel, 3 | 4);
+                    if !data_v.is_empty() || ts || interrupt.is_some() {
+                        self.ops.push(Op::Guest(Box::new(GuestOp { addr: a, data: data_v, timestamp: ts, interrupt, flip: None, copy: None, lod: None })));
+                    }
+                }
             }
             op::WRITE_DATA => {
                 let c = w(0);
@@ -4396,7 +4538,11 @@ impl Front {
                 let no_incr = (c >> 16) & 1 != 0;
                 if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
                     let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
+                    let guest = alone().then(|| vals.clone());
                     self.cp_write(a64(w(1), w(2)), vals);
+                    if let Some(data) = guest {
+                        self.ops.push(Op::Guest(Box::new(GuestOp { addr: a64(w(1), w(2)), data, timestamp: false, interrupt: None, flip: None, copy: None, lod: None })));
+                    }
                 } else {
                     *self.stats.other.entry(opc).or_insert(0) += 1;
                 }
@@ -4460,6 +4606,10 @@ impl Front {
                         self.upload(ups);
                         mark_touch(dst, dst + bytes);
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
+                        if alone() && bytes <= 64 {
+                            alone_dma_log("fill", dst, bytes, src);
+                            self.ops.push(Op::Guest(Box::new(GuestOp { addr: dst, data: vec![src as u32; (bytes / 4) as usize], timestamp: false, interrupt: None, flip: None, copy: None, lod: None })));
+                        }
                         self.stats.fills += 1;
                         self.fast_clears(dst, dst + bytes, Some(src as u32), 0);
                         self.image_fills(dst, bytes, Some(src as u32), 0);
@@ -4471,6 +4621,10 @@ impl Front {
                         mark_touch(src, src + bytes);
                         mark_touch(dst, dst + bytes);
                         self.ops.push(Op::Copy { src, dst, bytes });
+                        if alone() && bytes <= 64 {
+                            alone_dma_log("copy", dst, bytes, src);
+                            self.ops.push(Op::Guest(Box::new(GuestOp { addr: dst, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: Some((src, bytes)), lod: None })));
+                        }
                         self.stats.copies += 1;
                         self.fast_clears(dst, dst + bytes, None, 1);
                         self.image_fills(dst, bytes, None, 1);
@@ -4483,11 +4637,54 @@ impl Front {
                 let ev = if opc == op::EVENT_WRITE { w(0) & 0x3F } else { 0x100 };
                 *self.stats.events.entry(ev).or_insert(0) += 1;
             }
-            _ => *self.stats.other.entry(opc).or_insert(0) += 1,
+            // (Alone mode: COPY_DATA into memory, as main's command processor makes it: a value
+            // from guest memory, an immediate or the GPU clock, once the work before it is done.)
+            op::COPY_DATA if alone() => {
+                let c = w(0);
+                let (src, dst, wide) = (c & 0xF, (c >> 8) & 0xF, (c >> 16) & 1 != 0);
+                let (src_v, dst_a) = (a64(w(1), w(2)), a64(w(3), w(4)));
+                let n = if wide { 8 } else { 4 };
+                static CD_LOGGED: AtomicU64 = AtomicU64::new(0);
+                if CD_LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::info!("native exec: alone mode: COPY_DATA at walk flip {}: source {src} {src_v:#x}, destination {dst} {dst_a:#x}, {n} bytes", self.flips);
+                }
+                if matches!(dst, 1 | 2 | 5) {
+                    let g = match src {
+                        1 | 2 => Some(GuestOp { addr: dst_a, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: Some((src_v, n)), lod: None }),
+                        5 => Some(GuestOp { addr: dst_a, data: if wide { vec![src_v as u32, (src_v >> 32) as u32] } else { vec![src_v as u32] }, timestamp: false, interrupt: None, flip: None, copy: None, lod: None }),
+                        9 => Some(GuestOp { addr: dst_a, data: Vec::new(), timestamp: true, interrupt: None, flip: None, copy: None, lod: None }),
+                        _ => None,
+                    };
+                    if let Some(g) = g {
+                        self.ops.push(Op::Guest(Box::new(g)));
+                    }
+                } else {
+                    *self.stats.other.entry(opc).or_insert(0) += 1;
+                }
+            }
+            _ => {
+                if alone() {
+                    static OTHER_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if OTHER_LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::info!("native exec: alone mode: an effect left out at walk flip {}: opcode {opc:#x}, {} payload words", self.flips, p.len());
+                    }
+                }
+                *self.stats.other.entry(opc).or_insert(0) += 1
+            }
         }
     }
 
-    pub fn flip(&mut self, buffer: Option<u64>, tag: u64) {
+    /// Alone mode: the title's GetLodStats (private packet 10: buffer, size, flags), made once the
+    /// work before it is done (`GuestDone::Lod`).
+    pub fn lod_stats(&mut self, args: &[u32]) {
+        if !alone() || args.len() < 4 {
+            return;
+        }
+        let buf = args[0] as u64 | (args[1] as u64) << 32;
+        self.ops.push(Op::Guest(Box::new(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: Some((buf, args[2] as u64, args[3])) })));
+    }
+
+    pub fn flip(&mut self, buffer: Option<u64>, tag: u64, args: Option<(i32, i32, i64)>) {
         if trace_target().0 != 0 {
             let mut g = TRACE_TARGET_SUM.lock();
             if !g.is_empty() {
@@ -4615,6 +4812,11 @@ impl Front {
                 }
             }
             self.ops.push(Op::Flip(buffer, tag));
+            if alone() {
+                if let Some((h, i, arg)) = args {
+                    self.ops.push(Op::Guest(Box::new(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: Some((h, i, arg, tag)), copy: None, lod: None })));
+                }
+            }
             self.flips_sent += 1;
         }
         if self.exact && hold_frame() && !continuous() {
@@ -4685,7 +4887,7 @@ impl Front {
             self.resync_now = true;
         }
         let first = continuous() && (self.checks == 0 || (self.checks == if hold_checks() { 2 } else { 1 } && self.flips >= check_from() + 30));
-        if self.pending.is_none() && self.flips >= check_from() && (first || self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
+        if !alone() && self.pending.is_none() && self.flips >= check_from() && (first || self.flips % check_every() == 0 || std::mem::take(&mut self.resync_now)) {
             self.check_due = Some(false);
         } else if std::mem::take(&mut self.compare_next) {
             self.check_due = Some(true);
@@ -4997,7 +5199,7 @@ struct XStats {
     waits_cpu: u64,
     /// The thread's time by kind of op (`OP_KINDS`), and the snapshots' applying before ops
     /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
-    t_kinds: [Duration; 15],
+    t_kinds: [Duration; 16],
     t_snap_apply: Duration,
     /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
     /// and checks skipped (no probe slot).
@@ -5205,6 +5407,12 @@ impl Run {
     fn passes(&self, q: u32, o: &Op) -> bool {
         let Op::Wait { addr, wide, func, reference, mask, epoch, walk } = *o else { return true };
         let ok = |v: u64| compare(func, v & mask, reference & mask);
+        // (Alone mode: guest memory is the truth: the title's writes, the executor's effects once
+        // its GPU passed them, the labels its shaders wrote read back from its mirror; and the
+        // executor's own labels written since last read.)
+        if alone() {
+            return (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)) || guest_value(addr, wide).is_some_and(ok);
+        }
         // (Every frame drawn: a label the executor's own work wrote since the sync holds its own
         // state, and the wait passes as the console's CP passes it, on that value alone. Held
         // behind the writes to its label queued earlier in the walk, across frames each queue's
@@ -5305,7 +5513,56 @@ impl Run {
                 }
                 self.note_blocked(q);
             }
-            let Some(q) = chosen else { return any };
+            let Some(q) = chosen else {
+                // (Alone mode: a label the queues wait for may need the work submitted so far.)
+                if alone() {
+                    let _ = self.ex.flush();
+                    // (A label a shader of the executor's work wrote stays in its mirror: read back
+                    // once the GPU is idle and written to guest memory, where main's write-backs
+                    // would have put it.)
+                    let waits: Vec<(u64, bool, u32, u64, u64)> = fronts
+                        .iter()
+                        .filter_map(|&(_, q)| match self.queues.get(&q).and_then(|v| v.front()) {
+                            Some(&Op::Wait { addr, wide, func, reference, mask, .. }) => Some((addr, wide, func, reference, mask)),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut fixed = false;
+                    for (addr, wide, func, reference, mask) in waits {
+                        let n = if wide { 8 } else { 4 };
+                        let mut b = [0u8; 8];
+                        if self.ex.read(addr, &mut b[..n]).is_ok() {
+                            let v = u64::from_le_bytes(b);
+                            if compare(func, v & mask, reference & mask) {
+                                let words: Vec<u32> = (0..n / 4).map(|k| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]])).collect();
+                                crate::gpu::cp::native_guest_write(addr, &words);
+                                if guest_value(addr, wide).is_some_and(|g| compare(func, g & mask, reference & mask)) {
+                                    MIRROR_LABELS.fetch_add(1, Ordering::Relaxed);
+                                    fixed = true;
+                                }
+                            }
+                        }
+                    }
+                    if fixed {
+                        continue;
+                    }
+                    let mut last = ALONE_BLOCK_LOG.lock();
+                    if !fronts.is_empty() && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                        *last = Some(Instant::now());
+                        let what: Vec<String> = fronts
+                            .iter()
+                            .filter_map(|&(_, q)| {
+                                self.queues.get(&q).and_then(|v| v.front()).map(|o| match o {
+                                    Op::Wait { addr, wide, func, reference, mask, .. } => format!("queue {q:#x}: a wait at {addr:#x} (func {func}, reference {reference:#x}, mask {mask:#x}; guest now {:x?}, the executor's {:x?})", guest_value(*addr, *wide), self.wait_value(*addr, *wide)),
+                                    _ => format!("queue {q:#x}: op kind {}", OP_KINDS[op_kind(o)]),
+                                })
+                            })
+                            .collect();
+                        crate::info!("native exec: alone mode: no queue can go on at flip {} ({} labels read back from the mirror so far): {}", self.flips, MIRROR_LABELS.load(Ordering::Relaxed), what.join("; "));
+                    }
+                }
+                return any;
+            };
             let limit = fronts.iter().filter(|&&(_, x)| x != q).map(|&(s, _)| s).min().unwrap_or(u64::MAX);
             self.run_front(q);
             any = true;
@@ -5349,7 +5606,7 @@ impl Run {
         // (Every frame drawn: none before the fourth hold, the warm-up sync's check. The first
         // sync finds no executor images to fill, those it makes before the warm-up sync start
         // blank: until then the window shows the translated renderer's picture.)
-        if continuous() && self.holds < if hold_checks() { 4 } else { 2 } {
+        if continuous() && !alone() && self.holds < if hold_checks() { 4 } else { 2 } {
             return;
         }
         if self.share_form == 0 {
@@ -5471,7 +5728,7 @@ impl Run {
                         // (Not begun by the watcher: its label met now or late, or the limit
                         // reached, the executor copies it: what guest memory holds now.)
                         if !sn.taking {
-                            let met = snap_met_now(sn);
+                            let met = snap_met_now(sn) || (alone() && !sn.label);
                             if met || t0.elapsed() > SNAP_WAIT {
                                 sn.taking = true;
                                 met_at = Some(t0.elapsed());
@@ -5848,6 +6105,57 @@ impl Run {
         any
     }
 
+    /// Alone mode: a command processor effect (`GuestOp`). A flip's slot is reserved now (the open
+    /// work submitted first while the flip queue is full: it paces the title, as main's command
+    /// processor does); the writes, timestamps, interrupts and the flip's commit are made by the
+    /// guest thread once the GPU has passed the work submitted so far.
+    fn guest(&mut self, g: GuestOp) -> Result<(), String> {
+        let mut acts = Vec::new();
+        if let Some((handle, index, arg, tag)) = g.flip {
+            use crate::hle::libs::videoout;
+            let mut r = videoout::reserve_flip(handle, index, arg, tag);
+            if r == Err(videoout::ERR_FLIP_QUEUE_FULL) {
+                self.ex.flush()?;
+                while r == Err(videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
+                    std::thread::sleep(Duration::from_micros(500));
+                    r = videoout::reserve_flip(handle, index, arg, tag);
+                }
+            }
+            match r {
+                Ok(t) => acts.push(GuestDone::Commit(t)),
+                Err(e) => crate::warn!("native exec: alone mode: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})"),
+            }
+            crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+        if !g.data.is_empty() {
+            acts.push(GuestDone::Write(g.addr, g.data));
+        }
+        if g.timestamp {
+            acts.push(GuestDone::Clock(g.addr));
+        }
+        if let Some(c) = g.interrupt {
+            acts.push(GuestDone::Eop(c));
+        }
+        if let Some((src, n)) = g.copy {
+            acts.push(GuestDone::Copy(src, g.addr, n));
+        }
+        if let Some((buf, size, flags)) = g.lod {
+            if buf != 0 && size >= crate::gpu::lodstats::BUFFER_BYTES {
+                acts.push(GuestDone::Lod(buf, (flags >> 19) & 1 != 0));
+            }
+        }
+        if acts.is_empty() {
+            return Ok(());
+        }
+        self.ex.flush()?;
+        let (dev, sem, v) = self.ex.timeline_info();
+        if GUEST_SENT.fetch_add(1, Ordering::Relaxed) < 30 {
+            crate::info!("native exec: alone mode: {} guest effects after timeline value {v} (flip {})", acts.len(), self.flips);
+        }
+        guest_send(dev, sem, v, acts);
+        Ok(())
+    }
+
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
         let t0 = Instant::now();
@@ -6147,6 +6455,7 @@ impl Run {
                 Ok(())
             }
             Op::End => self.ex.flush(),
+            Op::Guest(g) => self.guest(*g),
         };
         self.stats.t_kinds[ok] += tk.elapsed();
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)

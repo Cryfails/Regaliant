@@ -3251,6 +3251,12 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     if crate::native_rt::shadow::on() {
         crate::native_rt::shadow::submit(queue_id, &buffers);
     }
+    // (The native line's alone mode, `DS_NATIVE_ALONE=1`: its executor is the GPU and makes the
+    // command processor's effects; main's queues get nothing.)
+    if crate::native_rt::exec::alone() {
+        SUBMITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     kco::trigger();
     // A frame replay holds the title at the start and end of the frame it
     // records.

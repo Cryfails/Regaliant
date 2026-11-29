@@ -448,6 +448,13 @@ impl Exec {
         self.cb_in(false)
     }
 
+    /// The timeline semaphore the submitted work signals, the value the last submission signals,
+    /// and the device: for a thread that acts once the GPU has passed a value (the native line's
+    /// alone mode writes the command processor's effects to guest memory so).
+    pub fn timeline_info(&self) -> (ash::Device, vk::Semaphore, u64) {
+        (self.gpu.device.clone(), self.timeline, self.value)
+    }
+
     /// Ends the rendering instance left open (`open_pass`).
     fn end_pass(&mut self, cb: vk::CommandBuffer) {
         if self.open_pass.take().is_some() {

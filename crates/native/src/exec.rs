@@ -74,6 +74,9 @@ const WB_BYTES: u64 = 32 << 20;
 /// two (~69 MB of host memory).
 pub const WB_RING_RECORDS: u32 = 16384;
 
+/// The ring's records as made (`enable_marks`; a power of two): the guest thread's apply reads it.
+pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WB_RING_RECORDS);
+
 /// Exact write-backs: the gather's pipeline and its ring (host-visible: the header's head,
 /// consumed, dropped and list count, then the records).
 pub struct WbGather {
@@ -631,7 +634,9 @@ impl Exec {
 
     /// Exact write-backs: the written-bit map made (~1 GiB of video memory) and zeroed before any
     /// work that marks it.
-    pub fn enable_marks(&mut self) -> Result<(), String> {
+    pub fn enable_marks(&mut self, records: u32) -> Result<(), String> {
+        let records = records.max(1024).next_power_of_two();
+        WB_RING_N.store(records, std::sync::atomic::Ordering::Relaxed);
         if self.wmarks.is_some() {
             return Ok(());
         }
@@ -645,7 +650,7 @@ impl Exec {
         unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         // The gather: its ring, layout, set and pipeline.
-        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + WB_RING_RECORDS as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
         let ring = self.gpu.buffer(ring_bytes, true)?;
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
         let wanted_bytes = rdna::kernels::MARK_SPAN_BYTES / 4096 / 8;
@@ -669,7 +674,7 @@ impl Exec {
         let (Some(g), Some(m)) = (self.wbg.as_ref(), self.wmarks.as_ref()) else { return Err("no gather".into()) };
         let (pipeline, layout, set, marks, ring, heads, k) = (g.pipeline, g.layout, g.set, m.buffer, g.ring.buffer, g.heads.buffer, g.n);
         let at = self.mirror.address + (window - self.mirror.base);
-        let pc = [WB_RING_RECORDS - 1, at as u32, (at >> 32) as u32, 0];
+        let pc = [WB_RING_N.load(std::sync::atomic::Ordering::Relaxed) - 1, at as u32, (at >> 32) as u32, 0];
         let pcb: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
         let list = rdna::kernels::MARK_LIST_AT as u64 * 4;
         self.need_full();

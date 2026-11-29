@@ -811,6 +811,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_sync_ups();
                         Ok(())
                     }
+                    // (`native coherent`: alone mode's full coherence model from now on, diagnosis.)
+                    (Some("coherent"), _) => {
+                        native_rt::exec::request_coherent();
+                        Ok(())
+                    }
                     // (`native watchfrom`: the traces and the NaN watch from the next flip.)
                     (Some("watchfrom"), _) => {
                         native_rt::exec::request_watch_from();
@@ -824,7 +829,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         None => Err("usage: native tracetarget <hex base>".into()),
                     },
-                    _ => Err("usage: native sync [flips] | native drift | native fliplog | native dumpframe | native syncups | native watchfrom | native tracetarget <hex base>".into()),
+                    _ => Err("usage: native sync [flips] | native drift | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base>".into()),
                 }
             }
             "stick" => {

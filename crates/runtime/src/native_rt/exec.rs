@@ -1266,15 +1266,32 @@ fn exact_wb() -> bool {
 /// are read after the GPU's effects, so they carry the executor's stores back unchanged.
 fn no_own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_NO_OWN").ok().as_deref() == Some("1")) && exact_all()
+    (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_NO_OWN").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_all()
 }
+
+/// `native coherent` (control; diagnosis, alone mode with exact write-backs): from now on every
+/// page of the window is written back, written pages stay the CPU's (`no_own`) and the uploads
+/// are read after the GPU's effects (`native syncups`): main's front end 2's model, slow, to be
+/// switched on as a load begins (from the title it held the boot to ~0.3 flips a second).
+pub fn request_coherent() {
+    COHERENT.store(true, Ordering::Relaxed);
+    SYNC_UPS.store(true, Ordering::Relaxed);
+    let w = WANTED.load(Ordering::Relaxed);
+    if w != 0 && exact_wb() {
+        let bytes = (rdna::kernels::MARK_SPAN_BYTES / 4096 / 8) as usize;
+        unsafe { std::ptr::write_bytes(w as *mut u8, 0xFF, bytes) };
+    }
+    crate::info!("native exec: alone mode: `native coherent`: every page written back, written pages the CPU's, uploads after the GPU's effects");
+}
+
+static COHERENT: AtomicBool = AtomicBool::new(false);
 
 /// `DS_NATIVE_ALONE_EXACT_ALL=1` (with exact write-backs; diagnosis): every page of the map's
 /// window wanted, so every GPU store there reaches guest memory, not only ranges of 64 KiB or
 /// less: GPU results the CPU reads from larger buffers (alone mode's write-backs left them stale).
 fn exact_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) && exact_wb()
+    (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_wb()
 }
 
 /// Exact write-backs: a translation's store marks, in front end 2's form: a store tests its page's
@@ -1304,7 +1321,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64) {
     let hdr = ptr as *mut u32;
     let head = unsafe { std::ptr::read_volatile((heads as *const u32).add((k % ::native::exec::WB_HEADS) as usize)) };
     let consumed = unsafe { std::ptr::read_volatile(hdr.add(1)) };
-    let n = ::native::exec::WB_RING_RECORDS;
+    let n = ::native::exec::WB_RING_N.load(Ordering::Relaxed);
     // (A head behind the consumed or a lap past it: none written back, logged.)
     if head.wrapping_sub(consumed) > n {
         static BAD: AtomicU64 = AtomicU64::new(0);
@@ -8494,7 +8511,11 @@ fn run(rx: Receiver<Msg>) {
     // (Opt-in while the gathers are made coarser: one at every effect held the boot to ~1 flip in
     // 1.4 s, run -150849, NATIVE-FINDINGS.md.)
     if alone() && std::env::var("DS_NATIVE_ALONE_EXACT").ok().as_deref() == Some("1") {
-        match ex.enable_marks() {
+        // (Every page wanted, `DS_NATIVE_ALONE_EXACT_ALL`: a ring four times as large, ~277 MiB;
+        // 16,384 records dropped 260,622 pages in the title's first 254 gathers, run -171219.)
+        // (`=later`: the large ring for `native coherent`.)
+        let all = matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later"));
+        match ex.enable_marks(if all { 4 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS }) {
             Ok(()) => {
                 ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
                 if let Some(g) = ex.wbg.as_ref() {

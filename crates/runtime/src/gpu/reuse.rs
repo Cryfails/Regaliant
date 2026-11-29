@@ -41,11 +41,34 @@ const REGS: usize = 5;
 const HIT: usize = 6;
 /// Preparation timing per stage: [ns, preparations].
 const PREP: usize = KINDS * STAGES * N;
-const TOTAL: usize = PREP + STAGES * 2;
+/// Census v2 (`DS_REUSE_CENSUS=2`): per (kind, stage) and age bucket (flips since the entry's flip:
+/// 1, 2, 3, 4, 5-8, 9+): [entries found, register matches, hits].
+const BUCKETS: usize = 6;
+const AGE: usize = PREP + STAGES * 2;
+/// Shard clears per kind (a clear shows up as "no entry").
+const CLEARS: usize = AGE + KINDS * STAGES * BUCKETS * 3;
+const TOTAL: usize = CLEARS + KINDS;
 
+fn mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_REUSE_CENSUS").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// `DS_REUSE_CENSUS` is 1 or 2.
 pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_REUSE_CENSUS").ok().as_deref() == Some("1"))
+    mode() != 0
+}
+
+fn bucket(age: u64) -> usize {
+    match age {
+        0..=4 => age.max(1) as usize - 1,
+        5..=8 => 4,
+        _ => 5,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -149,9 +172,22 @@ pub fn note(p: &Prepared, kind: usize, packet: u64, flip: u64) {
         let m = g.get_or_insert_with(HashMap::new);
         if m.len() > SHARD_CAP {
             m.clear();
+            add(CLEARS + kind, 1);
         }
         m.insert((packet, st as u8), Entry { flip, regs, bytes })
     };
+    if mode() == 2 {
+        if let Some(e) = prev.filter(|e| e.flip < flip) {
+            let a = AGE + ((kind * STAGES + st) * BUCKETS + bucket(flip - e.flip)) * 3;
+            add(a, 1);
+            if e.regs == regs {
+                add(a + 1, 1);
+                if e.bytes == bytes {
+                    add(a + 2, 1);
+                }
+            }
+        }
+    }
     add(b + FIRST, 1);
     match prev {
         None => add(b + NONE, 1),
@@ -230,9 +266,44 @@ pub fn line(flips: u64) -> String {
     if parts.is_empty() {
         return String::new();
     }
-    format!(
+    let mut out = format!(
         "    reuse census (`DS_REUSE_CENSUS`, the last flip's prepared stage by packet; summed over threads, about {:.1} us a flip saved in all; at most {WORDS_PER_RANGE} words a read range hashed): {}\n",
         saved_total / 1e3 / fl,
         parts.join("; ")
-    )
+    );
+    if mode() == 2 {
+        // (Census v2: the entry's age at a lookup, the modal age being the ring period.)
+        const NAMES: [&str; BUCKETS] = ["1", "2", "3", "4", "5-8", "9+"];
+        let mean = |s: usize| {
+            let pn = g(PREP + 2 * s + 1);
+            if pn == 0 { 0.0 } else { g(PREP + 2 * s) as f64 / pn as f64 }
+        };
+        let mut v2 = Vec::new();
+        for (k, kn) in ["gfx main", "gfx par worker", "acb queue", "acb worker"].iter().enumerate() {
+            let stages: u64 = (0..STAGES).map(|s| g((k * STAGES + s) * N + FIRST)).sum();
+            if stages == 0 {
+                continue;
+            }
+            let at = |s: usize, bk: usize, c: usize| g(AGE + ((k * STAGES + s) * BUCKETS + bk) * 3 + c);
+            let found: Vec<u64> = (0..BUCKETS).map(|bk| (0..STAGES).map(|s| at(s, bk, 0)).sum()).collect();
+            let p = (0..BUCKETS).max_by_key(|&bk| found[bk]).unwrap_or(0);
+            let regs: u64 = (0..STAGES).map(|s| at(s, p, 1)).sum();
+            let hits: u64 = (0..STAGES).map(|s| at(s, p, 2)).sum();
+            let saved: f64 = (0..STAGES).map(|s| at(s, p, 2) as f64 * mean(s)).sum();
+            let hist = (0..BUCKETS).map(|bk| format!("{} {:.1}%", NAMES[bk], 100.0 * found[bk] as f64 / stages as f64)).collect::<Vec<_>>().join(", ");
+            v2.push(format!(
+                "{kn}: modal age {} flips, entries there {:.1}% of stages, registers matched {:.1}% of those, hits {:.1}% of stages, saving about {:.1} us a flip; ages [{hist}]; shard clears {}",
+                NAMES[p],
+                100.0 * found[p] as f64 / stages as f64,
+                100.0 * regs as f64 / found[p].max(1) as f64,
+                100.0 * hits as f64 / stages as f64,
+                saved / 1e3 / fl,
+                g(CLEARS + k)
+            ));
+        }
+        if !v2.is_empty() {
+            out += &format!("    reuse census v2 (`DS_REUSE_CENSUS=2`, the same packet's entry by age): {}\n", v2.join("; "));
+        }
+    }
+    out
 }

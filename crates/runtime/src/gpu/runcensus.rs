@@ -43,7 +43,14 @@ const RUNS: usize = 20;
 const RUN_CHUNKS: usize = 21;
 const CRIT_NS: usize = 22;
 const CRIT_RUNS: usize = 23;
-const N: usize = 24;
+const COMMIT_BEFORE: usize = 24;
+const COMMIT_PUSH: usize = 25;
+const COMMIT_AFTER: usize = 26;
+const COMMIT_BATCHES: usize = 27;
+const MAIN_RUNS: usize = 28;
+const MAIN_LATE: usize = 29;
+const MAIN_LATE_NS: usize = 30;
+const N: usize = 31;
 /// Counters a chunk adds to (the rest are added by the run's end or the duplicate check).
 const LOCAL_N: usize = CHUNKS + 1;
 
@@ -217,6 +224,29 @@ pub fn run_end(chunks: usize, crit_ns: Option<u64>) {
     }
 }
 
+/// One batch of a worker chunk committed (`Exec::submit_closed_list`): ns before `push_batch`
+/// (slot reset, fe2 generations, the `cpu_wait` check, actions), in it, and after it.
+pub fn note_commit_split(before: u64, push: u64, after: u64) {
+    G[COMMIT_BEFORE].fetch_add(before, Ordering::Relaxed);
+    G[COMMIT_PUSH].fetch_add(push, Ordering::Relaxed);
+    G[COMMIT_AFTER].fetch_add(after, Ordering::Relaxed);
+    G[COMMIT_BATCHES].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A run ended with main's own part over (`main_end`, ns since the run began, 0: unknown) and the
+/// latest worker recording end `rec_end` (0: none): main was late when its part ended after
+/// every chunk's recording.
+pub fn note_main_part(main_end: u64, rec_end: u64) {
+    if main_end == 0 || rec_end == 0 {
+        return;
+    }
+    G[MAIN_RUNS].fetch_add(1, Ordering::Relaxed);
+    if main_end > rec_end {
+        G[MAIN_LATE].fetch_add(1, Ordering::Relaxed);
+        G[MAIN_LATE_NS].fetch_add(main_end - rec_end, Ordering::Relaxed);
+    }
+}
+
 /// `profile reset`.
 pub fn reset() {
     for c in &G {
@@ -278,6 +308,19 @@ pub fn line() -> String {
         pct(g(DUP_FULL), g(FULL_ALL)),
         g(TAKES_ALL),
         g(DUP_TAKES)
+    );
+    let b = g(COMMIT_BATCHES).max(1) as f64;
+    out += &format!(
+        "    run census, main's part and the commit: main's own part ended after every worker chunk's recording in {} of {} runs ({:.0}%), by {:.1} us on average; a worker commit of {} batches: {:.1} us before `push_batch`, {:.1} us in it, {:.1} us after it
+",
+        g(MAIN_LATE),
+        g(MAIN_RUNS),
+        pct(g(MAIN_LATE), g(MAIN_RUNS)),
+        g(MAIN_LATE_NS) as f64 / 1e3 / g(MAIN_LATE).max(1) as f64,
+        g(COMMIT_BATCHES),
+        g(COMMIT_BEFORE) as f64 / 1e3 / b,
+        g(COMMIT_PUSH) as f64 / 1e3 / b,
+        g(COMMIT_AFTER) as f64 / 1e3 / b
     );
     out
 }

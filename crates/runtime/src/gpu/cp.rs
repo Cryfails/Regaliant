@@ -4055,6 +4055,9 @@ impl Cp {
             }
             (pr.run.clone(), i, if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len())
         };
+        if i == 0 && super::runcensus::on() {
+            run.census_main_end();
+        }
         self.submit_gpu("par");
         run.grant(i);
         let tw = super::timeline::wait_start();

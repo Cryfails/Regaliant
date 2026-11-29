@@ -15818,6 +15818,61 @@ impl Exec {
         Some((mbuf, base - MIRROR_BASE, hi - base))
     }
 
+    /// The run answer table's lookup (`fe2::run_ans_lookup`): the answer as a full placement of this
+    /// part would return it, with what the full path does once per batch, or `None` (a miss).
+    #[allow(clippy::too_many_arguments)]
+    fn run_ans_hit(&mut self, run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, with_ep: bool, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        use super::fe2::ra_count;
+        use super::resident::{MIRROR_BASE, PAGE};
+        let end = base.checked_add(size)?;
+        if size == 0 {
+            return None;
+        }
+        let lo = base & !(PAGE - 1);
+        let top = end.next_multiple_of(PAGE);
+        let gens = super::fe2::run_ans_gens(lo, top)?;
+        let t = super::runcensus::on().then(std::time::Instant::now);
+        ra_count(0, 1);
+        let len = match super::fe2::run_ans_lookup(run, base, size, want, ep, map_gen, gens, with_ep) {
+            Ok(len) => len,
+            Err(r) => {
+                ra_count(2 + r as usize, 1);
+                return None;
+            }
+        };
+        let hi = base + len;
+        let (mbuf, _) = super::resident::mirror_buffer()?;
+        if !super::resident::backed_now(lo, hi - lo) {
+            ra_count(4, 1);
+            return None;
+        }
+        let result = (mbuf, base - MIRROR_BASE, len);
+        ra_count(1, 1);
+        ra_count(if (hi - lo) / PAGE <= PAGE_MEMO_RANGE { 10 } else { 11 }, 1);
+        ra_count(if !self.recording || self.batch_shaders.is_empty() { 12 } else { 13 }, 1);
+        if page_memo_check_on() {
+            // (Diagnosis: the full placement as well, compared.)
+            let full = self.fe2_place_timed(base, size, written);
+            ra_count(18, 1);
+            if super::fe2::last_fine() == 2 {
+                ra_count(20, 1);
+            }
+            if full != Some(result) && super::fe2::RUN_ANS_C[19].fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::info!("gpu[{}]: run answer check: {base:#x}+{size:#x} answered {result:x?}, placed {full:x?}", self.name);
+            }
+        }
+        let fb = super::fe2::fallback_over(lo, hi);
+        if fb != 0 {
+            self.cpu_wait = self.cpu_wait.max(fb);
+        }
+        self.fe2_memo_answer(base, size, written, want);
+        if let Some(t) = t.filter(|_| !page_memo_check_on()) {
+            ra_count(14, t.elapsed().as_nanos() as u64);
+            ra_count(15, 1);
+        }
+        Some(result)
+    }
+
     #[inline]
     fn fe2_memo_answer(&mut self, base: u64, size: u64, written: bool, want: u32) {
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
@@ -16029,8 +16084,33 @@ impl Exec {
                     return Some(result);
                 }
             }
+            // The run's "nothing to do" answers (`tune run_answers`): a read-only range another part
+            // or an earlier command of this parallel run placed with nothing to upload.
+            let ra = super::tune::run_answers();
+            if ra != 0 && !written && !self.held && watch_range().is_none() {
+                let run = self.fe2_share().0;
+                if run != 0 {
+                    if let Some(result) = self.run_ans_hit(run, base, size, want, ep, map_gen, ra == 1, written) {
+                        let k = self.place_memo_slot(set, found);
+                        self.place_memo[k] = PlaceMemo { base, size, batch: self.batch_count, ep, want, written, map_gen, result, gens };
+                        if pm {
+                            use super::resident::PAGE;
+                            let stamp = self.pm_gen_for(ep, want, map_gen);
+                            self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
+                        }
+                        return Some(result);
+                    }
+                }
+            }
             place_memo_count(2);
+            let ra_t = (ra != 0 && super::runcensus::on()).then(std::time::Instant::now);
             let r = self.fe2_place_timed(base, size, written);
+            if let Some(t) = ra_t {
+                if super::fe2::last_fine() != 2 {
+                    super::fe2::ra_count(16, t.elapsed().as_nanos() as u64);
+                    super::fe2::ra_count(17, 1);
+                }
+            }
             if let Some(result) = r {
                 // (Under the batch it was made in: a placement begins one when
                 // none is being recorded.)
@@ -16120,6 +16200,10 @@ impl Exec {
         let lp = laps();
         let rd = || if lp { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let m0 = rd();
+        // (The run answer table's mappings, read before the range's end below is: an answer keyed
+        // by a newer MAP_GEN than its end was found under would serve the old end. `tune run_answers`.)
+        let ra = super::tune::run_answers();
+        let ra_map = if ra != 0 { crate::mem::MAP_GEN.load(Ordering::Acquire) } else { 0 };
         let (mbuf, _) = super::resident::mirror_buffer()?;
         let end = base.checked_add(size)?;
         if size == 0 || !super::fe2::in_span(base, size) {
@@ -16214,8 +16298,28 @@ impl Exec {
         if super::takealloc::on() {
             super::takealloc::place(lo, hi, super::FRAMES.load(Ordering::Relaxed), super::fe2::caller_class());
         }
+        // (The run answer table's key, read before the check: `tune run_answers`, `fe2::run_ans_gens`.)
+        let ra_run = if ra != 0 && !self.held && !self.past_grow { self.fe2_share().0 } else { 0 };
+        let ra_gens = if ra_run != 0 && !written { super::fe2::run_ans_gens(lo, end.next_multiple_of(PAGE)) } else { None };
+        let ra_own = std::cell::Cell::new(false);
         let m1 = rd();
-        let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
+        let r = super::fe2::ensure(
+            lo,
+            hi,
+            want,
+            ep,
+            written,
+            &|p| {
+                let h = (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1));
+                if h {
+                    ra_own.set(true);
+                }
+                h
+            },
+            mine_any,
+            &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up),
+            &fe2_armable,
+        );
         // Past a label wait the CPU may write the pages it rewrites every
         // frame again before the label (FINDINGS.md 2026-10-29): a small
         // binding's such pages are uploaded as they are when the stretch
@@ -16272,6 +16376,26 @@ impl Exec {
                     self.past_up.insert(p);
                 }
                 p += PAGE;
+            }
+        }
+        if ra_run != 0 {
+            // (The run's answer: nothing uploaded, no page answered by this batch's own uploads or
+            // another part's claim, read-only, not past a label wait, not held.)
+            let refused = if written {
+                Some(8)
+            } else if r.is_err() || up.len() != first {
+                Some(6)
+            } else if ra_own.get() {
+                Some(7)
+            } else if ra_gens.is_none() {
+                Some(9)
+            } else {
+                None
+            };
+            match (refused, ra_gens) {
+                (None, Some(g)) => super::fe2::run_ans_store(ra_run, base, size, want, ep, ra_map, g, hi - base),
+                (Some(k), _) => super::fe2::ra_count(k, 1),
+                _ => {}
             }
         }
         self.fe2_mine = mine;
@@ -20388,6 +20512,7 @@ impl Exec {
                 self.slots[b.slot].seq = 0;
                 continue;
             }
+            let rc0 = super::runcensus::active().then(std::time::Instant::now);
             let (cmd, fence, queries, bq) = (self.slots[b.slot].cmd, self.slots[b.slot].fence, self.slots[b.slot].queries, self.slots[b.slot].bq);
             let name = self.name.clone();
             let (pre, copy_wait) = (b.pre, b.copy_wait);
@@ -20443,6 +20568,7 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
+            let rc1 = rc0.map(|t| (t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
@@ -20450,6 +20576,7 @@ impl Exec {
                 // (Deferred recording: `submit_specs` plays the lists.)
                 Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
             });
+            let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
             }
@@ -20504,6 +20631,9 @@ impl Exec {
             self.clean_evict(b.writes.iter());
             self.last_seq = seq;
             last = Some(seq);
+            if let Some((b4, pu, t)) = rc2 {
+                super::runcensus::note_commit_split(b4, pu, t.elapsed().as_nanos() as u64);
+            }
         }
         // (A worker's: its next chunks find none of these open.)
         if self.par_worker && !self.held {

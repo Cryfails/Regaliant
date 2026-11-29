@@ -215,6 +215,8 @@ pub struct Run {
     by_main: Box<[AtomicBool]>,
     /// The latest recording end of its chunks (ns since `born`; `DS_RUN_CENSUS`).
     cen_end: AtomicU64,
+    /// When main's own part of the run ended (ns since `born`; 0: not noted; `DS_RUN_CENSUS`).
+    main_end: AtomicU64,
 }
 
 /// Run ids (`Run::id`; 0: none).
@@ -260,6 +262,7 @@ impl Run {
             turn_at: (0..m).map(|_| AtomicU64::new(0)).collect(),
             by_main: (0..m).map(|_| AtomicBool::new(false)).collect(),
             cen_end: AtomicU64::new(0),
+            main_end: AtomicU64::new(0),
         }
     }
 
@@ -269,6 +272,13 @@ impl Run {
         let end = self.cen_end.load(Ordering::Relaxed);
         let now = self.born.elapsed().as_nanos() as u64;
         super::runcensus::run_end(self.chunks.len(), (end != 0).then(|| now.saturating_sub(end)));
+        super::runcensus::note_main_part(self.main_end.load(Ordering::Relaxed), end);
+    }
+
+    /// Main's own part of the run ended (its first collect; `DS_RUN_CENSUS`).
+    pub fn census_main_end(&self) {
+        let now = self.born.elapsed().as_nanos() as u64;
+        let _ = self.main_end.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Waits for chunk `i` of a held run to be recorded (`Run::held`): it and how long the

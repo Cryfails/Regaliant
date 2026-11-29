@@ -1036,6 +1036,134 @@ thread_local! {
     static RUN_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The per-run "nothing to do" answer table (`tune run_answers`, `DS_RUN_ANSWERS`): the result of a
+/// read-only full placement that found nothing to upload, by a part of a parallel run, for the run's
+/// other parts and later commands (`Exec::fe2_place_memo` asks, `Exec::fe2_place_inner` fills).
+/// Sound by stamps alone: nothing in it rests on this batch's own uploads or another part's claim.
+const RA_SLOTS: usize = 64;
+const RA_WAYS: usize = 128;
+const RA_PROBE: usize = 8;
+/// Words (64 pages) of a range whose generations are folded; bigger ranges are never shared.
+const RA_MAX_WORDS: u64 = 256;
+
+#[derive(Clone, Copy)]
+struct RaEntry {
+    base: u64,
+    size: u64,
+    gens: u64,
+    map_gen: u64,
+    len: u64,
+    want: u32,
+    ep: u32,
+    used: bool,
+}
+
+const RA_EMPTY: RaEntry = RaEntry { base: 0, size: 0, gens: 0, map_gen: 0, len: 0, want: 0, ep: 0, used: false };
+
+struct RaSlot {
+    run: u64,
+    e: [RaEntry; RA_WAYS],
+}
+
+static RUN_ANS: [Mutex<RaSlot>; RA_SLOTS] = [const { Mutex::new(RaSlot { run: 0, e: [RA_EMPTY; RA_WAYS] }) }; RA_SLOTS];
+
+/// Counters: [lookups, hits, miss: no entry, miss: key differs, miss: not backed, stores, refused:
+/// uploads, refused: a claim or own page, refused: written, refused: over 256 words, hits <= 16
+/// pages, hits larger, hits at a first command, hits at a later command, hit ns (timed), hits
+/// timed, full no-work ns, full no-work timed, checks, differing, checks with work].
+pub static RUN_ANS_C: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+
+#[inline]
+pub fn ra_count(i: usize, n: u64) {
+    RUN_ANS_C[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// A fold of the generations of every 64-page word of [lo, hi) (read before the check, as
+/// `memo_gens` is); `None` over 256 words.
+pub fn run_ans_gens(lo: u64, hi: u64) -> Option<u64> {
+    let (fw, lw) = (lo / PAGE / 64, (hi - 1) / PAGE / 64);
+    if lw - fw + 1 > RA_MAX_WORDS {
+        return None;
+    }
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    for w in fw..=lw {
+        h = (h.rotate_left(7) ^ word_gen(w * 64 * PAGE) as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
+#[inline]
+fn ra_home(base: u64, size: u64) -> usize {
+    ((base >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ size.wrapping_mul(0xff51_afd7_ed55_8ccd)) as usize >> 20 & (RA_WAYS - 1)
+}
+
+/// The answer length for a read-only range of run `run` under this key: `Ok(len)`, or `Err(reason)`
+/// (0: no entry, 1: key differs).
+#[allow(clippy::too_many_arguments)]
+pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, with_ep: bool) -> Result<u64, u8> {
+    let s = RUN_ANS[(run & (RA_SLOTS as u64 - 1)) as usize].lock();
+    if s.run != run {
+        return Err(0);
+    }
+    let h = ra_home(base, size);
+    let mut seen = false;
+    for k in 0..RA_PROBE {
+        let e = &s.e[(h + k) & (RA_WAYS - 1)];
+        if !e.used {
+            break;
+        }
+        if e.base == base && e.size == size {
+            seen = true;
+            if e.want == want && e.map_gen == map_gen && e.gens == gens && (!with_ep || e.ep == ep) {
+                return Ok(e.len);
+            }
+        }
+    }
+    Err(seen as u8)
+}
+
+/// Stores an answer of run `run`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ans_store(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, len: u64) {
+    let mut s = RUN_ANS[(run & (RA_SLOTS as u64 - 1)) as usize].lock();
+    if s.run != run {
+        s.run = run;
+        s.e.fill(RA_EMPTY);
+    }
+    let h = ra_home(base, size);
+    let mut at = h;
+    for k in 0..RA_PROBE {
+        let i = (h + k) & (RA_WAYS - 1);
+        let e = &s.e[i];
+        if !e.used || (e.base == base && e.size == size) {
+            at = i;
+            break;
+        }
+    }
+    s.e[at] = RaEntry { base, size, gens, map_gen, len, want, ep, used: true };
+    ra_count(5, 1);
+}
+
+fn run_ans_line() -> String {
+    let c: Vec<u64> = RUN_ANS_C.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    if c[0] == 0 && c[5] == 0 {
+        return String::new();
+    }
+    let mut t = format!(
+        "    run answers (`tune run_answers`): {} lookups, {} hits ({} <= 16 pages, {} larger; {} at a first command, {} later); misses: no entry {}, key differs {}, not backed {}; {} stores, refused: uploads {}, a claim or own page {}, written {}, over 256 words {}",
+        c[0], c[1], c[10], c[11], c[12], c[13], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
+    );
+    if c[18] != 0 {
+        t += &format!("; check: {} answers checked, {} differing, {} with work", c[18], c[19], c[20]);
+    }
+    if c[15] != 0 && c[17] != 0 {
+        let (hit, full) = (c[14] as f64 / c[15] as f64, c[16] as f64 / c[17] as f64);
+        t += &format!("; a hit {hit:.0} ns ({} timed) against a full placement with nothing to do {full:.0} ns ({} timed): {:.1} ms saved over the hits", c[15], c[17], (full - hit) * c[1] as f64 / 1e6);
+    }
+    t + "
+"
+}
+
 /// Status part: run-shared uploads (`Exec::fe2_share`).
 fn run_share_line() -> String {
     let [hits, claimed, left] = [0, 1, 2].map(|k| RUN_SHARED[k].load(Ordering::Relaxed));
@@ -6147,6 +6275,7 @@ pub fn status() -> String {
             .join(", "),
     ) + &census_line()
         + &run_share_line()
+        + &run_ans_line()
         + &callers_line()
         + &wb_buckets_line()
         + &hold_line()

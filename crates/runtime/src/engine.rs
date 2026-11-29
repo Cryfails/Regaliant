@@ -1666,6 +1666,21 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     let n = if off < total { size.min(total - off) } else { 0 };
     let caller = rd64(rsp).unwrap_or(0);
     let owner = owner(base + off);
+    // (The native line's diagnosis, `DS_RB_LOG=<n>` with the census: the first n readbacks by
+    // address, what the CPU reads of the GPU's results and from where.)
+    {
+        // (Each source once: its MiB and the caller.)
+        static LOG_N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = parking_lot::Mutex::new(None);
+        let max = *LOG_N.get_or_init(|| std::env::var("DS_RB_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if max > 0 {
+            let mut seen = SEEN.lock();
+            let set = seen.get_or_insert_with(Default::default);
+            if (set.len() as u64) < max && set.insert(((base + off) >> 20, caller)) {
+                crate::info!("engine readback: {:#x}+{:#x} (stride {stride}, {records} records) by caller {caller:#x}, owner {owner} (source {})", base + off, n, set.len());
+            }
+        }
+    }
     let mut g = RB_CENSUS.lock();
     let e = g.get_or_insert_with(std::collections::HashMap::new).entry((caller, owner)).or_insert([0; 2]);
     e[0] += 1;

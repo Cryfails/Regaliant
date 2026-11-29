@@ -1376,6 +1376,18 @@ fn mirror_loads() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MIRROR_LOADS").ok().as_deref() != Some("0"))
 }
 
+/// `exec_takes`: the pages a look of the write watch covers, as a shift (`DS_NATIVE_ALONE_LOOK_MIB`,
+/// a power of two, default 4). Looks of 64 MiB were a third as many and the takes cost three
+/// times as much (~100 ms a heavy flip, run -222243): a look resets and hands over every page the
+/// CPU wrote in its span, read by this stretch or not.
+fn look_shift() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| {
+        let mib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        (mib.max(4).next_power_of_two() * 256).trailing_zeros()
+    })
+}
+
 /// `DS_NATIVE_ALONE_CHANNEL_WATCH=<hex base>+<hex base>...` (diagnosis): at every 10th flip, and
 /// at every flip once one went wrong, the executor's half-float RGBA images at those bases read back
 /// (their first level): each channel's largest finite value and mean logged; the first time a blue
@@ -2100,6 +2112,8 @@ pub fn request_sync_ups() {
 static SYNC_UPS: AtomicBool = AtomicBool::new(false);
 
 /// The last timeline value whose guest effects were sent, and the last the guest thread made.
+/// The executor thread's host thread id (the guest profiler samples it with `DS_PROFILE_EXEC=1`).
+pub static EXEC_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_SENT_V: AtomicU64 = AtomicU64::new(0);
 static GUEST_V_DONE: AtomicU64 = AtomicU64::new(0);
 
@@ -3121,7 +3135,13 @@ pub struct Front {
 impl Front {
     pub fn new() -> Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
-        std::thread::Builder::new().name("native-exec".into()).spawn(move || run(rx)).expect("native executor thread");
+        std::thread::Builder::new()
+            .name("native-exec".into())
+            .spawn(move || {
+                EXEC_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+                run(rx)
+            })
+            .expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
@@ -7136,12 +7156,15 @@ impl Run {
             // (The write watch taken once a 4 MiB window a stretch of ops, its pages kept in
             // `wdirty`: taken for every command's range, ~14,000 a flip, the takes cost ~480 ms a
             // flip, run -184106.)
-            for win in (p0 >> 10)..=((p1 - 1) >> 10) {
+            // (A look covers `look_shift` pages' worth, 4 MiB by default: ~2,200 a gameplay flip,
+            // ~19% of the executor's time, run -221700; larger looks cost more, `look_shift`.)
+            let sh = look_shift();
+            for win in (p0 >> sh)..=((p1 - 1) >> sh) {
                 if self.taken.get(&win) == Some(&self.take_epoch) {
                     continue;
                 }
                 self.taken.insert(win, self.take_epoch);
-                let (w0, w1) = ((win << 10).max(base), ((win + 1) << 10).min(base + 64 * words as u64));
+                let (w0, w1) = ((win << sh).max(base), ((win + 1) << sh).min(base + 64 * words as u64));
                 let mut w = Vec::new();
                 if super::ww::dirty(w0, w1, &mut w) {
                     for p in w {

@@ -50,10 +50,11 @@ fn sampler() {
     let mut handles: HashMap<u32, (windows_sys::Win32::Foundation::HANDLE, u64)> = HashMap::new();
     let mut guest_labels: HashMap<u64, String> = HashMap::new();
     let inner = std::env::var("DS_PROFILE_GUEST_INNER").ok().as_deref() == Some("1");
+    let exec_too = std::env::var("DS_PROFILE_EXEC").ok().as_deref() == Some("1");
     let mut frame_names: HashMap<u64, String> = HashMap::new();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let threads: Vec<(u32, String)> = match crate::thread::THREADS.try_lock() {
+        let mut threads: Vec<(u32, String)> = match crate::thread::THREADS.try_lock() {
             Some(t) => t
                 .iter()
                 .filter(|g| g.exited.try_lock().is_some_and(|e| e.is_none()))
@@ -62,6 +63,13 @@ fn sampler() {
                 .collect(),
             None => continue,
         };
+        // (`DS_PROFILE_EXEC=1`, the native line's diagnosis: the native executor's host thread too.)
+        if exec_too {
+            let t = crate::native_rt::exec::EXEC_TID.load(std::sync::atomic::Ordering::Relaxed);
+            if t != 0 {
+                threads.push((t, "native-exec".to_string()));
+            }
+        }
         let mut samples: Vec<(String, String, u64)> = Vec::with_capacity(threads.len());
         for (tid, name) in threads {
             let e = handles.entry(tid).or_insert_with(|| (unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) }, 0));

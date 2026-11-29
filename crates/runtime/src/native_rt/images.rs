@@ -96,6 +96,8 @@ pub struct IStats {
 pub struct Reg {
     /// (base, program) pairs logged storing an uncompressed view over a block-compressed image.
     bc_over_seen: HashSet<(u64, u64)>,
+    /// Alone mode: the flips counted for the textures asked of main's cache in turn.
+    retex_turn: usize,
     sampled: HashMap<u32, ([u32; 8], View)>,
     storage: HashMap<u32, ([u32; 8], View)>,
     samplers: HashMap<u32, ([u32; 4], bool)>,
@@ -1744,9 +1746,16 @@ impl Reg {
         // again at every flip, so that the glyphs the title draws into its font textures and the
         // mips it streams in later reach the executor. Asked at its first use only, the area name's
         // text, the counters and the arrival's flames stayed blank or black, runs -130828, -131035.)
+        // (A quarter of them at each flip, in turn (`DS_NATIVE_ALONE_RETEX_EVERY`, default 4): all
+        // of them at every flip, main's cache hashing their parts, took ~10% of the executor's time,
+        // run -221700. A glyph or a streamed mip reaches the executor up to three flips later.)
         if super::exec::alone() && alone_retex() && !self.alone_ts.is_empty() {
             let frame = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-            let list: Vec<[u32; 8]> = self.alone_ts.values().copied().collect();
+            static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let every = (*EVERY.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))).max(1);
+            self.retex_turn = self.retex_turn.wrapping_add(1);
+            let phase = self.retex_turn % every;
+            let list: Vec<[u32; 8]> = self.alone_ts.values().enumerate().filter(|(i, _)| i % every == phase).map(|(_, r)| *r).collect();
             crate::gpu::images::with(|im| {
                 for raw in &list {
                     let _ = im.view_as(&Tsharp::decode(raw), false, frame, None);

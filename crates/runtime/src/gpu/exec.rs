@@ -91,6 +91,152 @@ fn cs_addr(cp: &Cp) -> u64 {
 pub use draw::{DrawArgs, NEEDS_CPU_ARGS};
 
 pub static EXECUTED: AtomicU64 = AtomicU64::new(0);
+
+/// Shared counters every command or binding adds to (`tune cmd_trim`, design-cmdcost.md): with
+/// the switch on, each recording thread sums them and adds them every `HOT_FLUSH` events (the
+/// status lines read them that much behind at most), instead of one increment of a cache line
+/// up to 9 recording threads write each time (~12,600 a heavy flip). Off: at once, as before.
+#[derive(Clone, Copy)]
+pub(super) enum Hot {
+    Executed,
+    Drawn,
+    DrawNoop,
+    Batched,
+    Addressed,
+    NotesSkipped,
+    GpuAppends,
+    IndexSnaps,
+    IndexSnapBytes,
+    TinyBound,
+    RepeatDraws,
+    DrawAppends,
+    /// (`TRIM_STATS[1]`: device addresses taken from the mirror's.)
+    MirrorVa,
+}
+const HOTS: [Hot; 13] = [Hot::Executed, Hot::Drawn, Hot::DrawNoop, Hot::Batched, Hot::Addressed, Hot::NotesSkipped, Hot::GpuAppends, Hot::IndexSnaps, Hot::IndexSnapBytes, Hot::TinyBound, Hot::RepeatDraws, Hot::DrawAppends, Hot::MirrorVa];
+const HOT_FLUSH: u64 = 256;
+/// `tune cmd_trim`'s own counts: [shared increments summed per thread instead, address-mode
+/// bindings in the mirror given the mirror's device address without a Vulkan call].
+pub static TRIM_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    static HOT_LOCAL: [std::cell::Cell<u64>; HOTS.len()] = const { [const { std::cell::Cell::new(0) }; HOTS.len()] };
+    static HOT_EVENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn hot_counter(h: Hot) -> &'static AtomicU64 {
+    match h {
+        Hot::Executed => &EXECUTED,
+        Hot::Drawn => &draw::DRAWN,
+        Hot::DrawNoop => &draw::DRAW_NOOP,
+        Hot::Batched => &BATCHED[0],
+        Hot::Addressed => &ADDRESSED,
+        Hot::NotesSkipped => &NOTES_SKIPPED,
+        Hot::GpuAppends => &GPU_APPENDS[0],
+        Hot::IndexSnaps => &INDEX_SNAPS,
+        Hot::IndexSnapBytes => &INDEX_SNAP_BYTES,
+        Hot::TinyBound => &TINY_BOUND,
+        Hot::RepeatDraws => &draw::REPEAT_DRAWS,
+        Hot::DrawAppends => &GPU_DRAW_APPENDS[0],
+        Hot::MirrorVa => &TRIM_STATS[1],
+    }
+}
+
+/// Adds `n` to the shared counter `h` (`tune cmd_trim`: summed on this thread first).
+#[inline]
+pub(super) fn hot_add(h: Hot, n: u64) {
+    if !super::tune::cmd_trim() {
+        hot_counter(h).fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    HOT_LOCAL.with(|c| c[h as usize].set(c[h as usize].get() + n));
+    let e = HOT_EVENTS.with(|c| {
+        let e = c.get() + 1;
+        c.set(e);
+        e
+    });
+    if e >= HOT_FLUSH {
+        hot_flush();
+    }
+}
+
+/// This thread's sums added to the shared counters.
+#[cold]
+#[inline(never)]
+fn hot_flush() {
+    let e = HOT_EVENTS.with(|c| c.replace(0));
+    TRIM_STATS[0].fetch_add(e, Ordering::Relaxed);
+    HOT_LOCAL.with(|l| {
+        for (h, c) in HOTS.iter().zip(l.iter()) {
+            let v = c.replace(0);
+            if v != 0 {
+                hot_counter(*h).fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod cmdcost_tests {
+    use super::*;
+
+    /// `tune cmd_trim`: a thread's increments reach the shared counter by the flush, none lost;
+    /// `tune cmd_sample`: a batch's first command is always timed, 1 in N later ones, nested
+    /// commands follow the outer one, and nothing is timed with the switch off.
+    #[test]
+    fn trimmed_counts_and_sampled_laps() {
+        super::super::tune::set("cmd_trim", 1);
+        HOT_EVENTS.with(|c| c.set(0));
+        let before = TRIM_STATS[0].load(Ordering::Relaxed);
+        let r0 = draw::REPEAT_DRAWS.load(Ordering::Relaxed);
+        for _ in 0..HOT_FLUSH {
+            hot_add(Hot::RepeatDraws, 2);
+        }
+        assert!(draw::REPEAT_DRAWS.load(Ordering::Relaxed) >= r0 + 2 * HOT_FLUSH);
+        assert!(TRIM_STATS[0].load(Ordering::Relaxed) >= before + HOT_FLUSH);
+        super::super::tune::set("cmd_trim", 0);
+        let r1 = draw::REPEAT_DRAWS.load(Ordering::Relaxed);
+        hot_add(Hot::RepeatDraws, 1);
+        assert!(draw::REPEAT_DRAWS.load(Ordering::Relaxed) > r1);
+
+        if laps_env() {
+            return;
+        }
+        super::super::tune::set("cmd_sample", 4);
+        let mut timed = 0;
+        for k in 0..40 {
+            let s = LapSample::begin(false, 0);
+            if laps() {
+                timed += 1;
+                // (An inner command: timed with the outer one, not counted again.)
+                let inner = LapSample::begin(false, 0);
+                assert!(laps());
+                drop(inner);
+                assert!(laps(), "at {k}");
+            }
+            drop(s);
+            assert!(!laps());
+        }
+        assert_eq!(timed, 10);
+        {
+            let _s = LapSample::begin(true, 1);
+            assert!(laps());
+        }
+        super::super::tune::set("cmd_sample", 0);
+        let _s = LapSample::begin(true, 1);
+        assert!(!laps());
+    }
+}
+
+/// Status line: what `tune cmd_trim` took off the commands' paths.
+fn trim_line() -> String {
+    let (n, va) = (TRIM_STATS[0].load(Ordering::Relaxed), TRIM_STATS[1].load(Ordering::Relaxed));
+    if n == 0 && !super::tune::cmd_trim() {
+        return String::new();
+    }
+    format!("    command trims (`tune cmd_trim`): {n} shared counter increments summed per thread instead (added every {HOT_FLUSH}), {va} address-mode bindings in the mirror given its device address without a Vulkan call\n")
+}
+
 /// The Vulkan device was lost: GPU execution stops (reported once).
 pub static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -10567,9 +10713,188 @@ static PAST_STALE_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// `DS_STEP_LAPS=1` (light enough not to change what it measures: the
 /// profiler as a whole moved every boot to one speed, FINDINGS.md
 /// 2026-10-26).
+/// With `tune cmd_sample` on, only on the commands it samples (`LapSample`).
+#[inline]
 fn laps() -> bool {
+    match LAPS_MODE.load(Ordering::Relaxed) {
+        LAPS_OFF => false,
+        LAPS_ALL => true,
+        LAPS_SAMPLED => LAP_SAMPLED.with(|c| c.get()),
+        _ => laps_init(),
+    }
+}
+
+/// `laps` as the shader preparations read it (`shaders::prep_laps_on`).
+#[inline]
+pub(crate) fn laps_now() -> bool {
+    laps()
+}
+
+/// The step laps on every command: the profiler or `DS_STEP_LAPS=1`.
+fn laps_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| profiling() || std::env::var("DS_STEP_LAPS").ok().as_deref() == Some("1"))
+}
+
+/// What `laps` answers: `LAPS_OFF`, `LAPS_ALL` (`laps_env`), `LAPS_SAMPLED` (`tune
+/// cmd_sample`: the thread's `LAP_SAMPLED`), or `LAPS_UNSET` before the first read. One
+/// relaxed load where `laps_env`'s once-lock read was.
+static LAPS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(LAPS_UNSET);
+const LAPS_OFF: u8 = 0;
+const LAPS_ALL: u8 = 1;
+const LAPS_SAMPLED: u8 = 2;
+const LAPS_UNSET: u8 = 3;
+
+thread_local! {
+    /// The command this thread records is timed (`tune cmd_sample`, `LapSample`).
+    static LAP_SAMPLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [commands seen since the last sampled later one, events since the counts were added]
+    /// and the counts by `CMD_TOTALS`' slot (`LapSample::begin`).
+    static LAP_TICKS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static LAP_TOTALS: [std::cell::Cell<u64>; CMD_SLOTS] = const { [const { std::cell::Cell::new(0) }; CMD_SLOTS] };
+}
+
+#[cold]
+#[inline(never)]
+fn laps_init() -> bool {
+    let on = laps_env();
+    if on {
+        LAPS_MODE.store(LAPS_ALL, Ordering::Relaxed);
+    } else {
+        // (Unless a sampled command set it meanwhile.)
+        let _ = LAPS_MODE.compare_exchange(LAPS_UNSET, LAPS_OFF, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    on || (LAPS_MODE.load(Ordering::Relaxed) == LAPS_SAMPLED && LAP_SAMPLED.with(|c| c.get()))
+}
+
+/// Commands by kind, every one whether sampled or not (`tune cmd_sample`): per slot (draws by
+/// `DRAW_KINDS`, then dispatches by `CS_KINDS`) [the batch's first command, later ones], then
+/// the later ones sampled. Added per thread every 256; `profile reset` clears them.
+const CMD_SLOTS: usize = 3 * (DRAW_KINDS.len() + CS_KINDS.len());
+static CMD_TOTALS: [AtomicU64; CMD_SLOTS] = [const { AtomicU64::new(0) }; CMD_SLOTS];
+
+/// One command's sampling (`tune cmd_sample`): while it lives, `laps` answers whether the
+/// command is timed. Every batch's first command is (one a chunk: the costs a run's chunks pay
+/// once), and 1 in N later ones per thread. A command inside another (an indirect dispatch's
+/// own) follows the outer one and is not counted again.
+pub(super) struct LapSample(bool);
+
+impl LapSample {
+    /// `slot`: the draw kind (`DRAW_KINDS`), or `DRAW_KINDS.len()` + the dispatch kind
+    /// (`CS_KINDS`).
+    #[inline]
+    pub(super) fn begin(first: bool, slot: usize) -> LapSample {
+        let n = super::tune::cmd_sample();
+        if n == 0 {
+            if LAPS_MODE.load(Ordering::Relaxed) == LAPS_SAMPLED {
+                let _ = LAPS_MODE.compare_exchange(LAPS_SAMPLED, LAPS_OFF, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            return LapSample(false);
+        }
+        Self::sampled(n, first, slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sampled(n: u64, first: bool, slot: usize) -> LapSample {
+        let mut m = LAPS_MODE.load(Ordering::Relaxed);
+        if m == LAPS_UNSET {
+            laps_init();
+            m = LAPS_MODE.load(Ordering::Relaxed);
+        }
+        if m == LAPS_ALL || LAP_SAMPLED.with(|c| c.get()) {
+            return LapSample(false);
+        }
+        if m != LAPS_SAMPLED {
+            LAPS_MODE.store(LAPS_SAMPLED, Ordering::Relaxed);
+        }
+        let mut t = LAP_TICKS.with(|c| c.get());
+        let take = if first {
+            true
+        } else {
+            t[0] += 1;
+            t[0] as u64 >= n
+        };
+        if take && !first {
+            t[0] = 0;
+        }
+        let slot = slot.min(CMD_SLOTS / 3 - 1);
+        LAP_TOTALS.with(|c| {
+            let k = 3 * slot + !first as usize;
+            c[k].set(c[k].get() + 1);
+            if take && !first {
+                c[3 * slot + 2].set(c[3 * slot + 2].get() + 1);
+            }
+        });
+        t[1] += 1;
+        if t[1] >= 256 {
+            t[1] = 0;
+            LAP_TOTALS.with(|c| {
+                for (g, x) in CMD_TOTALS.iter().zip(c.iter()) {
+                    let v = x.replace(0);
+                    if v != 0 {
+                        g.fetch_add(v, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        LAP_TICKS.with(|c| c.set(t));
+        if take {
+            LAP_SAMPLED.with(|c| c.set(true));
+        }
+        LapSample(take)
+    }
+}
+
+impl Drop for LapSample {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            LAP_SAMPLED.with(|c| c.set(false));
+        }
+    }
+}
+
+/// Profile line (`tune cmd_sample`): the commands by kind, sampled and in all, and what the
+/// sampled step means (the draw and dispatch step lines) come to per flip, first commands apart.
+fn cmd_sample_line() -> String {
+    let n = super::tune::cmd_sample();
+    let v: Vec<u64> = CMD_TOTALS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let flips = profile_flips().max(1) as f64;
+    let mut parts = Vec::new();
+    let mean = |steps: &[AtomicU64], count: usize| -> (u64, f64) {
+        let c = steps[count].load(Ordering::Relaxed);
+        let ns: u64 = steps[..count].iter().map(|x| x.load(Ordering::Relaxed)).sum();
+        (c, ns as f64 / c.max(1) as f64 / 1e3)
+    };
+    for k in 0..CMD_SLOTS / 3 {
+        let (first, later, sampled) = (v[3 * k], v[3 * k + 1], v[3 * k + 2]);
+        if first + later == 0 {
+            continue;
+        }
+        let (name, f, l) = if k < DRAW_KINDS.len() {
+            (format!("draws, {}", DRAW_KINDS[k]), mean(&DRAW_STEPS_FIRST[k], 18), mean(&DRAW_STEPS[k], 18))
+        } else {
+            let j = k - DRAW_KINDS.len();
+            (format!("dispatches, {}", CS_KINDS[j]), mean(&CS_STEPS_FIRST[j], CS_STEP_COUNT), mean(&CS_STEPS[j], CS_STEP_COUNT))
+        };
+        let (fms, lms) = (first as f64 * f.1 / 1e3 / flips, later as f64 * l.1 / 1e3 / flips);
+        parts.push(format!(
+            "{name}: first {:.1} a flip at {:.2} us ({:.2} ms), later {:.1} a flip at {:.2} us ({:.2} ms; {sampled} sampled), first commands {:.0}% of its {:.2} ms",
+            first as f64 / flips,
+            f.1,
+            fms,
+            later as f64 / flips,
+            l.1,
+            lms,
+            100.0 * fms / (fms + lms).max(1e-9),
+            fms + lms
+        ));
+    }
+    format!("    sampled step laps (`tune cmd_sample` {n}; means from the step lines, times the commands of each kind): {}\n", parts.join("; "))
 }
 
 /// The commands-by-program census (`prog_note`): with the step timers, or alone with
@@ -10577,7 +10902,7 @@ fn laps() -> bool {
 /// steps of the commands they time: FINDINGS.md 2026-11-17).
 pub(super) fn prog_census() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| laps() || std::env::var("DS_PROG_CENSUS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| laps_env() || std::env::var("DS_PROG_CENSUS").ok().as_deref() == Some("1"))
 }
 
 /// `DS_BALLAST_PROGS=<hex>[;<hex>...]` (diagnosis): `tune ballast_ns` spins only at dispatches
@@ -12854,6 +13179,9 @@ pub fn reset_shader_profile() {
     for c in super::gpures::RUN_CENSUS.iter().chain(super::gpures::RUN_CENSUS_OWNER.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
+    for c in CMD_TOTALS.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
     for c in DRAW_STEPS.iter().flatten().chain(DRAW_STEPS_GPU.iter().flatten()).chain(HAZARD_STEPS.iter().flatten()).chain(CS_STEPS.iter().flatten()).chain(COPY_STEPS.iter().flatten()).chain(DRAW_STEPS_FIRST.iter().flatten()).chain(CS_STEPS_FIRST.iter().flatten()).chain(SYNC_STEPS.iter()).chain(WAIT_NS.iter()).chain(BIND_STEPS_BY.iter().flatten()).chain(PRE_STEPS_BY.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
@@ -12877,12 +13205,13 @@ pub fn laps_report() -> String {
     if profiling() {
         return String::new();
     }
-    if !laps() {
+    // (`tune cmd_sample`: the step lines of the commands it sampled.)
+    if !laps_env() && CMD_TOTALS.iter().all(|c| c.load(Ordering::Relaxed) == 0) {
         // (`DS_PROG_CENSUS=1`: the census alone; `DS_RUN_CENSUS=1`: its line.)
         let runs = super::gpures::census_line();
         return runs + &if prog_census() { prog_census_lines() + &pass_census_lines() } else { String::new() };
     }
-    draw_steps_line() + &draw::delta_line() + &draw::steps_split_line() + &shaders::prep_parts_line() + &bind_steps_line() + &pre_steps_line() + &prog_census_lines() + &pass_census_lines() + &slow_place_lines() + &shaders::fmt_census_lines()
+    cmd_sample_line() + &draw_steps_line() + &draw::delta_line() + &draw::steps_split_line() + &shaders::prep_parts_line() + &bind_steps_line() + &pre_steps_line() + &prog_census_lines() + &pass_census_lines() + &slow_place_lines() + &shaders::fmt_census_lines()
 }
 
 /// Shaders by total GPU time.
@@ -22869,7 +23198,7 @@ impl Exec {
                             bound.in_place.push((base, size, kind));
                         }
                         if tiny.is_some() {
-                            TINY_BOUND.fetch_add(1, Ordering::Relaxed);
+                            hot_add(Hot::TinyBound, 1);
                         }
                         if let Some((hbuf, hoff, avail)) = home {
                             placement = if from_mirror.is_some() { Placement::Mirrored } else { Placement::Home };
@@ -23074,12 +23403,22 @@ impl Exec {
                         if matches!(b.kind, BindingKind::Address(_)) {
                             // The descriptor's range as an address and size (a null
                             // one: the zero page, nothing in range).
-                            let (va, range) = if info.buffer == vk::Buffer::null() { (fx.zero_va, 0) } else { (ctx().buffer_address(info.buffer) + info.offset, info.range) };
+                            // (`tune cmd_trim`: the mirror's address is fixed for the process, its
+                            // buffer never destroyed: the same value without the Vulkan call.)
+                            let buffer_va = |b: vk::Buffer| {
+                                if super::tune::cmd_trim() && super::resident::mirror_buffer().is_some_and(|(m, _)| m == b) {
+                                    hot_add(Hot::MirrorVa, 1);
+                                    super::resident::mirror_address()
+                                } else {
+                                    ctx().buffer_address(b)
+                                }
+                            };
+                            let (va, range) = if info.buffer == vk::Buffer::null() { (fx.zero_va, 0) } else { (buffer_va(info.buffer) + info.offset, info.range) };
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai] = va as u32;
                             p.sgpr_data[ai + 1] = (va >> 32) as u32;
                             p.sgpr_data[ai + 2] = range.min(u32::MAX as u64) as u32;
-                            ADDRESSED.fetch_add(1, Ordering::Relaxed);
+                            hot_add(Hot::Addressed, 1);
                         } else {
                             bound.bufs.push((b.binding, info));
                         }
@@ -24049,7 +24388,7 @@ impl Exec {
                 self.pending.insert(b, n);
                 self.note_since(b, n);
             }
-            NOTES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            hot_add(Hot::NotesSkipped, 1);
         } else {
             self.noting = addr;
             for &(b, n) in &j.writes {
@@ -24070,8 +24409,8 @@ impl Exec {
             JOIN_STATS[22].fetch_add(self.join_cnt[1] as u64, Ordering::Relaxed);
             self.join_cnt = [0; 2];
         }
-        BATCHED[0].fetch_add(1, Ordering::Relaxed);
-        EXECUTED.fetch_add(1, Ordering::Relaxed);
+        hot_add(Hot::Batched, 1);
+        hot_add(Hot::Executed, 1);
         self.batch_shaders.push(addr);
         self.join_note(addr, true);
         true
@@ -24148,9 +24487,9 @@ impl Exec {
             r.groups += groups[0];
             r.args.write(r.groups);
         }
-        GPU_APPENDS[0].fetch_add(1, Ordering::Relaxed);
-        BATCHED[0].fetch_add(1, Ordering::Relaxed);
-        EXECUTED.fetch_add(1, Ordering::Relaxed);
+        hot_add(Hot::GpuAppends, 1);
+        hot_add(Hot::Batched, 1);
+        hot_add(Hot::Executed, 1);
         self.batch_shaders.push(g.addr);
         true
     }
@@ -24250,6 +24589,8 @@ impl Exec {
         let kind = self.cs_kind(indirect.is_some());
         let first = self.batch_shaders.is_empty();
         super::fe2::set_first_command(first);
+        // (`tune cmd_sample`: whether this dispatch's steps are timed.)
+        let _sample = LapSample::begin(first, DRAW_KINDS.len() + kind);
         let mut lap = Laps::for_dispatch(kind, first);
         // Runs of direct dispatches of one program make it batchable (one
         // with a pipeline already once its batched one is made:
@@ -25208,7 +25549,7 @@ impl Exec {
             }
         }
         if appended {
-            BATCHED[0].fetch_add(1, Ordering::Relaxed);
+            hot_add(Hot::Batched, 1);
             if let Some(r) = self.cs_run.as_ref() {
                 if let Some(f) = r.first.as_ref() {
                     join_census(f, &r.first_user, &p);
@@ -25467,7 +25808,7 @@ impl Exec {
                     self.pending_log.push((b, n));
                 }
             }
-            NOTES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            hot_add(Hot::NotesSkipped, 1);
         } else {
             self.noting = p.addr;
             for &(b, n) in &writes_here {
@@ -25522,7 +25863,7 @@ impl Exec {
             }
         }
         lap.mark(19);
-        EXECUTED.fetch_add(1, Ordering::Relaxed);
+        hot_add(Hot::Executed, 1);
         self.batch_shaders.push(p.addr);
         let total = t_start.elapsed();
         if profiling() {
@@ -25798,6 +26139,7 @@ pub fn status() -> String {
         + &in_place_line()
         + &journal_line()
         + &sync_why_status()
+        + &trim_line()
         + &match HW_BOUNDS_NARROWED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),

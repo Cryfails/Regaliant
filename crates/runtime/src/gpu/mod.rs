@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 222] = [
+    static ALL: [Tunable; 224] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -257,6 +257,8 @@ pub mod tune {
     Tunable { name: "main_share", env: "DS_MAIN_SHARE", default: 32, value: AtomicU64::new(UNSET) },
     Tunable { name: "spike_snap", env: "DS_SPIKE_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "cmd_sample", env: "DS_CMD_SAMPLE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1786,6 +1788,30 @@ pub mod tune {
     #[inline]
     pub fn held_snap() -> bool {
         get(221) != 0
+    }
+
+    /// Sampled step laps (design-cmdcost.md): N > 0 times, on every recording thread, every
+    /// batch's first command and 1 in N of its later ones with the step laps of
+    /// `DS_STEP_LAPS` (draw and dispatch steps, bind parts, batch-start copy lookups, placement
+    /// memo and sync parts, stage preparation parts), the others untimed; it counts every
+    /// command by kind, so `profile report` gives the per-command breakdown of an unprofiled
+    /// run (the step laps on every command inflate small steps ~x1.5) and the first commands'
+    /// share. Live. 0 off (the default): one relaxed load per command.
+    #[inline]
+    pub fn cmd_sample() -> u64 {
+        get(222)
+    }
+
+    /// Per-command fixed costs trimmed (design-cmdcost.md): the shared counters every draw,
+    /// dispatch or binding adds to (commands executed, drawn, appended, address-mode bindings,
+    /// index binds, tiny snapshots, skipped notes) summed per thread and added every 256
+    /// events instead of one contended increment each, and the device address of an
+    /// address-mode binding in the mirror taken from the mirror's (constant) address instead of
+    /// a `vkGetBufferDeviceAddress` call. The commands recorded are the same. Live. 0 off (the
+    /// default, as before).
+    #[inline]
+    pub fn cmd_trim() -> bool {
+        get(223) != 0
     }
 
     /// `forward_compute` is not 0.

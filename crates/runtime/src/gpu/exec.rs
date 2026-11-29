@@ -8897,6 +8897,169 @@ fn foreign_gpu_line() -> String {
     )
 }
 
+/// `tune gpu_stage_words` (`Exec::stage_words_on_gpu`): a range a stage's data loads read
+/// (`Plan::load_data`: words only copied into its SGPR data) that the CP would have waited for
+/// on the CPU, copied into the stage's SGPR data on the GPU instead (`Exec::sw_copy`): the stage
+/// (0 the compute stage or a draw's vertex stage, 1 a draw's pixel stage), the guest range, its
+/// latest unfinished writer, the latest compute batch writing it (0: none), and where the
+/// bytes go in the stage's SGPR data.
+#[derive(Clone, Copy)]
+struct SwHit {
+    stage: u8,
+    a: u64,
+    n: u64,
+    s: u64,
+    xc: u64,
+    off: u64,
+}
+
+/// `tune gpu_stage_words`: [CPU waits avoided for compute stages, for draw stages, ns from
+/// each to its writer's completion (what the CPU wait would have lasted at most), avoided waits
+/// not timed, copies recorded, their bytes, from front end 2's mirror, ranges given up at the
+/// binding (waited for on the CPU then, the words stored by the CPU), joins refused instead of
+/// waiting (the full path takes the command), checks (mode 2): ranges compared, of them
+/// differing, not compared].
+static SW: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Why a stage's wait for another queue's writes stays on the CPU with the switch on (`SW_KEPT`).
+const SW_WHY: [&str; 11] = [
+    "words the CPU interprets (pointers, descriptors, loads the plan follows) written there",
+    "the stage's words used on the CPU (copy kernel, GPU-resolved chains, batched or resized draw, diagnostics)",
+    "held, past a wait, or a parallel worker's",
+    "self-checks or a capture",
+    "prepared again anyway (another wait in its sync, forwarded words)",
+    "a video-memory home",
+    "no source to copy from (no import, mirror mode, across the mirror's edge)",
+    "CP writes the CPU performs after the writer (deferred, end-of-pipe, write-backs it stores)",
+    "a compute writer whose queue's timeline cannot be waited on",
+    "too many ranges waited for on the GPU",
+    "its writer completed during the check (prepared again)",
+];
+const SWR_WORDS: usize = 0;
+const SWR_USE: usize = 1;
+const SWR_HELD: usize = 2;
+const SWR_CHECKS: usize = 3;
+const SWR_REDONE: usize = 4;
+const SWR_HOME: usize = 5;
+const SWR_SOURCE: usize = 6;
+const SWR_CPU_WRITES: usize = 7;
+const SWR_TIMELINE: usize = 8;
+const SWR_RANGES: usize = 9;
+const SWR_RACE: usize = 10;
+/// Per `SW_WHY`: [waits, ns].
+static SW_KEPT: [[AtomicU64; 2]; SW_WHY.len()] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; SW_WHY.len()];
+/// Avoided waits not yet timed: (writer, when the wait was avoided); `SW_PEND_N` its length.
+static SW_PEND: Mutex<Vec<(u64, std::time::Instant)>> = Mutex::new(Vec::new());
+static SW_PEND_N: AtomicU64 = AtomicU64::new(0);
+const SW_PEND_MAX: usize = 4096;
+/// `gpu_stage_words` 2: (writer, guest range, cell) for each copied range: once the writer
+/// completed, the hash of the bytes a CPU read would have found then goes into the cell
+/// (`sw_done`); the reader's slot compares it with what the GPU copied when it is reused
+/// (`Slot::sw_checks`, `sw_check_slot`).
+static SW_CHECKS: Mutex<Vec<(u64, u64, u64, std::sync::Arc<AtomicU64>)>> = Mutex::new(Vec::new());
+static SW_CHECKS_N: AtomicU64 = AtomicU64::new(0);
+const SW_CHECK_MAX: usize = 4096;
+/// A cell no hash went into yet.
+const SW_UNSET: u64 = u64::MAX;
+/// Ranges one command copies on the GPU at most (`Exec::sw_hits`).
+const SW_HITS_MAX: usize = 256;
+
+/// Batch `done` completed (its CP effects ran): the avoided waits on it and earlier batches
+/// timed, and (mode 2) the bytes of the ranges copied after them hashed as a CPU read would
+/// have found them.
+fn sw_done(done: u64) {
+    if SW_PEND_N.load(Ordering::Acquire) != 0 {
+        let now = std::time::Instant::now();
+        let mut g = SW_PEND.lock();
+        let mut ns = 0u64;
+        g.retain(|&(s, t)| {
+            if s <= done {
+                ns += now.saturating_duration_since(t).as_nanos() as u64;
+                false
+            } else {
+                true
+            }
+        });
+        SW_PEND_N.store(g.len() as u64, Ordering::Release);
+        drop(g);
+        SW[2].fetch_add(ns, Ordering::Relaxed);
+    }
+    if SW_CHECKS_N.load(Ordering::Acquire) != 0 {
+        let ready: Vec<(u64, u64, u64, std::sync::Arc<AtomicU64>)> = {
+            let mut g = SW_CHECKS.lock();
+            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|e| e.0 <= done);
+            *g = keep;
+            SW_CHECKS_N.store(g.len() as u64, Ordering::Release);
+            ready
+        };
+        for (_, a, n, cell) in ready {
+            if super::cp::guest_readable(a, n) {
+                cell.store(f7_hash(a, n), Ordering::Release);
+            }
+        }
+    }
+}
+
+/// `gpu_stage_words` 2: a slot about to be reused (its batch completed): what the GPU copied
+/// into its SGPR data (still in the ring) compared with what a CPU read found once the writer
+/// completed. Entries: (ring host address, bytes, guest address, cell).
+fn sw_check_slot(checks: &mut Vec<(usize, u64, u64, std::sync::Arc<AtomicU64>)>) {
+    for (ptr, n, a, cell) in checks.drain(..) {
+        let want = cell.load(Ordering::Acquire);
+        if want == SW_UNSET {
+            SW[11].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        SW[9].fetch_add(1, Ordering::Relaxed);
+        if f7_hash(ptr as u64, n) != want && SW[10].fetch_add(1, Ordering::Relaxed) < 16 {
+            let got: Vec<u32> = (0..(n / 4).min(8)).map(|k| unsafe { std::ptr::read_volatile((ptr as u64 + 4 * k) as *const u32) }).collect();
+            let cpu: Vec<u32> = (0..(n / 4).min(8)).map(|k| if super::cp::guest_readable(a + 4 * k, 4) { unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) } } else { 0 }).collect();
+            crate::info!("gpu: gpu_stage_words check: {a:#x}+{n:#x} copied on the GPU differs from the CPU's read once its writer completed (GPU {got:x?}, guest memory now {cpu:x?})");
+        }
+    }
+}
+
+/// `tune gpu_stage_words`'s status line ("" while it is 0).
+fn gpu_words_line() -> String {
+    let mode = super::tune::gpu_stage_words();
+    if mode == 0 {
+        return String::new();
+    }
+    let f: Vec<u64> = SW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let mut total = [0u64; 2];
+    let kept: Vec<String> = SW_WHY
+        .iter()
+        .zip(SW_KEPT.iter())
+        .filter_map(|(w, k)| {
+            let (n, ns) = (k[0].load(Ordering::Relaxed), k[1].load(Ordering::Relaxed));
+            total[0] += n;
+            total[1] += ns;
+            (n != 0).then(|| format!("{w} {n} ({:.1} ms)", ns as f64 / 1e6))
+        })
+        .collect();
+    let check = if mode >= 2 {
+        format!("; check: {} ranges compared once their reader's slot came back, {} of them differing, {} not compared", f[9], f[10], f[11])
+    } else {
+        String::new()
+    };
+    format!(
+        "    another queue's writes copied into SGPR data on the GPU (`gpu_stage_words` {mode}): {} CPU waits avoided ({} compute stages, {} draw stages; their writers completed {:.1} ms after them in all, {} not timed), {} copies recorded ({} bytes, {} from front end 2's mirror), {} ranges given up at the binding (waited for on the CPU there), {} joins refused instead of waiting; still waited for on the CPU: {} ({:.1} ms){}{}{check}\n",
+        f[0] + f[1],
+        f[0],
+        f[1],
+        f[2] as f64 / 1e6,
+        f[3],
+        f[4],
+        f[5],
+        f[6],
+        f[7],
+        f[8],
+        total[0],
+        total[1] as f64 / 1e6,
+        if kept.is_empty() { "" } else { ": " },
+        kept.join(", ")
+    )
+}
+
 /// A deferred CP copy (performed with its batch's actions) reads `src`:
 /// later GPU work binding it (it may overwrite it) is submitted after the
 /// copy ran.
@@ -9743,6 +9906,8 @@ fn completion_thread() {
         }
         // (`tune foreign_gpu_wait` 2: reads waited for on the GPU after this batch, compared.)
         f7_verify_done(b.seq);
+        // (`tune gpu_stage_words`: avoided waits on it timed, copied ranges hashed.)
+        sw_done(b.seq);
         // Batches whose GPU-performed CP writes follow earlier batches'
         // effects wait for this (`Exec::order_after_cpu`): while one waits
         // for a value not signalled yet, every completion signals its
@@ -9984,6 +10149,10 @@ struct Slot {
     reset_state: std::sync::Arc<AtomicU64>,
     /// The slot's last batch went to the completion thread for resetting.
     reset_pending: bool,
+    /// `tune gpu_stage_words` 2: what its batch copied into SGPR data on the GPU (ring host
+    /// address, bytes, guest address, the hash a CPU read found once the writer completed),
+    /// compared when the slot is reused (`sw_check_slot`).
+    sw_checks: Vec<(usize, u64, u64, std::sync::Arc<AtomicU64>)>,
 }
 
 /// What the completion thread resets once a batch completed
@@ -10131,6 +10300,7 @@ impl Slot {
                 ccpool: cpool,
                 reset_state: std::sync::Arc::new(AtomicU64::new(0)),
                 reset_pending: false,
+                sw_checks: Vec::new(),
             })
         }
     }
@@ -12947,6 +13117,23 @@ pub struct Exec {
     /// unfinished batch writing them: no batch-start copy is made of them while it runs
     /// (`pre_copy`; in a fused submission every prologue runs before the group's commands).
     f7_ranges: Vec<(u64, u64, u64)>,
+    /// `tune gpu_stage_words`: the stage whose reads `sync_for_stage` syncs (a `*const
+    /// Prepared` its caller set, `sw_set`; 0: none), which of the command's stages it is,
+    /// whether a draw's, and why it may not take GPU copies (0: it may, else a `SW_WHY` index
+    /// plus 1).
+    sw_prep: usize,
+    sw_stage: u8,
+    sw_draw: bool,
+    sw_elig: u8,
+    /// `join_fast`'s sync: a wait the stage's words could leave to the GPU refuses the join
+    /// instead (the full path prepares the command and copies them).
+    sw_probe: bool,
+    /// The command's ranges to copy into its SGPR data on the GPU once bound (`sw_copy`), and
+    /// the CPU waits they stand for.
+    sw_hits: Vec<SwHit>,
+    sw_n: u64,
+    /// The reason (`SW_WHY`) a stage's wait stays on the CPU, for its count.
+    sw_why: Option<usize>,
     join_acc: [u64; 11],
     /// `tune join`: resources the next `bind_stage` binds in place of its stage's own
     /// (`bind_only`; `join_fast`: the later command's buffers), and what its partial
@@ -14811,6 +14998,14 @@ impl Exec {
                 fwd_stage: false,
                 sync_why: SYNC_CP,
                 f7_ranges: Vec::new(),
+                sw_prep: 0,
+                sw_stage: 0,
+                sw_draw: false,
+                sw_elig: 0,
+                sw_probe: false,
+                sw_hits: Vec::new(),
+                sw_n: 0,
+                sw_why: None,
                 join_acc: [0; 11],
                 bind_items: Vec::new(),
                 join_reads: Vec::new(),
@@ -15244,6 +15439,9 @@ impl Exec {
             self.slots[self.cur].seq = 0;
             self.slots[self.cur].homes.clear();
             self.slots[self.cur].keep.clear();
+            if !self.slots[self.cur].sw_checks.is_empty() {
+                sw_check_slot(&mut self.slots[self.cur].sw_checks);
+            }
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
                 unsafe {
                     ctx().device.destroy_buffer(b, None);
@@ -19618,17 +19816,27 @@ impl Exec {
         sync_part(5, &mut tp);
         if let Some(s) = INFLIGHT.latest(reads) {
             // (`tune foreign_gpu_wait`: a read only GPU work makes waits there, `foreign_on_gpu`;
-            // the others below, timed by reason.)
+            // `tune gpu_stage_words`: data loads copied into SGPR data on the GPU; the others
+            // below, timed by reason.)
             let f7 = super::tune::foreign_gpu_wait();
-            let kept = if f7 != 0 && s > done_seq() {
-                match self.foreign_on_gpu(reads, s, f7) {
+            let sw = super::tune::gpu_stage_words();
+            // (`join_fast`: refused instead of waiting; the full path takes the command.)
+            let probe = sw != 0 && self.sw_probe && s > done_seq();
+            if probe {
+                SW[8].fetch_add(1, Ordering::Relaxed);
+                waited.get_or_insert_with(std::time::Instant::now);
+            }
+            self.sw_why = None;
+            let kept = if !probe && (f7 != 0 || sw != 0) && s > done_seq() {
+                let redone = waited.is_some();
+                match self.foreign_on_gpu(reads, s, f7, redone) {
                     Ok(()) => None,
                     Err(k) => Some((k, std::time::Instant::now())),
                 }
             } else {
                 None
             };
-            if s > done_seq() && (f7 == 0 || kept.is_some()) {
+            if !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some()) {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
@@ -19638,8 +19846,13 @@ impl Exec {
                 tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));
                 if let Some((k, t)) = kept {
+                    let ns = t.elapsed().as_nanos() as u64;
                     F7_KEPT[k][0].fetch_add(1, Ordering::Relaxed);
-                    F7_KEPT[k][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    F7_KEPT[k][1].fetch_add(ns, Ordering::Relaxed);
+                    if let Some(r) = self.sw_why.take() {
+                        SW_KEPT[r][0].fetch_add(1, Ordering::Relaxed);
+                        SW_KEPT[r][1].fetch_add(ns, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -19663,9 +19876,16 @@ impl Exec {
     /// labels), textures uploaded from guest memory (their change checks and CPU detiling read
     /// it; their uploads go ahead of the batch, `images::flush_uploads`). Ok: waited for on the
     /// GPU; Err: the reason (`F7_WHY` index) it stays on the CPU.
-    fn foreign_on_gpu(&mut self, reads: &[(u64, u64)], s: u64, mode: u64) -> Result<(), usize> {
+    fn foreign_on_gpu(&mut self, reads: &[(u64, u64)], s: u64, mode: u64, redone: bool) -> Result<(), usize> {
         let why = self.sync_why;
-        if why != SYNC_DRAW_INDICES {
+        // (`tune gpu_stage_words`: a stage's data loads, `stage_words_on_gpu`.)
+        if (why == SYNC_CS_READS || why == SYNC_DRAW_READS) && super::tune::gpu_stage_words() != 0 {
+            return self.stage_words_on_gpu(reads, s, redone).map_err(|r| {
+                self.sw_why = Some(r);
+                why
+            });
+        }
+        if why != SYNC_DRAW_INDICES || mode == 0 {
             return Err(why.min(4));
         }
         // (Held work's reads are checked again when it settles, against memory as it is then.)
@@ -19739,6 +19959,335 @@ impl Exec {
             f7_verify_note(s, reads);
         }
         Ok(())
+    }
+
+    /// `tune gpu_stage_words`: the stage whose reads the next `sync_for_stage` syncs (`p`; None
+    /// after it), which of the command's stages it is (0 a compute or vertex stage, 1 a pixel
+    /// stage), whether a draw's, and why it may not take GPU copies (`refuse`, a `SW_WHY` index).
+    fn sw_set(&mut self, p: Option<&Prepared>, stage: u8, draw: bool, refuse: Option<usize>) {
+        self.sw_prep = p.map_or(0, |p| p as *const Prepared as usize);
+        self.sw_stage = stage;
+        self.sw_draw = draw;
+        self.sw_elig = refuse.map_or(0, |r| r as u8 + 1);
+    }
+
+    /// `tune gpu_stage_words`: the reads of the stage being synced (`sw_prep`) hit the unfinished
+    /// batch `s` of another queue, which the CP would wait for on the CPU. Where every word
+    /// unfinished batches write there is one of the stage's data loads (`Found::data_loads`,
+    /// `Plan::load_data`: words only copied into its SGPR data, which the shader reads; no
+    /// pointer, descriptor or other word the CPU interprets) the CP does not wait: those ranges
+    /// are copied into the stage's SGPR data on the GPU once it is bound (`sw_copy`), after their
+    /// writers: a compute writer through the compute queue's timeline (`xq_need`), a main-queue
+    /// writer by the main queue's order (each batch begins with a full barrier), or, for a batch
+    /// on the compute family's queue, its wait for the main queue's progress (`submit_batch`).
+    /// The preparation's other words had no writer in flight, so they hold. The same CPU-side
+    /// writes as `foreign_on_gpu`'s keep the wait (deferred or end-of-pipe CP writes, write-backs
+    /// the CPU stores, homes). `redone`: this sync waited already (the caller prepares the stage
+    /// again from memory). Err: the reason (`SW_WHY`).
+    fn stage_words_on_gpu(&mut self, reads: &[(u64, u64)], s: u64, redone: bool) -> Result<(), usize> {
+        // (Not armed: a sync of the command after its first, before it is prepared again.)
+        if self.sw_prep == 0 {
+            return Err(SWR_REDONE);
+        }
+        if self.sw_elig != 0 {
+            return Err(self.sw_elig as usize - 1);
+        }
+        if redone {
+            return Err(SWR_REDONE);
+        }
+        // (Held work's reads are checked again when it settles; a parallel worker's batch may lose
+        // its leading barrier to an earlier part of its run, `seamless_replay`.)
+        if self.held || self.past || self.past_grow || self.deferred || self.par_worker {
+            return Err(SWR_HELD);
+        }
+        if verify::enabled() || super::capture::capturing() || DEVICE_LOST.load(Ordering::Relaxed) {
+            return Err(SWR_CHECKS);
+        }
+        // SAFETY: the caller set it to the stage whose reads it syncs, alive (and borrowed by
+        // `reads`) for the whole `sync_for_stage` call (`sw_set`).
+        let p: &Prepared = unsafe { &*(self.sw_prep as *const Prepared) };
+        // (GPU-resolved chains copy SGPR data blocks on the CPU; a copy kernel's words are read
+        // by the forwarding, `forward::compute`.)
+        if p.tr.spec.gpu_res != 0 || super::forward::is_copy_kernel(p) {
+            return Err(SWR_USE);
+        }
+        let loads = &p.found.data_loads;
+        if loads.is_empty() {
+            return Err(SWR_WORDS);
+        }
+        let done = done_seq();
+        let pending = |a: u64, n: u64| INFLIGHT.latest(&[(a, n)]).filter(|&x| x > done);
+        let mut hits: Vec<SwHit> = Vec::new();
+        let mut cover: Vec<(u64, u64)> = Vec::with_capacity(loads.len());
+        for &(a, n) in reads {
+            let end = a.saturating_add(n);
+            cover.clear();
+            for d in loads.iter() {
+                let (lo, hi) = (d.addr.max(a), (d.addr + 4 * d.dwords as u64).min(end));
+                if lo >= hi {
+                    continue;
+                }
+                cover.push((lo, hi));
+                if let Some(w) = pending(lo, hi - lo) {
+                    hits.push(SwHit { stage: self.sw_stage, a: lo, n: hi - lo, s: w, xc: 0, off: 4 * d.sgpr as u64 + (lo - d.addr) });
+                }
+            }
+            // The words read there that are no data load's (pointers, descriptors, loads the
+            // plan follows): the CPU interprets them, so their writers keep the wait.
+            cover.sort_unstable();
+            let mut at = a;
+            for &(lo, hi) in cover.iter() {
+                if lo > at && pending(at, lo - at).is_some() {
+                    return Err(SWR_WORDS);
+                }
+                at = at.max(hi);
+            }
+            if at < end && pending(at, end - at).is_some() {
+                return Err(SWR_WORDS);
+            }
+        }
+        // The same guest words may also be read as a pointer, a descriptor or a followed load
+        // (another register pointing there), which the address cover above takes for the data
+        // load's: every word the preparation read that is no data load's (`Found::words` in the
+        // order of `Found::reads`) is checked by where it was read, inside this sync's reads
+        // (forwarded words are not in them).
+        {
+            let words = &p.found.words;
+            let mut data = vec![false; words.len()];
+            for d in loads.iter() {
+                let (w0, w1) = (d.word as usize, d.word as usize + d.dwords as usize);
+                if w1 > data.len() {
+                    return Err(SWR_WORDS);
+                }
+                data[w0..w1].fill(true);
+            }
+            let mut k = 0usize;
+            for &(ra, rn) in p.found.reads.iter() {
+                let m = (rn / 4) as usize;
+                if k + m > data.len() {
+                    return Err(SWR_WORDS);
+                }
+                let mut j = 0usize;
+                while j < m {
+                    if data[k + j] {
+                        j += 1;
+                        continue;
+                    }
+                    let j0 = j;
+                    while j < m && !data[k + j] {
+                        j += 1;
+                    }
+                    let (lo, hi) = (ra + 4 * j0 as u64, ra + 4 * j as u64);
+                    for &(a, n) in reads {
+                        let (x, y) = (lo.max(a), hi.min(a.saturating_add(n)));
+                        if x < y && pending(x, y - x).is_some() {
+                            return Err(SWR_WORDS);
+                        }
+                    }
+                }
+                k += m;
+            }
+            if k != data.len() {
+                return Err(SWR_WORDS);
+            }
+        }
+        if hits.is_empty() {
+            // (Completed since the caller's check: the words may predate it.)
+            return Err(SWR_RACE);
+        }
+        let ranges: Vec<(u64, u64)> = hits.iter().map(|h| (h.a, h.n)).collect();
+        if ranges.iter().any(|&(a, n)| super::homes::overlaps(a, n)) {
+            return Err(SWR_HOME);
+        }
+        // The copy's source: front end 2's mirror inside its span (GPU work writes there; the
+        // copy reads what a buffer binding of the range would), else the guest memory import.
+        let fe2 = super::fe2::on();
+        let mm = super::resident::mirror_mode();
+        let in_mirror = |a: u64, n: u64| a < super::resident::MIRROR_END && a.saturating_add(n) > super::resident::MIRROR_BASE;
+        for &(a, n) in &ranges {
+            if fe2 && super::fe2::in_span(a, n) {
+                continue;
+            }
+            if (fe2 || mm) && in_mirror(a, n) {
+                return Err(SWR_SOURCE);
+            }
+            if span(a, n).is_none() {
+                return Err(SWR_SOURCE);
+            }
+        }
+        let latest = hits.iter().map(|h| h.s).max().unwrap_or(s).max(s);
+        if super::fe2::fallback_pending_upto(latest) {
+            return Err(SWR_CPU_WRITES);
+        }
+        if CP_WRITES.latest(&ranges).is_some() || f7_fx_hit(&ranges) {
+            return Err(SWR_CPU_WRITES);
+        }
+        let xc = XC_WRITES.latest(&ranges).filter(|&c| c > done);
+        let last = hits.iter().map(|h| h.s).max().unwrap_or(s);
+        // (The latest writer a compute batch whose writes there `XC_WRITES` lacks; or one whose
+        // queue's timeline cannot be waited on.)
+        if xc.is_none_or(|c| c < last) && xq_compute_batch(last) {
+            return Err(SWR_TIMELINE);
+        }
+        if xc.is_some_and(|c| super::tune::async_compute() == 1 || ctx().compute.is_none() || !xq_compute_batch(c)) {
+            return Err(SWR_TIMELINE);
+        }
+        if self.f7_ranges.len() + ranges.len() > F7_RANGES_MAX {
+            self.f7_ranges.retain(|e| e.2 > done);
+            if self.f7_ranges.len() + ranges.len() > F7_RANGES_MAX {
+                return Err(SWR_RANGES);
+            }
+        }
+        if self.sw_hits.len() + hits.len() > SW_HITS_MAX {
+            return Err(SWR_RANGES);
+        }
+        if let Some(c) = xc {
+            self.xq_need(c, XR_FOREIGN);
+        }
+        for h in hits.iter_mut() {
+            h.xc = xc.unwrap_or(0);
+        }
+        // (No batch-start copy of them while their writer runs: `pre_copy`.)
+        for &(a, n) in &ranges {
+            self.f7_ranges.push((a, n, latest));
+        }
+        self.sw_hits.extend_from_slice(&hits);
+        self.sw_n += 1;
+        Ok(())
+    }
+
+    /// `tune gpu_stage_words`: the command's ranges left to copy on the GPU (`sw_hits`) waited
+    /// for on the CPU after all, for reason `why` (its stages are prepared again from memory).
+    fn sw_fallback(&mut self, why: usize) {
+        let hits = std::mem::take(&mut self.sw_hits);
+        let n = std::mem::take(&mut self.sw_n);
+        let Some(s) = hits.iter().map(|h| h.s).max() else { return };
+        let t = std::time::Instant::now();
+        if s > done_seq() {
+            FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
+            let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
+            wait_done(s);
+            self.c2_wait(4, t.elapsed().as_nanos() as u64);
+            tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
+        }
+        SW_KEPT[why][0].fetch_add(n.max(1), Ordering::Relaxed);
+        SW_KEPT[why][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// `tune gpu_stage_words`: the command's ranges (`sw_hits`) copied into its stages' SGPR
+    /// data as bound (`targets`: per stage the ring and offset `bind_sgpr` gave), then one
+    /// barrier before the `dst` stages read them. The caller ended any rendering instance and
+    /// records the command right after. A range with no source now (no placement in the
+    /// mirror, no import) is waited for on the CPU, and the CPU stores its bytes into the ring
+    /// (the batch is not submitted yet). `draw`: the command is a draw (counts).
+    fn sw_copy(&mut self, targets: [(vk::Buffer, u64); 2], dst: vk::PipelineStageFlags, draw: bool) {
+        let hits = std::mem::take(&mut self.sw_hits);
+        let avoided = std::mem::take(&mut self.sw_n);
+        if hits.is_empty() {
+            return;
+        }
+        let mode = super::tune::gpu_stage_words();
+        let fe2 = super::fe2::on();
+        let mut copies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(hits.len());
+        let mut by_cpu: Vec<(SwHit, Option<usize>)> = Vec::new();
+        let mut late = 0u64;
+        let mut from_mirror = 0u64;
+        for h in &hits {
+            let (ring, at) = targets[(h.stage & 1) as usize];
+            let host = (0..2).find_map(|w| self.slots[self.cur].rings[w].filter(|r| r.0 == ring && ring != vk::Buffer::null())).map(|r| r.1 as usize + (at + h.off) as usize);
+            if h.xc != 0 {
+                // (Again: the batch may have been closed since the decision.)
+                self.xq_need(h.xc, XR_FOREIGN);
+            }
+            let src = if host.is_none() {
+                None
+            } else if fe2 && super::fe2::in_span(h.a, h.n) {
+                self.fe2_place(h.a, h.n, false).filter(|x| x.2 >= h.n).map(|(b, off, _)| (b, off, true))
+            } else {
+                span(h.a, h.n).map(|(b, start, _)| (b, h.a - start, false))
+            };
+            match src {
+                Some((b, off, mirror)) => {
+                    from_mirror += mirror as u64;
+                    copies.push((b, ring, vk::BufferCopy { src_offset: off, dst_offset: at + h.off, size: h.n }));
+                    if mode >= 2 {
+                        let cell = std::sync::Arc::new(AtomicU64::new(SW_UNSET));
+                        if h.s <= done_seq() {
+                            // (Its writer completed already: memory as a CPU read finds it now.)
+                            if super::cp::guest_readable(h.a, h.n) {
+                                cell.store(f7_hash(h.a, h.n), Ordering::Release);
+                            }
+                        } else {
+                            let mut g = SW_CHECKS.lock();
+                            if g.len() < SW_CHECK_MAX {
+                                g.push((h.s, h.a, h.n, cell.clone()));
+                                SW_CHECKS_N.store(g.len() as u64, Ordering::Release);
+                            }
+                        }
+                        if let Some(p) = host {
+                            self.slots[self.cur].sw_checks.push((p, h.n, h.a, cell));
+                        }
+                    }
+                }
+                None => {
+                    late = late.max(h.s);
+                    by_cpu.push((*h, host));
+                }
+            }
+        }
+        if !copies.is_empty() {
+            let c = ctx();
+            let cmd = self.cmd();
+            let bytes: u64 = copies.iter().map(|x| x.2.size).sum();
+            unsafe {
+                for (src, dst_buf, r) in &copies {
+                    c.device.cmd_copy_buffer(cmd, *src, *dst_buf, std::slice::from_ref(r));
+                }
+                // (Every later stage after the copies, not only the reader's: a later command of
+                // this batch writing a copy's source, a dispatch after a draw's copy, is ordered
+                // after its read.)
+                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ);
+                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, dst | vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            }
+            SW[4].fetch_add(copies.len() as u64, Ordering::Relaxed);
+            SW[5].fetch_add(bytes, Ordering::Relaxed);
+            SW[6].fetch_add(from_mirror, Ordering::Relaxed);
+        }
+        if by_cpu.is_empty() {
+            SW[draw as usize].fetch_add(avoided, Ordering::Relaxed);
+            // (Timed when the writer completes, `sw_done`.)
+            let s = hits.iter().map(|h| h.s).max().unwrap_or(0);
+            let mut g = SW_PEND.lock();
+            if g.len() < SW_PEND_MAX {
+                g.push((s, std::time::Instant::now()));
+                SW_PEND_N.store(g.len() as u64, Ordering::Release);
+            } else {
+                SW[3].fetch_add(avoided, Ordering::Relaxed);
+            }
+            return;
+        }
+        // Waited for on the CPU after all: its bytes as the CPU reads them once the writer
+        // completed, stored into the SGPR data in the ring.
+        let t = std::time::Instant::now();
+        if late > done_seq() {
+            FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
+            let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
+            wait_done(late);
+            self.c2_wait(4, t.elapsed().as_nanos() as u64);
+            tw.end(&self.name, || format!("wait: batch #{late} writing inputs"));
+        }
+        SW[7].fetch_add(by_cpu.len() as u64, Ordering::Relaxed);
+        SW_KEPT[SWR_SOURCE][0].fetch_add(avoided.max(1), Ordering::Relaxed);
+        SW_KEPT[SWR_SOURCE][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        for (h, host) in by_cpu {
+            match host {
+                Some(p) if super::cp::guest_readable(h.a, h.n) => unsafe { std::ptr::copy_nonoverlapping(h.a as *const u8, p as *mut u8, h.n as usize) },
+                _ => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("gpu[{}]: gpu_stage_words: {:#x}+{:#x} could not be stored into its stage's SGPR data (no ring or unreadable)", self.name, h.a, h.n));
+                }
+            }
+        }
     }
 
     /// Whether this queue's outstanding GPU work or deferred CP effects will
@@ -22878,7 +23427,9 @@ impl Exec {
         }
         // What the partial preparation read, synced as a preparation's reads.
         self.sync_readers = [j.proto.addr, 0];
+        self.sw_probe = true;
         let waited = !reads.is_empty() && self.sync_for_stage(&reads, SYNC_CS_READS);
+        self.sw_probe = false;
         self.join_reads = reads;
         if self.stopped {
             return Err(STOPPED.into());
@@ -23293,6 +23844,8 @@ impl Exec {
     /// `indirect`: the arguments' guest address (the GPU reads the group
     /// counts; `groups` is unused).
     fn dispatch_inner(&mut self, cp: &Cp, mut groups: [u32; 3], initiator: u32, indirect: Option<u64>) -> Result<(), String> {
+        self.sw_hits.clear();
+        self.sw_n = 0;
         if ballast_progs().is_empty() || ballast_progs().contains(&cs_addr(cp)) {
             ballast_cp(self.ballast_kind, cp.ballast_part());
         }
@@ -23578,7 +24131,11 @@ impl Exec {
         }
         lap.mark(0);
         self.sync_readers = [p.addr, 0];
+        // (`tune gpu_stage_words`: its data loads another queue's batch writes may be copied on
+        // the GPU, `stage_words_on_gpu`; only in this first sync of the command.)
+        self.sw_set(Some(&p), 0, false, None);
         let mut redo = self.sync_for_stage(&p.reads, SYNC_CS_READS);
+        self.sw_set(None, 0, false, None);
         // A compute queue's stage whose reads forwarded copies covered (no wait): its words are
         // checked as they are now. Moved since the preparation (the copy's entry was replaced),
         // or `tune forward_compute` 2 (check): the wait, and the words from memory compared.
@@ -23601,6 +24158,10 @@ impl Exec {
         // (The rest of the stage, a preparation again included, reads memory: entries recorded
         // during a wait were never checked against their writers.)
         super::forward::suspend_stage();
+        if redo && !self.sw_hits.is_empty() {
+            // (Prepared again from memory: its copies' writers waited for on the CPU after all.)
+            self.sw_fallback(SWR_REDONE);
+        }
         if redo {
             if self.stopped {
                 return Err(STOPPED.into());
@@ -23631,7 +24192,8 @@ impl Exec {
         // `tune join`: a later command of the open batched run, recorded as its data alone
         // (2: only predicted here, and compared where the full path appends it).
         let mut join_pred: Option<Vec<u32>> = None;
-        if join_mode != 0 && indirect.is_none() && !lod_rotated {
+        // (Not with words left to copy on the GPU: a join writes its block alone.)
+        if join_mode != 0 && indirect.is_none() && !lod_rotated && self.sw_hits.is_empty() {
             let start_zero = (0x204..0x207).all(|x| cp.reg(Space::Sh, x) == 0);
             if let Some(mut run) = self.cs_run.take() {
                 match self.join_try(&run, &mut p, groups, initiator, start_zero) {
@@ -23977,6 +24539,12 @@ impl Exec {
         }
         lap.mark(10);
         self.end_rendering();
+        // (`tune gpu_stage_words`: data loads another queue's batch writes, copied into the SGPR
+        // data on the GPU after it, `sw_copy`.)
+        let sw_used = !self.sw_hits.is_empty();
+        if sw_used {
+            self.sw_copy([(ring, at), (vk::Buffer::null(), 0)], vk::PipelineStageFlags::COMPUTE_SHADER, false);
+        }
         let c = ctx();
         let qp = self.slots[self.cur].queries;
         let ti = self.batch_shaders.len() as u32;
@@ -24352,7 +24920,8 @@ impl Exec {
                             && super::fe2::on()
                             && !join_census_on()
                             && !cull_census_on()
-                            && !super::forward::is_copy_kernel(&p))
+                            && !super::forward::is_copy_kernel(&p)
+                            && !sw_used)
                         .then(|| {
                             Box::new(JoinRun {
                                 lay: JoinLay::of(&p.found),
@@ -24747,6 +25316,7 @@ pub fn status() -> String {
         + &cpw_lazy_line()
         + &xq_line()
         + &foreign_gpu_line()
+        + &gpu_words_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

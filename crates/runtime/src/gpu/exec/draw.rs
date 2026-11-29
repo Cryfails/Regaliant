@@ -2448,6 +2448,8 @@ impl Exec {
     /// Records the draw; Ok(false) when it has no effect here.
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
         self.fe2_min_want = u32::MAX;
+        self.sw_hits.clear();
+        self.sw_n = 0;
         let delta_at = self.delta.at.take();
         if a.count == 0 || a.instances == 0 {
             return Ok(false);
@@ -2694,7 +2696,24 @@ impl Exec {
         }
         self.sync_readers = [vs.addr, ps.as_ref().map_or(0, |p| p.addr)];
         // Each stage's reads in place (no combined copy per draw).
-        let waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_stage(&p.reads, SYNC_DRAW_READS));
+        // (`tune gpu_stage_words`: a stage's data loads another queue's batch writes may be
+        // copied on the GPU, `Exec::stage_words_on_gpu`; not a batched draw's, whose runs append
+        // data blocks alone, nor one whose size constants the upscaler patches.)
+        let sw_refuse = (batched || gpu_pair.is_some() || self.out_sub.is_some() || self.up_consts.is_some()).then_some(super::SWR_USE);
+        self.sw_set(Some(&vs), 0, true, sw_refuse);
+        let mut waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
+        if let Some(p) = ps.as_ref() {
+            // (Nor a pixel stage measuring LOD statistics: its fallback, `lod_fallback`, prepares
+            // it again from memory with another SGPR layout.)
+            self.sw_set(Some(p), 1, true, sw_refuse.or(lod_measure.then_some(super::SWR_USE)));
+            waited |= self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
+        }
+        self.sw_set(None, 0, false, None);
+        if waited && !self.sw_hits.is_empty() {
+            // (Both stages prepared again from memory: their copies' writers waited for on the
+            // CPU after all.)
+            self.sw_fallback(super::SWR_REDONE);
+        }
         if self.stopped {
             return Err(super::STOPPED.into());
         }
@@ -2814,6 +2833,12 @@ impl Exec {
         let mut keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
         let has_sig = delta_mode != 0 && !batched && gpu_pair.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
         let mut delta = if has_sig { self.delta_check(delta_at, keys, &sig, a.index.is_some()) } else { None };
+        if delta.is_some() && !self.sw_hits.is_empty() {
+            // (A buffer-delta draw keeps the rendering instance, which the copies of
+            // `tune gpu_stage_words` end: taken back.)
+            delta = None;
+            self.delta.counts[1] = self.delta.counts[1].wrapping_sub(1);
+        }
         if delta.is_some() && self.held {
             // A held executor's reads and its own clears and reloads, as the
             // full path notes and checks them (`sync_textures`, `held_hit`).
@@ -3288,6 +3313,7 @@ impl Exec {
         bounds.clear();
         let mut sgpr_at = [0u64; 2];
         let mut sgpr_ring = vk::Buffer::null();
+        let mut sw_rings = [vk::Buffer::null(); 2];
         let mut notes: [Option<([u64; 3], bool)>; 2] = [None; 2];
         // A buffer-delta draw's images and samplers are the last draw's
         // while their memos' generations and the frame hold.
@@ -3353,8 +3379,16 @@ impl Exec {
             let (ring, at) = self.bind_sgpr(p, &mut b)?;
             sgpr_at[k] = at;
             sgpr_ring = ring;
+            sw_rings[k] = ring;
             bounds.push(b);
             lap.mark(10 + k.min(1));
+        }
+        // (`tune gpu_stage_words`: data loads another queue's batch writes, copied into the
+        // stages' SGPR data on the GPU after it, outside a rendering instance; the instance
+        // logic below begins one again.)
+        if !self.sw_hits.is_empty() {
+            self.end_rendering();
+            self.sw_copy([(sw_rings[0], sgpr_at[0]), (sw_rings[1], sgpr_at[1])], vk::PipelineStageFlags::ALL_GRAPHICS, true);
         }
         if profiling() {
             // Buffer placements of the draw's stages (vertex stage first), under

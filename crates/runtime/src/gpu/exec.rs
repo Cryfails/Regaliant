@@ -16176,7 +16176,7 @@ impl Exec {
 
     fn fe2_place_any(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
         if !super::fe2::callers_on() {
-            if super::fe2census::on() || super::fe2::quiet_census_on() || super::fe2::up_census_on() {
+            if super::fe2census::on() || super::fe2::quiet_census_on() || super::fe2::up_census_on() || super::takealloc::on() {
                 super::fe2::set_caller(&self.name);
             }
             return self.fe2_place_inner(base, size, written);
@@ -16303,6 +16303,7 @@ impl Exec {
         let run = Some(self.fe2_share()).filter(|r| r.0 != 0 && super::fe2::run_any(r.0)).unwrap_or((0, 0));
         let mine_any = !mine.is_empty() || run.0 != 0;
         if super::takealloc::on() {
+            super::takealloc::set_binding(lo, hi, !self.fe2_unsized, want);
             super::takealloc::place(lo, hi, super::FRAMES.load(Ordering::Relaxed), super::fe2::caller_class());
         }
         // (The run answer table's key, read before the check: `tune run_answers`, `fe2::run_ans_gens`.)
@@ -16327,6 +16328,9 @@ impl Exec {
             &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up),
             &fe2_armable,
         );
+        if super::takealloc::on() {
+            super::takealloc::clear_binding();
+        }
         // Past a label wait the CPU may write the pages it rewrites every
         // frame again before the label (FINDINGS.md 2026-10-29): a small
         // binding's such pages are uploaded as they are when the stretch

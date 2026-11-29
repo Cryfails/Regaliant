@@ -512,7 +512,8 @@ pub fn arena_units() -> Vec<(u64, u64)> {
 /// mask at +0x728; each block descriptor has a 128-bit unit bitmap per tag
 /// at +0x28 + 16 x index (eboot+0x7fe540 frees a tag's chunks).
 pub fn arena_tags() -> Vec<(u32, u64, u64, Vec<(u64, u64)>)> {
-    let Some(arena) = allocators().into_iter().find(|a| a.pool == 1 && a.mtype == 2 && a.name == "Default TaggedArena").map(|a| a.ptr) else { return Vec::new() };
+    let known = GPU_ARENA.load(Ordering::Relaxed);
+    let Some(arena) = (known != 0).then_some(known).or_else(|| allocators().into_iter().find(|a| a.pool == 1 && a.mtype == 2 && a.name == "Default TaggedArena").map(|a| a.ptr)) else { return Vec::new() };
     let (Some(unit), Some(mask)) = (rd64(arena + 0x88), rd64(arena + 0x728)) else { return Vec::new() };
     let mut out = Vec::new();
     for i in 0..64u32 {
@@ -578,24 +579,40 @@ pub extern "sysv64" fn frame_alloc_hook(regs: *const u64, _arg: u32) {
 /// The GPU arena's object once found (0: not yet).
 static GPU_ARENA: AtomicU64 = AtomicU64::new(0);
 /// Each frame allocator slot's cursor and chunk end at the last submission.
-static CURSORS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32), (u64, u64)>>> = parking_lot::Mutex::new(None);
+static CURSORS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32), (u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 /// At submissions, the GPU arena's frame allocators' cursors: [bytes advanced
 /// within a chunk, chunk switches, bytes left in the old chunks at a switch,
 /// submissions sampled, cursors past their MiB's high-water mark (the
 /// allocation table missed allocations), the largest such excess, cursors
-/// behind it, cursors compared].
-static ADV: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// behind it, cursors compared, cursors parked in a freed unit (hwm 0, generation advanced since the
+/// last sample: not a missed allocation, counted apart from ADV[4])].
+static ADV: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
-/// Allocations the table missed (`ADV[4]`) and cursors compared (`ADV[7]`), sampled at title submissions
-/// with `DS_ENGINE_CENSUS=1` (`take_by_alloc`'s gate).
+/// Real allocation misses (`ADV[4]`: a cursor past its MiB's mark, not parked in a freed unit) and
+/// cursors compared (`ADV[7]`), sampled at title submissions with `DS_ENGINE_CENSUS=1`.
 pub fn table_misses() -> (u64, u64) {
     (ADV[4].load(Ordering::Relaxed), ADV[7].load(Ordering::Relaxed))
+}
+
+/// Cursors parked in a freed unit (counted apart from the real misses) and the largest real excess.
+pub fn table_parked() -> (u64, u64) {
+    (ADV[8].load(Ordering::Relaxed), ADV[5].load(Ordering::Relaxed))
+}
+
+/// `profile reset`: the cursor census counts again.
+pub fn reset_table_misses() {
+    for i in [4, 5, 6, 7, 8] {
+        ADV[i].store(0, Ordering::Relaxed);
+    }
 }
 
 /// A title submission is about to be handed to the GPU (`gpu::submit`, on the
 /// title's thread): the census samples the GPU arena's frame allocators'
 /// cursors (C2's measure: what the title wrote there since the last one).
 pub fn on_submit() {
+    if crate::gpu::takealloc::on() {
+        crate::gpu::takealloc::note_submit();
+    }
     if !census_on() {
         return;
     }
@@ -623,19 +640,29 @@ pub fn on_submit() {
             // holding its last byte. The inserted code stores the mark before
             // the allocator moves the cursor, so a cursor past it means
             // allocations the code never saw.
+            let gen_now;
             {
                 let lm = (cur - 1) >> 20;
-                let hwm = alloc_entry(lm) & 0x1F_FFFF;
+                let ent = alloc_entry(lm);
+                let hwm = ent & 0x1F_FFFF;
+                gen_now = ent >> 32;
                 let off = cur - (lm << 20);
                 if off > hwm {
-                    ADV[4].fetch_add(1, Ordering::Relaxed);
-                    ADV[5].fetch_max(off - hwm, Ordering::Relaxed);
+                    // (A cursor still parked at the end of a unit whose tag was just freed (hwm 0, a new
+                    // generation) is not a missed allocation.)
+                    let parked = hwm == 0 && m.get(&(fa, slot)).map_or(gen_now > 0, |x| x.2 != gen_now);
+                    if parked {
+                        ADV[8].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ADV[4].fetch_add(1, Ordering::Relaxed);
+                        ADV[5].fetch_max(off - hwm, Ordering::Relaxed);
+                    }
                 } else if off < hwm {
                     ADV[6].fetch_add(1, Ordering::Relaxed);
                 }
                 ADV[7].fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(&(pc, pe)) = m.get(&(fa, slot)) {
+            if let Some(&(pc, pe, _)) = m.get(&(fa, slot)) {
                 if cur >= pc && cur <= pe {
                     ADV[0].fetch_add(cur - pc, Ordering::Relaxed);
                 } else if cur != pc {
@@ -643,7 +670,7 @@ pub fn on_submit() {
                     ADV[2].fetch_add(pe.saturating_sub(pc), Ordering::Relaxed);
                 }
             }
-            m.insert((fa, slot), (cur, end));
+            m.insert((fa, slot), (cur, end, gen_now));
         }
     }
     drop(g);
@@ -739,6 +766,74 @@ fn alloc_table_init() {
     if !p.is_null() {
         ALLOC.store(p, Ordering::Release);
     }
+    // (`take_by_alloc`'s per-page allocation stamps, only with the switch on at boot.)
+    if crate::gpu::takealloc::on() {
+        let pl = std::alloc::Layout::array::<u64>(MIB_ENTRIES as usize).expect("layout");
+        let ml = std::alloc::Layout::array::<u32>(MIB_ENTRIES as usize).expect("layout");
+        let (pp, mp) = unsafe { (std::alloc::alloc_zeroed(pl) as *mut u64, std::alloc::alloc_zeroed(ml) as *mut u32) };
+        if !pp.is_null() && !mp.is_null() {
+            MEV.store(mp, Ordering::Release);
+            PEV.store(pp, Ordering::Release);
+        }
+    }
+}
+
+/// Per MiB: the pointer (as u64, 0: none yet) to a block of 256 u32, one per page: the epoch
+/// (`precache::epoch`, low 32 bits) of the last allocation event touching the page (0: none). Written
+/// by the inserted code (`alloc_insert_code`); blocks are made for the arena's MiBs by `page_ev_refresh`.
+static PEV: std::sync::atomic::AtomicPtr<u64> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// Per MiB: the largest stamp of its pages (the latest allocation event in it).
+static MEV: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// Whether the inserted allocation code stamps pages.
+static PEV_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the inserted allocation code was built with the page stamps.
+pub fn pev_hooked() -> bool {
+    PEV_HOOKED.load(Ordering::Relaxed)
+}
+
+/// MiB `m`'s page stamps (256), when its block exists.
+pub fn pev_block(m: u64) -> Option<&'static [std::sync::atomic::AtomicU32]> {
+    let t = PEV.load(Ordering::Relaxed);
+    if t.is_null() || m >= MIB_ENTRIES {
+        return None;
+    }
+    let p = unsafe { std::ptr::read_volatile(t.add(m as usize)) } as *const std::sync::atomic::AtomicU32;
+    (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, 256) })
+}
+
+/// MiB `m`'s latest stamp.
+pub fn mev_of(m: u64) -> u32 {
+    let t = MEV.load(Ordering::Relaxed);
+    if t.is_null() || m >= MIB_ENTRIES {
+        return 0;
+    }
+    unsafe { std::ptr::read_volatile(t.add(m as usize)) }
+}
+
+/// Makes the page-stamp blocks of the arena's MiBs (every 2 s at most, from a title submission) and
+/// returns the arena's span (lo, hi) when it did.
+pub fn page_ev_refresh() -> Option<(u64, u64)> {
+    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let t = PEV.load(Ordering::Relaxed);
+    let arena = arena_owner();
+    if t.is_null() || arena == 0 {
+        return None;
+    }
+    let mut g = LAST.lock();
+    if g.is_some_and(|x| x.elapsed().as_secs() < 2) {
+        return None;
+    }
+    *g = Some(std::time::Instant::now());
+    let (lo, hi) = census().into_iter().find(|x| x.0 == arena).map(|x| (x.2, x.3))?;
+    for m in (lo >> 20)..(hi >> 20).min(MIB_ENTRIES) {
+        let slot = unsafe { t.add(m as usize) };
+        if unsafe { std::ptr::read_volatile(slot) } == 0 && owner(m << 20) == arena {
+            let b = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::array::<u32>(256).expect("layout")) } as u64;
+            unsafe { std::ptr::write_volatile(slot, b) };
+        }
+    }
+    Some((lo, hi))
 }
 
 /// The table entry of MiB `m` (`ALLOC`), for the coherence census.
@@ -772,14 +867,23 @@ pub fn alloc_insert_code(_counter: u64) -> Vec<u8> {
         return Vec::new();
     }
     let arena_cell = &GPU_ARENA as *const AtomicU64 as u64;
+    let (pev_t, mev_t) = (PEV.load(Ordering::Relaxed) as u64, MEV.load(Ordering::Relaxed) as u64);
+    let with_pev = pev_t != 0 && mev_t != 0;
+    let epoch_a = crate::gpu::precache::epoch_addr();
     let build = || -> Result<Vec<u8>, IcedError> {
         let mut a = CodeAssembler::new(64)?;
         let mut lp = a.create_label();
         let mut out = a.create_label();
         let mut same = a.create_label();
+        let mut nostamp = a.create_label();
+        let mut stamp = a.create_label();
         a.lea(rsp, ptr(rsp - 0x80))?; // System V red zone
         for r in [rsi, rdi, r8, r9, r10, r11] {
             a.push(r)?;
+        }
+        if with_pev {
+            a.push(rbx)?;
+            a.push(r13)?;
         }
         a.mov(rcx, qword_ptr(r15 + 0x88))?;
         a.mov(rdx, arena_cell)?;
@@ -817,9 +921,36 @@ pub fn alloc_insert_code(_counter: u64) -> Vec<u8> {
         a.sub(r10, r11)?;
         a.or(rdx, r10)?;
         a.mov(qword_ptr(r8 + rcx * 8), rdx)?;
+        if with_pev {
+            // The page stamps: the epoch into each page the segment [rdi, r9) touches, and the MiB's latest.
+            a.mov(rbx, pev_t)?;
+            a.mov(rbx, qword_ptr(rbx + rcx * 8))?;
+            a.test(rbx, rbx)?;
+            a.jz(nostamp)?;
+            a.mov(r13, epoch_a)?;
+            a.mov(r13d, dword_ptr(r13))?;
+            a.mov(r10, rdi)?;
+            a.and(r10, 0xFFFFF)?;
+            a.shr(r10, 12)?;
+            a.lea(r11, ptr(r9 - 1))?;
+            a.and(r11, 0xFFFFF)?;
+            a.shr(r11, 12)?;
+            a.set_label(&mut stamp)?;
+            a.mov(dword_ptr(rbx + r10 * 4), r13d)?;
+            a.inc(r10)?;
+            a.cmp(r10, r11)?;
+            a.jbe(stamp)?;
+            a.mov(rdx, mev_t)?;
+            a.mov(dword_ptr(rdx + rcx * 4), r13d)?;
+            a.set_label(&mut nostamp)?;
+        }
         a.mov(rdi, r9)?;
         a.jmp(lp)?;
         a.set_label(&mut out)?;
+        if with_pev {
+            a.pop(r13)?;
+            a.pop(rbx)?;
+        }
         for r in [r11, r10, r9, r8, rdi, rsi] {
             a.pop(r)?;
         }
@@ -827,7 +958,10 @@ pub fn alloc_insert_code(_counter: u64) -> Vec<u8> {
         a.assemble(0)
     };
     match build() {
-        Ok(v) => v,
+        Ok(v) => {
+            PEV_HOOKED.store(with_pev, Ordering::Relaxed);
+            v
+        }
         Err(e) => {
             crate::warn!("engine map: the arena's allocation code: {e}");
             Vec::new()

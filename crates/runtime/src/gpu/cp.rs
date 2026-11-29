@@ -357,6 +357,8 @@ pub struct Cp {
     par_skip: (u64, u64),
     /// Its commands (`tune cp_classes`: serial commands by run length).
     par_skip_n: usize,
+    /// Why its scan ended (`PlanScan::why`; `tune cp_phases`: serial commands by why).
+    par_skip_why: usize,
     /// The next run planned before the stretch past a run settled (`plan_ahead`).
     pre_plan: Option<Box<PrePlan>>,
     /// `tune pipe_runs`: `par_plan` plans a pipelined next run (`ParRun::gated`; its mode, 1 or
@@ -1205,6 +1207,25 @@ const RUN_EVENT_KINDS: usize = RUN_EVENT_TYPES.len();
 /// What ended a graphics run in `par::note_run`'s statistics: an indirect command after an event
 /// it went across (`tune run_events`).
 const RUN_END_INDIRECT: usize = 0x134;
+
+/// The `flightrec::SER_WHY_NAMES` bucket of a run left serial whose scan ended for `why`
+/// (`PlanScan::why`) with `n` commands (`tune cp_phases`).
+fn serial_why(why: usize, n: usize) -> usize {
+    if n >= 32 {
+        return 9;
+    }
+    match why {
+        0x207 => 1,
+        RUN_END_INDIRECT => 3,
+        w if (0x200..0x240).contains(&w) && RUN_EVENT_TYPES.iter().any(|e| e.0 as usize == w - 0x200) => 2,
+        w if (0x200..0x240).contains(&w) => 3,
+        w if w == op::WAIT_REG_MEM as usize || w == op::WAIT_REG_MEM64 as usize => 4,
+        0x10C => 6,
+        0x100..=0x12F => 7,
+        0x130..=0x13F => 8,
+        _ => 5,
+    }
+}
 
 /// The `RUN_EVENT_TYPES` kind of an EVENT_WRITE with `n` payload dwords, the first `dw0`, that a
 /// graphics run goes across at `level` (`tune run_events`); None: it ends the run.
@@ -2691,6 +2712,7 @@ impl Cp {
             par: None,
             par_skip: (0, 0),
             par_skip_n: 0,
+            par_skip_why: 0,
             pre_plan: None,
             gating: 0,
             pipe_next: None,
@@ -4107,6 +4129,10 @@ impl Cp {
     /// whether the run splits (the main graphics command processor's rule).
     fn plan_ahead(&mut self, f: &Fetched, from: u64, end: u64) -> bool {
         let t = Instant::now();
+        let ph = self.main_gfx && super::flightrec::phases() != 0;
+        if ph {
+            super::flightrec::phase(super::flightrec::PH_PLAN);
+        }
         self.pre_plan = None;
         let scan = self.plan_scan(f, from, end);
         let n = scan.ends.len();
@@ -4116,6 +4142,10 @@ impl Cp {
         if n < par_min || chunks < 2 {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
+            self.par_skip_why = scan.why;
+            if ph {
+                super::flightrec::count(super::flightrec::C_LEFT);
+            }
             return false;
         }
         let start = self.chunk_state();
@@ -4188,6 +4218,11 @@ impl Cp {
         }
         // (Profile: `tune cp_classes`, `PLAN_PHASES`.)
         let mut lap = PlanLaps(super::tune::cp_classes().then(Instant::now));
+        // (`tune cp_phases`: the flight recorder's split of the graphics CP's time.)
+        let ph = self.main_gfx && super::flightrec::phases() != 0;
+        if ph {
+            super::flightrec::phase(super::flightrec::PH_PLAN);
+        }
         let k = if self.compute { compute_workers() } else { super::par::workers() };
         // A pipelined next run (`tune pipe_runs` 1 and 3, the stop "next run"): planned while the
         // stretch past the run before it is held and that run's chunks may still record; what
@@ -4233,6 +4268,10 @@ impl Cp {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
+            self.par_skip_why = why;
+            if ph {
+                super::flightrec::count(super::flightrec::C_LEFT);
+            }
             if self.main_gfx && super::tune::cp_classes() {
                 self.run_watch = Some((run_end, super::precache::epoch() as u32, Instant::now()));
                 RUN_EPOCHS[0].fetch_add(1, Ordering::Relaxed);
@@ -4252,6 +4291,11 @@ impl Cp {
             if skip {
                 self.par_skip = (end, run_end);
                 self.par_skip_n = n;
+                // (Serial commands by why: not split for its held work, as not planned.)
+                self.par_skip_why = usize::MAX;
+                if ph {
+                    super::flightrec::count(super::flightrec::C_LEFT);
+                }
                 HELD_RUNS[10].fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -4509,6 +4553,9 @@ impl Cp {
         }
         let buf = self.cur_buf;
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None });
+        if ph {
+            super::flightrec::count(super::flightrec::C_SPLIT);
+        }
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -4520,6 +4567,9 @@ impl Cp {
     /// state from its end, or from the packet where the worker stopped.
     /// Returns where to continue.
     fn par_collect(&mut self) -> u64 {
+        if self.main_gfx && super::flightrec::phases() != 0 {
+            super::flightrec::phase(super::flightrec::PH_COLLECT);
+        }
         if self.par.as_ref().is_some_and(|p| p.held) {
             return self.held_collect();
         }
@@ -5171,6 +5221,9 @@ impl Cp {
 
     /// Settles what was recorded past a parallel run or a label wait.
     fn settle_held(&mut self) -> Option<u64> {
+        if self.main_gfx && super::flightrec::phases() != 0 {
+            super::flightrec::phase(super::flightrec::PH_COLLECT);
+        }
         if self.past_wait.is_some() {
             self.past_wait_settle()
         } else {
@@ -5230,6 +5283,9 @@ impl Cp {
     /// dropped (`Exec::past_drop`) and execution goes on from the run's end
     /// (or a stopped chunk's stop, as `par_collect` would). Returns where.
     fn past_settle(&mut self) -> Option<u64> {
+        if self.main_gfx && super::flightrec::phases() != 0 {
+            super::flightrec::phase(super::flightrec::PH_COLLECT);
+        }
         let past = self.past.take().unwrap();
         let held = self.held.take();
         let (why, at) = held.as_ref().and_then(|h| h.stop).unwrap_or(("stopped", past.pr.end));
@@ -6801,6 +6857,8 @@ impl Cp {
             SERIAL_WHY[8].fetch_add(1, Ordering::Relaxed);
         }
         let acb_ops = self.compute && super::tune::cp_classes() && self.name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()) == Some(super::tune::cp_classes_acb());
+        // The flight recorder's split of the graphics CP's time by phase (`tune cp_phases`).
+        let ph = if self.main_gfx { super::flightrec::phases() } else { 0 };
         loop {
             if cur >= end {
                 // Past a run, the buffer's end is a stop (what was recorded
@@ -7165,6 +7223,43 @@ impl Cp {
                     break;
                 }
             }
+            if ph != 0 {
+                use super::flightrec as fr;
+                let cmd = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
+                let (k, c) = if self.par.is_some() {
+                    (fr::PH_OWN, fr::C_OWN)
+                } else if self.past_wait.is_some() {
+                    (fr::PH_PASTWAIT, fr::C_PASTWAIT)
+                } else if self.past.is_some() {
+                    (fr::PH_PAST, fr::C_PAST)
+                } else {
+                    let k = if ph < 2 {
+                        fr::PH_SERIAL
+                    } else if cmd {
+                        fr::PH_CMD
+                    } else if matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM) {
+                        fr::PH_SYNC
+                    } else if matches!(opcode, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) {
+                        fr::PH_LABEL
+                    } else if opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) {
+                        fr::PH_PRIV
+                    } else if opcode == op::NOP || opcode == op::INDIRECT_BUFFER || is_state(opcode) {
+                        fr::PH_SERIAL
+                    } else {
+                        fr::PH_CPW
+                    };
+                    if cmd {
+                        // (Why its run was left serial: the plan that passed it, if one did.)
+                        let planned = self.par_skip.0 == end && cur < self.par_skip.1 && self.par_skip_why != usize::MAX;
+                        fr::count(fr::C_WHY + if planned { serial_why(self.par_skip_why, self.par_skip_n) } else { 0 });
+                    }
+                    (k, fr::C_SERIAL)
+                };
+                fr::phase(k);
+                if cmd {
+                    fr::count(c);
+                }
+            }
             let flow = self.packet(opcode, h, cur, n, &p);
             self.wait_ctx = None;
             self.compile_ctx.set(None);
@@ -7215,6 +7310,9 @@ impl Cp {
             }
             if self.held.is_none() && self.exec.as_ref().is_some_and(|e| e.submit_requested()) {
                 let ta = class_start(acb_ops);
+                if ph != 0 {
+                    super::flightrec::phase(super::flightrec::PH_SUBMIT);
+                }
                 self.submit_gpu("label");
                 acb_op_end(1, ta);
             }
@@ -7270,8 +7368,14 @@ impl Cp {
                 CMDBUF_MERGED.fetch_add(1, Ordering::Relaxed);
             } else {
                 let t = class_start(classes);
+                if ph != 0 {
+                    super::flightrec::phase(super::flightrec::PH_SUBMIT);
+                }
                 self.submit_gpu("cmdbuf");
                 class_end(9, t);
+            }
+            if ph != 0 {
+                super::flightrec::phase(super::flightrec::PH_OUT);
             }
         }
     }
@@ -8617,6 +8721,22 @@ enum Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tune cp_phases`: a run left serial goes to the bucket of the packet its scan ended at
+    /// (`PlanScan::why`), runs of 32 commands or more to their own.
+    #[test]
+    fn cp_phases_serial_why_buckets() {
+        assert_eq!(serial_why(0x207, 3), 1);
+        assert_eq!(serial_why(0x210, 3), 2);
+        assert_eq!(serial_why(0x200 + 0x15, 3), 3);
+        assert_eq!(serial_why(RUN_END_INDIRECT, 3), 3);
+        assert_eq!(serial_why(op::WAIT_REG_MEM as usize, 3), 4);
+        assert_eq!(serial_why(op::RELEASE_MEM as usize, 3), 5);
+        assert_eq!(serial_why(0x100 + pop::CONTEXT_STATE as usize, 3), 6);
+        assert_eq!(serial_why(0x100 + pop::FLIP as usize, 3), 7);
+        assert_eq!(serial_why(0x130, 3), 8);
+        assert_eq!(serial_why(0x207, 40), 9);
+    }
 
     /// `tune run_events`: each level crosses its partial flushes and cache events only;
     /// events with an address, and those that write memory, end a run at every level.

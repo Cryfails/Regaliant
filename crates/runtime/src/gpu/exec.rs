@@ -9065,6 +9065,9 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    if super::flightrec::on() {
+        super::flightrec::batch_closed(seq, name, on_c);
+    }
     if let Some(r) = &reset {
         r.state.store(seq, Ordering::Release);
     }
@@ -9088,6 +9091,9 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
             submit_specs(vec![(seq, s)]);
         }
         note_submitted(seq);
+        if super::flightrec::on() {
+            super::flightrec::submitted(&[seq], 0);
+        }
     }
     if fence != vk::Fence::null() {
         let k = on_c as usize;
@@ -9144,6 +9150,8 @@ fn submitter_thread() {
             }
         };
         let tl = super::timeline::mark();
+        let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
+        let fr_seqs: Vec<u64> = if fr != 0 { jobs.iter().map(|j| j.0).collect() } else { Vec::new() };
         SUBMIT_KIND.with(|k| k.set(0));
         let mut specs = Vec::with_capacity(jobs.len());
         let mut last = 0;
@@ -9155,6 +9163,9 @@ fn submitter_thread() {
             }
         }
         submit_specs(specs);
+        if fr != 0 {
+            super::flightrec::submitted(&fr_seqs, fr);
+        }
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });
         note_submitted(last);
     }
@@ -11837,6 +11848,9 @@ fn collect_timestamps(bq: vk::QueryPool, pool: vk::QueryPool, shaders: &[u64], q
     let got_pre = unsafe { c.device.get_query_pool_results(bq, BQ_PRE, &mut pre, vk::QueryResultFlags::TYPE_64) }.is_ok();
     if got_be {
         let start = if got_pre && pre[0] != 0 && pre[0] < be[0] { pre[0] } else { be[0] };
+        if super::flightrec::on() {
+            super::flightrec::gpu_batch(seq, start, be[1]);
+        }
         super::hitch::gpu_batch(queue, seq, start, be[1], shaders.len() as u32, batch_key(shaders), || {
             // Its leading commands and its other operations (copies, fills,
             // merges and their sizes).
@@ -14580,7 +14594,7 @@ impl Exec {
                 // (Whether the GPU had completed the batch already: the wait
                 // is then the releaser's bookkeeping, `SLOT_LAG`.)
                 let gpu_done = (if slot.on_c { ctx().batch_value_c() } else { ctx().batch_value() }) >= slot.seq;
-                let tw = super::timeline::wait_start();
+                let tw = super::timeline::wait_start(super::flightrec::W_SLOT);
                 if !wait_released(slot, Some(std::time::Duration::from_secs(3))) && !super::shutting_down() && !DEVICE_LOST.load(Ordering::Relaxed) {
                     crate::warn!("gpu[{}]: waiting > 3 s for a free batch slot (batch {}, done {}; held {}, past {})", self.name, slot.seq, done_seq(), self.held, self.past);
                     wait_released(slot, None);
@@ -14832,7 +14846,7 @@ impl Exec {
         st.mark(0);
         if self.submit_after > done_seq() {
             // Deferred CP writes that this work may read come first.
-            let tw = super::timeline::wait_start();
+            let tw = super::timeline::wait_start(super::flightrec::W_DEFERRED);
             let t = std::time::Instant::now();
             wait_done(self.submit_after);
             waited = tw.end(&self.name, || format!("wait: deferred CP writes (#{})", self.submit_after));
@@ -18119,7 +18133,7 @@ impl Exec {
         }
         let t0 = profiling().then(std::time::Instant::now);
         self.submit_for("sync");
-        let tw = super::timeline::wait_start();
+        let tw = super::timeline::wait_start(super::flightrec::W_OWN);
         let t = std::time::Instant::now();
         wait_done(self.last_seq);
         tw.end(&self.name, || format!("wait: own batches (#{})", self.last_seq));
@@ -18884,13 +18898,17 @@ impl Exec {
                 // would be.
                 let done = done_seq();
                 if let Some(s) = self.inflight.latest(reads, done) {
+                    let fr = super::flightrec::begin();
                     wait_done(s);
+                    super::flightrec::end(fr, super::flightrec::W_READ);
                 }
             } else if let Some(s) = narrow {
                 // Only this queue's own submitted batches write them: waited for that one writer,
                 // the open batch kept (`read_wait_narrow`).
                 let t = std::time::Instant::now();
+                let fr = super::flightrec::begin();
                 wait_done(s);
+                super::flightrec::end(fr, super::flightrec::W_READ);
                 let ns = t.elapsed().as_nanos() as u64;
                 NARROW_STATS[0].fetch_add(1, Ordering::Relaxed);
                 NARROW_STATS[1].fetch_add(ns, Ordering::Relaxed);
@@ -18943,7 +18961,7 @@ impl Exec {
             if s > done_seq() {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
-                let tw = super::timeline::wait_start();
+                let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
                 let t = std::time::Instant::now();
                 wait_done(s);
                 self.c2_wait(4, t.elapsed().as_nanos() as u64);

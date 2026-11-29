@@ -701,7 +701,8 @@ const FIXES: &[Fix] = &[
     },
     // Diagnosis (`DS_PACE_PAIR=1`): the render thread's submit of a frame with its flip
     // (CRenderContext::SubmitAndFlip, eboot+0x911d60: `push rbp; mov rbp,rsp; push r14`),
-    // logged beside the frame steps to see what pairs a step with its flip.
+    // logged beside the frame steps to see what pairs a step with its flip; with
+    // `DS_FLIGHTREC=1` the flight recorder's render-thread time (`gpu::flightrec`).
     Fix {
         name: "frame submits (diagnosis)",
         offset: 0x911d60,
@@ -709,7 +710,7 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::gamestep::submit_hook },
         kind: "diagnosis",
         why: "logs each frame's submit beside the frame steps",
-        only_with: Some("DS_PACE_PAIR"),
+        only_with: Some("DS_PACE_PAIR|DS_FLIGHTREC"),
     },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application

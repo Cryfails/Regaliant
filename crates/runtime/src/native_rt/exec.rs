@@ -5619,8 +5619,10 @@ struct XStats {
     /// that needed none (no page of theirs written by GPU work since the last drain).
     sync_skipped: u64,
     sync_drains: u64,
-    /// Imports: gathers recorded before a copy from imported guest memory.
+    /// Imports: gathers recorded before a copy from imported guest memory, and the snapshots' pages
+    /// copied from it.
     import_gathers: u64,
+    snap_import_pages: u64,
     sync_late: u64,
     t_sync: Duration,
     sync_rereads: u64,
@@ -6147,9 +6149,20 @@ impl Run {
                 }
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) {
                     let spans = SNAPS.lock().get(&k).map(|s| s.spans.clone()).unwrap_or_default();
-                    if spans.iter().any(|&(p0, p1)| self.gpu_dirty.overlaps(p0, p1)) {
+                    // (`native coherent` with imports: a span imported guest memory covers whole, no
+                    // fill or copy of the GPU's on it since the last drain, reaches the mirror by
+                    // the GPU's copy, in its order, after a gather where GPU work wrote it since the
+                    // last one: no drain for it. The copy taken here then serves the records' load
+                    // words alone, the CPU's words, GPU words still on their way left as they are.)
+                    let imported = |r: &Run, p0: u64, p1: u64| COHERENT.load(Ordering::Relaxed) && r.imports.as_ref().is_some_and(|im| im.covering(p0 << 12, (p1 - p0) << 12).is_some()) && !r.dma_dirty.overlaps(p0, p1);
+                    if spans.iter().any(|&(p0, p1)| self.gpu_dirty.overlaps(p0, p1) && !imported(self, p0, p1)) {
                         self.drain_guest();
                     } else {
+                        if spans.iter().any(|&(p0, p1)| self.dirty_gather.overlaps(p0, p1)) {
+                            let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
+                            let _ = self.guest_point(empty, None, true);
+                            self.stats.import_gathers += 1;
+                        }
                         self.stats.sync_skipped += 1;
                     }
                 }
@@ -6266,8 +6279,34 @@ impl Run {
                         if !items.is_empty() {
                             items.sort_unstable_by_key(|i| i.0);
                             self.stats.snap_bytes += items.iter().map(|i| i.1.len() as u64).sum::<u64>();
+                            // (`native coherent` with imports: the pages imported guest memory
+                            // holds copied from it by the GPU, as the uploads; the rest from here.)
+                            let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
+                            if alone() && COHERENT.load(Ordering::Relaxed) {
+                                if let Some(im) = self.imports.as_ref() {
+                                    items.retain(|(a, b)| {
+                                        let n = b.len() as u64;
+                                        match im.covering(*a, n).filter(|_| !self.dma_dirty.overlaps(*a >> 12, (*a + n + PAGE - 1) >> 12)) {
+                                            Some((buf, off)) => {
+                                                copies.push((buf, off, *a, n));
+                                                false
+                                            }
+                                            None => {
+                                                super::imports::ask(*a);
+                                                true
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            if !copies.is_empty() {
+                                let _ = self.ex.copy_imports(&copies);
+                                self.stats.snap_import_pages += copies.len() as u64;
+                            }
                             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
-                            let _ = self.ex.upload_many(&refs);
+                            if !refs.is_empty() {
+                                let _ = self.ex.upload_many(&refs);
+                            }
                         }
                     }
                     None => self.stats.snaps_missed += 1,
@@ -6714,7 +6753,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB), {} gathers before such a copy", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.import_gathers);
+                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers);
                 }
             }
         }

@@ -791,7 +791,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_sync(k.unwrap_or(10));
                         Ok(())
                     }
-                    _ => Err("usage: native sync [flips]".into()),
+                    // (`native drift`: a drift check at the next flip, no sync before it.)
+                    (Some("drift"), _) => {
+                        native_rt::exec::request_drift();
+                        Ok(())
+                    }
+                    _ => Err("usage: native sync [flips] | native drift".into()),
                 }
             }
             "stick" => {

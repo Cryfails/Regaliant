@@ -1256,6 +1256,15 @@ pub fn request_sync(k: u64) {
     SYNC_REQ.store(k.max(1), Ordering::Relaxed);
 }
 
+/// The control command `native drift` (`request_drift`): a drift check of the frame after the
+/// walk's next flip, with no sync before it: what the executor's own state holds wrong then (a
+/// fault already under way, a gate run's `DRIFT_AT_STATE`).
+static DRIFT_REQ: AtomicBool = AtomicBool::new(false);
+
+pub fn request_drift() {
+    DRIFT_REQ.store(true, Ordering::Relaxed);
+}
+
 /// `DS_NATIVE_EXEC_LOG_SKIPS=<n>` (diagnosis): see `Front::draw_end`.
 fn log_skips() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -4589,6 +4598,10 @@ impl Front {
         // (The control command `native sync <k>`: a sync at the next flip, then a drift check k
         // flips after it, its frame compared with main's: what the executor's own frames get wrong
         // from main's state, the state it carries from frame to frame included.)
+        if continuous() && self.checks >= 2 && self.pending.is_none() && DRIFT_AT.load(Ordering::Relaxed) == 0 && DRIFT_REQ.swap(false, Ordering::Relaxed) {
+            DRIFT_AT.store(self.flips + 1, Ordering::Relaxed);
+            crate::info!("native exec: asked for: a drift check of the frame ending at flip {}, no sync before it", self.flips + 2);
+        }
         let req = SYNC_REQ.swap(0, Ordering::Relaxed);
         if req > 0 && continuous() && self.checks >= 2 && self.pending.is_none() {
             self.resync_now = true;

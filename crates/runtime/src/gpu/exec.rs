@@ -12236,6 +12236,9 @@ pub struct Exec {
     fe2_mine: super::fx::Set<u64>,
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
+    /// A page of the placement now running was left to another part's run claim, or copied by the
+    /// CPU, at its upload (`fe2_upload`): not answerable from the run answers (`tune ra_claims`).
+    fe2_left: bool,
     fe2_marked: bool,
     /// Written ranges this batch placed whose import failed, each with the repage sequence at
     /// its placement: copied out after the batch's last write-back (`fallback`) and stored by the
@@ -14186,6 +14189,7 @@ impl Exec {
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
                 fe2_claimed: Vec::new(),
+                fe2_left: false,
                 fe2_marked: false,
                 unimported: Vec::new(),
                 fallback: None,
@@ -15877,6 +15881,7 @@ impl Exec {
         if page_memo_check_on() {
             // (Diagnosis: the full placement as well, compared.)
             let ups = self.fe2_up.len();
+            let q = self.fe2_share().1;
             super::fe2::set_last_ra_key(None);
             let full = self.fe2_place_timed(base, size, written);
             let moved = super::fe2::last_ra_key().is_some_and(|k| k != (want, gens, arm));
@@ -15885,7 +15890,10 @@ impl Exec {
                 ra_count(20, 1);
                 // (Split: nothing uploaded, a disarm or a take only; uploaded after the arming changed
                 // since the store, a write after the view began; uploaded and unexplained.)
-                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else if moved { 23 } else { 24 }, 1);
+                // (Uploaded over a later part's run claim: a page this check copied that a part after
+                // this one had claimed, which this part's batch reads before that copy lands.)
+                let later = || self.fe2_up[ups..].iter().any(|&(a, b)| (a..b).step_by(PAGE as usize).any(|p| super::fe2::run_claim_chunk(p, run).is_some_and(|c| c > q)));
+                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else if moved { 23 } else if later() { 26 } else { 24 }, 1);
             }
             if full != Some(result) && super::fe2::RUN_ANS_C[19].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: run answer check: {base:#x}+{size:#x} answered {result:x?}, placed {full:x?}", self.name);
@@ -16337,6 +16345,7 @@ impl Exec {
             super::fe2::set_last_ra_key(ra_gens.map(|g| (want, g, ra_arm)));
         }
         let ra_own = std::cell::Cell::new(false);
+        self.fe2_left = false;
         // (Lever E's census: the bytes this binding reads, for the take(s) inside `ensure`.)
         super::epochcensus::set_bound(hi - lo);
         let m1 = rd();
@@ -16427,6 +16436,9 @@ impl Exec {
             } else if r.is_err() || up.len() != first {
                 Some(6)
             } else if ra_own.get() {
+                Some(7)
+            } else if self.fe2_left && super::tune::ra_claims() != 0 {
+                super::fe2::ra_count(25, 1);
                 Some(7)
             } else if ra_gens.is_none() {
                 Some(9)
@@ -16719,6 +16731,9 @@ impl Exec {
                     } else {
                         runs.push((x, e));
                     }
+                    if runs.iter().map(|&(cx, ce)| ce - cx).sum::<u64>() < e - x {
+                        self.fe2_left = true;
+                    }
                     // (Front end 4's held pages left out: the mirror holds
                     // their newest words.)
                     if super::fe2::c4_any_held(x, e) {
@@ -16753,6 +16768,7 @@ impl Exec {
                     // map answers for the part at once, with no system call: a VirtualQuery a page
                     // waited on the address-space lock the title's streaming holds at level loads,
                     // ~0.44 ms a page there.)
+                    self.fe2_left = true;
                     let mapped = crate::mem::rg_readable(x, e - x) == Some(true);
                     while x < e {
                         if super::fe2::c4_any_held(x, x + PAGE) {

@@ -994,6 +994,22 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
     RUN_SHARED[2].fetch_add(left, Ordering::Relaxed);
 }
 
+/// The part (chunk) of parallel run `run` that holds the claim on page `p`, unchanged since
+/// (`run_claim`); `None` when the run has no live claim on it.
+pub fn run_claim_chunk(p: u64, run: u64) -> Option<u32> {
+    let (Some(t), Some(words)) = (RUN_UP.get(), RUN_WORD.get()) else { return None };
+    if !(MIRROR_BASE..MIRROR_END).contains(&p) {
+        return None;
+    }
+    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    let r = run & 0xff_ffff_ffff;
+    if words[i / 64].load(Ordering::Acquire) != r {
+        return None;
+    }
+    let v = t[i].load(Ordering::Acquire);
+    (v >> 24 == r && v & 0xffff == page_gen16(p)).then_some((v >> 16 & 0xff) as u32)
+}
+
 /// Whether a part of parallel run `run` claimed a page (`run_claim`; false
 /// as well once a run 256 ids later claimed one).
 #[inline]
@@ -1075,8 +1091,10 @@ static RUN_ANS: [Mutex<RaSlot>; RA_SLOTS] = [const { Mutex::new(RaSlot { run: 0,
 /// timed, full no-work ns, full no-work timed, checks, differing, checks with work, with work and
 /// nothing uploaded, with work and uploaded after the arming changed, with work and uploaded with
 /// the arming unchanged and the key (want, generations, arming) moved before the check (a lookup-to-check
-/// race), with work and uploaded with the key unmoved (unexplained, the gate)].
-pub static RUN_ANS_C: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+/// race), with work and uploaded with the key unmoved (unexplained, the gate), stores refused because a lacking page was left to a
+/// run claim at the copy or copied by the CPU (`tune ra_claims`), with work and uploaded over a later
+/// part's claim (check mode)].
+pub static RUN_ANS_C: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 
 thread_local! {
     static LAST_RA_KEY: std::cell::Cell<Option<(u32, u64, u64)>> = const { std::cell::Cell::new(None) };
@@ -1190,11 +1208,11 @@ fn run_ans_line() -> String {
         return String::new();
     }
     let mut t = format!(
-        "    run answers (`tune run_answers`): {} lookups, {} hits ({} <= 16 pages, {} larger; {} at a first command, {} later); misses: no entry {}, key differs {}, not backed {}; {} stores, refused: uploads {}, a claim or own page {}, written {}, over 256 words {}",
-        c[0], c[1], c[10], c[11], c[12], c[13], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
+        "    run answers (`tune run_answers`): {} lookups, {} hits ({} <= 16 pages, {} larger; {} at a first command, {} later); misses: no entry {}, key differs {}, not backed {}; {} stores, refused: uploads {}, a claim or own page {} (of them left to a claim at the copy {}), written {}, over 256 words {}",
+        c[0], c[1], c[10], c[11], c[12], c[13], c[2], c[3], c[4], c[5], c[6], c[7], c[25], c[8], c[9]
     );
     if c[18] != 0 {
-        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded after the key moved before the check {}, uploaded and unexplained {})", c[18], c[19], c[20], c[21], c[22], c[23], c[24]);
+        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded after the key moved before the check {}, uploaded over a later part's claim {}, uploaded and unexplained {})", c[18], c[19], c[20], c[21], c[22], c[23], c[26], c[24]);
     }
     if c[15] != 0 && c[17] != 0 {
         let (hit, full) = (c[14] as f64 / c[15] as f64, c[16] as f64 / c[17] as f64);

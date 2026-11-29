@@ -20,7 +20,7 @@ use ::native::exec::{Exec, Groups, Pipe};
 use ::native::pm4::op;
 use ::native::record::{View, Writer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -256,8 +256,53 @@ static SNAP_OWN_MISSED: AtomicU64 = AtomicU64::new(0);
 /// until main takes them, so the same page, unchanged, was taken again at every submission and
 /// the snapshot thread fell behind (~240,000 pages in ~100 s, the executor's wait for snapshots
 /// 6 -> 64 ms a flip, then it stalled, run -204954). And those skipped so.
-static OWN_LAST: parking_lot::Mutex<Option<HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
+/// With the hash, the snapshot that took the copy: it stands for the mirror's bytes only while no
+/// write of the executor's work came after that snapshot's upload (`exec_write_seq`).
+static OWN_LAST: parking_lot::Mutex<Option<HashMap<u64, (u64, u32)>>> = parking_lot::Mutex::new(None);
 static SNAP_OWN_SAME: AtomicU64 = AtomicU64::new(0);
+
+/// Each 64 KiB of the span, the snapshot sequence (`SNAP_NEXT`) when the walk last met a write of
+/// the executor's work there (`note_exec_write`): snapshots made from then on upload after that
+/// write. A page unchanged since its last copy (`OWN_LAST`) was skipped though the executor's
+/// work had written the mirror's page since: the CPU's bytes there (the loading clouds' UI
+/// constants, written the same as frames before) stayed the work's, and the clouds came back over
+/// the scene for single frames at the arrival, run -025051.
+static EXEC_WRITES: OnceLock<Vec<AtomicU32>> = OnceLock::new();
+
+fn exec_writes() -> &'static [AtomicU32] {
+    EXEC_WRITES.get_or_init(|| (0..(SPAN_END - SPAN_BASE) >> 16).map(|_| AtomicU32::new(0)).collect())
+}
+
+/// The walk met a write of the executor's work to pages [first, end).
+fn note_exec_write(first: u64, end: u64) {
+    let (a, b) = ((first << 12).max(SPAN_BASE), (end << 12).min(SPAN_END));
+    if a >= b {
+        return;
+    }
+    let w = exec_writes();
+    let seq = SNAP_NEXT.load(Ordering::SeqCst) as u32;
+    for g in (a - SPAN_BASE) >> 16..((b - SPAN_BASE) + 0xFFFF) >> 16 {
+        if let Some(x) = w.get(g as usize) {
+            x.fetch_max(seq, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The snapshot sequence of the last write of the executor's work the walk met in page `p`'s
+/// 64 KiB: a copy taken by snapshot `k` stands for the mirror's bytes when `k` is at least this.
+fn exec_write_seq(p: u64) -> u32 {
+    let a = p << 12;
+    if !(SPAN_BASE..SPAN_END).contains(&a) {
+        return 0;
+    }
+    exec_writes().get(((a - SPAN_BASE) >> 16) as usize).map_or(0, |x| x.load(Ordering::Relaxed))
+}
+
+/// Page `p` (hash `h`) is in the mirror as its last copy left it: that copy was of these bytes and
+/// no write of the executor's work came after its upload.
+fn own_same(last: &HashMap<u64, (u64, u32)>, p: u64, h: u64) -> bool {
+    last.get(&p).is_some_and(|&(h0, k0)| h0 == h && k0 >= exec_write_seq(p))
+}
 
 /// The pages of `spans` (page intervals) the CPU wrote by the write watch (looked at in windows
 /// of a GiB, a few tries while one of main's takes is under way), copied into `copied` unless
@@ -299,7 +344,7 @@ fn frame_owned(addr: u64) -> bool {
     o != 0 && FRAME_OWNERS[(o >> 6) as usize].load(Ordering::Relaxed) & (1 << (o & 63)) != 0
 }
 
-fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>) {
+fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>, k: usize) {
     let mut sorted = spans.to_vec();
     sorted.sort_unstable();
     let mut windows: Vec<(u64, u64)> = Vec::new();
@@ -334,12 +379,12 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
         for &p in &dirty {
             if inside(p) && !copied.contains_key(&p) && readable(p << 12, PAGE) {
                 let h = page_hash(p << 12);
-                if last.get(&p) == Some(&h) {
+                if own_same(last, p, h) {
                     SNAP_OWN_SAME.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 if let Some(b) = copy_page(p) {
-                    last.insert(p, h);
+                    last.insert(p, (h, k as u32));
                     copied.insert(p, b);
                     back.push(p);
                 }
@@ -364,11 +409,11 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
                     continue;
                 }
                 let h = page_hash(p << 12);
-                if last.get(&p) == Some(&h) {
+                if own_same(last, p, h) {
                     continue;
                 }
                 if let Some(bp) = copy_page(p) {
-                    last.insert(p, h);
+                    last.insert(p, (h, k as u32));
                     copied.insert(p, bp);
                     back.push(p);
                     took += 1;
@@ -386,7 +431,7 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
 /// Own pages the CPU wrote that the submission writes again (`Snap::own_force`): copied into
 /// `copied` unless there already or unchanged since their last copy (`OWN_LAST`). Not returned to
 /// the walk: the submission's work writes them, they stay the executor's.
-fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>) {
+fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>, k: usize) {
     let mut last = OWN_LAST.lock();
     let last = last.get_or_insert_with(HashMap::new);
     let (mut took, mut same) = (0u64, 0u64);
@@ -395,12 +440,16 @@ fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>
             continue;
         }
         let h = page_hash(p << 12);
-        if last.get(&p) == Some(&h) {
+        // (The submission's work writes these again: unchanged since their last copy, they are not
+        // taken again even though the executor's work wrote them since (`own_same` would take
+        // ~13 M pages a gate run instead of ~0.5 M, the load's buckets most of them, and the
+        // executor fell ~300 flips behind, run -025739).)
+        if last.get(&p).is_some_and(|&(h0, _)| h0 == h) {
             same += 1;
             continue;
         }
         if let Some(b) = copy_page(p) {
-            last.insert(p, h);
+            last.insert(p, (h, k as u32));
             copied.insert(p, b);
             took += 1;
         }
@@ -614,11 +663,11 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
         }
         n = spans.len();
         if own.len() > own_done {
-            own_take(&own[own_done..], &mut copied);
+            own_take(&own[own_done..], &mut copied, k);
             own_done = own.len();
         }
         if force.len() > force_done {
-            own_force_take(&force[force_done..], &mut copied);
+            own_force_take(&force[force_done..], &mut copied, k);
             force_done = force.len();
         }
         if merge_list.len() > merge_done {
@@ -2761,6 +2810,7 @@ impl Front {
                     self.own_writes_to_snap(first, end);
                 }
                 self.rule.own_now.add(first, end);
+                note_exec_write(first, end);
                 self.rule.own_now_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
                 super::ww::forget(first, end);
             }
@@ -6031,7 +6081,7 @@ impl Run {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.stats.read_traces < 64 {
+        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < 64 {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(&d.src.0, d.src.1, &mut super::shadow::Guest);
             let mut parts: Vec<String> = Vec::new();
@@ -6848,7 +6898,7 @@ impl Run {
                                     let pg = pa >> 12;
                                     let mut d = Vec::new();
                                     let marked = if super::ww::peek(pg, pg + 1, &mut d) { if d.is_empty() { "unmarked" } else { "marked" } } else { "unknown" };
-                                    let last = OWN_LAST.lock().as_ref().and_then(|m| m.get(&pg).copied());
+                                    let last = OWN_LAST.lock().as_ref().and_then(|m| m.get(&pg).map(|e| e.0));
                                     let now = page_hash(pa);
                                     let lastw = match last {
                                         None => "never taken",

@@ -112,6 +112,14 @@ pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
 /// pre-pass for a frame (a wall missing, what is behind it drawn instead: the user's 0.1.0
 /// videos of 2026-11-14).
 pub extern "sysv64" fn read_wait(r10: u64) {
+    // (The native renderer's alone mode, `DS_NATIVE_ALONE=1`: its executor's culls are waited for
+    // until written back; `ARRAY_SEQ` stays at its start, so the inline check calls this at every
+    // read.)
+    if crate::native_rt::exec::alone() {
+        let _ = ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire);
+        let _ = crate::native_rt::exec::alone_wait_writes(&[(r10, ARRAY_BYTES)], std::time::Duration::from_secs(1));
+        return;
+    }
     if ARRAY.load(Ordering::Acquire) == 0 && ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // (Batches submitted from now on are noted; earlier ones are found by their ranges.)
         let seq = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES).unwrap_or(0);
@@ -259,7 +267,21 @@ fn mask_env() {
     });
 }
 
+/// The title's cull counts' array (its first byte, 0 until its first read) and size: the native
+/// renderer's alone mode writes them back (`native_rt::exec`).
+pub fn array_range() -> (u64, u64) {
+    match ARRAY.load(Ordering::Relaxed) {
+        0 => (0, 0),
+        a => (a, ARRAY_BYTES),
+    }
+}
+
 fn wait_masks(masks: &[(u64, u64)]) {
+    // (The native renderer's alone mode: its executor's mask writes waited for until written back.)
+    if crate::native_rt::exec::alone() {
+        let _ = crate::native_rt::exec::alone_wait_writes(masks, std::time::Duration::from_secs(1));
+        return;
+    }
     mask_env();
     if !MASK_WAIT_ON.load(Ordering::Relaxed) {
         return;

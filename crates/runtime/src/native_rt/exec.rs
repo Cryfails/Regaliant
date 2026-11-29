@@ -830,13 +830,6 @@ fn watch() {
 /// Copies snapshot `k`'s pages (`spans`, and those the walk adds meanwhile) and marks it done;
 /// `poll`: the labels polled between every `POLL_PAGES` pages (the watcher), new ones queued
 /// in `todo`.
-/// `DS_NATIVE_ALONE_FRAME_BEHIND=1` (diagnosis): see `snap_apply`.
-fn frame_behind() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_FRAME_BEHIND").ok().as_deref() == Some("1"))
-}
-const FRAME_BEHIND_MAX: Duration = Duration::from_millis(50);
-
 /// Alone mode: snapshot pages left as the walk read them by the write watch's word (`snap_copy`).
 static SNAP_PAGES_WW: AtomicU64 = AtomicU64::new(0);
 
@@ -1188,10 +1181,105 @@ pub fn alone() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE").ok().as_deref() == Some("1"))
 }
 
+/// Alone mode: the title's unfenced reads of GPU results (`cullread`'s cull counts and view masks)
+/// wait for the submissions that write them (`alone_wait_writes`), as main's reads wait for its
+/// executor: per queue the submissions the walk ended (`ALONE_WALKED`), each 64 KiB block's latest
+/// writer among the ranges written back (queue, its submission's number: `ALONE_WRITERS`), and the
+/// submissions whose work and write-backs are done (`ALONE_DONE`, set by the guest thread).
+static ALONE_WALKED: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::new(BTreeMap::new());
+static ALONE_WRITERS: parking_lot::Mutex<Option<HashMap<u64, (u32, u64)>>> = parking_lot::Mutex::new(None);
+static ALONE_DONE: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::new(BTreeMap::new());
+/// Alone mode's reads that waited, their time (us) and those that reached the limit.
+static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Alone mode: a dispatch's ranges written back (`Disp::wb`): those of `WB_RANGE_MAX` or less, and
+/// the part of any other over the title's cull counts (`cullread::array_range`, 300 KB); their
+/// blocks' writer noted for the title's reads.
+fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let (ca, cn) = crate::cullread::array_range();
+    for &(a, n) in wranges {
+        if n == 0 {
+            continue;
+        }
+        if n <= wb_range_max() {
+            out.push((a, n));
+        } else if cn != 0 && a < ca + cn && ca < a + n {
+            let (lo, hi) = (a.max(ca), (a + n).min(ca + cn));
+            out.push((lo, hi - lo));
+        }
+    }
+    if !out.is_empty() {
+        let next = ALONE_WALKED.lock().get(&queue).copied().unwrap_or(0) + 1;
+        let mut g = ALONE_WRITERS.lock();
+        let m = g.get_or_insert_with(HashMap::new);
+        for &(a, n) in &out {
+            for b in (a >> 16)..=((a + n - 1) >> 16) {
+                m.insert(b, (queue, next));
+            }
+        }
+    }
+    out
+}
+
+/// Alone mode: waits until the submissions that last wrote `ranges` (among the ranges written
+/// back) are done and written back, at most `limit`: None when none was pending, else whether
+/// they were in time. (`cullread`'s reads of the cull counts and walks of the view masks: the
+/// console's GPU has run those culls by then; the executor runs behind, and the title walked
+/// masks seconds older than the draws' walk found, 202 of 16,946 bits changed, run -132628.)
+pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+    let need: Vec<(u32, u64)> = {
+        let g = ALONE_WRITERS.lock();
+        let m = g.as_ref()?;
+        let mut need: BTreeMap<u32, u64> = BTreeMap::new();
+        for &(a, n) in ranges {
+            if n == 0 {
+                continue;
+            }
+            for b in (a >> 16)..=((a + n - 1) >> 16) {
+                if let Some(&(q, i)) = m.get(&b) {
+                    let e = need.entry(q).or_insert(0);
+                    *e = (*e).max(i);
+                }
+            }
+        }
+        need.into_iter().collect()
+    };
+    let met = || {
+        let d = ALONE_DONE.lock();
+        need.iter().all(|&(q, i)| d.get(&q).is_some_and(|&x| x >= i))
+    };
+    if need.is_empty() || met() {
+        return None;
+    }
+    let t = Instant::now();
+    let mut ok = true;
+    while !met() {
+        if t.elapsed() > limit || EXEC_STOP.load(Ordering::Relaxed) || crate::gpu::shutting_down() {
+            ok = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    ALONE_READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    ALONE_READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if !ok && ALONE_READ_WAITS[2].fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::warn!("native exec: alone mode: a read of the title's GPU results waited {} ms for submissions {need:x?} (queue, number) and went on without them (done: {:x?})", limit.as_millis(), ALONE_DONE.lock());
+    }
+    Some(ok)
+}
+
 /// Alone mode: the largest written range of a dispatch written back to guest memory (counters,
 /// flags and small structures the CPU reads; main's front end 2 writes every GPU-written dword
 /// back, NATIVE-DESIGN.md 7j step 5).
 const WB_RANGE_MAX: u64 = 64 << 10;
+
+/// `DS_NATIVE_ALONE_WB_MAX=<bytes>` (diagnosis): the largest range written back, `WB_RANGE_MAX`
+/// else (the ring takes ranges up to 4 MiB).
+fn wb_range_max() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_WB_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(WB_RANGE_MAX))
+}
 
 /// Alone mode: a command processor effect for guest memory and the title (`Op::Guest`).
 pub(super) struct GuestOp {
@@ -1222,6 +1310,8 @@ enum GuestDone {
     /// Write-backs: the ring's address, (ring offset, guest address, bytes), the release handle and
     /// the value to release.
     WriteBacks(usize, Vec<(u64, u64, u64)>, std::sync::Arc<AtomicU64>, u64),
+    /// A queue's submission (its number) done, its write-backs made (`alone_wait_writes`).
+    SubEnd(u32, u64),
 }
 
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
@@ -1272,6 +1362,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Copy(src, dst, n) => format!("copy {src:#x} to {dst:#x}+{n:#x}"),
                             GuestDone::Lod(buf, _) => format!("texture LOD statistics {buf:#x}"),
                             GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
+                            GuestDone::SubEnd(q, n) => format!("submission {n} of queue {q:#x} done"),
                         }).collect();
                         crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
                     }
@@ -1289,6 +1380,11 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             }
                             // (Main's stand-in for the hardware counters: every bank reported as
                             // sampled, so the title streams its textures' finer mips.)
+                            GuestDone::SubEnd(q, n) => {
+                                let mut d = ALONE_DONE.lock();
+                                let e = d.entry(q).or_insert(0);
+                                *e = (*e).max(n);
+                            }
                             GuestDone::WriteBacks(base, list, rel, v) => {
                                 if base != 0 {
                                     for (off, a, n) in list {
@@ -3232,6 +3328,9 @@ impl Front {
             return;
         }
         self.ops.push(Op::End);
+        if alone() {
+            *ALONE_WALKED.lock().entry(self.queue).or_insert(0) += 1;
+        }
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
         self.stats.subs += 1;
         if self.exact && hold_frame() && !continuous() {
@@ -3893,7 +3992,7 @@ impl Front {
         let t_o = Instant::now();
         let own_loads = self.own_loads(w, user, code);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { wranges.iter().filter(|&&(_, n)| n > 0 && n <= WB_RANGE_MAX).copied().collect() } else { Vec::new() } })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Instant::now();
         for (b, n) in wranges {
@@ -5325,6 +5424,8 @@ struct Run {
     /// Alone mode: the small ranges dispatches wrote since the last command processor effect,
     /// written back to guest memory at the next (`guest`).
     wb_pending: Vec<(u64, u64)>,
+    /// Alone mode: each queue's submissions run to their end (`alone_wait_writes`).
+    alone_ends: HashMap<u32, u64>,
     /// Each queued op's arrival order (the walk's, across queues), parallel
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
@@ -5809,16 +5910,6 @@ impl Run {
                         }
                         // (Not begun by the watcher: its label met now or late, or the limit
                         // reached, the executor copies it: what guest memory holds now.)
-                        // (`DS_NATIVE_ALONE_FRAME_BEHIND=1`, diagnosis: a submission's start
-                        // snapshot taken only once the walk has reached the flip after the one it
-                        // was made at, at most `FRAME_BEHIND_MAX`: the CPU writes some of what a
-                        // submission reads after submitting it, and on the console the GPU runs
-                        // about a frame behind.)
-                        if alone() && !sn.label && frame_behind() && !sn.taking && WALK_FLIP.load(Ordering::Relaxed) <= sn.ww_epoch && t0.elapsed() < FRAME_BEHIND_MAX {
-                            drop(g);
-                            std::thread::sleep(Duration::from_micros(200));
-                            continue;
-                        }
                         if !sn.taking {
                             // (Alone mode: the executor is the only GPU and the wait before the
                             // mark has passed: now is the label's moment. Waiting for guest memory
@@ -6217,6 +6308,11 @@ impl Run {
     /// processor does); the writes, timestamps, interrupts and the flip's commit are made by the
     /// guest thread once the GPU has passed the work submitted so far.
     fn guest(&mut self, g: GuestOp) -> Result<(), String> {
+        self.guest_with(g, None)
+    }
+
+    /// `guest`, with `extra` made after the effect's write-backs (a submission's end).
+    fn guest_with(&mut self, g: GuestOp, extra: Option<GuestDone>) -> Result<(), String> {
         let mut acts = Vec::new();
         if let Some((handle, index, arg, tag)) = g.flip {
             use crate::hle::libs::videoout;
@@ -6270,6 +6366,9 @@ impl Run {
             }
             wbs = self.ex.wb_copy_many(&merged)?;
         }
+        if let Some(e) = extra {
+            acts.push(e);
+        }
         if acts.is_empty() && wbs.is_empty() {
             return Ok(());
         }
@@ -6282,7 +6381,7 @@ impl Run {
             let mut rep = WB_REP.lock();
             let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             if t.elapsed() >= Duration::from_secs(10) {
-                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed));
+                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit)", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             }
             drop(rep);
@@ -6605,8 +6704,13 @@ impl Run {
                 Ok(())
             }
             Op::End => {
-                if alone() && !self.wb_pending.is_empty() {
-                    let _ = self.guest(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None });
+                if alone() {
+                    let n = {
+                        let e = self.alone_ends.entry(q).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    let _ = self.guest_with(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, Some(GuestDone::SubEnd(q, n)));
                 }
                 self.ex.flush()
             }
@@ -8039,7 +8143,7 @@ fn run(rx: Receiver<Msg>) {
         crate::gpu::images::content_changes_on();
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { wb_pending: Vec::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

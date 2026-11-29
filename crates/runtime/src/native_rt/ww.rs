@@ -129,6 +129,44 @@ pub fn forget(p0: u64, p1: u64) {
     }
 }
 
+/// Alone mode's look (`dirty`): main's front end 2 does not run, so no take of main's resets the
+/// OS's marks and every page the CPU wrote since the boot stayed marked, hashed again each flip:
+/// the walk takes them itself, through main's take that tells its image cache of texture pages
+/// written (`precache::take_written_for`; its pages marked here by `take_end`), then takes the marks
+/// here (the pages main's other takes reported).
+fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
+    let mut os: Vec<u64> = Vec::new();
+    if crate::gpu::precache::take_written_for(p0 << 12, (p1 - p0) << 12, &mut os, None, 7).is_none() {
+        return false;
+    }
+    // (Another take under way may have reset marks of pages here that it marks only when it ends.)
+    let t0 = Instant::now();
+    while IN_FLIGHT.load(Ordering::SeqCst) != 0 && t0.elapsed() < QUIET_WAIT {
+        std::hint::spin_loop();
+    }
+    let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);
+    let mut v: Vec<u64> = os.iter().map(|a| a >> 12).filter(|&p| p >= p0 && p < p1).collect();
+    for (w, word) in bits.iter().enumerate().take(w1 + 1).skip(w0) {
+        let lo = b + 64 * w as u64;
+        let mut m = !0u64;
+        if lo < p0 {
+            m &= !0u64 << (p0 - lo);
+        }
+        if lo + 64 > p1 {
+            m &= !0u64 >> (lo + 64 - p1);
+        }
+        let mut got = word.fetch_and(!m, Ordering::SeqCst) & m;
+        while got != 0 {
+            v.push(lo + got.trailing_zeros() as u64);
+            got &= got - 1;
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    out.extend(v);
+    true
+}
+
 fn mark(pages: impl Iterator<Item = u64>) {
     let Some(bits) = BITS.get() else { return };
     let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
@@ -148,6 +186,9 @@ pub fn dirty(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
     let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
     if p0 < b || p1 > e || p1 <= p0 {
         return false;
+    }
+    if super::exec::alone() {
+        return take(bits, b, p0, p1, out);
     }
     let mut os: Vec<u64> = Vec::new();
     for _ in 0..LOOK_TRIES {

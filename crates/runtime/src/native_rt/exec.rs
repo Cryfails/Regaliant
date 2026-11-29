@@ -828,6 +828,9 @@ fn watch() {
 /// Copies snapshot `k`'s pages (`spans`, and those the walk adds meanwhile) and marks it done;
 /// `poll`: the labels polled between every `POLL_PAGES` pages (the watcher), new ones queued
 /// in `todo`.
+/// Alone mode: snapshot pages left as the walk read them by the write watch's word (`snap_copy`).
+static SNAP_PAGES_WW: AtomicU64 = AtomicU64::new(0);
+
 fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>, poll: bool) {
     let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
     let (mut hashes, mut own, mut force, mut merge_list): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>, Vec<u64>, Vec<(u64, Vec<(u32, u32)>)>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone(), s.own_force.clone(), s.own_merge.clone())).unwrap_or_default();
@@ -841,11 +844,20 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
     loop {
         for (si, &(p0, p1)) in spans.iter().enumerate().skip(n) {
             let hv = hashes.get(si).cloned();
+            // (Alone mode: the walk takes the write watch's marks of the ranges it reads, so a page
+            // it hashed and the write watch has not marked since is as the walk read it, not read
+            // again: the executor hashed every page of every wait's spans, ~37,000 a flip, 95% of
+            // them found unchanged, ~390 ms a gameplay flip, run -124307.)
+            let mut marked: Vec<u64> = Vec::new();
+            let by_ww = alone() && super::ww::peek(p0, p1, &mut marked);
             for p in p0..p1 {
                 if !copied.contains_key(&p) {
                     // (As the walk knew it: not copied.)
                     let wh = hv.as_ref().and_then(|h| h.get((p - p0) as usize)).copied().unwrap_or(0);
-                    if wh != 0 && readable(p << 12, PAGE) && page_hash(p << 12) == wh {
+                    if wh != 0 && by_ww && marked.binary_search(&p).is_err() {
+                        same += 1;
+                        SNAP_PAGES_WW.fetch_add(1, Ordering::Relaxed);
+                    } else if wh != 0 && readable(p << 12, PAGE) && page_hash(p << 12) == wh {
                         same += 1;
                     } else if let Some(b) = copy_page(p) {
                         copied.insert(p, b);
@@ -1567,7 +1579,20 @@ fn present_wait() -> bool {
 /// and its waits for snapshots of 20 ms or more.
 fn fliplog_from() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let asked = FLIPLOG_AT.load(Ordering::Relaxed);
+    if asked > 0 {
+        return asked;
+    }
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_FLIPLOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// `native fliplog` (control): the flip log from the walk's next flip (`request_fliplog`), the
+/// walk's flip count read there.
+static FLIPLOG_AT: AtomicU64 = AtomicU64::new(0);
+static FLIPLOG_REQ: AtomicBool = AtomicBool::new(false);
+
+pub fn request_fliplog() {
+    FLIPLOG_REQ.store(true, Ordering::Relaxed);
 }
 
 /// Set while the title's flips are in `fliplog_from`'s window.
@@ -4754,6 +4779,10 @@ impl Front {
             }
         }
         if self.active() {
+            if FLIPLOG_REQ.swap(false, Ordering::Relaxed) {
+                FLIPLOG_AT.store(self.flips + 1, Ordering::Relaxed);
+                crate::info!("native flip-log: asked for: from the title's flip {} for 40 flips", self.flips + 1);
+            }
             if fliplog_from() > 0 {
                 FLIPLOG_ON.store(self.flips >= fliplog_from() && self.flips < fliplog_from() + 40, Ordering::Relaxed);
             }
@@ -6214,11 +6243,7 @@ impl Run {
                     _ => merged.push((a, n)),
                 }
             }
-            for (a, n) in merged {
-                if let Some(off) = self.ex.wb_copy(a, n)? {
-                    wbs.push((off, a, n));
-                }
-            }
+            wbs = self.ex.wb_copy_many(&merged)?;
         }
         if acts.is_empty() && wbs.is_empty() {
             return Ok(());
@@ -6227,6 +6252,15 @@ impl Run {
         let (dev, sem, v) = self.ex.timeline_info();
         if !wbs.is_empty() {
             self.ex.wb_assign(v);
+            static WB_REP: parking_lot::Mutex<Option<(Instant, u64, u64, u64, u64, u64)>> = parking_lot::Mutex::new(None);
+            let st = self.ex.stats;
+            let mut rep = WB_REP.lock();
+            let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
+            if t.elapsed() >= Duration::from_secs(10) {
+                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed));
+                *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
+            }
+            drop(rep);
             let (base, rel) = self.ex.wb_info();
             static WB_LOGGED: AtomicU64 = AtomicU64::new(0);
             if WB_LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {

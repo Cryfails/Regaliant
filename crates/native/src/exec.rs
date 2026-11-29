@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 /// The record ring's bytes.
 pub const RING_BYTES: u64 = 64 << 20;
+/// Alone mode's write-back ring (`wb_copy_many`).
+const WB_BYTES: u64 = 32 << 20;
 /// The staging ring's bytes (uploads and readbacks).
 pub const STAGING_BYTES: u64 = 256 << 20;
 /// A rendering instance's targets (`Exec::open_pass`): draws with equal keys share one.
@@ -154,6 +156,13 @@ pub struct Stats {
     pub ring_loads: u64,
     /// Images cleared (`clear_image`).
     pub clears: u64,
+    /// Alone mode's write-backs (`wb_copy_many`): ranges copied and their bytes, waits for older
+    /// copies to be released (and their time), and copies left out after a wait's 5 s limit.
+    pub wb_copies: u64,
+    pub wb_bytes: u64,
+    pub wb_waits: u64,
+    pub wb_wait_ns: u64,
+    pub wb_stuck: u64,
 }
 
 struct InFlight {
@@ -463,42 +472,71 @@ impl Exec {
         (self.gpu.device.clone(), self.timeline, self.value)
     }
 
-    /// Alone mode's write-backs: guest bytes [guest, guest + len) of the mirror copied, after the
-    /// work recorded so far, into the write-back ring; their offset there, None when the mirror
-    /// does not hold them. Another thread reads them once the GPU passed the submission's value
-    /// (`wb_assign`, `wb_info`) and releases them; a lap waits for the last lap's release.
-    pub fn wb_copy(&mut self, guest: u64, len: u64) -> Result<Option<u64>, String> {
-        const WB_BYTES: u64 = 32 << 20;
-        if len == 0 || len > WB_BYTES / 8 || !self.mirror.contains(guest, len) {
-            return Ok(None);
-        }
-        if self.wb.is_none() {
-            self.wb = Some(self.gpu.buffer(WB_BYTES, true)?);
-        }
-        let n = len.next_multiple_of(16);
-        let mut lo = self.wb_head;
-        if lo + n > WB_BYTES {
-            if self.wb_inflight.iter().any(|e| e.2 == 0) {
-                self.flush()?;
-                let v = self.value;
-                self.wb_assign(v);
+    /// Alone mode's write-backs: guest ranges of the mirror copied, after the work recorded so far,
+    /// into the write-back ring, all in one copy between two barriers; their (ring offset, guest
+    /// address, bytes), those the mirror does not hold or the ring has no room for left out.
+    /// Another thread reads them once the GPU passed the submission's value (`wb_assign`,
+    /// `wb_info`) and releases them; a copy waits only for the older ones it overwrites. (One copy
+    /// each between two full barriers: ~2,400 full barriers a gameplay flip.)
+    pub fn wb_copy_many(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<(u64, u64, u64)>, String> {
+        let mut out = Vec::new();
+        let mut regions = Vec::new();
+        for &(guest, len) in ranges {
+            if len == 0 || len > WB_BYTES / 8 || !self.mirror.contains(guest, len) {
+                continue;
             }
-            let last = self.wb_inflight.back().map_or(0, |e| e.2);
+            if self.wb.is_none() {
+                self.wb = Some(self.gpu.buffer(WB_BYTES, true)?);
+            }
+            let n = len.next_multiple_of(16);
+            let lo = if self.wb_head + n > WB_BYTES { 0 } else { self.wb_head };
+            if !self.wb_room(lo, n) {
+                continue;
+            }
+            regions.push(vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: lo, size: len });
+            self.wb_head = lo + n;
+            self.wb_inflight.push_back((lo, lo + n, 0));
+            out.push((lo, guest, len));
+        }
+        if !regions.is_empty() {
+            self.need_full();
+            let cb = self.cb()?;
+            let dst = self.wb.as_ref().map(|b| b.buffer).unwrap();
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, dst, &regions) };
+            self.need_full();
+            self.stats.wb_copies += regions.len() as u64;
+            self.stats.wb_bytes += regions.iter().map(|r| r.size).sum::<u64>();
+        }
+        Ok(out)
+    }
+
+    /// Ring bytes [lo, lo + n) free for a new write-back: the older copies there released first
+    /// (the guest thread writes them to guest memory once the GPU passed them). Copies not handed
+    /// over yet (the effect being made, value 0) are never waited for: false then. (A lap waited
+    /// for the newest copies, the effect's own, handed over only after it: each lap sat out its
+    /// 5 s limit, ~1.26 s a flip in the gate's load and gameplay, run -124307.)
+    fn wb_room(&mut self, lo: u64, n: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        loop {
+            let rel = self.wb_released.load(Ordering::Acquire);
+            while self.wb_inflight.front().is_some_and(|e| e.2 != 0 && e.2 <= rel) {
+                self.wb_inflight.pop_front();
+            }
+            let Some(&(_, _, v)) = self.wb_inflight.iter().find(|e| e.0 < lo + n && lo < e.1) else { return true };
+            if v == 0 {
+                return false;
+            }
             let t = Instant::now();
-            while self.wb_released.load(std::sync::atomic::Ordering::Acquire) < last && t.elapsed() < std::time::Duration::from_secs(5) {
-                std::thread::sleep(std::time::Duration::from_micros(100));
+            while self.wb_released.load(Ordering::Acquire) < v {
+                if t.elapsed() > std::time::Duration::from_secs(5) {
+                    self.stats.wb_stuck += 1;
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
             }
-            self.wb_inflight.clear();
-            lo = 0;
+            self.stats.wb_waits += 1;
+            self.stats.wb_wait_ns += t.elapsed().as_nanos() as u64;
         }
-        self.need_full();
-        let cb = self.cb()?;
-        let dst = self.wb.as_ref().map(|b| b.buffer).unwrap();
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, dst, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: lo, size: len }]) };
-        self.need_full();
-        self.wb_head = lo + n;
-        self.wb_inflight.push_back((lo, lo + n, 0));
-        Ok(Some(lo))
     }
 
     /// The write-backs copied since the last call belong to the submission signalling `v`.

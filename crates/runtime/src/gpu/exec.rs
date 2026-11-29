@@ -8197,7 +8197,7 @@ static SUBMIT_WHY: Mutex<Option<HashMap<(String, &'static str), u64>>> = Mutex::
 static STARVED: Mutex<Option<HashMap<String, [u64; 3]>>> = Mutex::new(None);
 static DONE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
-fn done_seq() -> u64 {
+pub(super) fn done_seq() -> u64 {
     DONE_ATOMIC.load(Ordering::Acquire)
 }
 
@@ -18766,7 +18766,9 @@ impl Exec {
             REC_UPS[3].fetch_add(1, Ordering::Relaxed);
             return cx;
         }
-        let sub = super::subsnap::active();
+        // (Not while held past a run or a label wait: a wait the CPU releases later may order the
+        // title's writes after its submit before these draws.)
+        let sub = !self.held && !self.past_grow && super::subsnap::active();
         let mut pg = cx & !(PAGE - 1);
         let mut to = ce;
         while pg < ce {
@@ -18775,7 +18777,16 @@ impl Exec {
             // before the batch is queued, keeps the page from being validated, `rec_up_poison`.)
             let g = super::fe2::word_gen(pg);
             // (`tune sub_snap` 2: the page as of the title's submit, when the submission has it.)
-            let src = if sub { super::subsnap::page_src(pg) } else { None };
+            // (Not a page GPU work or a deferred CP write may have stored into since the submit: the
+            // batches not complete then, and front end 2's GPU-written pages.)
+            let src = if sub {
+                super::subsnap::page_src(pg, |done0| {
+                    let r = [(pg, PAGE)];
+                    INFLIGHT.may_overlap(&r, done0) || CP_WRITES.may_overlap(&r, done0) || super::fe2::gpu_pages(pg, pg + PAGE) != 0
+                })
+            } else {
+                None
+            };
             if !self.mirror_stage_runs(mbuf, pg, &[(((s - pg) / 4) as u32, ((e - s) / 4) as u32)], src) {
                 REC_UPS[3].fetch_add(1, Ordering::Relaxed);
                 to = s;

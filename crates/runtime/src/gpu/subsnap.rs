@@ -11,7 +11,7 @@
 
 use super::resident::PAGE;
 use parking_lot::Mutex;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,6 +23,9 @@ const HOT_MAX: usize = 4096;
 const HOT_FLIPS: u64 = 2;
 /// Lines logged by the census.
 const LOG_MAX: u64 = 20;
+/// Most bytes the copies of the submissions not run yet hold (modes 2 and 3): past it a
+/// submission takes none (counted).
+const LIVE_MAX: u64 = 64 << 20;
 
 /// What a graphics submission holds from its `submit()`.
 pub struct Img {
@@ -34,10 +37,21 @@ pub struct Img {
     hashes: Vec<u64>,
     /// Their bytes at the submission, page after page (modes 2 and 3).
     data: Vec<u8>,
+    /// `REL` at the submission: a release observed since may order later title writes first.
+    rel: u64,
+    /// The completed batch sequence at the submission (`exec::done_seq`): GPU work and deferred
+    /// CP writes of batches after it may have stored into the pages since.
+    done0: u64,
+}
+
+impl Drop for Img {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(self.data.len() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Counters (indices below).
-static SS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static SS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const S_SUBS: usize = 0;
 const S_HOT: usize = 1;
 const S_FLIPS: usize = 2;
@@ -55,6 +69,14 @@ const S_UNSERVED: usize = 13;
 const S_CMP_PAGES: usize = 14;
 const S_CMP_WORDS: usize = 15;
 const S_BYTES: usize = 16;
+const S_OVER: usize = 17;
+/// Waits the CPU released that any command processor observed (`note_release`).
+static REL: AtomicU64 = AtomicU64::new(0);
+/// The newest `REL` the graphics queue's position depends on: its own releases, and at a wait on
+/// another queue's write, every release observed by then (that writer may have passed one).
+static DEP: AtomicU64 = AtomicU64::new(0);
+/// Bytes the live images hold.
+static LIVE: AtomicU64 = AtomicU64::new(0);
 /// Lines logged by the check.
 const CHECK_LOG_MAX: u64 = 32;
 static CHECK_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -77,8 +99,6 @@ struct Cur {
 
 thread_local! {
     static CUR: RefCell<Option<Cur>> = const { RefCell::new(None) };
-    /// A wait the CPU released has passed in this submission (`Cp::end_copy_scope_after_wait`).
-    static RELEASED: Cell<bool> = const { Cell::new(false) };
     /// Pages staged since this thread's last submission start.
     static PENDING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
@@ -110,8 +130,16 @@ pub fn at_submit() -> Option<Arc<Img>> {
 #[cold]
 fn take(mode: u8) -> Arc<Img> {
     let t0 = Instant::now();
-    let hot = HOT.lock().clone();
-    let mut img = Img { mode, at: t0, pages: Vec::new(), hashes: Vec::new(), data: Vec::new() };
+    // (Both before any byte is read: a release or a completion after them only makes the image
+    // stale for the pages it may touch.)
+    let rel = REL.load(Ordering::SeqCst);
+    let done0 = super::exec::done_seq();
+    let mut hot = HOT.lock().clone();
+    if mode != 1 && hot.as_ref().is_some_and(|h| LIVE.load(Ordering::Relaxed) + h.len() as u64 * PAGE > LIVE_MAX) {
+        SS[S_OVER].fetch_add(1, Ordering::Relaxed);
+        hot = None;
+    }
+    let mut img = Img { mode, at: t0, pages: Vec::new(), hashes: Vec::new(), data: Vec::new(), rel, done0 };
     if let Some(h) = hot {
         for &pg in h.iter() {
             if !super::cp::guest_readable(pg, PAGE) {
@@ -129,6 +157,7 @@ fn take(mode: u8) -> Arc<Img> {
         }
     }
     let n = img.pages.len() as u64;
+    LIVE.fetch_add(img.data.len() as u64, Ordering::Relaxed);
     SS[S_SUBS].fetch_add(1, Ordering::Relaxed);
     SS[S_HOT].fetch_add(n, Ordering::Relaxed);
     SS[S_HOT_MAX].fetch_max(n, Ordering::Relaxed);
@@ -142,7 +171,7 @@ fn take(mode: u8) -> Arc<Img> {
 }
 
 /// The command processor begins submission `index`: its image (None: none or mode 0) becomes this
-/// thread's, the release flag is cleared, and the hot set is published from the pages staged since.
+/// thread's, and the hot set is published from the pages staged since.
 #[inline]
 pub fn enter(img: &Option<Arc<Img>>, index: u64) {
     match img {
@@ -160,7 +189,6 @@ pub fn enter(img: &Option<Arc<Img>>, index: u64) {
 
 #[cold]
 fn enter_img(i: &Arc<Img>, index: u64) {
-    RELEASED.with(|r| r.set(false));
     CUR.with(|c| *c.borrow_mut() = Some(Cur { img: i.clone(), index }));
     publish();
 }
@@ -171,10 +199,33 @@ pub fn leave() {
     enter(&None, 0);
 }
 
-/// A wait the CPU released passed (or may have): later writes before the label are legitimate.
+/// A wait the CPU released passed (or may have) on a command processor (`gfx`: the graphics
+/// queue's or one of its workers): the title's writes before the label are legitimate for what
+/// follows, so no image taken before this is used there.
 #[inline]
-pub fn note_release() {
-    RELEASED.with(|r| r.set(true));
+pub fn note_release(gfx: bool) {
+    let v = REL.fetch_add(1, Ordering::SeqCst) + 1;
+    if gfx {
+        DEP.fetch_max(v, Ordering::SeqCst);
+    }
+}
+
+/// The graphics queue passed a wait on another queue's write: that queue may have passed a wait
+/// the CPU released, so every release observed so far orders what follows.
+#[inline]
+pub fn note_gpu_wait(gfx: bool) {
+    if gfx {
+        let v = REL.load(Ordering::SeqCst);
+        if v > DEP.load(Ordering::Relaxed) {
+            DEP.fetch_max(v, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A release that orders the current position was observed after `img`'s submission.
+#[inline]
+fn released(img: &Img) -> bool {
+    DEP.load(Ordering::SeqCst) > img.rel
 }
 
 /// A submission with an image is running on this thread.
@@ -214,11 +265,11 @@ fn publish() {
 /// draw (`Exec::rec_up_run`); `hot_ok`: no GPU work writes it. Notes the pages for the hot set and
 /// runs the census on those in the submission's image.
 pub fn run(prog: u64, cx: u64, ce: u64, hot_ok: bool) {
-    let released = RELEASED.with(|r| r.get());
     CUR.with(|c| {
         let c = c.borrow();
         let Some(cur) = c.as_ref() else { return };
         let img = &*cur.img;
+        let released = released(img);
         let mut pg = cx & !(PAGE - 1);
         while pg < ce {
             if hot_ok {
@@ -228,6 +279,8 @@ pub fn run(prog: u64, cx: u64, ce: u64, hot_ok: bool) {
                 Err(_) => {
                     SS[S_MISS].fetch_add(1, Ordering::Relaxed);
                 }
+                // (Unmapped since the submission: not read.)
+                Ok(_) if img.mode != 2 && !super::cp::guest_readable(pg, PAGE) => {}
                 Ok(i) if img.mode == 1 => census(img, i, pg, prog, released, cur.index),
                 Ok(_) if img.mode == 2 => {}
                 Ok(i) => compare(img, i, pg, cx.max(pg), ce.min(pg + PAGE), prog, released, cur.index),
@@ -307,20 +360,25 @@ fn compare(img: &Img, i: usize, pg: u64, lo: u64, hi: u64, prog: u64, released: 
     }
 }
 
-/// Mode 2: where the submission's copy of page `pg` is (None: not in it, not mode 2, or a wait the
-/// CPU released has passed in this submission: current memory is read as before). Counted.
-pub fn page_src(pg: u64) -> Option<*const u8> {
-    if RELEASED.with(|r| r.get()) {
-        SS[S_UNSERVED].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
+/// Mode 2: where the submission's copy of page `pg` is (None: not in it, not mode 2, a release
+/// observed since the submission orders this position (`released`), or `port_wrote(done0)`: GPU
+/// work or a CP write may have stored into it since; current memory is read as before). Counted.
+pub fn page_src(pg: u64, port_wrote: impl FnOnce(u64) -> bool) -> Option<*const u8> {
     CUR.with(|c| {
         let c = c.borrow();
         let img = &*c.as_ref()?.img;
         if img.mode != 2 {
             return None;
         }
+        if released(img) {
+            SS[S_UNSERVED].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         match img.pages.binary_search(&pg) {
+            Ok(_) if port_wrote(img.done0) => {
+                SS[S_UNSERVED].fetch_add(1, Ordering::Relaxed);
+                None
+            }
             Ok(i) => {
                 SS[S_SERVED].fetch_add(1, Ordering::Relaxed);
                 Some(unsafe { img.data.as_ptr().add(i * PAGE as usize) })
@@ -342,7 +400,7 @@ pub fn line() -> String {
     }
     let per = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 / b as f64 };
     let mut out = format!(
-        "    `sub_snap` (mode {mode}): {} graphics submissions in {} flips ({:.2} a flip), hot set {:.0} pages a submission (largest {}), {:.0} us at submit; vertex data written after submission, before the draw: {} of {} pages before a released wait, {} of {} after one; {} staged pages not in the hot set; {:.1} ms from submission to draw; mode 2: {} pages from the submission's copy, {} from memory ({} MB copied); mode 3: {} pages compared, {} differing words; SGPR data: not counted\n",
+        "    `sub_snap` (mode {mode}): {} graphics submissions in {} flips ({:.2} a flip), hot set {:.0} pages a submission (largest {}), {:.0} us at submit; vertex data written after submission, before the draw: {} of {} pages before a released wait, {} of {} after one; {} staged pages not in the hot set; {:.1} ms from submission to draw; mode 2: {} pages from the submission's copy, {} from memory ({} MB copied, {} submissions over the {} MB bound); mode 3: {} pages compared, {} differing words; SGPR data: not counted\n",
         v[S_SUBS],
         v[S_FLIPS],
         per(v[S_SUBS], v[S_FLIPS]),
@@ -358,6 +416,8 @@ pub fn line() -> String {
         v[S_SERVED],
         v[S_UNSERVED],
         v[S_BYTES] >> 20,
+        v[S_OVER],
+        LIVE_MAX >> 20,
         v[S_CMP_PAGES],
         v[S_CMP_WORDS],
     );

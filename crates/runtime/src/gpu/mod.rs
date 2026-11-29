@@ -254,7 +254,7 @@ pub mod tune {
     Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 20, value: AtomicU64::new(UNSET) },
     Tunable { name: "gpu_stage_words", env: "DS_GPU_STAGE_WORDS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cp_phases", env: "DS_CP_PHASES", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "main_share", env: "DS_MAIN_SHARE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "main_share", env: "DS_MAIN_SHARE", default: 32, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every

@@ -26988,6 +26988,8 @@ pub fn status() -> String {
         + &rec_up_line()
         + &super::shaders::read_lean_line()
         + &super::images::img_once_line()
+        + &super::stagerep::line()
+        + &super::shaders::recycle_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

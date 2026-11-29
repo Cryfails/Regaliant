@@ -269,12 +269,12 @@ pub mod tune {
     Tunable { name: "draw_trace", env: "DS_DRAW_TRACE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_231", env: "DS_RESERVED_231", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rec_up", env: "DS_REC_UP", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "reserved_233", env: "DS_RESERVED_233", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "stage_rep", env: "DS_STAGE_REP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_234", env: "DS_RESERVED_234", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_235", env: "DS_RESERVED_235", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_236", env: "DS_RESERVED_236", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "read_lean", env: "DS_READ_LEAN", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "reserved_238", env: "DS_RESERVED_238", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "prep_recycle", env: "DS_PREP_RECYCLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -1938,6 +1938,25 @@ pub mod tune {
         get(239)
     }
 
+    /// K1, stage repeat (`gpu::stagerep`): a graphics stage the draw before prepared with the same
+    /// program, template, user data and mapping generations is that draw's again when every guest
+    /// word it read still reads the same (all are read again: nothing is skipped). 0 off (as
+    /// before); 1 census (key hits, verified hits, time a hit would save); 2 on; 3 check (prepared
+    /// in full too and compared, the full one used; the first 32 differences logged). Live.
+    #[inline]
+    pub fn stage_rep() -> u64 {
+        get(233)
+    }
+
+    /// K6, no per-draw `Found` allocation (`shaders::Prepared`'s drop gives a unique one back to a
+    /// per-thread pool, the lean lane takes it from there). Named apart from `prep_pool` (index
+    /// 71, the vector pool; DS_PREP_POOL). 0 off (as before); 1 census (shells that could be
+    /// recycled); 2 on; 3 as 2 with the pool's leak counts in the status line. Live.
+    #[inline]
+    pub fn prep_recycle() -> u64 {
+        get(238)
+    }
+
     /// `forward_compute` is not 0.
     #[inline]
     pub fn forward_compute_on() -> bool {
@@ -2695,6 +2714,7 @@ pub mod flightrec;
 pub mod replay;
 pub mod reuse;
 pub mod stagereuse;
+pub mod stagerep;
 // P2 draw joins (`tune draw_join`).
 pub mod joins;
 pub mod threadcpu;

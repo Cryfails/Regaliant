@@ -13709,6 +13709,9 @@ pub struct Exec {
     recording: bool,
     /// When the batch being recorded was begun.
     begun_at: std::time::Instant,
+    /// Calls of `submit_requested` that reached the clock check (the clock
+    /// is read on every eighth).
+    clock_tick: std::sync::atomic::AtomicU32,
     /// Its start on the timeline (`timeline::mark`).
     begun_mark: Option<i64>,
     /// The recording thread's cycles then (while the timeline records:
@@ -15682,6 +15685,7 @@ impl Exec {
                 ubo_align: c.limits.min_uniform_buffer_offset_alignment.max(c.limits.min_storage_buffer_offset_alignment).max(16),
                 recording: false,
                 begun_at: std::time::Instant::now(),
+                clock_tick: std::sync::atomic::AtomicU32::new(0),
                 begun_mark: None,
                 begun_cycles: 0,
                 pending_promises: Vec::new(),
@@ -21768,7 +21772,15 @@ impl Exec {
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.
     pub fn submit_requested(&self) -> bool {
-        self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
+        if !self.recording || self.pending_promises.is_empty() {
+            return false;
+        }
+        if self.submit_request.load(Ordering::Relaxed) {
+            return true;
+        }
+        // The clock is read on every eighth call (a call per command: the
+        // latency is tens of microseconds and a command takes about one).
+        self.clock_tick.fetch_add(1, Ordering::Relaxed) & 7 == 0 && self.begun_at.elapsed() > super::tune::label_latency()
     }
 
     /// Held past a run: whether another queue waits for a label of a batch

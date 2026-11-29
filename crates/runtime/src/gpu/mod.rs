@@ -1906,8 +1906,9 @@ pub mod tune {
 
     /// Front end 2's uploads for read-only vertex-stage bindings of any size, staged by the CPU at
     /// the draw instead of copied on the GPU from the import window (design-slabspike.md round 3,
-    /// cause 1). 0 off (as before); 1 census (bindings, pages, bytes, top programs; the bindings
-    /// are placed at the draw); 2 on; 3 check (the import copy stays; the draw-time words of the
+    /// cause 1). 0 off (as before); 1 census (bindings, pages, bytes, top programs, pages written
+    /// between the draw and queueing; the bindings are placed as mode 2 places them, at the draw
+    /// and without the parallel run's shared copies, but copied from the import window); 2 on; 3 check (the import copy stays; the draw-time words of the
     /// pages are compared with guest memory at queueing and at completion). Live.
     #[inline]
     pub fn rec_up() -> u64 {

@@ -1546,8 +1546,9 @@ pub fn const_snap_line() -> String {
 /// `tune rec_up`'s read-only vertex-stage bindings: [bindings, pages, bytes (the dirty runs front end 2
 /// uploads for them), staged runs that fell back to the import copy (mode 2), check: runs compared,
 /// differing words found by queueing, differing words that appeared between queueing and completion,
-/// differences logged].
-pub(crate) static REC_UPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// differences logged, pages whose word generation moved between the draw and queueing (mode 2:
+/// left unvalidated; mode 1: would have been)].
+pub(crate) static REC_UPS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// The bindings by program hash: (bindings, bytes uploaded).
 static REC_UP_PROGS: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
 /// Most draw-time words kept by `tune rec_up` 3 for one upload call (1 MiB).
@@ -1561,8 +1562,8 @@ pub fn rec_up_line() -> String {
         return String::new();
     }
     let mut out = format!(
-        "    `rec_up` (mode {mode}): {} read-only vertex-stage bindings, {} dirty pages / {} bytes uploaded for them (mode 2: staged by the CPU at the draw); {} runs fell back to the import copy; check: {} runs compared, {} differing words by queueing, {} more by completion\n",
-        v[0], v[1], v[2], v[3], v[4], v[5], v[6]
+        "    `rec_up` (mode {mode}): {} read-only vertex-stage bindings, {} dirty pages / {} bytes uploaded for them (mode 2: staged by the CPU at the draw); {} runs fell back to the import copy; {} pages written between the draw and queueing; check: {} runs compared, {} differing words by queueing, {} more by completion\n",
+        v[0], v[1], v[2], v[3], v[8], v[4], v[5], v[6]
     );
     if let Some(m) = REC_UP_PROGS.lock().as_ref() {
         let mut p: Vec<_> = m.iter().collect();
@@ -1572,6 +1573,44 @@ pub fn rec_up_line() -> String {
         }
     }
     out
+}
+
+/// `tune rec_up` 1 and 2 at the queueing of batch slot `slot`'s uploads `up`, their word generations
+/// `gens` just taken (`fe2::generations`): a page counted or staged at the draw whose word was
+/// invalidated since is counted, and a staged one's word left unvalidated (`fe2::uploaded`: its
+/// generation, which only grows, no longer matches), so a CPU write the draw-time copy missed and a
+/// take found meanwhile is not lost. Those entries are dropped.
+fn rec_up_poison(staged: &mut Vec<(usize, u64, u32, bool)>, slot: usize, up: &[(u64, u64)], gens: &mut [u32]) {
+    use super::resident::PAGE;
+    let mut raced: Vec<u64> = Vec::new();
+    staged.retain(|&(s, p, g, st)| {
+        if s != slot {
+            return true;
+        }
+        if super::fe2::word_gen(p) != g {
+            REC_UPS[8].fetch_add(1, Ordering::Relaxed);
+            if st {
+                raced.push(p / (64 * PAGE));
+            }
+        }
+        false
+    });
+    if raced.is_empty() {
+        return;
+    }
+    // (As `fe2::generations` walks: one entry per 64-page word of each run.)
+    let mut k = 0;
+    for &(a, b) in up {
+        let mut x = a;
+        while x < b {
+            let e = ((x & !(64 * PAGE - 1)) + 64 * PAGE).min(b);
+            if k < gens.len() && raced.contains(&(x / (64 * PAGE))) {
+                gens[k] = gens[k].wrapping_sub(1);
+            }
+            k += 1;
+            x = e;
+        }
+    }
 }
 
 /// `tune rec_up` 3: the draw-time words of `c` against guest memory (at queueing, or at completion).
@@ -14051,6 +14090,9 @@ pub struct Exec {
     /// that binding's program.
     rec_up: u8,
     rec_up_prog: u64,
+    /// `tune rec_up` 1 and 2: (slot, page, its word generation at the draw, staged) of the pages
+    /// counted or staged for the batches not yet queued (`rec_up_poison`).
+    rec_up_gens: Vec<(usize, u64, u32, bool)>,
     /// The oldest epoch front end 2's checks needed since the stretch past
     /// a label wait began (u32::MAX: none; `past_checks_want`).
     past_want_min: u32,
@@ -15875,6 +15917,7 @@ impl Exec {
                 past_grow: false,
                 rec_up: 0,
                 rec_up_prog: 0,
+                rec_up_gens: Vec::new(),
                 past_want_min: u32::MAX,
                 past_ranges: Vec::new(),
                 past_up: HashSet::new(),
@@ -16679,6 +16722,9 @@ impl Exec {
             let mut gens = std::mem::take(&mut self.fe2_gens);
             super::fe2::generations(&self.fe2_up, &mut gens);
             self.fe2_gens = gens;
+            if !self.rec_up_gens.is_empty() {
+                rec_up_poison(&mut self.rec_up_gens, i, &self.fe2_up, &mut self.fe2_gens);
+            }
         }
         let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
         // (Effects of a batch completed meanwhile need no wait. The value is
@@ -16853,6 +16899,8 @@ impl Exec {
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
+        let cur = self.cur;
+        self.rec_up_gens.retain(|e| e.0 != cur);
         self.dt_pending.clear();
         self.dt = None;
         if super::tune::race_checks() {
@@ -18252,7 +18300,8 @@ impl Exec {
         // (Pages an earlier part or batch of this executor's parallel run
         // claimed for their copies, `fe2_share`; none to look up while the
         // run has no claims.)
-        let run = Some(self.fe2_share()).filter(|r| r.0 != 0 && super::fe2::run_any(r.0)).unwrap_or((0, 0));
+        // (`tune rec_up`: none for its bindings, whose pages no other part's GPU-time copy serves.)
+        let run = Some(self.fe2_share()).filter(|r| r.0 != 0 && self.rec_up == 0 && super::fe2::run_any(r.0)).unwrap_or((0, 0));
         let mine_any = !mine.is_empty() || run.0 != 0;
         if super::takealloc::on() {
             super::takealloc::set_binding(lo, hi, !self.fe2_unsized, want);
@@ -18616,7 +18665,10 @@ impl Exec {
         let n = ce - cx;
         REC_UPS[1].fetch_add(n.div_ceil(PAGE).max(1), Ordering::Relaxed);
         REC_UPS[2].fetch_add(n, Ordering::Relaxed);
-        REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(self.rec_up_prog).or_insert((0, 0)).1 += n;
+        // (Not in mode 2, the A/B arm: one global lock per run.)
+        if self.rec_up != 2 {
+            REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(self.rec_up_prog).or_insert((0, 0)).1 += n;
+        }
         if self.rec_up == 3 {
             if cx % 4 == 0 && n % 4 == 0 && *chk_words + (n / 4) as usize <= REC_UP_CHECK_WORDS && super::cp::guest_readable(cx, n) {
                 *chk_words += (n / 4) as usize;
@@ -18625,24 +18677,54 @@ impl Exec {
             }
             return cx;
         }
+        if self.rec_up == 1 {
+            // (Census: the pages' word generations at the draw, compared at queueing.)
+            let mut pg = cx & !(PAGE - 1);
+            while pg < ce {
+                self.rec_up_gens.push((self.cur, pg, super::fe2::word_gen(pg), false));
+                pg += PAGE;
+            }
+            return cx;
+        }
         if self.rec_up != 2 {
             return cx;
         }
-        // (Not whole dwords, or memory the CPU cannot read: the import copy.)
-        if cx % 4 != 0 || ce % 4 != 0 || !(crate::mem::rg_readable(cx, n) == Some(true) || (cx..ce).step_by(PAGE as usize).all(|p| crate::mem::os_readable(p, 1))) {
+        // (Not whole dwords, memory the CPU cannot read, or words the CPU or GPU still writes
+        // before this batch's copy would run (deferred CP writes it is queued after, unfinished or
+        // unsubmitted GPU writes, a gated run's earlier writes): the import copy.)
+        let r = [(cx, n)];
+        if cx % 4 != 0
+            || ce % 4 != 0
+            || !(crate::mem::rg_readable(cx, n) == Some(true) || (cx..ce).step_by(PAGE as usize).all(|p| crate::mem::os_readable(p, 1)))
+            || CP_WRITES.latest(&r).is_some()
+            || self.overlaps_pending_ro(&r)
+            || self.run_writes.iter().any(|&(w, m)| cx < w + m && w < ce)
+            || (self.held && self.held_run_writes.as_ref().is_some_and(|w| w.overlaps_any(&r)))
+        {
             REC_UPS[3].fetch_add(1, Ordering::Relaxed);
             return cx;
         }
         let mut pg = cx & !(PAGE - 1);
+        let mut to = ce;
         while pg < ce {
             let (s, e) = (cx.max(pg), ce.min(pg + PAGE));
+            // (The word's generation before the copy: a write the copy misses, found by a take
+            // before the batch is queued, keeps the page from being validated, `rec_up_poison`.)
+            let g = super::fe2::word_gen(pg);
             if !self.mirror_stage_runs(mbuf, pg, &[(((s - pg) / 4) as u32, ((e - s) / 4) as u32)]) {
                 REC_UPS[3].fetch_add(1, Ordering::Relaxed);
-                return s;
+                to = s;
+                break;
             }
+            self.rec_up_gens.push((self.cur, pg, g, true));
             pg += PAGE;
         }
-        ce
+        if self.held && to > cx {
+            // (Read now: checked when held work settles, as `snapshot_as`'s.)
+            self.held_reads.push((cx, to - cx));
+            self.note_kinds(2, 1);
+        }
+        to
     }
 
     /// Records the copy of guest [a, b) into the mirror at its offset, in
@@ -23364,6 +23446,9 @@ impl Exec {
                 let mut gens = std::mem::take(&mut self.fe2_gens);
                 super::fe2::generations(&b.fe2_up, &mut gens);
                 self.fe2_gens = gens;
+                if !self.rec_up_gens.is_empty() {
+                    rec_up_poison(&mut self.rec_up_gens, b.slot, &b.fe2_up, &mut self.fe2_gens);
+                }
                 if upload_hazard_on() {
                     note_submit_hazards(&self.name, &b.fe2_up);
                 }
@@ -23859,7 +23944,9 @@ impl Exec {
                                 self.rec_up = ru.min(3) as u8;
                                 self.rec_up_prog = p.code_hash;
                                 REC_UPS[0].fetch_add(1, Ordering::Relaxed);
-                                REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert((0, 0)).0 += 1;
+                                if ru != 2 {
+                                    REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert((0, 0)).0 += 1;
+                                }
                             }
                             self.late_ok = true;
                             let r = self.fe2_place(base, size, found.tr.plan.resources[i].written);

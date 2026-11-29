@@ -1166,6 +1166,11 @@ pub fn alone() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE").ok().as_deref() == Some("1"))
 }
 
+/// Alone mode: the largest written range of a dispatch written back to guest memory (counters,
+/// flags and small structures the CPU reads; main's front end 2 writes every GPU-written dword
+/// back, NATIVE-DESIGN.md 7j step 5).
+const WB_RANGE_MAX: u64 = 64 << 10;
+
 /// Alone mode: a command processor effect for guest memory and the title (`Op::Guest`).
 pub(super) struct GuestOp {
     addr: u64,
@@ -1192,6 +1197,9 @@ enum GuestDone {
     Commit(u64),
     Copy(u64, u64, u64),
     Lod(u64, bool),
+    /// Write-backs: the ring's address, (ring offset, guest address, bytes), the release handle and
+    /// the value to release.
+    WriteBacks(usize, Vec<(u64, u64, u64)>, std::sync::Arc<AtomicU64>, u64),
 }
 
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
@@ -1241,6 +1249,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Commit(t) => format!("flip commit {t}"),
                             GuestDone::Copy(src, dst, n) => format!("copy {src:#x} to {dst:#x}+{n:#x}"),
                             GuestDone::Lod(buf, _) => format!("texture LOD statistics {buf:#x}"),
+                            GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
                         }).collect();
                         crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
                     }
@@ -1258,6 +1267,16 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             }
                             // (Main's stand-in for the hardware counters: every bank reported as
                             // sampled, so the title streams its textures' finer mips.)
+                            GuestDone::WriteBacks(base, list, rel, v) => {
+                                if base != 0 {
+                                    for (off, a, n) in list {
+                                        let src = (base as u64 + off) as *const u32;
+                                        let words: Vec<u32> = (0..n / 4).map(|k| unsafe { std::ptr::read_volatile(src.add(k as usize)) }).collect();
+                                        crate::gpu::cp::native_guest_write(a, &words);
+                                    }
+                                }
+                                rel.fetch_max(v, Ordering::Release);
+                            }
                             GuestDone::Lod(buf, reset) => {
                                 if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                     unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
@@ -1960,6 +1979,9 @@ struct Disp {
     /// A traced program's written ranges (`DS_NATIVE_EXEC_TRACE`), for the
     /// executor's order report.
     note: Option<Vec<(u64, u64)>>,
+    /// Alone mode: its small written ranges, written back to guest memory at the next label or
+    /// submission end (`Run::guest`).
+    wb: Vec<(u64, u64)>,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -3836,7 +3858,7 @@ impl Front {
         let t_o = Instant::now();
         let own_loads = self.own_loads(w, user, code);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()) })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { wranges.iter().filter(|&&(_, n)| n > 0 && n <= WB_RANGE_MAX).copied().collect() } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Instant::now();
         for (b, n) in wranges {
@@ -5256,6 +5278,9 @@ struct XStats {
 
 /// The executor thread's state.
 struct Run {
+    /// Alone mode: the small ranges dispatches wrote since the last command processor effect,
+    /// written back to guest memory at the next (`guest`).
+    wb_pending: Vec<(u64, u64)>,
     /// Each queued op's arrival order (the walk's, across queues), parallel
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
@@ -6158,11 +6183,39 @@ impl Run {
                 acts.push(GuestDone::Lod(buf, (flags >> 19) & 1 != 0));
             }
         }
-        if acts.is_empty() {
+        // (The small ranges the dispatches since the last effect wrote, copied after their work and
+        // written to guest memory before the effect: the CPU's counters and flags.)
+        let mut wbs: Vec<(u64, u64, u64)> = Vec::new();
+        if !self.wb_pending.is_empty() {
+            let mut r = std::mem::take(&mut self.wb_pending);
+            r.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (a, n) in r {
+                match merged.last_mut() {
+                    Some(l) if a <= l.0 + l.1 => l.1 = l.1.max(a + n - l.0),
+                    _ => merged.push((a, n)),
+                }
+            }
+            for (a, n) in merged {
+                if let Some(off) = self.ex.wb_copy(a, n)? {
+                    wbs.push((off, a, n));
+                }
+            }
+        }
+        if acts.is_empty() && wbs.is_empty() {
             return Ok(());
         }
         self.ex.flush()?;
         let (dev, sem, v) = self.ex.timeline_info();
+        if !wbs.is_empty() {
+            self.ex.wb_assign(v);
+            let (base, rel) = self.ex.wb_info();
+            static WB_LOGGED: AtomicU64 = AtomicU64::new(0);
+            if WB_LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+                crate::info!("native exec: alone mode: {} ranges ({} bytes) written back after timeline value {v}", wbs.len(), wbs.iter().map(|e| e.2).sum::<u64>());
+            }
+            acts.insert(0, GuestDone::WriteBacks(base, wbs, rel, v));
+        }
         if GUEST_SENT.fetch_add(1, Ordering::Relaxed) < 30 {
             crate::info!("native exec: alone mode: {} guest effects after timeline value {v} (flip {})", acts.len(), self.flips);
         }
@@ -6213,6 +6266,9 @@ impl Run {
                 if let Some(n) = d.note.as_ref() {
                     let w: Vec<String> = n.iter().map(|(b, s)| format!("{b:#x}+{s:#x}")).collect();
                     self.order.push((self.seq, q, format!("{:08x} writes {}", d.prog.hash >> 32, w.join(","))));
+                }
+                if alone() && !d.wb.is_empty() {
+                    self.wb_pending.extend_from_slice(&d.wb);
                 }
                 self.dispatch(*d)
             }
@@ -6468,7 +6524,12 @@ impl Run {
                 self.img.register(v, smp);
                 Ok(())
             }
-            Op::End => self.ex.flush(),
+            Op::End => {
+                if alone() && !self.wb_pending.is_empty() {
+                    let _ = self.guest(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None });
+                }
+                self.ex.flush()
+            }
             Op::Guest(g) => self.guest(*g),
         };
         self.stats.t_kinds[ok] += tk.elapsed();
@@ -7898,7 +7959,7 @@ fn run(rx: Receiver<Msg>) {
         crate::gpu::images::content_changes_on();
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

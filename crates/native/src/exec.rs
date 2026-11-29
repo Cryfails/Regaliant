@@ -242,6 +242,14 @@ pub struct Exec {
     /// frame at the gate).
     cb_serial: u64,
     gfx_state: GfxCache,
+    /// Alone mode's write-backs (`wb_copy`): a host-visible ring the GPU copies guest ranges of
+    /// the mirror into after the work, its head, the copies not yet released by the thread that
+    /// writes them to guest memory (ring bytes, the submission's timeline value, 0 not yet
+    /// submitted), and the value that thread has released up to.
+    wb: Option<Buffer>,
+    wb_head: u64,
+    wb_inflight: VecDeque<(u64, u64, u64)>,
+    wb_released: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The checkpoints' ring: the program (and whether a draw) of each
     /// marker, and the markers set (`checkpoint`).
     marks: Vec<(u64, bool)>,
@@ -274,7 +282,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -453,6 +461,56 @@ impl Exec {
     /// alone mode writes the command processor's effects to guest memory so).
     pub fn timeline_info(&self) -> (ash::Device, vk::Semaphore, u64) {
         (self.gpu.device.clone(), self.timeline, self.value)
+    }
+
+    /// Alone mode's write-backs: guest bytes [guest, guest + len) of the mirror copied, after the
+    /// work recorded so far, into the write-back ring; their offset there, None when the mirror
+    /// does not hold them. Another thread reads them once the GPU passed the submission's value
+    /// (`wb_assign`, `wb_info`) and releases them; a lap waits for the last lap's release.
+    pub fn wb_copy(&mut self, guest: u64, len: u64) -> Result<Option<u64>, String> {
+        const WB_BYTES: u64 = 32 << 20;
+        if len == 0 || len > WB_BYTES / 8 || !self.mirror.contains(guest, len) {
+            return Ok(None);
+        }
+        if self.wb.is_none() {
+            self.wb = Some(self.gpu.buffer(WB_BYTES, true)?);
+        }
+        let n = len.next_multiple_of(16);
+        let mut lo = self.wb_head;
+        if lo + n > WB_BYTES {
+            if self.wb_inflight.iter().any(|e| e.2 == 0) {
+                self.flush()?;
+                let v = self.value;
+                self.wb_assign(v);
+            }
+            let last = self.wb_inflight.back().map_or(0, |e| e.2);
+            let t = Instant::now();
+            while self.wb_released.load(std::sync::atomic::Ordering::Acquire) < last && t.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            self.wb_inflight.clear();
+            lo = 0;
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        let dst = self.wb.as_ref().map(|b| b.buffer).unwrap();
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, dst, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: lo, size: len }]) };
+        self.need_full();
+        self.wb_head = lo + n;
+        self.wb_inflight.push_back((lo, lo + n, 0));
+        Ok(Some(lo))
+    }
+
+    /// The write-backs copied since the last call belong to the submission signalling `v`.
+    pub fn wb_assign(&mut self, v: u64) {
+        for e in self.wb_inflight.iter_mut().filter(|e| e.2 == 0) {
+            e.2 = v;
+        }
+    }
+
+    /// The write-back ring's mapped address (0: none yet) and the value its reader released.
+    pub fn wb_info(&self) -> (usize, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        (self.wb.as_ref().map_or(0, |b| b.ptr as usize), self.wb_released.clone())
     }
 
     /// Ends the rendering instance left open (`open_pass`).

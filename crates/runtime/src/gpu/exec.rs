@@ -18719,6 +18719,10 @@ impl Exec {
         let n = ce - cx;
         REC_UPS[1].fetch_add(n.div_ceil(PAGE).max(1), Ordering::Relaxed);
         REC_UPS[2].fetch_add(n, Ordering::Relaxed);
+        // (`tune sub_snap`: the hot set and the census; no GPU-written range is hot.)
+        if super::subsnap::active() {
+            super::subsnap::run(self.rec_up_prog, cx, ce, CP_WRITES.latest(&[(cx, n)]).is_none());
+        }
         // (Not in mode 2, the A/B arm: one global lock per run.)
         if self.rec_up != 2 {
             REC_UP_PROGS.lock().get_or_insert_with(HashMap::new).entry(self.rec_up_prog).or_insert((0, 0)).1 += n;
@@ -26986,6 +26990,7 @@ pub fn status() -> String {
         + &cold_chunk_line()
         + &const_snap_line()
         + &rec_up_line()
+        + &super::subsnap::line()
         + &super::shaders::read_lean_line()
         + &super::images::img_once_line()
         + &super::cp::past_wait_status()

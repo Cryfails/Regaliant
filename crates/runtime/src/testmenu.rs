@@ -1,6 +1,6 @@
 //! The test menu (Home): live switches for the measured changes and a named copy of the save at
 //! the spot, drawn as a list box in the game's window (`textbox`; the title's own boxes work as
-//! before). Home, or View + Menu pressed together on a pad, opens it in play, the arrows or the
+//! before). Home or Insert, or L3 + R3 pressed together on a pad, opens it in play, the arrows or the
 //! d-pad choose, Left/Right, Enter or A change a row, Home, Esc or B close it. The game is not
 //! paused. Choices persist in `<user>/testmenu.txt` (`name = on|off`) and apply at the next
 //! start (`init`); an env var (diagnostics.txt too) wins over the file. Never pressing Home
@@ -568,6 +568,8 @@ fn record_choice(key: &str, on: bool) {
 // Input
 
 const VK_HOME: u8 = 0x24;
+const VK_NUMPAD7: u8 = 0x67;
+const VK_INSERT: u8 = 0x2D;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Act {
@@ -603,8 +605,18 @@ fn key_core(open: bool, sel: &mut usize, n: usize, vk: u8, repeat: bool) -> (boo
 
 /// A key pressed in the game's window (WM_KEYDOWN; true: the menu's, not the game's).
 pub fn key_down(vk: u8, repeat: bool) -> bool {
+    let vk = if vk == VK_NUMPAD7 || vk == VK_INSERT { VK_HOME } else { vk };
     if !OPEN.load(Relaxed) {
-        // (Closed: only Home counts, and not while a text box or the save list is up.)
+        // (Closed: only Home counts, and not while a text box or the save list is up. Number pad 7
+        // with Num Lock on counts as Home too; the other keys of the Home cluster and the number
+        // pad are logged once each, so a keyboard whose Home sends another code can be found.)
+        if vk != VK_HOME && !repeat && matches!(vk, 0x21..=0x2E | 0x60..=0x6F | 0x90) {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let bit = 1u64 << match vk { 0x21..=0x2E => vk - 0x21, 0x60..=0x6F => vk - 0x60 + 14, _ => 30 };
+            if SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+                crate::info!("menu: key 0x{vk:02x} pressed (Home is 0x24; not the menu's)");
+            }
+        }
         if vk != VK_HOME || repeat || !ENABLED.load(Relaxed) || crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() {
             return false;
         }
@@ -694,8 +706,8 @@ const PAD_UP: u32 = 1 << 12;
 const PAD_DOWN: u32 = 1 << 13;
 const PAD_LEFT: u32 = 1 << 14;
 const PAD_RIGHT: u32 = 1 << 15;
-/// View + Menu (a PlayStation controller's touch pad click + Options): opens the menu.
-const PAD_COMBO: u32 = (1 << 10) | (1 << 11);
+/// L3 + R3 (both sticks clicked, as BBFSS): opens the menu.
+const PAD_COMBO: u32 = (1 << 8) | (1 << 9);
 const REPEAT_FIRST: Duration = Duration::from_millis(400);
 const REPEAT_NEXT: Duration = Duration::from_millis(90);
 
@@ -738,7 +750,7 @@ fn pad_core(sel: &mut usize, n: usize, held: u32, was: u32, repeat: &mut Option<
 pub fn pad_input(phys: u32, lx: i16, ly: i16, other: bool) -> bool {
     static LAST: AtomicU32 = AtomicU32::new(0);
     if !OPEN.load(Relaxed) {
-        // (Closed: View + Menu pressed together opens it; an Xbox pad's middle button is not
+        // (Closed: L3 + R3 pressed together opens it; an Xbox pad's middle button is not
         // readable by games. Both are kept from the game until released.)
         static COMBO: AtomicBool = AtomicBool::new(false);
         let both = phys & PAD_COMBO == PAD_COMBO;
@@ -799,8 +811,8 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16, other: bool) -> bool {
 // Drawing
 
 fn hint() -> String {
-    let pad = if crate::pcsettings::prompts::shown_set() == 1 { "Up/Down Choose    Left/Right or Cross Change    Circle Close    Opens: Touch Pad + Options" } else { "Up/Down Choose    Left/Right or (A) Change    (B) Close    Opens: View + Menu" };
-    format!("{pad}\nUp/Down Choose    Left/Right or Enter Change    Home or Esc Close")
+    let pad = if crate::pcsettings::prompts::shown_set() == 1 { "Up/Down Choose    Left/Right or Cross Change    Circle Close    Opens: L3 + R3" } else { "Up/Down Choose    Left/Right or (A) Change    (B) Close    Opens: L3 + R3" };
+    format!("{pad}\nUp/Down Choose    Left/Right or Enter Change    Home, Insert or Esc Close")
 }
 
 /// What the menu's box shows now and a generation that changes with it (None: closed; one atomic

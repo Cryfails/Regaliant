@@ -2895,6 +2895,9 @@ fn worker(q: &'static Queue, name: &str) {
             q.done_cv.notify_all();
             continue;
         }
+        // (The native line's snapshot at this submission's start, taken as it begins:
+        // `native_rt::exec::cp_begins`.)
+        crate::native_rt::exec::cp_begins(q.id, q.started.load(Ordering::SeqCst));
         if q.id == GFX && frameprobe::on() {
             frameprobe::submission(&batch.bufs);
         }

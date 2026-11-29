@@ -598,6 +598,76 @@ fn snap_met_now(s: &Snap) -> bool {
 static ONSET_CHECKS: AtomicU64 = AtomicU64::new(0);
 
 static SNAPS: parking_lot::Mutex<BTreeMap<usize, Snap>> = parking_lot::Mutex::new(BTreeMap::new());
+/// Every frame drawn: the submissions' start snapshots by main's queue and index, for main's
+/// command processor to take each the moment it begins that submission (`cp_begins`).
+static CP_SNAPS: parking_lot::Mutex<BTreeMap<(u32, u64), usize>> = parking_lot::Mutex::new(BTreeMap::new());
+/// Submission start snapshots taken (or waited for) on main's command processor's thread
+/// (`cp_begins`): how many, and the time it spent on them.
+static CP_TAKEN: AtomicU64 = AtomicU64::new(0);
+static CP_TAKEN_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_EXEC_CP_TAKE=0`: the submissions' start snapshots left to the watcher and the
+/// executor, as before 2026-11-29 (`cp_begins`).
+fn cp_take_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| continuous() && sub_snaps() && std::env::var("DS_NATIVE_EXEC_CP_TAKE").ok().as_deref() != Some("0"))
+}
+
+/// Every frame drawn: main's command processor begins submission `index` of queue `queue` (as it
+/// takes it from the queue, `gpu::run_queue`): that submission's start snapshot is taken here, on
+/// main's thread, unless it is taken already; one being taken is waited for. Taken later (by the
+/// executor arriving at its mark while the watcher was busy), the title had at times reused the
+/// memory by then: a dispatch's descriptor table read as zeros, the exposure program ran with
+/// nothing bound, and the next frame's scene came out black (run -090222: flips 1585, 1607 and
+/// 1609 before the black 1586, 1608 and 1610 at the title).
+pub fn cp_begins(queue: u32, index: u64) {
+    if !cp_take_on() {
+        return;
+    }
+    let k = {
+        let mut m = CP_SNAPS.lock();
+        if m.is_empty() {
+            return;
+        }
+        // (This queue's older entries: their submissions are begun already.)
+        let stale: Vec<(u32, u64)> = m.range((queue, 0)..(queue, index)).map(|(key, _)| *key).collect();
+        for key in stale {
+            m.remove(&key);
+        }
+        match m.remove(&(queue, index)) {
+            Some(k) => k,
+            None => return,
+        }
+    };
+    let t0 = Instant::now();
+    let spans = {
+        let mut g = SNAPS.lock();
+        let Some(sn) = g.get_mut(&k) else { return };
+        if sn.done {
+            return;
+        }
+        if sn.taking {
+            None
+        } else {
+            sn.taking = true;
+            Some(sn.spans.clone())
+        }
+    };
+    match spans {
+        Some(spans) => snap_copy(k, spans, &mut VecDeque::new(), false),
+        None => {
+            // (Being copied by the watcher or the executor: main goes on once it is done.)
+            while t0.elapsed() < Duration::from_millis(250) {
+                if SNAPS.lock().get(&k).is_none_or(|s| s.done) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+    CP_TAKEN.fetch_add(1, Ordering::Relaxed);
+    CP_TAKEN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
 /// Snapshots taken late (`watch`).
 static SNAP_LATE: AtomicU64 = AtomicU64::new(0);
 /// The next snapshot's id.
@@ -1055,6 +1125,9 @@ fn op_kind(o: &Op) -> usize {
 struct TimeRep {
     at: Instant,
     flips: u64,
+    /// The draws and dispatches run so far.
+    draws: u64,
+    dispatches: u64,
     busy: Duration,
     idle: Duration,
     blocked: Duration,
@@ -2687,6 +2760,9 @@ impl Front {
                 self.stats.snaps_dropped += 1;
             }
             drop(g);
+            if cp_take_on() {
+                CP_SNAPS.lock().insert((queue, index), k);
+            }
             self.snap_of.insert(queue, k);
             self.sub_snap = Some(k);
             self.ops.push(Op::SnapMark(k));
@@ -5571,7 +5647,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -5580,10 +5656,12 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
+                cur.draws.saturating_sub(p.draws) as f64 / fl.max(1.0),
+                cur.dispatches.saturating_sub(p.dispatches) as f64 / fl.max(1.0),
                 ms(cur.busy, p.busy),
                 kinds.join(", "),
                 ms(cur.snap_apply, p.snap_apply),
@@ -5591,6 +5669,8 @@ impl Run {
                 cur.snaps_missed.saturating_sub(p.snaps_missed),
                 SNAP_LATE.load(Ordering::Relaxed),
                 self.stats.snaps_by_executor,
+                CP_TAKEN.load(Ordering::Relaxed),
+                CP_TAKEN_NS.load(Ordering::Relaxed) as f64 / 1e6,
                 SNAP_PAGES_COPIED.load(Ordering::Relaxed),
                 SNAP_PAGES_SAME.load(Ordering::Relaxed),
                 self.img.stats.refresh_us as f64 / 1e3,

@@ -4068,6 +4068,9 @@ impl Cp {
                     pr.writes.extend(&done.writes);
                     super::runprobe::run_end(pr.waited_ns + waited, std::mem::take(&mut pr.writes));
                 }
+                if super::runcensus::on() {
+                    run.census_end();
+                }
                 self.par = None;
             }
             Some(pr) => {

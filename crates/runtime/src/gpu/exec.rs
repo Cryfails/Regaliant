@@ -4987,6 +4987,7 @@ pub(super) fn push_line() -> String {
             String::new()
         }
         + &place_census_line()
+        + &super::runcensus::line()
 }
 
 /// Why batched programs' commands did not join the open batched dispatch
@@ -11977,6 +11978,7 @@ pub fn reset_shader_profile() {
         c.store(0, Ordering::Relaxed);
     }
     crate::mem::ww_reset();
+    super::runcensus::reset();
     *PROG_CENSUS.lock() = None;
     *PASS_CENSUS.lock() = None;
     *SLOW_PLACES.lock() = None;
@@ -14495,6 +14497,16 @@ impl Exec {
     }
 
     fn begin_batch(&mut self) {
+        if super::runcensus::active() {
+            let t = std::time::Instant::now();
+            self.begin_batch_inner();
+            super::runcensus::note_begin(t.elapsed().as_nanos() as u64);
+        } else {
+            self.begin_batch_inner();
+        }
+    }
+
+    fn begin_batch_inner(&mut self) {
         self.batch_count += 1;
         self.repeat = None;
         // (Its batch-start copy segment tried again in each batch: a refusal in the window after a
@@ -14570,6 +14582,7 @@ impl Exec {
                 if place_census_mode() == 2 {
                     C2_SLOT.with(|c| c.set(true));
                 }
+                super::runcensus::note_slot(t.elapsed().as_nanos() as u64);
                 if gpu_done {
                     SLOT_LAG[0].fetch_add(1, Ordering::Relaxed);
                     SLOT_LAG[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -15643,6 +15656,32 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        if super::runcensus::active() {
+            return self.fe2_place_rc(base, size, written);
+        }
+        self.fe2_place_body(base, size, written)
+    }
+
+    /// `fe2_place` with the run census (`DS_RUN_CENSUS`): what the placement did, timed at a
+    /// batch's first command only (a batch begun inside it taken out of its time).
+    fn fe2_place_rc(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        let first = !self.recording || self.batch_shaders.is_empty();
+        let f0 = super::fe2::c2_local();
+        let u0 = C2_UP.with(|c| c.get());
+        let g = memo_gens(base, size).map_or(0, |(a, b)| (a as u64) << 32 | b as u64);
+        let b0 = super::runcensus::begin_ns();
+        PLACE_HOW.with(|c| c.set(2));
+        let t = first.then(std::time::Instant::now);
+        let r = self.fe2_place_body(base, size, written);
+        let ns = t.map_or(0, |t| (t.elapsed().as_nanos() as u64).saturating_sub(super::runcensus::begin_ns() - b0));
+        let full = PLACE_HOW.with(|c| c.get()) == 2;
+        let take = super::fe2::c2_local()[0] != f0[0];
+        let nothing = !take && C2_UP.with(|c| c.get()) == u0;
+        super::runcensus::note_place(first, full, take, nothing, base, size, g, ns);
+        r
+    }
+
+    fn fe2_place_body(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
         let cm = place_census_mode();
         if cm != 0 && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
             return if cm == 1 { self.fe2_place_census(base, size, written) } else { self.fe2_place_counts(base, size, written) };
@@ -16466,7 +16505,7 @@ impl Exec {
     /// for this batch only: CPU writes after it are not in it; nor shared with
     /// the run's later parts, `fe2_share`).
     fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
-        if place_census_mode() == 2 {
+        if place_census_mode() == 2 || super::runcensus::on() {
             C2_UP.with(|c| c.set(c.get() + (b - a) / PAGE));
         }
         watch_note(

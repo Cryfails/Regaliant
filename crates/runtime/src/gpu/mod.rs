@@ -35,7 +35,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 231] = [
+    static ALL: [Tunable; 233] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -267,6 +267,8 @@ pub mod tune {
     Tunable { name: "cold_chunk", env: "DS_COLD_CHUNK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "const_snap", env: "DS_CONST_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "draw_trace", env: "DS_DRAW_TRACE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_231", env: "DS_RESERVED_231", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "rec_up", env: "DS_REC_UP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1900,6 +1902,16 @@ pub mod tune {
     #[inline]
     pub fn draw_trace() -> u64 {
         get(230)
+    }
+
+    /// Front end 2's uploads for read-only vertex-stage bindings of any size, staged by the CPU at
+    /// the draw instead of copied on the GPU from the import window (design-slabspike.md round 3,
+    /// cause 1). 0 off (as before); 1 census (bindings, pages, bytes, top programs; the bindings
+    /// are placed at the draw); 2 on; 3 check (the import copy stays; the draw-time words of the
+    /// pages are compared with guest memory at queueing and at completion). Live.
+    #[inline]
+    pub fn rec_up() -> u64 {
+        get(232)
     }
 
     /// `forward_compute` is not 0.

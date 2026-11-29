@@ -419,6 +419,33 @@ fn frame_owned(addr: u64) -> bool {
     o != 0 && FRAME_OWNERS[(o >> 6) as usize].load(Ordering::Relaxed) & (1 << (o & 63)) != 0
 }
 
+/// `DS_NATIVE_EXEC_NO_TAKE=<hex base>+<hex size>` (diagnosis): own pages in that range are never
+/// taken from guest memory by the snapshots (the executor's GPU results there stay as its work
+/// left them), and the first takes skipped so are logged: whether main's written-back GPU data
+/// reaches the executor's own structures there (the GI probes' storage, 2026-11-29).
+fn no_take(p: u64) -> bool {
+    static R: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(b, n) = R.get_or_init(|| {
+        std::env::var("DS_NATIVE_EXEC_NO_TAKE").ok().and_then(|v| {
+            let mut it = v.split('+').map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
+            Some((it.next()??, it.next()??))
+        }).unwrap_or((0, 0))
+    });
+    n != 0 && (p << 12) >= b && (p << 12) < b + n
+}
+
+static NO_TAKE_LOGGED: AtomicU64 = AtomicU64::new(0);
+static NO_TAKE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// An own page `no_take` keeps from a snapshot's take (`pass`: which one): counted, the first 60
+/// logged.
+fn no_take_skip(p: u64, pass: &str, k: usize) {
+    NO_TAKE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if NO_TAKE_LOGGED.fetch_add(1, Ordering::Relaxed) < 60 {
+        crate::info!("native exec: no-take: page {:#x} kept from snapshot {k}'s {pass} take ({} skipped so far)", p << 12, NO_TAKE_SKIPPED.load(Ordering::Relaxed));
+    }
+}
+
 fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>, k: usize) {
     let mut sorted = spans.to_vec();
     sorted.sort_unstable();
@@ -458,6 +485,10 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
                     SNAP_OWN_SAME.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                if no_take(p) {
+                    no_take_skip(p, "marked", k);
+                    continue;
+                }
                 if let Some(b) = copy_page(p) {
                     last.insert(p, (h, k as u32));
                     copied.insert(p, b);
@@ -485,6 +516,10 @@ fn own_take(spans: &[(u64, u64)], copied: &mut HashMap<u64, std::sync::Arc<[u8]>
                 }
                 let h = page_hash(p << 12);
                 if own_same(last, p, h) {
+                    continue;
+                }
+                if no_take(p) {
+                    no_take_skip(p, "frame allocators'", k);
                     continue;
                 }
                 if let Some(bp) = copy_page(p) {
@@ -523,6 +558,10 @@ fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>
             same += 1;
             continue;
         }
+        if no_take(p) {
+            no_take_skip(p, "forced", k);
+            continue;
+        }
         if let Some(b) = copy_page(p) {
             last.insert(p, (h, k as u32));
             copied.insert(p, b);
@@ -547,6 +586,10 @@ fn own_merge_take(list: &[(u64, Vec<(u32, u32)>)], copied: &HashMap<u64, std::sy
             super::ww::peek(p, p + 1, &mut d) && !d.is_empty()
         };
         if !want {
+            continue;
+        }
+        if no_take(p) {
+            no_take_skip(p, "merged", 0);
             continue;
         }
         if let Some(b) = copy_page(p) {

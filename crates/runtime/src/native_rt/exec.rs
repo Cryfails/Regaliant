@@ -605,6 +605,11 @@ static CP_SNAPS: parking_lot::Mutex<BTreeMap<(u32, u64), usize>> = parking_lot::
 /// (`cp_begins`): how many, and the time it spent on them.
 static CP_TAKEN: AtomicU64 = AtomicU64::new(0);
 static CP_TAKEN_NS: AtomicU64 = AtomicU64::new(0);
+/// Of them: the time waiting for a copy another thread had begun, and the copies made here
+/// (their number and the pages their spans hold).
+static CP_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static CP_COPIES: AtomicU64 = AtomicU64::new(0);
+static CP_COPY_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_NATIVE_EXEC_CP_TAKE=0`: the submissions' start snapshots left to the watcher and the
 /// executor, as before 2026-11-29 (`cp_begins`).
@@ -654,7 +659,11 @@ pub fn cp_begins(queue: u32, index: u64) {
         }
     };
     match spans {
-        Some(spans) => snap_copy(k, spans, &mut VecDeque::new(), false),
+        Some(spans) => {
+            CP_COPIES.fetch_add(1, Ordering::Relaxed);
+            CP_COPY_PAGES.fetch_add(spans.iter().map(|&(a, b)| b - a).sum::<u64>(), Ordering::Relaxed);
+            snap_copy(k, spans, &mut VecDeque::new(), false);
+        }
         None => {
             // (Being copied by the watcher or the executor: main goes on once it is done.)
             while t0.elapsed() < Duration::from_millis(250) {
@@ -663,6 +672,7 @@ pub fn cp_begins(queue: u32, index: u64) {
                 }
                 std::thread::sleep(Duration::from_micros(50));
             }
+            CP_WAIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     }
     CP_TAKEN.fetch_add(1, Ordering::Relaxed);
@@ -2025,14 +2035,14 @@ struct Rule {
     root_ids: HashMap<String, u32>,
 }
 
-/// `DS_NATIVE_EXEC_FAST_MAPS=1`: the walk's page maps (`Rule::hashes`, `Rule::known`) on main's
-/// fast hasher instead of SipHash. The walk took ~27% less time standing at the gate, and the
-/// faster walk brought out a race: single scene-black frames at the title and menu in every
-/// run, worse arrivals and gameplay (NATIVE-TRIED.md, 2026-11-29): off until that race is fixed,
-/// on to reproduce it.
+/// The walk's page maps (`Rule::hashes`, `Rule::known`) on main's fast hasher
+/// (`DS_NATIVE_EXEC_FAST_MAPS=0`: SipHash). The walk takes ~27% less time. Until the submissions'
+/// start snapshots were taken on main's command processor (`cp_begins`) the faster walk brought
+/// out single scene-black frames at the title and menu in every run (NATIVE-TRIED.md,
+/// 2026-11-29); with them, none.
 fn fast_maps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_FAST_MAPS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_FAST_MAPS").ok().as_deref() != Some("0"))
 }
 
 /// The walk's page maps' hasher (`fast_maps`).
@@ -5656,7 +5666,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -5671,6 +5681,9 @@ impl Run {
                 self.stats.snaps_by_executor,
                 CP_TAKEN.load(Ordering::Relaxed),
                 CP_TAKEN_NS.load(Ordering::Relaxed) as f64 / 1e6,
+                CP_COPIES.load(Ordering::Relaxed),
+                CP_COPY_PAGES.load(Ordering::Relaxed),
+                CP_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6,
                 SNAP_PAGES_COPIED.load(Ordering::Relaxed),
                 SNAP_PAGES_SAME.load(Ordering::Relaxed),
                 self.img.stats.refresh_us as f64 / 1e3,

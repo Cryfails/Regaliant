@@ -2450,6 +2450,7 @@ impl Exec {
         self.fe2_min_want = u32::MAX;
         self.sw_hits.clear();
         self.sw_n = 0;
+        self.sw_words_wait = false;
         let delta_at = self.delta.at.take();
         if a.count == 0 || a.instances == 0 {
             return Ok(false);
@@ -2727,6 +2728,10 @@ impl Exec {
             }
             let same = shaders::words_unchanged(&vs) && ps.as_ref().is_none_or(shaders::words_unchanged);
             super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+            // (`tune gpu_stage_words`: a wait for words the CPU interprets.)
+            if std::mem::take(&mut self.sw_words_wait) {
+                super::SW_WORDS_SAME[self.sw_kind()][!same as usize].fetch_add(1, Ordering::Relaxed);
+            }
             vs = prep_vs(cp)?;
             ps = match ps_addr {
                 0 => None,

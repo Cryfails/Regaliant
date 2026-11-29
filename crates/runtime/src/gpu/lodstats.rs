@@ -64,8 +64,8 @@ pub fn info(t: &super::desc::Tsharp) -> u32 {
 /// Measured reports: [reports, reports with a sampled bank, banks sampled,
 /// then banks per finest mip 0..15, then banks carried: from earlier
 /// reports' measurements (no sample of their own in this one), with this
-/// one's, without any measurement to report] (status line).
-static TOTALS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// one's, without any measurement to report, then held from the texture's last measurement (`lod_hold`)] (status line).
+static TOTALS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 /// Draws of pixel programs deciding their statistics per draw: [without a
 /// counted texture (never measure), measuring, carrying].
@@ -80,7 +80,7 @@ pub fn status() -> String {
     let mips: Vec<String> = (0..16).filter(|&m| t[3 + m] > 0).map(|m| format!("{m}:{}", t[3 + m])).collect();
     let l: Vec<u64> = LATE_DRAWS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let rotated = if l.iter().sum::<u64>() > 0 {
-        format!("; late-test draws deciding per draw: {} without counted textures, {} measuring, {} carrying; banks carried: {} from earlier reports, {} with this one's, {} with nothing measured", l[0], l[1], l[2], t[19], t[20], t[21])
+        format!("; late-test draws deciding per draw: {} without counted textures, {} measuring, {} carrying; banks carried: {} from earlier reports, {} with this one's, {} with nothing ever measured (or forgotten), {} held from older measurements (`lod_hold`)", l[0], l[1], l[2], t[19], t[20], t[21], t[22])
     } else {
         String::new()
     };
@@ -202,22 +202,32 @@ struct Hist {
     mip: [u8; HIST],
     count: [u32; HIST],
     last: u64,
+    /// The latest measurement: (report, finest mip, count), held while recent (`lod_hold`).
+    held: (u64, u8, u32),
 }
 static MEASURED: parking_lot::Mutex<Option<HashMap<u64, Hist>>> = parking_lot::Mutex::new(None);
 
 /// Applies the rotation to report `c` (GPU values `mip`/`count` per bank):
 /// the measured banks of rotated textures are kept, the carried ones get the
 /// window's finest mip and largest count. Returns [banks reported from
-/// earlier reports only, with this one's, carried with nothing measured].
-fn apply(c: &Carry, mips: &mut [u32; 256], cnts: &mut [u32; 256]) -> [u64; 3] {
-    let mut out = [0u64; 3];
+/// earlier reports only, with this one's, carried with nothing measured,
+/// held from the texture's last measurement].
+fn apply(c: &Carry, mips: &mut [u32; 256], cnts: &mut [u32; 256]) -> [u64; 4] {
+    apply_with(c, mips, cnts, super::tune::lod_hold() != 0)
+}
+
+/// `apply`, `hold`: a bank with nothing measured in the window reports the texture's last
+/// measurement while it is under 4 x HIST reports old (~2 s) instead of "not sampled", so a
+/// texture still in view is not dropped by the title over a rotation gap.
+fn apply_with(c: &Carry, mips: &mut [u32; 256], cnts: &mut [u32; 256], hold: bool) -> [u64; 4] {
+    let mut out = [0u64; 4];
     let mut g = MEASURED.lock();
     let m = g.get_or_insert_with(HashMap::new);
     let r = c.report;
     for b in 0..256 {
         let t = c.banks[b];
         if t != 0 && cnts[b] > 0 && mips[b] < 15 {
-            let h = m.entry(t).or_insert_with(|| Hist { at: [u64::MAX; HIST], mip: [15; HIST], count: [0; HIST], last: r });
+            let h = m.entry(t).or_insert_with(|| Hist { at: [u64::MAX; HIST], mip: [15; HIST], count: [0; HIST], last: r, held: (u64::MAX, 15, 0) });
             let s = (r % HIST as u64) as usize;
             if h.at[s] != r {
                 (h.at[s], h.mip[s], h.count[s]) = (r, 15, 0);
@@ -225,6 +235,7 @@ fn apply(c: &Carry, mips: &mut [u32; 256], cnts: &mut [u32; 256]) -> [u64; 3] {
             h.mip[s] = h.mip[s].min(mips[b] as u8);
             h.count[s] = h.count[s].max(cnts[b]);
             h.last = r;
+            h.held = (r, h.mip[s], h.count[s]);
         }
     }
     for b in 0..256 {
@@ -232,7 +243,8 @@ fn apply(c: &Carry, mips: &mut [u32; 256], cnts: &mut [u32; 256]) -> [u64; 3] {
         if t == 0 {
             continue;
         }
-        let w = m.get(&t).map(|h| {
+        let hist = m.get(&t);
+        let w = hist.map(|h| {
             (0..HIST).filter(|&s| h.at[s] <= r && r - h.at[s] < c.window).fold((15u32, 0u32), |(mm, nn), s| (mm.min(h.mip[s] as u32), nn.max(h.count[s])))
         });
         match w {
@@ -241,7 +253,14 @@ fn apply(c: &Carry, mips: &mut [u32; 256], cnts: &mut [u32; 256]) -> [u64; 3] {
                 mips[b] = mips[b].min(wm);
                 cnts[b] = cnts[b].max(wn);
             }
-            _ => out[2] += 1,
+            _ => match hist.map(|h| h.held) {
+                Some((at, hm, hn)) if hold && at <= r && r - at < 4 * HIST as u64 && hn > 0 && hm < 15 => {
+                    out[3] += 1;
+                    mips[b] = mips[b].min(hm as u32);
+                    cnts[b] = cnts[b].max(hn);
+                }
+                _ => out[2] += 1,
+            },
         }
     }
     // Textures not measured for a while are forgotten.
@@ -372,24 +391,30 @@ mod tests {
         // Measured on bank 3 at report 10 (mip 2, 500 lanes) and at report
         // 12 (mip 4, 100 lanes), lent bank 9 at 13 and carried there.
         (mips[3], cnts[3]) = (2, 500);
-        assert_eq!(apply(&report(10, 4, &[(3, t)], &[]), &mut mips, &mut cnts), [0, 0, 0]);
+        assert_eq!(apply_with(&report(10, 4, &[(3, t)], &[]), &mut mips, &mut cnts, false), [0, 0, 0, 0]);
         (mips[3], cnts[3]) = (4, 100);
-        apply(&report(12, 4, &[(3, t)], &[]), &mut mips, &mut cnts);
+        apply_with(&report(12, 4, &[(3, t)], &[]), &mut mips, &mut cnts, false);
         let (mut mips, mut cnts) = ([15u32; 256], [0u32; 256]);
-        assert_eq!(apply(&report(13, 4, &[(9, t)], &[(9, t)]), &mut mips, &mut cnts), [1, 0, 0]);
+        assert_eq!(apply_with(&report(13, 4, &[(9, t)], &[(9, t)]), &mut mips, &mut cnts, false), [1, 0, 0, 0]);
         assert_eq!((mips[9], cnts[9]), (2, 500));
         // With a sample of its own: the finer mip and the larger count.
         let (mut mips, mut cnts) = ([15u32; 256], [0u32; 256]);
         (mips[9], cnts[9]) = (3, 900);
-        assert_eq!(apply(&report(13, 4, &[(9, t)], &[(9, t)]), &mut mips, &mut cnts), [0, 1, 0]);
+        assert_eq!(apply_with(&report(13, 4, &[(9, t)], &[(9, t)]), &mut mips, &mut cnts, false), [0, 1, 0, 0]);
         assert_eq!((mips[9], cnts[9]), (2, 900));
         // Report 10 leaves the window of 4 at 14; 12's and 13's stay.
         let (mut mips, mut cnts) = ([15u32; 256], [0u32; 256]);
-        apply(&report(14, 4, &[], &[(5, t)]), &mut mips, &mut cnts);
+        apply_with(&report(14, 4, &[], &[(5, t)]), &mut mips, &mut cnts, false);
         assert_eq!((mips[5], cnts[5]), (3, 900));
         // Past every measurement: reported as not sampled.
         let (mut mips, mut cnts) = ([15u32; 256], [0u32; 256]);
-        assert_eq!(apply(&report(20, 4, &[], &[(5, t)]), &mut mips, &mut cnts), [0, 0, 1]);
+        assert_eq!(apply_with(&report(20, 4, &[], &[(5, t)]), &mut mips, &mut cnts, false), [0, 0, 1, 0]);
         assert_eq!((mips[5], cnts[5]), (15, 0));
+        // With `lod_hold`: the last measurement (report 13's, mip 3 / 900) is held while under 128 reports old.
+        let (mut mips, mut cnts) = ([15u32; 256], [0u32; 256]);
+        assert_eq!(apply_with(&report(20, 4, &[], &[(5, t)]), &mut mips, &mut cnts, true), [0, 0, 0, 1]);
+        assert_eq!((mips[5], cnts[5]), (3, 900));
+        let (mut mips, mut cnts) = ([15u32; 256], [0u32; 256]);
+        assert_eq!(apply_with(&report(200, 4, &[], &[(5, t)]), &mut mips, &mut cnts, true), [0, 0, 1, 0]);
     }
 }

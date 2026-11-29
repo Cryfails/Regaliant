@@ -6838,6 +6838,7 @@ impl Run {
                         // (Per image: NaN, infinite and huge (4096 or more) halves, and the box of
                         // texels holding any of them, x, y and z or layer: where the garbage is.)
                         let mut details: Vec<String> = Vec::new();
+                        let mut partial_total = 0u64;
                         for &b in nan_watch() {
                             let key = self.img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied();
                             let mut nan = u64::MAX;
@@ -6880,6 +6881,7 @@ impl Run {
                                             bx = [bx[0].min(x), bx[1].min(y), bx[2].min(z), bx[3].max(x), bx[4].max(y), bx[5].max(z)];
                                         }
                                     }
+                                    partial_total += r_only;
                                     nan = if nan_watch_r_only() { r_only } else { n + inf + huge };
                                     detail = if n + inf + huge == 0 { format!("{n}/{inf}/{huge} partial {r_only}") } else { format!("{n}/{inf}/{huge} partial {r_only} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
                                 }
@@ -6888,6 +6890,14 @@ impl Run {
                             details.push(detail);
                         }
                         let total: u64 = counts.iter().filter(|&&c| c != u64::MAX).sum();
+                        // (Texels NaN in some channels but not all, the game's markers being all
+                        // four: computed NaN. At their first sight the next frame's images are
+                        // dumped, `native dumpframe`: the inputs of the pass that made them.)
+                        static PARTIAL_DUMPED: AtomicBool = AtomicBool::new(false);
+                        if partial_total > 0 && !PARTIAL_DUMPED.swap(true, Ordering::Relaxed) {
+                            FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
+                            crate::info!("native exec: NaN watch: {partial_total} texels NaN in some channels at flip {}: the next frame's images dumped ({})", if alone() { self.flips } else { tag }, details.join("; "));
+                        }
                         self.stats.nan_hist.push_back(total);
                         while self.stats.nan_hist.len() > 30 {
                             self.stats.nan_hist.pop_front();

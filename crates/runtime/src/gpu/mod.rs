@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 210] = [
+    static ALL: [Tunable; 211] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -245,6 +245,7 @@ pub mod tune {
     Tunable { name: "stamp_max", env: "DS_STAMP_MAX", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "stage_reuse", env: "DS_STAGE_REUSE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ra_claims", env: "DS_RA_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1637,6 +1638,17 @@ pub mod tune {
     #[inline]
     pub fn ra_claims() -> u64 {
         get(209)
+    }
+
+    /// The graphics queue's parallel runs go across EVENT_WRITEs that only order GPU work after
+    /// GPU work (`cp::RUN_EVENT_TYPES`, `Cp::plan_scan`): 1 the CS partial flush, 2 all partial
+    /// flushes, 3 also cache flushes and invalidations. The event's barrier stays in the chunk's
+    /// batch (a chunk's leading barrier it falls on is kept: `Exec::note_sync_seam`); events that
+    /// write memory still end a run, and so does an indirect command after a crossed event. 0:
+    /// every EVENT_WRITE ends a run, as before.
+    #[inline]
+    pub fn run_events() -> u64 {
+        get(210)
     }
 
     /// `forward_compute` is not 0.

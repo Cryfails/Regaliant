@@ -562,7 +562,8 @@ pub fn note_past(why: &'static str, dropped: Option<&'static str>) {
 /// Runs the planner saw, by length (commands): [<32, <64, <192, <512,
 /// <2048, more] x [runs, commands]; and by what ended them (PM4 opcode,
 /// 0x100 + private operation, 0x130 buffer end, 0x131 limit, 0x133
-/// predicated) x [runs, commands].
+/// predicated, 0x134 an indirect command after an event the run went across,
+/// `tune run_events`) x [runs, commands].
 static LENGTHS: Mutex<[[u64; 2]; 6]> = Mutex::new([[0; 2]; 6]);
 static ENDS: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
 /// The same for the compute queues' runs (`cp::compute_workers`).
@@ -1053,6 +1054,7 @@ pub fn status() -> String {
         0x130 => "buffer end".to_string(),
         0x131 => "limit".to_string(),
         0x133 => "predicated".to_string(),
+        0x134 => "indirect after an event".to_string(),
         w if w >= 0x200 => format!("event {:#x}", w - 0x200),
         w if w >= 0x100 => format!("private {:#x}", w - 0x100),
         w => format!("{w:#x}"),

@@ -12341,6 +12341,10 @@ pub struct Exec {
     /// The title synchronized (flush, cache action, end-of-pipe event)
     /// since the last full barrier: the next dispatch or draw waits.
     barrier_wanted: bool,
+    /// An event inside a graphics run (`tune run_events`, `note_sync_seam`) not yet followed by
+    /// its own barrier before a command: the next batch's leading barrier is kept (not marked
+    /// as a seam the fused replay may cut).
+    sync_seam: bool,
     /// A draw read its arguments on the GPU since the last full barrier
     /// (argument homes): a dispatch writing an argument home waits for
     /// it (the console's command processor read them when it reached the
@@ -14238,6 +14242,7 @@ impl Exec {
                 cpu_dep_seq: 0,
                 cpu_wait: 0,
                 barrier_wanted: false,
+                sync_seam: false,
                 args_read: false,
                 dispatched: false,
                 reported: HashMap::new(),
@@ -14751,7 +14756,13 @@ impl Exec {
         if super::tune::skip_barriers() & 64 == 0 {
             // (Seamless chunks: the barrier's ops marked;
             // not when the touched list's fill above needs its order.)
-            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps();
+            // (Nor when it is the barrier of an event before the batch's first command, `tune
+            // run_events`: the seam it would mark lies across that event.)
+            let kept = std::mem::take(&mut self.sync_seam);
+            if kept {
+                super::cp::RUN_EVENT_LEADS.fetch_add(1, Ordering::Relaxed);
+            }
+            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps() && !kept;
             if mark {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_LEAD, true);
             }
@@ -18340,6 +18351,16 @@ impl Exec {
         self.barrier_wanted = true;
     }
 
+    /// `note_sync` for an EVENT_WRITE a graphics run may hold (`tune run_events`): its barrier
+    /// is the next command's in this batch, or, when a batch begins first (a chunk or a batch
+    /// starts after it), that batch's leading barrier, kept: a full barrier marked as a seam
+    /// between pure parts of a run may be cut (`seamless_replay`), and the close's write-back
+    /// that resets `barrier_wanted` may be left to a later batch.
+    pub fn note_sync_seam(&mut self) {
+        self.barrier_wanted = true;
+        self.sync_seam = true;
+    }
+
     /// A full barrier when the title asked for one or (draws) after
     /// dispatches since the last.
     pub(super) fn barrier_if_wanted(&mut self, for_draw: bool) {
@@ -18352,6 +18373,10 @@ impl Exec {
             let skip = super::tune::skip_barriers();
             if (self.barrier_wanted && skip & 16 == 0) || (!self.barrier_wanted && skip & 32 == 0) {
                 self.barrier();
+            }
+            // (An event's barrier recorded before the command, unmarked: `note_sync_seam`.)
+            if self.barrier_wanted {
+                self.sync_seam = false;
             }
             self.barrier_wanted = false;
             self.dispatched = false;

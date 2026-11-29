@@ -245,13 +245,13 @@ pub mod tune {
     Tunable { name: "stamp_max", env: "DS_STAMP_MAX", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "stage_reuse", env: "DS_STAGE_REUSE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ra_claims", env: "DS_RA_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
-    Tunable { name: "slot_lead", env: "DS_SLOT_LEAD", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "slot_lead", env: "DS_SLOT_LEAD", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 48, value: AtomicU64::new(UNSET) },
     Tunable { name: "submit_lanes", env: "DS_SUBMIT_LANES", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "foreign_gpu_wait", env: "DS_FOREIGN_GPU_WAIT", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 20, value: AtomicU64::new(UNSET) },
     Tunable { name: "gpu_stage_words", env: "DS_GPU_STAGE_WORDS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 

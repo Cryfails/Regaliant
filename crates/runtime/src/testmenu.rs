@@ -1647,9 +1647,11 @@ mod tests {
         assert_eq!(steps(saved("async_compute", false), &|e| e == "DS_ASYNC_COMPUTE_AT"), vec![Boot::Tune("async_compute", 0), Boot::EnvWins("DS_ASYNC_COMPUTE_AT")]);
         assert_eq!(steps(saved("record_defer", false), &none), vec![Boot::Tune("record_defer", 5)]);
         assert_eq!(steps(saved("record_defer", false), &|e| e == "DS_RECORD_DEFER"), vec![Boot::EnvWins("DS_RECORD_DEFER")]);
-        // The 16-byte wait fix: never at boot; saved On waits for the flip counter.
+        // The 16-byte wait fix: from boot (since 2026-11-29); saved On is 1, Off 0, the env var wins.
         assert_eq!(steps(saved("forward_compute", true), &none), vec![Boot::Tune("forward_compute", 1)]);
-        assert!(steps(saved("forward_compute", false), &none).is_empty());
+        assert_eq!(steps(saved("forward_compute", false), &none), vec![Boot::Tune("forward_compute", 0)]);
+        assert_eq!(steps(saved("forward_compute", true), &|e| e == "DS_FORWARD_COMPUTE"), vec![Boot::EnvWins("DS_FORWARD_COMPUTE")]);
+        assert_eq!(steps(saved("forward_compute", false), &|e| e == "DS_FORWARD_COMPUTE"), vec![Boot::EnvWins("DS_FORWARD_COMPUTE")]);
         assert_eq!(steps(saved("shader_notice", false), &none), vec![Boot::Notice(0)]);
         assert_eq!(steps(saved("startup_preload", false), &none), vec![Boot::PreloadOff]);
         assert_eq!(steps(saved("startup_preload", false), &|e| e == "DS_STARTUP_PRELOAD"), vec![Boot::EnvWins("DS_STARTUP_PRELOAD")]);

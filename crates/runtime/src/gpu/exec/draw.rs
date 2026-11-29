@@ -2520,7 +2520,18 @@ impl Exec {
     }
 
     /// Records the draw; Ok(false) when it has no effect here.
+    /// Records one draw (`tune draw_snap`: 0 reads the diagnostic switches live, as before; 1 counts;
+    /// 2 reads them from the batch's snapshot; 3 compares both).
+    #[inline]
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
+        let m = super::super::tune::draw_snap();
+        if m == 0 {
+            return self.draw_inner_body(cp, a);
+        }
+        self.draw_inner_snap(cp, a, m)
+    }
+
+    pub(super) fn draw_inner_body(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
         // (P2: every draw counted, so one that returns early ends a join run.)
         self.delta.join.enter();
         self.fe2_min_want = u32::MAX;
@@ -2542,7 +2553,7 @@ impl Exec {
             }
         }
         // Phase times (DS_PROFILE_GPU only: a clock read costs ~20 ns).
-        let t0 = super::profiling().then(std::time::Instant::now);
+        let t0 = dsw!(self, profiling, super::profiling()).then(std::time::Instant::now);
         let since = |t0: Option<std::time::Instant>| t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         let kind = if self.deferred { 2 } else if cp.in_parallel_run() { 1 } else { 0 };
         let first = self.batch_shaders.is_empty();
@@ -2598,7 +2609,7 @@ impl Exec {
         // GPU-resolved draws (`gpures`, stage G4): a pair whose per-item
         // chains the shaders resolve runs batched, its draws after a run's
         // first appended with their user data alone (no preparation).
-        let direct = ps_addr != 0 && !rect && self.recording && !sync_mode();
+        let direct = ps_addr != 0 && !rect && self.recording && !dsw!(self, sync_mode, sync_mode());
         let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && ctx().draw_indirect_count && ctx().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
@@ -2631,7 +2642,7 @@ impl Exec {
             })
         })?;
         if let Some(slot) = base_slot {
-            if shaders::uses_user_word(&vs, slot) {
+            if if self.dsnap_mode >= 2 { shaders::uses_user_word_cached(&vs, slot) } else { shaders::uses_user_word(&vs, slot) } {
                 shaders::note_cpu_args_program(vs.addr);
                 return Err(NEEDS_CPU_ARGS.into());
             }
@@ -2903,14 +2914,14 @@ impl Exec {
         }
         lap.mark(2);
         // (`DS_ITEM_CENSUS=1`: the draw's content for the lookup in the frame before.)
-        if super::super::itemcensus::on() {
+        if dsw!(self, itemcensus, super::super::itemcensus::on()) {
             super::super::itemcensus::note(pass_key(cp), &vs, ps.as_ref(), a.index.map(|i| i.0), a.count);
         }
         // (A GPU-resolved run's first draw: its steps apart, `DS_STEP_LAPS`.)
         let gpu_open = batched && gpu_pair.is_some();
         // Pairs not decided yet: learned from the draws the CPU resolves (also for the census of
         // GPU-resolved runs, `DS_RUN_CENSUS`, which only counts and prices).
-        let run_census = super::super::gpures::census_on();
+        let run_census = dsw!(self, run_census, super::super::gpures::census_on());
         if direct && gpu_pair.is_none() && (matches!(super::super::tune::gpu_chains(), 1 | 3) || run_census) {
             if let Some(p) = &ps {
                 let continues = self.draw_same && (self.batch_count, self.cmd_uses.get()) == self.last_draw_end;
@@ -2922,7 +2933,7 @@ impl Exec {
         }
         // Stage G4's census of draw runs (`DS_DRAW_CENSUS=1`): a sampled
         // draw's per-item buffers checked for data GPU work wrote.
-        if super::super::drawcensus::on() {
+        if dsw!(self, drawcensus, super::super::drawcensus::on()) {
             let pair = (vs.addr, ps.as_ref().map_or(0, |p| p.addr));
             let consecutive = self.draw_same && (self.batch_count, self.cmd_uses.get()) == self.last_draw_end;
             let mut stages: Vec<(&std::sync::Arc<rdna::analysis::Plan>, &[u32])> = vec![(&vs.tr.plan, &vs.user[..])];
@@ -3262,7 +3273,7 @@ impl Exec {
                                 Some(1)
                             } else if batched || gpu_pair.is_some() {
                                 Some(4)
-                            } else if !self.recording || sync_mode() || super::super::capture::capturing() || super::super::verify::enabled() || super::super::replay::replaying() {
+                            } else if !self.recording || dsw!(self, sync_mode, sync_mode()) || super::super::capture::capturing() || dsw!(self, verify, super::super::verify::enabled()) || super::super::replay::replaying() {
                                 Some(5)
                             } else if !colors.iter().flatten().all(per_frame) || ((z_write || s_write) && !depth.as_ref().is_some_and(per_frame)) {
                                 Some(2)
@@ -3365,7 +3376,7 @@ impl Exec {
                 lap.mark(7);
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
                 // ns, pending, resolve ns]).
-                let hz_t = profiling().then(std::time::Instant::now);
+                let hz_t = dsw!(self, profiling, profiling()).then(std::time::Instant::now);
                 // Depth arrays sampled with more layers than rendered so far.
                 match &ps {
                     Some(p) => self.grow_sampled_depth(&[&vs, p]),
@@ -3453,7 +3464,7 @@ impl Exec {
         }
         // Indices in guest memory that a resident shadow holds newer data for.
         if let Some((addr, size)) = a.index {
-            let t = profiling().then(std::time::Instant::now);
+            let t = dsw!(self, profiling, profiling()).then(std::time::Instant::now);
             self.flush_resident(Some(&[(addr, index_bytes(size))]))?;
             if let Some(t) = t {
                 super::BEGIN_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -3549,7 +3560,7 @@ impl Exec {
             self.end_rendering();
             self.sw_copy([(sw_rings[0], sgpr_at[0]), (sw_rings[1], sgpr_at[1])], vk::PipelineStageFlags::ALL_GRAPHICS, true);
         }
-        if profiling() {
+        if dsw!(self, profiling, profiling()) {
             // Buffer placements of the draw's stages (vertex stage first), under
             // the draw's profile key.
             let all: Vec<_> = bounds.iter().flat_map(|b| b.placements.iter().copied()).collect();
@@ -3651,7 +3662,7 @@ impl Exec {
                         super::FEEDBACK_KINDS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                if super::profiling_on() {
+                if dsw!(self, profiling, super::profiling_on()) {
                     let ps_addr = ps.as_ref().map_or(0, |p| p.addr);
                     *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
                 }
@@ -3668,10 +3679,10 @@ impl Exec {
                     super::super::uiscale::record(self.cmd(), job);
                 }
                 self.begin_rendering(colors, depth, area);
-            } else if super::super::tune::race_checks() && self.barrier_wanted {
+            } else if dsw!(self, race_checks, super::super::tune::race_checks()) && self.barrier_wanted {
                 super::UNORDERED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if super::super::tune::race_checks() {
+            if dsw!(self, race_checks, super::super::tune::race_checks()) {
                 self.note_unordered(&bounds, &[vs.addr, ps_addr], true);
             }
             if super::unordered_diag() {
@@ -3980,7 +3991,7 @@ impl Exec {
             // across PCIe an instanced foliage draw took 4-8 ms, 0.2-0.3 ms
             // from video memory), made by the GPU at the batch's start, else
             // by the CPU now.
-            if super::super::census::on() {
+            if dsw!(self, census, super::super::census::on()) {
                 if let Some((addr, size)) = a.index {
                     super::super::census::note(addr, a.count as u64 * size as u64, super::super::census::INDEX);
                 }
@@ -4090,7 +4101,7 @@ impl Exec {
         // SGPR data from the run's table by draw index.)
         let repeat = match (&index_home, a.index) {
             _ if batched || redone => None,
-            (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !sync_mode() => {
+            (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
                 Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
             }
             _ => None,
@@ -4195,7 +4206,7 @@ impl Exec {
                 self.pair_ring_n += 1;
             }
         }
-        if super::profiling() {
+        if dsw!(self, profiling, super::profiling()) {
             super::note_phases(&super::DRAW_PHASES, [t_prep, t_pipe, t_bind, since(t0)]);
             super::note_place(self.deferred, self.batch_shaders.len().saturating_sub(1), [t_prep, t_pipe, t_bind, since(t0)]);
         }

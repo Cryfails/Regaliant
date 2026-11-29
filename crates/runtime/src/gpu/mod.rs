@@ -271,8 +271,8 @@ pub mod tune {
     Tunable { name: "rec_up", env: "DS_REC_UP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "stage_rep", env: "DS_STAGE_REP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_234", env: "DS_RESERVED_234", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "reserved_235", env: "DS_RESERVED_235", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "reserved_236", env: "DS_RESERVED_236", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "slot_rep", env: "DS_SLOT_REP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "draw_snap", env: "DS_DRAW_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "read_lean", env: "DS_READ_LEAN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "prep_recycle", env: "DS_PREP_RECYCLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 0, value: AtomicU64::new(UNSET) },
@@ -1955,6 +1955,23 @@ pub mod tune {
     #[inline]
     pub fn prep_recycle() -> u64 {
         get(238)
+    }
+
+    /// Binding placement repeat (design-perdraw.md K3): a read-only binding that repeats a range bound
+    /// earlier in the batch reuses its placement while the placement memo's own validity test holds.
+    /// 0 off (as before); 1 census (repeats, would-hit); 2 on; 3 check (the full placement is done
+    /// too and compared). Live.
+    #[inline]
+    pub fn slot_rep() -> u64 {
+        get(235)
+    }
+
+    /// Batch switch snapshot (design-perdraw.md K4): the diagnostic switches the draw path reads are
+    /// read once per batch, and per-translation offsets and `user_deps` are cached. 0 off (as
+    /// before); 1 census; 2 on; 3 check (snapshot against live reads, differences counted). Live.
+    #[inline]
+    pub fn draw_snap() -> u64 {
+        get(236)
     }
 
     /// `forward_compute` is not 0.

@@ -2434,7 +2434,8 @@ enum Op {
     Write { addr: u64, data: Vec<u32> },
     /// `epoch`: the flips the walk had met when it met the wait; `walk`: the
     /// label's value in guest memory then.
-    Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64, walk: Option<u64> },
+    /// (`sub`: main's queue and its index of the wait's submission, the walk's `sub_index`.)
+    Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64, walk: Option<u64>, sub: Option<(u32, u64)> },
     Fill { addr: u64, bytes: u64, value: u32 },
     /// A fast clear (`Front::fast_clears`).
     FastClear(Box<FastClearOp>),
@@ -4941,7 +4942,7 @@ impl Front {
                 let wide = opc == op::WAIT_REG_MEM64;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
                 let addr = a64(w(1), w(2));
-                self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide) });
+                self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
                 self.stats.waits += 1;
                 // (Every frame drawn too, the executor applying each at its wait: taken as the walk
                 // found them, the blocks the intro's CPU fills after submitting their readers made
@@ -5842,7 +5843,7 @@ impl Run {
     /// arrived (another queue's producer of a label first met would have been
     /// seen by then: NATIVE-DESIGN.md 7d).
     fn passes(&self, q: u32, o: &Op) -> bool {
-        let Op::Wait { addr, wide, func, reference, mask, epoch, walk } = *o else { return true };
+        let Op::Wait { addr, wide, func, reference, mask, epoch, walk, sub } = *o else { return true };
         let ok = |v: u64| compare(func, v & mask, reference & mask);
         // (Alone mode: guest memory is the truth: the title's writes, the executor's effects once
         // its GPU passed them, the labels its shaders wrote read back from its mirror; and the
@@ -5853,6 +5854,22 @@ impl Run {
         // `snap_apply`, run -123509.)
         if alone() {
             return walk.is_some_and(ok) || (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)) || guest_value(addr, wide).is_some_and(ok);
+        }
+        // (Every frame drawn, beside main: a wait main's command processor has gone past (it has
+        // begun a later submission of the wait's queue) was met for the console's CP, whoever set
+        // its label: it passes here too, once no write to the label queued earlier on another
+        // queue is left (that producer's signal). Held on its own value, a label the executor's
+        // work had reset and the CPU then set waited out the 2 s fallback (`force`) twice at the
+        // opening logo: the window kept one picture ~2 s each time, run -182005.)
+        if continuous() {
+            if let (Some((mq, idx)), Some(&mine)) = (sub, self.seqs.get(&q).and_then(|v| v.front())) {
+                if crate::gpu::queue_counts(mq).is_some_and(|c| c.1 > idx) {
+                    let earlier = |a: u64| self.pending_writes.get(&a).is_some_and(|set| set.iter().take_while(|&&(s, _)| s < mine).any(|&(_, q2)| q2 != q));
+                    if !(earlier(addr) || (wide && earlier(addr + 4))) {
+                        return true;
+                    }
+                }
+            }
         }
         // (Every frame drawn: a label the executor's own work wrote since the sync holds its own
         // state, and the wait passes as the console's CP passes it, on that value alone. Held
@@ -8187,7 +8204,7 @@ impl Run {
             let mut stuck: Vec<String> = Vec::new();
             for (q, ops) in self.queues.iter().filter(|(_, v)| !v.is_empty()).take(8) {
                 let front = match ops.front() {
-                    Some(Op::Wait { addr, wide, func, reference, mask, epoch, walk }) => format!(
+                    Some(Op::Wait { addr, wide, func, reference, mask, epoch, walk, .. }) => format!(
                         "a wait on {addr:#x} func {func} ref {reference:#x} mask {mask:#x} (epoch {epoch}, the executor at flip {}): own {:x?}{}, walk {:x?}, guest now {:x?}, {}, its writers {:x?}, queued writes {}",
                         self.flips_in,
                         self.wait_value(*addr, *wide),

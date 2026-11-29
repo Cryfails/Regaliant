@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 219] = [
+    static ALL: [Tunable; 220] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -254,6 +254,7 @@ pub mod tune {
     Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 20, value: AtomicU64::new(UNSET) },
     Tunable { name: "gpu_stage_words", env: "DS_GPU_STAGE_WORDS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cp_phases", env: "DS_CP_PHASES", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "spike_snap", env: "DS_SPIKE_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1746,6 +1747,19 @@ pub mod tune {
     #[inline]
     pub fn cp_phases() -> u64 {
         get(218)
+    }
+
+    /// Diagnosis of one- and two-frame spikes of huge vertex-coloured triangles (2026-11-29): a
+    /// draw's read-only vertex-stage buffers read with format conversion (vertex fetches) are bound from a copy taken as the draw is recorded
+    /// (`Exec::snapshot_as`), as the immediate-mode program's are, instead of front end 2's mirror
+    /// (whose uploads copy guest memory when the batch runs on the GPU). Only draws of one instance
+    /// whose vertices the CPU can bound (non-indexed: first and count; indexed: the largest index
+    /// of at most 65536, read from guest memory now), at most `DS_SPIKE_SNAP_MAX` bytes a binding
+    /// (default 256 KiB). 0 off (the default); 1 ranges with a page the CPU wrote within the last 8
+    /// flips (`fe2::cpu_written_within`); 2 every such range. Live (from the next draw).
+    #[inline]
+    pub fn spike_snap() -> u64 {
+        get(219)
     }
 
     /// `forward_compute` is not 0.
@@ -3959,6 +3973,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::async_line());
     s.push_str(&shaders::fmt_line());
     s.push_str(&vk::framewatch::line());
+    s.push_str(&exec::spike_snap_line());
     s.push_str(&exec::worker_progs_line());
     s.push_str(&crate::pcsettings::pointer::direct_line());
     s.push_str(&crate::displayclock::status_line());

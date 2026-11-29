@@ -94,6 +94,41 @@ pub fn guard(flips: u64) {
     }
 }
 
+/// Per flip counter at recording (`gpu::FRAMES`), the last 16: the vertex programs (code hash) of
+/// draws whose read-only vertex-stage buffers cover pages the CPU wrote within the last 2 flips,
+/// with their draw counts and how many of those bound a copy taken at the draw (`tune spike_snap`).
+static CPU_VERTEX_DRAWS: parking_lot::Mutex<VecDeque<(u64, Vec<(u64, u32, u32)>)>> = parking_lot::Mutex::new(VecDeque::new());
+
+/// Notes such a draw's binding (`DS_SPIKE_CAP` only; the spike lines name them).
+pub fn note_cpu_vertex_draw(hash: u64, snapped: bool) {
+    let f = crate::gpu::FRAMES.load(Relaxed);
+    let mut g = CPU_VERTEX_DRAWS.lock();
+    if g.back().is_none_or(|e| e.0 != f) {
+        g.push_back((f, Vec::new()));
+        if g.len() > 16 {
+            g.pop_front();
+        }
+    }
+    let v = &mut g.back_mut().unwrap().1;
+    if let Some(e) = v.iter_mut().find(|e| e.0 == hash) {
+        e.1 += 1;
+        e.2 += snapped as u32;
+    } else if v.len() < 64 {
+        v.push((hash, 1, snapped as u32));
+    }
+}
+
+/// The noted programs for recording flips `lo..=hi` (`note_cpu_vertex_draw`), for a log line.
+fn cpu_vertex_draws(lo: u64, hi: u64) -> String {
+    let g = CPU_VERTEX_DRAWS.lock();
+    let parts: Vec<String> = g
+        .iter()
+        .filter(|e| e.0 >= lo && e.0 <= hi)
+        .map(|(f, v)| format!("{f}: {}", v.iter().map(|&(h, n, s)| format!("{h:#018x} x{n}{}", if s > 0 { format!(" ({s} copied)") } else { String::new() })).collect::<Vec<_>>().join(", ")))
+        .collect();
+    if parts.is_empty() { "none noted".into() } else { parts.join("; ") }
+}
+
 fn guarded(lo: u64, hi: u64) -> bool {
     GUARDS.lock().iter().any(|&(a, b)| a <= hi && b >= lo)
 }
@@ -463,10 +498,11 @@ impl Watch {
         SPIKE_STATS[0].fetch_add(1, Relaxed);
         let list: Vec<String> = found.iter().map(|&(k, d)| format!("r{}c{} {:+}", k / CELLS_X, k % CELLS_X, d)).collect();
         let line = format!(
-            "spike cap: a {}-frame spike at flip {event_flip} (flips {lo}..{hi}): {} of {CELLS} cells jumped (row, column, levels against the outer frames): {}",
+            "spike cap: a {}-frame spike at flip {event_flip} (flips {lo}..{hi}): {} of {CELLS} cells jumped (row, column, levels against the outer frames): {}; vertex programs reading pages the CPU wrote within 2 flips, by recording flip: {}",
             bad.len(),
             found.len(),
-            list.join(", ")
+            list.join(", "),
+            cpu_vertex_draws(event_flip.saturating_sub(4), event_flip + bad.len() as u64)
         );
         if self.spk_dumps >= spike_max() {
             if SPIKE_STATS[0].load(Relaxed) <= 200 {

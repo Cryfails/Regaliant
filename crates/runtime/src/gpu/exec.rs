@@ -26411,6 +26411,7 @@ pub fn status() -> String {
         + &foreign_gpu_line()
         + &gpu_words_line()
         + &overlap::status_line() // P3
+        + &draw::fwd_order_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

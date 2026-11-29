@@ -420,6 +420,13 @@ fn with_local_span<R>(f: impl FnOnce(&[LocalEntry], (u64, u64)) -> R) -> R {
     })
 }
 
+/// The entries' generation (every change of `ENTRIES` counts): a stage prepared and synced
+/// at one value and prepared again at another saw entries end or begin in between.
+#[inline]
+pub fn generation() -> u64 {
+    GEN.load(Ordering::Acquire)
+}
+
 /// The entry at `base` is stale: a reader found a destination word that is
 /// neither the old nor the copied one (the title's CPU rewrote it).
 fn drop_stale(base: u64) {

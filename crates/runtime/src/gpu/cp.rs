@@ -4179,7 +4179,8 @@ impl Cp {
         let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
         let (done, waited) = run.collect(i);
         tw.end(&self.name, || "wait: parallel chunk".into());
-        if done.why == super::par::GATED_DROP {
+        // (`run.gated` first: with `tune pipe_runs` 0 no string compare a collect.)
+        if run.gated != 0 && done.why == super::par::GATED_DROP {
             // A gated run's chunk dropped at its turn (`tune pipe_runs`): recorded here from its
             // start; the rest of its run goes (later parts may have left pages to its claims).
             super::par::note_stop(done.why);
@@ -4872,7 +4873,7 @@ impl Cp {
             pr.waited_ns += waited;
             self.settle_wait_ns += waited;
             // (This run is a gated one, `tune pipe_runs`: a chunk dropped at its turn.)
-            gated_drop |= done.why == super::par::GATED_DROP;
+            gated_drop |= pr.run.gated != 0 && done.why == super::par::GATED_DROP;
             if let (Some(seq), Some(e)) = (done.last, self.exec.as_mut()) {
                 e.depend_on(seq, false);
             }

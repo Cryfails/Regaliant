@@ -52,7 +52,8 @@ pub(crate) struct DrawJoin {
     base: [Option<Box<StageBase>>; 2],
     next: [Next; 2],
     seq: u64,
-    end: Option<(u64, u64, u64)>,
+    /// (batch, recorded commands, draw number, `cp_events`) after the run's last draw.
+    end: Option<(u64, u64, u64, u64)>,
     /// The `Found` of each stage this draw's join stood for (0: none).
     used: [usize; 2],
 }
@@ -72,7 +73,7 @@ impl DrawJoin {
     /// draw the one just before.
     #[inline]
     pub fn run_ok(&self, batch: u64, uses: u64) -> bool {
-        self.end == Some((batch, uses, self.seq.wrapping_sub(1)))
+        self.end == Some((batch, uses, self.seq.wrapping_sub(1), cp_events()))
     }
 
     /// Stage `k` (0 vertex, 1 pixel) joined to its base: the stage, the resources replaced and
@@ -145,8 +146,29 @@ impl DrawJoin {
                 Next::Set(b) => self.base[k] = Some(b),
             }
         }
-        self.end = Some((batch, uses, self.seq));
+        self.end = Some((batch, uses, self.seq, cp_events()));
     }
+}
+
+thread_local! {
+    /// This thread's CP memory writes performed on the CPU, now or queued (`Cp::effect`, the
+    /// register-sourced DMA_DATA, the title's timestamps), and its label waits (`Cp::wait`).
+    static CP_EVENTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A CP memory write the CPU performs (now or after the GPU work), or a CP wait, on this
+/// thread: the draw-join run of the executor this thread drives ends. Nothing is recorded for
+/// them, so `(batch, cmd_uses)` does not move; a write done now changes memory under a pointer
+/// a later draw shares with its base, and a wait may order another queue's or the title's
+/// writes before the later draw.
+#[inline]
+pub fn cp_event() {
+    CP_EVENTS.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[inline]
+fn cp_events() -> u64 {
+    CP_EVENTS.with(|c| c.get())
 }
 
 /// The images' LOD-statistics notes a preparation makes (`lodstats::note`), for a joined stage
@@ -168,7 +190,8 @@ pub const SHAPE: usize = 1;
 /// The executor's state (not recording, held, an open CP write, sync mode, race checks, stage
 /// words on the GPU, stage reuse, the reuse census).
 pub const EXEC: usize = 2;
-/// No run (something recorded since, another batch, a draw between, or no base).
+/// No run (something recorded since, another batch, a draw between, a CP write or wait since
+/// (`cp_event`), or no base).
 pub const CHAIN: usize = 3;
 /// `shaders::join_gate` closed (diagnoses, R2 or the lean lane off).
 pub const GATE: usize = 4;

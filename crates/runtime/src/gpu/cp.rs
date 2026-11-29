@@ -1437,6 +1437,7 @@ fn cpu_timestamp(a: u64) {
         return;
     }
     super::fe2::c4_cp_target(a, 8);
+    super::joins::cp_event();
     unsafe { wr64(a, gpu_clock()) };
     TS_CPU.fetch_add(1, Ordering::Relaxed);
 }
@@ -6146,6 +6147,11 @@ impl Cp {
     }
 
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
+        // (P2: a CP memory write, done now or queued, ends this thread's draw-join run,
+        // `joins::cp_event`.)
+        if write.is_some() {
+            super::joins::cp_event();
+        }
         if self.held.is_some() {
             // Held batches: nothing they do may happen before the work they
             // follow (CPU-side effects are not held).
@@ -8160,6 +8166,7 @@ impl Cp {
                 let v = if sas { self.reg_by_addr(src as u32) } else { 0 };
                 self.note("DMA_DATA from registers/GDS: register value or 0");
                 super::replay::note_cp_write(dst, if daic { 4 } else { bytes });
+                super::joins::cp_event();
                 super::forward::written(dst, if daic { 4 } else { bytes });
                 for i in 0..(bytes / 4).max(1) {
                     unsafe { wr32(if daic { dst } else { dst + 4 * i }, v) };
@@ -8245,6 +8252,8 @@ impl Cp {
 
     /// Polls `addr` until the comparison holds (WAIT_REG_MEM).
     fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
+        // (P2: a wait ends this thread's draw-join run, `joins::cp_event`.)
+        super::joins::cp_event();
         if self.held.is_some() {
             return self.held_wait(control, a, wide, reference, mask);
         }

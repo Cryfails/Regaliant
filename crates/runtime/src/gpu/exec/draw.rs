@@ -3385,7 +3385,7 @@ impl Exec {
         lap.mark(9);
         // P2: this draw's stages as they were prepared, for its run's later draws (`gpu::joins`).
         if super::super::tune::draw_join() != 0 {
-            let may = !batched && gpu_pair.is_none() && self.recording && !self.held;
+            let may = !batched && !memo && gpu_pair.is_none() && self.recording && !self.held;
             self.delta.join.snapshot(0, Some(&vs), may && base_slot.is_none(), cp);
             self.delta.join.snapshot(1, ps.as_ref(), may && !lod_rotated, cp);
         }

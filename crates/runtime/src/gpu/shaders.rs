@@ -409,6 +409,8 @@ pub struct Reader<'a> {
     /// The forward state this reader holds for: its generation and the span the entries lie in
     /// (`forward::view_span`); a read outside the span with the generation unchanged needs no overlay.
     fgen: u64,
+    /// `forward::view_epoch` with `fgen` (this thread's held view, which `generation` misses).
+    fep: u64,
     flo: u64,
     fhi: u64,
 }
@@ -471,6 +473,7 @@ impl<'a> Reader<'a> {
             rl_sc: false,
             mru: 0,
             fgen: 0,
+            fep: 0,
             flo: 0,
             fhi: u64::MAX,
         }
@@ -493,6 +496,7 @@ impl<'a> Reader<'a> {
             rl_sc: false,
             mru: 0,
             fgen: 0,
+            fep: 0,
             flo: 0,
             fhi: u64::MAX,
         }
@@ -523,6 +527,7 @@ impl<'a> Reader<'a> {
     /// `tune read_lean`: the forward state's generation and span as of now.
     #[cold]
     fn snap_forward(&mut self) {
+        self.fep = super::forward::view_epoch();
         let (g, lo, hi) = super::forward::view_span();
         self.fgen = g;
         self.flo = lo;
@@ -534,7 +539,7 @@ impl<'a> Reader<'a> {
     /// the generation unchanged since it was taken).
     #[inline]
     fn fwd_skip(&mut self, addr: u64, end: u64) -> bool {
-        if super::forward::generation() != self.fgen {
+        if super::forward::generation() != self.fgen || super::forward::view_epoch() != self.fep {
             self.snap_forward();
         }
         end <= self.flo || self.fhi <= addr

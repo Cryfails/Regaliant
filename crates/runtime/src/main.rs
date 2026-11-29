@@ -806,6 +806,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_frame_dump();
                         Ok(())
                     }
+                    // (`native syncups`: alone mode's uploads after the GPU's effects, diagnosis.)
+                    (Some("syncups"), _) => {
+                        native_rt::exec::request_sync_ups();
+                        Ok(())
+                    }
                     // (`native tracetarget <hex base>`: what touches that surface, from the next flip.)
                     (Some("tracetarget"), _) => match line.split_whitespace().nth(2).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
                         Some(b) => {
@@ -814,7 +819,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         None => Err("usage: native tracetarget <hex base>".into()),
                     },
-                    _ => Err("usage: native sync [flips] | native drift | native fliplog | native dumpframe | native tracetarget <hex base>".into()),
+                    _ => Err("usage: native sync [flips] | native drift | native fliplog | native dumpframe | native syncups | native tracetarget <hex base>".into()),
                 }
             }
             "stick" => {

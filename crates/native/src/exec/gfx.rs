@@ -35,6 +35,10 @@ pub struct GfxPipe {
     /// The translations' and the driver's time to make it, and the translations' alone.
     pub made_in: std::time::Duration,
     pub translated_in: std::time::Duration,
+    /// Its stores mark their dwords (`Pipe::marked`), and the marked modules' blocks when they
+    /// were too big (`super::MARKED_BLOCKS_MAX`).
+    pub marked: bool,
+    pub heavy: usize,
 }
 
 /// A draw's dynamic state.
@@ -122,11 +126,30 @@ impl Exec {
     pub fn gfx_pipe(&self, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
         use rdna::translate::BindingKind as K;
         let t = std::time::Instant::now();
-        let (vo, _) = rdna::translate::native::translate_native(vs.0, vs.1, vs.2)?;
-        let po = match ps {
+        let (mut vo, _) = rdna::translate::native::translate_native(vs.0, vs.1, vs.2)?;
+        super::PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut po = match ps {
             Some(p) => Some(rdna::translate::native::translate_native(p.0, p.1, p.2)?.0),
             None => None,
         };
+        // (Exact write-backs: marked modules past the limit made unmarked, `super::MARKED_BLOCKS_MAX`.)
+        let is_marked = |o: &rdna::translate::Output| o.bindings.iter().any(|b| matches!(b.kind, K::Marks));
+        let mut marked = is_marked(&vo) || po.as_ref().is_some_and(is_marked);
+        let blocks = super::spv_blocks(&vo.spirv) + po.as_ref().map_or(0, |p| super::spv_blocks(&p.spirv));
+        let mut heavy = 0;
+        if marked && blocks > super::MARKED_BLOCKS_MAX {
+            heavy = blocks;
+            vo = rdna::translate::native::translate_native(vs.0, vs.1, &super::unmarked(vs.2))?.0;
+            po = match ps {
+                Some(p) => Some(rdna::translate::native::translate_native(p.0, p.1, &super::unmarked(p.2))?.0),
+                None => None,
+            };
+            marked = false;
+        }
+        if let Ok(mut m) = super::PIPE_MODULES.lock() {
+            *m = std::iter::once(vo.spirv.clone()).chain(po.as_ref().map(|p| p.spirv.clone())).collect();
+        }
+        super::PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
         let translated_in = t.elapsed();
         let mut bindings = vo.bindings.clone();
         if let Some(p) = &po {
@@ -290,7 +313,7 @@ impl Exec {
             }
         }
         match r {
-            Ok(v) => Ok(GfxPipe { pipeline: v[0], layout, set_layout, pool, set, made_in: t.elapsed(), translated_in }),
+            Ok(v) => Ok(GfxPipe { pipeline: v[0], layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, marked, heavy }),
             Err((_, e)) => {
                 unsafe { dev.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);

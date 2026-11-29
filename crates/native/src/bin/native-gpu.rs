@@ -18,6 +18,12 @@
 //!   pages.
 //! - `image-test`: the executor's images: several formats, levels, layers
 //!   and a 3D image written level by level and read back.
+//! - `mark-time --hash <h> [--limit <s>] [--forms a,b] [<game folder>]`: the compute program
+//!   with that hash (`shaderlib::hash_words`, the executor's names) translated plain and with
+//!   each store-mark form (alone mode's exact write-backs), each in a child process: the
+//!   module's words, blocks and capability lines and the driver's time to make its pipeline
+//!   (the disk cache off), a form over the limit (60 s) ended. Modules written to
+//!   local-data/native/marks/.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -36,6 +42,7 @@ fn main() {
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),
+        "mark-time" => mark_time(args.collect(), &cwd),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
             std::process::exit(2);
@@ -289,5 +296,183 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
     if std::fs::create_dir_all(&out).is_ok() {
         let lines: Vec<String> = rows.iter().map(|r| format!("{} {} {} {:.4}", r.0, r.1, r.2, r.3)).collect();
         let _ = std::fs::write(out.join("compile-time.txt"), format!("{summary}\n{}\n", lines.join("\n")));
+    }
+}
+
+/// `mark-time`'s forms: (name, write marks, touch test, partitioned, capability lines deduplicated).
+const MARK_FORMS: [(&str, bool, bool, bool, bool); 6] = [
+    ("plain", false, false, false, false),
+    ("ballot", true, false, false, false),
+    ("touch", true, true, false, false),
+    ("fe2", true, true, true, false),
+    ("fe2-dedup", true, true, true, true),
+    ("ballot-dedup", true, false, false, true),
+];
+
+/// A module's blocks (OpLabel) and capability and extension lines.
+fn spv_counts(w: &[u32]) -> (usize, usize) {
+    let (mut labels, mut caps) = (0, 0);
+    let mut i = 5;
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        if n == 0 {
+            break;
+        }
+        match w[i] & 0xffff {
+            248 => labels += 1,
+            10 | 17 => caps += 1,
+            _ => {}
+        }
+        i += n;
+    }
+    (labels, caps)
+}
+
+/// The module with its repeated OpCapability and OpExtension lines left out.
+fn spv_dedup(w: &[u32]) -> Vec<u32> {
+    let mut out = w[..5.min(w.len())].to_vec();
+    let mut seen = HashSet::new();
+    let mut i = 5;
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        if n == 0 || i + n > w.len() {
+            out.extend_from_slice(&w[i..]);
+            break;
+        }
+        let ins = &w[i..i + n];
+        if matches!(w[i] & 0xffff, 10 | 17) && !seen.insert(ins.to_vec()) {
+            i += n;
+            continue;
+        }
+        out.extend_from_slice(ins);
+        i += n;
+    }
+    out
+}
+
+fn mark_time(args: Vec<String>, cwd: &std::path::Path) {
+    let (mut hash, mut limit, mut form, mut forms, mut root) = (None, 60u64, None, None, None);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--hash" => hash = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
+            "--limit" => limit = it.next().and_then(|v| v.parse().ok()).unwrap_or(60),
+            "--form" => form = it.next(),
+            "--forms" => forms = it.next(),
+            _ => root = Some(std::path::PathBuf::from(a)),
+        }
+    }
+    let Some(hash) = hash else {
+        eprintln!("mark-time --hash <h>");
+        std::process::exit(2);
+    };
+    let Some(root) = root.or_else(|| native::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    let Some(form) = form else {
+        // (The parent: each form in a child, ended past the limit.)
+        let exe = std::env::current_exe().expect("the tool");
+        for f in MARK_FORMS.iter().map(|f| f.0) {
+            if forms.as_ref().is_some_and(|l: &String| !l.split(',').any(|x| x == f)) {
+                continue;
+            }
+            let mut c = match std::process::Command::new(&exe).args(["mark-time", "--hash", &format!("{hash:016x}"), "--form", f]).arg(&root).spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("{f}: not started: {e}");
+                    continue;
+                }
+            };
+            let t = std::time::Instant::now();
+            loop {
+                match c.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if t.elapsed().as_secs() >= limit => {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        println!("{f}: the driver still making the pipeline after {limit} s: ended");
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    Err(e) => {
+                        println!("{f}: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    };
+    let Some(&(name, marks, touch, part, dedup)) = MARK_FORMS.iter().find(|f| f.0 == form) else {
+        eprintln!("no form {form}");
+        std::process::exit(2);
+    };
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (bundles, _) = shaderlib::read_game(&root);
+    let mut found = None;
+    'find: for b in &bundles {
+        for p in &b.programs {
+            let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let code = p.code.get(start..).unwrap_or(&[]);
+            let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+            if shaderlib::hash_words(&code[..end]) == hash {
+                found = Some(p);
+                break 'find;
+            }
+        }
+    }
+    let Some(p) = found else {
+        println!("{name}: no program {hash:016x} in the library");
+        std::process::exit(1);
+    };
+    let mut pp = match native::compile::prepare(p) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("{name}: prepare: {e}");
+            std::process::exit(1);
+        }
+    };
+    pp.spec.write_marks = marks;
+    pp.spec.touch_test = touch;
+    pp.spec.marks_part = part && gpu.partitioned;
+    let (out, _) = match native::compile::compile(&pp) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("{name}: compile: {e}");
+            std::process::exit(1);
+        }
+    };
+    let spirv = if dedup { spv_dedup(&out.spirv) } else { out.spirv.clone() };
+    let (blocks, caps) = spv_counts(&spirv);
+    let dir = std::path::Path::new("local-data").join("native").join("marks");
+    let _ = std::fs::create_dir_all(&dir);
+    let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let _ = std::fs::write(dir.join(format!("{hash:016x}-{name}.spv")), bytes);
+    println!("{name}: {} instructions, {} words, {blocks} blocks, {caps} capability and extension lines; making the pipeline...", pp.insts.len(), spirv.len());
+    let (set0, layout) = match gpu.module_layout(&out.bindings) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("{name}: layout: {e}");
+            std::process::exit(1);
+        }
+    };
+    match gpu.compute_pipeline(&spirv, layout) {
+        Ok((pipe, dt)) => {
+            println!("{name}: made in {:.3} s", dt.as_secs_f64());
+            unsafe { gpu.device.destroy_pipeline(pipe, None) };
+        }
+        Err(e) => println!("{name}: {e}"),
+    }
+    unsafe {
+        gpu.device.destroy_pipeline_layout(layout, None);
+        gpu.device.destroy_descriptor_set_layout(set0, None);
     }
 }

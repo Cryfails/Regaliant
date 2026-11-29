@@ -34,6 +34,9 @@ pub struct Gpu {
     pub subgroup_size: u32,
     /// Sparse buffers (the mirror) are available and enabled.
     pub sparse: bool,
+    /// VK_NV_shader_subgroup_partitioned is enabled (store marks' partitioned form,
+    /// `Spec::marks_part`).
+    pub partitioned: bool,
     mem: vk::PhysicalDeviceMemoryProperties,
     pub heap_layout: vk::DescriptorSetLayout,
     heap_pool: vk::DescriptorPool,
@@ -416,7 +419,8 @@ impl Gpu {
         if want_bary {
             ext_names.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
         }
-        if has_ext(ash::nv::shader_subgroup_partitioned::NAME) {
+        let want_part = has_ext(ash::nv::shader_subgroup_partitioned::NAME);
+        if want_part {
             ext_names.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
         }
         let mut condf = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
@@ -491,7 +495,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

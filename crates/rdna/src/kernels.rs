@@ -473,8 +473,8 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
 pub const WB_GATHER_RECORD_DWORDS: u32 = 1 + 32 + 1024;
 /// Dwords before `native_wb_gather`'s ring of records: the records taken so far (the ring's head,
 /// counting up), the records the host consumed (it writes it), the pages dropped (the ring full),
-/// the touched-page list's count at the last gather.
-pub const WB_GATHER_HEADER_DWORDS: u32 = 4;
+/// the touched-page list's count at the last gather, the pages skipped (not wanted), three unused.
+pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
 
 /// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
 /// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
@@ -486,9 +486,12 @@ pub const WB_GATHER_HEADER_DWORDS: u32 = 4;
 /// its 32 mask words and its 1,024 dwords read from the mirror at `mirror` + page * 4096 (the
 /// device address of the map window's first byte in the mirror); else it is counted dropped
 /// (output dword 2). Its mask words and touched bit are cleared either way. Workgroups of
-/// GATHER_LOCAL_SIZE: invocation t takes mask word t and its 32 dwords. Binding 0 the written-bit
-/// map, binding 1 the host output (records from dword WB_GATHER_HEADER_DWORDS). Push constants
-/// `{mask, mirror (low, high), unused}`.
+/// GATHER_LOCAL_SIZE: invocation t takes mask word t and its 32 dwords. Only the pages whose bit is
+/// set in binding 2 (a bit a page of the window, the host's: the small results the CPU reads) take
+/// records; the others' marks are cleared and they are counted skipped (output dword 4): every
+/// store of the window written back through the host was ~1.4 G dwords at the boot. Binding 0 the
+/// written-bit map, binding 1 the host output (records from dword WB_GATHER_HEADER_DWORDS).
+/// Push constants `{mask, mirror (low, high), unused}`.
 pub fn native_wb_gather() -> Vec<u32> {
     build_wb_gather().expect("native write-back gather kernel")
 }
@@ -531,16 +534,17 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
     let wid_v = global(&mut b, p_in, StorageClass::Input);
     b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
-    let mut bufs = [0; 2];
+    let mut bufs = [0; 3];
     for (i, v) in bufs.iter_mut().enumerate() {
         *v = global(&mut b, p_st, StorageClass::StorageBuffer);
         b.decorate(*v, Decoration::DescriptorSet, [lit(0)]);
         b.decorate(*v, Decoration::Binding, [lit(i as u32)]);
     }
-    let (marks, out) = (bufs[0], bufs[1]);
+    let (marks, out, wanted) = (bufs[0], bufs[1], bufs[2]);
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
     let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
     let (c0, c1, c2, c3, c5, c31, c32, c33) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 5), c(&mut b, 31), c(&mut b, 32), c(&mut b, 33));
+    let c4 = c(&mut b, 4);
     let c32_64 = b.constant_bit64(u64t, 32);
     let c4096_64 = b.constant_bit64(u64t, 4096);
     let c128_64 = b.constant_bit64(u64t, 128);
@@ -595,6 +599,13 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let li = b.i_add(u32t, None, list_first, g)?;
     let pli = b.access_chain(p_u, None, marks, [c0, li])?;
     let page = b.load(u32t, None, pli, None, [])?;
+    let wpw = b.shift_right_logical(u32t, None, page, c5)?;
+    let pwant = b.access_chain(p_u, None, wanted, [c0, wpw])?;
+    let wword = b.load(u32t, None, pwant, None, [])?;
+    let wbit = b.bitwise_and(u32t, None, page, c31)?;
+    let wsh = b.shift_right_logical(u32t, None, wword, wbit)?;
+    let wone = b.bitwise_and(u32t, None, wsh, c1)?;
+    let want = b.i_not_equal(bool_, None, wone, c0)?;
     let p32 = b.i_mul(u32t, None, page, c32)?;
     let wi = b.i_add(u32t, None, p32, lid)?;
     let pm = b.access_chain(p_u, None, marks, [c0, wi])?;
@@ -631,6 +642,7 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let inflight = b.i_sub(u32t, None, head, consumed)?;
     let half = b.shift_right_logical(u32t, None, mask, c1)?;
     let ok = b.u_less_than_equal(bool_, None, inflight, half)?;
+    let ok = b.logical_and(bool_, None, ok, want)?;
     let (l_take, l_taken) = (b.id(), b.id());
     b.selection_merge(l_taken, SelectionControl::NONE)?;
     b.branch_conditional(ok, l_take, l_taken, [])?;
@@ -691,7 +703,8 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.selection_merge(l_dcd, SelectionControl::NONE)?;
     b.branch_conditional(is0, l_dc, l_dcd, [])?;
     b.begin_block(Some(l_dc))?;
-    let pdrop = b.access_chain(p_u, None, out, [c0, c2])?;
+    let which = b.select(u32t, None, want, c2, c4)?;
+    let pdrop = b.access_chain(p_u, None, out, [c0, which])?;
     b.atomic_i_add(u32t, None, pdrop, scope_dev, sem_none, c1)?;
     b.branch(l_dcd)?;
     b.begin_block(Some(l_dcd))?;

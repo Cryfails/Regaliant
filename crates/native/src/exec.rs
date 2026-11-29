@@ -29,6 +29,45 @@ use std::time::{Duration, Instant};
 
 /// The record ring's bytes.
 pub const RING_BYTES: u64 = 64 << 20;
+/// What `pipe` is doing (diagnosis, the runtime's watchdog): 0 nothing, 1 translating, 2 the
+/// driver making the pipeline (left at 2 after it).
+pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Exact write-backs: a marked module (`Spec::write_marks`) of more blocks than this is made
+/// unmarked instead, the runtime writing its stores back by range. (The NVIDIA driver took over
+/// 90 s on every marked form of a 299-instruction program, 16,000-37,000 blocks, against 1.8 s
+/// for its plain module of 4,627: `native-gpu mark-time`, 2026-11-29.)
+pub const MARKED_BLOCKS_MAX: usize = 8000;
+
+/// A module's blocks (its OpLabel instructions).
+pub fn spv_blocks(w: &[u32]) -> usize {
+    let (mut n, mut i) = (0, 5);
+    while i < w.len() {
+        let len = (w[i] >> 16) as usize;
+        if len == 0 {
+            break;
+        }
+        if w[i] & 0xffff == 248 {
+            n += 1;
+        }
+        i += len;
+    }
+    n
+}
+
+/// The spec without store marks (`MARKED_BLOCKS_MAX`).
+pub fn unmarked(spec: &rdna::translate::Spec) -> rdna::translate::Spec {
+    let mut s = spec.clone();
+    s.write_marks = false;
+    s.touch_test = false;
+    s.marks_part = false;
+    s
+}
+
+/// The modules of the pipeline being made (diagnosis: the runtime's watchdog saves them when the
+/// driver takes over 10 s on them).
+pub static PIPE_MODULES: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
+
 /// Alone mode's write-back ring (`wb_copy_many`).
 const WB_BYTES: u64 = 32 << 20;
 /// Exact write-backs: the gather's ring of records (`rdna::kernels::native_wb_gather`), a power of
@@ -42,7 +81,19 @@ pub struct WbGather {
     layout: vk::PipelineLayout,
     set: vk::DescriptorSet,
     pub ring: Buffer,
+    /// A bit a page of the map's window: the pages whose stores are written back (the host sets
+    /// them, the gather reads them).
+    pub wanted: Buffer,
+    /// The ring's head right after each gather (`WB_HEADS` of them, by the gather's number): the
+    /// records a gather's act may write to guest memory. (The head read when the act was made
+    /// counted the slots of later gathers the GPU was running, not yet written.)
+    pub heads: Buffer,
+    /// Gathers recorded.
+    pub n: u64,
 }
+
+/// Exact write-backs: the gathers whose heads are kept (`WbGather::heads`).
+pub const WB_HEADS: u64 = 4096;
 /// The staging ring's bytes (uploads and readbacks).
 pub const STAGING_BYTES: u64 = 256 << 20;
 /// A rendering instance's targets (`Exec::open_pass`): draws with equal keys share one.
@@ -123,6 +174,11 @@ pub struct Pipe {
     /// The modes the translation ran the program in (lockstep, wave masks,
     /// subgroup waves, per-subgroup appends, lanes known active).
     pub modes: String,
+    /// Its stores mark their dwords (exact write-backs; false where the spec asked for none or
+    /// the marked module was too big, `MARKED_BLOCKS_MAX`).
+    pub marked: bool,
+    /// The marked module's blocks when it was too big (0 otherwise).
+    pub heavy: usize,
 }
 
 /// How a dispatch gets its groups.
@@ -318,7 +374,19 @@ impl Exec {
     pub fn pipe(&self, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Pipe, String> {
         use rdna::translate::BindingKind as K;
         let t = Instant::now();
-        let (out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+        PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
+        let (mut out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+        let mut marked = out.bindings.iter().any(|b| matches!(b.kind, K::Marks));
+        let mut heavy = 0;
+        if marked && spv_blocks(&out.spirv) > MARKED_BLOCKS_MAX {
+            heavy = spv_blocks(&out.spirv);
+            out = rdna::translate::native::translate_native(insts, plan, &unmarked(spec))?.0;
+            marked = false;
+        }
+        if let Ok(mut m) = PIPE_MODULES.lock() {
+            *m = vec![out.spirv.clone()];
+        }
+        PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
         let translated_in = t.elapsed();
         let (set_layout, layout) = self.gpu.module_layout(&out.bindings)?;
         let destroy = |g: &Gpu| unsafe {
@@ -351,7 +419,7 @@ impl Exec {
             }
         };
         match self.gpu.compute_pipeline(&out.spirv, layout) {
-            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
+            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, marked, heavy, modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
             Err(e) => {
                 unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);
@@ -579,22 +647,27 @@ impl Exec {
         // The gather: its ring, layout, set and pipeline.
         let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + WB_RING_RECORDS as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
         let ring = self.gpu.buffer(ring_bytes, true)?;
-        unsafe { std::ptr::write_bytes(ring.ptr, 0, 64) };
-        let binds = [rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Marks }, rdna::translate::Binding { binding: 1, kind: rdna::translate::BindingKind::Debug }];
+        unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
+        let wanted_bytes = rdna::kernels::MARK_SPAN_BYTES / 4096 / 8;
+        let wanted = self.gpu.buffer(wanted_bytes, true)?;
+        unsafe { std::ptr::write_bytes(wanted.ptr, 0, wanted_bytes as usize) };
+        let binds = [rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Marks }, rdna::translate::Binding { binding: 1, kind: rdna::translate::BindingKind::Debug }, rdna::translate::Binding { binding: 2, kind: rdna::translate::BindingKind::Gds }];
         let (set_layout, layout) = self.gpu.module_layout(&binds)?;
-        let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size)])?;
+        let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size)])?;
         let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
+        let heads = self.gpu.buffer(WB_HEADS * 4, true)?;
+        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 4) as usize) };
         self.wmarks = Some(b);
-        self.wbg = Some(WbGather { pipeline, layout, set, ring });
+        self.wbg = Some(WbGather { pipeline, layout, set, ring, wanted, heads, n: 0 });
         Ok(())
     }
 
     /// Exact write-backs: the gather recorded after the work so far (an indirect dispatch over the
     /// touched-page list), then the list emptied; `window` the guest address of the map's first
     /// byte. The records land in the ring (`WbGather::ring`) once the GPU has run it.
-    pub fn wb_gather(&mut self, window: u64) -> Result<(), String> {
-        let (Some(g), Some(m)) = (self.wbg.as_ref(), self.wmarks.as_ref()) else { return Ok(()) };
-        let (pipeline, layout, set, marks) = (g.pipeline, g.layout, g.set, m.buffer);
+    pub fn wb_gather(&mut self, window: u64) -> Result<u64, String> {
+        let (Some(g), Some(m)) = (self.wbg.as_ref(), self.wmarks.as_ref()) else { return Err("no gather".into()) };
+        let (pipeline, layout, set, marks, ring, heads, k) = (g.pipeline, g.layout, g.set, m.buffer, g.ring.buffer, g.heads.buffer, g.n);
         let at = self.mirror.address + (window - self.mirror.base);
         let pc = [WB_RING_RECORDS - 1, at as u32, (at >> 32) as u32, 0];
         let pcb: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -611,10 +684,17 @@ impl Exec {
         }
         self.need_full();
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_fill_buffer(cb, marks, list, 4, 0) };
+        unsafe {
+            self.gpu.device.cmd_fill_buffer(cb, marks, list, 4, 0);
+            // (The head after this gather, for its act.)
+            self.gpu.device.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }]);
+        }
         self.need_full();
+        if let Some(g) = self.wbg.as_mut() {
+            g.n += 1;
+        }
         self.stats.wb_gathers += 1;
-        Ok(())
+        Ok(k)
     }
 
     /// Exact write-backs (diagnosis): word `i` of the written-bit map, after the work recorded so

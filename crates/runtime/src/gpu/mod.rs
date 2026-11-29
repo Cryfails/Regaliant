@@ -236,7 +236,7 @@ pub mod tune {
     Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "take_by_alloc", env: "DS_TAKE_BY_ALLOC", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "log_scan", env: "DS_LOG_SCAN", default: 3, value: AtomicU64::new(UNSET) },
-    Tunable { name: "run_answers", env: "DS_RUN_ANSWERS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "run_answers", env: "DS_RUN_ANSWERS", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "upscale_mask", env: "DS_UPSCALE_MASK", default: 100, value: AtomicU64::new(UNSET) },
     Tunable { name: "tex_chunk_mark", env: "DS_TEX_CHUNK_MARK", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "scrub_hot", env: "DS_SCRUB_HOT", default: 48, value: AtomicU64::new(UNSET) },

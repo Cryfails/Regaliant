@@ -24228,6 +24228,23 @@ impl Exec {
         // What the preparation found (its own block, shared with its cache
         // entry), apart from the SGPR data written below.
         let found = p.found.clone();
+        // (`tune draw_trace`, `DS_DRAW_TRACE_PROGS`: the vertex stage of a listed program, as read.)
+        if self.dt.is_some() && p.stage == rdna::translate::Stage::Vertex {
+            let kind = if self.past_grow {
+                "past_grow"
+            } else if self.past {
+                "past"
+            } else if self.held {
+                "held"
+            } else if self.deferred || self.par_worker {
+                "helper"
+            } else {
+                "main"
+            };
+            if let Some(d) = self.dt.as_mut() {
+                super::drawtrace::note_stage(d, p.code_hash, &found.reads, &found.words, &p.sgpr_data, kind);
+            }
+        }
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
             self.note_kinds(2, found.reads.len());

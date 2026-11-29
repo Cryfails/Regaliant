@@ -13,6 +13,12 @@
 //! refused, or an index buffer that is not a home. Hashes are FxHasher words (the race checks'
 //! hash), over the bytes the draw reads when the vertices are bounded, else at most 64 KiB.
 //!
+//! `DS_DRAW_TRACE_PROGS=<hex,hex,...>` (or `default`; read once, modes >= 1): the listed programs'
+//! draws are always kept (all their bindings are noted as in mode 3), with the vertex stage's
+//! `Found::reads` and words, its SGPR data, the executor kind, the submission and its age, and
+//! the last wait that passed on the graphics queue (design-slabspike.md round 5, 3.A). The spike
+//! dump's last section lines the same draw up across flips and flags outlier words.
+//!
 //! `DS_SPIKE_CAP` spikes write `spike_<flip>_draws.txt` into the run folder (`vk::framewatch`):
 //! the draws of recording flips event-3 to event+1 (a copy of the ring is frozen when the spike
 //! is found), inputs whose hashes disagree first.
@@ -35,6 +41,13 @@ const RB_BYTES: u64 = 32 << 20;
 const RB_BATCH: u64 = 4 << 20;
 /// Lines of one `spike_<flip>_draws.txt` at most.
 const DUMP_LINES: usize = 4000;
+/// The vertex stage's words kept per draw (the rest is hashed), and its SGPR data's.
+const MAX_WORDS: usize = 256;
+const MAX_SGPR: usize = 64;
+/// Lines of the "same draw across flips" section at most.
+const SAME_LINES: usize = 3000;
+/// The programs `DS_DRAW_TRACE_PROGS=default` lists.
+const DEFAULT_PROGS: [u64; 8] = [0x1843e4c183739599, 0xac757bf840914c7a, 0x01b9d45912dc7237, 0xf610784eb7531dcc, 0xe483874cd58054d7, 0x451fc39002300e1c, 0x22d250101b38605c, 0x2db369df433e82b5];
 /// Immediate log lines per kind.
 const LOG_MAX: u64 = 20;
 
@@ -99,11 +112,33 @@ pub struct Draw {
     /// The vertices the draw reads: first and count (the largest index plus one when indexed).
     verts: Option<(u64, u64)>,
     pub inputs: Vec<Input>,
+    /// The vertex stage's reads and words, the executor and the submission (`note_stage`).
+    pub vstage: Option<Box<VStage>>,
+}
+
+/// What the draw's vertex stage read (`Found::reads`, `words`, the SGPR data) and where it ran.
+#[derive(Clone, Default)]
+pub struct VStage {
+    pub prog: u64,
+    pub reads: Vec<(u64, u64)>,
+    /// The first `MAX_WORDS` words read, their count, and a hash of the rest.
+    pub words: Vec<u32>,
+    pub words_total: usize,
+    pub words_rest: u64,
+    pub sgpr: Vec<u32>,
+    pub sgpr_total: usize,
+    pub sgpr_rest: u64,
+    pub kind: &'static str,
+    pub sub: u64,
+    /// Milliseconds since the submission began when the stage was bound (-1: none seen).
+    pub sub_ms: f32,
+    /// The last wait that passed on the graphics queue: label, value, kind letter.
+    pub wait: Option<(u64, u64, u8)>,
 }
 
 impl Draw {
     pub fn new(queue: std::sync::Arc<str>, count: u32, instances: u32, base_vertex: i32, first_instance: u32, indexed: bool, verts: Option<(u64, u64)>) -> Self {
-        Draw { flip: super::FRAMES.load(Relaxed), queue, seq: 0, n: 0, vs: 0, ps: 0, depth_only: false, count, instances, base_vertex, first_instance, indexed, verts, inputs: Vec::new() }
+        Draw { flip: super::FRAMES.load(Relaxed), queue, seq: 0, n: 0, vs: 0, ps: 0, depth_only: false, count, instances, base_vertex, first_instance, indexed, verts, inputs: Vec::new(), vstage: None }
     }
 }
 
@@ -145,6 +180,73 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State { waiting: Vec::new(), ring: VecDeque::new(), frozen: VecDeque::new() });
+
+/// The graphics queue's submission and last passed wait (set by its command processor).
+struct Ctx {
+    sub: u64,
+    at: Option<std::time::Instant>,
+    wait: Option<(u64, u64, u8)>,
+}
+
+static CTX: Mutex<Ctx> = Mutex::new(Ctx { sub: 0, at: None, wait: None });
+
+/// The graphics queue starts title submission `sub`.
+pub fn note_submission(sub: u64) {
+    let mut c = CTX.lock();
+    c.sub = sub;
+    c.at = Some(std::time::Instant::now());
+}
+
+/// A wait on the label at `addr` passed on the graphics queue (`kind` as the label log's).
+pub fn note_wait(addr: u64, value: u64, kind: u8) {
+    CTX.lock().wait = Some((addr, value, kind));
+}
+
+/// `DS_DRAW_TRACE_PROGS`, read once.
+fn progs() -> &'static [u64] {
+    static P: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    P.get_or_init(|| match std::env::var("DS_DRAW_TRACE_PROGS") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("default") => DEFAULT_PROGS.to_vec(),
+        Ok(v) => v.split(',').filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok()).collect(),
+        Err(_) => Vec::new(),
+    })
+}
+
+/// Whether `h` is one of `DS_DRAW_TRACE_PROGS`.
+#[inline]
+pub fn listed(h: u64) -> bool {
+    h != 0 && progs().contains(&h)
+}
+
+/// Notes the vertex stage the draw is bound with (before its SGPR data is completed): its reads and
+/// words as the preparation found them, only for a listed program.
+pub fn note_stage(d: &mut Draw, prog: u64, reads: &[(u64, u64)], words: &[u32], sgpr: &[u32], kind: &'static str) {
+    if !listed(prog) {
+        return;
+    }
+    let rest = |w: &[u32], cap: usize| {
+        let mut h = super::fx::FxHasher::default();
+        for x in w.iter().skip(cap) {
+            std::hash::Hasher::write_u32(&mut h, *x);
+        }
+        std::hash::Hasher::finish(&h)
+    };
+    let c = CTX.lock();
+    d.vstage = Some(Box::new(VStage {
+        prog,
+        reads: reads.to_vec(),
+        words: words.iter().take(MAX_WORDS).copied().collect(),
+        words_total: words.len(),
+        words_rest: rest(words, MAX_WORDS),
+        sgpr: sgpr.iter().take(MAX_SGPR).copied().collect(),
+        sgpr_total: sgpr.len(),
+        sgpr_rest: rest(sgpr, MAX_SGPR),
+        kind,
+        sub: c.sub,
+        sub_ms: c.at.map_or(-1.0, |t| t.elapsed().as_secs_f32() * 1000.0),
+        wait: c.wait,
+    }));
+}
 
 #[inline]
 pub fn mode() -> u64 {
@@ -202,7 +304,7 @@ pub fn note_binding(d: &mut Draw, b: &Bind) {
             }
         }
     }
-    let all = mode() >= 3;
+    let all = mode() >= 3 || listed(b.prog) || listed(d.vs) || listed(d.ps);
     let cpu = if super::fe2::on() && super::fe2::in_span(b.base, len) { super::fe2::cpu_written_flip(b.base, len, 8) } else { None };
     let mut why = if cpu.is_some() { W_CPU } else { 0 };
     if b.gpu_writer != 0 || b.cp_writer != 0 {
@@ -275,7 +377,7 @@ pub fn note_index(d: &mut Draw, addr: u64, size: u32, how: u8, src: Option<(vk::
     if cpu.is_some() {
         why |= W_CPU;
     }
-    if mode() >= 3 {
+    if mode() >= 3 || listed(d.vs) || listed(d.ps) {
         why |= W_ALL;
     }
     if why == 0 {
@@ -316,7 +418,7 @@ pub fn note_index(d: &mut Draw, addr: u64, size: u32, how: u8, src: Option<(vk::
 
 /// The draw has been recorded: kept (in `out`) if it has an input. `n` is its number in the batch.
 pub fn finish(mut d: Box<Draw>, n: u32, out: &mut Vec<Draw>) {
-    if d.inputs.is_empty() {
+    if d.inputs.is_empty() && !(listed(d.vs) || listed(d.ps)) {
         return;
     }
     d.n = n;
@@ -546,6 +648,10 @@ pub fn dump(event: u64, lo: u64, hi: u64) -> Option<String> {
                 d.first_instance,
                 if d.indexed { " indexed" } else { "" }
             );
+            if let Some(v) = d.vstage.as_deref() {
+                lines += 1;
+                let _ = writeln!(s, "    vertex stage {:#018x}: {}; {}; {} reads {}; {} words (rest hash {:#x}); {} sgpr dwords (rest hash {:#x})", v.prog, exec_line(v), wait_line(v), v.reads.len(), reads_line(&v.reads), v.words_total, v.words_rest, v.sgpr_total, v.sgpr_rest);
+            }
             for i in d.inputs.iter().filter(|i| !only_bad || bad(*i)) {
                 lines += 1;
                 let kind = ["formatted", "raw", "index"][i.kind.min(2) as usize];
@@ -591,5 +697,182 @@ pub fn dump(event: u64, lo: u64, hi: u64) -> Option<String> {
     section(&mut s, "draws with an input whose hashes disagree, an index out of range or a writer nothing waits for (only those inputs)", &|d| d.inputs.iter().any(bad), true);
     section(&mut s, "depth-only draws (no colour target)", &|d| d.depth_only, false);
     section(&mut s, "the other draws", &|d| !d.depth_only && !d.inputs.iter().any(bad), false);
+    same_draw(&mut s, &flips, event);
     Some(s)
+}
+
+fn exec_line(v: &VStage) -> String {
+    let ms = if v.sub_ms < 0.0 { "-".to_string() } else { format!("{:.2}", v.sub_ms) };
+    format!("executor {}, submission {} +{ms} ms", v.kind, v.sub)
+}
+
+fn wait_line(v: &VStage) -> String {
+    v.wait.map_or("no passed wait seen".to_string(), |(a, val, k)| format!("last passed wait [{a:#x}] = {val:#x} ({})", k as char))
+}
+
+fn reads_line(r: &[(u64, u64)]) -> String {
+    let mut t: Vec<String> = r.iter().take(12).map(|(a, n)| format!("{a:#x}+{n:#x}")).collect();
+    if r.len() > 12 {
+        t.push(format!("... {} more", r.len() - 12));
+    }
+    format!("[{}]", t.join(" "))
+}
+
+/// A word as f32 when it looks like one (finite, zero or of ordinary size).
+fn as_f(w: u32) -> Option<f32> {
+    let f = f32::from_bits(w);
+    (f.is_finite() && (f == 0.0 || (f.abs() > 1e-20 && f.abs() < 1e20))).then_some(f)
+}
+
+/// Whether `bad` is an outlier of its neighbours `pre` and `post`: it differs from both while they
+/// agree, or lies well outside the span of their values.
+fn outlier(pre: u32, bad: u32, post: u32) -> bool {
+    if bad == pre || bad == post {
+        return false;
+    }
+    if pre == post {
+        return true;
+    }
+    match (as_f(pre), as_f(bad), as_f(post)) {
+        (Some(a), Some(b), Some(c)) => {
+            let (lo, hi) = (a.min(c), a.max(c));
+            let m = 0.1 * a.abs().max(c.abs()).max(1e-3);
+            b < lo - m || b > hi + m
+        }
+        _ => false,
+    }
+}
+
+fn sgpr_of(v: &VStage) -> &[u32] {
+    &v.sgpr
+}
+
+fn words_of(v: &VStage) -> &[u32] {
+    &v.words
+}
+
+/// "Same draw across flips": each listed program's draws matched across the dumped flips by
+/// (program, ordinal within the program in the flip, base vertex, count), side by side; words that
+/// are outliers in one flip against both neighbours are flagged.
+fn same_draw(s: &mut String, flips: &[(u64, Vec<Draw>)], event: u64) {
+    let names = if progs().is_empty() { "none: set DS_DRAW_TRACE_PROGS".to_string() } else { progs().iter().map(|p| format!("{p:#x}")).collect::<Vec<_>>().join(" ") };
+    let _ = writeln!(s, "\n== same draw across flips (listed programs: {names}; key: program, draw ordinal in the program per flip, base vertex, count)");
+    let _ = writeln!(s, "OUT@<flip> marks a word where that flip differs from both neighbours while they agree, or lies outside their span; the spike flip is {event}");
+    type Key = (u64, usize, i32, u32);
+    let mut groups: std::collections::BTreeMap<Key, Vec<(usize, &Draw)>> = std::collections::BTreeMap::new();
+    for (fi, (_, ds)) in flips.iter().enumerate() {
+        let mut sorted: Vec<&Draw> = ds.iter().collect();
+        sorted.sort_by_key(|d| (d.seq, d.n));
+        let mut ord: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for d in sorted {
+            let prog = if listed(d.vs) {
+                d.vs
+            } else if listed(d.ps) {
+                d.ps
+            } else {
+                continue;
+            };
+            let o = ord.entry(prog).or_insert(0);
+            groups.entry((prog, *o, d.base_vertex, d.count)).or_default().push((fi, d));
+            *o += 1;
+        }
+    }
+    let mut lines = 0usize;
+    let mut flagged = 0usize;
+    for (key, ds) in &groups {
+        if ds.len() < 2 {
+            continue;
+        }
+        if lines >= SAME_LINES {
+            let _ = writeln!(s, "(cut at {SAME_LINES} lines)");
+            return;
+        }
+        let fl: Vec<String> = ds.iter().map(|(fi, _)| flips[*fi].0.to_string()).collect();
+        let _ = writeln!(s, "program {:#018x} ordinal {} base_vertex {} count {}: flips {}", key.0, key.1, key.2, key.3, fl.join(" "));
+        lines += 1;
+        for (fi, d) in ds {
+            let f = flips[*fi].0;
+            let tag = if f == event { " (SPIKE)" } else { "" };
+            match d.vstage.as_deref() {
+                Some(v) => {
+                    let _ = writeln!(s, "  flip {f}{tag}: vs {:#x} ps {:#x}; {}; {}; {} reads {}", d.vs, d.ps, exec_line(v), wait_line(v), v.reads.len(), reads_line(&v.reads));
+                }
+                None => {
+                    let _ = writeln!(s, "  flip {f}{tag}: vs {:#x} ps {:#x}; vertex stage not captured", d.vs, d.ps);
+                }
+            }
+            lines += 1;
+        }
+        let vs: Vec<Option<&VStage>> = ds.iter().map(|(_, d)| d.vstage.as_deref()).collect();
+        type Get = for<'a> fn(&'a VStage) -> &'a [u32];
+        let tables: [(&str, Get, fn(&VStage) -> u64); 2] = [("sgpr", sgpr_of, |v| v.sgpr_rest), ("word", words_of, |v| v.words_rest)];
+        for (name, get, rest) in tables {
+            let cols: Vec<&[u32]> = vs.iter().map(|v| v.map_or(&[][..], get)).collect();
+            let n = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+            let mut shown = 0usize;
+            let mut rows = 0usize;
+            for k in 0..n {
+                let row: Vec<Option<u32>> = cols.iter().map(|c| c.get(k).copied()).collect();
+                if row.iter().all(|w| *w == row[0]) {
+                    continue;
+                }
+                rows += 1;
+                let mut outs = Vec::new();
+                for j in 1..row.len().saturating_sub(1) {
+                    if let (Some(a), Some(b), Some(c)) = (row[j - 1], row[j], row[j + 1]) {
+                        if outlier(a, b, c) {
+                            outs.push(format!("OUT@{}", flips[ds[j].0].0));
+                        }
+                    }
+                }
+                flagged += outs.len();
+                if shown < 48 || !outs.is_empty() {
+                    shown += 1;
+                    let cells: Vec<String> = row.iter().map(|w| w.map_or("-".to_string(), |w| format!("{w:08x}"))).collect();
+                    let _ = writeln!(s, "    {name}[{k}]: {}{}{}", cells.join(" "), if outs.is_empty() { "" } else { "  <== " }, outs.join(" "));
+                    lines += 1;
+                }
+            }
+            if rows > shown {
+                let _ = writeln!(s, "    ({name}: {rows} differing rows, {shown} shown: the first 48 and the flagged ones)");
+                lines += 1;
+            }
+            let hs: Vec<String> = vs.iter().map(|v| v.map_or("-".to_string(), |v| format!("{:x}", rest(v)))).collect();
+            if hs.iter().any(|h| *h != hs[0]) {
+                let _ = writeln!(s, "    {name} rest hash (beyond the shown words): {}  (differs)", hs.join(" "));
+                lines += 1;
+            }
+        }
+        let rs: Vec<String> = vs.iter().map(|v| v.map_or("-".to_string(), |v| format!("{:?}", v.reads))).collect();
+        if rs.iter().any(|r| *r != rs[0]) {
+            let _ = writeln!(s, "    reads ranges differ between flips (listed above)");
+            lines += 1;
+        }
+        let nin = ds.iter().map(|(_, d)| d.inputs.len()).max().unwrap_or(0);
+        for j in 0..nin {
+            let hs: Vec<Option<(u64, u64, Option<u64>)>> = ds.iter().map(|(_, d)| d.inputs.get(j).map(|i| (i.base, i.h0, i.hg))).collect();
+            if hs.iter().all(|h| *h == hs[0]) {
+                continue;
+            }
+            let i0 = ds.iter().find_map(|(_, d)| d.inputs.get(j)).unwrap();
+            let kind = ["formatted", "raw", "index"][i0.kind.min(2) as usize];
+            let cells: Vec<String> = hs.iter().map(|h| h.map_or("-".to_string(), |(b, h0, hg)| format!("{b:#x}:{h0:#x}/{}", hg.map_or("-".to_string(), |h| format!("{h:#x}"))))).collect();
+            let mut outs = Vec::new();
+            for q in 1..hs.len().saturating_sub(1) {
+                if let (Some(a), Some(b), Some(c)) = (hs[q - 1], hs[q], hs[q + 1]) {
+                    if a.1 == c.1 && b.1 != a.1 {
+                        outs.push(format!("H0 OUT@{}", flips[ds[q].0].0));
+                    }
+                    if a.2.is_some() && a.2 == c.2 && b.2 != a.2 {
+                        outs.push(format!("Hg OUT@{}", flips[ds[q].0].0));
+                    }
+                }
+            }
+            flagged += outs.len();
+            let _ = writeln!(s, "    input {j} ({kind} stage {} prog {:#x} {}) base:H0/Hg: {}{}{}", i0.stage, i0.prog, i0.place, cells.join(" "), if outs.is_empty() { "" } else { "  <== " }, outs.join(" "));
+            lines += 1;
+        }
+    }
+    let n = groups.values().filter(|g| g.len() >= 2).count();
+    let _ = writeln!(s, "{n} same-draw groups seen in at least two flips; {flagged} outlier flags");
 }

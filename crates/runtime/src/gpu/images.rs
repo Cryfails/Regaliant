@@ -5915,6 +5915,12 @@ impl Images {
         self.pending_clears.keys().copied().collect()
     }
 
+    /// The images with a fast clear or an overwrite reload pending (`tune pipe_runs`: the
+    /// snapshot a gated run's chunks are checked against at their turn, `par::Run::prior`).
+    pub fn pending_note_keys(&self) -> std::collections::HashSet<ImageKey> {
+        self.pending_clears.keys().copied().chain(self.overwritten_keys.iter().copied()).collect()
+    }
+
     /// Whether any of `keys` has a fast clear pending.
     pub fn clears_pending(&self, keys: &[ImageKey]) -> bool {
         !self.pending_clears.is_empty() && keys.iter().any(|k| self.pending_clears.contains_key(k))

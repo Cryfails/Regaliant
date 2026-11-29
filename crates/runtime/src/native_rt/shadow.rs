@@ -38,11 +38,30 @@ fn every() -> u64 {
 
 /// Guest memory read in place (the title's addresses are this process's).
 pub(super) struct Guest;
+thread_local! {
+    /// The last readable span a read found (`mem::readable_span`) and the guest map's generation
+    /// then: most of a record's reads fall in it. Each read's own lookup was ~13% of the walk in
+    /// heavy views (run -231318).
+    static LAST_SPAN: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, u64::MAX)) };
+}
+
 impl Memory for Guest {
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
-        if addr == 0 || !crate::gpu::cp::guest_readable(addr, n) {
+        if addr == 0 {
             return false;
+        }
+        let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let (lo, hi, g) = LAST_SPAN.with(|c| c.get());
+        if !(g == generation && addr >= lo && addr.saturating_add(n) <= hi) {
+            if !crate::gpu::cp::guest_readable(addr, n) {
+                return false;
+            }
+            if let Some((s, e)) = crate::mem::readable_span(addr) {
+                if addr.saturating_add(n) <= e {
+                    LAST_SPAN.with(|c| c.set((s, e, generation)));
+                }
+            }
         }
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize) };
         true

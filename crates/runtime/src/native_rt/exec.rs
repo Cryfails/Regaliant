@@ -1038,6 +1038,15 @@ fn guard_read() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_GUARD_READ").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_EXEC_INDIRECT_LOG=<executor flip>` (diagnosis): that flip's indirect draws, a line
+/// each (400 at most): their records' address, count, stride, count word and indices, the
+/// rendering instance's targets, and whether the draw writes memory: how the guard passes could
+/// be joined.
+fn indirect_log_flip() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_INDIRECT_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 fn check_every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CHECK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(60))
@@ -1383,6 +1392,10 @@ fn mirror_loads() -> bool {
 fn look_shift() -> u32 {
     static V: OnceLock<u32> = OnceLock::new();
     *V.get_or_init(|| {
+        // (`DS_NATIVE_ALONE_LOOK_KIB`: the span in KiB instead, 64 at least, a power of two.)
+        if let Some(kib) = std::env::var("DS_NATIVE_ALONE_LOOK_KIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            return (kib.max(64).next_power_of_two() / 4).trailing_zeros();
+        }
         let mib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
         (mib.max(4).next_power_of_two() * 256).trailing_zeros()
     })
@@ -1840,8 +1853,9 @@ struct TimeRep {
     light_barriers: u64,
     draw_parts: [Duration; 4],
     /// Rendering instances begun, indirect commands, those through the guard pass, looks of the
-    /// write watch and takes, so far.
-    counts: [u64; 5],
+    /// write watch, takes, and the title's reads of GPU results that waited and their microseconds,
+    /// so far.
+    counts: [u64; 7],
 }
 
 /// The flips among `ops`.
@@ -3409,7 +3423,7 @@ impl Front {
                         redo(w, &src, &mut d.rec);
                     }
                     Op::Draw(d) => {
-                        if let ::native::exec::DrawArgs::Indirect { args, .. } = d.plan.args {
+                        if let (::native::exec::DrawArgs::Indirect { args, .. }, true) = (d.plan.args, guard_read()) {
                             let p0 = args >> 12;
                             d.args_after = self.rule.log.get(d.args_log_at..).unwrap_or(&[]).iter().filter(|(f, e, _)| *f <= p0 && p0 < *e).map(|&(_, _, w)| w).collect();
                         }
@@ -4297,7 +4311,7 @@ impl Front {
         if !self.active() {
             return;
         }
-        let t = Instant::now();
+        let t = Tick::now();
         let why = if !images_on() && (!prog.layout.handles.is_empty() || prog.plan.resources.iter().any(|r| !matches!(r.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global))) {
             Some("images, samplers or tables")
         } else if !prog.plan.errors.is_empty() {
@@ -4315,7 +4329,7 @@ impl Front {
         } else {
             None
         };
-        let t_r = Instant::now();
+        let t_r = Tick::now();
         let ranges = w.buffer_ranges(user, code, &mut super::shadow::Guest);
         self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
@@ -4376,7 +4390,7 @@ impl Front {
         // (Under a wait's snapshot: what it reads, copied when the label is set. The rule still
         // hashes those ranges: left to a pending snapshot alone, a snapshot not ready in time
         // left the executor stale data, a menu picture 14/255 off, NATIVE-TRIED.md 2026-11-28.)
-        let t_s = Instant::now();
+        let t_s = Tick::now();
         let (snap, loads) = match self.snap_of.get(&self.queue).copied().filter(|_| !exec_takes()) {
             None if exec_takes() => (None, w.load_sources(user, code, &mut super::shadow::Guest)),
             Some(k) => {
@@ -4399,7 +4413,7 @@ impl Front {
             None => (None, Vec::new()),
         };
         self.stats.ns_snap += t_s.elapsed().as_nanos() as u64;
-        let t_t = Instant::now();
+        let t_t = Tick::now();
         let mut ups = Vec::new();
         // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's ranges and their bytes now, again at
         // the release, and the last wait before it on its queue.)
@@ -4499,19 +4513,19 @@ impl Front {
             }
         }
         self.stats.ns_take += t_t.elapsed().as_nanos() as u64;
-        let t_u = Instant::now();
+        let t_u = Tick::now();
         self.upload(ups);
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
         let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
         let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
         let wranges_note = wranges.clone();
-        let t_o = Instant::now();
+        let t_o = Tick::now();
         let own_loads = self.own_loads(w, user, code);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
-        let t_f = Instant::now();
+        let t_f = Tick::now();
         for (b, n) in wranges {
             self.fast_clears(b, b + n, None, prog.hash);
             self.image_fills(b, n, None, prog.hash);
@@ -4756,7 +4770,7 @@ impl Front {
             self.skipped_draw();
             return;
         }
-        let t = Instant::now();
+        let t = Tick::now();
         // The memory rule and the taint, as for a dispatch, over both stages and the indices.
         let page_span = |base: u64, size: u64| (base >> 12)..=((base + size.min(RANGE_CAP).max(1) - 1) >> 12);
         let mut tainted = false;
@@ -4885,7 +4899,7 @@ impl Front {
         // (Each stage's buffer ranges once, for the snapshot and the rule.)
         let stage_ranges: Vec<Vec<(usize, u64, u64)>> = stages.iter().map(|s| s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest)).collect();
         // (Under a wait's snapshot, as for dispatches.)
-        let t_s = Instant::now();
+        let t_s = Tick::now();
         let (snap, vs_loads, ps_loads) = match self.snap_of.get(&self.queue).copied().filter(|_| !exec_takes()) {
             None if exec_takes() => {
                 let loads = |i: usize| stages[i].w.load_sources(&stages[i].user, stages[i].code, &mut super::shadow::Guest);
@@ -4917,7 +4931,7 @@ impl Front {
         self.stats.ns_snap += t_s.elapsed().as_nanos() as u64;
         // (The draw's read-only inputs, the first time its program draws in the checked frame,
         // for the check's report of them: `Rule::inputs`.)
-        let t_t = Instant::now();
+        let t_t = Tick::now();
         let first_here = self.exact && !self.rule.inputs.contains_key(&draw_prog);
         let mut ins: Vec<(u64, u64)> = Vec::new();
         let mut ins_unreadable = 0u64;
@@ -4952,8 +4966,11 @@ impl Front {
         }
         // (An indirect draw's records page as the rule finds it before taking it: the
         // executor's own, checked in this submission, its hash as the rule last knew it.)
+        // (These notes and the writers' lists below serve the huge records' warning alone, which
+        // reads the records back only with `DS_NATIVE_EXEC_GUARD_READ=1`: made for every indirect
+        // draw they were ~15% of the walk in heavy views, ~6,000 a flip, run -231318.)
         let args_note = match plan.args {
-            ::native::exec::DrawArgs::Indirect { args, .. } if in_span(args, 4) => {
+            ::native::exec::DrawArgs::Indirect { args, .. } if guard_read() && in_span(args, 4) => {
                 let p0 = args >> 12;
                 let now = if readable(p0 << 12, PAGE) { page_hash(p0 << 12) } else { 0 };
                 format!("own {}, checked {}, the rule's hash {}, uploaded at the walk {}", self.rule.own.contains(p0), self.rule.checked.contains(p0), match self.rule.hashes.get(&p0) { Some(&h) if h == now => "as guest memory's", Some(_) => "other than guest memory's", None => "none" }, "?")
@@ -4984,7 +5001,7 @@ impl Front {
             }
         }
         self.stats.ns_take_draws += t_t.elapsed().as_nanos() as u64;
-        let t_u = Instant::now();
+        let t_u = Tick::now();
         self.upload(ups);
         self.stats.ns_upload_draws += t_u.elapsed().as_nanos() as u64;
         if tainted {
@@ -5020,7 +5037,7 @@ impl Front {
         let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
         let ps_own_loads = ps.map_or(Vec::new(), |i| { let s = &stages[i]; self.own_loads(s.w, &s.user, s.code) });
         let args_writers: Vec<u64> = match plan.args {
-            ::native::exec::DrawArgs::Indirect { args, .. } => {
+            ::native::exec::DrawArgs::Indirect { args, .. } if guard_read() => {
                 let p0 = args >> 12;
                 // (Its last 4,096 entries: the whole log, grown over the checks' interval, scanned for
                 // every indirect draw took a large part of ~11 ms a flip unaccounted at the main
@@ -5029,7 +5046,7 @@ impl Front {
             }
             _ => Vec::new(),
         };
-        let args_note = args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}"));
+        let args_note = if args_note.is_empty() { args_note } else { args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}")) };
         let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
@@ -6878,7 +6895,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -6942,7 +6959,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes", fl as u64, per(0), per(1), per(2), per(3), per(4));
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes; the title's reads of GPU results waited {:.1} times for {:.1} ms", fl as u64, per(0), per(1), per(2), per(3), per(4), per(5), per(6) / 1e3);
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
@@ -8687,6 +8704,8 @@ impl Run {
                 }
             }
         }
+        // (A draw whose stages store ends the batch of draws it joins, `Exec::draw_writes`.)
+        let writes = d.vs.0.plan.resources.iter().any(|r| r.written) || d.ps.as_ref().is_some_and(|x| x.0.plan.resources.iter().any(|r| r.written));
         let t_key = Tick::now();
         let mut vrec = d.vs.2;
         self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
@@ -8780,6 +8799,16 @@ impl Run {
         // after it.)
         let probe = stencil_probe_on() && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
         self.ex.stencil_probe = probe;
+        self.ex.draw_writes = writes;
+        if indirect_log_flip() != 0 && self.flips == indirect_log_flip() {
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, index } = p.args {
+                if LINES.fetch_add(1, Ordering::Relaxed) < 400 {
+                    let tg: Vec<String> = p.colors.iter().flatten().map(|s| format!("{:#x}", s.key.base)).chain(p.depth.iter().map(|(s, _)| format!("z{:#x}", s.key.base))).collect();
+                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t)| format!("{i:#x} {t:?}")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), d.vs_own_loads.len(), d.ps_own_loads.len(), d.cond);
+                }
+            }
+        }
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
         self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
         let t_rec = Tick::now();
@@ -8788,6 +8817,7 @@ impl Run {
         self.stats.draw_parts[2] += t_tgt - t_prep;
         self.stats.draw_parts[3] += t_rec - t_tgt;
         self.ex.stencil_probe = false;
+        self.ex.draw_writes = false;
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         r?;

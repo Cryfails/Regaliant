@@ -115,7 +115,34 @@ struct Ctx<'m> {
     code_base: u64,
     mem: &'m mut dyn Memory,
     o: Outcome,
-    memo: Vec<(usize, Option<u64>)>,
+    memo: Memo,
+}
+
+/// A record's pointer chains read so far (`Writer::ptr`): inline, a list on the heap only past
+/// 16 (each of a record's passes allocated one, ~5% of the walk in heavy views, run -231318).
+struct Memo {
+    n: usize,
+    a: [(usize, Option<u64>); 16],
+    more: Vec<(usize, Option<u64>)>,
+}
+
+impl Memo {
+    fn new() -> Memo {
+        Memo { n: 0, a: [(0, None); 16], more: Vec::new() }
+    }
+
+    fn get(&self, key: usize) -> Option<Option<u64>> {
+        self.a[..self.n].iter().chain(self.more.iter()).find(|e| e.0 == key).map(|e| e.1)
+    }
+
+    fn push(&mut self, e: (usize, Option<u64>)) {
+        if self.n < self.a.len() {
+            self.a[self.n] = e;
+            self.n += 1;
+        } else {
+            self.more.push(e);
+        }
+    }
 }
 
 /// A program's record writer: its offsets, made once.
@@ -176,7 +203,7 @@ impl<'a> Writer<'a> {
                 // Each chain is read once a record (the plan's chains are
                 // the same objects wherever they are used).
                 let key = p as *const Ptr as usize;
-                if let Some(&(_, v)) = c.memo.iter().find(|e| e.0 == key) {
+                if let Some(v) = c.memo.get(key) {
                     return v;
                 }
                 let v = (|| {
@@ -254,7 +281,7 @@ impl<'a> Writer<'a> {
     /// (resource, 4-aligned base, bytes), as the record binds them (checks
     /// copy these to run the command on copies of its inputs).
     pub fn buffer_ranges(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(usize, u64, u64)> {
-        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let mut v = Vec::new();
         for (i, r) in self.plan.resources.iter().enumerate() {
             match r.kind {
@@ -284,7 +311,7 @@ impl<'a> Writer<'a> {
     /// offset, guest address, dwords) for each load whose pointer resolves,
     /// as `write` reads them.
     pub fn load_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u32)> {
-        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let mut v = Vec::new();
         for (i, l) in self.plan.loads.iter().enumerate() {
             if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
@@ -304,7 +331,7 @@ impl<'a> Writer<'a> {
     /// are left out. The every-frame executor reads them again when the work runs: the title
     /// writes some after submitting it.
     pub fn image_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u8)> {
-        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let mut v = Vec::new();
         for h in &self.layout.handles {
             let kind = match h.kind {
@@ -338,7 +365,7 @@ impl<'a> Writer<'a> {
         if out.len() < self.dwords() {
             return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
         }
-        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Vec::new() };
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let c = &mut c;
         out[..self.dwords()].fill(0);
         let n = user.len().min(tl::SGPR_DATA_USER as usize);

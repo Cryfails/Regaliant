@@ -35,6 +35,13 @@ pub(super) struct Guard {
     head: u64,
 }
 
+/// A guard pass not yet recorded (`Exec::guard_alloc`): its push constants and groups.
+#[derive(Clone, Copy)]
+pub(crate) struct GuardJob {
+    pc: [u32; PC_DWORDS as usize],
+    groups: u32,
+}
+
 fn global(b: &mut Builder, ptr_ty: Word, sc: StorageClass) -> Word {
     let id = b.id();
     b.module_mut().types_global_values.push(Instruction::new(Op::Variable, Some(ptr_ty), Some(id), vec![Operand::StorageClass(sc)]));
@@ -228,6 +235,18 @@ impl Exec {
     /// `src` (`words` dwords of each read), recorded before the next command:
     /// the copy's buffer and offset, for the indirect command to read.
     pub(crate) fn guard_args(&mut self, src: u64, n: u32, stride: u32, words: u32, limit: u64, counter: u32) -> Result<(vk::Buffer, u64), String> {
+        let (buf, off, job) = self.guard_alloc(src, n, stride, words, limit, counter)?;
+        let cb = self.cb()?;
+        self.record_guards(cb, &[job]);
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ)];
+        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+        Ok((buf, off))
+    }
+
+    /// The scratch for a guard pass over `n` records of `stride` bytes at guest address `src` and
+    /// the pass's job, not yet recorded (`record_guards`): the copy's buffer and offset. May wait
+    /// for all the work so far (the scratch ring wrapping), which records an open batch first.
+    pub(crate) fn guard_alloc(&mut self, src: u64, n: u32, stride: u32, words: u32, limit: u64, counter: u32) -> Result<(vk::Buffer, u64, GuardJob), String> {
         if self.guard.is_none() {
             let g = self.make_guard()?;
             self.guard = Some(g);
@@ -243,7 +262,6 @@ impl Exec {
                 g.head = 0;
             }
         }
-        let cb = self.cb()?;
         let src_a = self.mirror.device_address(src);
         let Some(g) = self.guard.as_mut() else { return Err("no guard".into()) };
         let off = g.head;
@@ -251,18 +269,22 @@ impl Exec {
         let dst_a = g.scratch.address + off;
         let cnt_a = g.counts.address + 4 * counter as u64;
         let pc: [u32; PC_DWORDS as usize] = [src_a as u32, (src_a >> 32) as u32, dst_a as u32, (dst_a >> 32) as u32, n, stride / 4, words, limit as u32, (limit >> 32) as u32, cnt_a as u32, (cnt_a >> 32) as u32];
-        let pcb: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let (pipeline, layout, buf) = (g.pipeline, g.layout, g.scratch.buffer);
-        let d = &self.gpu.device;
-        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ)];
-        unsafe {
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
-            d.cmd_dispatch(cb, n.div_ceil(GUARD_LOCAL), 1, 1);
-            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
-        }
         self.stats.guarded += 1;
-        Ok((buf, off))
+        Ok((g.scratch.buffer, off, GuardJob { pc, groups: n.div_ceil(GUARD_LOCAL) }))
+    }
+
+    /// Records guard passes (`guard_alloc`'s jobs), without the barrier after them (the caller's).
+    pub(crate) fn record_guards(&self, cb: vk::CommandBuffer, jobs: &[GuardJob]) {
+        let Some(g) = self.guard.as_ref() else { return };
+        let d = &self.gpu.device;
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, g.pipeline);
+            for j in jobs {
+                let pcb: Vec<u8> = j.pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+                d.cmd_push_constants(cb, g.layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+                d.cmd_dispatch(cb, j.groups, 1, 1);
+            }
+        }
     }
 
     /// Indirect dispatches and draw records the guard has zeroed so far (its

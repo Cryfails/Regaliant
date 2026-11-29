@@ -325,10 +325,14 @@ pub struct Exec {
     /// The next draw clears its stencil attachment's top-left 64x64 texels
     /// to 0x5A inside its rendering instance (diagnosis, set by the caller).
     pub stencil_probe: bool,
-    /// The rendering instance left open after the last draw: the next draw with the same
-    /// targets records into it (`draw`); anything else recorded ends it first (`cb`). A
-    /// begin and end around every draw was ~9,800 rendering instances a frame at the gate.
-    open_pass: Option<PassKey>,
+    /// The draws kept for one rendering instance (`gfx::Batch`): the next draw with the same
+    /// targets joins it (`draw`); anything else recorded records it first (`end_pass`). A begin
+    /// and end around every draw was ~9,800 rendering instances a frame at the gate, and around
+    /// each indirect draw's guard pass and records' copies ~6,500 a heavy flip.
+    batch: Option<gfx::Batch>,
+    /// The next draw writes memory (its stages store): the batch it joins ends after it, so that no
+    /// later draw's copies or guard pass are recorded before it (set by the caller).
+    pub draw_writes: bool,
     /// The command buffers begun (a recording's serial), and the graphics state the current one
     /// holds (`draw` sets only what changed: ~30 calls a draw were ~6.4 us of it, ~9,800 draws a
     /// frame at the gate).
@@ -378,7 +382,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -747,10 +751,11 @@ impl Exec {
         (self.wb.as_ref().map_or(0, |b| b.ptr as usize), self.wb_released.clone())
     }
 
-    /// Ends the rendering instance left open (`open_pass`).
+    /// Records the open batch of draws (`batch`): its copies and guard passes, its rendering
+    /// instance and its draws.
     fn end_pass(&mut self, cb: vk::CommandBuffer) {
-        if self.open_pass.take().is_some() {
-            unsafe { self.gpu.device.cmd_end_rendering(cb) };
+        if let Some(b) = self.batch.take() {
+            self.record_batch(cb, b);
         }
     }
 
@@ -799,6 +804,11 @@ impl Exec {
         }
         self.marks[self.marked as usize % RING] = (hash, draw);
         self.marked += 1;
+        // (A draw kept in the open batch: its marker recorded after it, `record_batch`.)
+        if let Some(d) = self.batch.as_mut().and_then(|b| b.draws.last_mut()).filter(|_| draw) {
+            d.marker = Some(self.marked);
+            return;
+        }
         unsafe { c.cmd_set_checkpoint(cb, self.marked as usize as *const std::ffi::c_void) };
     }
 

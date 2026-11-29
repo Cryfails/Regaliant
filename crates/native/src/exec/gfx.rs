@@ -121,6 +121,51 @@ fn blend_op(f: u32) -> vk::BlendOp {
     }
 }
 
+/// `DS_NATIVE_EXEC_BATCH=0`: every draw recorded at once in a rendering instance of its own
+/// (`Exec::draw_alone`), its records' copies and guard pass before it, as before 2026-11-30.
+fn batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_BATCH").ok().as_deref() != Some("0"))
+}
+
+/// A draw's call as recorded: offsets in the mirror (and the guard's scratch for indirect records).
+#[derive(Clone, Copy)]
+enum Call {
+    Direct { count: u32, instances: u32, first_vertex: u32, first_instance: u32 },
+    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32 },
+    Indirect { buf: vk::Buffer, off: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType)> },
+}
+
+/// A draw kept in a batch until it is recorded (`Exec::record_draw`).
+pub(super) struct BatchDraw {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+    push: [u8; 8],
+    state: DynState,
+    ds_clear: Option<(vk::ImageAspectFlags, f32, u32)>,
+    clear_only: bool,
+    call: Call,
+    /// Its checkpoint's marker (`Exec::checkpoint`), set after it is kept.
+    pub(super) marker: Option<u64>,
+}
+
+/// Draws with the same targets kept for one rendering instance (`Exec::batch`): the copies of
+/// their records' loads from the mirror and their indirect records' guard passes are recorded
+/// before it with one barrier, instead of a rendering instance, a copy or a guard pass and a
+/// barrier each. A draw joins only with no barrier due and none of the batch's draws writing
+/// memory: the mirror the copies and guard passes read is then as each draw would have read it.
+pub(super) struct Batch {
+    key: super::PassKey,
+    colors: [Option<vk::ImageView>; 8],
+    depth: Option<(vk::ImageView, bool)>,
+    extent: (u32, u32),
+    copies: Vec<vk::BufferCopy>,
+    guards: Vec<super::guard::GuardJob>,
+    pub(super) draws: Vec<BatchDraw>,
+    writes: bool,
+}
+
 impl Exec {
     /// The graphics pipeline of a vertex and pixel stage with `d` baked.
     pub fn gfx_pipe(&self, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
@@ -343,7 +388,10 @@ impl Exec {
     }
 
     /// Records a draw: both stages' records into the ring (placed), the
-    /// attachments' rendering around it, its dynamic state.
+    /// attachments' rendering around it, its dynamic state. Draws with the same targets join one
+    /// batch (`Batch`), recorded when anything else is (`Exec::end_pass`); a conditional draw (the
+    /// CP's COND_EXEC) and the stencil probe's are recorded at once in a rendering instance of their
+    /// own, as before 2026-11-30 (`DS_NATIVE_EXEC_BATCH=0`: every draw so).
     pub fn draw(&mut self, p: &GfxPipe, vs_rec: &[u32], ps_rec: Option<&[u32]>, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
         let at_v = self.ring_alloc(4 * vs_rec.len() as u64)?;
         unsafe { std::ptr::copy_nonoverlapping(vs_rec.as_ptr() as *const u8, self.ring.ptr.add(at_v as usize), 4 * vs_rec.len()) };
@@ -371,37 +419,95 @@ impl Exec {
                 self.mirror.claim(&self.gpu, a & !3, 4)?;
             }
         }
-        // (An indirect draw's records through the guard pass, outside the rendering
-        // instance: a record past 2^28 vertices (count times instances) is not the
-        // console's draw, and such a shadow draw lost 4-2's device.)
+        let ncol = t.colors.iter().rposition(|c| c.is_some()).map(|i| i + 1).unwrap_or(0);
+        let has_stencil = t.depth.is_some_and(|(_, st)| st);
+        let mut key = super::PassKey { colors: [vk::ImageView::null(); 8], n: ncol, depth: t.depth.map_or(vk::ImageView::null(), |(v, _)| v), stencil: has_stencil, extent: t.extent };
+        for (k, c) in t.colors.iter().enumerate().take(8) {
+            key.colors[k] = c.unwrap_or(vk::ImageView::null());
+        }
+        let mut push = [0u8; 8];
+        push[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
+        push[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
+        let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
+        if self.when.is_some() || self.stencil_probe || !batch_on() {
+            return self.draw_alone(p, ps_rec.is_some(), at_v, at_p, key, push, clear_only, t, s, args);
+        }
+        // (An indirect draw's records through the guard pass, recorded before the batch's rendering
+        // instance: a record past 2^28 vertices (count times instances) is not the console's draw,
+        // and such a shadow draw lost 4-2's device. Allocated first: a wrap of its ring records the
+        // open batch and waits for all the work.)
+        let (call, guard) = match args {
+            DrawArgs::Direct { count, instances, first_vertex, first_instance } => (Call::Direct { count, instances, first_vertex, first_instance }, None),
+            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => (Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance }, None),
+            DrawArgs::Indirect { args: a, max, stride, count, index } => {
+                let m = self.mirror.base;
+                let (rb, ro, job) = if max > 0 {
+                    let (b, o, j) = self.guard_alloc(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?;
+                    (b, o, Some(j))
+                } else {
+                    (self.mirror.buffer, a - m, None)
+                };
+                (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }, job)
+            }
+        };
+        // (Its records' loads copied from the mirror before the batch's rendering instance.)
+        let mut copies: Vec<vk::BufferCopy> = Vec::new();
+        for (k, at) in [(0usize, at_v), (1, at_p)] {
+            if k == 1 && ps_rec.is_none() {
+                continue;
+            }
+            for &(d, a, n) in &self.rec_loads[k] {
+                if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
+                    copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
+                }
+            }
+        }
+        self.rec_loads = [Vec::new(), Vec::new()];
+        // (Other targets, a barrier due, no command buffer, or a batch a draw that writes memory
+        // ended: the batch so far recorded, the barrier after it, and a new batch.)
+        if self.cb.is_none() || self.dirty || self.batch.as_ref().is_none_or(|b| b.key != key || b.writes) {
+            self.cb_in(false)?;
+            let mut colors = [None; 8];
+            colors[..ncol].copy_from_slice(&t.colors[..ncol]);
+            self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: Vec::new(), guards: Vec::new(), draws: Vec::new(), writes: false });
+        }
+        self.stats.ring_loads += copies.iter().map(|r| r.size / 4).sum::<u64>();
+        let b = self.batch.as_mut().unwrap();
+        b.copies.extend(copies);
+        b.guards.extend(guard);
+        b.draws.push(BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None });
+        b.writes |= self.draw_writes;
+        if matches!(args, DrawArgs::Indirect { .. }) {
+            self.stats.indirect += 1;
+        }
+        if self.serial {
+            self.need_full();
+        }
+        self.stats.draws += 1;
+        Ok(())
+    }
+
+    /// A draw recorded at once in a rendering instance of its own (`draw`): conditional ones, the
+    /// stencil probe's, and every draw with `DS_NATIVE_EXEC_BATCH=0`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_alone(&mut self, p: &GfxPipe, has_ps: bool, at_v: u64, at_p: u64, key: super::PassKey, push: [u8; 8], clear_only: bool, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
+        // (Its records through the guard pass outside the rendering instance, as `draw`'s.)
         let guarded = match args {
             DrawArgs::Indirect { args: a, max, stride, index, .. } if max > 0 => Some(self.guard_args(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?),
             _ => None,
         };
-        // (The open rendering instance continued unless the records' loads are copied first or
-        // the draw is conditional: copies go outside it, and conditional rendering is begun
-        // outside it and ended after it.)
-        let copies = !self.rec_loads[0].is_empty() || (ps_rec.is_some() && !self.rec_loads[1].is_empty());
-        let cb = self.cb_in(!copies && self.when.is_none())?;
-        let copied = self.copy_rec_loads(cb, 0, at_v) | (ps_rec.is_some() && self.copy_rec_loads(cb, 1, at_p));
+        let cb = self.cb_in(false)?;
+        let copied = self.copy_rec_loads(cb, 0, at_v) | (has_ps && self.copy_rec_loads(cb, 1, at_p));
         self.rec_loads[1].clear();
         if copied {
             self.full_barrier(cb);
         }
         // (Begun outside the rendering instance, ended after it.)
         let begun = self.begin_when(cb)?;
-        let d = &self.gpu.device;
-        let colors: Vec<vk::RenderingAttachmentInfo> = t
-            .colors
-            .iter()
-            .take(t.colors.iter().rposition(|c| c.is_some()).map(|i| i + 1).unwrap_or(0))
-            .map(|c| match c {
-                Some(v) => vk::RenderingAttachmentInfo::default().image_view(*v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE),
-                None => vk::RenderingAttachmentInfo::default(),
-            })
-            .collect();
-        let depth = t.depth.map(|(v, _)| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
-        let stencil = t.depth.filter(|(_, st)| *st).map(|(v, _)| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
+        let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+        let colors: Vec<vk::RenderingAttachmentInfo> = t.colors.iter().take(key.n).map(|c| c.map_or(vk::RenderingAttachmentInfo::default(), att)).collect();
+        let depth = t.depth.map(|(v, _)| att(v));
+        let stencil = t.depth.filter(|(_, st)| *st).map(|(v, _)| att(v));
         let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: t.extent.0, height: t.extent.1 } }).layer_count(1).color_attachments(&colors);
         if let Some(dd) = depth.as_ref() {
             ri = ri.depth_attachment(dd);
@@ -409,39 +515,85 @@ impl Exec {
         if let Some(ss) = stencil.as_ref() {
             ri = ri.stencil_attachment(ss);
         }
-        let mut push_bytes = [0u8; 8];
-        push_bytes[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
-        push_bytes[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
-        let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
-        let mut key = super::PassKey { colors: [vk::ImageView::null(); 8], n: colors.len(), depth: t.depth.map_or(vk::ImageView::null(), |(v, _)| v), stencil: stencil.is_some(), extent: t.extent };
-        for (k, c) in t.colors.iter().enumerate().take(8) {
-            key.colors[k] = c.unwrap_or(vk::ImageView::null());
-        }
-        let reuse = !begun && self.open_pass == Some(key);
-        if !reuse {
-            self.end_pass(cb);
-        }
-        let d = &self.gpu.device;
-        unsafe {
-            if !reuse {
-                d.cmd_begin_rendering(cb, &ri);
-                self.stats.passes += 1;
+        let call = match args {
+            DrawArgs::Direct { count, instances, first_vertex, first_instance } => Call::Direct { count, instances, first_vertex, first_instance },
+            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance },
+            DrawArgs::Indirect { args: a, max, stride, count, index } => {
+                let m = self.mirror.base;
+                let (rb, ro) = guarded.unwrap_or((self.mirror.buffer, a - m));
+                Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }
             }
+        };
+        let probe = self.stencil_probe && stencil.is_some();
+        unsafe { self.gpu.device.cmd_begin_rendering(cb, &ri) };
+        self.stats.passes += 1;
+        let dr = BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None };
+        self.record_draw(cb, &dr, probe);
+        unsafe { self.gpu.device.cmd_end_rendering(cb) };
+        self.end_when(cb, begun);
+        if matches!(args, DrawArgs::Indirect { .. }) {
+            self.stats.indirect += 1;
+        }
+        if self.serial {
+            self.need_full();
+        }
+        self.stats.draws += 1;
+        Ok(())
+    }
+
+    /// Records a batch (`Exec::end_pass`): its records' copies and guard passes, one barrier, its
+    /// rendering instance and draws.
+    pub(super) fn record_batch(&mut self, cb: vk::CommandBuffer, b: Batch) {
+        if !b.copies.is_empty() {
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &b.copies) };
+        }
+        if !b.guards.is_empty() {
+            self.record_guards(cb, &b.guards);
+        }
+        if !b.copies.is_empty() || !b.guards.is_empty() {
+            self.full_barrier(cb);
+            self.stats.full_barriers += 1;
+        }
+        let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+        let colors: Vec<vk::RenderingAttachmentInfo> = b.colors[..b.key.n].iter().map(|c| c.map_or(vk::RenderingAttachmentInfo::default(), att)).collect();
+        let depth = b.depth.map(|(v, _)| att(v));
+        let stencil = b.depth.filter(|(_, st)| *st).map(|(v, _)| att(v));
+        let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: b.extent.0, height: b.extent.1 } }).layer_count(1).color_attachments(&colors);
+        if let Some(dd) = depth.as_ref() {
+            ri = ri.depth_attachment(dd);
+        }
+        if let Some(ss) = stencil.as_ref() {
+            ri = ri.stencil_attachment(ss);
+        }
+        unsafe { self.gpu.device.cmd_begin_rendering(cb, &ri) };
+        self.stats.passes += 1;
+        for dr in &b.draws {
+            self.record_draw(cb, dr, false);
+        }
+        unsafe { self.gpu.device.cmd_end_rendering(cb) };
+    }
+
+    /// One draw's commands inside its rendering instance: what changed of its state since the
+    /// command buffer's last draw (`GfxCache`), its records' offsets, its clear, the draw.
+    fn record_draw(&mut self, cb: vk::CommandBuffer, dr: &BatchDraw, probe: bool) {
+        let d = &self.gpu.device;
+        let s = &dr.state;
+        unsafe {
             // (Only what changed since this command buffer's last draw, `GfxCache`.)
             let c = &mut self.gfx_state;
             if c.serial != self.cb_serial {
                 *c = super::GfxCache { serial: self.cb_serial, ..Default::default() };
             }
-            if c.pipeline != p.pipeline {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
-                c.pipeline = p.pipeline;
+            if c.pipeline != dr.pipeline {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, dr.pipeline);
+                c.pipeline = dr.pipeline;
             }
-            let sets = (p.layout, p.set, self.gpu.heap_set);
+            let sets = (dr.layout, dr.set, self.gpu.heap_set);
             if c.sets != Some(sets) {
-                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &[p.set, self.gpu.heap_set], &[]);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, dr.layout, 0, &[dr.set, self.gpu.heap_set], &[]);
                 c.sets = Some(sets);
             }
-            d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push_bytes);
+            d.cmd_push_constants(cb, dr.layout, vk::ShaderStageFlags::ALL, 0, &dr.push);
             let vp = s.viewport;
             let vpk = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
             if c.viewport != Some(vpk) {
@@ -454,11 +606,11 @@ impl Exec {
                 c.scissor = Some(sc);
             }
             // (As main does it: the attachment cleared over the scissor.)
-            if let Some((aspect, depth, stencil)) = t.ds_clear {
+            if let Some((aspect, depth, stencil)) = dr.ds_clear {
                 let ca = vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } } };
                 d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: s.scissor, base_array_layer: 0, layer_count: 1 }]);
             }
-            if self.stencil_probe && stencil.is_some() {
+            if probe {
                 let ca = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0x5A } } };
                 d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } }, base_array_layer: 0, layer_count: 1 }]);
             }
@@ -511,43 +663,32 @@ impl Exec {
                 d.cmd_set_blend_constants(cb, &s.blend_constants);
                 c.blend = Some(blend);
             }
-            match args {
-                _ if clear_only => {}
-                DrawArgs::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
-                DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
-                    d.cmd_bind_index_buffer(cb, self.mirror.buffer, index - self.mirror.base, ty);
+            let m = self.mirror.buffer;
+            match dr.call {
+                _ if dr.clear_only => {}
+                Call::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
+                Call::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
+                    d.cmd_bind_index_buffer(cb, m, index, ty);
                     d.cmd_draw_indexed(cb, count, instances.max(1), 0, base_vertex, first_instance);
                 }
-                DrawArgs::Indirect { args: a, max, stride, count, index } => {
-                    let m = self.mirror.buffer;
-                    let (rb, ro) = guarded.unwrap_or((m, a - self.mirror.base));
+                Call::Indirect { buf, off, max, stride, count, index } => {
                     if let Some((i, ty)) = index {
-                        d.cmd_bind_index_buffer(cb, m, i - self.mirror.base, ty);
+                        d.cmd_bind_index_buffer(cb, m, i, ty);
                         match count {
-                            Some(c) => d.cmd_draw_indexed_indirect_count(cb, rb, ro, m, c - self.mirror.base, max, stride),
-                            None => d.cmd_draw_indexed_indirect(cb, rb, ro, max, stride),
+                            Some(c) => d.cmd_draw_indexed_indirect_count(cb, buf, off, m, c, max, stride),
+                            None => d.cmd_draw_indexed_indirect(cb, buf, off, max, stride),
                         }
                     } else {
                         match count {
-                            Some(c) => d.cmd_draw_indirect_count(cb, rb, ro, m, c - self.mirror.base, max, stride),
-                            None => d.cmd_draw_indirect(cb, rb, ro, max, stride),
+                            Some(c) => d.cmd_draw_indirect_count(cb, buf, off, m, c, max, stride),
+                            None => d.cmd_draw_indirect(cb, buf, off, max, stride),
                         }
                     }
-                    self.stats.indirect += 1;
                 }
             }
-            if begun {
-                d.cmd_end_rendering(cb);
+            if let (Some(mk), Some(ck)) = (dr.marker, self.gpu.ckpt.as_ref()) {
+                ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void);
             }
         }
-        if !begun {
-            self.open_pass = Some(key);
-        }
-        self.end_when(cb, begun);
-        if self.serial {
-            self.need_full();
-        }
-        self.stats.draws += 1;
-        Ok(())
     }
 }

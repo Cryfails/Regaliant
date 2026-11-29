@@ -251,6 +251,14 @@ pub struct Run {
     steal_cv: Condvar,
 }
 
+impl Run {
+    /// ns since the run was planned (`tune main_share`'s counters: the main command processor's
+    /// own part, from the plan to its first collect).
+    pub fn age_ns(&self) -> u64 {
+        self.born.elapsed().as_nanos() as u64
+    }
+}
+
 /// A gated run's chunk dropped at its turn (`Run::gated`): posted stopped at its start, the
 /// main command processor records it and cancels the rest of its run (later parts may have left
 /// pages to its claims).
@@ -1694,6 +1702,10 @@ pub fn reset_stats() {
         c.store(0, Ordering::Relaxed);
     }
     STOP_WHY.lock().clear();
+    for c in &super::cp::MAIN_SHARE {
+        c.store(0, Ordering::Relaxed);
+    }
+    super::cp::MAIN_SHARE[10].store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     for c in &PAST {
         c.store(0, Ordering::Relaxed);
     }
@@ -1854,7 +1866,32 @@ pub fn status() -> String {
             )
         }
     };
-    past + &turns + &steals + &format!(
+    let share = {
+        let v = |i: usize| super::cp::MAIN_SHARE[i].load(Ordering::Relaxed);
+        if v(0) == 0 {
+            String::new()
+        } else {
+            let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(v(10)).max(1) as f64;
+            let runs = v(0) as f64;
+            format!(
+                "    the graphics CP's own part of its runs (`tune main_share` {}): {} runs, {:.1} own commands a run as planned ({:.1} by `par_weight` alone; {} runs capped, {} commands handed to the workers), {:.0} us a run from its plan to the own part's end ({:.2} ms a flip over {} parts); workers' cost table: {} runs with none measured (misses: a run not seen before), {} some, {} all; {} unknown commands filled at the high estimate\n",
+                super::tune::main_share(),
+                v(0),
+                v(2) as f64 / runs,
+                v(1) as f64 / runs,
+                v(3),
+                v(1).saturating_sub(v(2)),
+                v(8) as f64 / 1e3 / v(9).max(1) as f64,
+                v(8) as f64 / 1e6 / flips,
+                v(9),
+                v(4),
+                v(5),
+                v(6),
+                v(7)
+            )
+        }
+    };
+    past + &turns + &steals + &share + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),

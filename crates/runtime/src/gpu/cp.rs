@@ -9177,7 +9177,7 @@ impl Cp {
         }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         if let Some(e) = self.exec.as_mut() {
-            e.ov_begin();
+            e.ov_begin(req.unwrap_or(0));
         }
         true
     }
@@ -9238,8 +9238,15 @@ impl Cp {
             self.drop_ahead();
             return Some(w.at);
         }
+        // (Nothing recorded, stopped at its own dispatch, its writer still running: that dispatch
+        // runs again unheld and waits, `Exec::ov_hold_off`; else it would trigger the same empty
+        // stretch again, a spin until the writer completed.)
+        let empty = commands == 0 && at == w.at && !e.ov_writers_done();
         e.past_commit();
         e.ov_end(false);
+        if empty {
+            e.ov_hold_off();
+        }
         if why == "label" {
             self.submit_gpu("label");
         }

@@ -31,6 +31,8 @@ use crate::gpu::ranges::Ranges;
 pub(in crate::gpu) const OV_MAX_CMDS: u64 = 256;
 /// Mode 3: CPU reads one stretch hashes at most for its check.
 const OV_CHECK_MAX: usize = 4096;
+/// Mode 3: the largest CPU read hashed (larger ones are left to the journal).
+const OV_CHECK_BYTES: u64 = 16 << 20;
 /// The first back-off after a drop (triggers that wait as before), and its cap.
 const OV_BACKOFF_MIN: u32 = 8;
 const OV_BACKOFF_MAX: u32 = 256;
@@ -303,11 +305,14 @@ impl Exec {
     }
 
     /// A stretch begins (`Cp::ov_started`): held as past a label wait (`past_begin_growing`:
-    /// its batches closed and kept, its CPU reads noted, slots added as they fill).
-    pub(in crate::gpu) fn ov_begin(&mut self) {
+    /// its batches closed and kept, its CPU reads noted, slots added as they fill). `writer`: the
+    /// batch its trigger met (`ov_request`): the stretch is not due before it completed (with 0
+    /// here it settled at once, before the dispatch ran again, and the dispatch triggered again:
+    /// a spin until the writer completed).
+    pub(in crate::gpu) fn ov_begin(&mut self, writer: u64) {
         self.past_begin_growing();
         self.ov.held = true;
-        self.ov.writer = 0;
+        self.ov.writer = writer;
         self.ov.checked = 0;
         self.ov.check.clear();
         note_begin();
@@ -332,8 +337,12 @@ impl Exec {
         while self.ov.checked < self.held_reads.len() && self.ov.check.len() < OV_CHECK_MAX {
             let (a, n) = self.held_reads[self.ov.checked];
             self.ov.checked += 1;
-            let spec = self.sw_spec.iter().any(|e| e.1 < a + n && a < e.1 + e.2);
-            if n == 0 || spec || !crate::gpu::cp::guest_readable(a, n) {
+            // (Unbounded binding reads are noted with n = u64::MAX: guarded before any `a + n`.)
+            if n == 0 || n > OV_CHECK_BYTES || !crate::gpu::cp::guest_readable(a, n) {
+                continue;
+            }
+            let spec = self.sw_spec.iter().any(|e| e.1 < a.saturating_add(n) && a < e.1.saturating_add(e.2));
+            if spec {
                 continue;
             }
             self.ov.check.push((a, n, f7_hash(a, n)));
@@ -404,6 +413,14 @@ impl Exec {
         } else {
             self.ov.backoff = 0;
         }
+    }
+
+    /// The stretch committed with nothing recorded (it stopped at its own dispatch, e.g. a held
+    /// executor refuses storage images) while its writer still runs: the next trigger (that same
+    /// dispatch, run again unheld) waits as before instead of beginning the same empty stretch
+    /// again (a spin until the writer completed).
+    pub(in crate::gpu) fn ov_hold_off(&mut self) {
+        self.ov.skip = self.ov.skip.max(1);
     }
 }
 

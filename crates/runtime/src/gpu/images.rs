@@ -3462,6 +3462,11 @@ pub fn stream_chunk_done(a: u64, n: u64) {
         STREAM_STATS[3].fetch_add(n, Relaxed);
         super::track::cpu_range(a, n, None);
     }
+    // (The upload census by chunk age only with `DS_TEX_STREAM`: the hook is installed for
+    // `tex_chunk_mark` by default now, and the census scans STREAMED on every refresh.)
+    if !stream_census_on() {
+        return;
+    }
     let mut g = STREAMED.lock();
     if g.len() >= STREAM_KEEP {
         g.pop_front();
@@ -3469,10 +3474,16 @@ pub fn stream_chunk_done(a: u64, n: u64) {
     g.push_back((a, a + n, std::time::Instant::now()));
 }
 
+/// `DS_TEX_STREAM` is set: the streamed chunks are kept for the upload census.
+fn stream_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DS_TEX_STREAM").is_some())
+}
+
 /// The census of an upload of guest [a, a+n) taking `ns` (`run_refresh`).
 fn stream_census(first: bool, a: u64, n: u64, ns: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    if STREAM_STATS[0].load(Relaxed) == 0 {
+    if STREAM_STATS[0].load(Relaxed) == 0 || !stream_census_on() {
         return;
     }
     let age = {

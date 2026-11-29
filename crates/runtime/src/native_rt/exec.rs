@@ -1202,7 +1202,7 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
         if n == 0 {
             continue;
         }
-        if n <= wb_range_max() {
+        if n <= WB_RANGE_MAX {
             out.push((a, n));
         } else if cn != 0 && a < ca + cn && ca < a + n {
             let (lo, hi) = (a.max(ca), (a + n).min(ca + cn));
@@ -1273,13 +1273,6 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
 /// flags and small structures the CPU reads; main's front end 2 writes every GPU-written dword
 /// back, NATIVE-DESIGN.md 7j step 5).
 const WB_RANGE_MAX: u64 = 64 << 10;
-
-/// `DS_NATIVE_ALONE_WB_MAX=<bytes>` (diagnosis): the largest range written back, `WB_RANGE_MAX`
-/// else (the ring takes ranges up to 4 MiB).
-fn wb_range_max() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_WB_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(WB_RANGE_MAX))
-}
 
 /// Alone mode: a command processor effect for guest memory and the title (`Op::Guest`).
 pub(super) struct GuestOp {

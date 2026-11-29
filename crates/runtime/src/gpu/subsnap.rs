@@ -4,7 +4,10 @@
 //! command processor takes the submission 4-26 ms later.
 //!
 //! Mode 1 is the census: at `submit()` a sampled hash (16 cache lines) of each hot page; at the
-//! draw the same sample again. Needs `tune rec_up` 1 or more (the staging path is the hook).
+//! draw the same sample again. Mode 2 copies the hot pages at `submit()` (an eager pre-image) and
+//! `Exec::rec_up_run` stages from that copy. Mode 3 stages from memory as `rec_up` does and
+//! compares the copy with memory at the draw. Needs `tune rec_up` 1 or more (the staging path is
+//! the hook); mode 2 needs `rec_up` 2.
 
 use super::resident::PAGE;
 use parking_lot::Mutex;
@@ -29,10 +32,12 @@ pub struct Img {
     pages: Vec<u64>,
     /// Their sampled hashes at the submission (mode 1).
     hashes: Vec<u64>,
+    /// Their bytes at the submission, page after page (modes 2 and 3).
+    data: Vec<u8>,
 }
 
 /// Counters (indices below).
-static SS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static SS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const S_SUBS: usize = 0;
 const S_HOT: usize = 1;
 const S_FLIPS: usize = 2;
@@ -45,6 +50,14 @@ const S_MISS: usize = 8;
 const S_MS: usize = 9;
 const S_MS_N: usize = 10;
 const S_HOT_MAX: usize = 11;
+const S_SERVED: usize = 12;
+const S_UNSERVED: usize = 13;
+const S_CMP_PAGES: usize = 14;
+const S_CMP_WORDS: usize = 15;
+const S_BYTES: usize = 16;
+/// Lines logged by the check.
+const CHECK_LOG_MAX: u64 = 32;
+static CHECK_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 /// The last flip a submission was counted in.
 static LAST_FLIP: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -98,20 +111,28 @@ pub fn at_submit() -> Option<Arc<Img>> {
 fn take(mode: u8) -> Arc<Img> {
     let t0 = Instant::now();
     let hot = HOT.lock().clone();
-    let mut img = Img { mode, at: t0, pages: Vec::new(), hashes: Vec::new() };
+    let mut img = Img { mode, at: t0, pages: Vec::new(), hashes: Vec::new(), data: Vec::new() };
     if let Some(h) = hot {
         for &pg in h.iter() {
             if !super::cp::guest_readable(pg, PAGE) {
                 continue;
             }
             img.pages.push(pg);
-            img.hashes.push(sample(pg));
+            if mode == 1 {
+                img.hashes.push(sample(pg));
+            } else {
+                if img.data.capacity() == 0 {
+                    img.data.reserve_exact(h.len() * PAGE as usize);
+                }
+                img.data.extend_from_slice(unsafe { std::slice::from_raw_parts(pg as *const u8, PAGE as usize) });
+            }
         }
     }
     let n = img.pages.len() as u64;
     SS[S_SUBS].fetch_add(1, Ordering::Relaxed);
     SS[S_HOT].fetch_add(n, Ordering::Relaxed);
     SS[S_HOT_MAX].fetch_max(n, Ordering::Relaxed);
+    SS[S_BYTES].fetch_add(img.data.len() as u64, Ordering::Relaxed);
     let flip = super::FRAMES.load(Ordering::Relaxed);
     if LAST_FLIP.swap(flip, Ordering::Relaxed) != flip {
         SS[S_FLIPS].fetch_add(1, Ordering::Relaxed);
@@ -207,7 +228,9 @@ pub fn run(prog: u64, cx: u64, ce: u64, hot_ok: bool) {
                 Err(_) => {
                     SS[S_MISS].fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(i) => census(img, i, pg, prog, released, cur.index),
+                Ok(i) if img.mode == 1 => census(img, i, pg, prog, released, cur.index),
+                Ok(_) if img.mode == 2 => {}
+                Ok(i) => compare(img, i, pg, cx.max(pg), ce.min(pg + PAGE), prog, released, cur.index),
             }
             pg += PAGE;
         }
@@ -241,6 +264,75 @@ fn census(img: &Img, i: usize, pg: u64, prog: u64, released: bool, index: u64) {
     }
 }
 
+/// Mode 2 and 3 at a draw: the page's bytes in [lo, hi) in the image against memory now; counted
+/// by program like the census, the differing words too.
+#[allow(clippy::too_many_arguments)]
+fn compare(img: &Img, i: usize, pg: u64, lo: u64, hi: u64, prog: u64, released: bool, index: u64) {
+    let base = i * PAGE as usize;
+    let mut diff = 0u64;
+    let mut first = None;
+    let mut a = lo & !3;
+    while a < hi {
+        let old = u32::from_le_bytes(img.data[base + (a - pg) as usize..][..4].try_into().unwrap());
+        let now = unsafe { std::ptr::read_volatile(a as *const u32) };
+        if old != now {
+            diff += 1;
+            first.get_or_insert((a, old, now));
+        }
+        a += 4;
+    }
+    SS[S_CMP_PAGES].fetch_add(1, Ordering::Relaxed);
+    SS[S_CMP_WORDS].fetch_add(diff, Ordering::Relaxed);
+    let ms = img.at.elapsed().as_millis() as u64;
+    SS[S_MS].fetch_add(ms, Ordering::Relaxed);
+    SS[S_MS_N].fetch_add(1, Ordering::Relaxed);
+    SS[if released { S_CHK_REL } else { S_CHK }].fetch_add(1, Ordering::Relaxed);
+    {
+        let mut g = PROGS.lock();
+        let e = g.get_or_insert_with(HashMap::new).entry(prog).or_insert([0; 4]);
+        e[if released { 2 } else { 0 }] += 1;
+        if diff != 0 {
+            e[if released { 3 } else { 1 }] += 1;
+        }
+    }
+    if let Some((a, old, now)) = first {
+        SS[if released { S_CHG_REL } else { S_CHG }].fetch_add(1, Ordering::Relaxed);
+        if CHECK_LOGGED.fetch_add(1, Ordering::Relaxed) < CHECK_LOG_MAX {
+            crate::info!(
+                "gpu: sub_snap check: program {prog:#018x} page {pg:#x} submission {index} (flip {}): {diff} words differ, {ms} ms after the submission, first {a:#x}: {old:#x} -> {now:#x}, {} a released wait",
+                super::FRAMES.load(Ordering::Relaxed),
+                if released { "after" } else { "before" }
+            );
+        }
+    }
+}
+
+/// Mode 2: where the submission's copy of page `pg` is (None: not in it, not mode 2, or a wait the
+/// CPU released has passed in this submission: current memory is read as before). Counted.
+pub fn page_src(pg: u64) -> Option<*const u8> {
+    if RELEASED.with(|r| r.get()) {
+        SS[S_UNSERVED].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    CUR.with(|c| {
+        let c = c.borrow();
+        let img = &*c.as_ref()?.img;
+        if img.mode != 2 {
+            return None;
+        }
+        match img.pages.binary_search(&pg) {
+            Ok(i) => {
+                SS[S_SERVED].fetch_add(1, Ordering::Relaxed);
+                Some(unsafe { img.data.as_ptr().add(i * PAGE as usize) })
+            }
+            Err(_) => {
+                SS[S_UNSERVED].fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    })
+}
+
 /// Status line of `tune sub_snap` (empty when off and nothing counted).
 pub fn line() -> String {
     let mode = super::tune::sub_snap();
@@ -250,7 +342,7 @@ pub fn line() -> String {
     }
     let per = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 / b as f64 };
     let mut out = format!(
-        "    `sub_snap` (mode {mode}): {} graphics submissions in {} flips ({:.2} a flip), hot set {:.0} pages a submission (largest {}), {:.0} us at submit; vertex data written after submission, before the draw: {} of {} pages before a released wait, {} of {} after one; {} staged pages not in the hot set; {:.1} ms from submission to draw; SGPR data: not counted\n",
+        "    `sub_snap` (mode {mode}): {} graphics submissions in {} flips ({:.2} a flip), hot set {:.0} pages a submission (largest {}), {:.0} us at submit; vertex data written after submission, before the draw: {} of {} pages before a released wait, {} of {} after one; {} staged pages not in the hot set; {:.1} ms from submission to draw; mode 2: {} pages from the submission's copy, {} from memory ({} MB copied); mode 3: {} pages compared, {} differing words; SGPR data: not counted\n",
         v[S_SUBS],
         v[S_FLIPS],
         per(v[S_SUBS], v[S_FLIPS]),
@@ -263,6 +355,11 @@ pub fn line() -> String {
         v[S_CHK_REL],
         v[S_MISS],
         per(v[S_MS], v[S_MS_N]),
+        v[S_SERVED],
+        v[S_UNSERVED],
+        v[S_BYTES] >> 20,
+        v[S_CMP_PAGES],
+        v[S_CMP_WORDS],
     );
     if let Some(m) = PROGS.lock().as_ref() {
         let mut p: Vec<_> = m.iter().collect();

@@ -1580,10 +1580,10 @@ pub fn rec_up_line() -> String {
 /// invalidated since is counted, and a staged one's word left unvalidated (`fe2::uploaded`: its
 /// generation, which only grows, no longer matches), so a CPU write the draw-time copy missed and a
 /// take found meanwhile is not lost. Those entries are dropped.
-fn rec_up_poison(staged: &mut Vec<(usize, u64, u32, bool)>, slot: usize, up: &[(u64, u64)], gens: &mut [u32]) {
+fn rec_up_poison(staged: &mut Vec<(usize, u64, u32, bool, bool)>, slot: usize, up: &[(u64, u64)], gens: &mut [u32]) {
     use super::resident::PAGE;
     let mut raced: Vec<u64> = Vec::new();
-    staged.retain(|&(s, p, g, st)| {
+    staged.retain(|&(s, p, g, st, img)| {
         if s != slot {
             return true;
         }
@@ -1592,6 +1592,10 @@ fn rec_up_poison(staged: &mut Vec<(usize, u64, u32, bool)>, slot: usize, up: &[(
             if st {
                 raced.push(p / (64 * PAGE));
             }
+        } else if img {
+            // (`tune sub_snap` 2: staged from the submission's copy, older than the epoch at queueing:
+            // left unvalidated, so later views upload the page again.)
+            raced.push(p / (64 * PAGE));
         }
         false
     });
@@ -14146,7 +14150,7 @@ pub struct Exec {
     rec_up_prog: u64,
     /// `tune rec_up` 1 and 2: (slot, page, its word generation at the draw, staged) of the pages
     /// counted or staged for the batches not yet queued (`rec_up_poison`).
-    rec_up_gens: Vec<(usize, u64, u32, bool)>,
+    rec_up_gens: Vec<(usize, u64, u32, bool, bool)>,
     /// The oldest epoch front end 2's checks needed since the stretch past
     /// a label wait began (u32::MAX: none; `past_checks_want`).
     past_want_min: u32,
@@ -18739,7 +18743,7 @@ impl Exec {
             // (Census: the pages' word generations at the draw, compared at queueing.)
             let mut pg = cx & !(PAGE - 1);
             while pg < ce {
-                self.rec_up_gens.push((self.cur, pg, super::fe2::word_gen(pg), false));
+                self.rec_up_gens.push((self.cur, pg, super::fe2::word_gen(pg), false, false));
                 pg += PAGE;
             }
             return cx;
@@ -18762,6 +18766,7 @@ impl Exec {
             REC_UPS[3].fetch_add(1, Ordering::Relaxed);
             return cx;
         }
+        let sub = super::subsnap::active();
         let mut pg = cx & !(PAGE - 1);
         let mut to = ce;
         while pg < ce {
@@ -18769,12 +18774,14 @@ impl Exec {
             // (The word's generation before the copy: a write the copy misses, found by a take
             // before the batch is queued, keeps the page from being validated, `rec_up_poison`.)
             let g = super::fe2::word_gen(pg);
-            if !self.mirror_stage_runs(mbuf, pg, &[(((s - pg) / 4) as u32, ((e - s) / 4) as u32)]) {
+            // (`tune sub_snap` 2: the page as of the title's submit, when the submission has it.)
+            let src = if sub { super::subsnap::page_src(pg) } else { None };
+            if !self.mirror_stage_runs(mbuf, pg, &[(((s - pg) / 4) as u32, ((e - s) / 4) as u32)], src) {
                 REC_UPS[3].fetch_add(1, Ordering::Relaxed);
                 to = s;
                 break;
             }
-            self.rec_up_gens.push((self.cur, pg, g, true));
+            self.rec_up_gens.push((self.cur, pg, g, true, src.is_some()));
             pg += PAGE;
         }
         if self.held && to > cx {
@@ -19296,7 +19303,7 @@ impl Exec {
             // GPU work wrote meanwhile stay in the mirror).
             match res::baseline_diff(pg, pg as *const u32, k >= claimed) {
                 Some(runs) => {
-                    if !self.mirror_stage_runs(mbuf, pg, &runs) {
+                    if !self.mirror_stage_runs(mbuf, pg, &runs, None) {
                         return false;
                     }
                 }
@@ -19316,7 +19323,7 @@ impl Exec {
 
     /// Copies the dword runs `runs` (first dword, dwords) of guest page `pg`
     /// into the batch's staging and records their copies into the mirror.
-    fn mirror_stage_runs(&mut self, mbuf: vk::Buffer, pg: u64, runs: &[(u32, u32)]) -> bool {
+    fn mirror_stage_runs(&mut self, mbuf: vk::Buffer, pg: u64, runs: &[(u32, u32)], src: Option<*const u8>) -> bool {
         use super::resident as res;
         let bytes: u64 = runs.iter().map(|r| 4 * r.1 as u64).sum();
         if bytes == 0 {
@@ -19347,7 +19354,8 @@ impl Exec {
         };
         for &(d, n) in runs {
             let len = 4 * n as u64;
-            unsafe { std::ptr::copy_nonoverlapping((pg + 4 * d as u64) as *const u8, sptr.add(at as usize), len as usize) };
+            let from = src.map_or((pg + 4 * d as u64) as *const u8, |p| unsafe { p.add(4 * d as usize) });
+            unsafe { std::ptr::copy_nonoverlapping(from, sptr.add(at as usize), len as usize) };
             self.pre_copies.push((sbuf, mbuf, vk::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE + 4 * d as u64, size: len }));
             at += len;
         }

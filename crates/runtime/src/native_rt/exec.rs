@@ -1197,6 +1197,9 @@ static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// blocks' writer noted for the title's reads.
 fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
+    if !alone_wb_on() {
+        return out;
+    }
     let (ca, cn) = crate::cullread::array_range();
     for &(a, n) in wranges {
         if n == 0 {
@@ -1220,6 +1223,12 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// `DS_NATIVE_ALONE_WB=0` (diagnosis): alone mode without write-backs (dispatches' and DMA copies').
+fn alone_wb_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_WB").ok().as_deref() != Some("0"))
 }
 
 /// Alone mode: waits until the submissions that last wrote `ranges` (among the ranges written
@@ -6460,7 +6469,7 @@ impl Run {
             }
             Op::Copy { src, dst, bytes } => {
                 self.ex.order();
-                if alone() {
+                if alone() && alone_wb_on() {
                     self.wb_pending.push((dst, bytes));
                 }
                 self.ex.copy(src, dst, bytes)

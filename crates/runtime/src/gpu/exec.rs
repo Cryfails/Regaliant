@@ -1715,6 +1715,77 @@ pub fn draw_snap_line() -> String {
     )
 }
 
+/// What a binding's placement was answered under (`tune slot_rep`): placements are the same while it
+/// holds, as the placement memo's own test finds (design-perdraw.md K3).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RepStamp {
+    batch: u64,
+    ep: u32,
+    want: u32,
+    map_gen: u64,
+    /// `Exec::slot_rep_gen`: moves with the batch's late placement list and open CP writes.
+    seq: u64,
+    tune_gen: u64,
+    flip: u32,
+    /// Executor state the placement paths test (held, past, unsized pointer, late placement open,
+    /// `tune rec_up` binding).
+    flags: u32,
+}
+
+/// A binding's last placement (`Exec::slot_rep_tab`), by (translation, binding).
+#[derive(Clone, Copy)]
+struct SlotRep {
+    key: usize,
+    base: u64,
+    size: u64,
+    written: bool,
+    /// 1 the late placement's answer, 2 the placement memo's.
+    kind: u8,
+    stamp: RepStamp,
+    gens: Option<(u32, u32)>,
+    result: (vk::Buffer, u64, u64),
+}
+
+impl Default for SlotRep {
+    fn default() -> SlotRep {
+        SlotRep { key: 0, base: 0, size: 0, written: false, kind: 0, stamp: RepStamp::default(), gens: None, result: (vk::Buffer::null(), 0, 0) }
+    }
+}
+
+const SLOT_REP_SLOTS: usize = 256;
+
+/// The batch's last placed index range (`tune slot_rep`): a later index range inside it, under the
+/// same stamp and word generations, is placed as it was.
+#[derive(Clone, Copy)]
+struct IxRep {
+    lo: u64,
+    end: u64,
+    /// Where the placed range's pages end (`base + result.2`).
+    hi: u64,
+    stamp: RepStamp,
+    gens: Option<(u32, u32)>,
+    buf: vk::Buffer,
+}
+
+/// `tune slot_rep`: [bindings looked up, repeats of a binding's last range, of those the stamp
+/// and generations still held (mode 1: would have hit; mode 2: answered), stored, answered by the
+/// late placement's kind, check: compared, differing, index ranges looked up, inside the batch's
+/// last placed one, of those valid (answered or would have), check: compared, differing].
+pub(crate) static SLOT_REP: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Status line of `tune slot_rep` (empty when off and nothing counted).
+pub fn slot_rep_line() -> String {
+    let mode = super::tune::slot_rep();
+    let v: Vec<u64> = SLOT_REP.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!(
+        "    `slot_rep` (mode {mode}): {} read-only bindings looked up, {} repeat the range their binding placed earlier ({} still valid, {} of them the late placement's kind), {} stored; index ranges: {} looked up, {} inside the batch's last placed one, {} valid; check: {} bindings compared, {} differing, {} index ranges compared, {} differing\n",
+        v[0], v[1], v[2], v[4], v[3], v[7], v[8], v[9], v[5], v[6], v[10], v[11]
+    )
+}
+
 /// `tune rec_up` 1 and 2 at the queueing of batch slot `slot`'s uploads `up`, their word generations
 /// `gens` just taken (`fe2::generations`): a page counted or staged at the draw whose word was
 /// invalidated since is counted, and a staged one's word left unvalidated (`fe2::uploaded`: its
@@ -14236,6 +14307,13 @@ pub struct Exec {
     dsnap_key: (u64, u64),
     dsnap_mode: u8,
     dsnap_n: u32,
+    /// `tune slot_rep`: bindings' last placements, the batch's last placed index range, a number
+    /// that moves with what the late placement's answers depend on (its list, the open CP writes),
+    /// and how the last placement was answered (1 late, 2 a memo, 0 neither).
+    slot_rep_tab: Vec<SlotRep>,
+    ix_rep: Option<IxRep>,
+    slot_rep_gen: u64,
+    place_kind: u8,
     /// `tune rec_up` 1 and 2: (slot, page, its word generation at the draw, staged) of the pages
     /// counted or staged for the batches not yet queued (`rec_up_poison`).
     rec_up_gens: Vec<(usize, u64, u32, bool)>,
@@ -16067,6 +16145,10 @@ impl Exec {
                 dsnap_key: (u64::MAX, 0),
                 dsnap_mode: 0,
                 dsnap_n: 0,
+                slot_rep_tab: Vec::new(),
+                ix_rep: None,
+                slot_rep_gen: 0,
+                place_kind: 0,
                 rec_up_gens: Vec::new(),
                 past_want_min: u32::MAX,
                 past_ranges: Vec::new(),
@@ -17114,7 +17196,9 @@ impl Exec {
         }
         // Front end 2: the mirror, inside its span.
         if super::fe2::on() && super::fe2::in_span(base, size) {
-            return self.fe2_place(base, size, written).map(|(b, o, a)| (b, o, a, None));
+            // (`tune slot_rep`: an index range inside the batch's last placed one.)
+            let r = if kind == HomeUse::Index && !written { self.place_index(base, size) } else { self.fe2_place(base, size, written) };
+            return r.map(|(b, o, a)| (b, o, a, None));
         }
         if !super::tune::homes() && super::homes::any() {
             self.homes_evict_all();
@@ -17597,6 +17681,173 @@ impl Exec {
         }
     }
 
+    /// The state a placement's answer holds under (`tune slot_rep`), None while the placement
+    /// paths would not answer from a memo (not recording, stopped, past a label wait growing) or a
+    /// diagnosis is on that wraps them.
+    #[inline]
+    fn rep_stamp(&self) -> Option<RepStamp> {
+        if !self.recording
+            || self.stopped
+            || self.past_grow
+            || self.rec_up != 0
+            || watch_range().is_some()
+            || place_census_mode() != 0
+            || page_memo_check_on()
+            || super::fe2::callers_on()
+            || super::fe2::slow_place_us() != 0
+            || verify::enabled()
+            || laps()
+            || super::runcensus::active()
+        {
+            return None;
+        }
+        let ep = super::precache::epoch() as u32;
+        Some(RepStamp {
+            batch: self.batch_count,
+            ep,
+            want: self.fe2_want(ep),
+            map_gen: crate::mem::MAP_GEN.load(Ordering::Acquire),
+            seq: self.slot_rep_gen,
+            tune_gen: super::tune::generation(),
+            flip: super::FRAMES.load(Ordering::Relaxed) as u32,
+            flags: self.held as u32 | (self.past as u32) << 1 | (self.fe2_unsized as u32) << 2 | (self.late_ok as u32) << 3 | (self.deferred as u32) << 4 | (self.compute_cp as u32) << 5,
+        })
+    }
+
+    /// What a placement answered by a memo or the late placement still does (`fe2_memo_answer`'s
+    /// and the late hook's), for an answer taken from `tune slot_rep`.
+    #[inline]
+    fn rep_answer(&mut self, kind: u8, base: u64, size: u64, written: bool, want: u32) {
+        if kind == 1 {
+            self.fe2_min_want = self.fe2_min_want.min(want);
+        } else {
+            self.fe2_memo_answer(base, size, written, want);
+            place_memo_count(0);
+        }
+    }
+
+    /// `fe2_place` for a read-only or written buffer binding of `bind_stage`, with `tune slot_rep`
+    /// (design-perdraw.md K3): a binding whose range, stamp and word generations are as when the
+    /// same binding was placed earlier in the batch is answered as then, what the placement memo's
+    /// own test does without the way search (or the late placement's eligibility checks).
+    /// 0 off; 1 census (what would hit); 2 on; 3 check (the placement is done, the entry
+    /// compared).
+    #[inline]
+    pub(super) fn place_binding(&mut self, key: usize, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        let mode = super::tune::slot_rep();
+        if mode == 0 {
+            return self.fe2_place(base, size, written);
+        }
+        self.place_binding_rep(mode, key, base, size, written)
+    }
+
+    #[inline(never)]
+    fn place_binding_rep(&mut self, mode: u64, key: usize, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        let Some(stamp) = self.rep_stamp() else {
+            return self.fe2_place(base, size, written);
+        };
+        if self.slot_rep_tab.is_empty() {
+            self.slot_rep_tab = vec![SlotRep::default(); SLOT_REP_SLOTS];
+        }
+        let idx = ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize % SLOT_REP_SLOTS;
+        let e = self.slot_rep_tab[idx];
+        SLOT_REP[0].fetch_add(1, Ordering::Relaxed);
+        let same = e.kind != 0 && e.key == key && e.base == base && e.size == size && e.written == written;
+        let valid = same && e.stamp == stamp && e.gens == memo_gens(base, size);
+        if same {
+            SLOT_REP[1].fetch_add(1, Ordering::Relaxed);
+            if valid {
+                SLOT_REP[2].fetch_add(1, Ordering::Relaxed);
+                if e.kind == 1 {
+                    SLOT_REP[4].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if valid && mode == 2 {
+            self.rep_answer(e.kind, base, size, written, stamp.want);
+            return Some(e.result);
+        }
+        // (Before the placement: the generations its check is made under, as the memo reads them.)
+        let (ep0, map0, gens0) = (stamp.ep, stamp.map_gen, memo_gens(base, size));
+        self.place_kind = 0;
+        let r = self.fe2_place(base, size, written);
+        if valid && mode == 3 {
+            SLOT_REP[5].fetch_add(1, Ordering::Relaxed);
+            if r != Some(e.result) {
+                let n = SLOT_REP[6].fetch_add(1, Ordering::Relaxed);
+                if n < 20 {
+                    crate::info!("gpu[{}]: slot_rep check: {base:#x}+{size:#x} (written {written}, kind {}) answered {:x?}, placed {r:x?}", self.name, e.kind, e.result);
+                }
+            }
+        }
+        // Stored under the state after the placement (it may begin a batch), when nothing it
+        // is keyed by moved while it ran.
+        if let (Some(result), kind) = (r, self.place_kind) {
+            if kind != 0 && crate::mem::MAP_GEN.load(Ordering::Acquire) == map0 && super::precache::epoch() as u32 == ep0 {
+                if let Some(st) = self.rep_stamp() {
+                    if st.ep == ep0 && st.map_gen == map0 {
+                        self.slot_rep_tab[idx] = SlotRep { key, base, size, written, kind, stamp: st, gens: gens0, result };
+                        SLOT_REP[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// The home of an index buffer's range under front end 2 (`home_bind`'s `fe2_place`), with
+    /// `tune slot_rep`: a range inside the one this batch placed last for an index buffer, under
+    /// the same stamp and generations, is placed on the same pages (its answer ends where that
+    /// placement's pages ended).
+    pub(super) fn place_index(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+        let mode = super::tune::slot_rep();
+        if mode == 0 {
+            return self.fe2_place(base, size, false);
+        }
+        let Some(stamp) = self.rep_stamp() else {
+            return self.fe2_place(base, size, false);
+        };
+        SLOT_REP[7].fetch_add(1, Ordering::Relaxed);
+        let mut hit = None;
+        if let Some(e) = self.ix_rep {
+            if size > 0 && base >= e.lo && base.saturating_add(size) <= e.end {
+                SLOT_REP[8].fetch_add(1, Ordering::Relaxed);
+                if e.stamp == stamp && e.gens == memo_gens(e.lo, e.end - e.lo) {
+                    SLOT_REP[9].fetch_add(1, Ordering::Relaxed);
+                    hit = Some((e.buf, base - super::resident::MIRROR_BASE, e.hi - base));
+                }
+            }
+        }
+        if let (Some(r), 2) = (hit, mode) {
+            self.rep_answer(2, base, size, false, stamp.want);
+            return Some(r);
+        }
+        let (ep0, map0, gens0) = (stamp.ep, stamp.map_gen, memo_gens(base, size));
+        self.place_kind = 0;
+        let r = self.fe2_place(base, size, false);
+        if let (Some(h), 3) = (hit, mode) {
+            SLOT_REP[10].fetch_add(1, Ordering::Relaxed);
+            // (The pages the answer ends at are the placed range's, its own end only the bound.)
+            let ok = r.is_some_and(|f| f.0 == h.0 && f.1 == h.1 && f.2 >= size && h.2 >= size);
+            if !ok {
+                let n = SLOT_REP[11].fetch_add(1, Ordering::Relaxed);
+                if n < 20 {
+                    crate::info!("gpu[{}]: slot_rep check: index {base:#x}+{size:#x} answered {h:x?}, placed {r:x?}", self.name);
+                }
+            }
+        }
+        if let (Some(result), 2) = (r, self.place_kind) {
+            if crate::mem::MAP_GEN.load(Ordering::Acquire) == map0 && super::precache::epoch() as u32 == ep0 {
+                if let Some(st) = self.rep_stamp() {
+                    if st.ep == ep0 && st.map_gen == map0 && size > 0 {
+                        self.ix_rep = Some(IxRep { lo: base, end: base + size, hi: base + result.2, stamp: st, gens: gens0, buf: result.0 });
+                    }
+                }
+            }
+        }
+        r
+    }
+
     fn fe2_place_body(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
         // (Late placement, `tune late_place`: a read-only binding's placement left for the batch's close.)
         let lp = super::tune::late_place();
@@ -17949,11 +18200,14 @@ impl Exec {
                 }
             }
         }
+        // (`tune slot_rep`: answered by the late placement, not by a memo.)
+        self.place_kind = (mode == 2) as u8;
         Some(r)
     }
 
     /// Drops what late placement left for the batch (it is discarded, or begins anew).
     fn late_clear(&mut self) {
+        self.slot_rep_gen += 1;
         if !self.late.is_empty() {
             self.late.clear();
             self.late_seen = [(0, 0); 64];
@@ -17971,6 +18225,7 @@ impl Exec {
             return;
         }
         let mode = super::tune::late_place();
+        self.slot_rep_gen += 1;
         let k = self.c2_kind();
         let t = std::time::Instant::now();
         let mut late = std::mem::take(&mut self.late);
@@ -18219,6 +18474,7 @@ impl Exec {
                 if watch_range().is_some() {
                     watch_place(base, size, 0, true, String::new());
                 }
+                self.place_kind = 2;
                 return Some(m.result);
             }
             // (The generations of the range's words before its check, `memo_gens`: read before
@@ -18257,6 +18513,7 @@ impl Exec {
                     // before the check.)
                     let k = self.place_memo_slot(set, found);
                     self.place_memo[k] = PlaceMemo { base, size, batch: self.batch_count, ep, want, written, map_gen, result, gens };
+                    self.place_kind = 2;
                     return Some(result);
                 }
             }
@@ -18284,6 +18541,7 @@ impl Exec {
                     use super::resident::PAGE;
                     let stamp = self.pm_gen_for(ep, want, map_gen);
                     self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
+                    self.place_kind = 2;
                     return Some(result);
                 }
             }
@@ -18301,6 +18559,7 @@ impl Exec {
                             let stamp = self.pm_gen_for(ep, want, map_gen);
                             self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
                         }
+                        self.place_kind = 2;
                         return Some(result);
                     }
                 }
@@ -18325,6 +18584,7 @@ impl Exec {
                         let stamp = self.pm_gen_for(ep, want, map_gen);
                         self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), written, stamp, gens);
                     }
+                    self.place_kind = 2;
                 }
             }
             return r;
@@ -22136,6 +22396,7 @@ impl Exec {
             to_mirror(cmd);
             if lazy {
                 self.cpw_open.push((a, bytes));
+                self.slot_rep_gen += 1;
                 CPW_LAZY[1].fetch_add(1, Ordering::Relaxed);
             } else {
                 self.barrier();
@@ -22645,6 +22906,7 @@ impl Exec {
     /// end 2's write-back).
     fn barrier_noted(&mut self) {
         self.cpw_open.clear();
+        self.slot_rep_gen += 1;
         self.barrier_wanted = false;
         self.dispatched = false;
         self.args_read = false;
@@ -24147,7 +24409,7 @@ impl Exec {
                                 }
                             }
                             self.late_ok = true;
-                            let r = self.fe2_place(base, size, found.tr.plan.resources[i].written);
+                            let r = self.place_binding(std::sync::Arc::as_ptr(&found.tr) as usize ^ (i << 48), base, size, found.tr.plan.resources[i].written);
                             self.rec_up = 0;
                             self.late_ok = false;
                             self.fe2_unsized = false;
@@ -27129,6 +27391,7 @@ pub fn status() -> String {
         + &cold_chunk_line()
         + &const_snap_line()
         + &rec_up_line()
+        + &slot_rep_line()
         + &draw_snap_line()
         + &super::cp::past_wait_status()
         + &held_own_line()

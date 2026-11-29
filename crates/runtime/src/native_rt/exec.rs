@@ -193,6 +193,8 @@ fn snap_range_max() -> u64 {
 /// changed by the flip, its output then main's otherwise), the moment its
 /// label is set does.
 struct Snap {
+    /// Alone mode: the walk's flip it was made at (`ww::peek_since`).
+    ww_epoch: u64,
     addr: u64,
     wide: bool,
     func: u32,
@@ -828,12 +830,20 @@ fn watch() {
 /// Copies snapshot `k`'s pages (`spans`, and those the walk adds meanwhile) and marks it done;
 /// `poll`: the labels polled between every `POLL_PAGES` pages (the watcher), new ones queued
 /// in `todo`.
+/// `DS_NATIVE_ALONE_FRAME_BEHIND=1` (diagnosis): see `snap_apply`.
+fn frame_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_FRAME_BEHIND").ok().as_deref() == Some("1"))
+}
+const FRAME_BEHIND_MAX: Duration = Duration::from_millis(50);
+
 /// Alone mode: snapshot pages left as the walk read them by the write watch's word (`snap_copy`).
 static SNAP_PAGES_WW: AtomicU64 = AtomicU64::new(0);
 
 fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>, poll: bool) {
     let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
     let (mut hashes, mut own, mut force, mut merge_list): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>, Vec<u64>, Vec<(u64, Vec<(u32, u32)>)>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone(), s.own_force.clone(), s.own_merge.clone())).unwrap_or_default();
+    let ww_epoch = SNAPS.lock().get(&k).map_or(0, |s| s.ww_epoch);
     let mut own_done = 0;
     let mut force_done = 0;
     let mut merge_done = 0;
@@ -849,7 +859,7 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
             // again: the executor hashed every page of every wait's spans, ~37,000 a flip, 95% of
             // them found unchanged, ~390 ms a gameplay flip, run -124307.)
             let mut marked: Vec<u64> = Vec::new();
-            let by_ww = alone() && super::ww::peek(p0, p1, &mut marked);
+            let by_ww = alone() && super::ww::peek_since(p0, p1, ww_epoch, &mut marked);
             for p in p0..p1 {
                 if !copied.contains_key(&p) {
                     // (As the walk knew it: not copied.)
@@ -2993,7 +3003,7 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false, ww_epoch: super::ww::epoch() });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
@@ -4628,7 +4638,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false, ww_epoch: super::ww::epoch() });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -4674,9 +4684,13 @@ impl Front {
                         mark_touch(src, src + bytes);
                         mark_touch(dst, dst + bytes);
                         self.ops.push(Op::Copy { src, dst, bytes });
-                        if alone() && bytes <= 64 {
+                        // (Alone mode: the copy's destination written back from the executor's
+                        // results at the next effect, `Run::guest`: the engine's readback helper
+                        // copies GPU results for the CPU so, ~21 KiB a flip. Copies of 64 bytes or
+                        // less were made in guest memory from a source the GPU had written in the
+                        // mirror only, larger ones not at all.)
+                        if alone() {
                             alone_dma_log("copy", dst, bytes, src);
-                            self.ops.push(Op::Guest(Box::new(GuestOp { addr: dst, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: Some((src, bytes)), lod: None })));
                         }
                         self.stats.copies += 1;
                         self.fast_clears(dst, dst + bytes, None, 1);
@@ -4749,6 +4763,7 @@ impl Front {
         }
         self.flips += 1;
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
+        super::ww::new_epoch(self.flips);
         if own_ww() {
             self.rule.own_now = Pages::default();
             self.rule.own_now_bytes = Pages::default();
@@ -5794,6 +5809,16 @@ impl Run {
                         }
                         // (Not begun by the watcher: its label met now or late, or the limit
                         // reached, the executor copies it: what guest memory holds now.)
+                        // (`DS_NATIVE_ALONE_FRAME_BEHIND=1`, diagnosis: a submission's start
+                        // snapshot taken only once the walk has reached the flip after the one it
+                        // was made at, at most `FRAME_BEHIND_MAX`: the CPU writes some of what a
+                        // submission reads after submitting it, and on the console the GPU runs
+                        // about a frame behind.)
+                        if alone() && !sn.label && frame_behind() && !sn.taking && WALK_FLIP.load(Ordering::Relaxed) <= sn.ww_epoch && t0.elapsed() < FRAME_BEHIND_MAX {
+                            drop(g);
+                            std::thread::sleep(Duration::from_micros(200));
+                            continue;
+                        }
                         if !sn.taking {
                             // (Alone mode: the executor is the only GPU and the wait before the
                             // mark has passed: now is the label's moment. Waiting for guest memory
@@ -6343,6 +6368,9 @@ impl Run {
             }
             Op::Copy { src, dst, bytes } => {
                 self.ex.order();
+                if alone() {
+                    self.wb_pending.push((dst, bytes));
+                }
                 self.ex.copy(src, dst, bytes)
             }
             // (A passed wait: what follows comes after its producer's work.)

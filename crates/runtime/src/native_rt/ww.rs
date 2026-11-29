@@ -25,6 +25,13 @@ static ENDED: AtomicU64 = AtomicU64::new(0);
 static BITS: OnceLock<Vec<AtomicU64>> = OnceLock::new();
 static BASE: AtomicU64 = AtomicU64::new(0);
 static END: AtomicU64 = AtomicU64::new(0);
+/// Alone mode: the pages a look took marks of (`dirty`, `take`), by the walk's flip, `EPOCHS`
+/// deep. A wait's snapshot made at an earlier flip counts them as written: the walk runs ahead
+/// of the executor, and a later command's look took marks the snapshot still needed (its pages
+/// left as the walk had read them although the CPU had written them since).
+const EPOCHS: u64 = 4;
+static RECENT: OnceLock<Vec<Vec<AtomicU64>>> = OnceLock::new();
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Looks taken again before the range is hashed as before, and how long one waits for main's
 /// takes under way to end.
 const LOOK_TRIES: u32 = 8;
@@ -33,6 +40,9 @@ const QUIET_WAIT: Duration = Duration::from_millis(2);
 /// Starts the detector for guest [base, end) (the executor's span).
 pub fn enable(base: u64, end: u64) {
     let words = (((end - base) >> 12) as usize).div_ceil(64);
+    if super::exec::alone() {
+        let _ = RECENT.set((0..EPOCHS).map(|_| (0..words).map(|_| AtomicU64::new(0)).collect()).collect());
+    }
     if BITS.set((0..words).map(|_| AtomicU64::new(0)).collect()).is_ok() {
         BASE.store(base, Ordering::Relaxed);
         END.store(end, Ordering::Relaxed);
@@ -43,6 +53,86 @@ pub fn enable(base: u64, end: u64) {
 
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// The walk's flip now (`new_epoch`), for a snapshot made now.
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
+/// Alone mode: the walk's flip `f` begins; the record of the flip `EPOCHS` before it cleared.
+pub fn new_epoch(f: u64) {
+    let Some(r) = RECENT.get() else { return };
+    let cur = EPOCH.load(Ordering::SeqCst);
+    if f <= cur {
+        return;
+    }
+    for e in (cur + 1).max(f.saturating_sub(EPOCHS - 1))..=f {
+        for w in &r[(e % EPOCHS) as usize] {
+            w.store(0, Ordering::Relaxed);
+        }
+    }
+    EPOCH.store(f, Ordering::SeqCst);
+}
+
+/// Pages a look took marks of, recorded for the snapshots (`RECENT`).
+fn note_taken(pages: &[u64]) {
+    let (Some(r), Some(_)) = (RECENT.get(), BITS.get()) else { return };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    let bits = &r[(EPOCH.load(Ordering::SeqCst) % EPOCHS) as usize];
+    for &p in pages {
+        if p >= b && p < e {
+            let i = (p - b) as usize;
+            bits[i / 64].fetch_or(1 << (i % 64), Ordering::SeqCst);
+        }
+    }
+}
+
+/// Alone mode, a wait's snapshot made at the walk's flip `e0`: the pages of [p0, p1) written since
+/// (`peek`'s, and those a look took marks of since `e0`), in order; false when it cannot tell (a
+/// take under way, or `e0` older than the record).
+pub fn peek_since(p0: u64, p1: u64, e0: u64, out: &mut Vec<u64>) -> bool {
+    let Some(r) = RECENT.get() else { return false };
+    let now = EPOCH.load(Ordering::SeqCst);
+    if now.saturating_sub(e0) >= EPOCHS - 1 {
+        return false;
+    }
+    let first = out.len();
+    if !peek(p0, p1, out) {
+        return false;
+    }
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    let (q0, q1) = (p0.max(b), p1.min(e));
+    if q1 > q0 {
+        let (w0, w1) = (((q0 - b) / 64) as usize, ((q1 - 1 - b) / 64) as usize);
+        for ep in e0..=now {
+            let bits = &r[(ep % EPOCHS) as usize];
+            for (w, word) in bits.iter().enumerate().take(w1 + 1).skip(w0) {
+                let lo = b + 64 * w as u64;
+                let mut m = word.load(Ordering::SeqCst);
+                if lo < q0 {
+                    m &= !0u64 << (q0 - lo);
+                }
+                if lo + 64 > q1 {
+                    m &= !0u64 >> (lo + 64 - q1);
+                }
+                while m != 0 {
+                    out.push(lo + m.trailing_zeros() as u64);
+                    m &= m - 1;
+                }
+            }
+        }
+    }
+    // (The record of flips before `e0` cleared meanwhile: it cannot tell.)
+    if EPOCH.load(Ordering::SeqCst).saturating_sub(e0) >= EPOCHS - 1 {
+        out.truncate(first);
+        return false;
+    }
+    out[first..].sort_unstable();
+    let mut v: Vec<u64> = out.split_off(first);
+    v.dedup();
+    out.extend(v);
+    true
 }
 
 /// A take of main's begins (before it resets anything): true when counted.
@@ -129,6 +219,12 @@ pub fn forget(p0: u64, p1: u64) {
     }
 }
 
+/// `DS_NATIVE_ALONE_TAKES=0` (diagnosis): alone mode's walk looks without taking, as beside main.
+fn alone_takes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKES").ok().as_deref() != Some("0"))
+}
+
 /// Alone mode's look (`dirty`): main's front end 2 does not run, so no take of main's resets the
 /// OS's marks and every page the CPU wrote since the boot stayed marked, hashed again each flip:
 /// the walk takes them itself, through main's take that tells its image cache of texture pages
@@ -163,6 +259,7 @@ fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> boo
     }
     v.sort_unstable();
     v.dedup();
+    note_taken(&v);
     out.extend(v);
     true
 }
@@ -187,7 +284,7 @@ pub fn dirty(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
     if p0 < b || p1 > e || p1 <= p0 {
         return false;
     }
-    if super::exec::alone() {
+    if super::exec::alone() && alone_takes() {
         return take(bits, b, p0, p1, out);
     }
     let mut os: Vec<u64> = Vec::new();
@@ -237,6 +334,7 @@ pub fn dirty(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
         }
         v.sort_unstable();
         v.dedup();
+        note_taken(&v);
         out.extend(v);
         return true;
     }

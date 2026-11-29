@@ -160,6 +160,9 @@ pub struct Reg {
     /// imports main freed, given back a few flips later (images over them may be in flight).
     shared: HashMap<ImageKey, (u64, u64)>,
     no_share: HashSet<ImageKey>,
+    /// Alone mode: the T# each texture was asked of main's cache by (`new_image`), asked again at
+    /// every flip (`refresh_inner`).
+    alone_ts: HashMap<ImageKey, [u32; 8]>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -184,6 +187,13 @@ fn same_class(a: vk::Format, b: vk::Format) -> bool {
         (None, None) => texel_size(a) != 0 && texel_size(a) == texel_size(b),
         _ => false,
     }
+}
+
+/// `DS_NATIVE_ALONE_RETEX=0` (diagnosis): alone mode's textures asked of main's cache at their
+/// first use only (`Reg::refresh_inner`).
+fn alone_retex() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX").ok().as_deref() != Some("0"))
 }
 
 /// The programs whose images each use logs (`DS_NATIVE_EXEC_TRACE=<hash>,...`).
@@ -582,6 +592,7 @@ impl Reg {
                 let made = crate::gpu::images::with(|im| im.view_as(&t, false, frame, None).is_ok());
                 if made {
                     crate::gpu::images::flush_uploads_wait();
+                    self.alone_ts.insert(grown, raw);
                 }
                 static LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1576,6 +1587,21 @@ impl Reg {
     }
 
     fn refresh_inner(&mut self, ex: &mut Exec) {
+        // (Alone mode: main's cache uploads a texture again after the CPU wrote its memory only when
+        // it is asked for it, as main's renderer does at each use: each texture asked of it is asked
+        // again at every flip, so that the glyphs the title draws into its font textures and the
+        // mips it streams in later reach the executor. Asked at its first use only, the area name's
+        // text, the counters and the arrival's flames stayed blank or black, runs -130828, -131035.)
+        if super::exec::alone() && alone_retex() && !self.alone_ts.is_empty() {
+            let frame = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            let list: Vec<[u32; 8]> = self.alone_ts.values().copied().collect();
+            crate::gpu::images::with(|im| {
+                for raw in &list {
+                    let _ = im.view_as(&Tsharp::decode(raw), false, frame, None);
+                }
+            });
+            crate::gpu::images::flush_uploads_wait();
+        }
         // (Only the images at the bases main changed since the last flip, and those whose refill
         // failed: every image's sequence read under main's lock at each flip was ~120 ms a flip
         // at the gate's load.)

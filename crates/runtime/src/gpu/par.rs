@@ -851,6 +851,11 @@ pub static TURN_NS: AtomicU64 = AtomicU64::new(0);
 /// chunks.
 static PHASE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// `PHASE_NS[k]` per chunk in us (`exec::cold_chunk_line`).
+pub(super) fn phase_us(k: usize) -> f64 {
+    PHASE_NS[k].load(Ordering::Relaxed) as f64 / CHUNKS.load(Ordering::Relaxed).max(1) as f64 / 1e3
+}
 pub static CANCELLED: AtomicU64 = AtomicU64::new(0);
 /// The workers' idle census ([graphics, compute] x [wake-ups from their idle
 /// sleep, of them finding no run (the pool's word wakes every idle worker),

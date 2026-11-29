@@ -1607,7 +1607,7 @@ thread_local! {
 /// Counts-only census (`DS_PLACE_CENSUS=2`): this thread's takes (0) and arm tries (1).
 #[inline]
 fn c2_note(i: usize) {
-    if super::exec::place_census_mode() == 2 || super::runcensus::on() {
+    if super::exec::place_census_mode() == 2 || super::runcensus::on() || super::tune::cold_chunk() != 0 {
         C2_LOCAL.with(|c| {
             let mut v = c.get();
             v[i] += 1;

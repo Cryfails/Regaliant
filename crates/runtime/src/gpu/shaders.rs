@@ -894,6 +894,11 @@ pub trait RegRead {
     fn sh(&self, i: u32) -> u32;
     /// Context register by byte address (0x28000..).
     fn ctx(&self, a: u32) -> u32;
+    /// The packet the live command processor executes (0 for a snapshot: `gpu::stagereuse`
+    /// keys its entries by it).
+    fn live_packet(&self) -> u64 {
+        0
+    }
 }
 
 impl RegRead for Cp {
@@ -902,6 +907,9 @@ impl RegRead for Cp {
     }
     fn ctx(&self, a: u32) -> u32 {
         self.reg(Space::Ctx, (a - 0x28000) / 4)
+    }
+    fn live_packet(&self) -> u64 {
+        self.packet_addr()
     }
 }
 
@@ -2532,6 +2540,13 @@ fn mrtz_census() -> bool {
 
 /// `prepare_ps` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    if super::tune::stage_reuse() != 0 {
+        return super::stagereuse::prepare(StageKind::Pixel, cp, || prepare_ps_timed(cp));
+    }
+    prepare_ps_timed(cp)
+}
+
+fn prepare_ps_timed<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::reuse::on() {
         return super::reuse::timed_prep(super::reuse::PIXEL, || prepare_ps_inner(cp));
     }
@@ -2989,10 +3004,89 @@ const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 /// `prepare_ngg` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    if super::tune::stage_reuse() != 0 {
+        return super::stagereuse::prepare(StageKind::Vertex, cp, || prepare_ngg_timed(cp));
+    }
+    prepare_ngg_timed(cp)
+}
+
+fn prepare_ngg_timed<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::reuse::on() {
         return super::reuse::timed_prep(super::reuse::VERTEX, || prepare_ngg_inner(cp));
     }
     prepare_ngg_inner(cp)
+}
+
+/// `gpu::stagereuse`: the reasons `lean::rewalk` gives (`lean::RW_*`).
+pub const REUSE_WHYS: usize = lean::RW_N;
+
+/// `gpu::stagereuse`: registers of a graphics stage's preparation kept per entry (`reg_lists`
+/// without the user data; the pixel stage's are the most, 52).
+pub const REUSE_REGS: usize = 56;
+
+/// `gpu::stagereuse`: whether a graphics stage of `kind` would go R2's template and the lean
+/// lane's way now (the reuse walks the lean lane's compiled plan; everything else, the
+/// diagnoses, probes, profiles, batched and GPU-resolved draws and vertex dumps included, is
+/// prepared in full as before).
+pub(super) fn reuse_gate<R: RegRead + ?Sized>(kind: StageKind, cp: &R) -> bool {
+    let common = super::tune::r2()
+        && lean_now()
+        && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed)
+        && !prep_laps_on()
+        && GPU_DRAW_MASKS.with(|c| c.get()).is_none()
+        && !batched_draw_now()
+        && !fmt_census_on()
+        && !super::slotcensus::on()
+        && !armed_census_on();
+    match kind {
+        StageKind::Pixel => common && !super::exec::profiling_on() && !mrtz_census(),
+        StageKind::Vertex => common && super::capture::vs_dump_for(ngg_addr_of(cp)).is_none(),
+        StageKind::Compute => false,
+    }
+}
+
+/// `gpu::stagereuse`: the registers a graphics stage's preparation reads (`reg_lists`), the
+/// user data (32 dwords) apart in `user`, the others in `regs`; their count.
+pub(super) fn reuse_regs<R: RegRead + ?Sized>(kind: StageKind, cp: &R, regs: &mut [u32; REUSE_REGS], user: &mut [u32; 32]) -> usize {
+    let (sh, ctx) = reg_lists(kind);
+    let base = if kind == StageKind::Pixel { PS_USER_DATA } else { GS_USER_DATA };
+    let mut n = 0;
+    for &i in sh {
+        if (base..base + 32).contains(&i) {
+            user[(i - base) as usize] = cp.sh(i);
+        } else if n < REUSE_REGS {
+            regs[n] = cp.sh(i);
+            n += 1;
+        }
+    }
+    for &a in ctx {
+        if n < REUSE_REGS {
+            regs[n] = cp.ctx(a);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `gpu::stagereuse`: the state besides registers that R2's stage templates are kept by (the
+/// switches' generation, the shader registrations, the LOD-measuring flag and the vertex
+/// stage's start-instance word).
+pub(super) fn reuse_extras() -> [u64; 3] {
+    let lod = LOD_MEASURE.with(|c| c.get()) as u64;
+    let base = BASE_INSTANCE.with(|c| c.get()).map_or(0, |s| s as u64 + 1);
+    [super::tune::generation(), crate::hle::libs::agc::shader_registrations(), lod | base << 1]
+}
+
+/// `gpu::stagereuse`: `old` (a stage the same registers prepared before) made again under
+/// `user` through the lean lane's compiled plan, keeping its translation when every
+/// descriptor decision is the same (`lean::rewalk`); else why not (`lean::RW_*`).
+pub(super) fn reuse_stage(old: &Found, addr: u64, code_hash: u64, stage: Stage, user: &[u32; 32]) -> Result<Prepared, u8> {
+    // (This thread's handle on the program, checked as a fresh preparation checks it.)
+    let Ok((insts, h)) = program_local(addr) else { return Err(lean::RW_PROGRAM) };
+    if h != code_hash || !Arc::ptr_eq(&insts.0, &old.insts.0) {
+        return Err(lean::RW_PROGRAM);
+    }
+    lean::rewalk(&old.tr.0, addr, &insts, code_hash, stage, user)
 }
 
 fn prepare_ngg_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {

@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 207] = [
+    static ALL: [Tunable; 208] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -242,6 +242,7 @@ pub mod tune {
     Tunable { name: "scrub_hot", env: "DS_SCRUB_HOT", default: 48, value: AtomicU64::new(UNSET) },
     Tunable { name: "lod_hold", env: "DS_LOD_HOLD", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "upload_xq_wait", env: "DS_UPLOAD_XQ_WAIT", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "stage_reuse", env: "DS_STAGE_REUSE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1610,6 +1611,16 @@ pub mod tune {
         get(206)
     }
 
+    /// L3, past-frame stage reuse (`gpu::stagereuse`): a graphics stage at the packet where the
+    /// same registers prepared one before is made from that one by walking its compiled plan
+    /// again under the new user data (every word re-read at the addresses it gives) and keeping
+    /// its translation when every descriptor decision is unchanged. 0 off (the default), 1 on,
+    /// 2 check mode (the full preparation is used and compared with the reused one).
+    #[inline]
+    pub fn stage_reuse() -> u64 {
+        get(207)
+    }
+
     /// `forward_compute` is not 0.
     #[inline]
     pub fn forward_compute_on() -> bool {
@@ -2365,6 +2376,7 @@ pub mod slab;
 pub mod timeline;
 pub mod replay;
 pub mod reuse;
+pub mod stagereuse;
 pub mod threadcpu;
 
 /// Fast non-cryptographic hashing for maps on the command processors' hot
@@ -3690,6 +3702,7 @@ pub fn reset_profile() {
     exec::wb_census_reset();
     exec::replay_census_reset();
     reuse::reset();
+    stagereuse::reset();
     exec::cpw_census_reset();
     pm4_census_reset();
     fe3_probe::reset();

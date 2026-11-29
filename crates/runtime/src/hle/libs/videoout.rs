@@ -475,6 +475,9 @@ fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
 /// The flip count the last queued flip will be shown as (`p.count` then; diagnosis traces name
 /// the flip the work they record belongs to by it: the next one).
 pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The newest flip whose GPU work completed (ready to show). The command processor's lead in
+/// flips is `QUEUED_FLIP` minus this (`tune slot_lead`).
+pub static READY_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
@@ -488,6 +491,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
         }
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        READY_FLIP.fetch_max(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if crate::gpu::flightrec::on() {
             crate::gpu::flightrec::flip_queued(p.count as u64 + p.pending.len() as u64, true);
         }
@@ -527,6 +531,7 @@ pub fn commit_flip(ticket: u64) {
     if let Some(p) = g.as_mut() {
         if let Some(k) = p.pending.iter().position(|f| f.ticket == ticket) {
             p.pending[k].ready = true;
+            READY_FLIP.fetch_max(p.count as u64 + k as u64 + 1, std::sync::atomic::Ordering::Relaxed);
             if crate::gpu::flightrec::on() {
                 crate::gpu::flightrec::flip_ready(p.count as u64 + k as u64 + 1, crate::gpu::cp::after_batch());
             }

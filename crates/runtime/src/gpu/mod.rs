@@ -262,7 +262,7 @@ pub mod tune {
     Tunable { name: "late_place", env: "DS_LATE_PLACE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "draw_join", env: "DS_DRAW_JOIN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "overlap", env: "DS_OVERLAP", default: 2, value: AtomicU64::new(UNSET) },
-    Tunable { name: "fwd_order", env: "DS_FWD_ORDER", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "fwd_order", env: "DS_FWD_ORDER", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1856,7 +1856,7 @@ pub mod tune {
     /// (`exec::draw`, design-fwdorder.md): a wait of up to a millisecond can see another
     /// thread end a forward entry the stage's first preparation skipped as covered, and the
     /// preparation again then reads that range's old words. 0 off (as before); 1 census (waited
-    /// draws counted, nothing changed); 2 on (when the forward generation moved since before the
+    /// draws counted, nothing changed); 2 on, the default (when the forward generation moved since before the
     /// stage syncs, the syncs run again and the stages are prepared again, at most twice; still
     /// moving: a deferred executor stops its chunk, others go on with the last preparation);
     /// 3 check (on, with the words of a moved draw compared with a fresh read and the first

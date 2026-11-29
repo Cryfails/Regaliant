@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 224] = [
+    static ALL: [Tunable; 225] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -259,6 +259,7 @@ pub mod tune {
     Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_sample", env: "DS_CMD_SAMPLE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "late_place", env: "DS_LATE_PLACE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1812,6 +1813,15 @@ pub mod tune {
     #[inline]
     pub fn cmd_trim() -> bool {
         get(223) != 0
+    }
+
+    /// Late placement of read-only buffer bindings (RPERF P1): 0 off (as before); 1 census (counts
+    /// what the late path would do, changes nothing); 2 on (an eligible read-only binding appends
+    /// a page range and one merged placement per batch runs at close); 3 check (on, plus the full
+    /// placement at bind, compared, and window events counted).
+    #[inline]
+    pub fn late_place() -> u64 {
+        get(224)
     }
 
     /// `forward_compute` is not 0.

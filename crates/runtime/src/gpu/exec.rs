@@ -12191,6 +12191,96 @@ thread_local! {
     static PLACE_HOW: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
 }
 
+/// Late placement's counters (`tune late_place`; `late_line`), per thread kind (`Exec::c2_kind`:
+/// main, workers, compute queue, compute workers), `LATE_K` each, summed per thread and added
+/// every 256 events.
+const LATE_K: usize = 24;
+const L_SEEN: usize = 0;
+const L_ELIGIBLE: usize = 1;
+const L_APPENDED: usize = 2;
+const L_REPEAT: usize = 3;
+const L_REF_WRITTEN: usize = 4;
+const L_REF_UNSIZED: usize = 5;
+const L_REF_SIZE: usize = 6;
+const L_REF_SPAN: usize = 7;
+const L_REF_READ: usize = 8;
+const L_REF_BACKED: usize = 9;
+const L_REF_CPW: usize = 10;
+const L_REF_EXEC: usize = 11;
+const L_REF_MAP: usize = 12;
+const L_BATCHES: usize = 13;
+const L_INTERVALS: usize = 14;
+const L_PAGES: usize = 15;
+const L_UPPAGES: usize = 16;
+const L_NS: usize = 17;
+const L_CHECKED: usize = 18;
+const L_DIFF: usize = 19;
+const L_WINDOW: usize = 20;
+const L_NONE: usize = 21;
+const L_LEAK: usize = 22;
+const L_EARLY: usize = 23;
+static LATE: [AtomicU64; 4 * LATE_K] = [const { AtomicU64::new(0) }; 4 * LATE_K];
+
+thread_local! {
+    static LATE_LOCAL: std::cell::RefCell<[u64; 4 * LATE_K]> = const { std::cell::RefCell::new([0; 4 * LATE_K]) };
+    static LATE_EVENTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds `n` to late placement's counter `i` of thread kind `kind`.
+#[inline]
+fn late_add(kind: usize, i: usize, n: u64) {
+    LATE_LOCAL.with(|l| l.borrow_mut()[kind * LATE_K + i] += n);
+    let e = LATE_EVENTS.with(|c| {
+        let e = c.get() + 1;
+        c.set(e);
+        e
+    });
+    if e >= 256 {
+        late_flush_counts();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn late_flush_counts() {
+    LATE_EVENTS.with(|c| c.set(0));
+    LATE_LOCAL.with(|l| {
+        let mut l = l.borrow_mut();
+        for (a, v) in LATE.iter().zip(l.iter_mut()) {
+            let n = std::mem::take(v);
+            if n != 0 {
+                a.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Status part: late placement's counts per executor kind (`tune late_place`).
+pub(super) fn late_line() -> String {
+    let mode = super::tune::late_place();
+    let v: Vec<u64> = LATE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if mode == 0 && v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let mut s = format!("    late placement (mode {mode}; 1 census, 2 on, 3 check):\n");
+    for (k, name) in ["main", "workers", "compute", "compute workers"].iter().enumerate() {
+        let c = &v[k * LATE_K..(k + 1) * LATE_K];
+        if c[L_SEEN] == 0 && c[L_BATCHES] == 0 {
+            continue;
+        }
+        let per = |n: u64| n as f64 / c[L_BATCHES].max(1) as f64;
+        s.push_str(&format!(
+            "      {name}: bindings seen {}, eligible {}, appended {} (repeats filtered {}); refused: written {}, unsized {}, size {}, span {}, readable {}, backed {}, CP write open {}, executor {}, mappings {}; {} batches, {} merged intervals ({:.1} a batch), {} pages placed at close ({:.1} a batch), {} uploaded, {:.1} us a batch, none at close {}, early flushes {}, leaks {}",
+            c[L_SEEN], c[L_ELIGIBLE], c[L_APPENDED], c[L_REPEAT], c[L_REF_WRITTEN], c[L_REF_UNSIZED], c[L_REF_SIZE], c[L_REF_SPAN], c[L_REF_READ], c[L_REF_BACKED], c[L_REF_CPW], c[L_REF_EXEC], c[L_REF_MAP], c[L_BATCHES], c[L_INTERVALS], per(c[L_INTERVALS]), c[L_PAGES], per(c[L_PAGES]), c[L_UPPAGES], per(c[L_NS]) / 1e3, c[L_NONE], c[L_EARLY], c[L_LEAK]
+        ));
+        if c[L_CHECKED] != 0 || mode == 3 {
+            s.push_str(&format!("; check: compared {}, differing {}, window events {}", c[L_CHECKED], c[L_DIFF], c[L_WINDOW]));
+        }
+        s.push('\n');
+    }
+    s
+}
+
 /// The first entry of the placement memo's set for a range.
 #[inline]
 fn place_memo_set(base: u64, size: u64, written: bool) -> usize {
@@ -13211,7 +13301,7 @@ pub fn laps_report() -> String {
         let runs = super::gpures::census_line();
         return runs + &if prog_census() { prog_census_lines() + &pass_census_lines() } else { String::new() };
     }
-    cmd_sample_line() + &draw_steps_line() + &draw::delta_line() + &draw::steps_split_line() + &shaders::prep_parts_line() + &bind_steps_line() + &pre_steps_line() + &prog_census_lines() + &pass_census_lines() + &slow_place_lines() + &shaders::fmt_census_lines()
+    cmd_sample_line() + &draw_steps_line() + &draw::delta_line() + &late_line() + &draw::steps_split_line() + &shaders::prep_parts_line() + &bind_steps_line() + &pre_steps_line() + &prog_census_lines() + &pass_census_lines() + &slow_place_lines() + &shaders::fmt_census_lines()
 }
 
 /// Shaders by total GPU time.
@@ -13283,6 +13373,7 @@ pub fn shader_profile() -> String {
     s.push_str(&super::cp::draw_state_line());
     s.push_str(&draw::draw_diff_line());
     s.push_str(&draw::delta_line());
+    s.push_str(&late_line());
     s.push_str(&draw::prep_repeat_line());
     s.push_str(&bind_steps_line());
     s.push_str(&pre_steps_line());
@@ -13458,6 +13549,16 @@ pub struct Exec {
     /// Prologue copies not recorded yet (`tune pre_merge`): (source,
     /// destination, region), recorded grouped by buffers by `end_pre`.
     pre_copies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>,
+    /// Late placement (`tune late_place`): page-rounded [lo, hi) of the read-only buffer
+    /// bindings of the batch being recorded whose placement is left for its close
+    /// (`late_flush`), a direct-mapped filter of exact repeats (cleared with it), `MAP_GEN` at
+    /// the first one, mode 3's ranges with their words' generations at bind, and whether the
+    /// placement being made is of a kind that may be left (set around the buffer bindings).
+    late: Vec<(u64, u64)>,
+    late_seen: [(u64, u64); 64],
+    late_map_gen: u64,
+    late_chk: Vec<(u64, u64, Option<(u32, u32)>)>,
+    late_ok: bool,
     /// The batch's copies for the copy queue (`Slot::xpre`, recorded by
     /// `end_xpre`), and the copy queue's timeline value the batch waits for
     /// besides its own (shared copies earlier batches made there).
@@ -15429,6 +15530,11 @@ impl Exec {
                 f3_placed: Default::default(),
                 fe2_min_want: u32::MAX,
                 pre_copies: Vec::new(),
+                late: Vec::new(),
+                late_seen: [(0, 0); 64],
+                late_map_gen: 0,
+                late_chk: Vec::new(),
+                late_ok: false,
                 xcopies: Vec::new(),
                 copy_wait: 0,
                 ring_align: c.limits.min_storage_buffer_offset_alignment.max(16),
@@ -16027,6 +16133,11 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
+        if !self.late.is_empty() {
+            // (Cannot happen: a batch's close places or drops what it left.)
+            late_add(self.c2_kind(), L_LEAK, 1);
+            self.late_clear();
+        }
         self.dyncache = Default::default();
         self.begun_at = std::time::Instant::now();
         self.begun_mark = super::timeline::mark();
@@ -16089,6 +16200,10 @@ impl Exec {
     /// when it completes).
     /// Submits the recorded batch; `why` (profiling): what ended it.
     pub fn submit_for(&mut self, why: &'static str) {
+        // (Late placement: the bindings it left are placed first, into this batch's prologue.)
+        if !self.late.is_empty() {
+            self.late_flush();
+        }
         self.label_close();
         if !self.recording {
             return;
@@ -16483,6 +16598,7 @@ impl Exec {
     /// Drops the recorded batch (process shutdown: label waits were released,
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
+        self.late_clear();
         self.label_close();
         if self.closed.is_empty() {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
@@ -16983,6 +17099,13 @@ impl Exec {
     }
 
     fn fe2_place_body(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        // (Late placement, `tune late_place`: a read-only binding's placement left for the batch's close.)
+        let lp = super::tune::late_place();
+        if lp != 0 {
+            if let Some(r) = self.late_hook(base, size, written, lp) {
+                return Some(r);
+            }
+        }
         let cm = place_census_mode();
         if cm != 0 && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
             return if cm == 1 { self.fe2_place_census(base, size, written) } else { self.fe2_place_counts(base, size, written) };
@@ -17203,6 +17326,195 @@ impl Exec {
                 self.wb_unheld |= 1u64 << crate::engine::owner(base).min(63);
             }
         }
+    }
+
+    /// Late placement (`tune late_place`): whether a read-only buffer binding's placement may be
+    /// left for the batch's close, as `fe2_place_quick`'s answer (the range inside one readable
+    /// run, its mirror pages backed) without its stamp check: (first page, end of its last page,
+    /// the epoch wanted, the mirror), or the counter of what refused it. The placement it leaves
+    /// is the full placement run later (`late_flush`): every CPU write it finds is one the
+    /// bind-time placement would have found, and the uploads go into the same batch's prologue.
+    fn late_eligible(&mut self, base: u64, size: u64, written: bool) -> Result<(u64, u64, u32, vk::Buffer), usize> {
+        use super::resident::PAGE;
+        if written {
+            return Err(L_REF_WRITTEN);
+        }
+        if self.fe2_unsized {
+            return Err(L_REF_UNSIZED);
+        }
+        if !self.late_ok
+            || !self.recording
+            || self.stopped
+            || self.past_grow
+            || self.held
+            || self.past
+            || super::resident::mirror_mode()
+            || verify::enabled()
+            || !super::tune::lane()
+            || super::fe2::callers_on()
+            || super::fe2::slow_place_us() != 0
+            || watch_range().is_some()
+            || place_census_mode() != 0
+            || laps()
+        {
+            return Err(L_REF_EXEC);
+        }
+        let end = base.checked_add(size).ok_or(L_REF_SIZE)?;
+        if size == 0 {
+            return Err(L_REF_SIZE);
+        }
+        if !super::fe2::in_span(base, size) {
+            return Err(L_REF_SPAN);
+        }
+        let lo = base & !(PAGE - 1);
+        let hi = end.next_multiple_of(PAGE);
+        if hi - lo > PAGE_MEMO_RANGE * PAGE {
+            return Err(L_REF_SIZE);
+        }
+        if !(super::tune::r2() && (end - 1) >> 16 <= (base >> 16) + 64 && crate::mem::rg_readable(base, size) == Some(true)) {
+            return Err(L_REF_READ);
+        }
+        let (mbuf, _) = super::resident::mirror_buffer().ok_or(L_REF_BACKED)?;
+        if !super::resident::backed_now(lo, hi - lo) {
+            return Err(L_REF_BACKED);
+        }
+        if self.cpw_overlaps(base, size) {
+            return Err(L_REF_CPW);
+        }
+        if !self.late.is_empty() && crate::mem::MAP_GEN.load(Ordering::Acquire) != self.late_map_gen {
+            return Err(L_REF_MAP);
+        }
+        let ep = super::precache::epoch() as u32;
+        Ok((lo, hi, self.fe2_want(ep), mbuf))
+    }
+
+    /// Late placement's hook (first in `fe2_place_body`): mode 1 counts what it would do and
+    /// answers None (the old path runs); modes 2 and 3 answer an eligible read-only binding with
+    /// the mirror's range and leave its placement for the close (mode 3 also places it now, the
+    /// old way, and compares). A written placement first places what was left on its pages.
+    fn late_hook(&mut self, base: u64, size: u64, written: bool, mode: u64) -> Option<(vk::Buffer, u64, u64)> {
+        use super::resident::{MIRROR_BASE, PAGE};
+        if written {
+            if !self.late.is_empty() {
+                let (wlo, whi) = (base & !(PAGE - 1), base.saturating_add(size).saturating_add(PAGE - 1) & !(PAGE - 1));
+                if self.late.iter().any(|&(a, b)| a < whi && wlo < b) {
+                    late_add(self.c2_kind(), L_EARLY, 1);
+                    self.late_flush();
+                }
+            }
+            return None;
+        }
+        let k = self.c2_kind();
+        late_add(k, L_SEEN, 1);
+        let (lo, hi, want, mbuf) = match self.late_eligible(base, size, written) {
+            Ok(v) => v,
+            Err(r) => {
+                late_add(k, r, 1);
+                return None;
+            }
+        };
+        late_add(k, L_ELIGIBLE, 1);
+        // (An exact repeat of a range this batch left is not left twice: the filter is exact, a
+        // slot holds the pair itself.)
+        let h = ((lo >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi >> 12).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> 58;
+        if self.late_seen[h as usize] == (lo, hi) {
+            late_add(k, L_REPEAT, 1);
+        } else {
+            self.late_seen[h as usize] = (lo, hi);
+            if self.late.is_empty() {
+                self.late_map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
+            }
+            self.late.push((lo, hi));
+            late_add(k, L_APPENDED, 1);
+            if mode == 3 {
+                self.late_chk.push((lo, hi, memo_gens(lo, hi - lo)));
+            }
+        }
+        if mode == 1 {
+            return None;
+        }
+        self.fe2_min_want = self.fe2_min_want.min(want);
+        let r = (mbuf, base - MIRROR_BASE, hi - base);
+        if mode == 3 {
+            // (The full placement now, the old way, compared.)
+            let full = self.fe2_place_memo(base, size, written);
+            late_add(k, L_CHECKED, 1);
+            if full != Some(r) {
+                late_add(k, L_DIFF, 1);
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::info!("gpu[{}]: late placement check: {base:#x}+{size:#x} answered {r:x?}, placed {full:x?}", self.name);
+                }
+            }
+        }
+        Some(r)
+    }
+
+    /// Drops what late placement left for the batch (it is discarded, or begins anew).
+    fn late_clear(&mut self) {
+        if !self.late.is_empty() {
+            self.late.clear();
+            self.late_seen = [(0, 0); 64];
+        }
+        self.late_chk.clear();
+    }
+
+    /// Places what late placement left for the batch being recorded: the ranges sorted and merged
+    /// into intervals (overlapping or touching ones, at most 256 pages each), one full
+    /// placement of each, its uploads into the prologue. Mode 1 only counts the intervals.
+    fn late_flush(&mut self) {
+        use super::resident::PAGE;
+        if self.late.is_empty() {
+            self.late_clear();
+            return;
+        }
+        let mode = super::tune::late_place();
+        let k = self.c2_kind();
+        let t = std::time::Instant::now();
+        let mut late = std::mem::take(&mut self.late);
+        let mut chk = std::mem::take(&mut self.late_chk);
+        self.late_seen = [(0, 0); 64];
+        late.sort_unstable();
+        let mut ints: Vec<(u64, u64)> = Vec::with_capacity(late.len().min(64));
+        for &(a, b) in &late {
+            match ints.last_mut() {
+                Some(l) if a <= l.1 && b.max(l.1) - l.0 <= 256 * PAGE => l.1 = l.1.max(b),
+                _ => ints.push((a, b)),
+            }
+        }
+        late_add(k, L_BATCHES, 1);
+        late_add(k, L_INTERVALS, ints.len() as u64);
+        if mode >= 2 && self.recording {
+            if mode == 3 {
+                // (Window events: a range whose words' generations moved since its bind, or whose
+                // pages are no longer current as the full placement then left them.)
+                let ep = super::precache::epoch() as u32;
+                let want = self.fe2_want(ep);
+                for &(a, b, g) in &chk {
+                    if memo_gens(a, b - a) != g || !super::fe2::quick_fine(a, b, want) {
+                        late_add(k, L_WINDOW, 1);
+                    }
+                }
+            }
+            let up0 = self.fe2_up.len();
+            let was_unsized = std::mem::replace(&mut self.fe2_unsized, false);
+            let mut pages = 0;
+            for &(a, b) in &ints {
+                pages += (b - a) / PAGE;
+                if self.fe2_place_inner(a, b - a, false).is_none() {
+                    late_add(k, L_NONE, 1);
+                }
+            }
+            self.fe2_unsized = was_unsized;
+            let up: u64 = self.fe2_up.get(up0..).map_or(0, |u| u.iter().map(|&(a, b)| (b - a) / PAGE).sum());
+            late_add(k, L_PAGES, pages);
+            late_add(k, L_UPPAGES, up);
+        }
+        late_add(k, L_NS, t.elapsed().as_nanos() as u64);
+        late.clear();
+        chk.clear();
+        self.late = late;
+        self.late_chk = chk;
     }
 
     /// The thread kind of the counts-only census: 0 gfx main, 1 gfx parallel worker, 2 compute
@@ -18136,6 +18448,9 @@ impl Exec {
     /// `fe2_scatter` at site `site` (`tune wb_probe_site`; 1 a close, 2
     /// before a CP write the GPU performs).
     fn fe2_scatter_at(&mut self, site: u8) -> bool {
+        if site != 1 && !self.late.is_empty() {
+            self.late_flush();
+        }
         // (`DS_PROFILE_GPU_STAMPS=seg`: a segment of its own, `front end 2
         // write-backs`; its own barriers write no segment stamps, and its
         // time went to the commands before it.)
@@ -21036,6 +21351,10 @@ impl Exec {
         if !self.recording {
             return false;
         }
+        // (Late placement: what it left is placed before a write the GPU performs.)
+        if !self.late.is_empty() {
+            self.late_flush();
+        }
         self.gpu_writes_open = true;
         if super::vk::labels_on() {
             let l = format!("{} cp write", self.name);
@@ -22215,6 +22534,7 @@ impl Exec {
     /// closed batches and its open one (begun past the run: the batch
     /// before it was submitted) never go to the GPU.
     pub fn past_drop(&mut self) {
+        self.late_clear();
         super::forward::hold_drop();
         super::forward::drop_entries(&std::mem::take(&mut self.forward_ids));
         self.discard_closed();
@@ -22790,6 +23110,10 @@ impl Exec {
     /// Drops the batches this deferred executor closed after the first `keep` (a held run's
     /// chunks not taken: cancelled, failed, or their stretch dropped).
     pub fn discard_closed_tail(&mut self, keep: usize) {
+        // (An open batch's own late bindings stay: only a batch not recording has none to drop.)
+        if !self.recording {
+            self.late_clear();
+        }
         if keep == 0 {
             self.discard_closed();
             return;
@@ -22826,6 +23150,9 @@ impl Exec {
     /// Drops the batches this deferred executor closed (never submitted):
     /// their slots are reset for reuse.
     pub fn discard_closed(&mut self) {
+        if !self.recording {
+            self.late_clear();
+        }
         let c = ctx();
         if super::tune::race_checks() {
             self.clear_open_writes(None);
@@ -23105,7 +23432,9 @@ impl Exec {
                                 }
                             }
                             self.fe2_unsized = matches!(*res_i, Resolved::Global(_, None));
+                            self.late_ok = true;
                             let r = self.fe2_place(base, size, found.tr.plan.resources[i].written);
+                            self.late_ok = false;
                             self.fe2_unsized = false;
                             r
                         } else if read_only && super::resident::enabled() {
@@ -24032,7 +24361,9 @@ impl Exec {
             }
             self.join_breads.push((base, size));
             self.fe2_unsized = false;
+            self.late_ok = true;
             let placed = self.fe2_place(base, size, false);
+            self.late_ok = false;
             if self.stopped {
                 return Err(STOPPED.into());
             }
@@ -26043,6 +26374,7 @@ pub fn status() -> String {
         + &super::cp::draw_state_line()
         + &draw::draw_diff_line()
         + &draw::delta_line()
+        + &late_line()
         + &draw::prep_repeat_line()
         + &draw::batch_line()
         + &super::xwait::status()

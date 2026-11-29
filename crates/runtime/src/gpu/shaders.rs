@@ -1858,7 +1858,15 @@ pub fn prep_parts_line() -> String {
     s
 }
 
+/// `prepare_compute` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
+    if super::reuse::on() {
+        return super::reuse::timed_prep(super::reuse::COMPUTE, || prepare_compute_inner(cp, wave64));
+    }
+    prepare_compute_inner(cp, wave64)
+}
+
+fn prepare_compute_inner<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
     if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
         return prepare_compute_r2(cp, wave64);
     }
@@ -2522,7 +2530,15 @@ fn mrtz_census() -> bool {
     *MRTZ_CENSUS.get_or_init(|| std::env::var("DS_MRTZ_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// `prepare_ps` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    if super::reuse::on() {
+        return super::reuse::timed_prep(super::reuse::PIXEL, || prepare_ps_inner(cp));
+    }
+    prepare_ps_inner(cp)
+}
+
+fn prepare_ps_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !super::exec::profiling_on() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         return prepare_ps_r2(cp);
     }
@@ -2971,7 +2987,15 @@ const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
+/// `prepare_ngg` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    if super::reuse::on() {
+        return super::reuse::timed_prep(super::reuse::VERTEX, || prepare_ngg_inner(cp));
+    }
+    prepare_ngg_inner(cp)
+}
+
+fn prepare_ngg_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {

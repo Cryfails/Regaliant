@@ -1210,6 +1210,13 @@ pub fn view() -> Option<(u64, menubox::View)> {
         let g = MENU.lock();
         (g.sel, g.status.clone(), g.hover, g.held, g.popup, g.nav_visible)
     };
+    // (Only the parts that are drawn differently under the pointer count: moving over a label, a
+    // "(?)" or the panel must not redraw the whole window.)
+    let drawn = |h: Hit| match h {
+        Hit::Item(_) | Hit::CloseX | Hit::CloseButton => h,
+        _ => Hit::None,
+    };
+    let (hover, held) = (drawn(hover), drawn(held));
     let v = make_view(sel, status, hover, held, popup, nav);
     Some((hash_of(&v), v))
 }

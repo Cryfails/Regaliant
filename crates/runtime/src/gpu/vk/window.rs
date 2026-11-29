@@ -625,7 +625,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => {
             TRACKING.store(false, Ordering::Relaxed);
-            crate::testmenu::mouse_leave();
+            // (Not while the title-bar drag holds the mouse: SetCapture can post a leave, and the
+            // drag ends on the release or WM_CAPTURECHANGED.)
+            if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() } != hwnd {
+                crate::testmenu::mouse_leave();
+            }
             0
         }
         // The capture the title-bar drag took is gone: the drag and the press end.

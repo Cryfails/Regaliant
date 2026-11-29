@@ -8618,7 +8618,8 @@ fn run(rx: Receiver<Msg>) {
         // (Every page wanted, `DS_NATIVE_ALONE_EXACT_ALL`: a ring four times as large, ~277 MiB;
         // 16,384 records dropped 260,622 pages in the title's first 254 gathers, run -171219.)
         // (`=later`: the large ring for `native coherent`.)
-        let all = matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later"));
+        // (With imports the gather stores most pages straight into guest memory: the ring as usual.)
+        let all = matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) && std::env::var("DS_NATIVE_ALONE_IMPORTS").ok().as_deref() != Some("1");
         match ex.enable_marks(if all { 4 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS }) {
             Ok(()) => {
                 ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);

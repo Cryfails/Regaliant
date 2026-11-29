@@ -4,7 +4,7 @@
 //! of guest memory read it through them (`Exec::copy_imports`), both in the GPU's order, so no
 //! CPU thread has to wait for the GPU between a write-back and a copy.
 //!
-//! Windows of 16 MiB clipped to the guest mapping run there (main's import windows' size), made
+//! Windows of 4 MiB clipped to the guest mapping run there, made
 //! on demand from the executor's thread (`ask`: the gather's ring records, the uploads), dropped
 //! when their memory's mapping changes (`remapped`, from main's remap notice through
 //! `ww::host_written`) and freed once the executor's GPU has passed the work that may use them.
@@ -15,11 +15,13 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Import windows (main's import windows' size).
-const WINDOW: u64 = 16 << 20;
+/// Import windows: 4 MiB, clipped to the mapping run. (16 MiB, main's size, pinned 3.75 GB of
+/// guest memory at the gate, much of it never used, and took ~1 GB more of the PC's free memory
+/// than the same run without imports: the memory guard stopped it, run -175843.)
+const WINDOW: u64 = 4 << 20;
 /// Live imports at most: the driver's memory allocations are ~4,096 in all on Windows, and the
 /// executor's images and buffers take their share.
-const MAX_LIVE: usize = 1500;
+const MAX_LIVE: usize = 2500;
 
 static ON: AtomicBool = AtomicBool::new(false);
 /// Guest addresses whose windows are wanted imported (blocks, deduplicated as they come).

@@ -301,7 +301,18 @@ fn exec_write_seq(p: u64) -> u32 {
 /// Page `p` (hash `h`) is in the mirror as its last copy left it: that copy was of these bytes and
 /// no write of the executor's work came after its upload.
 fn own_same(last: &HashMap<u64, (u64, u32)>, p: u64, h: u64) -> bool {
-    last.get(&p).is_some_and(|&(h0, k0)| h0 == h && k0 >= exec_write_seq(p))
+    // (`DS_NATIVE_EXEC_OWN_SEQ=1`: a copy stands only while no write of the executor's work came
+    // after it. Off: unchanged since the last copy is enough. With it, gameplay grew colour glows
+    // in 6 of 6 gate runs (runs -030506 to -034804) against 2 clean of 2 without: retaken every
+    // frame from guest memory, pages the executor's work writes (the lights' lists, built in
+    // another order than main's) took main's bytes beside the executor's.)
+    last.get(&p).is_some_and(|&(h0, k0)| h0 == h && (!own_seq() || k0 >= exec_write_seq(p)))
+}
+
+/// `DS_NATIVE_EXEC_OWN_SEQ=1` (`own_same`).
+fn own_seq() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_SEQ").ok().as_deref() == Some("1"))
 }
 
 /// The pages of `spans` (page intervals) the CPU wrote by the write watch (looked at in windows

@@ -217,7 +217,48 @@ pub struct Run {
     cen_end: AtomicU64,
     /// When main's own part of the run ended (ns since `born`; 0: not noted; `DS_RUN_CENSUS`).
     main_end: AtomicU64,
+    /// A graphics run that goes across events (`tune run_events`): what its parts write on
+    /// the GPU (None: it goes across none).
+    pub ev: Option<Arc<RunWrites>>,
 }
+
+/// What the parts of a graphics run that goes across events (`tune run_events`) write on the
+/// GPU: part 0 the main command processor's own, part i + 1 chunk i (with what the main command
+/// processor recorded of it after a stop). Before an event a run's commands do not depend on
+/// each other's GPU writes; after one a chunk's CPU read (`Exec::sync_for`) may read what an
+/// earlier part's GPU work, not yet submitted, will write. Such a read stops the chunk when the
+/// earlier part's writes are known then (`Exec::ev_read`); else it is checked once they are
+/// (before the chunk's turn and at it, `Exec::ev_validate`), and a hit drops the chunk's batches
+/// and the rest of the run (later chunks may leave uploads to its claims), recorded by the
+/// main command processor from the chunk's start after the earlier parts were submitted.
+pub struct RunWrites {
+    /// The run's first event it goes across (its packet's address).
+    pub first_event: u64,
+    /// Per part, its writes once all are known (set once).
+    parts: Box<[std::sync::OnceLock<super::ranges::Ranges>]>,
+}
+
+impl RunWrites {
+    pub fn new(parts: usize, first_event: u64) -> RunWrites {
+        RunWrites { first_event, parts: (0..parts).map(|_| std::sync::OnceLock::new()).collect() }
+    }
+
+    /// Part `part`'s writes, all of them (a later publication of the same part is ignored: a
+    /// chunk that ran to its end published its own, and the main command processor added none).
+    pub fn publish(&self, part: usize, w: super::ranges::Ranges) {
+        if let Some(p) = self.parts.get(part) {
+            let _ = p.set(w);
+        }
+    }
+
+    /// Part `part`'s writes, once known.
+    pub fn part(&self, part: usize) -> Option<&super::ranges::Ranges> {
+        self.parts.get(part)?.get()
+    }
+}
+
+/// Why a chunk of a run across events was dropped at its turn (`RunWrites`).
+pub const EV_DROP: &str = "read an earlier part's GPU writes after an event (dropped at its turn)";
 
 /// Run ids (`Run::id`; 0: none).
 static RUN_IDS: AtomicU64 = AtomicU64::new(1);
@@ -263,6 +304,7 @@ impl Run {
             by_main: (0..m).map(|_| AtomicBool::new(false)).collect(),
             cen_end: AtomicU64::new(0),
             main_end: AtomicU64::new(0),
+            ev: None,
         }
     }
 
@@ -774,6 +816,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
         cp.chunk_start();
+        cp.ev_chunk_begin(run.ev.clone(), i + 1, from);
         if run.held {
             cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone());
         }
@@ -797,6 +840,18 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             }
             continue;
         }
+        // (`tune run_events`: its writes are known to the later chunks now; its CPU reads after an
+        // event are checked against the earlier parts' writes known now, the rest at its turn.)
+        if let Some(reg) = run.ev.as_deref() {
+            if stopped.is_none() && !failed {
+                reg.publish(i + 1, cp.worker_writes());
+            }
+            if !failed {
+                cp.ev_validate(false);
+            }
+        }
+        // (A stopped chunk's writes: the main command processor's record of its part adds them.)
+        let ev_stop = run.ev.is_some() && stopped.is_some();
         lap(3, &mut t);
         if rc {
             run.cen_end.fetch_max(run.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -810,7 +865,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         // batches' writes, why it stopped, the registers at its end, the timings).
         let pre = if mode != 0 && !failed {
             let tp = std::time::Instant::now();
-            let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+            let writes = if super::runprobe::on() || super::tune::past_runs() || ev_stop { cp.worker_writes() } else { Default::default() };
             let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
             let state = cp.chunk_state();
             let costs = cp.chunk_costs.take().unwrap_or_default();
@@ -857,7 +912,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             }
         }
         let tc = rc.then(std::time::Instant::now);
-        commit(run, i, cp, stopped, failed, state, pre);
+        commit(run, i, cp, stopped, failed, state, pre, from);
         if let Some(tc) = tc {
             super::runcensus::chunk_end(run.id, tc.elapsed().as_nanos() as u64, rec_ns);
         }
@@ -868,17 +923,23 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
 /// before its turn: discarded, not posted): submitted and posted, or
 /// discarded and posted for the main command processor to record again;
 /// one that ran to its end gives the next chunk its turn.
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>) {
+#[allow(clippy::too_many_arguments)]
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
-    if run.turn_mode == 2 && granted && !failed && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    // (`tune run_events`: at its turn every earlier part's writes are known; a CPU read after an
+    // event of what one writes drops the chunk, recorded by the main command processor from its
+    // start, `RunWrites`.)
+    let ev_drop = granted && !failed && run.ev.is_some() && cp.ev_validate(true);
+    let stopped = if ev_drop { Some(from) } else { stopped };
+    if run.turn_mode == 2 && granted && !failed && !ev_drop && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // The next chunk spins through this commit and takes its turn without a wake-up.
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(run.words[i + 1].as_ptr() as *const core::ffi::c_void) };
         TURNQ[7].fetch_add(1, Ordering::Relaxed);
     }
-    if !granted || failed {
-        // Cancelled before its turn or failed (the main command processor
-        // executes it from its start): never submitted.
+    if !granted || failed || ev_drop {
+        // Cancelled before its turn, failed or dropped (the main command
+        // processor executes it from its start): never submitted.
         cp.worker_discard();
     }
     if !granted {
@@ -886,11 +947,14 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     }
     let done = if failed {
         Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+    } else if ev_drop {
+        super::cp::RUN_EVENT_READS[1].fetch_add(1, Ordering::Relaxed);
+        Done { stopped, state: *state, last: None, why: EV_DROP, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else if let Some(p) = pre {
         let last = submit_timed(&mut cp);
         Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
-        let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+        let writes = if super::runprobe::on() || super::tune::past_runs() || (run.ev.is_some() && stopped.is_some()) { cp.worker_writes() } else { Default::default() };
         let last = submit_timed(&mut cp);
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();

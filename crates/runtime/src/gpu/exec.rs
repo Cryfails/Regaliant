@@ -9706,6 +9706,21 @@ pub struct HeldChunk {
 /// its own, an image it overwrote.
 pub static HELD_RUN_STOPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// A parallel worker's chunk of a run across events (`Exec::ev_run`, `par::RunWrites`).
+struct EvChunk {
+    reg: std::sync::Arc<super::par::RunWrites>,
+    /// Its part (the chunk's index + 1): parts 0 .. part come before it.
+    part: usize,
+    /// It is past the run's first event: its CPU reads are checked.
+    after: bool,
+    /// Its CPU reads checked against no more than some of the earlier parts (not all known yet).
+    reads: super::ranges::Ranges,
+    /// The earlier parts all of `reads` was checked against.
+    checked: Vec<bool>,
+    /// A read met an earlier part's writes (`ev_validate`).
+    hit: bool,
+}
+
 /// Stretches past label waits checked again at their label
 /// (`Exec::past_current_for`): [stretches, ranges, found stale, ns].
 pub static PAST_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -12546,6 +12561,13 @@ pub struct Exec {
     /// fast clears or overwrites of (a use stops the chunk); its closed batches before the chunk.
     held_run_writes: Option<std::sync::Arc<super::ranges::Ranges>>,
     held_run_keys: Option<std::sync::Arc<HashMap<super::images::ImageKey, u8>>>,
+    /// A parallel worker recording a chunk of a run across events (`tune run_events`,
+    /// `par::RunWrites`): its CPU reads after the run's first event are checked against the
+    /// GPU writes of the run's earlier parts.
+    ev_run: Option<Box<EvChunk>>,
+    /// The main command processor's part of a run across events: the GPU writes it records
+    /// (`note_since`; None: not noted), its part's in `par::RunWrites` at the next collect.
+    ev_acc: Option<super::ranges::Ranges>,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -14317,6 +14339,8 @@ impl Exec {
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
+                ev_run: None,
+                ev_acc: None,
                 held_run_keys: None,
                 held_run_metas: None,
                 held_claimed: HashMap::new(),
@@ -18597,6 +18621,12 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        // (`tune run_events`: a worker's chunk past an event its run goes across may read what an
+        // earlier part of the run writes, not submitted yet: checked before the quick answer,
+        // which knows only submitted work.)
+        if self.ev_run.is_some() && self.ev_read(reads) {
+            return true;
+        }
         if self.sync_quick(reads) {
             if laps() {
                 sync_quick_count();
@@ -19846,6 +19876,10 @@ impl Exec {
 
     /// A GPU write of [a, a + n) recorded in this batch (`since_barrier`).
     fn note_since(&mut self, a: u64, n: u64) {
+        // (`tune run_events`: the main command processor's part of a run across events.)
+        if let Some(w) = self.ev_acc.as_mut() {
+            w.insert(a, n);
+        }
         if let Some(v) = self.since_barrier.as_mut() {
             if v.len() < if super::tune::race_checks() { 4096 } else if unordered_diag() { 65536 } else { SINCE_MAX } {
                 v.push((a, n));
@@ -20376,6 +20410,102 @@ impl Exec {
         self.held_run_keys = Some(keys);
         self.held_run_metas = None;
         self.held_claimed.clear();
+    }
+
+    /// A parallel worker's chunk begins (`Cp::ev_chunk_begin`): of a run across events, its part
+    /// and whether it starts past the run's first event (None: a run across none).
+    pub fn ev_chunk_begin(&mut self, ev: Option<(std::sync::Arc<super::par::RunWrites>, usize, bool)>) {
+        self.ev_run = ev.map(|(reg, part, after)| Box::new(EvChunk { reg, part, after, reads: super::ranges::Ranges::new(), checked: Vec::new(), hit: false }));
+    }
+
+    /// The worker's chunk went across an event: its CPU reads from here on are checked.
+    pub fn ev_crossed(&mut self) {
+        if let Some(ev) = self.ev_run.as_deref_mut() {
+            ev.after = true;
+        }
+    }
+
+    /// A CPU read of a worker's chunk past its run's first event (`sync_for`): stopped there
+    /// when an earlier part of the run whose writes are known writes into it (the main command
+    /// processor records it after that part was submitted); kept for `ev_validate` while some
+    /// earlier part's are not known. True: stopped.
+    fn ev_read(&mut self, reads: &[(u64, u64)]) -> bool {
+        let Some(ev) = self.ev_run.as_deref_mut().filter(|e| e.after) else { return false };
+        let mut open = false;
+        let mut hit = false;
+        for p in 0..ev.part {
+            match ev.reg.part(p) {
+                Some(w) if w.overlaps_any(reads) => {
+                    hit = true;
+                    break;
+                }
+                Some(_) => {}
+                None => open = true,
+            }
+        }
+        if hit {
+            super::cp::RUN_EVENT_READS[0].fetch_add(1, Ordering::Relaxed);
+            self.stop("reads an earlier part's GPU writes after an event");
+            return true;
+        }
+        if open {
+            for &(a, n) in reads {
+                ev.reads.insert(a, n);
+            }
+        }
+        false
+    }
+
+    /// The worker's chunk's CPU reads kept by `ev_read`, checked against the earlier parts'
+    /// writes known now (`all`: at its turn, when all must be; a part not known counts as a
+    /// hit). True: one met them (the chunk is dropped at its turn, `par::commit`).
+    pub fn ev_validate(&mut self, all: bool) -> bool {
+        let Some(ev) = self.ev_run.as_deref_mut() else { return false };
+        if ev.hit {
+            return true;
+        }
+        if ev.reads.is_empty() {
+            return false;
+        }
+        ev.checked.resize(ev.part, false);
+        for p in 0..ev.part {
+            if ev.checked[p] {
+                continue;
+            }
+            match ev.reg.part(p) {
+                Some(w) => {
+                    // (The smaller set looked up in the other.)
+                    let met = if w.len() < ev.reads.len() { w.iter().any(|(a, n)| ev.reads.overlaps(a, n)) } else { ev.reads.iter().any(|(a, n)| w.overlaps(a, n)) };
+                    if met {
+                        ev.hit = true;
+                        return true;
+                    }
+                    ev.checked[p] = true;
+                }
+                None if all => {
+                    ev.hit = true;
+                    return true;
+                }
+                None => {}
+            }
+        }
+        false
+    }
+
+    /// The main command processor's note of the GPU writes it records for its part of a run
+    /// across events begins (empty) or ends (`par::RunWrites`).
+    pub fn ev_acc_set(&mut self, on: bool) {
+        self.ev_acc = on.then(super::ranges::Ranges::new);
+    }
+
+    /// The GPU writes it noted since the last take (None: none noted), its note begun again
+    /// (`keep`) or ended.
+    pub fn ev_acc_take(&mut self, keep: bool) -> Option<super::ranges::Ranges> {
+        let w = self.ev_acc.take();
+        if keep && w.is_some() {
+            self.ev_acc = Some(super::ranges::Ranges::new());
+        }
+        w
     }
 
     /// The held chunk's end (its batch closed): its record; the executor records as a

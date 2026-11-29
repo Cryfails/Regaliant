@@ -556,6 +556,21 @@ struct ParRun {
     held: bool,
     /// Its stretch settled before all its chunks were collected (`past_wait_settle`).
     unheld: Option<Box<Unheld>>,
+    /// A run across events (`par::Run::ev`): the writes of the chunk that stopped last, before
+    /// its stop (its part's writes with what this command processor records of it next).
+    ev_prefix: Option<super::ranges::Ranges>,
+}
+
+/// `tune run_events`: the main command processor's record of part `part` of the run `pr` ends (its
+/// own part, or the rest of a stopped chunk): the part's writes are known (`par::RunWrites`), its
+/// executor's note of them begun again for the next part (`keep`) or ended.
+fn ev_publish(exec: &mut Option<Box<super::exec::Exec>>, pr: &mut ParRun, part: usize, keep: bool) {
+    let Some(reg) = pr.run.ev.as_deref() else { return };
+    let mut w = exec.as_mut().and_then(|e| e.ev_acc_take(keep)).unwrap_or_default();
+    if let Some(p) = pr.ev_prefix.take() {
+        w.extend(&p);
+    }
+    reg.publish(part, w);
 }
 
 /// A held run whose stretch settled before all its chunks were collected (`Cp::
@@ -588,6 +603,9 @@ struct PlanScan {
     /// run of its own before, recorded by the command processor alone).
     ev: [u32; RUN_EVENT_KINDS],
     serial: u32,
+    /// The first event it goes across (its packet; u64::MAX: none): CPU reads after it are
+    /// checked against the GPU writes of the run's earlier parts (`par::RunWrites`).
+    first_ev: u64,
 }
 
 /// A split run's chunks (`Cp::plan_chunks`): the main command processor's command count,
@@ -1096,6 +1114,10 @@ static RUN_EVENTS_BY: [AtomicU64; RUN_EVENT_KINDS] = [const { AtomicU64::new(0) 
 /// Batches whose leading barrier was kept for an event before their first command
 /// (`Exec::note_sync_seam`).
 pub static RUN_EVENT_LEADS: AtomicU64 = AtomicU64::new(0);
+/// Chunks of runs across events whose CPU read after an event met an earlier part's GPU writes
+/// (`par::RunWrites`): [stopped at the read (the writes known then), dropped at their turn (the
+/// rest of their run cancelled)].
+pub static RUN_EVENT_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The runs' status line's part for `RUN_EVENTS` (empty while it counted nothing).
 fn run_events_part() -> String {
@@ -1110,7 +1132,7 @@ fn run_events_part() -> String {
         .map(|(&(t, _, name), c)| format!("{name} ({t:#x}) {}", c.load(Ordering::Relaxed)))
         .collect();
     format!(
-        "; runs across events (tune run_events {}): planned {}, split {} ({} commands no longer recorded serially; {} events crossed: {}), ended before an indirect command after one {}, leading barriers kept for one {}",
+        "; runs across events (tune run_events {}): planned {}, split {} ({} commands no longer recorded serially; {} events crossed: {}), ended before an indirect command after one {}, leading barriers kept for one {}; chunks whose CPU read after one met an earlier part's GPU writes: stopped there {}, dropped at their turn {}",
         super::tune::run_events(),
         v[0],
         v[1],
@@ -1118,7 +1140,9 @@ fn run_events_part() -> String {
         v[4],
         if by.is_empty() { "none".to_string() } else { by.join(", ") },
         v[3],
-        RUN_EVENT_LEADS.load(Ordering::Relaxed)
+        RUN_EVENT_LEADS.load(Ordering::Relaxed),
+        RUN_EVENT_READS[0].load(Ordering::Relaxed),
+        RUN_EVENT_READS[1].load(Ordering::Relaxed)
     )
 }
 
@@ -2861,6 +2885,12 @@ impl Cp {
                     s.cancel();
                 }
             }
+            // (Its CPU reads from here on are checked against the run's earlier parts' writes.)
+            if crossed {
+                if let Some(e) = self.exec.as_mut() {
+                    e.ev_crossed();
+                }
+            }
             if self.exec.as_ref().is_some_and(|e| e.stopped) {
                 super::par::COMMANDS.fetch_add(commands, Ordering::Relaxed);
                 self.drop_ahead();
@@ -3306,6 +3336,24 @@ impl Cp {
         self.exec.as_mut().and_then(|e| e.submit_closed())
     }
 
+    /// A chunk `part` (chunk index + 1) of a run begins on this worker from `from`: with `reg`, the
+    /// run goes across events (`par::RunWrites`), and its CPU reads after the first are checked.
+    pub fn ev_chunk_begin(&mut self, reg: Option<Arc<super::par::RunWrites>>, part: usize, from: u64) {
+        if let Some(e) = self.exec.as_mut() {
+            e.ev_chunk_begin(reg.map(|r| {
+                let after = r.first_event < from;
+                (r, part, after)
+            }));
+        }
+    }
+
+    /// This worker's chunk read on the CPU after an event what an earlier part of its run
+    /// writes, checked against the parts whose writes are known (`all`: every earlier part's
+    /// must be, its turn came; `Exec::ev_validate`).
+    pub fn ev_validate(&mut self, all: bool) -> bool {
+        self.exec.as_mut().is_some_and(|e| e.ev_validate(all))
+    }
+
     /// Drops the batches this worker closed (a cancelled parallel run).
     pub fn worker_discard(&mut self) {
         if let Some(e) = self.exec.as_mut() {
@@ -3569,6 +3617,7 @@ impl Cp {
         let mut ev = [0u32; RUN_EVENT_KINDS];
         let mut crossed = false;
         let mut pend: Option<(u64, [u32; RUN_EVENT_KINDS])> = None;
+        let mut first_ev = u64::MAX;
         let (mut seg, mut serial) = (0u32, 0u32);
         let seg_min = if cross { super::par::graphics_min() as u32 } else { 0 };
         let run_end = loop {
@@ -3612,10 +3661,11 @@ impl Cp {
                     why = RUN_END_INDIRECT;
                     break c;
                 }
-                if let Some((_, k)) = pend.take() {
+                if let Some((e_at, k)) = pend.take() {
                     for (a, b) in ev.iter_mut().zip(k) {
                         *a += b;
                     }
+                    first_ev = first_ev.min(e_at);
                     crossed = true;
                     sync = true;
                     if seg < seg_min {
@@ -3707,7 +3757,7 @@ impl Cp {
         if crossed && seg < seg_min {
             serial += seg;
         }
-        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial }
+        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
@@ -3933,7 +3983,7 @@ impl Cp {
             }
             None => (self.plan_scan(f, from, end), None),
         };
-        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial } = scan;
+        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         // (`tune run_events`: its events counted once it is split, below.)
@@ -4150,6 +4200,14 @@ impl Cp {
         }
         // (Its workers check as of this command processor's view now.)
         run.fe2_view = self.fe2_view.as_ref().map_or(super::fe2::NO_VIEW, |c| c.load(Ordering::Acquire));
+        // (`tune run_events`: across events its parts' GPU writes are noted for the later chunks'
+        // CPU reads, `par::RunWrites`; this command processor's from its own part on.)
+        if ev_n > 0 && !held_run {
+            run.ev = Some(Arc::new(super::par::RunWrites::new(starts.len() + 1, first_ev)));
+        }
+        if let Some(e) = self.exec.as_mut() {
+            e.ev_acc_set(run.ev.is_some());
+        }
         let run = Arc::new(run);
         // Its own part, queued before the workers' chunks: part 0 of the run
         // (not past a run or held: then it has none before them).
@@ -4175,7 +4233,7 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, ev_prefix: None });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -4207,6 +4265,11 @@ impl Cp {
         if i == 0 && super::runcensus::on() {
             run.census_main_end();
         }
+        // (`tune run_events`: what it recorded since the last collect is part i, before the chunk's
+        // turn checks its reads.)
+        if let Some(pr) = self.par.as_mut() {
+            ev_publish(&mut self.exec, pr, i, !last);
+        }
         self.submit_gpu("par");
         run.grant(i);
         let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
@@ -4235,6 +4298,16 @@ impl Cp {
         }
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
+        }
+        if done.why == super::par::EV_DROP {
+            // (`tune run_events`: dropped at its turn. Later chunks may have left pages to its
+            // uploads' claims: the rest of the run goes too, recorded here from the chunk's
+            // start after the earlier parts, submitted.)
+            self.par_cancel();
+        } else if done.stopped.is_some() {
+            if let Some(pr) = self.par.as_mut().filter(|p| p.run.ev.is_some()) {
+                pr.ev_prefix = Some(done.writes.clone());
+            }
         }
         if let Some((sig, n, first)) = cost_key {
             self.note_chunk_costs(sig, n, first, &done.costs);
@@ -4837,6 +4910,8 @@ impl Cp {
         if self.shape() {
             crate::info!("cb shape: past a run of {} chunks from {:#x} to {:#x}, depth {}", pr.starts.len(), pr.starts.first().copied().unwrap_or(0), pr.end, self.depth);
         }
+        // (`tune run_events`: its own part's writes known; what it records past the run comes later.)
+        ev_publish(&mut self.exec, &mut pr, 0, false);
         self.submit_gpu("par");
         pr.run.grant(0);
         let end_state = pr.end_state.take().unwrap();
@@ -4872,6 +4947,7 @@ impl Cp {
         let mut writes = super::ranges::Ranges::new();
         let mut end_state: Option<ChunkState> = None;
         let mut stopped: Option<(u64, ChunkState)> = None;
+        let mut ev_drop = false;
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
@@ -4893,6 +4969,13 @@ impl Cp {
             if let Some(s) = done.stopped {
                 super::par::note_stop(done.why);
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
+                // (`tune run_events`: a chunk dropped at its turn ends the run, `par_collect`; a
+                // stopped one's writes before its stop are its part's with the rest recorded here.)
+                if done.why == super::par::EV_DROP {
+                    ev_drop = true;
+                } else if pr.run.ev.is_some() {
+                    pr.ev_prefix = Some(done.writes.clone());
+                }
                 stopped = Some((s, done.state));
                 break;
             }
@@ -4945,7 +5028,20 @@ impl Cp {
         let to = match stopped {
             Some((s, st)) => {
                 self.set_chunk_state(&st);
-                if pr.next < pr.starts.len() {
+                if ev_drop {
+                    // (The rest of the run goes too: later chunks may have left pages to the
+                    // dropped one's uploads' claims, as `par_collect` cancels it.)
+                    if pr.next < pr.starts.len() {
+                        pr.run.cancel();
+                        super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if pr.next < pr.starts.len() {
+                    // (What it records of the stopped chunk is that chunk's part.)
+                    if pr.run.ev.is_some() {
+                        if let Some(e) = self.exec.as_mut() {
+                            e.ev_acc_set(true);
+                        }
+                    }
                     self.par = Some(pr);
                 }
                 s
@@ -5005,6 +5101,9 @@ impl Cp {
     /// chunk or the rest of a stopped one); their chunks are executed here.
     fn par_cancel(&mut self) {
         let Some(pr) = self.par.take() else { return };
+        if let Some(e) = self.exec.as_mut() {
+            e.ev_acc_set(false);
+        }
         pr.run.cancel();
         super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
         if pr.held {
@@ -8154,6 +8253,24 @@ mod tests {
         for t in [0x15u32, 0x1E, 0x04, 0x14, 0x28, 0x2F, 0x30] {
             assert_eq!(run_event_kind_at(3, 1, t), None, "event {t:#x}");
         }
+    }
+
+    /// `tune run_events`: a run part's GPU writes are known once (a later publication, the main
+    /// command processor's after a chunk that ran to its end and published its own, is ignored);
+    /// a part not published, or past the run's parts, is not known.
+    #[test]
+    fn run_events_part_writes_known_once() {
+        use super::super::{par::RunWrites, ranges::Ranges};
+        let reg = RunWrites::new(3, 0x100);
+        assert!(reg.part(1).is_none());
+        let mut w = Ranges::new();
+        w.insert(0x1000, 0x100);
+        reg.publish(1, w);
+        reg.publish(1, Ranges::new());
+        assert!(reg.part(1).is_some_and(|w| w.overlaps(0x10f8, 8) && !w.overlaps(0x1100, 8)));
+        assert!(reg.part(0).is_none() && reg.part(2).is_none());
+        reg.publish(7, Ranges::new());
+        assert!(reg.part(7).is_none());
     }
 
     fn history(addr: u64, values: &[u64]) {

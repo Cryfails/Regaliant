@@ -47,18 +47,24 @@ const BUCKETS: usize = 6;
 const AGE: usize = PREP + STAGES * 2;
 /// Shard clears per kind (a clear shows up as "no entry").
 const CLEARS: usize = AGE + KINDS * STAGES * BUCKETS * 3;
-const TOTAL: usize = CLEARS + KINDS;
+/// Census v3 (`DS_REUSE_CENSUS=3`): per (kind, stage) `V3N` counts, see `note3`.
+const V3: usize = CLEARS + KINDS;
+const V3N: usize = 18;
+/// Shard lookup time per kind: [ns, lookups].
+const LK: usize = V3 + KINDS * STAGES * V3N;
+const TOTAL: usize = LK + KINDS * 2;
 
 fn mode() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *M.get_or_init(|| match std::env::var("DS_REUSE_CENSUS").ok().as_deref() {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => 0,
     })
 }
 
-/// `DS_REUSE_CENSUS` is 1 or 2.
+/// `DS_REUSE_CENSUS` is 1, 2 or 3.
 pub fn on() -> bool {
     mode() != 0
 }
@@ -80,6 +86,24 @@ struct Entry {
 
 type Shard = Mutex<Option<HashMap<(u64, u8), Entry>>>;
 static SEEN: [[Shard; SHARDS]; KINDS] = [const { [const { Mutex::new(None) }; SHARDS] }; KINDS];
+/// Census v3 entry: the parts of the key, kept apart to say what differs.
+#[derive(Clone, Copy)]
+struct Entry3 {
+    flip: u64,
+    regs: u64,
+    user: u64,
+    addrs: u64,
+    /// Words outside the data-only loads.
+    words: u64,
+    /// As `words`, also without the base-address dwords of the descriptors read at `res_addrs`.
+    neutral: u64,
+    /// The data-only loads' words.
+    data: u64,
+}
+
+type Shard3 = Mutex<Option<HashMap<(u64, u8), Entry3>>>;
+/// One table for the gfx kinds (0 and 1); the compute kinds keep their own.
+static SEEN3: [[Shard3; SHARDS]; KINDS] = [const { [const { Mutex::new(None) }; SHARDS] }; KINDS];
 static COUNTS: [AtomicU64; TOTAL] = [const { AtomicU64::new(0) }; TOTAL];
 
 thread_local! {
@@ -144,6 +168,9 @@ pub fn note(p: &Prepared, kind: usize, packet: u64, flip: u64) {
     if packet == 0 || kind >= KINDS {
         return;
     }
+    if mode() == 3 {
+        return note3(p, kind, packet, flip);
+    }
     let st = stage_index(p.stage);
     let b = (kind * STAGES + st) * N;
     // Register side: the program and the translation's shape.
@@ -206,7 +233,168 @@ pub fn note(p: &Prepared, kind: usize, packet: u64, flip: u64) {
     tick();
 }
 
+/// Census v3. Classes, in the order of the first differing part: 0 lookups (an entry from an
+/// earlier flip), 1 registers differ, 2 user data differs, 3 read ranges (addresses, lengths)
+/// differ, 4 words outside the data-only loads differ, 5 only the data-only loads differ
+/// (a data-refresh hit), 6 exact hit, 7 address-neutral hit (informative: also ignoring the
+/// base dwords of descriptors). Slots 8-15 repeat 0-7 for entries exactly two flips old; 16 no
+/// entry, 17 entry from this flip.
+fn note3(p: &Prepared, kind: usize, packet: u64, flip: u64) {
+    let st = stage_index(p.stage);
+    let f = &*p.found;
+    let mut regs = fnv(0xcbf2_9ce4_8422_2325, p.addr);
+    regs = fnv(regs, p.code_hash);
+    regs = fnv(regs, f.tr.out.bindings.len() as u64);
+    regs = fnv(regs, p.sgpr_data.len() as u64);
+    regs = fnv(regs, p.cmp_images);
+    regs = fnv(regs, p.cmp_depth);
+    regs = fnv(regs, f.resources.len() as u64);
+    regs = fnv(regs, p.map_gen);
+    regs = fnv(regs, p.images_gen);
+    regs = fnv(regs, f.unread.len() as u64);
+    let mut user = 0xcbf2_9ce4_8422_2325u64;
+    for &w in p.user.words() {
+        user = fnv(user, w as u64);
+    }
+    let mut addrs = 0xcbf2_9ce4_8422_2325u64;
+    let (mut words, mut neutral, mut data) = (addrs, addrs, addrs);
+    let mut at = 0usize;
+    let mut dl = 0usize;
+    for &(a, n) in f.reads.iter() {
+        addrs = fnv(fnv(addrs, a), n);
+        let base = f.res_addrs.iter().any(|&r| r == Some(a));
+        for k in 0..(n / 4) as usize {
+            let j = at + k;
+            while dl < f.data_loads.len() && (f.data_loads[dl].word as usize + f.data_loads[dl].dwords as usize) <= j {
+                dl += 1;
+            }
+            let w = f.words.get(j).copied().unwrap_or(0) as u64;
+            if dl < f.data_loads.len() && j >= f.data_loads[dl].word as usize {
+                data = fnv(data, w);
+            } else {
+                words = fnv(words, w);
+                neutral = fnv(neutral, if base && k < 2 { 0 } else { w });
+            }
+        }
+        at += (n / 4) as usize;
+    }
+    let table = if kind <= 1 { 0 } else { kind };
+    let shard = ((packet >> 3) ^ (packet >> 13)) as usize & (SHARDS - 1);
+    let t = std::time::Instant::now();
+    let prev = {
+        let mut g = SEEN3[table][shard].lock();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() > SHARD_CAP {
+            m.clear();
+            add(CLEARS + kind, 1);
+        }
+        m.insert((packet, st as u8), Entry3 { flip, regs, user, addrs, words, neutral, data })
+    };
+    add(LK + 2 * kind, t.elapsed().as_nanos() as u64);
+    add(LK + 2 * kind + 1, 1);
+    add((kind * STAGES + st) * N + FIRST, 1);
+    let c = V3 + (kind * STAGES + st) * V3N;
+    match prev {
+        None => add(c + 16, 1),
+        Some(e) if e.flip >= flip => add(c + 17, 1),
+        Some(e) => {
+            let mut cls = [false; 8];
+            cls[0] = true;
+            if e.regs != regs {
+                cls[1] = true;
+            } else if e.user != user {
+                cls[2] = true;
+            } else if e.addrs != addrs {
+                cls[3] = true;
+            } else {
+                if e.words != words {
+                    cls[4] = true;
+                } else if e.data != data {
+                    cls[5] = true;
+                } else {
+                    cls[6] = true;
+                }
+                if e.neutral == neutral {
+                    cls[7] = true;
+                }
+            }
+            let age2 = flip - e.flip == 2;
+            for (i, &on) in cls.iter().enumerate() {
+                if on {
+                    add(c + i, 1);
+                    if age2 {
+                        add(c + 8 + i, 1);
+                    }
+                }
+            }
+        }
+    }
+    tick();
+}
+
+/// Census v3 report: per thread kind, hits over all ages and at the ring age (2), what still
+/// differs, and the modelled saving (hits x mean preparation time).
+fn line3(flips: u64) -> String {
+    let g = |i: usize| COUNTS[i].load(Ordering::Relaxed);
+    let fl = flips.max(1) as f64;
+    let mean = |s: usize| {
+        let pn = g(PREP + 2 * s + 1);
+        if pn == 0 { 0.0 } else { g(PREP + 2 * s) as f64 / pn as f64 }
+    };
+    let mut parts = Vec::new();
+    for (k, kn) in ["gfx main", "gfx par worker", "acb queue", "acb worker"].iter().enumerate() {
+        let stages: u64 = (0..STAGES).map(|s| g((k * STAGES + s) * N + FIRST)).sum();
+        if stages == 0 {
+            continue;
+        }
+        let sum = |i: usize| (0..STAGES).map(|s| g(V3 + (k * STAGES + s) * V3N + i)).sum::<u64>();
+        let save = |i: usize| (0..STAGES).map(|s| g(V3 + (k * STAGES + s) * V3N + i) as f64 * mean(s)).sum::<f64>();
+        let pc = |n: u64, d: u64| 100.0 * n as f64 / d.max(1) as f64;
+        let (lk_ns, lk_n) = (g(LK + 2 * k), g(LK + 2 * k + 1));
+        let rep = |o: usize| {
+            let look = sum(o);
+            let ex = sum(o + 6);
+            let rf = ex + sum(o + 5);
+            format!(
+                "entries {:.1}% of stages; exact {:.1}%, data-refresh {:.1}%, address-neutral {:.1}% of stages; still differs (of entries): registers {:.1}%, user data {:.1}%, read ranges {:.1}%, other words {:.1}%, data loads only {:.1}%; saving about {:.1} us exact, {:.1} us data-refresh a flip",
+                pc(look, stages),
+                pc(ex, stages),
+                pc(rf, stages),
+                pc(sum(o + 7), stages),
+                pc(sum(o + 1), look),
+                pc(sum(o + 2), look),
+                pc(sum(o + 3), look),
+                pc(sum(o + 4), look),
+                pc(sum(o + 5), look),
+                save(o + 6) / 1e3 / fl,
+                (save(o + 6) + save(o + 5)) / 1e3 / fl
+            )
+        };
+        parts.push(format!(
+            "{kn}: {:.0} stages a flip, no entry {:.1}%, entry from this flip {:.1}%, lookup {:.0} ns; all ages: {}; age 2: {}",
+            stages as f64 / fl,
+            pc(sum(16), stages),
+            pc(sum(17), stages),
+            lk_ns as f64 / lk_n.max(1) as f64,
+            rep(0),
+            rep(8)
+        ));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "    reuse census v3 (`DS_REUSE_CENSUS=3`, one gfx table for main and workers; exact key: registers, user data, read ranges, every word; data-refresh leaves out the data-only loads; address-neutral also the descriptors' base dwords): {}\n",
+        parts.join("; ")
+    )
+}
+
 pub fn reset() {
+    for k in SEEN3.iter() {
+        for s in k.iter() {
+            *s.lock() = None;
+        }
+    }
     for c in COUNTS.iter() {
         c.store(0, Ordering::Relaxed);
     }
@@ -224,6 +412,9 @@ pub fn line(flips: u64) -> String {
     }
     let g = |i: usize| COUNTS[i].load(Ordering::Relaxed);
     let fl = flips.max(1) as f64;
+    if mode() == 3 {
+        return line3(flips);
+    }
     let mut parts = Vec::new();
     let mut saved_total = 0.0;
     for (k, kn) in ["gfx main", "gfx par worker", "acb queue", "acb worker"].iter().enumerate() {

@@ -305,7 +305,7 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     let r = RES_SPECS.with(|r| {
         let mut specs = r.borrow_mut();
-        prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs)
+        prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs, None)
     });
     if r.is_some() {
         time(0, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
@@ -315,7 +315,7 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
             let t1 = unsafe { core::arch::x86_64::_rdtsc() };
             let r2 = RES_SPECS.with(|r| {
                 let mut specs = r.borrow_mut();
-                prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs)
+                prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs, None)
             });
             PHASE_FIRST.with(|c| c.set(true));
             if r2.is_some() {
@@ -324,6 +324,48 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
         }
     }
     r
+}
+
+/// Why `rewalk` left a stage to the full preparation (`gpu::stagereuse` counts them): a
+/// diagnosis that keeps the lane off, the program changed, no compiled plan on this thread
+/// (or one the lane does not support), something unreadable or unevaluable, a descriptor
+/// decision (format, swizzle, image dimension or class, depth view) differing from the old
+/// stage's, or the old stage's translation not in this thread's table.
+pub(in crate::gpu) const RW_DIAG: u8 = 0;
+pub(in crate::gpu) const RW_PROGRAM: u8 = 1;
+pub(in crate::gpu) const RW_PLAN: u8 = 2;
+pub(in crate::gpu) const RW_READ: u8 = 3;
+pub(in crate::gpu) const RW_DECIDE: u8 = 4;
+pub(in crate::gpu) const RW_TR: u8 = 5;
+pub(in crate::gpu) const RW_N: usize = 6;
+
+thread_local! {
+    /// The reason of this thread's last `rewalk` that returned none.
+    static RW_WHY: Cell<u8> = const { Cell::new(RW_PLAN) };
+}
+
+/// `tune stage_reuse` (`gpu::stagereuse`): a graphics stage made again from one the same
+/// registers prepared before (translation `tr`, program `addr` with code hash `code_hash`),
+/// under the user data `user`: the lean preparation itself (the same walk of the compiled
+/// plan, so every pointer, descriptor and scalar load is read again at the addresses the new
+/// user data and the pointers read give, with the same decisions), except that the
+/// translation is the old stage's when this thread's table holds it for the resource
+/// specializations found now. Else why not (`RW_*`).
+pub(in crate::gpu) fn rewalk(tr: &Arc<Translated>, addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, stage: Stage, user: &[u32]) -> Result<Prepared, u8> {
+    if stage == Stage::Compute || super::fmt_census_on() || super::super::slotcensus::on() || super::armed_census_on() {
+        return Err(RW_DIAG);
+    }
+    let (user_sgprs, user_base) = (tr.spec.user_sgprs, tr.spec.user_base);
+    RW_WHY.with(|c| c.set(RW_PLAN));
+    let r = RES_SPECS.with(|r| {
+        let mut specs = r.borrow_mut();
+        prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, 0, &mut specs, Some(tr))
+    });
+    match r {
+        Some(Ok(p)) => Ok(p),
+        Some(Err(_)) => Err(RW_READ),
+        None => Err(RW_WHY.with(|c| c.get())),
+    }
 }
 
 /// With `DS_LEAN_TWICE`: cycles of a lean preparation's phases [plan and reader, resources,
@@ -389,7 +431,14 @@ pub fn reset_cycles() {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64, specs: &mut Vec<ResSpec>) -> Option<Result<Prepared, String>> {
+fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64, specs: &mut Vec<ResSpec>, reuse: Option<&Arc<Translated>>) -> Option<Result<Prepared, String>> {
+    // (`reuse`: `rewalk`'s preparation, which takes the translation `reuse` instead of the
+    // template's and leaves the lane's counts alone.)
+    let why = |w: u8| {
+        if reuse.is_some() {
+            RW_WHY.with(|c| c.set(w));
+        }
+    };
     let phases = twice_on() && PHASE_FIRST.with(|c| c.get());
     let mut tp = if phases { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
     let mut mark = |k: usize| {
@@ -404,9 +453,15 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
     };
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
-    let lp = plan_for(plan_key, insts, stage)?;
+    let Some(lp) = plan_for(plan_key, insts, stage) else {
+        why(RW_PLAN);
+        return None;
+    };
     if !lp.ok {
-        STATS[1].fetch_add(1, Ordering::Relaxed);
+        if reuse.is_none() {
+            STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        why(RW_PLAN);
         return None;
     }
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -428,7 +483,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let fail = |resources: Vec<Resolved>, res_addrs: Vec<Option<u64>>| {
         pool::put_resolved(resources);
         pool::put_addrs(res_addrs);
-        STATS[3].fetch_add(1, Ordering::Relaxed);
+        if reuse.is_none() {
+            STATS[3].fetch_add(1, Ordering::Relaxed);
+        }
+        why(RW_READ);
     };
     for (i, r) in lp.res.iter().enumerate() {
         let mut w = [0u32; 8];
@@ -553,12 +611,21 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     // The translation by template and resource specializations.
     let found_tr = {
         let trs = lp.trs.borrow();
-        trs.iter().position(|e| e.tkey == tkey && e.resources == *specs)
+        match reuse {
+            None => trs.iter().position(|e| e.tkey == tkey && e.resources == *specs),
+            // (The old stage's translation, when it is this thread's for these resource
+            // specializations: the one the template's search finds for them, the same
+            // registers having made the same template.)
+            Some(t) => trs.iter().position(|e| Arc::ptr_eq(&e.tr.0, t) && e.resources == *specs),
+        }
     };
     let Some(ti) = found_tr else {
         fail(resources, res_addrs);
-        STATS[3].fetch_sub(1, Ordering::Relaxed);
-        STATS[2].fetch_add(1, Ordering::Relaxed);
+        if reuse.is_none() {
+            STATS[3].fetch_sub(1, Ordering::Relaxed);
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        why(if reuse.is_some_and(|t| *specs != t.spec.resources) { RW_DECIDE } else { RW_TR });
         return None;
     };
     let _ = specialized;
@@ -635,7 +702,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     drop(nodes_ref);
     let Reader { reads, words, unread, chain_vals, .. } = rd;
     pool::put_addrs(chain_vals);
-    STATS[0].fetch_add(1, Ordering::Relaxed);
+    if reuse.is_none() {
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+    }
     let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
     mark(4);
     if phases {

@@ -4990,6 +4990,7 @@ pub(super) fn push_line() -> String {
         + &super::takealloc::report()
         + &super::epochcensus::report()
         + &super::reuse::line(profile_flips())
+        + &super::stagereuse::line(profile_flips())
         + &super::runcensus::line()
 }
 

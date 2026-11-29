@@ -10211,6 +10211,21 @@ pub struct HeldChunk {
 /// its own, an image it overwrote.
 pub static HELD_RUN_STOPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// A parallel worker's chunk of a run across events (`Exec::ev_run`, `par::RunWrites`).
+struct EvChunk {
+    reg: std::sync::Arc<super::par::RunWrites>,
+    /// Its part (the chunk's index + 1): parts 0 .. part come before it.
+    part: usize,
+    /// It is past the run's first event: its CPU reads are checked.
+    after: bool,
+    /// Its CPU reads checked against no more than some of the earlier parts (not all known yet).
+    reads: super::ranges::Ranges,
+    /// The earlier parts all of `reads` was checked against.
+    checked: Vec<bool>,
+    /// A read met an earlier part's writes (`ev_validate`).
+    hit: bool,
+}
+
 /// Stretches past label waits checked again at their label
 /// (`Exec::past_current_for`): [stretches, ranges, found stale, ns].
 pub static PAST_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -12846,6 +12861,10 @@ pub struct Exec {
     /// The title synchronized (flush, cache action, end-of-pipe event)
     /// since the last full barrier: the next dispatch or draw waits.
     barrier_wanted: bool,
+    /// An event inside a graphics run (`tune run_events`, `note_sync_seam`) not yet followed by
+    /// its own barrier before a command: the next batch's leading barrier is kept (not marked
+    /// as a seam the fused replay may cut).
+    sync_seam: bool,
     /// A draw read its arguments on the GPU since the last full barrier
     /// (argument homes): a dispatch writing an argument home waits for
     /// it (the console's command processor read them when it reached the
@@ -13056,6 +13075,13 @@ pub struct Exec {
     /// The chunk is a gated run's (`gated_chunk_begin`, `tune pipe_runs`): the lean read sync
     /// stays on for reads its run's held work does not write (`sync_quick`).
     gated_chunk: bool,
+    /// A parallel worker recording a chunk of a run across events (`tune run_events`,
+    /// `par::RunWrites`): its CPU reads after the run's first event are checked against the
+    /// GPU writes of the run's earlier parts.
+    ev_run: Option<Box<EvChunk>>,
+    /// The main command processor's part of a run across events: the GPU writes it records
+    /// (`note_since`; None: not noted), its part's in `par::RunWrites` at the next collect.
+    ev_acc: Option<super::ranges::Ranges>,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -14752,6 +14778,7 @@ impl Exec {
                 cpu_dep_seq: 0,
                 cpu_wait: 0,
                 barrier_wanted: false,
+                sync_seam: false,
                 args_read: false,
                 dispatched: false,
                 reported: HashMap::new(),
@@ -14828,6 +14855,8 @@ impl Exec {
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
+                ev_run: None,
+                ev_acc: None,
                 held_run_keys: None,
                 gated_chunk: false,
                 held_run_metas: None,
@@ -15287,7 +15316,13 @@ impl Exec {
         if super::tune::skip_barriers() & 64 == 0 {
             // (Seamless chunks: the barrier's ops marked;
             // not when the touched list's fill above needs its order.)
-            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps();
+            // (Nor when it is the barrier of an event before the batch's first command, `tune
+            // run_events`: the seam it would mark lies across that event.)
+            let kept = std::mem::take(&mut self.sync_seam);
+            if kept {
+                super::cp::RUN_EVENT_LEADS.fetch_add(1, Ordering::Relaxed);
+            }
+            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps() && !kept;
             if mark {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_LEAD, true);
             }
@@ -18896,6 +18931,16 @@ impl Exec {
         self.barrier_wanted = true;
     }
 
+    /// `note_sync` for an EVENT_WRITE a graphics run may hold (`tune run_events`): its barrier
+    /// is the next command's in this batch, or, when a batch begins first (a chunk or a batch
+    /// starts after it), that batch's leading barrier, kept: a full barrier marked as a seam
+    /// between pure parts of a run may be cut (`seamless_replay`), and the close's write-back
+    /// that resets `barrier_wanted` may be left to a later batch.
+    pub fn note_sync_seam(&mut self) {
+        self.barrier_wanted = true;
+        self.sync_seam = true;
+    }
+
     /// A full barrier when the title asked for one or (draws) after
     /// dispatches since the last.
     pub(super) fn barrier_if_wanted(&mut self, for_draw: bool) {
@@ -18908,6 +18953,10 @@ impl Exec {
             let skip = super::tune::skip_barriers();
             if (self.barrier_wanted && skip & 16 == 0) || (!self.barrier_wanted && skip & 32 == 0) {
                 self.barrier();
+            }
+            // (An event's barrier recorded before the command, unmarked: `note_sync_seam`.)
+            if self.barrier_wanted {
+                self.sync_seam = false;
             }
             self.barrier_wanted = false;
             self.dispatched = false;
@@ -19128,6 +19177,12 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        // (`tune run_events`: a worker's chunk past an event its run goes across may read what an
+        // earlier part of the run writes, not submitted yet: checked before the quick answer,
+        // which knows only submitted work.)
+        if self.ev_run.is_some() && self.ev_read(reads) {
+            return true;
+        }
         if self.sync_quick(reads) {
             if laps() {
                 sync_quick_count();
@@ -20485,6 +20540,10 @@ impl Exec {
 
     /// A GPU write of [a, a + n) recorded in this batch (`since_barrier`).
     fn note_since(&mut self, a: u64, n: u64) {
+        // (`tune run_events`: the main command processor's part of a run across events.)
+        if let Some(w) = self.ev_acc.as_mut() {
+            w.insert(a, n);
+        }
         if let Some(v) = self.since_barrier.as_mut() {
             if v.len() < if super::tune::race_checks() { 4096 } else if unordered_diag() { 65536 } else { SINCE_MAX } {
                 v.push((a, n));
@@ -21029,6 +21088,102 @@ impl Exec {
         self.past_grow = false;
         self.gated_chunk = true;
         super::forward::hold_begin();
+    }
+
+    /// A parallel worker's chunk begins (`Cp::ev_chunk_begin`): of a run across events, its part
+    /// and whether it starts past the run's first event (None: a run across none).
+    pub fn ev_chunk_begin(&mut self, ev: Option<(std::sync::Arc<super::par::RunWrites>, usize, bool)>) {
+        self.ev_run = ev.map(|(reg, part, after)| Box::new(EvChunk { reg, part, after, reads: super::ranges::Ranges::new(), checked: Vec::new(), hit: false }));
+    }
+
+    /// The worker's chunk went across an event: its CPU reads from here on are checked.
+    pub fn ev_crossed(&mut self) {
+        if let Some(ev) = self.ev_run.as_deref_mut() {
+            ev.after = true;
+        }
+    }
+
+    /// A CPU read of a worker's chunk past its run's first event (`sync_for`): stopped there
+    /// when an earlier part of the run whose writes are known writes into it (the main command
+    /// processor records it after that part was submitted); kept for `ev_validate` while some
+    /// earlier part's are not known. True: stopped.
+    fn ev_read(&mut self, reads: &[(u64, u64)]) -> bool {
+        let Some(ev) = self.ev_run.as_deref_mut().filter(|e| e.after) else { return false };
+        let mut open = false;
+        let mut hit = false;
+        for p in 0..ev.part {
+            match ev.reg.part(p) {
+                Some(w) if w.overlaps_any(reads) => {
+                    hit = true;
+                    break;
+                }
+                Some(_) => {}
+                None => open = true,
+            }
+        }
+        if hit {
+            super::cp::RUN_EVENT_READS[0].fetch_add(1, Ordering::Relaxed);
+            self.stop("reads an earlier part's GPU writes after an event");
+            return true;
+        }
+        if open {
+            for &(a, n) in reads {
+                ev.reads.insert(a, n);
+            }
+        }
+        false
+    }
+
+    /// The worker's chunk's CPU reads kept by `ev_read`, checked against the earlier parts'
+    /// writes known now (`all`: at its turn, when all must be; a part not known counts as a
+    /// hit). True: one met them (the chunk is dropped at its turn, `par::commit`).
+    pub fn ev_validate(&mut self, all: bool) -> bool {
+        let Some(ev) = self.ev_run.as_deref_mut() else { return false };
+        if ev.hit {
+            return true;
+        }
+        if ev.reads.is_empty() {
+            return false;
+        }
+        ev.checked.resize(ev.part, false);
+        for p in 0..ev.part {
+            if ev.checked[p] {
+                continue;
+            }
+            match ev.reg.part(p) {
+                Some(w) => {
+                    // (The smaller set looked up in the other.)
+                    let met = if w.len() < ev.reads.len() { w.iter().any(|(a, n)| ev.reads.overlaps(a, n)) } else { ev.reads.iter().any(|(a, n)| w.overlaps(a, n)) };
+                    if met {
+                        ev.hit = true;
+                        return true;
+                    }
+                    ev.checked[p] = true;
+                }
+                None if all => {
+                    ev.hit = true;
+                    return true;
+                }
+                None => {}
+            }
+        }
+        false
+    }
+
+    /// The main command processor's note of the GPU writes it records for its part of a run
+    /// across events begins (empty) or ends (`par::RunWrites`).
+    pub fn ev_acc_set(&mut self, on: bool) {
+        self.ev_acc = on.then(super::ranges::Ranges::new);
+    }
+
+    /// The GPU writes it noted since the last take (None: none noted), its note begun again
+    /// (`keep`) or ended.
+    pub fn ev_acc_take(&mut self, keep: bool) -> Option<super::ranges::Ranges> {
+        let w = self.ev_acc.take();
+        if keep && w.is_some() {
+            self.ev_acc = Some(super::ranges::Ranges::new());
+        }
+        w
     }
 
     /// The held chunk's end (its batch closed): its record; the executor records as a

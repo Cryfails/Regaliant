@@ -733,7 +733,7 @@ mod pool {
 pub struct Prepared {
     pub stage: Stage,
     pub addr: u64,
-    pub found: Arc<Found>,
+    pub found: FoundRef,
     /// SGPR data buffer contents (resource info blocks filled at binding).
     pub sgpr_data: Vec<u32>,
     pub user: UserData,
@@ -760,7 +760,7 @@ impl Clone for Prepared {
         Prepared {
             stage: self.stage,
             addr: self.addr,
-            found: self.found.clone(),
+            found: Arc::clone(&self.found).into(),
             sgpr_data,
             user: self.user,
             map_gen: self.map_gen,
@@ -776,7 +776,115 @@ impl Clone for Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         pool::put_words(std::mem::take(&mut self.sgpr_data));
+        // (Taken once, here; `FoundRef` never drops its own.)
+        let found = unsafe { std::mem::ManuallyDrop::take(&mut self.found.0) };
+        recycle_found(found);
     }
+}
+
+/// `Prepared::found`: the shared `Found`, handed to `recycle_found` when its `Prepared` drops
+/// (K6, `tune prep_recycle`). Reached as the `Arc<Found>` it holds.
+pub struct FoundRef(std::mem::ManuallyDrop<Arc<Found>>);
+
+impl std::ops::Deref for FoundRef {
+    type Target = Arc<Found>;
+    fn deref(&self) -> &Arc<Found> {
+        &self.0
+    }
+}
+
+impl From<Arc<Found>> for FoundRef {
+    fn from(a: Arc<Found>) -> FoundRef {
+        FoundRef(std::mem::ManuallyDrop::new(a))
+    }
+}
+
+/// K6 (`tune prep_recycle`) counts: [shells taken from the pool, allocated (pool empty), given
+/// back, not unique at the last `Prepared`'s drop, pool full].
+static RECYCLE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Shells kept per thread at most.
+const FOUND_POOL_MAX: usize = 16;
+
+thread_local! {
+    static FOUND_POOL: std::cell::RefCell<Vec<Arc<Found>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A new shared `Found`: a recycled shell when `tune prep_recycle` is 2 or 3 and this thread
+/// holds one (no allocation), else a new one.
+pub(crate) fn new_found(found: Found) -> Arc<Found> {
+    let mode = super::tune::prep_recycle();
+    if mode == 0 {
+        return Arc::new(found);
+    }
+    if mode >= 2 {
+        let shell = FOUND_POOL.try_with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.pop())).ok().flatten();
+        if let Some(mut a) = shell {
+            if let Some(f) = Arc::get_mut(&mut a) {
+                *f = found;
+                if mode != 2 {
+                    RECYCLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return a;
+            }
+        }
+        if mode != 2 {
+            RECYCLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Arc::new(found)
+}
+
+/// The last `Prepared` of a `Found` dropped: with `tune prep_recycle` 2 or 3 its shell (vectors
+/// back to the pool) is kept for `new_found`; 1 only counts the shells that could be.
+fn recycle_found(mut found: Arc<Found>) {
+    let mode = super::tune::prep_recycle();
+    if mode == 0 {
+        return;
+    }
+    let Some(f) = Arc::get_mut(&mut found) else {
+        if mode != 2 {
+            RECYCLE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    };
+    if mode == 1 {
+        RECYCLE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    pool::put_resolved(std::mem::take(&mut f.resources));
+    pool::put_addrs(std::mem::take(&mut f.res_addrs));
+    pool::put_pairs(std::mem::take(&mut f.reads));
+    pool::put_words(std::mem::take(&mut f.words));
+    pool::put_pairs(std::mem::take(&mut f.unread));
+    pool::put_loads(std::mem::take(&mut f.data_loads));
+    let kept = FOUND_POOL.try_with(|p| match p.try_borrow_mut() {
+        Ok(mut p) if p.len() < FOUND_POOL_MAX => {
+            p.push(found);
+            true
+        }
+        _ => false,
+    });
+    if mode != 2 {
+        match kept {
+            Ok(true) => RECYCLE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            _ => RECYCLE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+    }
+}
+
+/// Status line of `tune prep_recycle` (empty when off and nothing counted).
+pub fn recycle_line() -> String {
+    let v: Vec<u64> = RECYCLE.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!(
+        "    `prep_recycle` (mode {}): {} shells taken from the pool, {} allocated (pool empty), {} given back (mode 1: could be), {} not unique at the last drop, {} dropped (pool full)
+",
+        super::tune::prep_recycle(),
+        v[0], v[1], v[2], v[3], v[4]
+    )
 }
 
 /// A stage's user-data dwords (at most 32), held inline: a preparation
@@ -5112,7 +5220,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let prepared = Prepared {
         stage: spec.stage,
         addr,
-        found: Arc::new(Found { insts, tr, resources, res_addrs, reads, words, unread, data_loads }),
+        found: new_found(Found { insts, tr, resources, res_addrs, reads, words, unread, data_loads }).into(),
         sgpr_data,
         user: UserData::new(user),
         map_gen,

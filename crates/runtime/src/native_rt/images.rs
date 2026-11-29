@@ -194,7 +194,7 @@ pub fn traced(h: u64) -> bool {
 
 /// `DS_NATIVE_EXEC_TRACE_FROM=<flip>`: traced programs' images logged from that flip of the
 /// executor's on (`prepare`).
-fn trace_from() -> u64 {
+pub fn trace_from() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }

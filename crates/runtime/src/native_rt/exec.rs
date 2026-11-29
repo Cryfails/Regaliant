@@ -217,6 +217,9 @@ struct Snap {
     /// The label set and the copy under way (outside the lock); `done` once it is complete.
     taking: bool,
     done: bool,
+    /// When its copy began (`taking` set): its pages are guest memory as of then or later
+    /// (`Run::frame_copies`).
+    taken: Option<Instant>,
     /// Every frame drawn, a submission's start (`Front::begin`): taken only once main's command
     /// processor has begun the submission (queue, its index there): the CPU writes some of what
     /// the work reads after submitting, with no wait before that work. `label`: a wait's (its
@@ -524,6 +527,34 @@ fn snap_patch_rec(g: &BTreeMap<usize, Snap>, si: usize, rec: &mut [u32], loads: 
     words
 }
 
+/// The record words `loads` names (record index, guest address, words) taken from the frame's
+/// snapshot copies (`Run::frame_copies`) begun after `since` (the walk of the work, at or after
+/// its snapshot's making): the words changed.
+fn frame_patch_rec(copies: &HashMap<u64, (std::sync::Arc<[u8]>, Instant)>, since: Instant, rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
+    let mut words = 0;
+    for &(at, a, n) in loads {
+        for k in 0..n as u64 {
+            let x = a + 4 * k;
+            let Some((page, taken)) = copies.get(&(x >> 12)) else { continue };
+            if *taken <= since {
+                continue;
+            }
+            let o = (x & (PAGE - 1)) as usize;
+            if o + 4 > page.len() {
+                continue;
+            }
+            let v = u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
+            if let Some(d) = rec.get_mut((at as u64 + k) as usize) {
+                if *d != v {
+                    *d = v;
+                    words += 1;
+                }
+            }
+        }
+    }
+    words
+}
+
 /// The bytes of `items` (guest address, bytes) on pages snapshot `s` holds taken from it: the
 /// bytes patched.
 fn snap_patch_items(s: &Snap, items: &mut [(u64, Vec<u8>)]) -> u64 {
@@ -649,6 +680,9 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
 /// (`Run::redo_tsharps`): the snapshot's copy of a page it copied, else guest memory now.
 struct SnapMem<'a> {
     snap: Option<&'a Snap>,
+    /// The frame's copies begun after the work's walk (`Run::frame_copies`): read where the
+    /// snapshot holds no copy of the page.
+    frame: Option<(&'a HashMap<u64, (std::sync::Arc<[u8]>, Instant)>, Instant)>,
 }
 
 impl SnapMem<'_> {
@@ -658,9 +692,10 @@ impl SnapMem<'_> {
     /// descriptors by then, and T#s read from it named images of garbage sizes, ~10 GiB of them
     /// made in seconds and the executor's device out of memory, run -171942.)
     fn tsharp(&mut self, a: u64) -> Option<[u32; 8]> {
-        let s = self.snap?;
         let o = (a & (PAGE - 1)) as usize;
-        let pg = s.copied.get(&(a >> 12))?;
+        // (The frame's latest copy begun after the walk, else the snapshot's own.)
+        let late = self.frame.and_then(|(f, since)| f.get(&(a >> 12)).filter(|(_, t)| *t > since).map(|(b, _)| b));
+        let pg = late.or_else(|| self.snap.and_then(|s| s.copied.get(&(a >> 12))))?;
         if o + 32 > pg.len() {
             return None;
         }
@@ -716,6 +751,7 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
         }
         if !s.label {
             s.taking = true;
+            s.taken = Some(Instant::now());
             todo.push_back((*k, s.spans.clone()));
             continue;
         }
@@ -745,6 +781,7 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
                 SNAP_LATE.fetch_add(1, Ordering::Relaxed);
             }
             s.taking = true;
+            s.taken = Some(Instant::now());
             todo.push_back((*k, s.spans.clone()));
         }
     }
@@ -2427,7 +2464,7 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, taken: None, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
@@ -3009,13 +3046,50 @@ impl Front {
         if self.rule.own.is_empty() || !own_loads_on() {
             return Vec::new();
         }
-        w.load_sources(user, code, &mut super::shadow::Guest)
+        let own: Vec<(u32, u64, u32)> = w
+            .load_sources(user, code, &mut super::shadow::Guest)
             .into_iter()
             .filter(|&(_, a, n)| {
                 let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
                 in_span(a, 4 * n as u64) && self.rule.own.gaps(p0, p1).is_empty()
             })
-            .collect()
+            .collect();
+        if !own_ww() {
+            return own;
+        }
+        // (Every frame drawn: of those, only the words this frame's work wrote. The CPU's words in
+        // a page the executor's work wrote in an earlier frame are the walk's, or a snapshot's:
+        // the mirror's copy of them can be another frame's data. The wind field's per-dispatch
+        // table sat in such a page at the arrival, its source count read 0x5204 from the mirror
+        // instead of 0, the program summed ~21,000 sources of garbage and wrote NaN, which the
+        // volumetric fog's history kept and spread, run -021533.)
+        // (Nor the words of the T#s its image handles are bound from: the binding is the walk's,
+        // or a snapshot's (`Run::redo_tsharps`), and the module reads the words it was bound by
+        // (a 3D-or-2D handle picks its view by the T#'s type). At the arrival the wind field's
+        // global wind texture's T# came from the mirror (the level's 128^3 volume, type 3D) while
+        // its binding was the walk's 4x4 placeholder: the module took the 3D view, a dummy, and
+        // wrote NaN, run -021947.)
+        let tsharps: Vec<u64> = w.image_sources(user, code, &mut super::shadow::Guest).into_iter().map(|(_, a, _)| a).collect();
+        let mut out = Vec::new();
+        for (at, a, n) in own {
+            let mut k = 0u32;
+            while k < n {
+                let written = |k: u32| {
+                    let x = a + 4 * k as u64;
+                    self.rule.own_now_bytes.overlaps(x, x + 4) && !tsharps.iter().any(|&t| t <= x && x < t + 32)
+                };
+                if !written(k) {
+                    k += 1;
+                    continue;
+                }
+                let k0 = k;
+                while k < n && written(k) {
+                    k += 1;
+                }
+                out.push((at + k0, a + 4 * k0 as u64, k - k0));
+            }
+        }
+        out
     }
 
     /// A compute dispatch the shadow recorded (`rec`: guest addresses).
@@ -3956,7 +4030,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, taken: None, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -4428,6 +4502,8 @@ struct XStats {
     nan_hist: VecDeque<u64>,
     /// Traced dispatches whose inputs were read before they ran.
     read_traces: u64,
+    /// Traced dispatches whose load words were logged (`DS_NATIVE_EXEC_TRACE_FROM` on).
+    load_traces: u64,
     /// Indirect dispatches left out for a group count past 2^24 in the
     /// executor's memory, and traced ones whose count differed from guest
     /// memory's when they ran.
@@ -4609,6 +4685,13 @@ struct Run {
     sample_after: u32,
     /// Every frame drawn: each queue's wait snapshot in force (`snap_apply`).
     cur_snap: HashMap<u32, usize>,
+    /// Every frame drawn: the pages the snapshots applied so far in this frame uploaded, the
+    /// latest copy of each with the time its copy began (`snap_apply`): a record's load words and
+    /// T#s are taken from those begun after its walk, whichever snapshot took them. (A page the
+    /// CPU wrote after the title submitted is taken by one snapshot only, the earliest that reads
+    /// it: records under the later ones kept the walk's words while the mirror held the new
+    /// ones, the wind field's texture's flag new and its T# old, run -021947.)
+    frame_copies: HashMap<u64, (std::sync::Arc<[u8]>, Instant)>,
     /// Holds (syncs and checks) answered.
     holds: u64,
     /// The totals at the last time report (`report_time`).
@@ -4975,6 +5058,7 @@ impl Run {
                             let met = snap_met_now(sn);
                             if met || t0.elapsed() > SNAP_WAIT {
                                 sn.taking = true;
+                                sn.taken = Some(Instant::now());
                                 todo.push_back((k, sn.spans.clone()));
                             }
                         }
@@ -5006,6 +5090,15 @@ impl Run {
                 let items: Option<Vec<(u64, std::sync::Arc<[u8]>)>> = SNAPS.lock().get(&k).filter(|s| s.done).map(|s| s.copied.iter().map(|(p, b)| (p << 12, b.clone())).collect());
                 // (Pages this frame's work wrote: applied but for the bytes it wrote.)
                 let merged: Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)> = SNAPS.lock().get_mut(&k).filter(|s| s.done).map(|s| std::mem::take(&mut s.merged)).unwrap_or_default();
+                // (The frame's copies: the records after it take their words from them.)
+                if let Some(taken) = SNAPS.lock().get(&k).filter(|s| s.done).and_then(|s| s.taken) {
+                    for (a, b) in items.iter().flatten() {
+                        self.frame_copies.insert(a >> 12, (b.clone(), taken));
+                    }
+                    for (p, b, _) in &merged {
+                        self.frame_copies.insert(*p, (b.clone(), taken));
+                    }
+                }
                 if !merged.is_empty() {
                     let mut parts: Vec<(u64, &[u8])> = Vec::new();
                     for (p, b, keep) in &merged {
@@ -5047,21 +5140,27 @@ impl Run {
             Op::Dispatch(d) => {
                 if let Some(si) = d.snap {
                     let loads = std::mem::take(&mut d.loads);
-                    self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &loads);
+                    let since = SNAPS.lock().get(&si).map(|s| s.created);
+                    if let Some(since) = since {
+                        self.stats.snap_words += frame_patch_rec(&self.frame_copies, since, &mut d.rec, &loads);
+                    }
                 }
             }
             Op::Draw(d) => {
                 if let Some(si) = d.snap {
-                    let g = SNAPS.lock();
-                    let vl = std::mem::take(&mut d.vs_loads);
-                    self.stats.snap_words += snap_patch_rec(&g, si, &mut d.vs.2, &vl);
-                    if let Some(ps) = d.ps.as_mut() {
-                        let pl = std::mem::take(&mut d.ps_loads);
-                        self.stats.snap_words += snap_patch_rec(&g, si, &mut ps.2, &pl);
+                    let since = SNAPS.lock().get(&si).map(|s| s.created);
+                    if let Some(since) = since {
+                        let vl = std::mem::take(&mut d.vs_loads);
+                        self.stats.snap_words += frame_patch_rec(&self.frame_copies, since, &mut d.vs.2, &vl);
+                        if let Some(ps) = d.ps.as_mut() {
+                            let pl = std::mem::take(&mut d.ps_loads);
+                            self.stats.snap_words += frame_patch_rec(&self.frame_copies, since, &mut ps.2, &pl);
+                        }
                     }
                 }
             }
             Op::Flip(..) => {
+                self.frame_copies.clear();
                 let ids: Vec<usize> = self.cur_snap.drain().map(|(_, k)| k).collect();
                 let mut g = SNAPS.lock();
                 for k in ids {
@@ -5676,7 +5775,8 @@ impl Run {
     fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>) {
         let nows: Vec<(u32, u8, Option<[u32; 8]>)> = {
             let g = SNAPS.lock();
-            let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
+            let sn = snap.and_then(|k| g.get(&k));
+            let mut m = SnapMem { snap: sn.filter(|s| s.done), frame: sn.map(|s| (&self.frame_copies, s.created)) };
             let srcs = w.image_sources(&src.0, src.1, &mut m);
             srcs.into_iter().map(|(at, a, kind)| (at, kind, m.tsharp(a))).collect()
         };
@@ -5692,7 +5792,7 @@ impl Run {
                         let srcs = {
                             let g = SNAPS.lock();
                             let s = snap.and_then(|k| g.get(&k));
-                            let mut m = SnapMem { snap: s.filter(|s| s.done) };
+                            let mut m = SnapMem { snap: s.filter(|s| s.done), frame: None };
                             w.image_sources(&src.0, src.1, &mut m).into_iter().find(|x| x.0 == at).map(|(_, a, _)| {
                                 let p = a >> 12;
                                 let state = match s {
@@ -6004,6 +6104,38 @@ impl Run {
                 }
             }
             crate::info!("native exec: trace {:016x} before it runs, the mirror: {}", d.prog.hash, parts.join("; "));
+        }
+        // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`, from the title's flip
+        // `DS_NATIVE_EXEC_TRACE_FROM`: a traced dispatch's scalar-load words as its record holds
+        // them when it runs (the walk's, or a snapshot's where it copied them), floats where they
+        // look like ones, and guest memory's words now where they differ: constants the program
+        // computes from, seen from this side.)
+        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.load_traces < 400 {
+            self.stats.load_traces += 1;
+            let show = |w: u32| {
+                let f = f32::from_bits(w);
+                if w == 0 || (f.is_finite() && f.abs() >= 1e-6 && f.abs() < 1e8) { format!("{f}") } else { format!("{w:#x}") }
+            };
+            let mut parts: Vec<String> = Vec::new();
+            for (at, a, n) in d.w.load_sources(&d.src.0, d.src.1, &mut super::shadow::Guest) {
+                let mine: Vec<u32> = (0..n as usize).filter_map(|k| d.rec.get(at as usize + k).copied()).collect();
+                let now = if readable(a & !3, 4 * n as u64) { unsafe { std::slice::from_raw_parts((a & !3) as *const u32, n as usize) }.to_vec() } else { Vec::new() };
+                let differ: Vec<String> = mine.iter().zip(&now).enumerate().filter(|(_, (x, y))| x != y).map(|(k, (_, y))| format!("+{:#x} {}", 4 * k, show(*y))).collect();
+                parts.push(format!("{a:#x} [{}]{}", mine.iter().map(|&w| show(w)).collect::<Vec<_>>().join(" "), if differ.is_empty() { String::new() } else { format!(" (guest now: {})", differ.join(", ")) }));
+            }
+            // (And the words that come from the mirror on the GPU instead, `own_loads`: the
+            // mirror's words now, read before the frame's work runs.)
+            let mut own: Vec<String> = Vec::new();
+            for &(at, a, n) in &d.own_loads {
+                let mut b = vec![0u8; 4 * n as usize];
+                let words = if self.ex.mirror.contains(a & !3, 4 * n as u64) && self.ex.read(a & !3, &mut b).is_ok() {
+                    b.chunks_exact(4).map(|c| show(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
+                } else {
+                    "unread".to_string()
+                };
+                own.push(format!("@{at} {a:#x} [{words}]"));
+            }
+            crate::info!("native exec: trace {:016x} at flip {}, its load words (snapshot {:?}): {}; from the mirror ({}): {}", d.prog.hash, self.img.title_flip, d.snap, parts.join("; "), d.own_loads.len(), own.join("; "));
         }
         // (The classes its images' views have, the T#s' own: the module typed by them, a
         // pipeline per signature.)
@@ -6989,7 +7121,7 @@ fn run(rx: Receiver<Msg>) {
         crate::gpu::images::content_changes_on();
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), frame_copies: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

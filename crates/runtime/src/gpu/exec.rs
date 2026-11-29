@@ -1509,6 +1509,40 @@ fn spike_snap_max() -> u64 {
     *N.get_or_init(|| std::env::var("DS_SPIKE_SNAP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 10))
 }
 
+/// `tune const_snap`'s read-only raw vertex-stage bindings on pages the CPU wrote lately:
+/// [candidates, bytes, bound from a copy (mode 2), refused (held, pending writes or no space: the
+/// mirror), checked (mode 3), differing (mode 3)].
+pub(crate) static CONST_SNAPS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The candidates by program hash: (bindings, bytes).
+static CONST_PROGS: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+
+/// `DS_CONST_SNAP_MAX`: the most bytes `tune const_snap` handles for one binding (64 KiB).
+fn const_snap_max() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_CONST_SNAP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64 << 10))
+}
+
+/// Status line of `tune const_snap` (empty when off and nothing counted).
+pub fn const_snap_line() -> String {
+    let mode = super::tune::const_snap();
+    let v: Vec<u64> = CONST_SNAPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let mut out = format!(
+        "    `const_snap` (mode {mode}): {} read-only raw vertex-stage bindings on pages the CPU wrote within 8 flips, {} bytes; {} bound from a copy taken at the draw, {} refused (held, pending writes or no space: the mirror); check: {} compared, {} differing\n",
+        v[0], v[1], v[2], v[3], v[4], v[5]
+    );
+    if let Some(m) = CONST_PROGS.lock().as_ref() {
+        let mut p: Vec<_> = m.iter().collect();
+        p.sort_by_key(|(h, e)| (std::cmp::Reverse(e.0), **h));
+        for (h, (n, b)) in p.into_iter().take(8) {
+            out.push_str(&format!("      program {h:#018x}: {n} bindings, {b} bytes\n"));
+        }
+    }
+    out
+}
+
 /// Snapshots by held executors (`Exec::snapshot_as`): [taken under `tune held_snap`, refused as
 /// held (past a label wait, or the switch off)].
 pub(crate) static HELD_SNAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -9388,8 +9422,9 @@ struct RaceCheck {
     /// When recorded: 1 a deferred CP write pending (the batch is submitted
     /// after it), 2 unfinished GPU work writing it, 4 a buffer binding (else
     /// a data-only load); 16 << placement (0 in place, 1 VRAM mirror or
-    /// resident shadow, 2 batch-start copy, 3 video-memory home).
-    why: u8,
+    /// resident shadow, 2 batch-start copy, 3 video-memory home); 0x100 a `tune const_snap` 3
+    /// check (the words at the draw; `check_races` compares them).
+    why: u16,
     /// CPU-performed CP writes so far when recorded and when submitted
     /// (`cp::CPW_SEQ`).
     cpw: u64,
@@ -9415,7 +9450,7 @@ const RACE_CAUSES: [&str; 9] = [
 ];
 static RACE_CAUSE_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Per (cause, shader, why, queue): count, an example range and change.
-static RACE_SUMMARY: Mutex<Option<HashMap<(usize, u64, u8, std::sync::Arc<str>), (u64, u64, u64, String)>>> = Mutex::new(None);
+static RACE_SUMMARY: Mutex<Option<HashMap<(usize, u64, u16, std::sync::Arc<str>), (u64, u64, u64, String)>>> = Mutex::new(None);
 
 /// A hash of guest [base, base + len) (race checks of ranges over 4 KiB).
 fn race_hash(base: u64, len: u64) -> u64 {
@@ -9518,6 +9553,31 @@ fn check_races(done: u64) {
         due
     };
     for c in due {
+        if c.why & 0x100 != 0 {
+            // `tune const_snap` 3: the words at the draw against guest memory now.
+            if super::cp::guest_readable(c.base, c.len) {
+                CONST_SNAPS[4].fetch_add(1, Ordering::Relaxed);
+                let changed = (0..c.words.len()).find(|&j| unsafe { std::ptr::read_volatile((c.base + 4 * j as u64) as *const u32) } != c.words[j]);
+                if let Some(j) = changed {
+                    let k = CONST_SNAPS[5].fetch_add(1, Ordering::Relaxed);
+                    if k < 32 {
+                        let now = unsafe { std::ptr::read_volatile((c.base + 4 * j as u64) as *const u32) };
+                        crate::info!(
+                            "gpu: const_snap check: {} program {:#018x} {:#x}+{:#x} (flip {}, batch {}): dword {j} (offset {:#x}) {:#x} -> {now:#x} between the draw and the end of its batch",
+                            c.queue,
+                            c.shader,
+                            c.base,
+                            c.len,
+                            c.flip,
+                            c.seq,
+                            4 * j,
+                            c.words[j]
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         RACE_STATS[0].fetch_add(1, Ordering::Relaxed);
         let n = c.len;
         if !super::cp::guest_readable(c.base, n) {
@@ -23511,6 +23571,35 @@ impl Exec {
                             && !super::resident::mirror_mode()
                             && super::fe2::in_span(base, size)
                             && (ss >= 2 || super::fe2::cpu_written_within(base, vbytes.unwrap_or(size).min(spike_snap_max()), 8));
+                        // (`tune const_snap`: a read-only raw vertex-stage buffer of at most 64 KiB on
+                        // pages the CPU wrote lately, the whole range, never truncated. 0: this one load.)
+                        let cm = super::tune::const_snap();
+                        let cs = cm != 0
+                            && !listed
+                            && !spike
+                            && !self.compute_cp
+                            && p.stage == rdna::translate::Stage::Vertex
+                            && read_only
+                            && !formatted
+                            && matches!(*res_i, Resolved::Buffer(_))
+                            && super::fe2::on()
+                            && !super::resident::mirror_mode()
+                            && super::fe2::in_span(base, size)
+                            && size <= const_snap_max()
+                            && super::fe2::cpu_written_within(base, size, 8);
+                        if cs {
+                            CONST_SNAPS[0].fetch_add(1, Ordering::Relaxed);
+                            CONST_SNAPS[1].fetch_add(size, Ordering::Relaxed);
+                            let mut g = CONST_PROGS.lock();
+                            let e = g.get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert((0, 0));
+                            e.0 += 1;
+                            e.1 += size;
+                            drop(g);
+                            if cm == 3 && size % 4 == 0 && !self.pending.overlaps(base, size) && super::cp::guest_readable(base, size) {
+                                let words = (0..size / 4).map(|j| unsafe { std::ptr::read_volatile((base + 4 * j) as *const u32) }).collect();
+                                self.race_pending.push(RaceCheck { seq: 0, shader: p.code_hash, base, words, len: size, hash: 0, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why: 0x100, cpw: 0, cpw_submit: 0 });
+                            }
+                        }
                         let snap_max = if spike { spike_snap_max() } else { 4096 };
                         let imm = if spike && whole {
                             Some(size).filter(|&n| n > 0 && n <= snap_max)
@@ -23525,7 +23614,10 @@ impl Exec {
                         if let Some(n) = imm {
                             size = size.min(n.next_multiple_of(16));
                         }
-                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else { None };
+                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        if cs && cm == 2 {
+                            CONST_SNAPS[if tiny.is_some() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                        }
                         if spike {
                             // [bound from a copy, vertices not bounded (or over the limit), refused: held,
                             // pending GPU or CP writes, or no space]
@@ -26554,6 +26646,7 @@ pub fn status() -> String {
         + &overlap::status_line() // P3
         + &draw::fwd_order_line()
         + &cold_chunk_line()
+        + &const_snap_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

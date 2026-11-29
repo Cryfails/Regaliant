@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 229] = [
+    static ALL: [Tunable; 230] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -264,6 +264,7 @@ pub mod tune {
     Tunable { name: "overlap", env: "DS_OVERLAP", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "fwd_order", env: "DS_FWD_ORDER", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "cold_chunk", env: "DS_COLD_CHUNK", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "const_snap", env: "DS_CONST_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1874,6 +1875,17 @@ pub mod tune {
     #[inline]
     pub fn cold_chunk() -> u64 {
         get(228)
+    }
+
+    /// Constants of the vertex stage the title writes each flip (design-slabspike.md): a
+    /// read-only raw buffer of at most `DS_CONST_SNAP_MAX` (64 KiB) on pages the CPU wrote within
+    /// 8 flips. 0 off (as before); 1 census (candidates, bytes, top programs; nothing changed);
+    /// 2 on (the whole range is bound from a copy taken at the draw, held executors by the rules
+    /// of `held_snap`); 3 check (the binding stays on the mirror; the words at the draw are
+    /// compared with guest memory when the batch completes). Live.
+    #[inline]
+    pub fn const_snap() -> u64 {
+        get(229)
     }
 
     /// `forward_compute` is not 0.

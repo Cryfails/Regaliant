@@ -8709,13 +8709,13 @@ const F7_WHY: [&str; 13] = [
     "compute textures",
     "draw stage words",
     "draw textures",
-    "indices: held or past a wait",
+    "indices: held, past a wait, or a parallel worker's",
     "indices: self-checks or a capture",
     "indices: over a home",
     "indices: in the mirror's span",
     "indices: no import to bind them from",
     "indices: their writer's write-back stored by the CPU",
-    "indices: deferred CP writes there",
+    "indices: CP writes the CPU performs after a batch there",
     "indices: a compute writer whose queue's timeline cannot be waited on",
 ];
 /// Per `F7_WHY`: [waits, ns].
@@ -8727,6 +8727,54 @@ static F7_CHECKS_N: AtomicU64 = AtomicU64::new(0);
 const F7_CHECK_MAX: u64 = 16 << 20;
 /// Ranges an executor waited for on the GPU at most (`Exec::f7_ranges`).
 const F7_RANGES_MAX: usize = 1024;
+/// `tune foreign_gpu_wait`: CP writes the CPU performs once their batch completed that later GPU
+/// work is not ordered after (end-of-pipe effects, `Exec::after_gpu` with `ordered` false; not in
+/// `CP_WRITES`): a GPU wait for their batch runs before them (`foreign_on_gpu` keeps the CPU
+/// wait). [batch, address, bytes], noted only while the switch is on.
+static F7_FX: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+static F7_FX_LATEST: AtomicU64 = AtomicU64::new(0);
+/// Over `F7_FX_MAX` noted: every range counts as written until this batch completed.
+static F7_FX_ALL: AtomicU64 = AtomicU64::new(0);
+const F7_FX_MAX: usize = 4096;
+/// The first batch whose effects `F7_FX` holds (0: not armed; set by `foreign_on_gpu`, cleared
+/// while the switch is 0): earlier ones were not noted.
+static F7_ARMED: AtomicU64 = AtomicU64::new(0);
+
+/// `F7_FX`: batch `seq`'s CPU-performed CP write `w`, unordered (see there).
+fn f7_fx_note(seq: u64, w: (u64, u64)) {
+    if super::tune::foreign_gpu_wait() == 0 {
+        if F7_ARMED.load(Ordering::Relaxed) != 0 {
+            F7_ARMED.store(0, Ordering::SeqCst);
+        }
+        return;
+    }
+    F7_FX_LATEST.fetch_max(seq, Ordering::SeqCst);
+    let done = done_seq();
+    let mut g = F7_FX.lock();
+    g.retain(|e| e.0 > done);
+    if g.len() >= F7_FX_MAX {
+        F7_FX_ALL.fetch_max(seq, Ordering::SeqCst);
+        return;
+    }
+    g.push((seq, w.0, w.1));
+}
+
+/// Whether an unfinished batch's unordered CPU-performed CP write may touch `reads` (`F7_FX`).
+fn f7_fx_hit(reads: &[(u64, u64)]) -> bool {
+    let done = done_seq();
+    let armed = F7_ARMED.load(Ordering::SeqCst);
+    if armed == 0 {
+        let _ = F7_ARMED.compare_exchange(0, NEXT_SEQ.load(Ordering::SeqCst).max(1), Ordering::SeqCst, Ordering::SeqCst);
+        return true;
+    }
+    if done + 1 < armed || F7_FX_ALL.load(Ordering::SeqCst) > done {
+        return true;
+    }
+    if F7_FX_LATEST.load(Ordering::SeqCst) <= done {
+        return false;
+    }
+    F7_FX.lock().iter().any(|&(s, a, n)| s > done && reads.iter().any(|&(b, m)| b < a + n && a < b + m))
+}
 
 fn f7_hash(a: u64, n: u64) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
@@ -18444,6 +18492,9 @@ impl Exec {
             self.submit_for("effect");
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
+                if !ordered {
+                    f7_fx_note(self.last_seq, w);
+                }
                 INFLIGHT.note(self.last_seq, w);
                 note_track_writes(self.last_seq, std::iter::once(w));
                 if ordered {
@@ -18463,6 +18514,9 @@ impl Exec {
             self.cpu_action_seq = seq;
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
+                if !ordered {
+                    f7_fx_note(seq, w);
+                }
                 INFLIGHT.note(seq, w);
                 note_track_writes(seq, std::iter::once(w));
                 if ordered {
@@ -19217,7 +19271,9 @@ impl Exec {
             return Err(why.min(4));
         }
         // (Held work's reads are checked again when it settles, against memory as it is then.)
-        if self.held || self.past || self.past_grow {
+        // (A parallel worker's batch: the leading barrier between pure parts of one run may be cut,
+        // `seamless_replay`, and an earlier part may be the writer.)
+        if self.held || self.past || self.past_grow || self.deferred || self.par_worker {
             return Err(5);
         }
         // (Self-checks and captures read what draws bind on the CPU.)
@@ -19245,11 +19301,17 @@ impl Exec {
         }
         // (Written by the CPU after their batch: the batch is submitted after them anyway,
         // `submit_after`.)
-        if CP_WRITES.latest(reads).is_some() {
+        // (And by the CPU after a batch without later GPU work ordered after it, end-of-pipe
+        // effects: a GPU wait for that batch runs before them, `F7_FX`.)
+        if CP_WRITES.latest(reads).is_some() || f7_fx_hit(reads) {
             return Err(11);
         }
         let done = done_seq();
         let xc = XC_WRITES.latest(reads).filter(|&c| c > done);
+        // (The latest writer a compute batch whose writes there `XC_WRITES` lacks: no wait for it.)
+        if xc.is_none_or(|c| c < s) && s > done && xq_compute_batch(s) {
+            return Err(12);
+        }
         // (With the switch at 1 compute queues' batches run on the main queue but count as the
         // compute queue's.)
         // (And one the compute queue's timeline cannot be waited on for.)

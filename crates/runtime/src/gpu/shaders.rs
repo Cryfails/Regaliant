@@ -1210,7 +1210,14 @@ impl Drop for IndirectLaps {
     }
 }
 
+/// (With `tune cmd_sample`, on the commands it samples: `exec::laps_now`.)
+#[inline]
 fn prep_laps_on() -> bool {
+    super::exec::laps_now()
+}
+
+/// The step laps on every command (the stage reuse's gate: not with them on).
+fn prep_laps_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::exec::profiling_on() || std::env::var("DS_STEP_LAPS").ok().as_deref() == Some("1"))
 }
@@ -3032,7 +3039,7 @@ pub(super) fn reuse_gate<R: RegRead + ?Sized>(kind: StageKind, cp: &R) -> bool {
     let common = super::tune::r2()
         && lean_now()
         && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed)
-        && !prep_laps_on()
+        && !prep_laps_env()
         && GPU_DRAW_MASKS.with(|c| c.get()).is_none()
         && !batched_draw_now()
         && !fmt_census_on()

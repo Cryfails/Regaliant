@@ -1923,7 +1923,10 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
+        // (`tune cmd_sample`: whether this draw's steps are timed; its kind as `draw_inner`'s.)
+        let sample = super::LapSample::begin(self.batch_shaders.is_empty(), if self.deferred { 2 } else if cp.in_parallel_run() { 1 } else { 0 });
         let r = self.draw_inner(cp, &args);
+        drop(sample);
         set_snap_verts(None);
         self.ui_sub = None;
         self.ui_job = None;
@@ -1939,11 +1942,11 @@ impl Exec {
         }
         let outcome = match r {
             Ok(true) => {
-                DRAWN.fetch_add(1, Ordering::Relaxed);
+                super::hot_add(super::Hot::Drawn, 1);
                 "drawn".into()
             }
             Ok(false) => {
-                DRAW_NOOP.fetch_add(1, Ordering::Relaxed);
+                super::hot_add(super::Hot::DrawNoop, 1);
                 // (Nothing recorded: the last recorded draw is no longer this state's, so the
                 // next draw is not its repeat (`draw_repeat_cpu`); a dropped absurd draw's
                 // followers went that way unchecked: the review of 2026-11-23.)
@@ -2179,7 +2182,7 @@ impl Exec {
         }
         if count == 0 || instances == 0 {
             // Nothing to draw (the full path's "no effect").
-            DRAW_NOOP.fetch_add(1, Ordering::Relaxed);
+            super::hot_add(super::Hot::DrawNoop, 1);
             self.repeat = Some(r);
             return true;
         }
@@ -2209,8 +2212,8 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
-        REPEAT_DRAWS.fetch_add(1, Ordering::Relaxed);
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        super::hot_add(super::Hot::RepeatDraws, 1);
+        super::hot_add(super::Hot::Drawn, 1);
         self.repeat = Some(r);
         true
     }
@@ -3870,8 +3873,8 @@ impl Exec {
             match a.index {
                 Some((_, size)) if snap.is_some() => {
                     let (sbuf, soff, sbias) = snap.unwrap();
-                    super::INDEX_SNAPS.fetch_add(1, Ordering::Relaxed);
-                    super::INDEX_SNAP_BYTES.fetch_add(a.count as u64 * size as u64, Ordering::Relaxed);
+                    super::hot_add(super::Hot::IndexSnaps, 1);
+                    super::hot_add(super::Hot::IndexSnapBytes, a.count as u64 * size as u64);
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
                     c.device.cmd_bind_index_buffer(cmd, sbuf, soff + sbias, ty);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
@@ -4551,8 +4554,8 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        stats[0].fetch_add(1, Ordering::Relaxed);
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        super::hot_add(super::Hot::DrawAppends, 1);
+        super::hot_add(super::Hot::Drawn, 1);
         mark(4);
         if t.is_some() {
             let l = &super::GPU_APPEND_LAPS;

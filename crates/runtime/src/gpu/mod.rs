@@ -261,7 +261,7 @@ pub mod tune {
     Tunable { name: "cmd_trim", env: "DS_CMD_TRIM", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "late_place", env: "DS_LATE_PLACE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "draw_join", env: "DS_DRAW_JOIN", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "overlap", env: "DS_OVERLAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "overlap", env: "DS_OVERLAP", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1844,7 +1844,7 @@ pub mod tune {
     /// soon as the writers completed or at a stop (a label wait, a buffer's end, a packet held
     /// recording refuses): committed when every such word is the same then and no batch
     /// submitted meanwhile wrote what it read on the CPU, else dropped and recorded again. 0 off
-    /// (the default, as before); 1 census (counted, waits as before); 2 on; 3 check (on, and every
+    /// (as before); 1 census (counted, waits as before); 2 on (the default); 3 check (on, and every
     /// CPU read of a stretch compared at its settle). Live.
     #[inline]
     pub fn overlap() -> u64 {

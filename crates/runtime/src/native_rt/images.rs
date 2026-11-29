@@ -184,6 +184,13 @@ pub fn traced(h: u64) -> bool {
     T.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE").unwrap_or_default().split([',', '+']).filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()).contains(&h)
 }
 
+/// `DS_NATIVE_EXEC_TRACE_FROM=<flip>`: traced programs' images logged from that flip of the
+/// executor's on (`prepare`).
+fn trace_from() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// Image bases whose users are logged (`DS_NATIVE_EXEC_IMAGE_USERS`, `prepare`).
 fn image_users() -> &'static [u64] {
     static B: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
@@ -1176,7 +1183,7 @@ impl Reg {
                 }
             }
         }
-        if traced(writer) {
+        if traced(writer) && self.now >= trace_from() {
             let mut v: Vec<String> = Vec::new();
             for h in &layout.handles {
                 let at = h.at as usize;

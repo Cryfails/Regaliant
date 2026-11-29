@@ -280,9 +280,19 @@ fn note_frame_owners(ids: &[u8]) {
     FRAME_OWNERS_SET.store(true, Ordering::Release);
 }
 
+/// The allocators whose own pages the snapshots check by content (`frame_owned`): the frame
+/// allocators, and the bucket allocators (`DS_NATIVE_EXEC_CONTENT_BUCKETS=0` leaves them out):
+/// the CPU writes small per-frame values into their pages beside data the executor's work wrote
+/// (a counter of the light clusters' program and the HUD's values; a float the lighting's
+/// composite reads, 163.9 on the native side against 135.4 in guest memory, run -224749).
+fn content_checked(name: &str) -> bool {
+    static BUCKETS: OnceLock<bool> = OnceLock::new();
+    name.contains("TaggedArena") || name.contains("Frame") || (*BUCKETS.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTENT_BUCKETS").ok().as_deref() != Some("0")) && name.contains("Bucket"))
+}
+
 fn frame_owned(addr: u64) -> bool {
     if !FRAME_OWNERS_SET.load(Ordering::Acquire) {
-        let ids: Vec<u8> = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
+        let ids: Vec<u8> = crate::engine::allocators().into_iter().filter(|a| content_checked(&a.name)).map(|a| a.id).collect();
         note_frame_owners(&ids);
     }
     let o = crate::engine::owner(addr);
@@ -4252,7 +4262,7 @@ impl Front {
                         }
                     }
                     self.frame_ids = crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena") || a.name.contains("Frame")).map(|a| a.id).collect();
-                    note_frame_owners(&self.frame_ids);
+                    note_frame_owners(&crate::engine::allocators().into_iter().filter(|a| content_checked(&a.name)).map(|a| a.id).collect::<Vec<u8>>());
                 }
             }
             Err(_) => {

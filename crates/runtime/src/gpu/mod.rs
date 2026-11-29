@@ -234,7 +234,7 @@ pub mod tune {
     Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "take_by_alloc", env: "DS_TAKE_BY_ALLOC", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "log_scan", env: "DS_LOG_SCAN", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "log_scan", env: "DS_LOG_SCAN", default: 3, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every

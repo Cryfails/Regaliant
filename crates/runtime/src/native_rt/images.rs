@@ -1375,7 +1375,7 @@ impl Reg {
     /// images' first level, the share of non-zero bytes (a store that left
     /// zeros, or a later clear, told apart).
     pub fn trace_after(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) {
-        if !traced(writer) || std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() != Some("1") {
+        if !traced(writer) || self.title_flip < trace_from() || std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() != Some("1") {
             return;
         }
         let mut v: Vec<String> = Vec::new();

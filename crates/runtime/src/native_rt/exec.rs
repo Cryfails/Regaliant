@@ -5583,7 +5583,7 @@ impl Run {
                                 if let Ok(b) = self.ex.read_level(&self.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
                                     let (mut n, mut inf, mut huge) = (0u64, 0u64, 0u64);
                                     // (Texels NaN in their first channel alone: the native's own, main's
-                                    // NaN in these volumes being all four channels, run -031631.)
+                                    // NaN in these volumes being all four channels, run -031509.)
                                     let mut r_only = 0u64;
                                     for t in b.chunks_exact(8) {
                                         let h0 = u16::from_le_bytes([t[0], t[1]]);

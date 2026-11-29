@@ -2382,6 +2382,7 @@ pub mod homes;
 pub mod resident;
 pub mod slab;
 pub mod timeline;
+pub mod flightrec;
 pub mod replay;
 pub mod reuse;
 pub mod stagereuse;
@@ -3033,6 +3034,7 @@ fn worker(q: &'static Queue, name: &str) {
     if q.id == GFX {
         forward::enable_here();
         prio::set_main();
+        flightrec::set_role(flightrec::ROLE_CP);
     } else {
         forward::enable_foreign();
     }
@@ -3053,12 +3055,16 @@ fn worker(q: &'static Queue, name: &str) {
         let batch = {
             let mut g = q.pending.lock();
             let mut idle = None;
+            let mut fr_idle = 0u64;
             let mut since: Option<std::time::Instant> = None;
             let b = loop {
                 if let Some(b) = g.pop_front() {
                     break b;
                 }
                 idle = idle.or_else(timeline::mark);
+                if fr_idle == 0 {
+                    fr_idle = flightrec::begin();
+                }
                 if cp.holds_across() {
                     // (Recording past a run or a label wait with no title
                     // submission to go on with: what it holds waits too.)
@@ -3072,6 +3078,7 @@ fn worker(q: &'static Queue, name: &str) {
                 }
             };
             timeline::end(name, idle, || "idle: no title submission".into());
+            flightrec::end(fr_idle, flightrec::W_STARVED);
             b
         };
         if let Some(c) = batch.ctl {
@@ -3091,6 +3098,9 @@ fn worker(q: &'static Queue, name: &str) {
         }
         if q.id == GFX && frameprobe::on() {
             frameprobe::submission(&batch.bufs);
+        }
+        if q.id == GFX && flightrec::on() {
+            flightrec::sub_taken(batch.index);
         }
         // Recording past a label wait runs on through submissions: they are
         // kept until it settles, to run again from the wait if what was
@@ -3462,9 +3472,13 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
         if waited {
             THROTTLE_WAITS.fetch_add(1, Ordering::Relaxed);
             THROTTLE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            flightrec::guest_throttle(t0.elapsed());
         }
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+    if queue_id == GFX && flightrec::on() {
+        flightrec::guest_submit(index);
+    }
     if trace_submit() {
         let (d, w, o) = buffers.iter().map(|&(a, n)| packet_mix(a, n)).fold((0, 0, 0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2));
         crate::info!("submit trace: queue {queue_id:#x} #{index} {:#x}+{} (done {}) dispatches {d} draws {w} other {o}", buffers[0].0, buffers[0].1, q.done.load(Ordering::SeqCst));
@@ -3759,6 +3773,7 @@ pub fn reset_profile() {
     resident::reset_backing();
     fe2census::reset();
     exec::reset_f3_regions();
+    flightrec::reset_window();
 }
 
 /// The profile so far (`profile report` control command).
@@ -3848,6 +3863,9 @@ pub fn profile_report() -> String {
     }
     if runprobe::on() {
         s.push_str(&runprobe::report());
+    }
+    if flightrec::on() {
+        s.push_str(&flightrec::report(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed)));
     }
     s
 }

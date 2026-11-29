@@ -4060,7 +4060,7 @@ impl Cp {
         }
         self.submit_gpu("par");
         run.grant(i);
-        let tw = super::timeline::wait_start();
+        let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
         let (done, waited) = run.collect(i);
         tw.end(&self.name, || "wait: parallel chunk".into());
         // (Before the run ends below.)
@@ -4126,7 +4126,7 @@ impl Cp {
         } else {
             self.exec.as_mut().map_or(0, |e| e.close_held())
         };
-        let tw = super::timeline::wait_start();
+        let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
         let (done, waited) = run.collect_held(i);
         tw.end(&self.name, || "wait: held chunk".into());
         HELD_RUNS[4].fetch_add(waited, Ordering::Relaxed);
@@ -4727,7 +4727,7 @@ impl Cp {
             let i = pr.next;
             pr.next += 1;
             pr.run.grant(i);
-            let tw = super::timeline::wait_start();
+            let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
             let (done, waited) = pr.run.collect(i);
             tw.end(&self.name, || format!("wait: parallel chunk (settling at {why})"));
             pr.waited_ns += waited;
@@ -7539,7 +7539,7 @@ impl Cp {
         ensure_label_sampler();
         ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
         let t0 = Instant::now();
-        let tw = super::timeline::wait_start();
+        let tw = super::timeline::wait_start(super::flightrec::W_LABEL);
         let use_promise = self.exec.is_some();
         let promises_seen = std::cell::Cell::new(u64::MAX);
         let promises_moved = || {
@@ -7770,14 +7770,19 @@ impl Cp {
                         e.submit_for("flip slot wait");
                     }
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
+                    let fr = super::flightrec::begin();
                     while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
                         std::thread::sleep(Duration::from_micros(500));
                         r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
                     }
+                    super::flightrec::end(fr, super::flightrec::W_FLIPQ);
                     set_state(&self.name, "running".into());
                 }
                 match r {
                     Ok(ticket) => {
+                        if !self.compute && super::flightrec::on() {
+                            super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
+                        }
                         self.effect(true, None, Box::new(move || crate::hle::libs::videoout::commit_flip(ticket)));
                     }
                     Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
@@ -7806,11 +7811,16 @@ impl Cp {
                 let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
                 if r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
+                    let fr = super::flightrec::begin();
                     while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
                         std::thread::sleep(Duration::from_micros(500));
                         r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
                     }
+                    super::flightrec::end(fr, super::flightrec::W_FLIPQ);
                     set_state(&self.name, "running".into());
+                }
+                if r == 0 && !self.compute && super::flightrec::on() {
+                    super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
                 }
                 if r != 0 {
                     // The packet as executed and as it is in memory now (a
@@ -7834,7 +7844,10 @@ impl Cp {
                         e.submit_for("display buffer wait");
                     }
                     let what = format!("WaitUntilSafeForRendering: display buffer {index} is displayed or queued");
-                    return self.poll_until(at, &what, || !crate::hle::libs::videoout::buffer_busy(handle, index));
+                    let fr = super::flightrec::begin();
+                    let flow = self.poll_until(at, &what, || !crate::hle::libs::videoout::buffer_busy(handle, index));
+                    super::flightrec::end(fr, super::flightrec::W_DISPLAY);
+                    return flow;
                 }
             }
             pop::LOD_STATS => {

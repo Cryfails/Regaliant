@@ -74,14 +74,17 @@ pub fn waited_ns() -> u64 {
 }
 
 /// A wait of the calling thread: always timed (`waited_ns`), a span when the
-/// timeline records.
+/// timeline records, and of kind `cat` in the flight recorder (`flightrec`,
+/// the graphics command processor's waits).
 pub struct Wait {
     t0: std::time::Instant,
     tl: Option<i64>,
+    fr: u64,
+    cat: u8,
 }
 
-pub fn wait_start() -> Wait {
-    Wait { t0: std::time::Instant::now(), tl: mark() }
+pub fn wait_start(cat: u8) -> Wait {
+    Wait { t0: std::time::Instant::now(), tl: mark(), fr: super::flightrec::begin(), cat }
 }
 
 impl Wait {
@@ -90,6 +93,7 @@ impl Wait {
         let d = self.t0.elapsed();
         WAITED.with(|w| w.set(w.get() + d.as_nanos() as u64));
         end(track, self.tl, name);
+        super::flightrec::end(self.fr, self.cat);
         d
     }
 }

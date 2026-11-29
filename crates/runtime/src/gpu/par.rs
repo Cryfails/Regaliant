@@ -778,7 +778,9 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);
+        let fr = if k == 0 && super::flightrec::on() { super::flightrec::now() } else { 0 };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+        super::flightrec::chunk(fr);
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         let rec_ns = if rc { t.elapsed().as_nanos() as u64 } else { 0 };
@@ -819,6 +821,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tw_rc = rc.then(std::time::Instant::now);
+            let fr_turn = if fr != 0 { super::flightrec::now() } else { 0 };
             let tl = super::timeline::mark();
             let c0 = if census { super::threadcpu::own_cycles() } else { 0 };
             TURNQ[0].fetch_add(1, Ordering::Relaxed);
@@ -847,6 +850,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
                 IDLE[k][3].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
             }
             super::timeline::end(name, tl, || "wait: chunk turn".into());
+            super::flightrec::turn_wait(fr_turn);
             if let Some(t) = tw_rc {
                 super::runcensus::note_turn(t.elapsed().as_nanos() as u64);
             }

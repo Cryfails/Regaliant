@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 218] = [
+    static ALL: [Tunable; 219] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -253,6 +253,7 @@ pub mod tune {
     Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 20, value: AtomicU64::new(UNSET) },
     Tunable { name: "gpu_stage_words", env: "DS_GPU_STAGE_WORDS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "cp_phases", env: "DS_CP_PHASES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1729,6 +1730,19 @@ pub mod tune {
     #[inline]
     pub fn gpu_stage_words() -> u64 {
         get(217)
+    }
+
+    /// The flight recorder's split of the graphics command processor's busy time by phase
+    /// (`flightrec::phase`; with `DS_FLIGHTREC=1` only): its time outside its command buffers,
+    /// serial packets (outside parallel runs), its own chunks of runs, planning, collecting and
+    /// settling, recording past runs and past label waits, buffer-end submissions; with the
+    /// commands it recorded in each and its serial commands by why their run was left serial.
+    /// Clock reads only where the phase changes. 0 off (the default), 1 phases, 2 also the
+    /// serial packets by class (draws and dispatches, events and acquires, CP writes and other
+    /// effects, label waits, private packets; a clock read at most per serial packet).
+    #[inline]
+    pub fn cp_phases() -> u64 {
+        get(218)
     }
 
     /// `forward_compute` is not 0.

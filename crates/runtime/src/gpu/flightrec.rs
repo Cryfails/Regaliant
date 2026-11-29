@@ -128,6 +128,7 @@ pub fn end(t0: u64, cat: u8) {
 fn span(cat: u8, t0: u64, t1: u64) {
     let c = (cat as usize).min(NW - 1);
     CPW[c].fetch_add(t1.saturating_sub(t0), R);
+    CPW_ALL.fetch_add(t1.saturating_sub(t0), R);
     let r = rings();
     let i = SPAN_N.fetch_add(1, R);
     r.spans.at(i, 0).store(t0, R);
@@ -137,6 +138,139 @@ fn span(cat: u8, t0: u64, t1: u64) {
 }
 
 static SPAN_N: AtomicU64 = AtomicU64::new(0);
+/// All of `CPW` (`phase`: a phase's busy time is its time less the waits within it).
+static CPW_ALL: AtomicU64 = AtomicU64::new(0);
+
+// ---- Graphics command processor phases (`tune cp_phases`) ---------------------------------
+
+/// Outside its command buffers: taking title submissions, between them (its waits apart, as
+/// every phase's).
+pub const PH_OUT: u8 = 0;
+/// Serial packets (outside parallel runs, not past one or a label wait): state, NOPs, indirect
+/// buffer calls (with `cp_phases` 1 every serial packet).
+pub const PH_SERIAL: u8 = 1;
+/// Serial draws and dispatches (`cp_phases` 2, as the classes below).
+pub const PH_CMD: u8 = 2;
+/// Serial EVENT_WRITE and ACQUIRE_MEM.
+pub const PH_SYNC: u8 = 3;
+/// Serial CP writes and other effects (WRITE_DATA, RELEASE_MEM, COPY_DATA, DMA_DATA, others).
+pub const PH_CPW: u8 = 4;
+/// Serial label waits (WAIT_REG_MEM; their busy part).
+pub const PH_LABEL: u8 = 5;
+/// Serial private packets (flips, context state, branches, LOD statistics...).
+pub const PH_PRIV: u8 = 6;
+/// Its own chunk of a parallel run.
+pub const PH_OWN: u8 = 7;
+/// Planning runs (`Cp::par_plan`, `Cp::plan_ahead`), split or left serial.
+pub const PH_PLAN: u8 = 8;
+/// Collecting chunks and settling stretches past runs or label waits.
+pub const PH_COLLECT: u8 = 9;
+/// Recording past a parallel run (while its chunks record).
+pub const PH_PAST: u8 = 10;
+/// Recording past a label wait.
+pub const PH_PASTWAIT: u8 = 11;
+/// Submissions at command buffer ends and for labels (`Cp::submit_gpu`).
+pub const PH_SUBMIT: u8 = 12;
+const NPH: usize = 13;
+const PH_NAMES: [&str; NPH] = [
+    "outside its command buffers",
+    "serial: state, NOPs, buffer calls (1: all serial)",
+    "serial: draws and dispatches",
+    "serial: events and acquires",
+    "serial: CP writes and other effects",
+    "serial: label waits (busy part)",
+    "serial: private packets (flips, context state)",
+    "own chunks of parallel runs",
+    "planning runs",
+    "collecting chunks, settling stretches",
+    "recording past runs",
+    "recording past label waits",
+    "buffer-end and label submissions",
+];
+const PH_SHORT: [&str; NPH] = ["out", "serial", "cmd", "sync", "cpw", "label", "priv", "own", "plan", "collect", "past", "pastwait", "submit"];
+
+/// Counts of the phases (`count`): commands recorded serially, in its own chunks, past runs,
+/// past label waits; runs split, runs left serial; then its serial commands by why
+/// (`SER_WHY_NAMES`).
+pub const C_SERIAL: usize = 0;
+pub const C_OWN: usize = 1;
+pub const C_PAST: usize = 2;
+pub const C_PASTWAIT: usize = 3;
+pub const C_SPLIT: usize = 4;
+pub const C_LEFT: usize = 5;
+pub const C_WHY: usize = 6;
+pub const SER_WHYS: usize = 10;
+const NPC_COUNTS: usize = C_WHY + SER_WHYS;
+const C_NAMES: [&str; C_WHY] = ["serial", "own", "past", "pastwait", "runs_split", "runs_serial"];
+const SER_WHY_NAMES: [&str; SER_WHYS] = [
+    "no plan (small fetched or live buffers, held, predicated)",
+    "short run ended by a CS partial flush",
+    "short run ended by another GPU-only event",
+    "short run ended by another event",
+    "short run ended by a label wait",
+    "short run ended by a CP write or other packet",
+    "short run ended by a context state push/pop",
+    "short run ended by another private packet",
+    "short run ended by its buffer end or a limit",
+    "run of 32 or more commands under par_min",
+];
+const SER_WHY_SHORT: [&str; SER_WHYS] = ["s_noplan", "s_csflush", "s_gpuevent", "s_event", "s_label", "s_cpw", "s_ctxstate", "s_private", "s_end", "s_long"];
+
+/// Busy ticks by phase (its waits apart), and the counts.
+static PH_TICKS: [AtomicU64; NPH] = [const { AtomicU64::new(0) }; NPH];
+static PH_COUNT: [AtomicU64; NPC_COUNTS] = [const { AtomicU64::new(0) }; NPC_COUNTS];
+
+thread_local! {
+    /// The graphics command processor's phase, since when, and `CPW_ALL` then.
+    static PH_AT: Cell<(u8, u64, u64)> = const { Cell::new((PH_OUT, 0, 0)) };
+}
+
+/// `tune cp_phases` while the recorder is on (0 otherwise).
+#[inline]
+pub fn phases() -> u64 {
+    if on() { super::tune::cp_phases() } else { 0 }
+}
+
+/// The graphics command processor enters phase `p`: its time since the last change, less the
+/// waits recorded meanwhile, goes to the phase it leaves. (Other threads: nothing.)
+#[inline]
+pub fn phase(p: u8) {
+    if role() != ROLE_CP {
+        return;
+    }
+    PH_AT.with(|c| {
+        let (cur, t0, w0) = c.get();
+        if cur == p && t0 != 0 {
+            return;
+        }
+        let (t, w) = (now(), CPW_ALL.load(R));
+        if t0 != 0 {
+            PH_TICKS[(cur as usize).min(NPH - 1)].fetch_add(t.saturating_sub(t0).saturating_sub(w.saturating_sub(w0)), R);
+        }
+        c.set((p, t, w));
+    });
+}
+
+/// The current phase's time so far added (at a flip packet), the phase kept.
+fn phase_flush() {
+    PH_AT.with(|c| {
+        let (cur, t0, w0) = c.get();
+        if t0 == 0 {
+            return;
+        }
+        let (t, w) = (now(), CPW_ALL.load(R));
+        PH_TICKS[(cur as usize).min(NPH - 1)].fetch_add(t.saturating_sub(t0).saturating_sub(w.saturating_sub(w0)), R);
+        c.set((cur, t, w));
+    });
+}
+
+/// One more of count `k` (the graphics command processor's thread only).
+#[inline]
+pub fn count(k: usize) {
+    if role() == ROLE_CP {
+        PH_COUNT[k.min(NPC_COUNTS - 1)].fetch_add(1, R);
+    }
+}
 
 // ---- Title (guest) side -------------------------------------------------------------------
 
@@ -401,7 +535,10 @@ const F_GW: usize = F_CPW + NW;
 const F_L: usize = F_GW + NG;
 const F_STEALS: usize = F_L + 5;
 const F_MOVED: usize = F_L + 6;
-const F_W: usize = F_L + 7;
+/// The graphics command processor's phases so far (`tune cp_phases`): busy ticks, then counts.
+const F_PH: usize = F_L + 7;
+const F_PC: usize = F_PH + NPH;
+const F_W: usize = F_PC + NPC_COUNTS;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -428,6 +565,15 @@ pub fn cp_flip(n: u64, sub: u64) {
     f.at(n, F_MOVED).store(WK_MOVED.load(R), R);
     for k in 0..NW {
         f.at(n, F_CPW + k).store(CPW[k].load(R), R);
+    }
+    if role() == ROLE_CP && super::tune::cp_phases() != 0 {
+        phase_flush();
+    }
+    for k in 0..NPH {
+        f.at(n, F_PH + k).store(PH_TICKS[k].load(R), R);
+    }
+    for k in 0..NPC_COUNTS {
+        f.at(n, F_PC + k).store(PH_COUNT[k].load(R), R);
     }
     let s = &r.subs;
     let have = s.at(sub, S_IDX).load(Ordering::Acquire) == sub;
@@ -645,6 +791,10 @@ struct Flip {
     saf_to_sub: i64,
     step_dt: u64,
     g_waits: [u64; NG],
+    /// The graphics command processor's busy ticks by phase and the phases' counts (`tune
+    /// cp_phases`; zeros when off).
+    ph: [u64; NPH],
+    pc: [u64; NPC_COUNTS],
 }
 
 fn load(r: &Rings, n: u64, f: usize) -> u64 {
@@ -866,6 +1016,14 @@ pub fn report(at_flip: u64) -> String {
         for (k, w) in g_waits.iter_mut().enumerate() {
             *w = dl(F_GW + k);
         }
+        let mut ph = [0u64; NPH];
+        for (k, w) in ph.iter_mut().enumerate() {
+            *w = dl(F_PH + k);
+        }
+        let mut pc = [0u64; NPC_COUNTS];
+        for (k, w) in pc.iter_mut().enumerate() {
+            *w = dl(F_PC + k);
+        }
         let cp_frame = dl(F_CP_T);
         let seq = load(r, n, F_R_SEQ);
         let fb = if seq != 0 { bt.get(seq) } else { None };
@@ -907,6 +1065,8 @@ pub fn report(at_flip: u64) -> String {
             saf_to_sub: if cp_ok && load(r, n, F_G_SAF) != 0 { d(load(r, n, F_G_T), load(r, n, F_G_SAF)) } else { 0 },
             step_dt: if cp_ok { load(r, n, F_G_STEP_DT) } else { 0 },
             g_waits,
+            ph,
+            pc,
         });
     }
     if flips.len() < 8 {
@@ -984,6 +1144,7 @@ pub fn report(at_flip: u64) -> String {
             row(&mut s, &format!("title waits: {}", G_NAMES[k]), &|x| ms(x.g_waits[k]));
         }
     }
+    s.push_str(&phases_part(&slow, &normal));
     s.push_str(&longest_line(&slow));
     let mut worst: Vec<&Flip> = flips.iter().collect();
     worst.sort_by(|a, b| b.interval.cmp(&a.interval));
@@ -1060,6 +1221,36 @@ fn longest_line(slow: &[&Flip]) -> String {
     )
 }
 
+/// The graphics command processor's busy time by phase and its commands by where it recorded
+/// them (`tune cp_phases`; empty when no phase was timed).
+fn phases_part(slow: &[&Flip], normal: &[&Flip]) -> String {
+    if !slow.iter().chain(normal.iter()).any(|x| x.ph.iter().any(|&t| t > 0)) {
+        return String::new();
+    }
+    let mut s = format!("      gfx CP busy by phase (`tune cp_phases` {}), ms per flip (slow | normal | slow minus normal):\n", super::tune::cp_phases());
+    let line = |s: &mut String, name: &str, g: &dyn Fn(&Flip) -> f64| {
+        let (a, b) = (mean(slow, g), mean(normal, g));
+        s.push_str(&format!("        {:<52} {:6.2} | {:6.2} | {:+6.2}\n", name, a, b, a - b));
+    };
+    for k in 0..NPH {
+        if slow.iter().chain(normal.iter()).any(|x| x.ph[k] > 0) {
+            line(&mut s, PH_NAMES[k], &|x| ms(x.ph[k]));
+        }
+    }
+    line(&mut s, "phases' sum (against gfx CP busy above)", &|x| ms(x.ph.iter().sum()));
+    s.push_str("      its commands and runs per flip (slow | normal | slow minus normal):\n");
+    for (k, name) in ["commands recorded serially", "commands of its own chunks", "commands recorded past runs", "commands recorded past label waits", "runs split", "runs left serial"].iter().enumerate() {
+        line(&mut s, name, &|x| x.pc[k] as f64);
+    }
+    s.push_str("      its serial commands per flip by why (slow | normal | slow minus normal):\n");
+    for k in 0..SER_WHYS {
+        if slow.iter().chain(normal.iter()).any(|x| x.pc[C_WHY + k] > 0) {
+            line(&mut s, SER_WHY_NAMES[k], &|x| x.pc[C_WHY + k] as f64);
+        }
+    }
+    s
+}
+
 fn mean(v: &[&Flip], g: &dyn Fn(&Flip) -> f64) -> f64 {
     if v.is_empty() { 0.0 } else { v.iter().map(|x| g(x)).sum::<f64>() / v.len() as f64 }
 }
@@ -1083,6 +1274,15 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         let _ = write!(out, ",{n}");
     }
     out.push_str(",wl_cmds,wl_first,wl_slow_op,wl_kind,wl_slow_ms,wl_expect_ms,steals,steal_moved_ms");
+    for n in PH_SHORT {
+        let _ = write!(out, ",ph_{n}");
+    }
+    for n in C_NAMES {
+        let _ = write!(out, ",n_{n}");
+    }
+    for n in SER_WHY_SHORT {
+        let _ = write!(out, ",{n}");
+    }
     out.push('\n');
     for x in flips {
         let _ = write!(out, "{},{:.3},{:.3},{}", x.n, ms(x.p - t0), ms(x.interval), (x.interval > slow_cut) as u8);
@@ -1116,6 +1316,12 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
             let _ = write!(out, ",{:.3}", ms(w));
         }
         let _ = write!(out, ",{},{:#x},{:#x},{},{:.3},{:.3},{},{:.3}", x.wl_cmds, x.wl_first, x.wl_op, x.wl_kind, x.wl_slow_ms, x.wl_expect_ms, x.steals, x.moved_ms);
+        for t in x.ph {
+            let _ = write!(out, ",{:.3}", ms(t));
+        }
+        for c in x.pc {
+            let _ = write!(out, ",{c}");
+        }
         out.push('\n');
     }
     std::fs::write(&path, out).map_err(|e| e.to_string())?;

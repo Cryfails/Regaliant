@@ -246,9 +246,9 @@ pub mod tune {
     Tunable { name: "stamp_max", env: "DS_STAMP_MAX", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "stage_reuse", env: "DS_STAGE_REUSE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ra_claims", env: "DS_RA_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
-    Tunable { name: "slot_lead", env: "DS_SLOT_LEAD", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "submit_lanes", env: "DS_SUBMIT_LANES", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "slot_lead", env: "DS_SLOT_LEAD", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 48, value: AtomicU64::new(UNSET) },
+    Tunable { name: "submit_lanes", env: "DS_SUBMIT_LANES", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "foreign_gpu_wait", env: "DS_FOREIGN_GPU_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 1, value: AtomicU64::new(UNSET) },
@@ -1663,8 +1663,8 @@ pub mod tune {
         get(209)
     }
 
-    /// 0 (the default): the graphics queue rotates over `slots_gfx` batch
-    /// slots, as before. N > 0: while its next slot is still executing and
+    /// 0: the graphics queue rotates over `slots_gfx` batch
+    /// slots, as before. N > 0 (1 is the default): while its next slot is still executing and
     /// the command processor is at most N flips ahead of the GPU (queued
     /// flips whose batch has not completed), it makes a new slot instead of
     /// waiting, up to `MAX_SLOTS`, and rotates over all it has.
@@ -1673,15 +1673,15 @@ pub mod tune {
         get(210)
     }
 
-    /// 0 (the default): the graphics queue's SGPR rings in video memory take
-    /// at most 24 MiB of the CPU-visible heap, as before. N: N MiB, so the
+    /// 0: the graphics queue's SGPR rings in video memory take
+    /// at most 24 MiB of the CPU-visible heap, as before. N: N MiB (48 is the default), so the
     /// extra slots of `slot_lead` get video-memory rings too.
     #[inline]
     pub fn ring_cap_gfx() -> u64 {
         get(211)
     }
 
-    /// Two ordered submission lanes (`exec::submitter_thread`): 0 one submission thread (the default), 1 two
+    /// Two ordered submission lanes (`exec::submitter_thread`): 0 one submission thread, 1 (the default) two
     /// lanes replay recorded lists in parallel while vkQueueSubmit stays serial and in sequence order.
     /// Read once when the submission threads start.
     #[inline]

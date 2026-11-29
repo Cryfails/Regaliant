@@ -2772,6 +2772,8 @@ impl Exec {
         // data blocks alone, nor one whose size constants the upscaler patches.)
         let sw_refuse = (batched || gpu_pair.is_some() || self.out_sub.is_some() || self.up_consts.is_some()).then_some(super::SWR_USE);
         self.sw_set(Some(&vs), 0, true, sw_refuse);
+        // (`tune fwd_order`: the forward generation the stages' covers were checked at.)
+        let fwd_g0 = super::super::forward::generation();
         let mut waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
         if let Some(p) = ps.as_ref() {
             // (Nor a pixel stage measuring LOD statistics: its fallback, `lod_fallback`, prepares
@@ -2812,6 +2814,62 @@ impl Exec {
                 match lod_measure {
                     true => super::super::lodstats::bound(&p.resources),
                     false => super::super::lodstats::carry(&p.resources),
+                }
+            }
+            // (`tune fwd_order`: a wait of up to a millisecond can end a forward entry the stages'
+            // syncs skipped as covered, and the preparation again read its old words: as the
+            // compute path's check, the syncs and the preparation run again.)
+            let fo = super::super::tune::fwd_order();
+            if fo != 0 {
+                let moved = super::super::forward::generation() != fwd_g0;
+                FWD_ORDER[0].fetch_add(1, Ordering::Relaxed);
+                if moved {
+                    FWD_ORDER[1].fetch_add(1, Ordering::Relaxed);
+                }
+                if moved && fo >= 2 {
+                    let mut g = fwd_g0;
+                    let mut tries = 0;
+                    while super::super::forward::generation() != g {
+                        if tries == 2 {
+                            FWD_ORDER[4].fetch_add(1, Ordering::Relaxed);
+                            if self.deferred {
+                                self.stop("a forward entry ended during a stage wait");
+                                return Err(super::STOPPED.into());
+                            }
+                            break;
+                        }
+                        tries += 1;
+                        FWD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                        g = super::super::forward::generation();
+                        self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
+                        if let Some(p) = ps.as_ref() {
+                            self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
+                        }
+                        if self.stopped {
+                            return Err(super::STOPPED.into());
+                        }
+                        vs = prep_vs(cp)?;
+                        ps = match ps_addr {
+                            0 => None,
+                            _ if lod_measure => Some(shaders::with_lod_stats(|| shaders::prepare_ps(cp))?),
+                            _ => Some(shaders::prepare_ps(cp)?),
+                        };
+                        if let Some(p) = ps.as_ref().filter(|_| lod_rotated) {
+                            match lod_measure {
+                                true => super::super::lodstats::bound(&p.resources),
+                                false => super::super::lodstats::carry(&p.resources),
+                            }
+                        }
+                    }
+                }
+                if moved && fo == 3 {
+                    let diff = shaders::first_changed(&vs).map(|d| (vs.addr, d)).or_else(|| ps.as_ref().and_then(|p| shaders::first_changed(p).map(|d| (p.addr, d))));
+                    if let Some((stage, (a, raw))) = diff {
+                        FWD_ORDER[2].fetch_add(1, Ordering::Relaxed);
+                        if FWD_ORDER_LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+                            crate::info!("gpu[{}]: fwd_order: stage {stage:#x} differs from a fresh read at {a:#x} (memory {raw:#x}): {}", self.name, super::super::forward::describe(a, 4));
+                        }
+                    }
                 }
             }
         }
@@ -5184,4 +5242,20 @@ pub(super) fn draw_diff_line() -> String {
         "    draws after a draw of the same programs (same executor): nothing different {}, the user data only {}, buffer resources (same images) {}, image resources {}; after other programs {}; right after it with the same context state (nothing recorded between): nothing different {}, the user data only {}, buffer resources {}, image resources {}; of the last, arguments by the CPU or none {}, GPU-read arguments next to the last's {}, at the same address {}, elsewhere {}; index base the same {}, within 64 MiB {}, farther {}, not indexed {}\n",
         v[0], v[1], v[2], v[3], v[4], c[0], c[1], c[2], c[3], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
     )
+}
+
+/// `tune fwd_order`: waited draws; of them, ones whose forward generation moved since before
+/// the stage syncs; of those, ones whose prepared words differ from a fresh read (mode 3);
+/// stage syncs and preparations run again; draws still moving after two (stopped or let go).
+pub(super) static FWD_ORDER: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static FWD_ORDER_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// The status line ("" while the switch is 0 and nothing was counted).
+pub(super) fn fwd_order_line() -> String {
+    let mode = super::super::tune::fwd_order();
+    let f: Vec<u64> = FWD_ORDER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if mode == 0 && f.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    `fwd_order` (mode {mode}): waited draws {}, generation moved {}, words differing from a fresh read {} (mode 3), stage syncs run again {}, still moving after two {}\n", f[0], f[1], f[2], f[3], f[4])
 }

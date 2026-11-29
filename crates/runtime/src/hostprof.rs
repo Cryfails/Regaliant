@@ -306,6 +306,8 @@ pub fn report() -> String {
         let t = total as f64;
         let (mut leaf, mut incl, mut leafmod, mut sysc): (HashMap<String, u64>, HashMap<String, u64>, HashMap<String, u64>, HashMap<String, u64>) = Default::default();
         let mut sys_total = 0u64;
+        let (mut wait_total, mut run_total) = (0u64, 0u64);
+        let mut waitby: HashMap<String, u64> = HashMap::new();
         for (st, &w) in &a.stacks[gi] {
             let names: Vec<(String, String)> = st.iter().enumerate().map(|(i, &ad)| syms.lookup(ad, i > 0)).collect();
             let (m0, f0) = &names[0];
@@ -314,9 +316,19 @@ pub fn report() -> String {
                 *sysc.entry(f0.clone()).or_insert(0) += w;
                 sys_total += w;
             }
-            *leaf.entry(format!("{m0}!{f0}")).or_insert(0) += w;
+            // A thread asleep at the sample: its cycles were used before it went to sleep, so
+            // they go to the waiting caller (our first named frame), not to the tables below.
+            let waiting = m0 == "ntdll" && (f0.contains("WaitFor") || f0.contains("DelayExecution"));
+            if waiting {
+                wait_total += w;
+                let caller = names.iter().find(|(m, f)| m == "regaliant" && f != "(no symbol)" && !f.contains("parking_lot") && !f.contains("::wait") && !f.contains("WaitOnAddress")).map(|(m, f)| format!("{m}!{f}")).unwrap_or_else(|| "(no named caller)".into());
+                *waitby.entry(caller).or_insert(0) += w;
+            } else {
+                run_total += w;
+                *leaf.entry(format!("{m0}!{f0}")).or_insert(0) += w;
+            }
             let mut seen: Vec<String> = Vec::with_capacity(names.len());
-            for (m, f) in &names {
+            for (m, f) in names.iter().filter(|_| !waiting) {
                 let l = format!("{m}!{f}");
                 if !seen.contains(&l) {
                     *incl.entry(l.clone()).or_insert(0) += w;
@@ -332,11 +344,12 @@ pub fn report() -> String {
             }
         }
         let over = if a.overflow[gi] > 0 { format!(" ({:.1}% in stacks past the cap)", a.overflow[gi] as f64 * 100.0 / t) } else { String::new() };
-        let _ = writeln!(s, "      [{gname}] {:.1}% of the sampled cycles, {} samples, {:.1}% in ntdll syscall stubs{over}", t * 100.0 / all as f64, a.samples[gi], sys_total as f64 * 100.0 / t);
-        for (title, map, n) in [("leaf functions (exclusive)", leaf, 25), ("inclusive functions (once per stack)", incl, 40), ("leaf modules", leafmod, 12), ("syscall stubs at the leaf", sysc, 20)] {
+        let _ = writeln!(s, "      [{gname}] {:.1}% of the sampled cycles, {} samples, {:.1}% in ntdll syscall stubs, {:.1}% asleep at the sample (cycles used before sleeping){over}", t * 100.0 / all as f64, a.samples[gi], sys_total as f64 * 100.0 / t, wait_total as f64 * 100.0 / t);
+        let r = (run_total as f64).max(1.0);
+        for (title, map, n, d) in [("running: leaf functions (exclusive, % of running cycles)", leaf, 30, r), ("running: inclusive functions (once per stack, % of running cycles)", incl, 60, r), ("asleep at the sample, by our waiting caller (% of all)", waitby, 15, t), ("leaf modules (% of all)", leafmod, 12, t), ("syscall stubs at the leaf (% of all)", sysc, 20, t)] {
             let _ = writeln!(s, "        {title}:");
             for (l, c) in top(map, n) {
-                let _ = writeln!(s, "          {:5.1}%  {l}", c as f64 * 100.0 / t);
+                let _ = writeln!(s, "          {:5.1}%  {l}", c as f64 * 100.0 / d);
             }
         }
     }

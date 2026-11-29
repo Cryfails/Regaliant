@@ -4008,6 +4008,7 @@ pub fn reset_profile() {
     threadcpu::reset_window();
     crate::audio::reset_window();
     crate::guestprof::reset();
+    crate::hostprof::reset();
     fe2::reset_callers();
     resident::reset_backing();
     fe2census::reset();
@@ -4096,6 +4097,7 @@ pub fn profile_report() -> String {
     s.push_str(&crate::audio::window_line());
     s.push_str(&crate::hle::libs::acm_conv::status());
     s.push_str(&crate::guestprof::report());
+    s.push_str(&crate::hostprof::report());
     s.push_str(&threadcpu::window_line());
     s.push_str(&run_ahead_line());
     if frameprobe::on() {

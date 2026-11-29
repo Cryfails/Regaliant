@@ -240,6 +240,21 @@ struct Held {
 
 thread_local! {
     static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+    /// Moves at every change of this thread's held view (begun, committed, dropped, an entry
+    /// added, ended or hidden), none of which moves `GEN` (`tune read_lean`: `view_epoch`).
+    static HELD_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's held view changed (`HELD_EPOCH`).
+#[inline]
+fn held_moved() {
+    HELD_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
+/// `tune read_lean`: moves whenever this thread's held view changes (`GEN` does not then).
+#[inline]
+pub fn view_epoch() -> u64 {
+    HELD_EPOCH.with(|e| e.get())
 }
 
 /// Whether this thread records with a held view (`hold_begin`).
@@ -250,12 +265,14 @@ pub fn held() -> bool {
 /// A held stretch begins on this thread (the graphics CP past a run).
 pub fn hold_begin() {
     HELD.with(|h| *h.borrow_mut() = Some(Held::default()));
+    held_moved();
 }
 
 /// The held stretch is committed: its entries become global (submitted with
 /// its batches next, `submitted`) and the global entries its writes ended go.
 pub fn hold_commit() {
     if let Some(held) = HELD.with(|h| h.borrow_mut().take()) {
+        held_moved();
         publish(held);
     }
 }
@@ -286,6 +303,7 @@ fn publish(held: Held) {
 /// forwarded is forgotten, the global entries are as they were.
 pub fn hold_drop() {
     if let Some(held) = HELD.with(|h| h.borrow_mut().take()) {
+        held_moved();
         HELD_STATS[2].fetch_add(held.entries.len() as u64, Ordering::Relaxed);
     }
 }
@@ -427,6 +445,19 @@ pub fn generation() -> u64 {
     GEN.load(Ordering::Acquire)
 }
 
+/// `tune read_lean`: this thread's view of the entries as a reader holds it: the generation
+/// (`generation`) and the span [lo, hi) the entries lie in. A read outside it with the generation
+/// and `view_epoch` (this thread's held view) unchanged overlaps no entry, so `overlay` and `word_or` would leave it as read. Forwarding
+/// inactive here: the whole address space (nothing is skipped).
+pub fn view_span() -> (u64, u64, u64) {
+    let g = generation();
+    if !active() {
+        return (g, 0, u64::MAX);
+    }
+    // (A change between the two reads makes the next check see another generation.)
+    with_local_span(|_, (lo, hi)| (g, lo, hi))
+}
+
 /// The entry at `base` is stale: a reader found a destination word that is
 /// neither the old nor the copied one (the title's CPU rewrote it).
 fn drop_stale(base: u64) {
@@ -437,6 +468,7 @@ fn drop_stale(base: u64) {
         x.entries.retain(|e| e.base != base);
         if x.entries.len() != before {
             x.version += 1;
+            held_moved();
             true
         } else {
             false
@@ -729,6 +761,7 @@ pub fn written(a: u64, n: u64) {
         }
         if changed {
             x.version += 1;
+            held_moved();
             STATS[1].fetch_add(1, Ordering::Relaxed);
         }
         true
@@ -1112,6 +1145,7 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
         }
         x.entries.push(Entry { id, base, words: words.into(), seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
         x.version += 1;
+        held_moved();
     });
     STATS[0].fetch_add(1, Ordering::Relaxed);
     HELD_STATS[0].fetch_add(1, Ordering::Relaxed);

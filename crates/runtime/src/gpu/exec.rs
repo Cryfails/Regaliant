@@ -10421,7 +10421,61 @@ pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::Ima
     // attachments' keys (kept); the stages' images are added.
     let extra = v.len();
     let mut missed = false;
+    // `tune img_once` (read once for the draw): every texture's key under one borrow of the memos.
+    let once = super::tune::img_once();
+    if once >= 2 {
+        let textures = stages.iter().flat_map(|p| {
+            p.resources.iter().enumerate().flat_map(move |(i, r)| {
+                let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+                let (one, many): (Option<&super::desc::Tsharp>, &[Option<super::desc::Tsharp>]) = match r {
+                    Resolved::Image(t) => (Some(t), &[]),
+                    Resolved::ImageTable(e) => (None, &e[..]),
+                    _ => (None, &[]),
+                };
+                one.map(move |t| (t, storage)).into_iter().chain(many.iter().flatten().map(|t| (t, false)))
+            })
+        });
+        if super::images::key_hit_many(textures, v) {
+            if once == 3 {
+                let mut old = Vec::new();
+                'chk: for p in stages {
+                    for (i, r) in p.resources.iter().enumerate() {
+                        let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+                        match r {
+                            Resolved::Image(t) => match super::images::key_hit(t, storage) {
+                                Some(k) => old.extend(k),
+                                None => break 'chk,
+                            },
+                            Resolved::ImageTable(e) => {
+                                for t in e.iter().flatten() {
+                                    match super::images::key_hit(t, false) {
+                                        Some(k) => old.extend(k),
+                                        None => break 'chk,
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if old[..] != v[extra..] && super::images::IMG_ONCE[3].fetch_add(1, Ordering::Relaxed) < 8 {
+                    eprintln!("gpu: img_once check: a draw's image keys differ from the per-texture lookups");
+                }
+            }
+            let pending = if super::tune::pending_set() {
+                super::images::pending_hit(&v)
+            } else {
+                super::images::any_pending() && super::images::with(|im| im.clears_pending(&v) || im.overwrites_pending(&v))
+            } || super::images::block_copies_possible_lean(v)
+                || (super::tune::depth_views() && super::images::depth_copies_possible(v));
+            return pending;
+        }
+        missed = true;
+    }
     'stages: for p in stages {
+        if missed {
+            break;
+        }
         for (i, r) in p.resources.iter().enumerate() {
             match r {
                 Resolved::Image(t) => {
@@ -24329,6 +24383,7 @@ impl Exec {
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
+        let once = super::tune::img_once();
         let memo = {
             let mut all = true;
             for b in &found.tr.out.bindings {
@@ -24336,7 +24391,7 @@ impl Exec {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
                         bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL }));
                     }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, frame) {
+                    (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit_m(t, frame, once) {
                         Some((view, image)) => {
                             bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
                             bound.images.push(image);
@@ -26931,6 +26986,8 @@ pub fn status() -> String {
         + &cold_chunk_line()
         + &const_snap_line()
         + &rec_up_line()
+        + &super::shaders::read_lean_line()
+        + &super::images::img_once_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

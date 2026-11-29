@@ -35,7 +35,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 233] = [
+    static ALL: [Tunable; 240] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -269,6 +269,13 @@ pub mod tune {
     Tunable { name: "draw_trace", env: "DS_DRAW_TRACE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_231", env: "DS_RESERVED_231", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rec_up", env: "DS_REC_UP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_233", env: "DS_RESERVED_233", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_234", env: "DS_RESERVED_234", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_235", env: "DS_RESERVED_235", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_236", env: "DS_RESERVED_236", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "read_lean", env: "DS_READ_LEAN", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "reserved_238", env: "DS_RESERVED_238", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1913,6 +1920,22 @@ pub mod tune {
     #[inline]
     pub fn rec_up() -> u64 {
         get(232)
+    }
+
+    /// Cheaper readability checks in the shader `Reader` (most-recent span first) and no forward
+    /// overlay outside the span it holds (design-perdraw.md K5). 0 off (as before); 1 census (counts
+    /// only); 2 on; 3 check (on, and the old path computed and compared). Live; read where a Reader is made.
+    #[inline]
+    pub fn read_lean() -> u64 {
+        get(237)
+    }
+
+    /// Each image looked up once per draw instead of by view_hit, key_hit, ranges and hazards
+    /// separately, and no image-cache lock wait once a frame's refresh was committed by another thread
+    /// (design-perdraw.md K7). 0 off (as before); 1 census; 2 on; 3 check (old lookups too, compared). Live.
+    #[inline]
+    pub fn img_once() -> u64 {
+        get(239)
     }
 
     /// `forward_compute` is not 0.

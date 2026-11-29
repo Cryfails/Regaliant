@@ -1361,13 +1361,24 @@ fn spike_snap_max() -> u64 {
     *N.get_or_init(|| std::env::var("DS_SPIKE_SNAP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 10))
 }
 
-/// Status line of `tune spike_snap` (empty when it never bound anything).
+/// Snapshots by held executors (`Exec::snapshot_as`): [taken under `tune held_snap`, refused as
+/// held (past a label wait, or the switch off)].
+pub(crate) static HELD_SNAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Status line of `tune spike_snap` and `tune held_snap` (empty when neither did anything).
 pub fn spike_snap_line() -> String {
     let v: Vec<u64> = SPIKE_SNAPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let h: Vec<u64> = HELD_SNAPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let held = if h.iter().all(|&x| x == 0) {
+        String::new()
+    } else {
+        format!("    held snapshots (`tune held_snap`): {} copies taken by held executors past a parallel run, {} refused as held (the mirror or a batch-start copy instead)
+", h[0], h[1])
+    };
     if v.iter().all(|&x| x == 0) {
-        return String::new();
+        return held;
     }
-    format!("    spike snapshots (`tune spike_snap`): {} vertex-stage bindings from a copy taken at their draw, {} with vertices not bounded or over the limit (the mirror), {} refused (held, pending writes or no space: the mirror)\n", v[0], v[1], v[2])
+    held + &format!("    spike snapshots (`tune spike_snap`): {} vertex-stage bindings from a copy taken at their draw, {} with vertices not bounded or over the limit (the mirror), {} refused (held, pending writes or no space: the mirror)\n", v[0], v[1], v[2])
 }
 
 thread_local! {
@@ -21147,7 +21158,14 @@ impl Exec {
     fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool) -> Option<(vk::Buffer, u64, u64)> {
         // Held batches copy at their start instead: on the GPU, after the
         // work they follow.
-        if size == 0 || size > limit || self.snap_failed || self.held || super::homes::overlaps(base, size) {
+        // (`tune held_snap`: a held executor past a parallel run copies now too; the range is
+        // one of its CPU reads, checked when its held work settles. Past a label wait it does not:
+        // the title may write it before it writes the label.)
+        let held_ok = self.held && !self.past_grow && super::tune::held_snap();
+        if size == 0 || size > limit || self.snap_failed || (self.held && !held_ok) || super::homes::overlaps(base, size) {
+            if self.held && !held_ok && size != 0 && size <= limit {
+                HELD_SNAPS[1].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         let r = [(base, size)];
@@ -21184,6 +21202,11 @@ impl Exec {
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
+        if held_ok {
+            self.held_reads.push((base, size));
+            self.note_kinds(2, 1);
+            HELD_SNAPS[0].fetch_add(1, Ordering::Relaxed);
+        }
         // (Kept for later copies of the range in the batch to reuse; a copy
         // that must be taken anew each time is never looked up: front end
         // 2's tiny buffers, ~5,300 a flip at the vista.)
@@ -22650,19 +22673,25 @@ impl Exec {
                         } else {
                             None
                         };
+                        let formatted = found.tr.plan.resources[i].formatted;
+                        // (Mode 3 also copies whole the other read-only buffers of draws' stages,
+                        // vertex and pixel: constants read with vector loads.)
+                        let whole = ss >= 3 && !formatted;
                         let spike = !listed
                             && ss != 0
                             && !self.compute_cp
-                            && p.stage == rdna::translate::Stage::Vertex
+                            && (p.stage == rdna::translate::Stage::Vertex || (whole && p.stage == rdna::translate::Stage::Fragment))
                             && read_only
-                            && found.tr.plan.resources[i].formatted
+                            && (formatted || whole)
                             && matches!(*res_i, Resolved::Buffer(_))
                             && super::fe2::on()
                             && !super::resident::mirror_mode()
                             && super::fe2::in_span(base, size)
                             && (ss >= 2 || super::fe2::cpu_written_within(base, vbytes.unwrap_or(size).min(spike_snap_max()), 8));
                         let snap_max = if spike { spike_snap_max() } else { 4096 };
-                        let imm = if listed || spike {
+                        let imm = if spike && whole {
+                            Some(size).filter(|&n| n > 0 && n <= snap_max)
+                        } else if listed || spike {
                             match (res_i, SNAP_VERTS.with(|c| c.get())) {
                                 (Resolved::Buffer(v), Some((first, count))) => Some((first + count) * v.stride as u64).filter(|&n| n > 0 && n <= snap_max),
                                 _ => None,

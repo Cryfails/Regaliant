@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 221] = [
+    static ALL: [Tunable; 222] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -256,6 +256,7 @@ pub mod tune {
     Tunable { name: "cp_phases", env: "DS_CP_PHASES", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "main_share", env: "DS_MAIN_SHARE", default: 32, value: AtomicU64::new(UNSET) },
     Tunable { name: "spike_snap", env: "DS_SPIKE_SNAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "held_snap", env: "DS_HELD_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1769,10 +1770,22 @@ pub mod tune {
     /// whose vertices the CPU can bound (non-indexed: first and count; indexed: the largest index
     /// of at most 65536, read from guest memory now), at most `DS_SPIKE_SNAP_MAX` bytes a binding
     /// (default 256 KiB). 0 off (the default); 1 ranges with a page the CPU wrote within the last 8
-    /// flips (`fe2::cpu_written_within`); 2 every such range. Live (from the next draw).
+    /// flips (`fe2::cpu_written_within`); 2 every such range; 3 as 2, and the other read-only buffers of draws' vertex and pixel
+    /// stages (constants read with vector loads) whole, up to the same size. Live (from the next draw).
     #[inline]
     pub fn spike_snap() -> u64 {
         get(220)
+    }
+
+    /// Diagnosis of the spikes (2026-11-29): a held executor past a parallel run (`past_runs`,
+    /// held chunks) takes the record-time copies other executors take (`Exec::snapshot_as`: the
+    /// immediate-mode program's vertices, data-only loads, index buffers, `spike_snap`), each
+    /// noted as one of its CPU reads for the check when its held work settles, instead of binding
+    /// the mirror (whose uploads copy guest memory when the batch runs). Past a label wait it
+    /// still does not. 0 off (the default, as before), 1 on. Live.
+    #[inline]
+    pub fn held_snap() -> bool {
+        get(221) != 0
     }
 
     /// `forward_compute` is not 0.

@@ -1046,6 +1046,31 @@ pub fn words_unchanged(p: &Prepared) -> bool {
     k == p.words.len()
 }
 
+/// The first word of a preparation's reads that differs from a fresh read as the reader sees
+/// it now (the address, the raw word in memory), `DS_FWD_ORDER` 3.
+pub fn first_changed(p: &Prepared) -> Option<(u64, u32)> {
+    let mut k = 0usize;
+    for &(a, n) in p.reads.iter() {
+        let m = (n / 4) as usize;
+        let want = p.words.get(k..k + m)?;
+        // (Unmapped since the preparation, as `words_unchanged` checks: not read.)
+        if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != p.map_gen && !super::cp::guest_readable(a, n) {
+            k += m;
+            continue;
+        }
+        let raw: Vec<u32> = (0..m).map(|j| unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) }).collect();
+        let mut now = raw.clone();
+        if super::forward::active() {
+            super::forward::overlay(a, &mut now);
+        }
+        if let Some(j) = (0..m).find(|&j| now[j] != want[j]) {
+            return Some((a + 4 * j as u64, raw[j]));
+        }
+        k += m;
+    }
+    None
+}
+
 fn num_class(format: u16) -> NumClass {
     match rdna::format::gfx10(format).map(|f| f.num) {
         Some(rdna::format::Num::Uint) => NumClass::Uint,

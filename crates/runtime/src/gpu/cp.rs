@@ -372,6 +372,12 @@ pub struct Cp {
     par_pool: super::par::Pool,
     /// A worker's per-command recording cost in its chunk (`tune par_cost`).
     pub chunk_costs: Option<Vec<u32>>,
+    /// `tune chunk_steal`: a worker's split of its chunk once it overruns (`par::Splitter`).
+    pub chunk_split: Option<Box<super::par::Splitter>>,
+    /// A worker's chunk: its slowest command (TSC cycles with the state packets before it,
+    /// opcode, packet) and its commands (the flight recorder's longest chunk of a flip).
+    pub chunk_slow: (u64, u32, u64),
+    pub chunk_cmds: u64,
     /// A parallel worker: the label waits its run holds (`par::Run::
     /// passed_waits`).
     pub chunk_waits: std::sync::Arc<[u64]>,
@@ -450,6 +456,94 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
         firsts.push((firsts[k - 1] + min).min(n - (m - k) * min));
     }
     firsts.windows(2).all(|w| w[1] >= w[0] + min).then_some(firsts)
+}
+
+/// The planned recording cost (TSC cycles) of each worker chunk of a run split at `firsts`
+/// (`cost_firsts`; `n` commands): the flight recorder's longest chunk against its plan.
+fn chunk_cost_sums(costs: &[f32], firsts: &[usize], n: usize) -> Vec<u64> {
+    (0..firsts.len())
+        .map(|j| {
+            let end = firsts.get(j + 1).copied().unwrap_or(n).min(costs.len());
+            costs.get(firsts[j]..end).map_or(0.0, |c| c.iter().filter(|x| x.is_finite()).map(|&x| x as f64).sum::<f64>()) as u64
+        })
+        .collect()
+}
+
+/// The commands of a chunk's packets [from, to) (`tune chunk_steal`, `par::Splitter`): the
+/// address after each command, as the planner's `ends` (`plan_scan`; multi-draws on the
+/// graphics queue, as `run_chunk` counts them).
+pub(super) fn chunk_command_ends(from: u64, to: u64, compute: bool) -> Vec<u64> {
+    let f = Fetched::new(from, 0);
+    let mut ends = Vec::new();
+    let mut c = from;
+    while c < to && valid(c, 4) {
+        let h = f.rd(c);
+        match h >> 30 {
+            3 => {}
+            2 => {
+                c += 4;
+                continue;
+            }
+            _ => break,
+        }
+        let count = (h >> 16) & 0x3FFF;
+        if count == 0x3FFF {
+            c += 4;
+            continue;
+        }
+        let opc = (h >> 8) & 0xFF;
+        let next = c + 4 * (count as u64 + 2);
+        if next > to {
+            break;
+        }
+        if is_command(opc) || (!compute && matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) {
+            ends.push(next);
+        }
+        c = next;
+    }
+    ends
+}
+
+/// Walks a chunk's state `st` over the packets [from, to) as the planner walks a run's chunk
+/// starts (`Cp::plan_chunks`): the start state of a share split off at `to` (`tune
+/// chunk_steal`).
+pub(super) fn walk_chunk_state(st: &mut ChunkState, from: u64, to: u64) {
+    let f = Fetched::new(from, 0);
+    let mut c = from;
+    while c < to && valid(c, 4) {
+        let h = f.rd(c);
+        if h >> 30 == 2 {
+            c += 4;
+            continue;
+        }
+        let count = (h >> 16) & 0x3FFF;
+        if count == 0x3FFF {
+            c += 4;
+            continue;
+        }
+        let n = count as u64 + 1;
+        let at = c;
+        let opc = (h >> 8) & 0xFF;
+        let regs = match opc {
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some((Space::Ctx, CTX_DWORDS)),
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => Some((Space::Sh, SH_DWORDS)),
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => Some((Space::Uc, UC_DWORDS)),
+            _ => None,
+        };
+        match regs {
+            Some((space, cap)) if n >= 2 => {
+                let v = match space {
+                    Space::Ctx => &mut st.regs.ctx,
+                    Space::Sh => &mut st.regs.sh,
+                    Space::Uc => &mut st.regs.uc,
+                };
+                put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
+            }
+            _ if Cp::acts_on_state(opc) => Cp::apply_state(st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i))),
+            _ => {}
+        }
+        c += 4 * (n + 1);
+    }
 }
 
 /// The context registers' clear-state values: zero, except the registers
@@ -644,6 +738,9 @@ struct PlanChunks {
     end_state: Option<ChunkState>,
     end_unknown: Vec<u32>,
     sig: u64,
+    /// Each worker chunk's planned recording cost (TSC cycles; empty: not split at measured
+    /// costs, or the flight recorder off).
+    expect: Vec<u64>,
 }
 
 /// The next parallel run planned before the run recorded past is collected (`Cp::plan_ahead`,
@@ -2601,6 +2698,9 @@ impl Cp {
             run_watch: None,
             par_pool: super::par::Pool::new(),
             chunk_costs: None,
+            chunk_split: None,
+            chunk_slow: (0, 0, 0),
+            chunk_cmds: 0,
             chunk_waits: std::sync::Arc::from(Vec::new()),
             hs_until: (0, 0),
             run_costs: HashMap::new(),
@@ -2834,11 +2934,29 @@ impl Cp {
     /// returns the address of the packet where the executor stopped (it
     /// and the rest are left to the main command processor), or None.
     pub fn run_chunk(&mut self, from: u64, to: u64) -> Option<u64> {
+        // (`tune chunk_steal`: the chunk's split, out of `self` while it records.)
+        let mut split = self.chunk_split.take();
+        self.chunk_slow = (0, 0, 0);
+        self.chunk_cmds = 0;
+        let r = self.run_chunk_in(from, to, &mut split);
+        self.chunk_split = split;
+        r
+    }
+
+    fn run_chunk_in(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         let f = Fetched::new(from, 0);
+        let mut to = to;
         let mut cur = from;
         let mut commands = 0u64;
         let mut last = unsafe { core::arch::x86_64::_rdtsc() };
-        while cur < to {
+        loop {
+            if cur >= to {
+                // (`tune chunk_steal`: the next share of its split when no idle recorder took it.)
+                match split.as_mut().and_then(|s| s.extend()) {
+                    Some(t) if t > cur => to = t,
+                    _ => break,
+                }
+            }
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
             }
@@ -2889,6 +3007,17 @@ impl Cp {
             }
             // Stages prepared ahead within the chunk, as in `run`.
             let command = is_command(opcode) || multi;
+            // (`tune chunk_steal`: past its budget with a recorder of the run idle, what is left
+            // is split; this worker records on to the end of its own share.)
+            if command && commands >= 2 {
+                if let Some(s) = split.as_mut() {
+                    if s.want(commands) {
+                        if let Some(mid) = s.split(self.chunk_state(), cur, to, commands, self.compute) {
+                            to = mid;
+                        }
+                    }
+                }
+            }
             if is_command(opcode) && !self.ahead.is_empty() {
                 if self.ahead.front().is_some_and(|c| c.at == cur) {
                     let c = self.ahead.pop_front().unwrap();
@@ -2928,10 +3057,15 @@ impl Cp {
                 return Some(next);
             }
             commands += command as u64;
+            self.chunk_cmds += command as u64;
             if command {
                 if let Some(v) = self.chunk_costs.as_mut() {
                     let now = unsafe { core::arch::x86_64::_rdtsc() };
-                    v.push(now.wrapping_sub(last).min(u32::MAX as u64) as u32);
+                    let d = now.wrapping_sub(last);
+                    v.push(d.min(u32::MAX as u64) as u32);
+                    if d > self.chunk_slow.0 {
+                        self.chunk_slow = (d, opcode, cur);
+                    }
                     last = now;
                 }
             }
@@ -3817,7 +3951,11 @@ impl Cp {
             let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], seen: frame });
             rc.seen = frame;
             if rc.costs.len() == n {
-                cost_firsts(&rc.costs, main_n, n, m, chunk_min)
+                cost_firsts(&rc.costs, main_n, n, m, chunk_min).map(|fs| {
+                    // (The flight recorder's longest chunk against its plan.)
+                    let expect = if super::flightrec::on() { chunk_cost_sums(&rc.costs, &fs, n) } else { Vec::new() };
+                    (fs, expect)
+                })
             } else {
                 None
             }
@@ -3825,6 +3963,10 @@ impl Cp {
         if costed.is_some() {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
+        let (costed, expect) = match costed {
+            Some((fs, e)) => (Some(fs), e),
+            None => (None, Vec::new()),
+        };
         let firsts: Vec<usize> = costed.unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
         // The state at each chunk's start.
@@ -3951,7 +4093,7 @@ impl Cp {
             }
             st
         });
-        PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig }
+        PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, expect }
     }
 
     /// The stop "next run" of a stretch recorded past a run: the next run planned now, before
@@ -4223,10 +4365,14 @@ impl Cp {
             Some(pc) => pc,
             None => self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some()),
         };
-        let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig } = pc;
+        let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, expect } = pc;
         lap.mark(4);
+        // (`tune chunk_steal`: the graphics queue's runs, not held, gated or across events, go to
+        // every worker: those without a chunk wait in the run as idle recorders, `par::Splitter`.)
+        let steal = if self.main_gfx && !self.compute && !held_run && gating == 0 && ev_n == 0 { super::tune::chunk_steal() } else { 0 };
+        let give = if steal != 0 { k } else { k.min(starts.len()) };
         let mut workers = Vec::new();
-        for i in 0..k.min(starts.len()) {
+        for i in 0..give {
             match self.par_pool.worker(i, &self.name, self.compute) {
                 Some(w) => workers.push(w),
                 None => break,
@@ -4269,6 +4415,7 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
         run.timed = true;
+        run.expect = expect.into_boxed_slice();
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
         run.passed_waits = std::sync::Arc::from(approved);
@@ -4334,6 +4481,8 @@ impl Cp {
         if let Some(e) = self.exec.as_mut() {
             e.ev_acc_set(run.ev.is_some());
         }
+        // (`tune chunk_steal`: not in a census run of `tune pipe_runs` either.)
+        run.steal = if run.gated == 0 && run.ev.is_none() && !run.held { steal as u32 } else { 0 };
         let run = Arc::new(run);
         // Its own part, queued before the workers' chunks: part 0 of the run
         // (not past a run or held: then it has none before them).
@@ -4436,7 +4585,9 @@ impl Cp {
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
         }
-        if done.why == super::par::EV_DROP {
+        if done.why == super::par::EV_DROP || done.why == super::par::STEAL_DROP {
+            // (`tune chunk_steal`: a share of its split stopped or failed before the chunk's end;
+            // the shares after it went, later parts may have left pages to their claims.)
             // (`tune run_events`: dropped at its turn. Later chunks may have left pages to its
             // uploads' claims: the rest of the run goes too, recorded here from the chunk's
             // start after the earlier parts, submitted.)
@@ -5124,7 +5275,7 @@ impl Cp {
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
                 // (`tune run_events`: a chunk dropped at its turn ends the run, `par_collect`; a
                 // stopped one's writes before its stop are its part's with the rest recorded here.)
-                if done.why == super::par::EV_DROP {
+                if done.why == super::par::EV_DROP || done.why == super::par::STEAL_DROP {
                     ev_drop = true;
                 } else if pr.run.ev.is_some() {
                     pr.ev_prefix = Some(done.writes.clone());

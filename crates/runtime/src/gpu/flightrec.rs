@@ -236,13 +236,49 @@ static WK_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static WK_MAX: AtomicU64 = AtomicU64::new(0);
 static SUB_BUSY: AtomicU64 = AtomicU64::new(0);
 
-/// A graphics worker recorded a chunk from `t0` to now.
-pub fn chunk(t0: u64) {
-    if t0 != 0 {
-        let d = now().saturating_sub(t0);
-        WK_REC.fetch_add(d, R);
-        WK_CHUNKS.fetch_add(1, R);
-        WK_MAX.fetch_max(d, R);
+/// What the flight recorder keeps of a flip's longest graphics chunk (`chunk_detail`): its
+/// commands, first packet, slowest command (opcode; TSC cycles with the state packets before
+/// it), its planned recording cost (TSC cycles; 0: its run not split at measured costs) and its
+/// kind (0 a chunk, 1 a chunk that split, `tune chunk_steal`: its own share, 2 a share an idle
+/// recorder took).
+#[derive(Clone, Copy, Default)]
+pub struct ChunkDetail {
+    pub cmds: u32,
+    pub first: u64,
+    pub slow_op: u32,
+    pub slow_cyc: u64,
+    pub expect_cyc: u64,
+    pub kind: u8,
+}
+
+/// The longest chunk since the last flip packet and its detail (taken only by a chunk longer than
+/// the longest so far: a few a flip).
+static LONG: parking_lot::Mutex<Option<(u64, ChunkDetail)>> = parking_lot::Mutex::new(None);
+static WK_STEALS: AtomicU64 = AtomicU64::new(0);
+static WK_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// A graphics worker recorded a chunk from `t0` to now (0: not recorded), `d` its detail.
+pub fn chunk_detail(t0: u64, d: ChunkDetail) {
+    if t0 == 0 {
+        return;
+    }
+    let dt = now().saturating_sub(t0);
+    WK_REC.fetch_add(dt, R);
+    WK_CHUNKS.fetch_add(1, R);
+    if WK_MAX.fetch_max(dt, R) < dt {
+        let mut g = LONG.lock();
+        if g.is_none_or(|x| dt >= x.0) {
+            *g = Some((dt, d));
+        }
+    }
+}
+
+/// A split chunk was posted (`tune chunk_steal`): `moved` TSC cycles of it were recorded by idle
+/// recorders.
+pub fn stolen(moved: u64) {
+    if on() {
+        WK_STEALS.fetch_add(1, R);
+        WK_MOVED.fetch_add(moved, R);
     }
 }
 
@@ -360,7 +396,12 @@ const F_P_T: usize = 19;
 const F_P_DONE: usize = 20;
 const F_CPW: usize = 21;
 const F_GW: usize = F_CPW + NW;
-const F_W: usize = F_GW + NG;
+/// The flip's longest chunk (`ChunkDetail`): commands, first packet, slowest command's opcode |
+/// kind << 32, its cycles, the planned cycles; then the chunk steals so far and the cycles moved.
+const F_L: usize = F_GW + NG;
+const F_STEALS: usize = F_L + 5;
+const F_MOVED: usize = F_L + 6;
+const F_W: usize = F_L + 7;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -377,6 +418,14 @@ pub fn cp_flip(n: u64, sub: u64) {
     f.at(n, F_WK_TURN).store(WK_TURN.load(R), R);
     f.at(n, F_WK_CHUNKS).store(WK_CHUNKS.load(R), R);
     f.at(n, F_WK_MAX).store(WK_MAX.swap(0, R), R);
+    let l = LONG.lock().take().map_or_else(ChunkDetail::default, |x| x.1);
+    f.at(n, F_L).store(l.cmds as u64, R);
+    f.at(n, F_L + 1).store(l.first, R);
+    f.at(n, F_L + 2).store(l.slow_op as u64 | (l.kind as u64) << 32, R);
+    f.at(n, F_L + 3).store(l.slow_cyc, R);
+    f.at(n, F_L + 4).store(l.expect_cyc, R);
+    f.at(n, F_STEALS).store(WK_STEALS.load(R), R);
+    f.at(n, F_MOVED).store(WK_MOVED.load(R), R);
     for k in 0..NW {
         f.at(n, F_CPW + k).store(CPW[k].load(R), R);
     }
@@ -573,6 +622,17 @@ struct Flip {
     wk_turn: u64,
     wk_chunks: u64,
     wk_max: u64,
+    /// The longest chunk's commands, first packet, slowest command's opcode and kind, its
+    /// time and the chunk's planned time (ms; 0: not planned at measured costs).
+    wl_cmds: u64,
+    wl_first: u64,
+    wl_op: u32,
+    wl_kind: u8,
+    wl_slow_ms: f64,
+    wl_expect_ms: f64,
+    /// Chunk steals (`tune chunk_steal`) and the ms idle recorders recorded of them.
+    steals: u64,
+    moved_ms: f64,
     sub_busy: u64,
     gpu_busy: u64,
     q_to_p: i64,
@@ -811,6 +871,8 @@ pub fn report(at_flip: u64) -> String {
         let fb = if seq != 0 { bt.get(seq) } else { None };
         let q_ok = load(r, n, F_Q_NUM) == n;
         let cyc = dl(F_CP_CYC);
+        let lop = if cp_ok { load(r, n, F_L + 2) } else { 0 };
+        let cms = |c: u64| c as f64 * 1e3 / tsc;
         flips.push(Flip {
             n,
             p,
@@ -825,6 +887,14 @@ pub fn report(at_flip: u64) -> String {
             wk_turn: dl(F_WK_TURN),
             wk_chunks: dl(F_WK_CHUNKS),
             wk_max: if cp_ok { load(r, n, F_WK_MAX) } else { 0 },
+            wl_cmds: if cp_ok { load(r, n, F_L) } else { 0 },
+            wl_first: if cp_ok { load(r, n, F_L + 1) } else { 0 },
+            wl_op: lop as u32,
+            wl_kind: (lop >> 32) as u8,
+            wl_slow_ms: if cp_ok { cms(load(r, n, F_L + 3)) } else { 0.0 },
+            wl_expect_ms: if cp_ok { cms(load(r, n, F_L + 4)) } else { 0.0 },
+            steals: dl(F_STEALS),
+            moved_ms: cms(dl(F_MOVED)),
             sub_busy: dl(F_SUB_BUSY),
             gpu_busy: busy_in(&gu, f, p),
             q_to_p: if q_ok { d(p, load(r, n, F_Q_T)) } else { 0 },
@@ -889,6 +959,13 @@ pub fn report(at_flip: u64) -> String {
     row(&mut s, "workers: waiting for their turn (sum)", &|x| ms(x.wk_turn));
     row(&mut s, "workers: chunks (count)", &|x| x.wk_chunks as f64);
     row(&mut s, "workers: longest chunk", &|x| ms(x.wk_max));
+    row(&mut s, "workers: longest chunk's commands", &|x| x.wl_cmds as f64);
+    row(&mut s, "workers: longest chunk's slowest command", &|x| x.wl_slow_ms);
+    row(&mut s, "workers: longest chunk's planned cost (0: not costed)", &|x| x.wl_expect_ms);
+    if slow.iter().chain(normal.iter()).any(|x| x.steals > 0) || super::tune::chunk_steal() != 0 {
+        row(&mut s, "workers: chunk steals (count)", &|x| x.steals as f64);
+        row(&mut s, "workers: chunk steals, ms recorded by idle recorders", &|x| x.moved_ms);
+    }
     row(&mut s, "submit thread: busy", &|x| ms(x.sub_busy));
     row(&mut s, "GPU: busy within the flip's interval", &|x| ms(x.gpu_busy));
     row(&mut s, "GPU: idle within the flip's interval", &|x| ms(x.interval.saturating_sub(x.gpu_busy)));
@@ -907,6 +984,7 @@ pub fn report(at_flip: u64) -> String {
             row(&mut s, &format!("title waits: {}", G_NAMES[k]), &|x| ms(x.g_waits[k]));
         }
     }
+    s.push_str(&longest_line(&slow));
     let mut worst: Vec<&Flip> = flips.iter().collect();
     worst.sort_by(|a, b| b.interval.cmp(&a.interval));
     s.push_str("      slowest flips (critical path from the display back, ms; then the pipeline):\n");
@@ -931,6 +1009,57 @@ pub fn report(at_flip: u64) -> String {
     s
 }
 
+/// What the slow flips' longest chunks are made of: one command dominating (its slowest over
+/// half the chunk) or many, its planned cost against the recorded time (a split at the wrong
+/// place, or a run not split at measured costs), and the slowest commands' kinds.
+fn longest_line(slow: &[&Flip]) -> String {
+    let v: Vec<&&Flip> = slow.iter().filter(|x| x.wk_max > 0 && x.wl_cmds > 0).collect();
+    if v.is_empty() {
+        return String::new();
+    }
+    let n = v.len() as f64;
+    let one = v.iter().filter(|x| x.wl_slow_ms * 2.0 > ms(x.wk_max)).count();
+    let costed: Vec<f64> = v.iter().filter(|x| x.wl_expect_ms > 0.0).map(|x| ms(x.wk_max) / x.wl_expect_ms).collect();
+    let mut ratio = costed.clone();
+    ratio.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = ratio.get(ratio.len() / 2).copied().unwrap_or(0.0);
+    let mut ops: Vec<(u32, u64, f64)> = Vec::new();
+    for x in &v {
+        match ops.iter_mut().find(|o| o.0 == x.wl_op) {
+            Some(o) => {
+                o.1 += 1;
+                o.2 += x.wl_slow_ms;
+            }
+            None => ops.push((x.wl_op, 1, x.wl_slow_ms)),
+        }
+    }
+    ops.sort_by(|a, b| b.1.cmp(&a.1));
+    let ops: Vec<String> = ops.iter().take(6).map(|o| format!("{:#x} {} ({:.2} ms)", o.0, o.1, o.2 / o.1 as f64)).collect();
+    let mut firsts: Vec<(u64, u64)> = Vec::new();
+    for x in &v {
+        match firsts.iter_mut().find(|f| f.0 == x.wl_first) {
+            Some(f) => f.1 += 1,
+            None => firsts.push((x.wl_first, 1)),
+        }
+    }
+    firsts.sort_by(|a, b| b.1.cmp(&a.1));
+    format!(
+        "      slow flips' longest chunks: {} flips, {:.0} commands and {:.2} ms on average, the slowest command {:.2} ms ({:.0}% of the chunk; over half of it in {:.0}% of the flips); planned at measured costs in {:.0}%, recorded / planned median {:.2}; slowest commands by opcode (flips, mean ms): {}; most frequent first packet {:#x} ({} flips); split chunks or shares (`tune chunk_steal`) {}\n",
+        v.len(),
+        v.iter().map(|x| x.wl_cmds as f64).sum::<f64>() / n,
+        v.iter().map(|x| ms(x.wk_max)).sum::<f64>() / n,
+        v.iter().map(|x| x.wl_slow_ms).sum::<f64>() / n,
+        v.iter().map(|x| x.wl_slow_ms).sum::<f64>() * 100.0 / v.iter().map(|x| ms(x.wk_max)).sum::<f64>().max(1e-9),
+        one as f64 * 100.0 / n,
+        costed.len() as f64 * 100.0 / n,
+        med,
+        ops.join(", "),
+        firsts.first().map_or(0, |f| f.0),
+        firsts.first().map_or(0, |f| f.1),
+        v.iter().filter(|x| x.wl_kind != 0).count()
+    )
+}
+
 fn mean(v: &[&Flip], g: &dyn Fn(&Flip) -> f64) -> f64 {
     if v.is_empty() { 0.0 } else { v.iter().map(|x| g(x)).sum::<f64>() / v.len() as f64 }
 }
@@ -953,6 +1082,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     for n in G_SHORT {
         let _ = write!(out, ",{n}");
     }
+    out.push_str(",wl_cmds,wl_first,wl_slow_op,wl_kind,wl_slow_ms,wl_expect_ms,steals,steal_moved_ms");
     out.push('\n');
     for x in flips {
         let _ = write!(out, "{},{:.3},{:.3},{}", x.n, ms(x.p - t0), ms(x.interval), (x.interval > slow_cut) as u8);
@@ -985,6 +1115,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         for w in x.g_waits {
             let _ = write!(out, ",{:.3}", ms(w));
         }
+        let _ = write!(out, ",{},{:#x},{:#x},{},{:.3},{:.3},{},{:.3}", x.wl_cmds, x.wl_first, x.wl_op, x.wl_kind, x.wl_slow_ms, x.wl_expect_ms, x.steals, x.moved_ms);
         out.push('\n');
     }
     std::fs::write(&path, out).map_err(|e| e.to_string())?;

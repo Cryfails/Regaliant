@@ -41,11 +41,34 @@ const REGS: usize = 5;
 const HIT: usize = 6;
 /// Preparation timing per stage: [ns, preparations].
 const PREP: usize = KINDS * STAGES * N;
-const TOTAL: usize = PREP + STAGES * 2;
+/// Census v2 (`DS_REUSE_CENSUS=2`): per (kind, stage) and age bucket (flips since the entry's flip:
+/// 1, 2, 3, 4, 5-8, 9+): [entries found, register matches, hits].
+const BUCKETS: usize = 6;
+const AGE: usize = PREP + STAGES * 2;
+/// Shard clears per kind (a clear shows up as "no entry").
+const CLEARS: usize = AGE + KINDS * STAGES * BUCKETS * 3;
+const TOTAL: usize = CLEARS + KINDS;
 
+fn mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_REUSE_CENSUS").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// `DS_REUSE_CENSUS` is 1 or 2.
 pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_REUSE_CENSUS").ok().as_deref() == Some("1"))
+    mode() != 0
+}
+
+fn bucket(age: u64) -> usize {
+    match age {
+        0..=4 => age.max(1) as usize - 1,
+        5..=8 => 4,
+        _ => 5,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -149,9 +172,22 @@ pub fn note(p: &Prepared, kind: usize, packet: u64, flip: u64) {
         let m = g.get_or_insert_with(HashMap::new);
         if m.len() > SHARD_CAP {
             m.clear();
+            add(CLEARS + kind, 1);
         }
         m.insert((packet, st as u8), Entry { flip, regs, bytes })
     };
+    if mode() == 2 {
+        if let Some(e) = prev.filter(|e| e.flip < flip) {
+            let a = AGE + ((kind * STAGES + st) * BUCKETS + bucket(flip - e.flip)) * 3;
+            add(a, 1);
+            if e.regs == regs {
+                add(a + 1, 1);
+                if e.bytes == bytes {
+                    add(a + 2, 1);
+                }
+            }
+        }
+    }
     add(b + FIRST, 1);
     match prev {
         None => add(b + NONE, 1),

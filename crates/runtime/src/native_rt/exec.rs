@@ -1147,8 +1147,14 @@ fn nan_watch() -> &'static [u64] {
     static V: OnceLock<Vec<u64>> = OnceLock::new();
     V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
 }
-/// `DS_NATIVE_EXEC_NAN_WATCH_R=1`: the watch counts (and its rise is) the texels NaN in their
-/// first channel alone.
+/// `DS_NATIVE_EXEC_WATCH_WRITE=<hex address>` (diagnosis).
+fn watch_write() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WATCH_WRITE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+}
+
+/// `DS_NATIVE_EXEC_NAN_WATCH_R=1`: the watch counts (and its rise is) the texels NaN in some of
+/// their channels but not all.
 fn nan_watch_r_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_R").ok().as_deref() == Some("1"))
@@ -1873,6 +1879,8 @@ impl Rule {
 
 #[derive(Default, Clone)]
 struct FStats {
+    /// Writes logged by `DS_NATIVE_EXEC_WATCH_WRITE`.
+    watch_writes: u64,
     /// Indirect draws whose arguments `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
     arg_traces: u64,
     /// Fast-clear ops after writes that reached metadata (`fast_clears`).
@@ -2819,6 +2827,14 @@ impl Front {
                 self.rule.own_now.add(first, end);
                 note_exec_write(first, end);
                 self.rule.own_now_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
+                // (`DS_NATIVE_EXEC_WATCH_WRITE=<hex address>`, diagnosis: the executor's writes
+                // whose range covers that address, the writer and the range, at most 200 lines.)
+                if let Some(w) = watch_write() {
+                    if base <= w && w < base + size && self.stats.watch_writes < 200 {
+                        self.stats.watch_writes += 1;
+                        crate::info!("native exec: watched write at flip {}: [{base:#x}, +{size:#x}) by {writer:016x} covers {w:#x}", self.flips);
+                    }
+                }
                 super::ww::forget(first, end);
             }
             for (g0, g1) in self.rule.own.gaps(first, end) {
@@ -5582,13 +5598,16 @@ impl Run {
                                 let len = k.width as u64 * k.height as u64 * depth * 8;
                                 if let Ok(b) = self.ex.read_level(&self.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
                                     let (mut n, mut inf, mut huge) = (0u64, 0u64, 0u64);
-                                    // (Texels NaN in their first channel alone: the native's own, main's
-                                    // NaN in these volumes being all four channels, run -031509.)
+                                    // (Texels NaN in some of their channels but not all: the native's own,
+                                    // main's NaN in these volumes being all four channels, run -031509; red
+                                    // alone there, green alone in run -033246.)
                                     let mut r_only = 0u64;
                                     for t in b.chunks_exact(8) {
-                                        let h0 = u16::from_le_bytes([t[0], t[1]]);
-                                        let h1 = u16::from_le_bytes([t[2], t[3]]);
-                                        if h0 & 0x7C00 == 0x7C00 && h0 & 0x03FF != 0 && !(h1 & 0x7C00 == 0x7C00 && h1 & 0x03FF != 0) {
+                                        let k = (0..4).filter(|&c| {
+                                            let h = u16::from_le_bytes([t[2 * c], t[2 * c + 1]]);
+                                            h & 0x7C00 == 0x7C00 && h & 0x03FF != 0
+                                        }).count();
+                                        if (1..4).contains(&k) {
                                             r_only += 1;
                                         }
                                     }
@@ -5613,7 +5632,7 @@ impl Run {
                                         }
                                     }
                                     nan = if nan_watch_r_only() { r_only } else { n + inf + huge };
-                                    detail = if n + inf + huge == 0 { format!("{n}/{inf}/{huge} r-only {r_only}") } else { format!("{n}/{inf}/{huge} r-only {r_only} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
+                                    detail = if n + inf + huge == 0 { format!("{n}/{inf}/{huge} partial {r_only}") } else { format!("{n}/{inf}/{huge} partial {r_only} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
                                 }
                             }
                             counts.push(nan);

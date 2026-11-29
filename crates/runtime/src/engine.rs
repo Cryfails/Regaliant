@@ -28,7 +28,7 @@ const TRACKING_REF_AT: usize = 0x80ddb5;
 const TRACKING_PTR: u64 = 0x2ee4d60;
 const MIB_TABLE: u64 = 0x15fa68;
 /// Entries of the per-MiB table (up to 0xFC00000000).
-const MIB_ENTRIES: u64 = 0xFC000;
+pub const MIB_ENTRIES: u64 = 0xFC000;
 
 /// Checks the allocator's code and keeps the base when it is the expected
 /// title version (`titlefix::apply`).
@@ -585,6 +585,12 @@ static CURSORS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32), 
 /// allocation table missed allocations), the largest such excess, cursors
 /// behind it, cursors compared].
 static ADV: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Allocations the table missed (`ADV[4]`) and cursors compared (`ADV[7]`), sampled at title submissions
+/// with `DS_ENGINE_CENSUS=1` (`take_by_alloc`'s gate).
+pub fn table_misses() -> (u64, u64) {
+    (ADV[4].load(Ordering::Relaxed), ADV[7].load(Ordering::Relaxed))
+}
 
 /// A title submission is about to be handed to the GPU (`gpu::submit`, on the
 /// title's thread): the census samples the GPU arena's frame allocators'

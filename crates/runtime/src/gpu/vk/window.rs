@@ -66,6 +66,10 @@ pub static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 /// Mouse buttons kept from the game until they are released (bit as `MOUSE_BUTTONS`): a click the
 /// save list took (`hle::libs::savedata`).
 pub static MOUSE_SWALLOW: AtomicU32 = AtomicU32::new(0);
+/// The cursor is held in the client rectangle for the test menu (fullscreen).
+static MENU_CLIPPED: AtomicBool = AtomicBool::new(false);
+/// The pointer left-event is asked for (the test menu's `mouse_leave`).
+static TRACKING: AtomicBool = AtomicBool::new(false);
 /// The cursor is captured (hidden and held in the client area).
 pub static CAPTURED: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
@@ -250,7 +254,10 @@ fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
 /// (held at the client area's centre: Raw Input keeps reporting motion),
 /// else releases it.
 unsafe fn update_capture(hwnd: HWND) {
-    if FOCUSED.load(Ordering::Relaxed) && CAPTURE_WANTED.load(Ordering::Relaxed) && !pointer_on() {
+    // (The test menu has the cursor while it is open: freed and shown, so its window can be clicked.)
+    let menu = crate::testmenu::open();
+    if FOCUSED.load(Ordering::Relaxed) && CAPTURE_WANTED.load(Ordering::Relaxed) && !pointer_on() && !menu {
+        MENU_CLIPPED.store(false, Ordering::Relaxed);
         let mut r: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(hwnd, &mut r) };
         let mut p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
@@ -270,6 +277,23 @@ unsafe fn update_capture(hwnd: HWND) {
         }
         MOUSE_BUTTONS.store(0, Ordering::Relaxed);
         MOUSE_WHEEL.store(0, Ordering::Relaxed);
+    }
+    if !(FOCUSED.load(Ordering::Relaxed) && CAPTURE_WANTED.load(Ordering::Relaxed) && !pointer_on() && !menu) {
+        // (In fullscreen the cursor stays in the window while the menu is open: a click on another
+        // monitor would deactivate it, and exclusive mode would minimise.)
+        if menu && FOCUSED.load(Ordering::Relaxed) && WINDOW_MODE.load(Ordering::Relaxed) != 0 {
+            let mut r: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(hwnd, &mut r) };
+            let (mut a, mut b) = (POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom });
+            unsafe {
+                ClientToScreen(hwnd, &mut a);
+                ClientToScreen(hwnd, &mut b);
+                ClipCursor(&RECT { left: a.x, top: a.y, right: b.x, bottom: b.y });
+            }
+            MENU_CLIPPED.store(true, Ordering::Relaxed);
+        } else if MENU_CLIPPED.swap(false, Ordering::Relaxed) {
+            unsafe { ClipCursor(std::ptr::null()) };
+        }
     }
 }
 
@@ -520,6 +544,17 @@ unsafe fn raw_input(lp: LPARAM) {
 /// The key that closed the system text box (`ime_dialog`), kept from the game until released.
 static IME_SWALLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// WM_MOUSELEAVE (the Controls feature of windows-sys holds it; not enabled).
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The `MOUSE_SWALLOW` bit of a button-up message (bit 0 left, 1 right, 2 middle).
+fn up_bit(msg: u32) -> u32 {
+    match msg {
+        WM_LBUTTONUP => 1,
+        WM_RBUTTONUP => 2,
+        _ => 4,
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -550,6 +585,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // (The click that brings the window back is no choice in the save list.)
             if (wp & 0xFFFF) as u32 != WA_INACTIVE {
                 crate::hle::libs::savedata::note_activation();
+            } else {
+                crate::testmenu::mouse_leave();
             }
             unsafe { update_capture(hwnd) };
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -558,13 +595,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { SetCursor(std::ptr::null_mut()) };
             1
         }
-        WM_SETCURSOR if pointer_on() && (lp & 0xFFFF) as u32 == HTCLIENT => {
+        WM_SETCURSOR if (pointer_on() || crate::testmenu::open()) && (lp & 0xFFFF) as u32 == HTCLIENT => {
             unsafe { SetCursor(pointer_cursor(hwnd)) };
             1
         }
         WM_DS_POINTER => {
             unsafe { update_capture(hwnd) };
-            if pointer_on() {
+            if pointer_on() || crate::testmenu::open() {
                 unsafe { SetCursor(pointer_cursor(hwnd)) };
             }
             0
@@ -576,6 +613,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 MOVES.fetch_add(1, Ordering::Relaxed);
                 crate::input::note_device(crate::input::DEVICE_KBM);
             }
+            if crate::testmenu::open() {
+                // (The menu's window: hover, a title-bar drag; `WM_MOUSELEAVE` tells when the pointer leaves.)
+                if !TRACKING.swap(true, Ordering::Relaxed) {
+                    let mut t = windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT { cbSize: std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32, dwFlags: windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut t) };
+                }
+                crate::testmenu::mouse_move(x, y);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            TRACKING.store(false, Ordering::Relaxed);
+            crate::testmenu::mouse_leave();
+            0
+        }
+        // The capture the title-bar drag took is gone: the drag and the press end.
+        WM_CAPTURECHANGED => {
+            crate::testmenu::mouse_leave();
             0
         }
         // The save list (Load Game's characters, `savedata`): the wheel chooses, a left click
@@ -592,6 +647,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if crate::testmenu::open() => {
             crate::input::note_device(crate::input::DEVICE_KBM);
             MOUSE_SWALLOW.fetch_or(if msg == WM_LBUTTONDOWN { 1 } else if msg == WM_RBUTTONDOWN { 2 } else { 4 }, Ordering::Relaxed);
+            if msg == WM_LBUTTONDOWN && crate::testmenu::mouse_down((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32) {
+                // (A title-bar drag: the window keeps the mouse until the button is released.)
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
+            }
+            0
+        }
+        // The button's release ends what the menu or the save list took it for. Its swallow bit
+        // is cleared here too: with the cursor free, Raw Input's button-up is ignored (the next
+        // attack click after the menu closes would be lost otherwise).
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP if crate::testmenu::open() || MOUSE_SWALLOW.load(Ordering::Relaxed) & up_bit(msg) != 0 => {
+            if msg == WM_LBUTTONUP {
+                crate::testmenu::mouse_up((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+            }
+            unsafe {
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+            }
+            MOUSE_SWALLOW.fetch_and(!up_bit(msg), Ordering::Relaxed);
             0
         }
         WM_MOUSEWHEEL if crate::testmenu::open() => {
@@ -795,6 +869,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_KILLFOCUS => {
+            crate::testmenu::mouse_leave();
             for k in KEYS.iter() {
                 k.store(false, Ordering::Relaxed);
             }

@@ -10,6 +10,7 @@
 //! Lock order: `MENU` is a leaf (nothing else is taken while it is held).
 
 use crate::gpu::tune;
+use crate::menubox::{self, Hit};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -22,8 +23,6 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The pad's first poll after opening: a button held then is no press.
 static FIRST_POLL: AtomicBool = AtomicBool::new(false);
-/// Changes the box shows (its generation).
-static EDITS: AtomicU64 = AtomicU64::new(0);
 /// The name box (a host text entry) is up.
 static NAMING: AtomicBool = AtomicBool::new(false);
 /// A test-save copy waits for the game's save.
@@ -50,15 +49,45 @@ static FILE: OnceLock<PathBuf> = OnceLock::new();
 static USER_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 struct State {
+    /// The row with the nav focus (`ROWS.len()`: the Close button).
     sel: usize,
     status: String,
     /// The pad's held direction and when it repeats next.
     repeat: Option<(i32, Instant)>,
     /// The choices the player made (key, on): what `testmenu.txt` holds.
     saved: Vec<(String, bool)>,
+    /// The part of the window under the pointer, and the one a left press began on.
+    hover: Hit,
+    held: Hit,
+    /// A title-bar drag: where in the window it was grabbed (design units).
+    drag: Option<(f32, f32)>,
+    /// The window's top left in design units from the picture's top left (this session only).
+    pos: (f32, f32),
+    /// The open dropdown: its row and the highlighted choice.
+    popup: Option<(usize, usize)>,
+    /// The nav outline shows (a key or pad press shows it, the pointer hides it).
+    nav_visible: bool,
+    /// The pointer's last client position and when it last moved; when the nav outline last moved.
+    mouse: (f32, f32),
+    mouse_at: Option<Instant>,
+    nav_at: Option<Instant>,
 }
 
-static MENU: Mutex<State> = Mutex::new(State { sel: 0, status: String::new(), repeat: None, saved: Vec::new() });
+static MENU: Mutex<State> = Mutex::new(State {
+    sel: 0,
+    status: String::new(),
+    repeat: None,
+    saved: Vec::new(),
+    hover: Hit::None,
+    held: Hit::None,
+    drag: None,
+    pos: (40.0, 40.0),
+    popup: None,
+    nav_visible: false,
+    mouse: (0.0, 0.0),
+    mouse_at: None,
+    nav_at: None,
+});
 
 /// A row's state now: whether it counts as on, and the words shown at the right.
 pub struct Val {
@@ -88,6 +117,10 @@ pub struct Row {
     /// One line under the row (at most `HINT_MAX` characters: the box's width).
     pub hint: &'static str,
     pub kind: Kind,
+    /// The section's title in the window.
+    pub section: &'static str,
+    /// A combo's two choices (index 0 is On); none: a checkbox or a button.
+    pub choices: Option<[&'static str; 2]>,
     /// The state in effect now.
     pub read: fn() -> Val,
     /// Applies a choice live (logs its own tune lines); persisted-only rows store it.
@@ -107,6 +140,8 @@ static ROWS: [Row; 12] = [
         label: "Async compute",
         hint: "Compute work on its own queue (on from 30 s into play)",
         kind: Kind::Toggle,
+        section: "GPU queues",
+        choices: None,
         read: read_async,
         write: write_async,
     },
@@ -115,6 +150,8 @@ static ROWS: [Row; 12] = [
         label: "Compute batch recording",
         hint: "Records compute batches later, in groups (15) or at once (5)",
         kind: Kind::Toggle,
+        section: "GPU queues",
+        choices: None,
         read: read_defer,
         write: write_defer,
     },
@@ -123,14 +160,28 @@ static ROWS: [Row; 12] = [
         label: "16-byte wait fix",
         hint: "Skips a compute queue's wait on a 16-byte value the copy writes",
         kind: Kind::Toggle,
+        section: "GPU queues",
+        choices: None,
         read: read_forward,
         write: write_forward,
+    },
+    Row {
+        key: "async_cs_groups",
+        label: "Background visual compute shaders",
+        hint: "Lighting, fog and post passes skip frames instead of stalling",
+        kind: Kind::Toggle,
+        section: "GPU queues",
+        choices: None,
+        read: read_cs_groups,
+        write: write_cs_groups,
     },
     Row {
         key: "shader_notice",
         label: "Shader notice during play",
         hint: "A corner note while shaders load or compile",
         kind: Kind::Toggle,
+        section: "Shaders",
+        choices: None,
         read: read_notice,
         write: write_notice,
     },
@@ -139,6 +190,8 @@ static ROWS: [Row; 12] = [
         label: "Startup shader preload",
         hint: "Loads the stored shaders before play (applies at the next start)",
         kind: Kind::Toggle,
+        section: "Shaders",
+        choices: None,
         read: read_preload,
         write: write_preload,
     },
@@ -147,6 +200,8 @@ static ROWS: [Row; 12] = [
         label: "Rainbow fix (half-float rounding)",
         hint: "Bright pixels stop turning into infinity (applies at the next start)",
         kind: Kind::Toggle,
+        section: "Shaders",
+        choices: None,
         read: read_pkrtz,
         write: write_pkrtz,
     },
@@ -155,6 +210,8 @@ static ROWS: [Row; 12] = [
         label: "Fallback draw while shaders compile",
         hint: "Draws with the other mode's shader instead of leaving the object out",
         kind: Kind::Toggle,
+        section: "Shaders",
+        choices: None,
         read: read_fallback,
         write: write_fallback,
     },
@@ -163,22 +220,18 @@ static ROWS: [Row; 12] = [
         label: "Uncapped frame clock",
         hint: "Uncapped: flips on 1 ms steps (On) or the display's 240 Hz grid (Off)",
         kind: Kind::Toggle,
+        section: "Frame and image",
+        choices: Some(["1 ms", "240 Hz steps"]),
         read: read_uncapped_hz,
         write: write_uncapped_hz,
-    },
-    Row {
-        key: "async_cs_groups",
-        label: "Background visual compute shaders",
-        hint: "Lighting, fog and post passes skip frames instead of stalling",
-        kind: Kind::Toggle,
-        read: read_cs_groups,
-        write: write_cs_groups,
     },
     Row {
         key: "upscale_exposure",
         label: "Upscaler exposure from the game",
         hint: "The upscalers get the game's exposure (Off: their own auto exposure)",
         kind: Kind::Toggle,
+        section: "Frame and image",
+        choices: None,
         read: read_upscale_exposure,
         write: write_upscale_exposure,
     },
@@ -187,14 +240,18 @@ static ROWS: [Row; 12] = [
         label: "Texture detail feedback",
         hint: "Full: full-detail textures, more memory; Measured: as drawn",
         kind: Kind::Toggle,
+        section: "Frame and image",
+        choices: Some(["Full", "Measured"]),
         read: read_lod,
         write: write_lod,
     },
     Row {
         key: "copy_save",
         label: "Copy save for testing",
-        hint: "Names a copy of the save the game writes next (Enter)",
+        hint: "Names a copy of the save the game writes next (click or Enter)",
         kind: Kind::Action,
+        section: "Saves",
+        choices: None,
         read: read_copy,
         write: |_| {},
     },
@@ -578,27 +635,87 @@ enum Act {
     Close,
     /// Change row `.0` (`.1`: by Left/Right, which an action row ignores).
     Change(usize, bool),
+    /// Choice `.1` of row `.0`'s dropdown.
+    Pick(usize, usize),
+}
+
+/// What a row allows (Left/Right, Enter, A): the keys and the pad read it before the lock.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+struct RowKind {
+    /// A combo: Enter opens its dropdown.
+    combo: bool,
+    /// A button: Left/Right do nothing.
+    action: bool,
+    /// Not in this build: ignores every choice.
+    disabled: bool,
+    /// The choice now in effect (0 is On).
+    current: usize,
+}
+
+fn row_kinds() -> Vec<RowKind> {
+    ROWS.iter()
+        .map(|r| {
+            let v = (r.read)();
+            RowKind { combo: r.choices.is_some(), action: r.kind == Kind::Action, disabled: v.text == NOT_BUILT, current: if v.on { 0 } else { 1 } }
+        })
+        .collect()
+}
+
+/// The selection moves one step (`dir` -1 up, 1 down); in a dropdown the highlighted choice.
+fn step(sel: &mut usize, popup: &mut Option<(usize, usize)>, n: usize, dir: i32) {
+    match popup {
+        Some((_, c)) => *c = 1 - *c,
+        None => *sel = (*sel as i32 + dir).rem_euclid(n as i32) as usize,
+    }
+}
+
+/// Enter, Space or A on the selected row (the Close button is the row after the last).
+fn activate(sel: usize, popup: &mut Option<(usize, usize)>, kinds: &[RowKind]) -> Act {
+    if let Some((r, c)) = popup.take() {
+        return Act::Pick(r, c);
+    }
+    match kinds.get(sel) {
+        None => Act::Close,
+        Some(k) if k.disabled => Act::None,
+        Some(k) if k.combo => {
+            *popup = Some((sel, k.current));
+            Act::None
+        }
+        Some(_) => Act::Change(sel, false),
+    }
+}
+
+/// Left or Right on the selected row (not in a dropdown, not on a button or a missing row).
+fn arrow(sel: usize, popup: &Option<(usize, usize)>, kinds: &[RowKind]) -> Act {
+    match kinds.get(sel) {
+        Some(k) if popup.is_none() && !k.disabled && !k.action => Act::Change(sel, true),
+        _ => Act::None,
+    }
 }
 
 /// A key while the menu is `open` or not (pure): whether the menu takes it, and what it does.
-fn key_core(open: bool, sel: &mut usize, n: usize, vk: u8, repeat: bool) -> (bool, Act) {
+/// `kinds` are the rows; the Close button is the row after them.
+fn key_core(open: bool, sel: &mut usize, popup: &mut Option<(usize, usize)>, kinds: &[RowKind], vk: u8, repeat: bool) -> (bool, Act) {
     if !open {
         return if vk == VK_HOME && !repeat { (true, Act::Open) } else { (false, Act::None) };
     }
+    let n = kinds.len() + 1;
     match vk {
         // (F1, F10 and F11 keep their port actions.)
         0x70 | 0x79 | 0x7A => (false, Act::None),
-        VK_HOME | 0x1B if !repeat => (true, Act::Close),
+        VK_HOME if !repeat => (true, Act::Close),
+        // (Esc closes an open dropdown first.)
+        0x1B if !repeat => (true, if popup.take().is_some() { Act::None } else { Act::Close }),
         0x26 | 0x57 => {
-            *sel = (*sel + n - 1) % n;
+            step(sel, popup, n, -1);
             (true, Act::None)
         }
         0x28 | 0x53 => {
-            *sel = (*sel + 1) % n;
+            step(sel, popup, n, 1);
             (true, Act::None)
         }
-        0x25 | 0x27 if !repeat => (true, Act::Change(*sel, true)),
-        0x0D | 0x20 if !repeat => (true, Act::Change(*sel, false)),
+        0x25 | 0x27 if !repeat => (true, arrow(*sel, popup, kinds)),
+        0x0D | 0x20 if !repeat => (true, activate(*sel, popup, kinds)),
         _ => (true, Act::None),
     }
 }
@@ -627,16 +744,20 @@ pub fn key_down(vk: u8, repeat: bool) -> bool {
     if crate::hle::libs::ime_dialog::active() {
         return false;
     }
-    let (taken, act, moved) = {
+    let kinds = row_kinds();
+    let (taken, act) = {
         let mut g = MENU.lock();
-        let before = g.sel;
-        let (t, a) = key_core(true, &mut g.sel, ROWS.len(), vk, repeat);
-        (t, a, g.sel != before)
+        let s = &mut *g;
+        let before = (s.sel, s.popup);
+        let (t, a) = key_core(true, &mut s.sel, &mut s.popup, &kinds, vk, repeat);
+        if t && (a != Act::None || before != (s.sel, s.popup)) && a != Act::Close {
+            // (A key shows the nav outline again; the tooltip waits for it to rest.)
+            s.nav_visible = true;
+            s.nav_at = Some(Instant::now());
+        }
+        (t, a)
     };
     run(act);
-    if moved {
-        EDITS.fetch_add(1, Relaxed);
-    }
     taken
 }
 
@@ -646,6 +767,7 @@ fn run(act: Act) {
         Act::Open => do_open(),
         Act::Close => do_close(),
         Act::Change(i, by_arrow) => change(i, by_arrow),
+        Act::Pick(i, c) => pick(i, c),
     }
 }
 
@@ -661,6 +783,11 @@ fn do_open() {
         let mut g = MENU.lock();
         g.repeat = None;
         g.status.clear();
+        g.hover = Hit::None;
+        g.held = Hit::None;
+        g.drag = None;
+        g.popup = None;
+        g.nav_visible = false;
     }
     // (A held key stops, as when the window loses focus; the mouse's motion so far is not the
     // camera's.)
@@ -669,16 +796,25 @@ fn do_open() {
     }
     drain_mouse();
     FIRST_POLL.store(true, Relaxed);
-    EDITS.fetch_add(1, Relaxed);
     OPEN.store(true, Relaxed);
+    // (The window frees the cursor for the menu.)
+    crate::gpu::vk::window::pointer_mode_changed();
     crate::info!("menu: opened at flip {}", flip());
 }
 
 fn do_close() {
     if OPEN.swap(false, Relaxed) {
-        MENU.lock().repeat = None;
+        {
+            let mut g = MENU.lock();
+            g.repeat = None;
+            g.hover = Hit::None;
+            g.held = Hit::None;
+            g.drag = None;
+            g.popup = None;
+        }
         drain_mouse();
-        EDITS.fetch_add(1, Relaxed);
+        // (The window takes the cursor back for the camera.)
+        crate::gpu::vk::window::pointer_mode_changed();
         crate::info!("menu: closed at flip {}", flip());
     }
 }
@@ -688,15 +824,26 @@ fn change(i: usize, by_arrow: bool) {
     match row.kind {
         Kind::Toggle => {
             let on = !(row.read)().on;
-            (row.write)(on);
-            record_choice(row.key, on);
-            let text = (row.read)().text;
-            MENU.lock().status = format!("{}: {text}", row.label);
+            apply_choice(row, on);
         }
         Kind::Action if !by_arrow => activate_copy(),
         Kind::Action => {}
     }
-    EDITS.fetch_add(1, Relaxed);
+}
+
+/// Applies a choice of a toggle row: live, saved, and noted in the status line.
+fn apply_choice(row: &Row, on: bool) {
+    (row.write)(on);
+    record_choice(row.key, on);
+    let text = (row.read)().text;
+    MENU.lock().status = format!("{}: {text}", row.label);
+}
+
+/// Choice `c` of a combo row's dropdown (0 is On).
+fn pick(i: usize, c: usize) {
+    if let Some(row) = ROWS.get(i).filter(|r| r.kind == Kind::Toggle && r.choices.is_some() && c < 2) {
+        apply_choice(row, c == 0);
+    }
 }
 
 /// The pad's buttons (bit i: `input::PAD_BUTTONS[i]`).
@@ -713,16 +860,20 @@ const REPEAT_NEXT: Duration = Duration::from_millis(90);
 
 /// One pad poll with the menu open (pure apart from `now`): the selection moves, an action comes
 /// back. `held` and `was` are this and the last poll's buttons (the stick folded in).
-fn pad_core(sel: &mut usize, n: usize, held: u32, was: u32, repeat: &mut Option<(i32, Instant)>, now: Instant) -> (Act, u32) {
+fn pad_core(sel: &mut usize, popup: &mut Option<(usize, usize)>, kinds: &[RowKind], held: u32, was: u32, repeat: &mut Option<(i32, Instant)>, now: Instant) -> (Act, u32) {
+    let n = kinds.len() + 1;
     let pressed = held & !was;
     if pressed & PAD_B != 0 {
-        return (Act::Close, PAD_B);
+        // (B closes an open dropdown first.)
+        return (if popup.take().is_some() { Act::None } else { Act::Close }, PAD_B);
     }
     if pressed & PAD_A != 0 {
-        return (Act::Change(*sel, false), 0);
+        let act = activate(*sel, popup, kinds);
+        // (A that closes the menu is kept from the game until released.)
+        return (act, if act == Act::Close { PAD_A } else { 0 });
     }
     if pressed & (PAD_LEFT | PAD_RIGHT) != 0 {
-        return (Act::Change(*sel, true), 0);
+        return (arrow(*sel, popup, kinds), 0);
     }
     let dir = if held & PAD_UP != 0 {
         -1
@@ -731,14 +882,13 @@ fn pad_core(sel: &mut usize, n: usize, held: u32, was: u32, repeat: &mut Option<
     } else {
         0
     };
-    let step = |sel: &mut usize| *sel = (*sel as i32 + dir).rem_euclid(n as i32) as usize;
     if dir == 0 {
         *repeat = None;
     } else if pressed & (PAD_UP | PAD_DOWN) != 0 || repeat.is_none_or(|(d, _)| d != dir) {
-        step(sel);
+        step(sel, popup, n, dir);
         *repeat = Some((dir, now + REPEAT_FIRST));
     } else if repeat.is_some_and(|(_, next)| now >= next) {
-        step(sel);
+        step(sel, popup, n, dir);
         *repeat = Some((dir, now + REPEAT_NEXT));
     }
     (Act::None, 0)
@@ -790,21 +940,180 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16, other: bool) -> bool {
         return false;
     }
     crate::input::note_device(crate::input::DEVICE_PAD);
-    let (act, swallow, moved) = {
+    let kinds = row_kinds();
+    let (act, swallow) = {
         let mut g = MENU.lock();
-        let before = g.sel;
         let s = &mut *g;
-        let (a, sw) = pad_core(&mut s.sel, ROWS.len(), held, was, &mut s.repeat, Instant::now());
-        (a, sw, g.sel != before)
+        let before = (s.sel, s.popup);
+        let (a, sw) = pad_core(&mut s.sel, &mut s.popup, &kinds, held, was, &mut s.repeat, Instant::now());
+        if (held & !was) != 0 && a != Act::Close {
+            // (A press shows the nav outline again; the tooltip waits for it to rest.)
+            if !s.nav_visible || before != (s.sel, s.popup) {
+                s.nav_at = Some(Instant::now());
+            }
+            s.nav_visible = true;
+        } else if before != (s.sel, s.popup) {
+            s.nav_visible = true;
+            s.nav_at = Some(Instant::now());
+        }
+        (a, sw)
     };
     if swallow != 0 {
         crate::input::swallow_pad(swallow);
     }
     run(act);
-    if moved {
-        EDITS.fetch_add(1, Relaxed);
-    }
     true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The mouse (the window thread; each returns at once unless the menu is open)
+
+/// Where the presenter put the window: its top left in client pixels, the scale, the picture
+/// (x, y, w, h) and the layout drawn (the hit test reads it; one frame old at most).
+#[derive(Clone)]
+struct Placed {
+    origin: (f32, f32),
+    s: f32,
+    pic: (f32, f32, f32, f32),
+    layout: Arc<menubox::Layout>,
+}
+
+static PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+
+/// The presenter, on each frame the window is drawn.
+pub fn set_placed(origin: (f32, f32), s: f32, pic: (u32, u32, u32, u32), layout: Arc<menubox::Layout>) {
+    *PLACED.lock() = Some(Placed { origin, s, pic: (pic.0 as f32, pic.1 as f32, pic.2 as f32, pic.3 as f32), layout });
+}
+
+/// The window's position in design units from the picture's top left (before the presenter keeps
+/// it on the picture).
+pub fn pos() -> (f32, f32) {
+    MENU.lock().pos
+}
+
+fn placed() -> Option<Placed> {
+    PLACED.lock().clone()
+}
+
+fn hit_at(pl: &Placed, x: i32, y: i32) -> Hit {
+    menubox::hit(&pl.layout, (x as f32 - pl.origin.0) / pl.s, (y as f32 - pl.origin.1) / pl.s)
+}
+
+/// The pointer moved to client pixel (`x`, `y`).
+pub fn mouse_move(x: i32, y: i32) {
+    if !OPEN.load(Relaxed) {
+        return;
+    }
+    let Some(pl) = placed() else { return };
+    let naming = crate::hle::libs::ime_dialog::active();
+    let (fx, fy) = (x as f32, y as f32);
+    let mut g = MENU.lock();
+    if g.mouse != (fx, fy) {
+        g.mouse = (fx, fy);
+        g.mouse_at = Some(Instant::now());
+    }
+    if let Some(grab) = g.drag {
+        // (The window follows: only its blit moves.)
+        let at = ((fx - pl.pic.0) / pl.s, (fy - pl.pic.1) / pl.s);
+        g.pos = menubox::clamp_pos((at.0 - grab.0, at.1 - grab.1), pl.layout.w, (pl.pic.2 / pl.s, pl.pic.3 / pl.s));
+        return;
+    }
+    if naming {
+        return;
+    }
+    let h = hit_at(&pl, x, y);
+    g.nav_visible = false;
+    if let (Hit::Entry(c), Some(p)) = (h, g.popup.as_mut()) {
+        p.1 = c;
+    }
+    g.hover = h;
+}
+
+/// The left button went down at client pixel (`x`, `y`); true: a title-bar drag began (the window
+/// captures the mouse).
+pub fn mouse_down(x: i32, y: i32) -> bool {
+    if !OPEN.load(Relaxed) || crate::hle::libs::ime_dialog::active() {
+        return false;
+    }
+    let Some(pl) = placed() else { return false };
+    let h = hit_at(&pl, x, y);
+    let mut g = MENU.lock();
+    g.held = h;
+    g.hover = h;
+    g.nav_visible = false;
+    if h == Hit::TitleBar {
+        g.drag = Some(((x as f32 - pl.origin.0) / pl.s, (y as f32 - pl.origin.1) / pl.s));
+        return true;
+    }
+    false
+}
+
+/// The left button went up at client pixel (`x`, `y`): what it was pressed on acts if it is
+/// released on it.
+pub fn mouse_up(x: i32, y: i32) {
+    if !OPEN.load(Relaxed) {
+        return;
+    }
+    let (held, popup) = {
+        let mut g = MENU.lock();
+        g.drag = None;
+        (std::mem::replace(&mut g.held, Hit::None), g.popup)
+    };
+    let Some(pl) = placed() else { return };
+    if crate::hle::libs::ime_dialog::active() {
+        return;
+    }
+    let h = hit_at(&pl, x, y);
+    if let Some((row, _)) = popup {
+        // (A dropdown is open: releasing on the entry pressed on picks it; anything else closes
+        // the dropdown and is used up.)
+        MENU.lock().popup = None;
+        if let (Hit::Entry(a), Hit::Entry(b)) = (held, h) {
+            if a == b {
+                pick(row, a);
+            }
+        }
+        return;
+    }
+    if held != h {
+        return;
+    }
+    match h {
+        Hit::Item(i) => click_item(i),
+        Hit::CloseX | Hit::CloseButton => do_close(),
+        _ => {}
+    }
+}
+
+/// A click on row `i`'s widget: a checkbox flips, a combo opens its dropdown, the button acts.
+fn click_item(i: usize) {
+    let Some(row) = ROWS.get(i) else { return };
+    let v = (row.read)();
+    {
+        // (The nav focus follows a click, as in ImGui.)
+        let mut g = MENU.lock();
+        g.sel = i;
+        g.nav_visible = false;
+    }
+    if v.text == NOT_BUILT {
+        return;
+    }
+    if row.choices.is_some() {
+        MENU.lock().popup = Some((i, if v.on { 0 } else { 1 }));
+    } else {
+        change(i, false);
+    }
+}
+
+/// The pointer left the window, or the mouse was taken from it.
+pub fn mouse_leave() {
+    if !OPEN.load(Relaxed) {
+        return;
+    }
+    let mut g = MENU.lock();
+    g.hover = Hit::None;
+    g.held = Hit::None;
+    g.drag = None;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -815,53 +1124,127 @@ fn hint() -> String {
     format!("{pad}\nUp/Down Choose    Left/Right or Enter Change    Home, Insert or Esc Close")
 }
 
-/// What the menu's box shows now and a generation that changes with it (None: closed; one atomic
-/// load).
-pub fn overlay() -> Option<(u64, crate::textbox::Content)> {
+const NEXT_NOTE: &str = "Applies at next start";
+const NOT_BUILT: &str = "Not in this build";
+
+/// A row's words as the window shows them (pure): (a combo's preview, the grey note, waits for the
+/// next start, not in this build). A plain "On" or "Off" has no note; "(next start)" and "Not in
+/// this build" have their own; any other text is the note with its On or Off word left off.
+fn describe(text: &str, combo: bool) -> (String, String, bool, bool) {
+    if text == NOT_BUILT {
+        return ("-".into(), NOT_BUILT.into(), false, true);
+    }
+    let (body, next) = match text.strip_suffix(" (next start)") {
+        Some(b) => (b, true),
+        None => (text, false),
+    };
+    if combo {
+        return (body.to_string(), if next { NEXT_NOTE.into() } else { String::new() }, next, false);
+    }
+    let note = if next {
+        NEXT_NOTE
+    } else if body == "On" || body == "Off" {
+        ""
+    } else {
+        body.strip_prefix("On ").or_else(|| body.strip_prefix("Off ")).unwrap_or(body)
+    };
+    (String::new(), note.to_string(), next, false)
+}
+
+/// The window's content now (the rows read live) with the given interaction state.
+fn make_view(sel: usize, status: String, hover: Hit, held: Hit, popup: Option<(usize, usize)>, nav_visible: bool) -> menubox::View {
+    let mut restart_note = false;
+    let rows = ROWS
+        .iter()
+        .map(|r| {
+            let v = (r.read)();
+            let (preview, mut note, next, disabled) = describe(&v.text, r.choices.is_some());
+            restart_note |= next;
+            let widget = match (r.kind, r.choices) {
+                (Kind::Action, _) => {
+                    if ARMED.load(Relaxed) {
+                        note = "Waiting for the game to save".into();
+                        menubox::Widget::Button { label: "Cancel test save copy".into() }
+                    } else {
+                        menubox::Widget::Button { label: "Copy save for testing...".into() }
+                    }
+                }
+                (_, Some(choices)) => menubox::Widget::Combo { preview, choices, current: if v.text.starts_with("Custom") || disabled { None } else if v.on { Some(0) } else { Some(1) } },
+                (_, None) => menubox::Widget::Check { on: v.on },
+            };
+            menubox::RowView { section: r.section, label: r.label, widget, note, hint: r.hint, disabled }
+        })
+        .collect();
+    menubox::View {
+        title: "Test settings  (Home / Insert / L3+R3)".into(),
+        status: if status.is_empty() { "The game is not paused".into() } else { status },
+        tabs: vec!["Test settings"],
+        rows,
+        restart_note,
+        footer_hint: hint(),
+        hover,
+        held,
+        nav: nav_visible.then_some(sel),
+        popup,
+    }
+}
+
+fn hash_of(v: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+/// What the menu's window shows now and a generation that changes with it (None: closed; one
+/// atomic load). The window's position is not in it: a drag only moves the blit.
+pub fn view() -> Option<(u64, menubox::View)> {
     if !OPEN.load(Relaxed) {
         return None;
     }
     if NAMING.load(Relaxed) {
         poll_naming();
     }
-    // (The name box in front of the menu, if it is up, is drawn first: `present::draw_text_box`.)
-    let (sel, status) = {
+    // (The name box in front of the menu, if it is up, is drawn after it: `present`.)
+    let (sel, status, hover, held, popup, nav) = {
         let g = MENU.lock();
-        (g.sel, g.status.clone())
+        (g.sel, g.status.clone(), g.hover, g.held, g.popup, g.nav_visible)
     };
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |s: &str| {
-        for b in s.bytes().chain(std::iter::once(0)) {
-            hash = (hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        }
+    let v = make_view(sel, status, hover, held, popup, nav);
+    Some((hash_of(&v), v))
+}
+
+/// How long the pointer rests on a setting before its tooltip shows, and the keys' wait.
+const TIP_MOUSE: Duration = Duration::from_millis(300);
+const TIP_NAV: Duration = Duration::from_millis(400);
+
+/// The tooltip to draw: a generation, the tip, and its top left in client pixels. A setting's
+/// hint shows when the pointer rests on it (or its "(?)"), or the nav outline rests on it; never
+/// over a dropdown or a drag.
+pub fn float() -> Option<(u64, menubox::Float, (f32, f32))> {
+    if !OPEN.load(Relaxed) {
+        return None;
+    }
+    let pl = placed()?;
+    let g = MENU.lock();
+    if g.popup.is_some() || g.drag.is_some() {
+        return None;
+    }
+    let now = Instant::now();
+    let row_of = |h: Hit| match h {
+        Hit::Item(i) | Hit::Help(i) | Hit::Label(i) if i < ROWS.len() => Some(i),
+        _ => None,
     };
-    let rows: Vec<(String, String, String)> = ROWS
-        .iter()
-        .map(|r| {
-            let v = (r.read)().text;
-            mix(&v);
-            (r.label.to_string(), v, r.hint.to_string())
-        })
-        .collect();
-    mix(&status);
-    let content = crate::textbox::Content {
-        title: "Test settings".into(),
-        text: String::new(),
-        placeholder: String::new(),
-        max_len: 0,
-        caret: false,
-        hint: hint(),
-        keys: None,
-        list: Some(crate::textbox::List {
-            rows,
-            selected: sel,
-            above: false,
-            below: false,
-            position: if status.is_empty() { "The game is not paused".into() } else { status },
-        }),
+    let (i, anchor) = if let Some(i) = row_of(g.hover).filter(|_| g.mouse_at.is_some_and(|t| now.duration_since(t) >= TIP_MOUSE)) {
+        (i, (g.mouse.0 + 16.0 * pl.s, g.mouse.1 + 10.0 * pl.s))
+    } else if g.nav_visible && g.sel < ROWS.len() && g.nav_at.is_some_and(|t| now.duration_since(t) >= TIP_NAV) {
+        let it = pl.layout.rows.get(g.sel)?.item;
+        (g.sel, (pl.origin.0 + it.x * pl.s, pl.origin.1 + (it.bottom() + 4.0) * pl.s))
+    } else {
+        return None;
     };
-    let set = crate::pcsettings::prompts::shown_set() as u64;
-    Some((1 << 62 | (hash & 0xFFFF_FFFF) << 24 | (EDITS.load(Relaxed) & 0xFFFF) << 8 | set, content))
+    let f = menubox::Float { text: ROWS[i].hint.to_string() };
+    Some((hash_of(&f), f, anchor))
 }
 
 // The notice while a test-save copy waits and just after (a box at the top of the picture).
@@ -957,7 +1340,6 @@ fn test_saves_dir() -> PathBuf {
 
 fn set_status(s: impl Into<String>) {
     MENU.lock().status = s.into();
-    EDITS.fetch_add(1, Relaxed);
 }
 
 /// The row's Enter: cancels a waiting copy, else opens the name box.
@@ -1230,48 +1612,151 @@ mod tests {
         assert_eq!(stamp_name(2026, 11, 28, 9, 5, 3), "test-2026-11-28-090503");
     }
 
+    fn kinds() -> Vec<RowKind> {
+        // (Row 0 a checkbox, 1 a combo, 2 a disabled checkbox, 3 a button.)
+        vec![RowKind::default(), RowKind { combo: true, current: 1, ..Default::default() }, RowKind { disabled: true, ..Default::default() }, RowKind { action: true, ..Default::default() }]
+    }
+
     #[test]
     fn key_state_machine() {
-        let n = ROWS.len();
-        let mut sel = 0;
+        let k = kinds();
+        let n = k.len() + 1;
+        let (mut sel, mut pop) = (0, None);
         // Closed: only Home (not a repeat) counts.
-        assert_eq!(key_core(false, &mut sel, n, 0x57, false), (false, Act::None));
-        assert_eq!(key_core(false, &mut sel, n, VK_HOME, true), (false, Act::None));
-        assert_eq!(key_core(false, &mut sel, n, VK_HOME, false), (true, Act::Open));
-        // Open: Up wraps, Down moves, repeats of them count.
-        assert_eq!(key_core(true, &mut sel, n, 0x26, false), (true, Act::None));
+        assert_eq!(key_core(false, &mut sel, &mut pop, &k, 0x57, false), (false, Act::None));
+        assert_eq!(key_core(false, &mut sel, &mut pop, &k, VK_HOME, true), (false, Act::None));
+        assert_eq!(key_core(false, &mut sel, &mut pop, &k, VK_HOME, false), (true, Act::Open));
+        // Open: Up wraps (the Close button is the last stop), Down moves, repeats of them count.
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x26, false), (true, Act::None));
         assert_eq!(sel, n - 1);
-        assert_eq!(key_core(true, &mut sel, n, 0x28, true), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x28, true), (true, Act::None));
         assert_eq!(sel, 0);
-        // Enter changes the row, its repeat does nothing; Left/Right are by arrow.
-        assert_eq!(key_core(true, &mut sel, n, 0x0D, false), (true, Act::Change(0, false)));
-        assert_eq!(key_core(true, &mut sel, n, 0x0D, true), (true, Act::None));
-        assert_eq!(key_core(true, &mut sel, n, 0x27, false), (true, Act::Change(0, true)));
+        // Enter changes a checkbox, its repeat does nothing; Left/Right are by arrow.
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x0D, false), (true, Act::Change(0, false)));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x0D, true), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x27, false), (true, Act::Change(0, true)));
+        // A combo: Left/Right flip it, Enter opens its dropdown on the current choice; Up/Down
+        // move inside it, Enter picks, Esc closes only the dropdown.
+        sel = 1;
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x25, false), (true, Act::Change(1, true)));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x0D, false), (true, Act::None));
+        assert_eq!(pop, Some((1, 1)));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x25, false), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x26, false), (true, Act::None));
+        assert_eq!((sel, pop), (1, Some((1, 0))));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x0D, false), (true, Act::Pick(1, 0)));
+        assert_eq!(pop, None);
+        pop = Some((1, 1));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x1B, false), (true, Act::None));
+        assert_eq!(pop, None);
+        // Home closes the menu even with a dropdown open.
+        pop = Some((1, 0));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, VK_HOME, false), (true, Act::Close));
+        pop = None;
+        // A disabled row and a button ignore Left/Right; the disabled row ignores Enter; the
+        // button acts on Enter; the Close button closes on Enter.
+        sel = 2;
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x27, false), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x0D, false), (true, Act::None));
+        sel = 3;
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x27, false), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x20, false), (true, Act::Change(3, false)));
+        sel = 4;
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x27, false), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x0D, false), (true, Act::Close));
         // Esc and Home close and are swallowed; F1, F10 and F11 are left to the port; other keys
         // are swallowed.
-        assert_eq!(key_core(true, &mut sel, n, 0x1B, false), (true, Act::Close));
-        assert_eq!(key_core(true, &mut sel, n, VK_HOME, false), (true, Act::Close));
-        assert_eq!(key_core(true, &mut sel, n, 0x7A, false), (false, Act::None));
-        assert_eq!(key_core(true, &mut sel, n, 0x70, false), (false, Act::None));
-        assert_eq!(key_core(true, &mut sel, n, 0x41, false), (true, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x1B, false), (true, Act::Close));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, VK_HOME, false), (true, Act::Close));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x7A, false), (false, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x70, false), (false, Act::None));
+        assert_eq!(key_core(true, &mut sel, &mut pop, &k, 0x41, false), (true, Act::None));
     }
 
     #[test]
     fn pad_state_machine() {
-        let (mut sel, n, mut rep) = (0usize, 6usize, None);
+        let k = kinds();
+        let (mut sel, mut pop, mut rep) = (0usize, None, None);
         let t0 = Instant::now();
         // A press moves once; held, it repeats after the first delay.
-        assert_eq!(pad_core(&mut sel, n, PAD_DOWN, 0, &mut rep, t0).0, Act::None);
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_DOWN, 0, &mut rep, t0).0, Act::None);
         assert_eq!(sel, 1);
-        pad_core(&mut sel, n, PAD_DOWN, PAD_DOWN, &mut rep, t0 + Duration::from_millis(100));
+        pad_core(&mut sel, &mut pop, &k, PAD_DOWN, PAD_DOWN, &mut rep, t0 + Duration::from_millis(100));
         assert_eq!(sel, 1);
-        pad_core(&mut sel, n, PAD_DOWN, PAD_DOWN, &mut rep, t0 + Duration::from_millis(450));
+        pad_core(&mut sel, &mut pop, &k, PAD_DOWN, PAD_DOWN, &mut rep, t0 + Duration::from_millis(450));
         assert_eq!(sel, 2);
-        assert_eq!(pad_core(&mut sel, n, PAD_UP, 0, &mut rep, t0).0, Act::None);
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_UP, 0, &mut rep, t0).0, Act::None);
         assert_eq!(sel, 1);
-        // A changes, B closes and is held back from the game; a button held already is no press.
-        assert_eq!(pad_core(&mut sel, n, PAD_A, 0, &mut rep, t0).0, Act::Change(1, false));
-        assert_eq!(pad_core(&mut sel, n, PAD_A, PAD_A, &mut rep, t0).0, Act::None);
-        assert_eq!(pad_core(&mut sel, n, PAD_B, 0, &mut rep, t0), (Act::Close, PAD_B));
+        // A on a combo opens its dropdown; Down moves in it, A picks, B closes only it.
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_A, 0, &mut rep, t0), (Act::None, 0));
+        assert_eq!(pop, Some((1, 1)));
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_DOWN, 0, &mut rep, t0).0, Act::None);
+        assert_eq!((sel, pop), (1, Some((1, 0))));
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_A, 0, &mut rep, t0), (Act::Pick(1, 0), 0));
+        assert_eq!(pop, None);
+        pop = Some((1, 0));
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_B, 0, &mut rep, t0), (Act::None, PAD_B));
+        assert_eq!(pop, None);
+        // A changes a checkbox and acts on the button; a disabled row ignores it; a button held
+        // already is no press.
+        sel = 0;
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_A, 0, &mut rep, t0).0, Act::Change(0, false));
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_A, PAD_A, &mut rep, t0).0, Act::None);
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_RIGHT, 0, &mut rep, t0).0, Act::Change(0, true));
+        sel = 2;
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_A, 0, &mut rep, t0).0, Act::None);
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_LEFT, 0, &mut rep, t0).0, Act::None);
+        sel = 3;
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_LEFT, 0, &mut rep, t0).0, Act::None);
+        // A on the Close button closes and is kept from the game; B closes and is kept too.
+        sel = 4;
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_A, 0, &mut rep, t0), (Act::Close, PAD_A));
+        assert_eq!(pad_core(&mut sel, &mut pop, &k, PAD_B, 0, &mut rep, t0), (Act::Close, PAD_B));
+    }
+
+    #[test]
+    fn notes_for_the_window() {
+        assert_eq!(describe("On", false), (String::new(), String::new(), false, false));
+        assert_eq!(describe("Off", false).1, "");
+        assert_eq!(describe("On (next start)", false), (String::new(), NEXT_NOTE.into(), true, false));
+        assert_eq!(describe("On from flip 1800", false).1, "from flip 1800");
+        assert_eq!(describe("On (from 30 s into play)", false).1, "(from 30 s into play)");
+        assert_eq!(describe("Compiles only", false).1, "Compiles only");
+        assert_eq!(describe("Custom (7)", false).1, "Custom (7)");
+        assert_eq!(describe(NOT_BUILT, false), ("-".into(), NOT_BUILT.into(), false, true));
+        // A combo shows its own words as the preview and has no note of them.
+        assert_eq!(describe("240 Hz steps", true), ("240 Hz steps".into(), String::new(), false, false));
+        assert_eq!(describe("Measured (next start)", true), ("Measured".into(), NEXT_NOTE.into(), true, false));
+        assert_eq!(describe(NOT_BUILT, true).3, true);
+    }
+
+    #[test]
+    fn window_content_is_sound() {
+        let v = make_view(0, String::new(), Hit::None, Hit::None, None, false);
+        assert_eq!(v.rows.len(), ROWS.len());
+        // Sections are contiguous runs.
+        let mut seen: Vec<&str> = Vec::new();
+        for r in &v.rows {
+            if seen.last() != Some(&r.section) {
+                assert!(!seen.contains(&r.section), "{} is split", r.section);
+                seen.push(r.section);
+            }
+        }
+        // Every row's label, "(?)" and its longest note fit the window's width.
+        let l = menubox::layout(&v);
+        for (r, rl) in v.rows.iter().zip(&l.rows) {
+            let notes: &[&str] = if matches!(r.widget, menubox::Widget::Button { .. }) { &["Waiting for the game to save"] } else { &[NEXT_NOTE, NOT_BUILT, "(from 30 s into play)", "from flip 1800", "Compiles only"] };
+            for note in notes.iter().copied() {
+                assert!(rl.note_x + menubox::text_w(note) <= menubox::W - 8.0, "{}: {note}", r.label);
+            }
+        }
+        assert!(l.h < 700.0, "{}", l.h);
+        // Disabled rows are the ones not in this build; the others are not.
+        assert!(v.rows.iter().all(|r| r.disabled == (r.note == NOT_BUILT)));
+        // The title and the footer fit.
+        assert!(menubox::text_w(&v.title) < 560.0);
+        for line in v.footer_hint.lines() {
+            assert!(menubox::text_w(line) <= menubox::W - 16.0, "{line}");
+        }
     }
 }

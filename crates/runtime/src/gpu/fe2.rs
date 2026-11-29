@@ -1054,12 +1054,13 @@ struct RaEntry {
     gens: u64,
     map_gen: u64,
     len: u64,
+    arm: u64,
     want: u32,
     ep: u32,
     used: bool,
 }
 
-const RA_EMPTY: RaEntry = RaEntry { base: 0, size: 0, gens: 0, map_gen: 0, len: 0, want: 0, ep: 0, used: false };
+const RA_EMPTY: RaEntry = RaEntry { base: 0, size: 0, gens: 0, map_gen: 0, len: 0, arm: 0, want: 0, ep: 0, used: false };
 
 struct RaSlot {
     run: u64,
@@ -1071,8 +1072,10 @@ static RUN_ANS: [Mutex<RaSlot>; RA_SLOTS] = [const { Mutex::new(RaSlot { run: 0,
 /// Counters: [lookups, hits, miss: no entry, miss: key differs, miss: not backed, stores, refused:
 /// uploads, refused: a claim or own page, refused: written, refused: over 256 words, hits <= 16
 /// pages, hits larger, hits at a first command, hits at a later command, hit ns (timed), hits
-/// timed, full no-work ns, full no-work timed, checks, differing, checks with work].
-pub static RUN_ANS_C: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+/// timed, full no-work ns, full no-work timed, checks, differing, checks with work, with work and
+/// nothing uploaded, with work and uploaded after the arming changed, with work and uploaded with
+/// the arming unchanged (unexplained)].
+pub static RUN_ANS_C: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 
 #[inline]
 pub fn ra_count(i: usize, n: u64) {
@@ -1093,15 +1096,33 @@ pub fn run_ans_gens(lo: u64, hi: u64) -> Option<u64> {
     Some(h)
 }
 
+/// A fold of the arming of every 64-page word of [lo, hi) as `word_ok` reads it (our bit and the
+/// host's bit), taken before the check like the generations; `None` over 256 words. A fault
+/// clears the host's bit without bumping a generation, so mode 3 keys on this too.
+pub fn run_ans_arm(lo: u64, hi: u64) -> Option<u64> {
+    let (fw, lw) = (lo / PAGE / 64, (hi - 1) / PAGE / 64);
+    if lw - fw + 1 > RA_MAX_WORDS {
+        return None;
+    }
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    for w in fw..=lw {
+        let a = w * 64 * PAGE;
+        let live = chunk(a, false).map_or(0, |c| c.armed[idx(a) / 64].load(Ordering::Acquire) & crate::hosted::armed_word(a));
+        h = (h.rotate_left(7) ^ live).wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
 #[inline]
 fn ra_home(base: u64, size: u64) -> usize {
     ((base >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ size.wrapping_mul(0xff51_afd7_ed55_8ccd)) as usize >> 20 & (RA_WAYS - 1)
 }
 
-/// The answer length for a read-only range of run `run` under this key: `Ok(len)`, or `Err(reason)`
-/// (0: no entry, 1: key differs).
+/// The answer length (and the arming it was stored under) for a read-only range of run `run`
+/// under this key: `Ok((len, arm))`, or `Err(reason)` (0: no entry, 1: key differs). `mode` is
+/// `tune run_answers`: 1 puts the epoch in the key, 3 the arming.
 #[allow(clippy::too_many_arguments)]
-pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, with_ep: bool) -> Result<u64, u8> {
+pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, arm: u64, mode: u64) -> Result<(u64, u64), u8> {
     let s = RUN_ANS[(run & (RA_SLOTS as u64 - 1)) as usize].lock();
     if s.run != run {
         return Err(0);
@@ -1115,8 +1136,8 @@ pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_ge
         }
         if e.base == base && e.size == size {
             seen = true;
-            if e.want == want && e.map_gen == map_gen && e.gens == gens && (!with_ep || e.ep == ep) {
-                return Ok(e.len);
+            if e.want == want && e.map_gen == map_gen && e.gens == gens && (mode != 1 || e.ep == ep) && (mode != 3 || e.arm == arm) {
+                return Ok((e.len, e.arm));
             }
         }
     }
@@ -1125,7 +1146,7 @@ pub fn run_ans_lookup(run: u64, base: u64, size: u64, want: u32, ep: u32, map_ge
 
 /// Stores an answer of run `run`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_ans_store(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, len: u64) {
+pub fn run_ans_store(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen: u64, gens: u64, arm: u64, len: u64) {
     let mut s = RUN_ANS[(run & (RA_SLOTS as u64 - 1)) as usize].lock();
     if s.run != run {
         s.run = run;
@@ -1141,7 +1162,7 @@ pub fn run_ans_store(run: u64, base: u64, size: u64, want: u32, ep: u32, map_gen
             break;
         }
     }
-    s.e[at] = RaEntry { base, size, gens, map_gen, len, want, ep, used: true };
+    s.e[at] = RaEntry { base, size, gens, map_gen, len, arm, want, ep, used: true };
     ra_count(5, 1);
 }
 
@@ -1155,7 +1176,7 @@ fn run_ans_line() -> String {
         c[0], c[1], c[10], c[11], c[12], c[13], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
     );
     if c[18] != 0 {
-        t += &format!("; check: {} answers checked, {} differing, {} with work", c[18], c[19], c[20]);
+        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded and unexplained {})", c[18], c[19], c[20], c[21], c[22], c[23]);
     }
     if c[15] != 0 && c[17] != 0 {
         let (hit, full) = (c[14] as f64 / c[15] as f64, c[16] as f64 / c[17] as f64);

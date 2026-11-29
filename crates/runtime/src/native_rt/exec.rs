@@ -2476,22 +2476,32 @@ impl Front {
         // only once the submission's own snapshot had looked, every snapshot looked at pages
         // whose marks stayed again and again: ~6.7 M unchanged pages hashed, the executor ~2.5
         // flips a second at the title, run -230349, NATIVE-TRIED.md.)
-        for (_, s) in g.range_mut(..k) {
-            if s.done || s.taking || s.own_spans.is_empty() {
-                continue;
-            }
-            for &p in &pages {
-                if s.own_spans.iter().any(|&(a, b)| a <= p && p < b) && s.own_force_seen.insert(p) {
-                    s.own_force.push(p);
-                    FORCE_EARLIER.fetch_add(1, Ordering::Relaxed);
+        // (One copy a page: in the earliest such snapshot, else this submission's own. Snapshots
+        // are applied in the order their work runs, so the reads after it see that copy; every
+        // snapshot that read a page given one each, the snapshot thread hashed ~17 M unchanged
+        // pages in a run and the executor waited 130-170 ms a flip for it, ~1.8 flips a second,
+        // runs -000229, -001754.)
+        let mut left: Vec<u64> = Vec::with_capacity(pages.len());
+        'pages: for &p in &pages {
+            for (_, s) in g.range_mut(..k) {
+                if s.done || s.taking || s.own_spans.is_empty() {
+                    continue;
+                }
+                if s.own_spans.iter().any(|&(a, b)| a <= p && p < b) {
+                    if s.own_force_seen.insert(p) {
+                        s.own_force.push(p);
+                        FORCE_EARLIER.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue 'pages;
                 }
             }
+            left.push(p);
         }
         if let Some(s) = g.get_mut(&k) {
             if s.done || s.taking {
                 return;
             }
-            for p in pages {
+            for p in left {
                 if s.own_force_seen.insert(p) {
                     s.own_force.push(p);
                 }

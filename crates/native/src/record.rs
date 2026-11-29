@@ -13,6 +13,31 @@
 //! only follows the plan.
 
 use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+
+/// Exact write-backs (the runtime's alone mode sets it): the guest address of the written-bit
+/// map's window (`rdna::kernels::MARK_SPAN_BYTES` long), 0 while no module marks its stores. Buffers
+/// are then bound at 128-byte alignment and an address entry's fourth dword is its binding's first
+/// map word (the translator's `Spec::write_marks` sets bit `d % 32` of word `first + d / 32` for
+/// the binding's dword `d`), `u32::MAX` outside the window.
+pub static MARKS_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A binding's alignment mask and its first map word (`MARKS_BASE`).
+fn mark_align() -> u64 {
+    if MARKS_BASE.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        127
+    } else {
+        3
+    }
+}
+
+fn mark_word(base: u64, range: u64) -> u32 {
+    let m = MARKS_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if m != 0 && base >= m && base % 128 == 0 && base.saturating_add(range.max(4)) <= m + rdna::kernels::MARK_SPAN_BYTES {
+        ((base - m) / 128) as u32
+    } else {
+        u32::MAX
+    }
+}
 use rdna::translate::native::{HandleKind, Layout};
 use rdna::translate::{self as tl, ImageDim, NumClass, Spec};
 
@@ -354,7 +379,7 @@ impl<'a> Writer<'a> {
                     let (base, stride, records, oob) = vsharp(&v);
                     let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
                     let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
-                    let bias = base & 3;
+                    let bias = base & mark_align();
                     let range = (bias + extent).next_multiple_of(4);
                     out[ri] = bias as u32;
                     out[ri + 1] = stride;
@@ -365,20 +390,21 @@ impl<'a> Writer<'a> {
                             out[ai] = va as u32;
                             out[ai + 1] = (va >> 32) as u32;
                             out[ai + 2] = range.min(avail).min(u32::MAX as u64) as u32;
+                            out[ai + 3] = mark_word(base - bias, range.min(avail));
                         }
                         None => {
                             c.o.unplaced += 1;
                             out[ai] = zp as u32;
                             out[ai + 1] = (zp >> 32) as u32;
+                            out[ai + 3] = u32::MAX;
                         }
                     }
-                    out[ai + 3] = u32::MAX;
                 }
                 ResKind::Global => {
                     let Some(w) = self.descriptor::<2>(&r.dwords, c) else { continue };
                     let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
                     let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
-                    let bias = base & 3;
+                    let bias = base & mark_align();
                     out[ri] = bias as u32;
                     out[ri + 2] = size.min(u32::MAX as u64) as u32;
                     out[ri + 3] = u32::MAX;
@@ -387,14 +413,15 @@ impl<'a> Writer<'a> {
                             out[ai] = va as u32;
                             out[ai + 1] = (va >> 32) as u32;
                             out[ai + 2] = (bias + size).min(avail).min(u32::MAX as u64) as u32;
+                            out[ai + 3] = mark_word(base - bias, (bias + size).min(avail));
                         }
                         None => {
                             c.o.unplaced += 1;
                             out[ai] = zp as u32;
                             out[ai + 1] = (zp >> 32) as u32;
+                            out[ai + 3] = u32::MAX;
                         }
                     }
-                    out[ai + 3] = u32::MAX;
                 }
                 ResKind::Image | ResKind::Sampler | ResKind::ImageTable => {}
             }

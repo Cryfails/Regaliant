@@ -256,6 +256,9 @@ pub struct Exec {
     /// writes them to guest memory (ring bytes, the submission's timeline value, 0 not yet
     /// submitted), and the value that thread has released up to.
     wb: Option<Buffer>,
+    /// Exact write-backs: the written-bit map the modules' store marks set (front end 2's layout,
+    /// `rdna::kernels::MARK_*`), made by `enable_marks`.
+    pub wmarks: Option<Buffer>,
     wb_head: u64,
     wb_inflight: VecDeque<(u64, u64, u64)>,
     wb_released: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -291,7 +294,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -314,6 +317,10 @@ impl Exec {
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
+                K::Marks if self.wmarks.is_some() => {
+                    let m = self.wmarks.as_ref().unwrap();
+                    binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, m.buffer, m.size));
+                }
                 K::Address(_) => {}
                 ref k => {
                     destroy(&self.gpu);
@@ -537,6 +544,36 @@ impl Exec {
             self.stats.wb_waits += 1;
             self.stats.wb_wait_ns += t.elapsed().as_nanos() as u64;
         }
+    }
+
+    /// Exact write-backs: the written-bit map made (~1 GiB of video memory) and zeroed before any
+    /// work that marks it.
+    pub fn enable_marks(&mut self) -> Result<(), String> {
+        if self.wmarks.is_some() {
+            return Ok(());
+        }
+        let bytes = rdna::kernels::MARK_TOTAL_WORDS as u64 * 4;
+        let b = self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
+        self.need_full();
+        self.wmarks = Some(b);
+        Ok(())
+    }
+
+    /// Exact write-backs (diagnosis): word `i` of the written-bit map, after the work recorded so
+    /// far (waits for it).
+    pub fn marks_word(&mut self, i: u32) -> Result<u32, String> {
+        let Some(m) = self.wmarks.as_ref().map(|b| b.buffer) else { return Err("no written-bit map".into()) };
+        let at = self.staging_alloc(4)?;
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, m, self.staging.buffer, &[vk::BufferCopy { src_offset: 4 * i as u64, dst_offset: at, size: 4 }]) };
+        self.need_full();
+        self.wait_idle()?;
+        let mut b = [0u8; 4];
+        unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), b.as_mut_ptr(), 4) };
+        Ok(u32::from_le_bytes(b))
     }
 
     /// The write-backs copied since the last call belong to the submission signalling `v`.

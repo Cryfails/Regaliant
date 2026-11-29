@@ -1225,6 +1225,17 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
     out
 }
 
+/// Alone mode's exact write-backs (NATIVE-DESIGN.md 7k): the modules mark the dwords they store in
+/// a written-bit map over [`MARKS_BASE`, +32 GiB) (`DS_NATIVE_ALONE_EXACT=0`: off).
+pub(super) const MARKS_BASE: u64 = 0x10_0000_0000;
+
+fn exact_wb() -> bool {
+    EXACT_ON.load(Ordering::Relaxed)
+}
+
+/// Set once the written-bit map is made (the executor's start, alone mode).
+static EXACT_ON: AtomicBool = AtomicBool::new(false);
+
 /// `DS_NATIVE_ALONE_WB=0` (diagnosis): alone mode without write-backs (dispatches' and DMA copies').
 fn alone_wb_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -6429,6 +6440,10 @@ impl Run {
             let mut rep = WB_REP.lock();
             let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             if t.elapsed() >= Duration::from_secs(10) {
+                if exact_wb() {
+                    let listed = self.ex.marks_word(rdna::kernels::MARK_LIST_AT).unwrap_or(u32::MAX);
+                    crate::info!("native exec: alone mode: the written-bit map's touched pages listed: {listed}");
+                }
                 crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit)", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             }
@@ -7230,6 +7245,8 @@ impl Run {
                 }
             }
             spec.wave64 = d.wave64;
+            // (Alone mode's exact write-backs: its stores set their dwords' bits, NATIVE-DESIGN.md 7k.)
+            spec.write_marks = exact_wb();
             let p = match self.ex.pipe(&d.prog.insts, &d.prog.plan, &spec) {
                 Ok(p) => {
                     self.stats.pipes += 1;
@@ -7451,10 +7468,12 @@ impl Run {
             apply_classes(&mut vspec, &vclasses);
             vspec.wave64 = p.vs_wave64;
             vspec.base_instance_sgpr = p.base_instance.map(|k| 8 + k);
+            vspec.write_marks = exact_wb();
             let mut pspec = d.ps.as_ref().map(|x| x.0.spec.clone());
             if let Some(s) = pspec.as_mut() {
                 p.ps.apply(s);
                 apply_classes(s, &pclasses);
+                s.write_marks = exact_wb();
             }
             let r = self.ex.gfx_pipe((&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc);
             let pipe = match r {
@@ -8196,6 +8215,17 @@ fn run(rx: Receiver<Msg>) {
         crate::gpu::images::content_changes_on();
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
+    // (Alone mode's exact write-backs: the written-bit map, then the modules mark their stores.)
+    if alone() && std::env::var("DS_NATIVE_ALONE_EXACT").ok().as_deref() != Some("0") {
+        match ex.enable_marks() {
+            Ok(()) => {
+                ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
+                EXACT_ON.store(true, Ordering::Relaxed);
+                crate::info!("native exec: alone mode: exact write-backs: the written-bit map over [{MARKS_BASE:#x}, +{} GiB) made", rdna::kernels::MARK_SPAN_BYTES >> 30);
+            }
+            Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
+        }
+    }
     let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step

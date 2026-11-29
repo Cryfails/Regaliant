@@ -144,6 +144,10 @@ impl Exec {
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
+                K::Marks if self.wmarks.is_some() => {
+                    let m = self.wmarks.as_ref().unwrap();
+                    binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, m.buffer, m.size));
+                }
                 K::Address(_) => {}
                 ref k => {
                     destroy(&self.gpu);

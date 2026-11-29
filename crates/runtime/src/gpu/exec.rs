@@ -15862,13 +15862,15 @@ impl Exec {
         if page_memo_check_on() {
             // (Diagnosis: the full placement as well, compared.)
             let ups = self.fe2_up.len();
+            super::fe2::set_last_ra_key(None);
             let full = self.fe2_place_timed(base, size, written);
+            let moved = super::fe2::last_ra_key().is_some_and(|k| k != (want, gens, arm));
             ra_count(18, 1);
             if super::fe2::last_fine() == 2 {
                 ra_count(20, 1);
                 // (Split: nothing uploaded, a disarm or a take only; uploaded after the arming changed
                 // since the store, a write after the view began; uploaded and unexplained.)
-                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else { 23 }, 1);
+                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else if moved { 23 } else { 24 }, 1);
             }
             if full != Some(result) && super::fe2::RUN_ANS_C[19].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: run answer check: {base:#x}+{size:#x} answered {result:x?}, placed {full:x?}", self.name);
@@ -16316,6 +16318,9 @@ impl Exec {
         let ra_run = if ra != 0 && !self.held && !self.past_grow { self.fe2_share().0 } else { 0 };
         let ra_gens = if ra_run != 0 && !written { super::fe2::run_ans_gens(lo, end.next_multiple_of(PAGE)) } else { None };
         let ra_arm = if ra_gens.is_some() && (ra == 3 || page_memo_check_on()) { super::fe2::run_ans_arm(lo, end.next_multiple_of(PAGE)).unwrap_or(0) } else { 0 };
+        if page_memo_check_on() {
+            super::fe2::set_last_ra_key(ra_gens.map(|g| (want, g, ra_arm)));
+        }
         let ra_own = std::cell::Cell::new(false);
         // (Lever E's census: the bytes this binding reads, for the take(s) inside `ensure`.)
         super::epochcensus::set_bound(hi - lo);

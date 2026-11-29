@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 207] = [
+    static ALL: [Tunable; 208] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -242,6 +242,7 @@ pub mod tune {
     Tunable { name: "scrub_hot", env: "DS_SCRUB_HOT", default: 48, value: AtomicU64::new(UNSET) },
     Tunable { name: "lod_hold", env: "DS_LOD_HOLD", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "upload_xq_wait", env: "DS_UPLOAD_XQ_WAIT", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "stamp_max", env: "DS_STAMP_MAX", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1574,6 +1575,13 @@ pub mod tune {
     #[inline]
     pub fn run_answers() -> u64 {
         get(201)
+    }
+
+    /// Front end 2's clean stamps only rise (`fe2::set_clean`: `fetch_max`, a load and a CAS on a
+    /// raise); 0 stores plainly, as before (a slower take with an older epoch can lower a stamp).
+    #[inline]
+    pub fn stamp_max() -> bool {
+        get(207) != 0
     }
 
     /// The upscalers get a particle / transparency mask (the title's TAA mask, resource 8: smoke

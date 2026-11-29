@@ -1074,8 +1074,26 @@ static RUN_ANS: [Mutex<RaSlot>; RA_SLOTS] = [const { Mutex::new(RaSlot { run: 0,
 /// pages, hits larger, hits at a first command, hits at a later command, hit ns (timed), hits
 /// timed, full no-work ns, full no-work timed, checks, differing, checks with work, with work and
 /// nothing uploaded, with work and uploaded after the arming changed, with work and uploaded with
-/// the arming unchanged (unexplained)].
-pub static RUN_ANS_C: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+/// the arming unchanged and the key (want, generations, arming) moved before the check (a lookup-to-check
+/// race), with work and uploaded with the key unmoved (unexplained, the gate)].
+pub static RUN_ANS_C: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+
+thread_local! {
+    static LAST_RA_KEY: std::cell::Cell<Option<(u32, u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Keeps the key (want, generations, arming) this thread's placement read before its check
+/// (check mode of the run answers); `None` clears it.
+#[inline]
+pub fn set_last_ra_key(k: Option<(u32, u64, u64)>) {
+    LAST_RA_KEY.with(|c| c.set(k));
+}
+
+/// The key this thread's last placement read (`set_last_ra_key`).
+#[inline]
+pub fn last_ra_key() -> Option<(u32, u64, u64)> {
+    LAST_RA_KEY.with(|c| c.get())
+}
 
 #[inline]
 pub fn ra_count(i: usize, n: u64) {
@@ -1176,7 +1194,7 @@ fn run_ans_line() -> String {
         c[0], c[1], c[10], c[11], c[12], c[13], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
     );
     if c[18] != 0 {
-        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded and unexplained {})", c[18], c[19], c[20], c[21], c[22], c[23]);
+        t += &format!("; check: {} answers checked, {} differing, {} with work (nothing uploaded {}, uploaded after the arming changed {}, uploaded after the key moved before the check {}, uploaded and unexplained {})", c[18], c[19], c[20], c[21], c[22], c[23], c[24]);
     }
     if c[15] != 0 && c[17] != 0 {
         let (hit, full) = (c[14] as f64 / c[15] as f64, c[16] as f64 / c[17] as f64);
@@ -1543,7 +1561,7 @@ pub fn c2_local() -> [u64; 2] {
 }
 
 /// Counters (`status`).
-static STATS: [AtomicU64; 34] = [const { AtomicU64::new(0) }; 34];
+static STATS: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
 const S_ENSURES: usize = 0;
 const S_ENSURE_PAGES: usize = 1;
 const S_FAST: usize = 2;
@@ -1580,6 +1598,7 @@ const S_HOT_PAGES: usize = 27;
 // fe2_taken_upload`, removed on 2026-11-01.)
 /// View pages the residency armed at its takes, armed here too (`adopt_armed`).
 const S_ADOPTED: usize = 33;
+const S_STAMPS_KEPT: usize = 34;
 
 /// Placement checks by size (pages: <16, <256, <4096, more): [checks,
 /// pages, takes, take ns].
@@ -3249,6 +3268,7 @@ fn hot_run(a: u64, b: u64, frame: u64) -> bool {
 /// filled).
 fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
     let f = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
+    let stamp_max = super::tune::stamp_max();
     let mut x = a;
     while x < b {
         let e = word_end(x, b);
@@ -3259,8 +3279,25 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
         // when the word's is older).
         let whole = mask == u64::MAX;
         if !whole {
-            for k in i..i + ((e - x) / PAGE) as usize {
-                c.clean[k].store(ep, Ordering::Release);
+            if stamp_max {
+                let mut kept = 0u64;
+                for k in i..i + ((e - x) / PAGE) as usize {
+                    let cur = c.clean[k].load(Ordering::Acquire);
+                    if cur < ep {
+                        if c.clean[k].compare_exchange(cur, ep, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                            c.clean[k].fetch_max(ep, Ordering::AcqRel);
+                        }
+                    } else if cur > ep {
+                        kept += 1;
+                    }
+                }
+                if kept != 0 {
+                    STATS[S_STAMPS_KEPT].fetch_add(kept, Ordering::Relaxed);
+                }
+            } else {
+                for k in i..i + ((e - x) / PAGE) as usize {
+                    c.clean[k].store(ep, Ordering::Release);
+                }
             }
             c.wmax[w].fetch_max(ep, Ordering::AcqRel);
         }
@@ -3285,7 +3322,13 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
             c.valid[w].fetch_or(mask, Ordering::AcqRel);
         }
         if whole {
-            c.wclean[w].store(ep, Ordering::Release);
+            if stamp_max {
+                if c.wclean[w].fetch_max(ep, Ordering::AcqRel) > ep {
+                    STATS[S_STAMPS_KEPT].fetch_add(64, Ordering::Relaxed);
+                }
+            } else {
+                c.wclean[w].store(ep, Ordering::Release);
+            }
         }
         x = e;
     }
@@ -6217,7 +6260,7 @@ pub fn status() -> String {
         .collect();
     let w: Vec<u64> = WB64.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    front end 2: {} placement checks ({} pages; {} needed nothing; {} chunks passed by their summary, {} placements by the range cache), {} takes ({} pages written, {} failed; {:.1} ms), checking {:.1} ms; uploads {} ({} pages, {} MiB; runs written lately, without a take: {}, {} pages), {} failed, {} pages valid once queued ({} raced a write); hosted arming: {} pages in {} runs ({} failed; {} view pages armed at the residency's takes adopted), {} armings ended by writes, {} writes found on pages armed and taken since (holes); checks that followed another's take {} ({} pages uploaded without a take of their own, {} took anyway); faults read {} ({} ending an arming of ours, {} outside the span, {} ring overflows), {} chunk bursts ({} pages disarmed), {} more pages unarmed with a faulted page's word; invalidated: {} ranges, {} pages by takes; write-backs recorded {}: {} pages, {} dwords, {} pages unmapped (lost to the write-back, their marks kept{}), {} lists past their capacity (before GPU-performed CP writes {}, at batch closes {}, {} of them with no label write and no completion action; CP writes with work to write back {} of labels a CP of ours waits on, {} left to the batch's close, {} with their guest-memory copy at the close); CP writes also into the mirror {}, pages copied by the CPU {}, written bindings without an import {}; imports {} live ({} uploaded from, {} settled for arming); views synchronized {} times ({} raised; by the graphics CP's own synchronization {}, the compute queues' {}; epochs ended by {} title submissions, {} waits the CPU released, {} REWIND, {} waits passed on GPU writes ended none, {} passed again on a counter's value, {} gone past ended none); the mirror's video memory {} MiB (no placement in the last 1,800 flips: {} MiB; unbound since boot {} MiB, {} blocks freed, {} cold words kept by placements), its written-bit maps' {} MiB\n    front end 2's placement checks by size: {}\n    front end 2's pages taken but not armed: {}\n",
+        "    front end 2: {} placement checks ({} pages; {} needed nothing; {} chunks passed by their summary, {} placements by the range cache), {} takes ({} pages written, {} failed; {:.1} ms), checking {:.1} ms; uploads {} ({} pages, {} MiB; runs written lately, without a take: {}, {} pages), {} failed, {} pages valid once queued ({} raced a write); hosted arming: {} pages in {} runs ({} failed; {} view pages armed at the residency's takes adopted), {} armings ended by writes, {} writes found on pages armed and taken since (holes); checks that followed another's take {} ({} pages uploaded without a take of their own, {} took anyway); faults read {} ({} ending an arming of ours, {} outside the span, {} ring overflows), {} chunk bursts ({} pages disarmed), {} more pages unarmed with a faulted page's word; invalidated: {} ranges, {} pages by takes; write-backs recorded {}: {} pages, {} dwords, {} pages unmapped (lost to the write-back, their marks kept{}), {} lists past their capacity (before GPU-performed CP writes {}, at batch closes {}, {} of them with no label write and no completion action; CP writes with work to write back {} of labels a CP of ours waits on, {} left to the batch's close, {} with their guest-memory copy at the close); CP writes also into the mirror {}, pages copied by the CPU {}, written bindings without an import {}; imports {} live ({} uploaded from, {} settled for arming); views synchronized {} times ({} raised; by the graphics CP's own synchronization {}, the compute queues' {}; epochs ended by {} title submissions, {} waits the CPU released, {} REWIND, {} waits passed on GPU writes ended none, {} passed again on a counter's value, {} gone past ended none); the mirror's video memory {} MiB (no placement in the last 1,800 flips: {} MiB; unbound since boot {} MiB, {} blocks freed, {} cold words kept by placements), its written-bit maps' {} MiB; stamps kept from going back {} pages (`tune stamp_max`)\n    front end 2's placement checks by size: {}\n    front end 2's pages taken but not armed: {}\n",
         s[S_ENSURES],
         s[S_ENSURE_PAGES],
         s[S_FAST],
@@ -6288,6 +6331,7 @@ pub fn status() -> String {
         super::resident::unbacked_status().1,
         super::resident::unbacked_status().2,
         super::resident::marks_mib(),
+        s[S_STAMPS_KEPT],
         sizes.join(", "),
         ["armed already", "GPU-written", "written lately", "too few clean epochs", "no settled window", "not plain read-write", "chunk held", "import list busy"]
             .iter()

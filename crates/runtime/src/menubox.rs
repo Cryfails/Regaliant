@@ -166,6 +166,41 @@ pub struct Layout {
 /// A text's width in design units (an estimate for Segoe UI at 18 px: the layout and the hit
 /// test must not need a device context).
 pub fn text_w(s: &str) -> f32 {
+    // Measured once per text with GDI (Segoe UI at 100 px, scaled to 18), so labels are not cut
+    // short; the estimate below only when no device context is available.
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, f32>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(w) = cache.lock().get(s) {
+        return *w;
+    }
+    let w = measure(s).unwrap_or_else(|| text_w_estimate(s));
+    cache.lock().insert(s.to_string(), w);
+    w
+}
+
+fn measure(s: &str) -> Option<f32> {
+    if s.is_empty() {
+        return Some(0.0);
+    }
+    let t: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let font = make_font(100.0 / FONT);
+        let old = SelectObject(dc, font as _);
+        let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
+        let ok = GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32, &mut sz) != 0;
+        SelectObject(dc, old);
+        DeleteObject(font as _);
+        DeleteDC(dc);
+        // (A little slack for antialiasing at small sizes.)
+        ok.then(|| sz.cx as f32 * FONT / 100.0 + 2.0)
+    }
+}
+
+fn text_w_estimate(s: &str) -> f32 {
     s.chars()
         .map(|c| match c {
             'i' | 'l' | '.' | ',' | '\'' | ':' | ';' | '!' | '|' | 'j' => 4.6,

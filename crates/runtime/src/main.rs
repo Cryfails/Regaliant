@@ -1073,6 +1073,24 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
                 Ok(())
             }
+            "flightrec" => {
+                // `DS_FLIGHTREC=1`: `flightrec dump` classifies the flips since the last dump
+                // (slow against normal, by the stage on each one's critical path) and writes
+                // their records to flightrec-<flip>.csv; `flightrec reset` starts a window.
+                match parts.next() {
+                    _ if !gpu::flightrec::on() => Err("the flight recorder is off (DS_FLIGHTREC=1 at start)".into()),
+                    Some("dump") => {
+                        info!("flight recorder at flip {flip}:
+{}", gpu::flightrec::report(flip));
+                        Ok(())
+                    }
+                    Some("reset") => {
+                        gpu::flightrec::reset_window();
+                        Ok(())
+                    }
+                    _ => Err("usage: flightrec dump|reset".into()),
+                }
+            }
             "waits" => {
                 // `DS_WAIT_CENSUS=1`: the title's waits since the last report.
                 info!("waits at flip {flip}:\n{}", hle::waitcensus::report());

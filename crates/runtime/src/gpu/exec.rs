@@ -11719,7 +11719,7 @@ pub(super) const DRAW_STEP_NAMES: [&str; 18] = [
 
 /// The same per dispatch by kind (`CS_KINDS`), steps of `CS_STEP_NAMES`
 /// and then the count of dispatches recorded to the end.
-pub(super) static CS_STEPS: [[AtomicU64; CS_STEP_COUNT + 1]; 8] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; 8];
+pub(super) static CS_STEPS: [[AtomicU64; CS_STEP_COUNT + 1]; CS_KINDS.len()] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; CS_KINDS.len()];
 /// The copy kernel's dispatches (`forward::is_copy_kernel`) recorded by the
 /// graphics command processor itself, by step as `CS_STEPS` (in those too):
 /// [not first of their batch, first], the count last.
@@ -11731,7 +11731,7 @@ pub(super) static DRAW_STEPS_FIRST: [[AtomicU64; 19]; 3] = [const { [const { Ato
 /// draw recorded in full, first commands of batches included), by kind:
 /// they are in `DRAW_STEPS` and `DRAW_STEPS_FIRST` too.
 pub(super) static DRAW_STEPS_GPU: [[AtomicU64; 19]; 3] = [const { [const { AtomicU64::new(0) }; 19] }; 3];
-pub(super) static CS_STEPS_FIRST: [[AtomicU64; CS_STEP_COUNT + 1]; 8] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; 8];
+pub(super) static CS_STEPS_FIRST: [[AtomicU64; CS_STEP_COUNT + 1]; CS_KINDS.len()] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; CS_KINDS.len()];
 const CS_STEP_COUNT: usize = 20;
 pub(super) const CS_STEP_NAMES: [&str; CS_STEP_COUNT] = [
     "prepare", "shader-read sync", "texture sync", "image hazards", "pipeline", "reserve", "bind", "sgpr data", "set alloc",
@@ -11741,7 +11741,7 @@ pub(super) const CS_STEP_NAMES: [&str; CS_STEP_COUNT] = [
 /// Dispatch kinds of the profile: direct or indirect (arguments read by the
 /// GPU), by the graphics command processor, its parallel workers or a
 /// compute queue's command processor (`Exec::cs_kind`).
-const CS_KINDS: [&str; 8] = ["graphics direct", "graphics indirect", "compute direct", "compute indirect", "graphics workers direct", "graphics workers indirect", "queue 0x50 direct", "queue 0x50 indirect"];
+const CS_KINDS: [&str; 10] = ["graphics direct", "graphics indirect", "compute direct", "compute indirect", "graphics workers direct", "graphics workers indirect", "queue 0x50 direct", "queue 0x50 indirect", "compute workers direct", "compute workers indirect"];
 
 thread_local! {
     /// The dispatch being executed is an indirect one whose arguments the
@@ -12257,6 +12257,81 @@ fn late_flush_counts() {
             }
         }
     });
+}
+
+// Cold-chunk census (`tune cold_chunk` 1), per executor kind (`Exec::c2_kind`).
+const CC_N: usize = 10;
+const CC_CHUNKS: usize = 0;
+const CC_CLOSE_NS: usize = 1;
+const CC_FLUSHES: usize = 2;
+const CC_PLACE_NS: usize = 3;
+const CC_TAKES: usize = 4;
+const CC_INTS: usize = 5;
+const CC_COVERED: usize = 6;
+const CC_NO_A0: usize = 7;
+const CC_RUNS: usize = 8;
+const CC_WIN_PAGES: usize = 9;
+static COLD: [[AtomicU64; CC_N]; 4] = [const { [const { AtomicU64::new(0) }; CC_N] }; 4];
+/// Per run (`id & 63`): [run id, part 0's lowest late range, the highest end seen in it].
+static COLD_RUNS: [[AtomicU64; 3]; 64] = [const { [const { AtomicU64::new(0) }; 3] }; 64];
+/// The window length (bytes) a finished run's part 0 would have had to cover: its highest end less A0.
+static COLD_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// A chunk's batch closed (`Cp::chunk_finish`, `tune cold_chunk` on): its kind, close ns.
+pub(super) fn cold_note_close(kind: usize, ns: u64) {
+    COLD[kind][CC_CHUNKS].fetch_add(1, Ordering::Relaxed);
+    COLD[kind][CC_CLOSE_NS].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Status part: `cold_chunk`'s census per executor kind (empty when off and nothing counted).
+pub(super) fn cold_chunk_line() -> String {
+    let mode = super::tune::cold_chunk();
+    let mut s = String::new();
+    for (k, name) in ["main", "workers", "compute", "compute workers"].iter().enumerate() {
+        let c: Vec<u64> = COLD[k].iter().map(|x| x.load(Ordering::Relaxed)).collect();
+        if c[CC_CHUNKS] == 0 && c[CC_FLUSHES] == 0 {
+            continue;
+        }
+        // (Sampled first commands of the family: draws and dispatches by kind.)
+        let first = |d: &[usize], cs: &[usize]| -> (u64, f64) {
+            let mut n = 0;
+            let mut ns = 0;
+            for &i in d {
+                n += DRAW_STEPS_FIRST[i][18].load(Ordering::Relaxed);
+                ns += DRAW_STEPS_FIRST[i][..18].iter().map(|x| x.load(Ordering::Relaxed)).sum::<u64>();
+            }
+            for &i in cs {
+                n += CS_STEPS_FIRST[i][CS_STEP_COUNT].load(Ordering::Relaxed);
+                ns += CS_STEPS_FIRST[i][..CS_STEP_COUNT].iter().map(|x| x.load(Ordering::Relaxed)).sum::<u64>();
+            }
+            (n, ns as f64 / n.max(1) as f64 / 1e3)
+        };
+        let f = match k {
+            1 => first(&[2], &[4, 5]),
+            3 => first(&[], &[8, 9]),
+            _ => (0, 0.0),
+        };
+        let per = |n: u64| n as f64 / c[CC_CHUNKS].max(1) as f64;
+        s.push_str(&format!(
+            "    cold chunk starts (`cold_chunk` mode {mode}): {name}: {} chunks; per chunk: setup {:.1} us (all helpers, `par`), first command {:.1} us ({} sampled), close {:.1} us (placing {:.1} us), commit {:.1} us (all helpers, `par`); takes at close {} ({:.2} a chunk); close intervals {} of runs' later parts, would-cover {:.0}% ({} with no part-0 range yet); {} runs, window {:.0} pages a run
+",
+            c[CC_CHUNKS],
+            super::par::phase_us(1),
+            f.1,
+            f.0,
+            per(c[CC_CLOSE_NS]) / 1e3,
+            per(c[CC_PLACE_NS]) / 1e3,
+            super::par::phase_us(4),
+            c[CC_TAKES],
+            per(c[CC_TAKES]),
+            c[CC_INTS],
+            100.0 * c[CC_COVERED] as f64 / c[CC_INTS].max(1) as f64,
+            c[CC_NO_A0],
+            c[CC_RUNS],
+            c[CC_WIN_PAGES] as f64 / c[CC_RUNS].max(1) as f64,
+        ));
+    }
+    s
 }
 
 /// Status part: late placement's counts per executor kind (`tune late_place`).
@@ -17362,7 +17437,8 @@ impl Exec {
             || super::fe2::slow_place_us() != 0
             || watch_range().is_some()
             || place_census_mode() != 0
-            || laps()
+            // (Not in sampled mode: every first command of a chunk is sampled, and was refused.)
+            || (laps() && LAPS_MODE.load(Ordering::Relaxed) != LAPS_SAMPLED)
         {
             return Err(L_REF_EXEC);
         }
@@ -17492,6 +17568,12 @@ impl Exec {
         }
         late_add(k, L_BATCHES, 1);
         late_add(k, L_INTERVALS, ints.len() as u64);
+        // (`tune cold_chunk` 1: the census's one relaxed load; a run's part 0 notes its lowest range.)
+        let cold = super::tune::cold_chunk() != 0;
+        let t0 = if cold { Some((super::fe2::c2_local()[0], std::time::Instant::now())) } else { None };
+        if cold {
+            self.cold_note_ints(&ints);
+        }
         if mode >= 2 && self.recording {
             if mode == 3 {
                 // (Window events: a range whose words' generations moved since its bind, or whose
@@ -17526,11 +17608,67 @@ impl Exec {
             late_add(k, L_PAGES, pages);
             late_add(k, L_UPPAGES, up);
         }
+        if let Some((tk0, tt0)) = t0 {
+            let c = &COLD[k];
+            c[CC_FLUSHES].fetch_add(1, Ordering::Relaxed);
+            c[CC_PLACE_NS].fetch_add(tt0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            c[CC_TAKES].fetch_add(super::fe2::c2_local()[0].wrapping_sub(tk0), Ordering::Relaxed);
+        }
         late_add(k, L_NS, t.elapsed().as_nanos() as u64);
         late.clear();
         chk.clear();
         self.late = late;
         self.late_chk = chk;
+    }
+
+    /// This executor's kind for the cold-chunk census (`c2_kind`).
+    #[inline]
+    pub(super) fn cold_kind(&self) -> usize {
+        self.c2_kind()
+    }
+
+    /// `tune cold_chunk` 1: this batch's close intervals against the window a take by the run's
+    /// part 0 (anchored on its lowest late range A0, as long as the last finished run's window)
+    /// would cover. Part 0 stores A0 in the run's slot; a later part's interval inside
+    /// [A0, A0 + L) counts as covered. (Modes 2 and 3 are not built: counted as 1.)
+    fn cold_note_ints(&self, ints: &[(u64, u64, usize)]) {
+        use super::resident::PAGE;
+        let (run, part) = self.fe2_run;
+        if run == 0 || ints.is_empty() {
+            return;
+        }
+        let k = self.c2_kind();
+        let c = &COLD[k];
+        let slot = &COLD_RUNS[(run & 63) as usize];
+        let lo = ints[0].0;
+        let hi = ints.iter().map(|i| i.1).max().unwrap_or(lo);
+        if slot[0].load(Ordering::Relaxed) != run {
+            // (A new run in the slot: the old run's window length is what the next ones are held to.)
+            let (a0, mh) = (slot[1].load(Ordering::Relaxed), slot[2].load(Ordering::Relaxed));
+            if a0 != 0 && mh > a0 {
+                COLD_LEN.store(mh - a0, Ordering::Relaxed);
+            }
+            slot[0].store(run, Ordering::Relaxed);
+            slot[1].store(0, Ordering::Relaxed);
+            slot[2].store(0, Ordering::Relaxed);
+        }
+        if part == 0 {
+            slot[1].store(lo, Ordering::Relaxed);
+            c[CC_RUNS].fetch_add(1, Ordering::Relaxed);
+            c[CC_WIN_PAGES].fetch_add(COLD_LEN.load(Ordering::Relaxed) / PAGE, Ordering::Relaxed);
+        }
+        slot[2].fetch_max(hi, Ordering::Relaxed);
+        let a0 = slot[1].load(Ordering::Relaxed);
+        let len = COLD_LEN.load(Ordering::Relaxed);
+        if part != 0 {
+            c[CC_INTS].fetch_add(ints.len() as u64, Ordering::Relaxed);
+            if a0 == 0 {
+                c[CC_NO_A0].fetch_add(ints.len() as u64, Ordering::Relaxed);
+            } else {
+                let n = ints.iter().filter(|i| i.0 >= a0 && i.1 <= a0 + len).count();
+                c[CC_COVERED].fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The thread kind of the counts-only census: 0 gfx main, 1 gfx parallel worker, 2 compute
@@ -24863,6 +25001,9 @@ impl Exec {
                 6
             } else if self.alt_id != 0 {
                 2
+            } else if self.deferred && self.compute_cp {
+                // (A compute queue's helper: it records on the guest CPUs, not the graphics chain.)
+                8
             } else if self.deferred {
                 4
             } else {
@@ -26412,6 +26553,7 @@ pub fn status() -> String {
         + &gpu_words_line()
         + &overlap::status_line() // P3
         + &draw::fwd_order_line()
+        + &cold_chunk_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

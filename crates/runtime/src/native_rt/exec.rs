@@ -268,9 +268,15 @@ static SNAP_OWN_SAME: AtomicU64 = AtomicU64::new(0);
 /// constants, written the same as frames before) stayed the work's, and the clouds came back over
 /// the scene for single frames at the arrival, run -025051.
 static EXEC_WRITES: OnceLock<Vec<AtomicU32>> = OnceLock::new();
+/// And the walk's flip of that write (`own_same`'s recycled memory).
+static EXEC_WRITE_FLIPS: OnceLock<Vec<AtomicU32>> = OnceLock::new();
 
 fn exec_writes() -> &'static [AtomicU32] {
     EXEC_WRITES.get_or_init(|| (0..(SPAN_END - SPAN_BASE) >> 16).map(|_| AtomicU32::new(0)).collect())
+}
+
+fn exec_write_flips() -> &'static [AtomicU32] {
+    EXEC_WRITE_FLIPS.get_or_init(|| (0..(SPAN_END - SPAN_BASE) >> 16).map(|_| AtomicU32::new(0)).collect())
 }
 
 /// The walk met a write of the executor's work to pages [first, end).
@@ -279,11 +285,15 @@ fn note_exec_write(first: u64, end: u64) {
     if a >= b {
         return;
     }
-    let w = exec_writes();
+    let (w, wf) = (exec_writes(), exec_write_flips());
     let seq = SNAP_NEXT.load(Ordering::SeqCst) as u32;
+    let flip = WALK_FLIP.load(Ordering::Relaxed) as u32;
     for g in (a - SPAN_BASE) >> 16..((b - SPAN_BASE) + 0xFFFF) >> 16 {
         if let Some(x) = w.get(g as usize) {
             x.fetch_max(seq, Ordering::Relaxed);
+        }
+        if let Some(x) = wf.get(g as usize) {
+            x.fetch_max(flip, Ordering::Relaxed);
         }
     }
 }
@@ -303,16 +313,40 @@ fn exec_write_seq(p: u64) -> u32 {
 fn own_same(last: &HashMap<u64, (u64, u32)>, p: u64, h: u64) -> bool {
     // (`DS_NATIVE_EXEC_OWN_SEQ=1`: a copy stands only while no write of the executor's work came
     // after it. Off: unchanged since the last copy is enough. With it, gameplay grew colour glows
-    // in 6 of 6 gate runs (runs -030506 to -034804) against 2 clean of 2 without: retaken every
+    // in 6 of 6 gate runs (runs -030506 to -034804) against 3 clean of 3 without (-022537, -025051, -035503): retaken every
     // frame from guest memory, pages the executor's work writes (the lights' lists, built in
     // another order than main's) took main's bytes beside the executor's.)
-    last.get(&p).is_some_and(|&(h0, k0)| h0 == h && (!own_seq() || k0 >= exec_write_seq(p)))
+    // (`DS_NATIVE_EXEC_OWN_SEQ=2`: such a page taken again only when the executor's work last
+    // wrote it two flips of the walk or more before; the glows came back with that too, gameplay
+    // 178 of 191 frames over 12/255, run -040045.)
+    last.get(&p).is_some_and(|&(h0, k0)| {
+        h0 == h
+            && match own_seq() {
+                0 => true,
+                1 => k0 >= exec_write_seq(p),
+                2 => k0 >= exec_write_seq(p) || recent_exec_write(p),
+                _ => k0 >= exec_write_seq(p) || !tagged_owned(p << 12),
+            }
+    })
 }
 
-/// `DS_NATIVE_EXEC_OWN_SEQ=1` (`own_same`).
-fn own_seq() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_SEQ").ok().as_deref() == Some("1"))
+/// `DS_NATIVE_EXEC_OWN_SEQ`: 0 (default) a copy stands while its bytes are unchanged, 1 also only
+/// while no write of the executor's work came after it, 2 that or the executor's work last
+/// wrote its 64 KiB in the walk's last flip or this one, 3 rule 1 for the TaggedArenas' pages
+/// alone.
+fn own_seq() -> u8 {
+    static N: OnceLock<u8> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_SEQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The executor's work wrote page `p`'s 64 KiB in the walk's last flip or this one.
+fn recent_exec_write(p: u64) -> bool {
+    let a = p << 12;
+    if !(SPAN_BASE..SPAN_END).contains(&a) {
+        return false;
+    }
+    let f = exec_write_flips().get(((a - SPAN_BASE) >> 16) as usize).map_or(0, |x| x.load(Ordering::Relaxed)) as u64;
+    f != 0 && WALK_FLIP.load(Ordering::Relaxed) <= f + 1
 }
 
 /// The pages of `spans` (page intervals) the CPU wrote by the write watch (looked at in windows
@@ -344,6 +378,27 @@ fn note_frame_owners(ids: &[u8]) {
 fn content_checked(name: &str) -> bool {
     static BUCKETS: OnceLock<bool> = OnceLock::new();
     name.contains("TaggedArena") || name.contains("Frame") || (*BUCKETS.get_or_init(|| std::env::var("DS_NATIVE_EXEC_CONTENT_BUCKETS").ok().as_deref() != Some("0")) && name.contains("Bucket"))
+}
+
+/// The engine's TaggedArena allocators, a bit an allocator id (`tagged_owned`).
+static TAGGED_OWNERS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static TAGGED_OWNERS_SET: AtomicBool = AtomicBool::new(false);
+
+/// `addr` lies in memory of a TaggedArena allocator (the per-frame arenas whose memory the
+/// executor's work and the CPU's constants take turns in).
+fn tagged_owned(addr: u64) -> bool {
+    if !TAGGED_OWNERS_SET.load(Ordering::Acquire) {
+        let mut w = [0u64; 4];
+        for a in crate::engine::allocators().into_iter().filter(|a| a.name.contains("TaggedArena")) {
+            w[(a.id >> 6) as usize] |= 1 << (a.id & 63);
+        }
+        for (k, v) in w.iter().enumerate() {
+            TAGGED_OWNERS[k].store(*v, Ordering::Relaxed);
+        }
+        TAGGED_OWNERS_SET.store(true, Ordering::Release);
+    }
+    let o = crate::engine::owner(addr);
+    o != 0 && TAGGED_OWNERS[(o >> 6) as usize].load(Ordering::Relaxed) & (1 << (o & 63)) != 0
 }
 
 fn frame_owned(addr: u64) -> bool {

@@ -20336,8 +20336,10 @@ impl Exec {
             };
             // P3 (`tune overlap`, `overlap.rs`): taken past the wait (speculated, or the command
             // stopped for a held stretch) instead of the CPU wait.
-            let ov = !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some()) && self.ov_take(reads, s, &mut waited);
-            if !ov && !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some()) {
+            // (The condition read once: `done_seq` may advance between two reads of it.)
+            let cpu_wait = !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some());
+            let ov = cpu_wait && self.ov_take(reads, s, &mut waited);
+            if cpu_wait && !ov {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);

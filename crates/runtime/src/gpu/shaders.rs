@@ -400,6 +400,36 @@ pub struct Reader<'a> {
     /// `mem::MAP_GEN` when the spans were loaded (`load_spans`; u64::MAX:
     /// not kept).
     span_gen: u64,
+    /// `tune read_lean`'s mode (read once, at `load_spans`; 0 for a reader that never loads spans).
+    rl: u8,
+    /// `tune span_cache` when `rl` was read (the lean readability path is the span-cache one).
+    rl_sc: bool,
+    /// The span slot that last answered a readability check (checked first).
+    mru: usize,
+    /// The forward state this reader holds for: its generation and the span the entries lie in
+    /// (`forward::view_span`); a read outside the span with the generation unchanged needs no overlay.
+    fgen: u64,
+    flo: u64,
+    fhi: u64,
+}
+
+/// `tune read_lean` counters: [readability checks, answered by the MRU span, overlay calls,
+/// overlay calls skipped (outside the held span), snapshots taken, check mismatches (readable),
+/// check mismatches (overlay)].
+pub static READ_LEAN: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Status line of `tune read_lean` (empty when off and nothing counted).
+pub fn read_lean_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = super::tune::read_lean();
+    let c: Vec<u64> = READ_LEAN.iter().map(|x| x.load(Relaxed)).collect();
+    if mode == 0 && c.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!(
+        "    `read_lean` (mode {mode}): {} readability checks, {} answered by the most recent span; {} forward overlay calls, {} skipped outside the held span ({} snapshots); check: {} differing readability answers, {} differing overlays\n",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6]
+    )
 }
 
 thread_local! {
@@ -437,6 +467,12 @@ impl<'a> Reader<'a> {
             code_base,
             chain_vals: pool::addrs(0),
             span_gen: u64::MAX,
+            rl: 0,
+            rl_sc: false,
+            mru: 0,
+            fgen: 0,
+            flo: 0,
+            fhi: u64::MAX,
         }
     }
 
@@ -453,6 +489,12 @@ impl<'a> Reader<'a> {
             code_base,
             chain_vals: Vec::new(),
             span_gen: u64::MAX,
+            rl: 0,
+            rl_sc: false,
+            mru: 0,
+            fgen: 0,
+            flo: 0,
+            fhi: u64::MAX,
         }
     }
 
@@ -469,6 +511,76 @@ impl<'a> Reader<'a> {
             }
         });
         self.span_gen = generation;
+        // `tune read_lean`: read once for this reader.
+        self.rl = super::tune::read_lean() as u8;
+        if self.rl != 0 {
+            self.rl_sc = super::tune::span_cache();
+            self.mru = 0;
+            self.snap_forward();
+        }
+    }
+
+    /// `tune read_lean`: the forward state's generation and span as of now.
+    #[cold]
+    fn snap_forward(&mut self) {
+        let (g, lo, hi) = super::forward::view_span();
+        self.fgen = g;
+        self.flo = lo;
+        self.fhi = hi;
+        READ_LEAN[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether a read of [addr, end) needs no forward overlay (outside the span the entries lie in,
+    /// the generation unchanged since it was taken).
+    #[inline]
+    fn fwd_skip(&mut self, addr: u64, end: u64) -> bool {
+        if super::forward::generation() != self.fgen {
+            self.snap_forward();
+        }
+        end <= self.flo || self.fhi <= addr
+    }
+
+    /// `forward::overlay` over `out` (read at `addr`), skipped under `tune read_lean` when the read
+    /// lies outside the forward span.
+    #[inline]
+    fn overlay(&mut self, addr: u64, out: &mut [u32]) {
+        if self.rl == 0 {
+            super::forward::overlay(addr, out);
+            return;
+        }
+        self.overlay_rl(addr, out);
+    }
+
+    #[inline(never)]
+    fn overlay_rl(&mut self, addr: u64, out: &mut [u32]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        READ_LEAN[2].fetch_add(1, Relaxed);
+        let end = addr + 4 * out.len() as u64;
+        let skip = self.fwd_skip(addr, end);
+        if skip {
+            READ_LEAN[3].fetch_add(1, Relaxed);
+        }
+        match self.rl {
+            1 => super::forward::overlay(addr, out),
+            2 => {
+                if !skip {
+                    super::forward::overlay(addr, out);
+                }
+            }
+            _ => {
+                let mut old: Vec<u32> = out.to_vec();
+                super::forward::overlay(addr, &mut old);
+                if !skip {
+                    super::forward::overlay(addr, out);
+                }
+                if old[..] != out[..] {
+                    if READ_LEAN[6].fetch_add(1, Relaxed) < 8 {
+                        eprintln!("gpu: read_lean check: overlay at {addr:#x} ({} words) differs from the old path", out.len());
+                    }
+                    out.copy_from_slice(&old);
+                }
+            }
+        }
     }
 
     /// R2: the spans kept for this thread's next preparation.
@@ -499,6 +611,9 @@ impl<'a> Reader<'a> {
     /// from here: run 20261012-202512).
     fn readable(&mut self, addr: u64, n: u64) -> bool {
         let end = addr.saturating_add(n);
+        if self.rl != 0 && self.rl_sc {
+            return self.readable_rl(addr, n, end);
+        }
         if !super::tune::span_cache() {
             // The earlier behavior: the last read's mapping, two lookups.
             if addr >= self.spans[0].0 && end <= self.spans[0].1 {
@@ -534,6 +649,39 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `readable` under `tune read_lean`: the span that answered last is checked first; the rest
+    /// (a scan of the others, then the map) is as before, so the answers are the same.
+    #[inline]
+    fn readable_rl(&mut self, addr: u64, n: u64, end: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        READ_LEAN[0].fetch_add(1, Relaxed);
+        let (s, e) = self.spans[self.mru];
+        if addr >= s && end <= e {
+            READ_LEAN[1].fetch_add(1, Relaxed);
+            return true;
+        }
+        if let Some(i) = self.spans.iter().position(|&(s, e)| addr >= s && end <= e) {
+            self.mru = i;
+            return true;
+        }
+        if !super::cp::valid(addr, n) {
+            return false;
+        }
+        if self.span_gen != u64::MAX && crate::mem::rg_readable(addr, n) == Some(true) {
+            return true;
+        }
+        match crate::mem::readable_span(addr) {
+            Some((s, e)) if end <= e => {
+                self.spans[self.next_span] = (s, e);
+                self.mru = self.next_span;
+                self.next_span = (self.next_span + 1) % self.spans.len();
+                true
+            }
+            Some(_) => crate::mem::readable(addr, n),
+            None => false,
+        }
+    }
+
     fn u32(&mut self, addr: u64) -> Option<u32> {
         if addr % 4 != 0 {
             return None;
@@ -547,9 +695,29 @@ impl<'a> Reader<'a> {
             _ => self.reads.push((addr, 4)),
         }
         // A copy recorded earlier leaves other words there (`gpu::forward`).
-        let w = super::forward::word_or(addr, unsafe { std::ptr::read_volatile(addr as *const u32) });
+        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
+        let w = if self.rl >= 2 { self.word_rl(addr, mem) } else { super::forward::word_or(addr, mem) };
         self.words.push(w);
         Some(w)
+    }
+
+    /// `forward::word_or` under `tune read_lean` 2 and 3: skipped outside the forward span.
+    #[inline]
+    fn word_rl(&mut self, addr: u64, mem: u32) -> u32 {
+        let skip = self.fwd_skip(addr, addr + 4);
+        if !skip {
+            return super::forward::word_or(addr, mem);
+        }
+        if self.rl == 3 {
+            let old = super::forward::word_or(addr, mem);
+            if old != mem {
+                if READ_LEAN[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    eprintln!("gpu: read_lean check: word at {addr:#x} differs from the old path");
+                }
+                return old;
+            }
+        }
+        mem
     }
 
     /// Reads `out.len()` consecutive dwords at `addr` with one readability
@@ -570,7 +738,7 @@ impl<'a> Reader<'a> {
         for (k, o) in out.iter_mut().enumerate() {
             *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
         }
-        super::forward::overlay(addr, out);
+        self.overlay(addr, out);
         self.words.extend_from_slice(out);
         true
     }

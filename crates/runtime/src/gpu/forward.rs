@@ -427,6 +427,19 @@ pub fn generation() -> u64 {
     GEN.load(Ordering::Acquire)
 }
 
+/// `tune read_lean`: this thread's view of the entries as a reader holds it: the generation
+/// (`generation`) and the span [lo, hi) the entries lie in. A read outside it with the generation
+/// unchanged overlaps no entry, so `overlay` and `word_or` would leave it as read. Forwarding
+/// inactive here: the whole address space (nothing is skipped).
+pub fn view_span() -> (u64, u64, u64) {
+    let g = generation();
+    if !active() {
+        return (g, 0, u64::MAX);
+    }
+    // (A change between the two reads makes the next check see another generation.)
+    with_local_span(|_, (lo, hi)| (g, lo, hi))
+}
+
 /// The entry at `base` is stale: a reader found a destination word that is
 /// neither the old nor the copied one (the title's CPU rewrote it).
 fn drop_stale(base: u64) {

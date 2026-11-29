@@ -1201,11 +1201,14 @@ fn alone_wb(wranges: &[(u64, u64)], queue: u32) -> Vec<(u64, u64)> {
         return out;
     }
     let (ca, cn) = crate::cullread::array_range();
+    let all_end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
     for &(a, n) in wranges {
         if n == 0 {
             continue;
         }
-        if n <= WB_RANGE_MAX {
+        // (`DS_NATIVE_ALONE_EXACT_ALL=1`: every range in the map's window, whatever its size, its
+        // writers tracked for the CPU's reads and its stores gathered.)
+        if n <= WB_RANGE_MAX || (exact_all() && a >= MARKS_BASE && a + n <= all_end) {
             out.push((a, n));
         } else if cn != 0 && a < ca + cn && ca < a + n {
             let (lo, hi) = (a.max(ca), (a + n).min(ca + cn));
@@ -1254,6 +1257,24 @@ pub(super) const MARKS_BASE: u64 = 0x10_0000_0000;
 
 fn exact_wb() -> bool {
     EXACT_ON.load(Ordering::Relaxed)
+}
+
+/// `DS_NATIVE_ALONE_NO_OWN=1` (with `DS_NATIVE_ALONE_EXACT_ALL`; diagnosis): no page becomes the
+/// executor's own when its work writes it: every page the work reads is hashed against its last
+/// upload and uploaded again when guest memory changed (the CPU's writes or the write-backs of the
+/// GPU's), as main's front end 2 keeps guest memory the truth. With `native syncups` the uploads
+/// are read after the GPU's effects, so they carry the executor's stores back unchanged.
+fn no_own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_NO_OWN").ok().as_deref() == Some("1")) && exact_all()
+}
+
+/// `DS_NATIVE_ALONE_EXACT_ALL=1` (with exact write-backs; diagnosis): every page of the map's
+/// window wanted, so every GPU store there reaches guest memory, not only ranges of 64 KiB or
+/// less: GPU results the CPU reads from larger buffers (alone mode's write-backs left them stale).
+fn exact_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) && exact_wb()
 }
 
 /// Exact write-backs: a translation's store marks, in front end 2's form: a store tests its page's
@@ -3642,12 +3663,16 @@ impl Front {
                     }
                 }
                 self.rule.checked.add(g0, g1);
-                for p in g0..g1 {
-                    if self.rule.hashes.remove(&p).is_none() {
-                        self.rule.note_known(p);
+                // (`DS_NATIVE_ALONE_NO_OWN=1`: written pages stay the CPU's, hashed and uploaded
+                // at their next read as any other, guest memory holding the GPU's stores too.)
+                if !no_own() {
+                    for p in g0..g1 {
+                        if self.rule.hashes.remove(&p).is_none() {
+                            self.rule.note_known(p);
+                        }
                     }
+                    self.rule.own.add(g0, g1);
                 }
-                self.rule.own.add(g0, g1);
             }
             self.last_unreadable = unreadable;
             return;
@@ -8476,6 +8501,13 @@ fn run(rx: Receiver<Msg>) {
                     WANTED.store(g.wanted.ptr as usize, Ordering::Relaxed);
                 }
                 EXACT_ON.store(true, Ordering::Relaxed);
+                if exact_all() {
+                    if let Some(g) = ex.wbg.as_ref() {
+                        let bytes = (rdna::kernels::MARK_SPAN_BYTES / 4096 / 8) as usize;
+                        unsafe { std::ptr::write_bytes(g.wanted.ptr, 0xFF, bytes) };
+                    }
+                    crate::info!("native exec: alone mode: exact write-backs of every page of the window (`DS_NATIVE_ALONE_EXACT_ALL`)");
+                }
                 crate::info!("native exec: alone mode: exact write-backs: the written-bit map over [{MARKS_BASE:#x}, +{} GiB) made", rdna::kernels::MARK_SPAN_BYTES >> 30);
             }
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),

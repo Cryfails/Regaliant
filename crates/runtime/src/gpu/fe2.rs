@@ -1138,6 +1138,11 @@ thread_local! {
     static CALLER: std::cell::Cell<usize> = const { std::cell::Cell::new(3) };
 }
 
+/// This thread's caller class (0 gfx main, 1 gfx par worker, 2 acb queue, 3 other).
+pub fn caller_class() -> usize {
+    CALLER.with(|c| c.get())
+}
+
 /// The caller class of an executor named `name` (`DS_FE2_CALLERS`).
 pub fn set_caller(name: &str) {
     let k = match name {
@@ -2342,6 +2347,7 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
     // The take: pages written since their last take lose their valid bit
     // (`marks_taken`, for any take's pages).
     written.clear();
+    let census = super::takealloc::predict(ta, tb, frame, caller_class());
     let quiet = quiet_census_on().then(|| quiet_range(ta, tb, frame));
     hole_snapshot(ta, tb);
     let tt = std::time::Instant::now();
@@ -2364,6 +2370,9 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
     }
     super::hitch::note_since(super::hitch::Kind::Mirror, tt, || format!("take of {ta:#x}..{tb:#x} ({} pages, {} written)", (tb - ta) / PAGE, written.len()));
     let tns = tt.elapsed().as_nanos() as u64;
+    if census {
+        super::takealloc::compare(written, tns, r.is_some());
+    }
     STATS[S_TAKE_NS].fetch_add(tns, Ordering::Relaxed);
     STATS[S_TAKES].fetch_add(1, Ordering::Relaxed);
     c2_note(0);

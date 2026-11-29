@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 198] = [
+    static ALL: [Tunable; 199] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -231,6 +231,7 @@ pub mod tune {
         Tunable { name: "async_cs_groups", env: "DS_ASYNC_CS_GROUPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "upscale_exposure", env: "DS_UPSCALE_EXPOSURE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1534,6 +1535,13 @@ pub mod tune {
     #[inline]
     pub fn turn_wake() -> u64 {
         get(197)
+    }
+
+    /// 0 as before; 1: a read that hits only this queue's own already-submitted batches waits for
+    /// that writer (`wait_done`) and keeps recording into the open batch, instead of flushing it.
+    #[inline]
+    pub fn read_wait_narrow() -> u64 {
+        get(198)
     }
 
     /// `forward_compute` is not 0.

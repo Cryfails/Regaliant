@@ -11025,14 +11025,100 @@ pub static MEMO_GEN_MISS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PLACE_CENSUS: [[[AtomicU64; 2]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 3] }; 2];
 static READ_WAITS_BY_PLACE: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
-fn place_census_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_PLACE_CENSUS").ok().as_deref() == Some("1"))
+/// `DS_PLACE_CENSUS`: 0 off, 1 timed census (placements and read waits), 2 counts only (no clock
+/// reads on placements: thread-local counters by thread kind, `C2_*`).
+pub(super) fn place_census_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_PLACE_CENSUS").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+// Counts-only census (`DS_PLACE_CENSUS=2`) and read-wait causes. Per thread kind [gfx main, gfx
+// parallel worker, compute queue, compute worker]: C2_P placement counters, then per wait cause
+// [count, ns].
+const C2_P: usize = 16;
+const C2_W: usize = 4 * C2_P;
+const C2_CAUSES: usize = 6;
+const C2_N: usize = C2_W + 4 * C2_CAUSES * 2;
+static C2_COUNTS: [AtomicU64; C2_N] = [const { AtomicU64::new(0) }; C2_N];
+/// `read_wait_narrow`: [narrow waits, their ns, waits after which the writer was still in flight].
+static NARROW_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static NARROW_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static C2_LOCAL: [std::cell::Cell<u64>; C2_N] = const { [const { std::cell::Cell::new(0) }; C2_N] };
+    static C2_EVENTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Pages front end 2 uploaded on this thread (`fe2_upload`, counted in mode 2).
+    static C2_UP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A batch slot wait was taken on this thread (`begin_batch`, set in mode 2).
+    static C2_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn c2_add(i: usize, n: u64) {
+    C2_LOCAL.with(|c| c[i].set(c[i].get() + n));
+}
+
+/// One event done: every 1,024 the thread's counts are added to the shared ones.
+fn c2_tick() {
+    let n = C2_EVENTS.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    if n >= 1024 {
+        C2_EVENTS.with(|c| c.set(0));
+        C2_LOCAL.with(|l| {
+            for (g, x) in C2_COUNTS.iter().zip(l.iter()) {
+                let v = x.replace(0);
+                if v != 0 {
+                    g.fetch_add(v, Ordering::Relaxed);
+                }
+            }
+        });
+    }
 }
 
 fn place_census_line() -> String {
-    if !place_census_on() {
+    let narrow = NARROW_STATS[0].load(Ordering::Relaxed) != 0;
+    if place_census_mode() == 0 && !narrow {
         return String::new();
+    }
+    let mut out = String::new();
+    if narrow {
+        out += &format!(
+            "    read_wait_narrow: {} waits for one own in-flight writer ({:.0} us each), {} where a writer was still in flight after the wait\n",
+            NARROW_STATS[0].load(Ordering::Relaxed),
+            NARROW_STATS[1].load(Ordering::Relaxed) as f64 / 1e3 / NARROW_STATS[0].load(Ordering::Relaxed).max(1) as f64,
+            NARROW_STATS[2].load(Ordering::Relaxed)
+        );
+    }
+    if place_census_mode() == 0 {
+        return out;
+    }
+    if place_census_mode() == 2 {
+        const KINDS: [&str; 4] = ["gfx main", "gfx par worker", "acb queue", "acb worker"];
+        const CAUSES: [&str; C2_CAUSES] = ["home", "own open/closed", "own in-flight narrow", "own in-flight flushed", "foreign", "foreign covered"];
+        let g = |i: usize| C2_COUNTS[i].load(Ordering::Relaxed);
+        for (k, name) in KINDS.iter().enumerate() {
+            let b = k * C2_P;
+            out += &format!(
+                "    placement counts (`DS_PLACE_CENSUS=2`, {name}): first commands {} (began a batch {}, slot wait {}; answered by memo {}, page memo {}, lean {}, full {}; with a take {}, write-watch queries {}, arm tries {}, with uploads {}, pages uploaded {}); later commands {} (full {}, write-watch queries {}, pages uploaded {})\n",
+                g(b), g(b + 1), g(b + 2), g(b + 3), g(b + 4), g(b + 6), g(b + 5), g(b + 7), g(b + 8), g(b + 9), g(b + 10), g(b + 11), g(b + 12), g(b + 13), g(b + 14), g(b + 15)
+            );
+            let w: Vec<String> = (0..C2_CAUSES)
+                .filter(|&c| g(C2_W + (k * C2_CAUSES + c) * 2) != 0)
+                .map(|c| {
+                    let i = C2_W + (k * C2_CAUSES + c) * 2;
+                    format!("{} {} ({:.0} us each)", CAUSES[c], g(i), g(i + 1) as f64 / 1e3 / g(i).max(1) as f64)
+                })
+                .collect();
+            if !w.is_empty() {
+                out += &format!("    shader-read waits by cause ({name}): {}\n", w.join(", "));
+            }
+        }
     }
     let v = |f: usize, c: usize, k: usize| PLACE_CENSUS[f][c][k].load(Ordering::Relaxed);
     let part = |f: usize| -> String {
@@ -11040,15 +11126,26 @@ fn place_census_line() -> String {
         (0..3).map(|c| format!("{} {} ({:.1} us each)", WHAT[c], v(f, c, 0), v(f, c, 1) as f64 / 1e3 / v(f, c, 0).max(1) as f64)).collect::<Vec<_>>().join(", ")
     };
     let w = |f: usize, k: usize| READ_WAITS_BY_PLACE[f][k].load(Ordering::Relaxed);
-    format!(
-        "    batch starts' census (`DS_PLACE_CENSUS`): placements the memo did not answer, at a batch's first command: {}; at later commands: {}; shader-read waits at first commands {} ({:.0} us each), at later ones {} ({:.0} us each)\n",
-        part(0),
-        part(1),
-        w(0, 0),
-        w(0, 1) as f64 / 1e3 / w(0, 0).max(1) as f64,
-        w(1, 0),
-        w(1, 1) as f64 / 1e3 / w(1, 0).max(1) as f64
-    )
+    if place_census_mode() == 1 {
+        out += &format!(
+            "    batch starts' census (`DS_PLACE_CENSUS`): placements the memo did not answer, at a batch's first command: {}; at later commands: {}; shader-read waits at first commands {} ({:.0} us each), at later ones {} ({:.0} us each)\n",
+            part(0),
+            part(1),
+            w(0, 0),
+            w(0, 1) as f64 / 1e3 / w(0, 0).max(1) as f64,
+            w(1, 0),
+            w(1, 1) as f64 / 1e3 / w(1, 0).max(1) as f64
+        );
+    } else {
+        out += &format!(
+            "    shader-read waits (`DS_PLACE_CENSUS=2`) at a batch's first command {} ({:.0} us each), at later ones {} ({:.0} us each)\n",
+            w(0, 0),
+            w(0, 1) as f64 / 1e3 / w(0, 0).max(1) as f64,
+            w(1, 0),
+            w(1, 1) as f64 / 1e3 / w(1, 0).max(1) as f64
+        );
+    }
+    out
 }
 
 thread_local! {
@@ -11892,7 +11989,7 @@ pub fn reset_shader_profile() {
     for c in DRAW_STEPS.iter().flatten().chain(DRAW_STEPS_GPU.iter().flatten()).chain(HAZARD_STEPS.iter().flatten()).chain(CS_STEPS.iter().flatten()).chain(COPY_STEPS.iter().flatten()).chain(DRAW_STEPS_FIRST.iter().flatten()).chain(CS_STEPS_FIRST.iter().flatten()).chain(SYNC_STEPS.iter()).chain(WAIT_NS.iter()).chain(BIND_STEPS_BY.iter().flatten()).chain(PRE_STEPS_BY.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
-    for c in CS_PHASES.iter().chain(DRAW_PHASES.iter()).chain(PLACE_PHASES.iter().flatten().flatten()).chain(PLACE_CENSUS.iter().flatten().flatten()).chain(READ_WAITS_BY_PLACE.iter().flatten()) {
+    for c in CS_PHASES.iter().chain(DRAW_PHASES.iter()).chain(PLACE_PHASES.iter().flatten().flatten()).chain(PLACE_CENSUS.iter().flatten().flatten()).chain(READ_WAITS_BY_PLACE.iter().flatten()).chain(C2_COUNTS.iter()).chain(NARROW_STATS.iter()) {
         c.store(0, Ordering::Relaxed);
     }
     for (r, c) in SYNC_WHY_AT_RESET.iter().zip(SYNC_WHY.iter()) {
@@ -14470,6 +14567,9 @@ impl Exec {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("a free batch slot: the GPU behind (batch {})", slot.seq));
                 WAIT_NS[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 WAIT_NS[3].fetch_add(1, Ordering::Relaxed);
+                if place_census_mode() == 2 {
+                    C2_SLOT.with(|c| c.set(true));
+                }
                 if gpu_done {
                     SLOT_LAG[0].fetch_add(1, Ordering::Relaxed);
                     SLOT_LAG[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -15543,8 +15643,9 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
-        if place_census_on() && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
-            return self.fe2_place_census(base, size, written);
+        let cm = place_census_mode();
+        if cm != 0 && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
+            return if cm == 1 { self.fe2_place_census(base, size, written) } else { self.fe2_place_counts(base, size, written) };
         }
         if laps() {
             PLACE_HOW.with(|c| c.set(2));
@@ -15687,6 +15788,67 @@ impl Exec {
                 self.wb_unheld |= 1u64 << crate::engine::owner(base).min(63);
             }
         }
+    }
+
+    /// The thread kind of the counts-only census: 0 gfx main, 1 gfx parallel worker, 2 compute
+    /// queue, 3 compute worker.
+    #[inline]
+    fn c2_kind(&self) -> usize {
+        (self.deferred as usize) + 2 * (self.compute_cp as usize)
+    }
+
+    /// A read wait's cause (`C2_CAUSES`' numbering) counted, with its ns where it was timed.
+    fn c2_wait(&self, cause: usize, ns: u64) {
+        if place_census_mode() != 0 {
+            let i = C2_W + (self.c2_kind() * C2_CAUSES + cause) * 2;
+            c2_add(i, 1);
+            c2_add(i + 1, ns);
+            c2_tick();
+        }
+    }
+
+    /// `fe2_place_memo` counted by what it did, no clock (`DS_PLACE_CENSUS=2`).
+    fn fe2_place_counts(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        let first = !self.recording || self.batch_shaders.is_empty();
+        let began = !self.recording;
+        let b = self.c2_kind() * C2_P;
+        let f0 = super::fe2::c2_local();
+        let u0 = C2_UP.with(|c| c.get());
+        C2_SLOT.with(|c| c.set(false));
+        PLACE_HOW.with(|c| c.set(2));
+        let r = self.fe2_place_memo(base, size, written);
+        let how = PLACE_HOW.with(|c| c.get());
+        let f1 = super::fe2::c2_local();
+        let takes = f1[0] - f0[0];
+        let ups = C2_UP.with(|c| c.get()) - u0;
+        if first {
+            c2_add(b, 1);
+            if began {
+                c2_add(b + 1, 1);
+            }
+            if C2_SLOT.with(|c| c.get()) {
+                c2_add(b + 2, 1);
+            }
+            c2_add(b + [3, 4, 5, 6][(how as usize).min(3)], 1);
+            if takes != 0 {
+                c2_add(b + 7, 1);
+            }
+            c2_add(b + 8, takes);
+            c2_add(b + 9, f1[1] - f0[1]);
+            if ups != 0 {
+                c2_add(b + 10, 1);
+            }
+            c2_add(b + 11, ups);
+        } else {
+            c2_add(b + 12, 1);
+            if how == 2 {
+                c2_add(b + 13, 1);
+            }
+            c2_add(b + 14, takes);
+            c2_add(b + 15, ups);
+        }
+        c2_tick();
+        r
     }
 
     /// `fe2_place_memo` with the batch starts' census (`PLACE_CENSUS`).
@@ -16304,6 +16466,9 @@ impl Exec {
     /// for this batch only: CPU writes after it are not in it; nor shared with
     /// the run's later parts, `fe2_share`).
     fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
+        if place_census_mode() == 2 {
+            C2_UP.with(|c| c.set(c.get() + (b - a) / PAGE));
+        }
         watch_note(
             || {
                 let (lo, hi) = watch_range().unwrap_or((a, b));
@@ -18176,6 +18341,8 @@ impl Exec {
     }
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        // (Read before the wait: an own-writes wait submits the open batch, which empties its shaders.)
+        let first_at_entry = self.batch_shaders.is_empty();
         let mut tp = if laps() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         self.sync_t = tp;
         // (Front end 4's held pages read on the CPU: released first.)
@@ -18273,8 +18440,8 @@ impl Exec {
         if let Some(t0) = waited {
             WAIT_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             WAIT_NS[1].fetch_add(1, Ordering::Relaxed);
-            if place_census_on() {
-                let c = &READ_WAITS_BY_PLACE[!self.batch_shaders.is_empty() as usize];
+            if place_census_mode() != 0 {
+                let c = &READ_WAITS_BY_PLACE[!first_at_entry as usize];
                 c[0].fetch_add(1, Ordering::Relaxed);
                 c[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -18507,6 +18674,7 @@ impl Exec {
             // GPU work wrote these parts in video memory: copied back (after
             // all earlier submitted work) before the CPU reads them.
             waited.get_or_insert_with(std::time::Instant::now);
+            self.c2_wait(0, 0);
             self.home_write_back(reads);
             self.flush();
         }
@@ -18514,6 +18682,12 @@ impl Exec {
         sync_part(4, &mut tp);
         if self.overlaps_pending(reads) {
             waited.get_or_insert_with(std::time::Instant::now);
+            // (`read_wait_narrow`: the reads hit only submitted batches of this queue's own.)
+            let narrow = if super::tune::read_wait_narrow() != 0 && !self.deferred && !self.past_grow && !self.pending.overlaps_any(reads) && !self.closed_overlap(reads) {
+                self.inflight.latest(reads, done_seq())
+            } else {
+                None
+            };
             if self.past_grow && !(self.pending.overlaps_any(reads) || self.closed_overlap(reads)) {
                 // Held past a label wait, and only batches of its own
                 // submitted before write them: waited for as another queue's
@@ -18522,7 +18696,26 @@ impl Exec {
                 if let Some(s) = self.inflight.latest(reads, done) {
                     wait_done(s);
                 }
+            } else if let Some(s) = narrow {
+                // Only this queue's own submitted batches write them: waited for that one writer,
+                // the open batch kept (`read_wait_narrow`).
+                let t = std::time::Instant::now();
+                wait_done(s);
+                let ns = t.elapsed().as_nanos() as u64;
+                NARROW_STATS[0].fetch_add(1, Ordering::Relaxed);
+                NARROW_STATS[1].fetch_add(ns, Ordering::Relaxed);
+                self.c2_wait(2, ns);
+                if self.inflight.latest(reads, done_seq()).is_some() {
+                    NARROW_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    if NARROW_LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::info!("gpu[{}]: read_wait_narrow: reads {:x?} still have an own writer in flight after waiting for batch {s}", self.name, &reads[..reads.len().min(4)]);
+                    }
+                }
             } else {
+                if place_census_mode() != 0 {
+                    let own_only = !self.pending.overlaps_any(reads) && !self.closed_overlap(reads);
+                    self.c2_wait(if own_only { 3 } else { 1 }, 0);
+                }
                 if self.past_grow {
                     // (Diagnostics: by reader and range, `held_own_line`.)
                     let hit = reads.iter().find_map(|&r| {
@@ -18563,6 +18756,7 @@ impl Exec {
                 let tw = super::timeline::wait_start();
                 let t = std::time::Instant::now();
                 wait_done(s);
+                self.c2_wait(4, t.elapsed().as_nanos() as u64);
                 tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));
             }

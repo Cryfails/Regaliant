@@ -1366,6 +1366,27 @@ fn word_end(a: u64, hi: u64) -> u64 {
     ((a & !(64 * PAGE - 1)) + 64 * PAGE).min(hi)
 }
 
+thread_local! {
+    static C2_LOCAL: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Counts-only census (`DS_PLACE_CENSUS=2`): this thread's takes (0) and arm tries (1).
+#[inline]
+fn c2_note(i: usize) {
+    if super::exec::place_census_mode() == 2 {
+        C2_LOCAL.with(|c| {
+            let mut v = c.get();
+            v[i] += 1;
+            c.set(v);
+        });
+    }
+}
+
+/// This thread's counts of takes and arm tries so far (`c2_note`).
+pub fn c2_local() -> [u64; 2] {
+    C2_LOCAL.with(|c| c.get())
+}
+
 /// Counters (`status`).
 static STATS: [AtomicU64; 34] = [const { AtomicU64::new(0) }; 34];
 const S_ENSURES: usize = 0;
@@ -2345,6 +2366,7 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
     let tns = tt.elapsed().as_nanos() as u64;
     STATS[S_TAKE_NS].fetch_add(tns, Ordering::Relaxed);
     STATS[S_TAKES].fetch_add(1, Ordering::Relaxed);
+    c2_note(0);
     if callers_on() {
         caller_count(C_TAKES, 1);
     }
@@ -3225,6 +3247,7 @@ fn host_writing(a: u64, b: u64) -> bool {
 /// with `DS_FE2_ARM_GPU=0`) outside held chunks, by runs inside settled
 /// import windows (`armable`), plain read-write memory only.
 fn try_arm(a: u64, b: u64, frame: u64, armable: &Armable) {
+    c2_note(1);
     let arm_gpu = arm_gpu();
     let arm_gpu_os = arm_gpu_os();
     // (The armer behind the graphics CP asks for longer quiet times: its

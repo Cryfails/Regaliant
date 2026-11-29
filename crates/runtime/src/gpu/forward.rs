@@ -449,13 +449,21 @@ pub fn generation() -> u64 {
 /// (`generation`) and the span [lo, hi) the entries lie in. A read outside it with the generation
 /// and `view_epoch` (this thread's held view) unchanged overlaps no entry, so `overlay` and `word_or` would leave it as read. Forwarding
 /// inactive here: the whole address space (nothing is skipped).
-pub fn view_span() -> (u64, u64, u64) {
+/// The entries' own ranges: (generation, lo, hi, count, first 8 ranges [start, end)).
+/// A count above 8 means the ranges are not all listed (only the span then bounds the entries).
+pub fn view_ranges() -> (u64, u64, u64, usize, [(u64, u64); 8]) {
     let g = generation();
     if !active() {
-        return (g, 0, u64::MAX);
+        return (g, 0, u64::MAX, 9, [(0, 0); 8]);
     }
     // (A change between the two reads makes the next check see another generation.)
-    with_local_span(|_, (lo, hi)| (g, lo, hi))
+    with_local_span(|v, (lo, hi)| {
+        let mut r = [(0u64, 0u64); 8];
+        for (i, e) in v.iter().take(8).enumerate() {
+            r[i] = (e.0, e.0 + e.1);
+        }
+        (g, lo, hi, v.len(), r)
+    })
 }
 
 /// The entry at `base` is stale: a reader found a destination word that is

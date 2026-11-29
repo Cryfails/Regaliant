@@ -1299,6 +1299,28 @@ fn exec_takes() -> bool {
     alone() && COHERENT.load(Ordering::Relaxed) && super::imports::on() && *ENV.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXEC_TAKES").ok().as_deref() == Some("1"))
 }
 
+/// `exec_takes`: records' load words in pages GPU work wrote since the last drain come from the
+/// mirror on the GPU before the command (`Exec::rec_loads`), the T#s' words excepted; the others
+/// are read from guest memory as the command runs (`patch_from_guest`). Guest memory holds GPU
+/// work's results only once a drain has made them: the tone curve's exposure, computed earlier in
+/// the frame, was read a frame or more late, the scene twice as bright as main's (101 for 52,
+/// run -184054). `DS_NATIVE_ALONE_MIRROR_LOADS=0` (diagnosis): all from guest memory, as before.
+fn mirror_loads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MIRROR_LOADS").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_ALONE_TAKE_CHECK=<n>` (diagnosis, `exec_takes`): every n-th take, the pages of its
+/// ranges (32 at most) that no GPU work wrote since the last gather and drain are read back from
+/// the mirror after the take and compared with guest memory. A page that differs is a CPU write
+/// the take did not copy: logged (80 at most) with whether it had been copied before, whether the
+/// take's look marked it, whether the write watch marked it at the take (written after the look)
+/// and marks it now (written after the take), and whether it is imported.
+fn take_check() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// Whether [base, base + size) lies in the map window (where pages are marked and imported).
 fn in_window(base: u64, size: u64) -> bool {
     base >= MARKS_BASE && base.saturating_add(size) <= MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES
@@ -1419,6 +1441,11 @@ static WB_APPLIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// console's GPU has run those culls by then; the executor runs behind, and the title walked
 /// masks seconds older than the draws' walk found, 202 of 16,946 bits changed, run -132628.)
 pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+    // (`DS_NATIVE_ALONE_WAIT_LOG=<n>`, diagnosis: the first n waits and every 50th after, each
+    // with its range, the submissions it needs, how far the walk and the guest thread were then,
+    // and its time.)
+    static LOG_N: OnceLock<u64> = OnceLock::new();
+    let log_n = *LOG_N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_WAIT_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     let need: Vec<(u32, u64)> = {
         let g = ALONE_WRITERS.lock();
         let m = g.as_ref()?;
@@ -1444,6 +1471,7 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
         return None;
     }
     let t = Instant::now();
+    let before = (log_n > 0).then(|| (ALONE_DONE.lock().clone(), ALONE_WALKED.lock().clone()));
     let mut ok = true;
     while !met() {
         if t.elapsed() > limit || EXEC_STOP.load(Ordering::Relaxed) || crate::gpu::shutting_down() {
@@ -1451,6 +1479,13 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
             break;
         }
         std::thread::sleep(Duration::from_micros(100));
+    }
+    if let Some((done, walked)) = before {
+        let k = ALONE_READ_WAITS[0].load(Ordering::Relaxed);
+        if k < log_n || k % 50 == 0 {
+            let at: Vec<String> = need.iter().map(|&(q, i)| format!("queue {q:#x} submission {i} (done {}, walked {})", done.get(&q).copied().unwrap_or(0), walked.get(&q).copied().unwrap_or(0))).collect();
+            crate::info!("native exec: alone mode: the title's read of {:#x}+{:#x} ({} ranges) waited {:.2} ms for {}; other queues done {:?}, walked {:?}", ranges[0].0, ranges[0].1, ranges.len(), t.elapsed().as_secs_f64() * 1e3, at.join(", "), done, walked);
+        }
     }
     ALONE_READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
     ALONE_READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -4261,6 +4296,15 @@ impl Front {
         if first_here {
             self.rule.inputs.insert(prog.hash, (ins, ins_unreadable));
         }
+        // (`exec_takes`: the pages its record's load words come from, taken with its ranges, so
+        // that the mirror holds the CPU's words beside the GPU's when they are copied from it.)
+        if exec_takes() {
+            for &(_, a, n) in &loads {
+                if n > 0 && in_window(a & !3, 4 * n as u64) {
+                    self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                }
+            }
+        }
         self.stats.ns_take += t_t.elapsed().as_nanos() as u64;
         let t_u = Instant::now();
         self.upload(ups);
@@ -4739,6 +4783,13 @@ impl Front {
         }
         // (Draws' rule and copies timed too: until 2026-11-28 only dispatches' were, ~11 ms a
         // flip of the walk unaccounted at the main menu.)
+        if exec_takes() {
+            for &(_, a, n) in vs_loads.iter().chain(&ps_loads) {
+                if n > 0 && in_window(a & !3, 4 * n as u64) {
+                    self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                }
+            }
+        }
         self.stats.ns_take_draws += t_t.elapsed().as_nanos() as u64;
         let t_u = Instant::now();
         self.upload(ups);
@@ -5622,6 +5673,16 @@ struct XStats {
     guest_words: u64,
     takes: u64,
     take_looks: u64,
+    /// `DS_NATIVE_ALONE_TAKE_CHECK`: takes checked, pages compared, pages that differed, and of
+    /// those: marked by the write watch at the take, marked after it, marked by neither.
+    take_checks: u64,
+    /// `exec_takes`: records' load words copied from the mirror (GPU-written pages).
+    mirror_words: u64,
+    check_pages: u64,
+    check_differ: u64,
+    check_at_take: u64,
+    check_after: u64,
+    check_unmarked: u64,
     take_gpu_pages: u64,
     take_cpu_pages: u64,
     take_untold: u64,
@@ -6433,7 +6494,9 @@ impl Run {
                     self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &loads);
                 } else if exec_takes() && !d.loads.is_empty() {
                     let loads = std::mem::take(&mut d.loads);
-                    self.stats.guest_words += patch_from_guest(&mut d.rec, &loads);
+                    let (gpu, cpu) = self.mirror_split(d.w, &d.src, loads);
+                    self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu);
+                    d.own_loads.extend(gpu);
                 }
             }
             Op::Draw(d) => {
@@ -6447,10 +6510,14 @@ impl Run {
                     }
                 } else if exec_takes() {
                     let vl = std::mem::take(&mut d.vs_loads);
-                    self.stats.guest_words += patch_from_guest(&mut d.vs.2, &vl);
-                    if let Some(ps) = d.ps.as_mut() {
+                    let (gpu, cpu) = self.mirror_split(d.vs.1, &d.vs_src, vl);
+                    self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu);
+                    d.vs_own_loads.extend(gpu);
+                    if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.as_ref()) {
                         let pl = std::mem::take(&mut d.ps_loads);
-                        self.stats.guest_words += patch_from_guest(&mut ps.2, &pl);
+                        let (gpu, cpu) = self.mirror_split(ps.1, src, pl);
+                        self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu);
+                        d.ps_own_loads.extend(gpu);
                     }
                 }
             }
@@ -6871,7 +6938,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} windows the write watch could not tell), {} records' load words read from guest memory", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_untold, self.stats.guest_words);
+                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                 }
             }
         }
@@ -6942,7 +7009,32 @@ impl Run {
                 p += n;
             }
         }
+        // (`DS_NATIVE_ALONE_TAKE_CHECK`: the pages to compare after the copies, each with whether it
+        // had been copied before, the look marked it, and the write watch marks it now.)
+        let mut check: Vec<(u64, bool, bool, bool)> = Vec::new();
+        if take_check() > 0 && self.stats.takes % take_check() == 0 && self.stats.take_checks < 4000 {
+            'c: for &(p0, p1) in &ranges {
+                if p0 < base || p1 > base + 64 * words as u64 || p1 <= p0 {
+                    continue;
+                }
+                for p in p0..p1 {
+                    if check.len() >= 32 {
+                        break 'c;
+                    }
+                    if self.gpu_dirty.overlaps(p, p + 1) || self.dirty_gather.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1) || !readable(p << 12, PAGE) {
+                        continue;
+                    }
+                    let i = (p - base) as usize;
+                    let mut d = Vec::new();
+                    let marked = super::ww::peek(p, p + 1, &mut d) && !d.is_empty();
+                    check.push((p, self.known[i / 64] & (1 << (i % 64)) != 0, self.wdirty[i / 64] & (1 << (i % 64)) != 0, marked));
+                }
+            }
+        }
         if pages.is_empty() {
+            if !check.is_empty() {
+                self.take_check_now(&check);
+            }
             return Ok(());
         }
         pages.sort_unstable();
@@ -6993,7 +7085,99 @@ impl Run {
             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
             self.ex.upload_many(&refs)?;
         }
+        if !check.is_empty() {
+            self.take_check_now(&check);
+        }
         Ok(())
+    }
+
+    /// `exec_takes`: a record's load words split into those copied from the mirror on the GPU (in
+    /// the map window, in pages GPU work wrote since the last drain, not a T#'s) and those read
+    /// from guest memory now (`mirror_loads`).
+    fn mirror_split(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
+        let dirty = |s: &Self, a: u64, n: u32| {
+            let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
+            in_window(a, 4 * n as u64) && (s.gpu_dirty.overlaps(p0, p1) || s.dma_dirty.overlaps(p0, p1))
+        };
+        if !mirror_loads() || !loads.iter().any(|&(_, a, n)| n > 0 && dirty(self, a & !3, n)) {
+            return (Vec::new(), loads);
+        }
+        let tsharps: Vec<u64> = w.image_sources(&src.0, src.1, &mut super::shadow::Guest).into_iter().map(|(_, a, _)| a).collect();
+        let (mut gpu, mut cpu) = (Vec::new(), Vec::new());
+        for (at, a, n) in loads {
+            let a = a & !3;
+            if n == 0 || !dirty(self, a, n) {
+                cpu.push((at, a, n));
+                continue;
+            }
+            let is_t = |k: u32| {
+                let x = a + 4 * k as u64;
+                tsharps.iter().any(|&t| t <= x && x < t + 32)
+            };
+            let mut k = 0u32;
+            while k < n {
+                let (k0, t) = (k, is_t(k));
+                while k < n && is_t(k) == t {
+                    k += 1;
+                }
+                let piece = (at + k0, a + 4 * k0 as u64, k - k0);
+                if t {
+                    cpu.push(piece);
+                } else {
+                    self.stats.mirror_words += piece.2 as u64;
+                    gpu.push(piece);
+                }
+            }
+        }
+        (gpu, cpu)
+    }
+
+    /// `DS_NATIVE_ALONE_TAKE_CHECK`: the pages `check` (page, copied before, marked by the look,
+    /// marked at the take) read back from the mirror after all the work so far and compared with
+    /// guest memory now.
+    fn take_check_now(&mut self, check: &[(u64, bool, bool, bool)]) {
+        self.stats.take_checks += 1;
+        let mut i = 0;
+        while i < check.len() {
+            // (A run of consecutive pages read back at once.)
+            let mut j = i + 1;
+            while j < check.len() && check[j].0 == check[j - 1].0 + 1 {
+                j += 1;
+            }
+            let (p0, n) = (check[i].0, (j - i) as u64);
+            let mut mine = vec![0u8; (n * PAGE) as usize];
+            if self.ex.read(p0 << 12, &mut mine).is_err() {
+                i = j;
+                continue;
+            }
+            for (k, &(p, known, looked, at_take)) in check[i..j].iter().enumerate() {
+                self.stats.check_pages += 1;
+                let a = p << 12;
+                let mut guest = vec![0u8; PAGE as usize];
+                unsafe { std::ptr::copy_nonoverlapping(a as *const u8, guest.as_mut_ptr(), PAGE as usize) };
+                let m = &mine[k * PAGE as usize..(k + 1) * PAGE as usize];
+                let differ = m.iter().zip(&guest).filter(|(x, y)| x != y).count();
+                if differ == 0 {
+                    continue;
+                }
+                self.stats.check_differ += 1;
+                let mut d = Vec::new();
+                let now = super::ww::peek(p, p + 1, &mut d) && !d.is_empty();
+                if at_take {
+                    self.stats.check_at_take += 1;
+                } else if now {
+                    self.stats.check_after += 1;
+                } else {
+                    self.stats.check_unmarked += 1;
+                }
+                if self.stats.check_differ <= 80 {
+                    let first = m.iter().zip(&guest).position(|(x, y)| x != y).unwrap_or(0);
+                    let imported = self.imports.as_ref().is_some_and(|im| im.covering(a, PAGE).is_some());
+                    crate::info!("native exec: take check: page {a:#x} differs in {differ} bytes (first at +{first:#x}: mirror {:02x?}, guest {:02x?}); copied before {known}, marked by the look {looked}, marked at the take {at_take}, marked now {now}, imported {imported}; take {}, executor flip {}", &m[first..(first + 8).min(PAGE as usize)], &guest[first..(first + 8).min(PAGE as usize)], self.stats.takes, self.flips);
+                }
+            }
+            i = j;
+        }
     }
 
     /// `native syncups` (diagnosis): a gather point forced, the work so far submitted, and the

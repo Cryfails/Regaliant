@@ -236,6 +236,14 @@ struct Snap {
     /// at those.)
     own_force: Vec<u64>,
     own_force_seen: HashSet<u64>,
+    /// Every frame drawn: pages the executor's work wrote earlier in this frame that the work
+    /// after it reads (`Front::own_to_snaps`), with the byte ranges (offsets in the page) that
+    /// work wrote: those of the frame allocators, and others the write watch marks written by the
+    /// CPU, are copied and applied but for those ranges (`merged`): the CPU's writes there land,
+    /// the executor's own results stay.
+    own_merge: Vec<(u64, Vec<(u32, u32)>)>,
+    own_merge_seen: HashSet<u64>,
+    merged: Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)>,
 }
 
 /// Every frame drawn: own pages a snapshot took for a CPU write, for the walk to read from guest
@@ -390,6 +398,31 @@ fn own_force_take(pages: &[u64], copied: &mut HashMap<u64, std::sync::Arc<[u8]>>
     SNAP_FORCE_PAGES.fetch_add(took, Ordering::Relaxed);
     SNAP_FORCE_SAME.fetch_add(same, Ordering::Relaxed);
 }
+/// Pages this frame's work wrote that the work after a snapshot reads (`Snap::own_merge`): those
+/// of the frame allocators, and others the write watch marks written by the CPU, copied with the
+/// byte ranges to keep of the executor's (`Snap::merged`).
+fn own_merge_take(list: &[(u64, Vec<(u32, u32)>)], copied: &HashMap<u64, std::sync::Arc<[u8]>>, merged: &mut Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)>) {
+    let mut took = 0u64;
+    for (p, keep) in list {
+        let p = *p;
+        if copied.contains_key(&p) || !readable(p << 12, PAGE) {
+            continue;
+        }
+        let want = frame_owned(p << 12) || {
+            let mut d = Vec::new();
+            super::ww::peek(p, p + 1, &mut d) && !d.is_empty()
+        };
+        if !want {
+            continue;
+        }
+        if let Some(b) = copy_page(p) {
+            merged.push((p, b, keep.clone()));
+            took += 1;
+        }
+    }
+    SNAP_MERGE_PAGES.fetch_add(took, Ordering::Relaxed);
+}
+static SNAP_MERGE_PAGES: AtomicU64 = AtomicU64::new(0);
 static SNAP_FORCE_PAGES: AtomicU64 = AtomicU64::new(0);
 static SNAP_FORCE_SAME: AtomicU64 = AtomicU64::new(0);
 static FORCE_LOOKS_FAILED: AtomicU64 = AtomicU64::new(0);
@@ -540,9 +573,11 @@ fn watch() {
 /// in `todo`.
 fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>, poll: bool) {
     let mut copied: HashMap<u64, std::sync::Arc<[u8]>> = HashMap::new();
-    let (mut hashes, mut own, mut force): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>, Vec<u64>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone(), s.own_force.clone())).unwrap_or_default();
+    let (mut hashes, mut own, mut force, mut merge_list): (Vec<std::sync::Arc<Vec<u64>>>, Vec<(u64, u64)>, Vec<u64>, Vec<(u64, Vec<(u32, u32)>)>) = SNAPS.lock().get(&k).map(|s| (s.walk_hash.clone(), s.own_spans.clone(), s.own_force.clone(), s.own_merge.clone())).unwrap_or_default();
     let mut own_done = 0;
     let mut force_done = 0;
+    let mut merge_done = 0;
+    let mut merged: Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)> = Vec::new();
     let mut n = 0;
     let mut since = 0usize;
     let (mut same, mut took) = (0u64, 0u64);
@@ -576,15 +611,21 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
             own_force_take(&force[force_done..], &mut copied);
             force_done = force.len();
         }
+        if merge_list.len() > merge_done {
+            own_merge_take(&merge_list[merge_done..], &copied, &mut merged);
+            merge_done = merge_list.len();
+        }
         let mut g = SNAPS.lock();
         let Some(s) = g.get_mut(&k) else { break };
-        if s.spans.len() > n || s.own_spans.len() > own_done || s.own_force.len() > force_done {
+        if s.spans.len() > n || s.own_spans.len() > own_done || s.own_force.len() > force_done || s.own_merge.len() > merge_done {
             spans = s.spans.clone();
             hashes = s.walk_hash.clone();
             own = s.own_spans.clone();
             force = s.own_force.clone();
+            merge_list = s.own_merge.clone();
             continue;
         }
+        s.merged.append(&mut merged);
         s.copied.extend(copied.drain());
         s.taking = false;
         s.done = true;
@@ -1646,6 +1687,9 @@ struct Rule {
     /// `own_ww`: the pages the executor's work wrote in this frame (their write-watch marks
     /// dropped then).
     own_now: Pages,
+    /// The bytes the executor's work wrote in this frame (guest addresses): kept when a snapshot's
+    /// copy of such a page is applied (`Snap::own_merge`).
+    own_now_bytes: Pages,
     /// Pages not owned: the hash of the mirror's copy (0: unreadable).
     hashes: HashMap<u64, u64>,
     /// Pages checked in this submission (intervals: many of its commands
@@ -2351,7 +2395,7 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new() });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
@@ -2457,7 +2501,42 @@ impl Front {
         if cur < end {
             parts.extend(self.rule.own_now.gaps(cur, end));
         }
-        if parts.is_empty() {
+        // (The pages this frame's work wrote, with the bytes it wrote in each: `Snap::own_merge`.)
+        let mut merge: Vec<(u64, Vec<(u32, u32)>)> = Vec::new();
+        if self.sub_snap.is_some() && self.rule.own_now.overlaps(first, end) {
+            let mut cur = first;
+            let mut now_parts: Vec<(u64, u64)> = Vec::new();
+            for (g0, g1) in self.rule.own_now.gaps(first, end) {
+                if g0 > cur {
+                    now_parts.push((cur, g0));
+                }
+                cur = g1;
+            }
+            if cur < end {
+                now_parts.push((cur, end));
+            }
+            'outer: for (a, b) in now_parts {
+                for pg in a..b {
+                    if merge.len() >= 256 {
+                        break 'outer;
+                    }
+                    let (pa, pe) = (pg << 12, (pg + 1) << 12);
+                    let mut keep: Vec<(u32, u32)> = Vec::new();
+                    let mut c = pa;
+                    for (g0, g1) in self.rule.own_now_bytes.gaps(pa, pe) {
+                        if g0 > c {
+                            keep.push(((c - pa) as u32, (g0 - pa) as u32));
+                        }
+                        c = g1;
+                    }
+                    if c < pe {
+                        keep.push(((c - pa) as u32, (pe - pa) as u32));
+                    }
+                    merge.push((pg, keep));
+                }
+            }
+        }
+        if parts.is_empty() && merge.is_empty() {
             return;
         }
         let cur_snap = self.snap_of.get(&self.queue).copied();
@@ -2470,6 +2549,15 @@ impl Front {
                 for &sp in &parts {
                     if s.own_seen.insert(sp) {
                         s.own_spans.push(sp);
+                    }
+                }
+            }
+        }
+        if let Some(s) = self.sub_snap.and_then(|k| g.get_mut(&k)) {
+            if !s.done && !s.taking {
+                for (pg, keep) in merge {
+                    if s.own_merge_seen.insert(pg) {
+                        s.own_merge.push((pg, keep));
                     }
                 }
             }
@@ -2631,6 +2719,7 @@ impl Front {
                     self.own_writes_to_snap(first, end);
                 }
                 self.rule.own_now.add(first, end);
+                self.rule.own_now_bytes.add(base.max(SPAN_BASE), (base + size).min(SPAN_END));
                 super::ww::forget(first, end);
             }
             for (g0, g1) in self.rule.own.gaps(first, end) {
@@ -3825,7 +3914,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new() });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -3897,6 +3986,7 @@ impl Front {
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
         if own_ww() {
             self.rule.own_now = Pages::default();
+            self.rule.own_now_bytes = Pages::default();
         }
         if continuous() {
             self.snap_of.clear();
@@ -4863,6 +4953,26 @@ impl Run {
                 // (The pages shared, not copied again, in address order: the upload merges
                 // neighbours into one copy.)
                 let items: Option<Vec<(u64, std::sync::Arc<[u8]>)>> = SNAPS.lock().get(&k).filter(|s| s.done).map(|s| s.copied.iter().map(|(p, b)| (p << 12, b.clone())).collect());
+                // (Pages this frame's work wrote: applied but for the bytes it wrote.)
+                let merged: Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)> = SNAPS.lock().get_mut(&k).filter(|s| s.done).map(|s| std::mem::take(&mut s.merged)).unwrap_or_default();
+                if !merged.is_empty() {
+                    let mut parts: Vec<(u64, &[u8])> = Vec::new();
+                    for (p, b, keep) in &merged {
+                        let mut c = 0u32;
+                        for &(k0, k1) in keep {
+                            if k0 > c {
+                                parts.push(((p << 12) + c as u64, &b[c as usize..k0 as usize]));
+                            }
+                            c = c.max(k1);
+                        }
+                        if (c as usize) < b.len() {
+                            parts.push(((p << 12) + c as u64, &b[c as usize..]));
+                        }
+                    }
+                    if !parts.is_empty() {
+                        let _ = self.ex.upload_many(&parts);
+                    }
+                }
                 match items {
                     Some(mut items) => {
                         self.stats.snaps_applied += 1;
@@ -5102,7 +5212,7 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             if own_ww() {
-                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed));
+                crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}; pages this frame's work wrote applied but for its bytes {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed), SNAP_MERGE_PAGES.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
                 crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {}", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound);

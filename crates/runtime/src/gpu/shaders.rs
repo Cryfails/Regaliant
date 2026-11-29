@@ -463,6 +463,9 @@ pub struct Reader<'a> {
     fep: u64,
     flo: u64,
     fhi: u64,
+    /// The entries' own ranges (`forward::view_ranges`); `fn_` above 8: not all listed.
+    fr: [(u64, u64); 8],
+    fn_: usize,
 }
 
 /// `tune read_lean` counters: [readability checks, answered by the MRU span, overlay calls,
@@ -484,10 +487,29 @@ pub fn read_lean_line() -> String {
     )
 }
 
+/// Counts `READ_LEAN[i]` per thread, flushed in batches (a shared counter per check cost more
+/// than the checks saved).
+#[inline]
+fn rl_count(i: usize) {
+    RL_LOCAL.with(|c| {
+        let mut a = c.get();
+        a[i] += 1;
+        if a[i] >= 1 << 14 {
+            READ_LEAN[i].fetch_add(a[i], std::sync::atomic::Ordering::Relaxed);
+            a[i] = 0;
+        }
+        c.set(a);
+    });
+}
+
 thread_local! {
+    static RL_LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// `tune read_lean`: this thread's last snapshot of the held view, keyed on (`forward::GEN`,
+    /// `view_epoch`): (generation, epoch, lo, hi, entry count, entry ranges).
+    static FWD_SNAP: std::cell::Cell<(u64, u64, u64, u64, usize, [(u64, u64); 8])> = const { std::cell::Cell::new((u64::MAX, u64::MAX, 0, u64::MAX, 9, [(0, 0); 8])) };
     /// R2: this thread's reader spans (`Reader::load_spans`) and the
-    /// mapping generation they hold for.
-    static R2_SPANS: std::cell::Cell<(u64, [(u64, u64); 8], usize)> = const { std::cell::Cell::new((u64::MAX, [(0, 0); 8], 0)) };
+    /// mapping generation they hold for, with the slot that answered last.
+    static R2_SPANS: std::cell::Cell<(u64, [(u64, u64); 8], usize, usize)> = const { std::cell::Cell::new((u64::MAX, [(0, 0); 8], 0, 0)) };
     /// R2: the next stage template's number (`CsTmpl::id` etc.; 0 is none).
     static TMPL_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
@@ -526,6 +548,8 @@ impl<'a> Reader<'a> {
             fep: 0,
             flo: 0,
             fhi: u64::MAX,
+            fr: [(0, 0); 8],
+            fn_: 9,
         }
     }
 
@@ -549,6 +573,8 @@ impl<'a> Reader<'a> {
             fep: 0,
             flo: 0,
             fhi: u64::MAX,
+            fr: [(0, 0); 8],
+            fn_: 9,
         }
     }
 
@@ -558,10 +584,11 @@ impl<'a> Reader<'a> {
     fn load_spans(&mut self) {
         let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         R2_SPANS.with(|c| {
-            let (g, spans, next) = c.get();
+            let (g, spans, next, mru) = c.get();
             if g == generation {
                 self.spans = spans;
                 self.next_span = next;
+                self.mru = mru;
             }
         });
         self.span_gen = generation;
@@ -569,30 +596,49 @@ impl<'a> Reader<'a> {
         self.rl = super::tune::read_lean() as u8;
         if self.rl != 0 {
             self.rl_sc = super::tune::span_cache();
-            self.mru = 0;
             self.snap_forward();
         }
     }
 
-    /// `tune read_lean`: the forward state's generation and span as of now.
+    /// `tune read_lean`: the forward state's generation, span and entry ranges as of now (this
+    /// thread's last snapshot while the generation and `view_epoch` are unchanged).
     #[cold]
     fn snap_forward(&mut self) {
-        self.fep = super::forward::view_epoch();
-        let (g, lo, hi) = super::forward::view_span();
-        self.fgen = g;
-        self.flo = lo;
-        self.fhi = hi;
-        READ_LEAN[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (g, ep) = (super::forward::generation(), super::forward::view_epoch());
+        let c = FWD_SNAP.with(|c| c.get());
+        let c = if c.0 == g && c.1 == ep {
+            c
+        } else {
+            let (g2, lo, hi, n, r) = super::forward::view_ranges();
+            let c = (g2, ep, lo, hi, n, r);
+            READ_LEAN[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (Forwarding inactive here skips nothing; not kept, so a later active stage at the
+            // same generation and epoch, after `suspend_stage` or before `stage_begin`, takes its
+            // own ranges.)
+            if !(lo == 0 && hi == u64::MAX && n > 8) {
+                FWD_SNAP.with(|s| s.set(c));
+            }
+            c
+        };
+        self.fgen = c.0;
+        self.fep = c.1;
+        self.flo = c.2;
+        self.fhi = c.3;
+        self.fn_ = c.4;
+        self.fr = c.5;
     }
 
-    /// Whether a read of [addr, end) needs no forward overlay (outside the span the entries lie in,
-    /// the generation unchanged since it was taken).
+    /// Whether a read of [addr, end) needs no forward overlay (outside every entry, the generation
+    /// unchanged since it was taken).
     #[inline]
     fn fwd_skip(&mut self, addr: u64, end: u64) -> bool {
         if super::forward::generation() != self.fgen || super::forward::view_epoch() != self.fep {
             self.snap_forward();
         }
-        end <= self.flo || self.fhi <= addr
+        if end <= self.flo || self.fhi <= addr {
+            return true;
+        }
+        self.fn_ <= 8 && !self.fr[..self.fn_].iter().any(|&(s, e)| addr < e && s < end)
     }
 
     /// `forward::overlay` over `out` (read at `addr`), skipped under `tune read_lean` when the read
@@ -609,11 +655,11 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     fn overlay_rl(&mut self, addr: u64, out: &mut [u32]) {
         use std::sync::atomic::Ordering::Relaxed;
-        READ_LEAN[2].fetch_add(1, Relaxed);
+        rl_count(2);
         let end = addr + 4 * out.len() as u64;
         let skip = self.fwd_skip(addr, end);
         if skip {
-            READ_LEAN[3].fetch_add(1, Relaxed);
+            rl_count(3);
         }
         match self.rl {
             1 => super::forward::overlay(addr, out),
@@ -624,14 +670,20 @@ impl<'a> Reader<'a> {
             }
             _ => {
                 let mut old: Vec<u32> = out.to_vec();
+                let (g0, e0) = (super::forward::generation(), super::forward::view_epoch());
                 super::forward::overlay(addr, &mut old);
                 if !skip {
                     super::forward::overlay(addr, out);
                 }
-                if old[..] != out[..] {
+                // (Dropping a stale entry, or another thread's change, moves the generation between
+                // the two overlays: they are then not comparable.)
+                let steady = super::forward::generation() == g0 && super::forward::view_epoch() == e0;
+                if old[..] != out[..] && steady {
                     if READ_LEAN[6].fetch_add(1, Relaxed) < 8 {
                         eprintln!("gpu: read_lean check: overlay at {addr:#x} ({} words) differs from the old path", out.len());
                     }
+                    out.copy_from_slice(&old);
+                } else if old[..] != out[..] {
                     out.copy_from_slice(&old);
                 }
             }
@@ -640,7 +692,7 @@ impl<'a> Reader<'a> {
 
     /// R2: the spans kept for this thread's next preparation.
     fn save_spans(&self) {
-        R2_SPANS.with(|c| c.set((self.span_gen, self.spans, self.next_span)));
+        R2_SPANS.with(|c| c.set((self.span_gen, self.spans, self.next_span, self.mru)));
     }
 
     /// `ptr` of the chain numbered `id` in its plan (u32::MAX: unnumbered).
@@ -708,11 +760,10 @@ impl<'a> Reader<'a> {
     /// (a scan of the others, then the map) is as before, so the answers are the same.
     #[inline]
     fn readable_rl(&mut self, addr: u64, n: u64, end: u64) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        READ_LEAN[0].fetch_add(1, Relaxed);
+        rl_count(0);
         let (s, e) = self.spans[self.mru];
         if addr >= s && end <= e {
-            READ_LEAN[1].fetch_add(1, Relaxed);
+            rl_count(1);
             return true;
         }
         if let Some(i) = self.spans.iter().position(|&(s, e)| addr >= s && end <= e) {
@@ -723,6 +774,15 @@ impl<'a> Reader<'a> {
             return false;
         }
         if self.span_gen != u64::MAX && crate::mem::rg_readable(addr, n) == Some(true) {
+            // Keep the mapping's span (this answer never stored one, so the span list stayed empty
+            // and the most recent span could not answer): the span `readable_span` gives.
+            if let Some((s, e)) = crate::mem::readable_span(addr) {
+                if end <= e {
+                    self.spans[self.next_span] = (s, e);
+                    self.mru = self.next_span;
+                    self.next_span = (self.next_span + 1) % self.spans.len();
+                }
+            }
             return true;
         }
         match crate::mem::readable_span(addr) {

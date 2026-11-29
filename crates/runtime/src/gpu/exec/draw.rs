@@ -2819,12 +2819,15 @@ impl Exec {
             if std::mem::take(&mut self.sw_words_wait) {
                 super::SW_WORDS_SAME[self.sw_kind()][!same as usize].fetch_add(1, Ordering::Relaxed);
             }
+            // (K1: not the stage repeat, after a wait for the stage's reads.)
+            let rep_off = super::super::stagerep::suspend();
             vs = prep_vs(cp)?;
             ps = match ps_addr {
                 0 => None,
                 _ if lod_measure => Some(shaders::with_lod_stats(|| shaders::prepare_ps(cp))?),
                 _ => Some(shaders::prepare_ps(cp)?),
             };
+            drop(rep_off);
             if let Some(p) = ps.as_ref().filter(|_| lod_rotated) {
                 match lod_measure {
                     true => super::super::lodstats::bound(&p.resources),
@@ -2863,12 +2866,14 @@ impl Exec {
                         if self.stopped {
                             return Err(super::STOPPED.into());
                         }
+                        let rep_off = super::super::stagerep::suspend();
                         vs = prep_vs(cp)?;
                         ps = match ps_addr {
                             0 => None,
                             _ if lod_measure => Some(shaders::with_lod_stats(|| shaders::prepare_ps(cp))?),
                             _ => Some(shaders::prepare_ps(cp)?),
                         };
+                        drop(rep_off);
                         if let Some(p) = ps.as_ref().filter(|_| lod_rotated) {
                             match lod_measure {
                                 true => super::super::lodstats::bound(&p.resources),

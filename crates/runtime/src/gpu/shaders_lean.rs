@@ -302,6 +302,60 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    // K1 (`tune stage_rep`): one relaxed load when off.
+    let rep = super::super::tune::stage_rep();
+    if rep != 0 {
+        if let Some(kind) = super::super::stagerep::kind(stage, user) {
+            if !super::super::stagerep::suspended() && !check_on() && !twice_on() && !repeats_on() && !super::LOD_MEASURE.with(|c| c.get()) {
+                return prepare_rep(rep, kind, addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey);
+            }
+        }
+    }
+    prepare_plain(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey)
+}
+
+/// `prepare` with the stage repeat (`gpu::stagerep`): the last preparation of this stage kind on
+/// this thread is this one's when the key is equal and every word it read reads the same.
+#[allow(clippy::too_many_arguments)]
+fn prepare_rep(mode: u64, kind: usize, addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
+    use super::super::stagerep;
+    let key = stagerep::Key {
+        addr,
+        code_hash,
+        tkey,
+        user_sgprs,
+        user_base,
+        tune_gen: super::super::tune::generation(),
+        regs: crate::hle::libs::agc::shader_registrations(),
+        map_gen: crate::mem::MAP_GEN.load(Ordering::Acquire),
+        images_gen: super::super::images::GPU_IMAGES_GEN.load(Ordering::Acquire),
+        batched: super::batched_draw_now(),
+    };
+    let hit = stagerep::probe(kind, &key, user, mode >= 2);
+    let verified = matches!(hit, stagerep::Hit::Verified(_));
+    let held = match hit {
+        stagerep::Hit::Verified(Some(p)) if mode == 2 => {
+            return Some(Ok(p));
+        }
+        stagerep::Hit::Verified(p) => p,
+        stagerep::Hit::Miss => None,
+    };
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let r = prepare_plain(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey);
+    if verified {
+        stagerep::note_prep(kind, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+    }
+    if let Some(Ok(p)) = &r {
+        if let Some(h) = &held {
+            stagerep::check(kind, h, p);
+        }
+        stagerep::store(kind, &key, user, p);
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_plain(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     let r = RES_SPECS.with(|r| {
         let mut specs = r.borrow_mut();

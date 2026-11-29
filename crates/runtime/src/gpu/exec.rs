@@ -12858,6 +12858,9 @@ pub struct Exec {
     /// fast clears or overwrites of (a use stops the chunk); its closed batches before the chunk.
     held_run_writes: Option<std::sync::Arc<super::ranges::Ranges>>,
     held_run_keys: Option<std::sync::Arc<HashMap<super::images::ImageKey, u8>>>,
+    /// The chunk is a gated run's (`gated_chunk_begin`, `tune pipe_runs`): the lean read sync
+    /// stays on for reads its run's held work does not write (`sync_quick`).
+    gated_chunk: bool,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -14629,6 +14632,7 @@ impl Exec {
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
                 held_run_keys: None,
+                gated_chunk: false,
                 held_run_metas: None,
                 held_claimed: HashMap::new(),
                 held_base: 0,
@@ -18888,7 +18892,7 @@ impl Exec {
     /// run: it cost ~0.75-0.9 us a stage, every one of its steps paid even when all was clean.
     #[inline]
     fn sync_quick(&self, reads: &[(u64, u64)]) -> bool {
-        if !super::tune::lane() || !super::tune::clean_pages() || !self.run_writes.is_empty() || self.held_run_writes.is_some() || sync_hooks_on() || super::tune::get_trace_sync() {
+        if !super::tune::lane() || !super::tune::clean_pages() || !self.run_writes.is_empty() || self.held_run_writes.as_ref().is_some_and(|w| !self.gated_chunk || w.overlaps_any(reads)) || sync_hooks_on() || super::tune::get_trace_sync() {
             return false;
         }
         // (By region: `tune lane` is on here.)
@@ -20692,6 +20696,20 @@ impl Exec {
         self.held_claimed.clear();
     }
 
+    /// A parallel worker begins a chunk of a gated run (`par::Run::gated`, `tune pipe_runs`): held
+    /// as a held run's chunk (`held_chunk_begin`: its CPU reads and image notes kept, a read of
+    /// `writes` or a use of an image in `keys` stops it), but with the placement and page memos on
+    /// (no label epoch: its ranges are not checked again), the lean read sync on for reads `writes`
+    /// does not meet, and its forwarded view held on this thread (`forward::hold_begin`): the run
+    /// before it may still be recording, so what its writes end stays its own until its commit
+    /// (`forward::hold_commit`, before its batches are submitted) or drop (`forward::hold_drop`).
+    pub fn gated_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>) {
+        self.held_chunk_begin(writes, keys);
+        self.past_grow = false;
+        self.gated_chunk = true;
+        super::forward::hold_begin();
+    }
+
     /// The held chunk's end (its batch closed): its record; the executor records as a
     /// worker's again, the chunk's batches left closed for the commit.
     pub fn held_chunk_end(&mut self) -> HeldChunk {
@@ -20716,6 +20734,7 @@ impl Exec {
         self.held_run_writes = None;
         self.held_run_keys = None;
         self.held_run_metas = None;
+        self.gated_chunk = false;
         self.held_claimed.clear();
         self.held_promises.clear();
         self.held_kinds.clear();

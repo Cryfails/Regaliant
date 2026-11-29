@@ -217,7 +217,26 @@ pub struct Run {
     cen_end: AtomicU64,
     /// When main's own part of the run ended (ns since `born`; 0: not noted; `DS_RUN_CENSUS`).
     main_end: AtomicU64,
+    /// `tune pipe_runs` (design-nextrun.md): 0 not gated; 1 a pipelined next run, handed out at
+    /// the stop "next run" while the run before it may still record (`Cp::par_plan` gating); 2
+    /// the census (handed out at the normal time, recorded and checked the same, the drops only
+    /// counted); 3 pipelined with every chunk dropped (the drop path's test). Its chunks record
+    /// held (`Exec::gated_chunk_begin`; `held_writes` and `held_keys`: the stretch's held work
+    /// before it, read or used: a stop) and are checked at their turn (`gate_drop`) against
+    /// `prior`; one dropped is posted `GATED_DROP` from its start and the rest of the run goes.
+    pub gated: u8,
+    /// What the run before it wrote and the images with a fast clear or reload pending once
+    /// that run settled (`Cp::past_settle`): set before any of its chunks' turns.
+    pub prior: std::sync::OnceLock<(Arc<super::ranges::Ranges>, Arc<std::collections::HashSet<super::images::ImageKey>>)>,
+    /// The run before it (its id) when planned at a stop "next run" with `tune pipe_runs` on
+    /// (0: not): the workers' gap from their last commit of that run to their first chunk here.
+    pub prev: u64,
 }
+
+/// A gated run's chunk dropped at its turn (`Run::gated`): posted stopped at its start, the
+/// main command processor records it and cancels the rest of its run (later parts may have left
+/// pages to its claims).
+pub const GATED_DROP: &str = "read the run before";
 
 /// Run ids (`Run::id`; 0: none).
 static RUN_IDS: AtomicU64 = AtomicU64::new(1);
@@ -263,7 +282,15 @@ impl Run {
             by_main: (0..m).map(|_| AtomicBool::new(false)).collect(),
             cen_end: AtomicU64::new(0),
             main_end: AtomicU64::new(0),
+            gated: 0,
+            prior: std::sync::OnceLock::new(),
+            prev: 0,
         }
+    }
+
+    /// A gated run's `prior` (`Cp::past_settle`, `Cp::par_plan`'s census): once, before any turn.
+    pub fn set_prior(&self, writes: Arc<super::ranges::Ranges>, keys: Arc<std::collections::HashSet<super::images::ImageKey>>) {
+        let _ = self.prior.set((writes, keys));
     }
 
     /// The run census's end of the run, at main's resume after its last chunk
@@ -503,6 +530,10 @@ pub struct Worker {
     has_job: AtomicBool,
     /// Its pool's wake word (`Pool::wake`): an idle worker sleeps on it.
     wake: Arc<AtomicU64>,
+    /// `tune pipe_runs`: the run of its last commit and when it ended (`pipe_now`): the gap to its
+    /// first chunk of the run after it (`Run::prev`).
+    last_run: AtomicU64,
+    last_end: AtomicU64,
 }
 
 /// Statistics: runs split, chunks handed to workers, chunks that stopped,
@@ -542,6 +573,81 @@ static TURNQ: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 pub static PAST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PAST_STOPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 static PAST_DROPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Pipelined next runs (`tune pipe_runs`, `Run::gated`): [0 stops "next run" seen with it on,
+/// 1 runs pipelined, 2 of them settled at their first collect, 3 ns main waited there for the run
+/// before, 4 of them with no wait, 5 settled at an earlier stop (the run lived on unheld), 6 gated
+/// chunks committed, 7 dropped reading what the run before wrote, 8 dropped on images, 9 dropped
+/// by mode 3, 10 gated runs cancelled, 11 census runs, 12 census chunks checked, 13 of them would
+/// drop on reads, 14 on images, 15 census chunks dropped on notes pending at their turn].
+pub static PIPE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Stops "next run" not pipelined, by why (`Cp::pipe_not`).
+static PIPE_NOT: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+/// The graphics workers' gap from their last commit of a run to their first chunk of the run
+/// planned at its stop "next run": [pipelined ns, count, not pipelined ns, count].
+static PIPE_GAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Graphics chunks' recording while `tune pipe_runs` is on: [gated ns, their commands, others'
+/// ns, their commands] (the census's tracking cost).
+static PIPE_REC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A stop "next run" not pipelined (`why`).
+pub fn note_pipe_not(why: &'static str) {
+    let mut g = PIPE_NOT.lock();
+    match g.iter_mut().find(|e| e.0 == why) {
+        Some(e) => e.1 += 1,
+        None => g.push((why, 1)),
+    }
+}
+
+/// The runs' status line's part for pipelined next runs ("" while `tune pipe_runs` saw no stop).
+pub fn pipe_part() -> String {
+    let p = |i: usize| PIPE[i].load(Ordering::Relaxed);
+    if p(0) == 0 {
+        return String::new();
+    }
+    let mut not = PIPE_NOT.lock().clone();
+    not.sort_by(|a, b| b.1.cmp(&a.1));
+    let not: Vec<String> = not.iter().map(|(w, n)| format!("{w} {n}")).collect();
+    let g = |i: usize| PIPE_GAP[i].load(Ordering::Relaxed);
+    let r = |i: usize| PIPE_REC[i].load(Ordering::Relaxed);
+    let per = |ns: u64, n: u64| if n == 0 { 0.0 } else { ns as f64 / 1e3 / n as f64 };
+    let (gap_on, gap_off) = (per(g(0), g(1)), per(g(2), g(3)));
+    let (rec_on, rec_off) = (per(r(0), r(1)), per(r(2), r(3)));
+    let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(IDLE_BASE.lock().1).max(1) as f64;
+    // (An estimate: the gap pipelining took off each pipelined run, against the gap at the stops
+    // not pipelined in the same window.)
+    let saved = if g(1) > 0 && g(3) > 0 { (gap_off - gap_on) * p(1) as f64 / flips } else { 0.0 };
+    format!(
+        "; pipelined next runs (`tune pipe_runs` {}): {} stops \"next run\", {} pipelined (not: {}), settled at their first collect {} ({:.0} us waited there for the run before, {} with no wait), at an earlier stop {}; gated chunks committed {}, dropped {} reading the run before's writes, {} on images, {} by mode 3; gated runs cancelled {}; census: {} runs, {} chunks checked, would drop {} on reads and {} on images ({:.1}%), {} dropped on notes pending at their turn; recording {:.2} us a command gated against {:.2} ({:+.1}%); workers' gap at the stop {:.1} us pipelined ({}) against {:.1} us ({}), est. {:.0} us a flip saved",
+        super::tune::pipe_runs(),
+        p(0),
+        p(1),
+        not.join(", "),
+        p(2),
+        per(p(3), p(2)),
+        p(4),
+        p(5),
+        p(6),
+        p(7),
+        p(8),
+        p(9),
+        p(10),
+        p(11),
+        p(12),
+        p(13),
+        p(14),
+        (p(13) + p(14)) as f64 * 100.0 / p(12).max(1) as f64,
+        p(15),
+        rec_on,
+        rec_off,
+        if rec_off > 0.0 { (rec_on / rec_off - 1.0) * 100.0 } else { 0.0 },
+        gap_on,
+        g(1),
+        gap_off,
+        g(3),
+        saved
+    )
+}
 
 /// A stretch recorded past a run ended at a stop (`why`); `dropped`: why
 /// it was dropped.
@@ -643,7 +749,7 @@ impl Pool {
                 crate::warn!("gpu[{wname}]: no executor for a parallel worker ({e})");
                 return None;
             }
-            let w = Arc::new(Worker { idx: n, cp: Mutex::new(cp), job: Mutex::new(Default::default()), has_job: AtomicBool::new(false), wake: self.wake.clone() });
+            let w = Arc::new(Worker { idx: n, cp: Mutex::new(cp), job: Mutex::new(Default::default()), has_job: AtomicBool::new(false), wake: self.wake.clone(), last_run: AtomicU64::new(0), last_end: AtomicU64::new(0) });
             let w2 = w.clone();
             let tname = wname.clone();
             let qname = name.to_string();
@@ -748,6 +854,8 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         PHASE_NS[k].fetch_add((now - *t).as_nanos() as u64, Ordering::Relaxed);
         *t = now;
     };
+    // (`tune pipe_runs`: the graphics workers' recording cost and gaps, counted while it is on.)
+    let pipe = k == 0 && (run.gated != 0 || super::tune::pipe_runs() != 0);
     loop {
         if run.cancelled.load(Ordering::SeqCst) {
             return;
@@ -764,6 +872,13 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         if std::mem::take(&mut first) {
             PHASE_NS[0].fetch_add((t - run.born).as_nanos() as u64, Ordering::Relaxed);
             STARTS.fetch_add(1, Ordering::Relaxed);
+            if pipe && run.prev != 0 && w.last_run.load(Ordering::Relaxed) == run.prev {
+                // (From its last commit of the run before to its first chunk here.)
+                let gap = pipe_now().saturating_sub(w.last_end.load(Ordering::Relaxed));
+                let at = if run.gated & 1 == 1 { 0 } else { 2 };
+                PIPE_GAP[at].fetch_add(gap, Ordering::Relaxed);
+                PIPE_GAP[at + 1].fetch_add(1, Ordering::Relaxed);
+            }
         }
         let mut cp = w.cp.lock();
         cp.set_chunk_state(&state);
@@ -775,6 +890,8 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         cp.chunk_start();
         if run.held {
             cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone());
+        } else if run.gated != 0 {
+            cp.gated_chunk_begin(run.held_writes.clone(), run.held_keys.clone());
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);
@@ -784,6 +901,12 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         let rec_ns = if rc { t.elapsed().as_nanos() as u64 } else { 0 };
+        if pipe {
+            // (Recording cost per command, gated against not: the census's tracking cost.)
+            let at = if run.gated != 0 { 0 } else { 2 };
+            PIPE_REC[at].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PIPE_REC[at + 1].fetch_add(cp.chunk_costs.as_ref().map_or(0, |c| c.len()) as u64, Ordering::Relaxed);
+        }
         lap(2, &mut t);
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);
@@ -796,6 +919,9 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             }
             continue;
         }
+        // (A gated run's chunk: its record for the check at its turn; its forwarded view stays
+        // held on this thread until then, `Exec::gated_chunk_begin`.)
+        let gated = (run.gated != 0).then(|| cp.held_chunk_end());
         lap(3, &mut t);
         if rc {
             run.cen_end.fetch_max(run.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -856,18 +982,76 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             }
         }
         let tc = rc.then(std::time::Instant::now);
-        commit(run, i, cp, stopped, failed, state, pre);
+        commit(run, i, cp, stopped, failed, state, pre, from, gated);
         if let Some(tc) = tc {
             super::runcensus::chunk_end(run.id, tc.elapsed().as_nanos() as u64, rec_ns);
         }
+        if pipe && run.turn.load(Ordering::Acquire) > i {
+            w.last_run.store(run.id, Ordering::Relaxed);
+            w.last_end.store(pipe_now(), Ordering::Relaxed);
+        }
     }
+}
+
+/// Nanoseconds since the first call (`tune pipe_runs`' worker gaps).
+fn pipe_now() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Whether a gated run's chunk is dropped at its turn (`Run::gated`), and the counts: its CPU
+/// reads meet what the run before it wrote (`Run::prior`: unknown while it recorded), or an image
+/// it used had a fast clear or reload pending when that run settled (resolved since, it would be
+/// hidden now) or has one now (noted by the work before it since it recorded: that run's, the
+/// stretch's, this run's earlier chunks'); with mode 3 every chunk. The census (mode 2) counts
+/// what it would drop and drops only on notes pending now.
+fn gate_drop(run: &Run, h: &super::exec::HeldChunk) -> bool {
+    let pending_now = !h.keys.is_empty() && super::images::any_pending() && {
+        let keys: Vec<super::images::ImageKey> = h.keys.iter().copied().collect();
+        super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
+    };
+    let (reads, images) = match run.prior.get() {
+        Some((w, k)) => (h.reads.iter().any(|&(a, n)| w.overlaps(a, n)), pending_now || h.keys.iter().any(|x| k.contains(x))),
+        None => {
+            // (A turn comes only after the run before settled: never here.)
+            debug_assert!(false, "a gated chunk's turn before its run's prior");
+            (true, true)
+        }
+    };
+    if run.gated == 2 {
+        PIPE[12].fetch_add(1, Ordering::Relaxed);
+        if reads {
+            PIPE[13].fetch_add(1, Ordering::Relaxed);
+        } else if images {
+            PIPE[14].fetch_add(1, Ordering::Relaxed);
+        }
+        if pending_now {
+            PIPE[15].fetch_add(1, Ordering::Relaxed);
+        }
+        return pending_now;
+    }
+    if reads {
+        PIPE[7].fetch_add(1, Ordering::Relaxed);
+    } else if images {
+        PIPE[8].fetch_add(1, Ordering::Relaxed);
+    } else if run.gated == 3 {
+        PIPE[9].fetch_add(1, Ordering::Relaxed);
+    } else {
+        PIPE[6].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 /// Chunk `i` of `run` at its turn, recorded in `cp` (or the run cancelled
 /// before its turn: discarded, not posted): submitted and posted, or
 /// discarded and posted for the main command processor to record again;
-/// one that ran to its end gives the next chunk its turn.
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>) {
+/// one that ran to its end gives the next chunk its turn. A gated run's chunk (`gated`: its
+/// record, `Run::gated`) is checked first (`gate_drop`): dropped, it is discarded and posted
+/// stopped at its start `from` (`GATED_DROP`); else its image notes go to the image cache and its
+/// forwarded copies become everyone's, in turn order, before its batches are submitted.
+#[allow(clippy::too_many_arguments)]
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     if run.turn_mode == 2 && granted && !failed && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -879,22 +1063,37 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
         cp.worker_discard();
+        if gated.is_some() {
+            super::forward::hold_drop();
+        }
     }
     if !granted {
         return;
     }
+    let dropped = !failed && gated.as_ref().is_some_and(|h| gate_drop(run, h));
     let done = if failed {
         Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+    } else if dropped {
+        cp.worker_discard();
+        super::forward::hold_drop();
+        Done { stopped: Some(from), state: *state, last: None, why: GATED_DROP, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else if let Some(p) = pre {
+        if let Some(h) = gated.as_ref() {
+            gated_commit(h);
+        }
         let last = submit_timed(&mut cp);
         Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
+        if let Some(h) = gated.as_ref() {
+            gated_commit(h);
+        }
         let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
         let last = submit_timed(&mut cp);
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
         Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
     };
+    let stopped = done.stopped;
     drop(cp);
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
@@ -903,6 +1102,16 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         run.notify();
     }
     lap4(&mut t);
+}
+
+/// A gated run's chunk kept at its turn: its image notes go to the image cache (in turn order,
+/// as a held run's at its commit) and its forwarded copies become everyone's, before its batches
+/// are submitted (`forward::submitted` dates them).
+fn gated_commit(h: &super::exec::HeldChunk) {
+    if !h.clears.is_empty() || !h.over.is_empty() {
+        super::images::with(|im| im.apply_held(&h.clears, &h.over));
+    }
+    super::forward::hold_commit();
 }
 
 /// `Cp::worker_submit`, its time counted by the run census.
@@ -960,7 +1169,9 @@ fn lap4(t: &mut std::time::Instant) {
 
 impl Worker {
     /// Runs `f` on its command processor (waiting while it records a chunk): the commit or
-    /// drop of a held run's batches its executor keeps (`Cp::held_commit`).
+    /// drop of a held run's batches its executor keeps (`Cp::held_commit`). Never while a gated
+    /// run (`Run::gated`) has no turn yet: its chunks wait for their turns holding this lock, and
+    /// the turn comes from the caller (`Cp::gated_waiting`, asserted at the callers).
     pub fn with_cp<R>(&self, f: impl FnOnce(&mut Cp) -> R) -> R {
         f(&mut self.cp.lock())
     }
@@ -989,6 +1200,10 @@ pub fn reset_stats() {
     }
     PAST_STOPS.lock().clear();
     PAST_DROPS.lock().clear();
+    for c in PIPE.iter().chain(PIPE_GAP.iter()).chain(PIPE_REC.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
+    PIPE_NOT.lock().clear();
     for c in &TURNQ {
         c.store(0, Ordering::Relaxed);
     }

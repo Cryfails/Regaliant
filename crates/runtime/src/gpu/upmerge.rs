@@ -426,3 +426,178 @@ pub fn record_exposure(cb: vk::CommandBuffer, exposure: vk::DescriptorBufferInfo
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The particle / transparency mask for the upscalers: the title's TAA mask (its resource 8:
+// RGBA8, B = particle coverage, R = sparks; written only by the particle draws, which leave depth
+// and motion vectors to what is behind) turned each frame by `rdna::kernels::upscale_mask` into an
+// R8 image at the render size, which the upscalers take as their hint (DLSS: bias current colour;
+// FSR: reactive; XeSS: responsive mask). One 8x8-group dispatch a frame; one R8 image (8.3 MB at
+// 4K), remade when the render size changes (the old one put aside as the output image's).
+
+const MASK_FORMAT: vk::Format = vk::Format::R8_UNORM;
+const MASK_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::STORAGE.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+
+struct MaskRetired {
+    img: Img,
+    frame: u64,
+    seq: Option<u64>,
+}
+
+struct Mask {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    img: Option<Img>,
+    retired: Vec<MaskRetired>,
+}
+
+unsafe impl Send for Mask {}
+
+/// (A failed creation is kept: not tried again each frame.)
+static MASK: Mutex<Option<Result<Mask, String>>> = Mutex::new(None);
+
+unsafe fn new_mask() -> Result<Mask, String> {
+    let c = ctx();
+    let d = &c.device;
+    unsafe {
+        let bindings = [0, 1].map(|b| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(if b == 0 { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE })
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        });
+        let dsl = d
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
+            .map_err(|e| format!("mask set layout: {e}"))?;
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: rdna::kernels::UPSCALE_MASK_PC_BYTES }];
+        let dsls = [dsl];
+        let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("mask layout: {e}"))?;
+        let code = rdna::kernels::upscale_mask();
+        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("mask module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("mask pipeline: {e}"))?[0];
+        d.destroy_shader_module(module, None);
+        Ok(Mask { layout, pipeline, img: None, retired: Vec::new() })
+    }
+}
+
+unsafe fn mask_image(w: u32, h: u32) -> Result<Img, String> {
+    let c = ctx();
+    unsafe {
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(MASK_FORMAT)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(MASK_USAGE);
+        let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(m) => m,
+            Err(e) => {
+                c.device.destroy_image(image, None);
+                return Err(e);
+            }
+        };
+        c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let view = c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(MASK_FORMAT).subresource_range(range), None).map_err(|e| e.to_string())?;
+        Ok(Img { image, memory, view, w, h })
+    }
+}
+
+/// The mask image at `w`x`h` (made, or taken back from the ones put aside; GENERAL layout once
+/// `record_mask` ran). An image of another size is put aside, freed once the GPU work that may
+/// use it completed (as the output image's: see `Retired`).
+pub fn mask_tex(w: u32, h: u32) -> Result<super::upscale::Tex, String> {
+    let mut g = MASK.lock();
+    let m = g.get_or_insert_with(|| unsafe { new_mask() }).as_mut().map_err(|e| e.clone())?;
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let done = super::exec::completed_seq();
+    let mut keep = Vec::with_capacity(m.retired.len());
+    for mut r in m.retired.drain(..) {
+        if r.seq.is_none() && frame >= r.frame + RETIRE_FLIPS {
+            r.seq = Some(super::exec::next_seq());
+        }
+        if r.seq.is_some_and(|s| done >= s) && (r.img.w, r.img.h) != (w, h) {
+            unsafe { destroy_mask(r.img) };
+        } else {
+            keep.push(r);
+        }
+    }
+    m.retired = keep;
+    if m.img.as_ref().is_none_or(|t| (t.w, t.h) != (w, h)) {
+        let img = match m.retired.iter().position(|r| (r.img.w, r.img.h) == (w, h)) {
+            Some(i) => m.retired.swap_remove(i).img,
+            None => {
+                let img = unsafe { mask_image(w, h) }?;
+                crate::info!("upscaler: mask image {w}x{h} made");
+                img
+            }
+        };
+        if let Some(old) = m.img.replace(img) {
+            m.retired.push(MaskRetired { img: old, frame, seq: None });
+        }
+    }
+    let t = m.img.as_ref().unwrap();
+    Ok(super::upscale::Tex {
+        image: t.image,
+        view: t.view,
+        range: vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+        format: MASK_FORMAT,
+        size: (w, h),
+        usage: MASK_USAGE,
+        layout: vk::ImageLayout::GENERAL,
+    })
+}
+
+/// Frees a mask image (its GPU work completed).
+unsafe fn destroy_mask(img: Img) {
+    let c = ctx();
+    unsafe {
+        c.device.destroy_image_view(img.view, None);
+        c.device.destroy_image(img.image, None);
+        c.device.free_memory(img.memory, None);
+    }
+}
+
+/// Records into `cb` the mask kernel: the title's mask (`src_view`, sampled, `w`x`h`) into `dst`
+/// (the image `mask_tex` gave: by the time a deferred recording replays this, another size may be
+/// the current one) as `min(cap, max(B, R) * gain)`, with barriers before and after (as
+/// `record_exposure`; the old layout is UNDEFINED: every texel is written each frame).
+pub fn record_mask(cb: vk::CommandBuffer, src_view: vk::ImageView, dst: &super::upscale::Tex, w: u32, h: u32, gain: f32, cap: f32) {
+    let c = ctx();
+    let g = MASK.lock();
+    let Some(Ok(m)) = g.as_ref() else { return };
+    let b = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(dst.image)
+        .subresource_range(dst.range);
+    let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[b]);
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, m.pipeline);
+        let infos = [
+            [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: src_view, image_layout: vk::ImageLayout::GENERAL }],
+            [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: dst.view, image_layout: vk::ImageLayout::GENERAL }],
+        ];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&infos[0]),
+            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
+        ];
+        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &writes);
+        let pc = [w, h, gain.to_bits(), cap.to_bits()];
+        c.device.cmd_push_constants(cb, m.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
+        let local = rdna::kernels::RGB_MERGE_LOCAL;
+        c.device.cmd_dispatch(cb, w.div_ceil(local), h.div_ceil(local), 1);
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+    }
+}

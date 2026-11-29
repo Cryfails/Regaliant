@@ -1884,6 +1884,11 @@ mod tests {
         assert_eq!(w[0], 0x0723_0203);
     }
     #[test]
+    fn upscale_mask_kernel_assembles() {
+        let w = super::upscale_mask();
+        assert_eq!(w[0], 0x0723_0203);
+    }
+    #[test]
     fn merge_many_kernel_assembles() {
         let w = super::shadow_merge_many();
         assert_eq!(w[0], 0x0723_0203);
@@ -2500,6 +2505,104 @@ fn build_exposure_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
+}
+
+/// Push-constant bytes of `upscale_mask` (w, h: u32; gain, cap: f32).
+pub const UPSCALE_MASK_PC_BYTES: u32 = 16;
+
+/// The upscalers' particle / transparency hint (`gpu::upmerge::record_mask`): from the title's
+/// TAA mask (binding 0, a sampled RGBA8 image read with OpImageFetch: R = sparks, B = particle
+/// coverage) an R8 image (binding 1, a storage image of unknown format, write only) of
+/// `min(cap, max(B, R) * gain)`. Push constants {w, h, gain, cap}; 8x8 groups; inside the image only.
+pub fn upscale_mask() -> Vec<u32> {
+    build_upscale_mask().expect("upscale mask kernel")
+}
+
+fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, GlslStd450Op as G, ImageFormat, ImageOperands};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v3u = b.type_vector(u32t, 3);
+    let v2i = b.type_vector(i32t, 2);
+    let v4f = b.type_vector(f32t, 4);
+    let simg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let p_simg = b.type_pointer(None, StorageClass::UniformConstant, simg);
+    let dimg_t = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_dimg = b.type_pointer(None, StorageClass::UniformConstant, dimg_t);
+    let pc = b.type_struct([u32t, u32t, f32t, f32t]);
+    b.decorate(pc, Decoration::Block, []);
+    for (m, off) in [(0, 0), (1, 4), (2, 8), (3, 12)] {
+        b.member_decorate(pc, m, Decoration::Offset, [lit(off)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_pcf = b.type_pointer(None, StorageClass::PushConstant, f32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let src = global(&mut b, p_simg, StorageClass::UniformConstant);
+    b.decorate(src, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(src, Decoration::Binding, [lit(0)]);
+    let dst = global(&mut b, p_dimg, StorageClass::UniformConstant);
+    b.decorate(dst, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(dst, Decoration::Binding, [lit(1)]);
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let (u0, u1, u2, u3) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2), b.constant_bit32(u32t, 3));
+    let f0 = b.constant_bit32(f32t, 0f32.to_bits());
+    let i0 = b.constant_bit32(i32t, 0);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let g = b.load(v3u, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let p_w = b.access_chain(p_pcu, None, pcv, [u0])?;
+    let w = b.load(u32t, None, p_w, None, [])?;
+    let p_h = b.access_chain(p_pcu, None, pcv, [u1])?;
+    let h = b.load(u32t, None, p_h, None, [])?;
+    let p_g = b.access_chain(p_pcf, None, pcv, [u2])?;
+    let gain = b.load(f32t, None, p_g, None, [])?;
+    let p_c = b.access_chain(p_pcf, None, pcv, [u3])?;
+    let cap = b.load(f32t, None, p_c, None, [])?;
+    let in_x = b.u_less_than(bool_, None, gx, w)?;
+    let in_y = b.u_less_than(bool_, None, gy, h)?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let x = b.bitcast(i32t, None, gx)?;
+    let y = b.bitcast(i32t, None, gy)?;
+    let at = b.composite_construct(v2i, None, [x, y])?;
+    let si = b.load(simg, None, src, None, [])?;
+    // (Lod 0 named, as the translator's fetches do: some compilers want it.)
+    let t = b.image_fetch(v4f, None, si, at, Some(ImageOperands::LOD), [Operand::IdRef(i0)])?;
+    let r = b.composite_extract(f32t, None, t, [0])?;
+    let bl = b.composite_extract(f32t, None, t, [2])?;
+    let m = b.ext_inst(f32t, None, glsl, G::FMax as u32, [Operand::IdRef(bl), Operand::IdRef(r)])?;
+    let m = b.f_mul(f32t, None, m, gain)?;
+    let m = b.ext_inst(f32t, None, glsl, G::FMin as u32, [Operand::IdRef(m), Operand::IdRef(cap)])?;
+    let out = b.composite_construct(v4f, None, [m, f0, f0, f0])?;
+    let di = b.load(dimg_t, None, dst, None, [])?;
+    b.image_write(di, at, out, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
     Ok(b.module().assemble())
 }
 

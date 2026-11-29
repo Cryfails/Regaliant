@@ -648,6 +648,17 @@ sysv! {
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
         let _c = crate::hle::waitcensus::scope(|| "flip pending poll".into(), 0);
+        // (The native line's alone mode, diagnosis: the queue a polling title sees, every 5000th.)
+        if crate::native_rt::exec::alone() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 5000 == 0 {
+                let _ = port(h, |p| {
+                    let q: Vec<String> = p.pending.iter().map(|f| format!("buffer {} ready {} tag {}", f.index, f.ready, f.tag)).collect();
+                    crate::info!("videoout: alone mode: the title polls IsFlipPending: {} pending ({}); {} flips shown", p.pending.len(), q.join("; "), p.count);
+                    0
+                });
+            }
+        }
         port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
     }
     fn sceVideoOutWaitVblank(h: i32) -> i32 {

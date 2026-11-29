@@ -1249,7 +1249,13 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Write(addr, data) => crate::gpu::cp::native_guest_write(addr, &data),
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
                             GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
-                            GuestDone::Commit(t) => crate::hle::libs::videoout::commit_flip(t),
+                            GuestDone::Commit(t) => {
+                                static COMMIT_LOG: AtomicU64 = AtomicU64::new(0);
+                                if COMMIT_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
+                                    crate::info!("native exec: alone mode: flip ticket {t} committed (the GPU passed {v})");
+                                }
+                                crate::hle::libs::videoout::commit_flip(t)
+                            }
                             // (Main's stand-in for the hardware counters: every bank reported as
                             // sampled, so the title streams its textures' finer mips.)
                             GuestDone::Lod(buf, reset) => {
@@ -5410,8 +5416,12 @@ impl Run {
         // (Alone mode: guest memory is the truth: the title's writes, the executor's effects once
         // its GPU passed them, the labels its shaders wrote read back from its mirror; and the
         // executor's own labels written since last read.)
+        // (And the label's value when the title submitted the wait: set then, the GPU would have
+        // passed it, as main's command processor passes a write it missed. Left out, a flag the
+        // title sets before submitting and clears soon after held the compute queues until it
+        // set it again a frame later, ~6.25 s, the game's timeout, run -120308.)
         if alone() {
-            return (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)) || guest_value(addr, wide).is_some_and(ok);
+            return walk.is_some_and(ok) || (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)) || guest_value(addr, wide).is_some_and(ok);
         }
         // (Every frame drawn: a label the executor's own work wrote since the sync holds its own
         // state, and the wait passes as the console's CP passes it, on that value alone. Held
@@ -6120,6 +6130,10 @@ impl Run {
                     std::thread::sleep(Duration::from_micros(500));
                     r = videoout::reserve_flip(handle, index, arg, tag);
                 }
+            }
+            static FLIP_LOG: AtomicU64 = AtomicU64::new(0);
+            if FLIP_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
+                crate::info!("native exec: alone mode: flip of buffer {index} reserved at the executor's flip {} ({:?})", self.flips, r);
             }
             match r {
                 Ok(t) => acts.push(GuestDone::Commit(t)),

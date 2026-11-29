@@ -5433,6 +5433,9 @@ impl Run {
                     // memory pressure at the load's ~1-3 flips a second every texture looked unused
                     // between two frames: ~20 GiB given back and filled again, run -173719.)
                     self.img.now = self.flips;
+                    // (The title's flip this one is, the numbering the comparison and the traces'
+                    // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
+                    self.img.title_flip = tag;
                     // (Textures unused for 300 flips given back every 120: every frame drawn the
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)

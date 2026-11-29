@@ -143,6 +143,8 @@ pub struct Reg {
     /// last made ready at (`ensure_view`), and each image's views with the index each serves
     /// (`evict_unused`).
     pub now: u64,
+    /// The title's flip of the executor's last flip (`exec`'s flip op).
+    pub title_flip: u64,
     idx_flip: [Vec<u64>; 2],
     /// Images whose refill failed, tried again at the next flip (`refresh_inner`).
     refill_retry: HashSet<ImageKey>,
@@ -194,6 +196,9 @@ fn trace_from() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
+
+/// Lines `DS_NATIVE_EXEC_IMAGE_USERS` has written (at most 400, from `DS_NATIVE_EXEC_TRACE_FROM`).
+static USERS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether main's cache holds an image of exactly `key` (its memory may be given back since).
 fn main_holds(key: &ImageKey) -> bool {
@@ -1161,14 +1166,15 @@ impl Reg {
     pub fn prepare(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) -> Result<(), String> {
         // (`DS_NATIVE_EXEC_IMAGE_USERS=<base>+<base>`: every program that samples or stores
         // those images, a line each time, in the executor's order.)
-        if !image_users().is_empty() {
+        if !image_users().is_empty() && self.title_flip >= trace_from() && USERS_LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 400 {
             for h in &layout.handles {
                 let idx = rec.get(h.at as usize).copied().unwrap_or(0);
                 let storage = matches!(h.kind, HandleKind::Storage { .. } | HandleKind::StorageMips { .. });
                 let raw = if storage { self.storage.get(&idx) } else { self.sampled.get(&idx) }.map(|(r, _)| *r);
                 if let Some(k) = raw.and_then(|r| Images::key_of(&Tsharp::decode(&r))) {
                     if image_users().contains(&k.base) {
-                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} {} by {writer:016x}", k.base, k.width, k.height, k.layers, k.format, if storage { "stored" } else { "sampled" });
+                        USERS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} {} by {writer:016x} at flip {} (view {idx}{})", k.base, k.width, k.height, k.layers, k.format, if storage { "stored" } else { "sampled" }, self.title_flip, if self.dummy_at.contains(&(idx, storage)) { ", a dummy" } else { "" });
                     }
                 }
             }
@@ -1205,7 +1211,7 @@ impl Reg {
                 }
             }
         }
-        if traced(writer) && self.now >= trace_from() {
+        if traced(writer) && self.title_flip >= trace_from() {
             let mut v: Vec<String> = Vec::new();
             for h in &layout.handles {
                 let at = h.at as usize;

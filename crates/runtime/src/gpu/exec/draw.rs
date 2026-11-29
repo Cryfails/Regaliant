@@ -1922,7 +1922,14 @@ impl Exec {
             self.scale_ui_layer(cp);
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
-        set_snap_verts(if args.index.is_none() && args.instances == 1 { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
+        set_snap_verts(if args.index.is_none() && args.instances == 1 {
+            Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64))
+        } else if args.instances == 1 && crate::gpu::tune::spike_snap() != 0 {
+            // (`tune spike_snap`: an indexed draw's vertices up to its largest index, read now.)
+            args.index.and_then(|(addr, size)| max_index(addr, size, args.count)).map(|m| (args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, m + 1))
+        } else {
+            None
+        });
         let r = self.draw_inner(cp, &args);
         set_snap_verts(None);
         self.ui_sub = None;
@@ -4751,6 +4758,41 @@ fn note_draw_diff(last: &mut [u64; 5], sig: [u64; 5], consecutive: bool) -> usiz
     }
     *last = sig;
     k
+}
+
+/// `tune spike_snap`: the largest of an indexed draw's `count` indices of `size` bytes at `addr`
+/// as guest memory holds them now (primitive restart values left out); None over 65536 indices
+/// or when not readable.
+fn max_index(addr: u64, size: u32, count: u32) -> Option<u64> {
+    if count == 0 || count > 65536 || !(size == 2 || size == 4) {
+        return None;
+    }
+    let bytes = count as u64 * size as u64;
+    if !super::super::cp::guest_readable(addr, bytes) {
+        return None;
+    }
+    let mut m = 0u64;
+    let mut any = false;
+    unsafe {
+        for i in 0..count as u64 {
+            let v = if size == 2 {
+                let v = std::ptr::read_unaligned((addr + 2 * i) as *const u16);
+                if v == u16::MAX {
+                    continue;
+                }
+                v as u64
+            } else {
+                let v = std::ptr::read_unaligned((addr + 4 * i) as *const u32);
+                if v == u32::MAX {
+                    continue;
+                }
+                v as u64
+            };
+            any = true;
+            m = m.max(v);
+        }
+    }
+    any.then_some(m)
 }
 
 /// Diagnosis (`DS_IMM_CHECK=<hex vertex program address>`, 2026-11-19): that program's draws (a

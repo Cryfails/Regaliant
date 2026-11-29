@@ -335,6 +335,7 @@ fn prepare_rep(mode: u64, kind: usize, addr: u64, insts: &Arc<Local<Vec<rdna::In
     let verified = matches!(hit, stagerep::Hit::Verified(_));
     let held = match hit {
         stagerep::Hit::Verified(Some(p)) if mode == 2 => {
+            stagerep::note_hit(&p);
             return Some(Ok(p));
         }
         stagerep::Hit::Verified(p) => p,

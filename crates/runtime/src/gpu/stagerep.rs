@@ -197,14 +197,19 @@ pub fn probe(kind: usize, key: &Key, user: &[u32], copy: bool) -> Hit {
         if !copy {
             return Hit::Verified(None);
         }
-        // (Its textures counted as the lean lane counts them.)
-        for r in &e.p.found.resources {
-            if let super::shaders::Resolved::Image(t) = r {
-                super::lodstats::note(&t.raw);
-            }
-        }
         Hit::Verified(Some(e.p.clone()))
     })
+}
+
+/// A verified hit handed out in place of the lean preparation (mode 2): its textures counted
+/// as the lean lane counts them (`lodstats::note`, which the title's LOD statistics report).
+/// Mode 3's full preparation counts its own, so the copy it checks must not count again.
+pub fn note_hit(p: &Prepared) {
+    for r in &p.found.resources {
+        if let super::shaders::Resolved::Image(t) = r {
+            super::lodstats::note(&t.raw);
+        }
+    }
 }
 
 /// The lean preparation that followed a verified hit took `cycles` (census).

@@ -5611,7 +5611,9 @@ struct XStats {
     /// Exact write-backs: effects held to a gather point, and points forced by a blocked executor.
     held_acts: u64,
     forced_points: u64,
-    /// `native syncups`: drains, those at the limit, their time, uploads read again.
+    /// `native syncups`: drains, those at the limit, their time, uploads read again, and the copies
+    /// that needed none (no page of theirs written by GPU work since the last drain).
+    sync_skipped: u64,
     sync_drains: u64,
     sync_late: u64,
     t_sync: Duration,
@@ -5664,6 +5666,9 @@ struct Run {
     gather_due: bool,
     /// Exact write-backs: the effects held to the next gather point (`guest_point`).
     held: Vec<GuestDone>,
+    /// `native syncups`: the pages GPU work wrote since the last drain (`drain_guest`): an upload
+    /// or a wait's snapshot drains first only when its pages meet them.
+    gpu_dirty: Pages,
     /// Each queued op's arrival order (the walk's, across queues), parallel
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
@@ -6125,7 +6130,12 @@ impl Run {
                     SNAPS.lock().remove(&old);
                 }
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) {
-                    self.drain_guest();
+                    let spans = SNAPS.lock().get(&k).map(|s| s.spans.clone()).unwrap_or_default();
+                    if spans.iter().any(|&(p0, p1)| self.gpu_dirty.overlaps(p0, p1)) {
+                        self.drain_guest();
+                    } else {
+                        self.stats.sync_skipped += 1;
+                    }
                 }
                 let t0 = Instant::now();
                 let mut took = false;
@@ -6695,13 +6705,14 @@ impl Run {
         if GUEST_V_DONE.load(Ordering::Acquire) < want {
             self.stats.sync_late += 1;
         }
+        self.gpu_dirty = Pages::default();
         self.stats.sync_drains += 1;
         self.stats.t_sync += t.elapsed();
         static REP: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
         let mut r = REP.lock();
         if r.is_none_or(|r| r.elapsed() >= Duration::from_secs(10)) {
             *r = Some(Instant::now());
-            crate::info!("native exec: alone mode: uploads after the GPU's effects (`native syncups`) so far: {} drains, {:.0} ms in all, {} at the 2 s limit; {} uploads read again", self.stats.sync_drains, self.stats.t_sync.as_secs_f64() * 1e3, self.stats.sync_late, self.stats.sync_rereads);
+            crate::info!("native exec: alone mode: uploads after the GPU's effects (`native syncups`) so far: {} drains, {:.0} ms in all, {} at the 2 s limit; {} uploads read again; {} copies needed no drain", self.stats.sync_drains, self.stats.t_sync.as_secs_f64() * 1e3, self.stats.sync_late, self.stats.sync_rereads, self.stats.sync_skipped);
         }
     }
 
@@ -6737,7 +6748,11 @@ impl Run {
         let r = match o {
             Op::Upload(mut v) => {
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) {
-                    self.drain_guest();
+                    if v.iter().any(|(a, b)| self.gpu_dirty.overlaps(*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)) {
+                        self.drain_guest();
+                    } else {
+                        self.stats.sync_skipped += 1;
+                    }
                     for (a, b) in v.iter_mut() {
                         if readable(*a, b.len() as u64) {
                             unsafe { std::ptr::copy_nonoverlapping(*a as *const u8, b.as_mut_ptr(), b.len()) };
@@ -6778,12 +6793,18 @@ impl Run {
             }
             Op::Fill { addr, bytes, value } => {
                 self.ex.order();
+                if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
+                    self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
+                }
                 self.ex.fill(addr, bytes, value)
             }
             Op::Copy { src, dst, bytes } => {
                 self.ex.order();
                 if alone() && alone_wb_on() {
                     self.wb_pending.push((dst, bytes));
+                }
+                if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
+                    self.gpu_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                 }
                 self.ex.copy(src, dst, bytes)
             }
@@ -7555,6 +7576,11 @@ impl Run {
         if alone() && !d.wb.is_empty() {
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
+            if SYNC_UPS.load(Ordering::Relaxed) {
+                for &(a, n) in &d.wb {
+                    self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                }
+            }
         }
         let mut rec = d.rec;
         let t0 = Instant::now();
@@ -7789,6 +7815,11 @@ impl Run {
             let marked = self.gfx.get(&key).and_then(|x| x.as_ref()).is_some_and(|g| g.marked);
             let r = exact_split(&d.wb, marked);
             self.wb_pending.extend_from_slice(&r);
+            if SYNC_UPS.load(Ordering::Relaxed) {
+                for &(a, n) in &d.wb {
+                    self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                }
+            }
         }
         let t_key = Instant::now();
         let mut vrec = d.vs.2;
@@ -8534,7 +8565,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

@@ -568,7 +568,7 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::engine::tex_chunk_hook },
         kind: "engine map (read only)",
         why: "the port learns when a streamed texture chunk's data is complete (census)",
-        only_with: Some("DS_TEX_STREAM"),
+        only_with: Some("DS_TEX_STREAM|@tex_chunk_mark"),
     },
     // RAD's sound system: a voice's speaker-gain setter (eboot+0x1e4b340, `cmp edx,8; mov
     // ecx,8`: rdi the voice, rsi a speaker-by-channel gain matrix, edx the speaker count).
@@ -758,9 +758,14 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
     for (i, f) in FIXES.iter().enumerate() {
+        // "@name": met while that tune switch is not 0 (its default counts).
         let unmet = |n: &str| match n.strip_prefix('!') {
             Some(x) => std::env::var_os(x).is_some(),
-            None => std::env::var_os(n).is_none(),
+            None => match n.strip_prefix('@') {
+                Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() == 0,
+                Some(_) => true,
+                None => std::env::var_os(n).is_none(),
+            },
         };
         if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {
             continue;

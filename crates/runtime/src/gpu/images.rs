@@ -1283,19 +1283,29 @@ pub struct UseStamp(&'static Stamps);
 pub struct Stamps {
     used: std::sync::atomic::AtomicU64,
     drawn: std::sync::atomic::AtomicU64,
+    /// Nonzero once a batch for the compute family's queue bound the image (`upload_xq_wait`).
+    xq: std::sync::atomic::AtomicU64,
 }
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), xq: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
     #[inline]
     pub fn stamp(&self, frame: u64) {
+        // (`upload_xq_wait`: bound by a compute family queue's batch.)
+        if BINDING_C.with(|c| c.get()) && self.0.xq.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            self.0.xq.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.0.used.load(std::sync::atomic::Ordering::Relaxed) < frame {
             self.0.used.store(frame, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    fn xq(&self) -> bool {
+        self.0.xq.load(std::sync::atomic::Ordering::Relaxed) != 0
     }
 
     fn get(&self) -> u64 {
@@ -1904,6 +1914,24 @@ struct Batched {
     open: Option<(vk::CommandBuffer, vk::Fence, Vec<(vk::Buffer, vk::DeviceMemory)>, u64)>,
     inflight: std::collections::VecDeque<(vk::CommandBuffer, vk::Fence, Vec<(vk::Buffer, vk::DeviceMemory)>, u64)>,
     spare: Vec<(vk::CommandBuffer, vk::Fence)>,
+    /// The latest compute batch the open command buffer's uploads must wait for (0: none) and how
+    /// many of its uploads asked (`upload_xq_wait`).
+    need_c: u64,
+    need_n: u64,
+}
+
+/// Re-uploads of images a compute family queue's batch read that waited for that queue.
+static XQ_UP_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The `upload_xq_wait` line ("" before one waited).
+pub fn xq_wait_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (n, b) = (XQ_UP_WAITS[0].load(Relaxed), XQ_UP_WAITS[1].load(Relaxed));
+    if n == 0 {
+        return String::new();
+    }
+    format!("    re-uploads that waited for the compute queue (`upload_xq_wait`): {n} re-uploads in {b} upload batches
+")
 }
 
 static BATCHED: Mutex<Option<Batched>> = Mutex::new(None);
@@ -2014,7 +2042,17 @@ impl Batched {
         let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
         let c = ctx();
         unsafe { c.device.end_command_buffer(cmd).ok() };
-        match c.submit(cmd, &[], &[], fence) {
+        let (need_c, need_n) = (std::mem::take(&mut self.need_c), std::mem::take(&mut self.need_n));
+        // (`upload_xq_wait`: only for a compute batch already submitted and not complete.)
+        let res = match &c.compute {
+            Some(cq) if need_c > 0 && need_c > c.batch_value_c() => {
+                XQ_UP_WAITS[0].fetch_add(need_n, std::sync::atomic::Ordering::Relaxed);
+                XQ_UP_WAITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                c.submit_timeline_on(false, false, &[cmd], &[(cq.batches, need_c, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence)
+            }
+            _ => c.submit(cmd, &[], &[], fence),
+        };
+        match res {
             Ok(()) => {
                 self.inflight.push_back((cmd, fence, held, bytes));
                 BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2061,12 +2099,12 @@ impl Batched {
 
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory) is freed once that completes.
-fn record_batched(staging: (vk::Buffer, vk::DeviceMemory), bytes: u64, f: &dyn Fn(vk::CommandBuffer)) -> Result<(), String> {
+fn record_batched(staging: (vk::Buffer, vk::DeviceMemory), bytes: u64, need_c: u64, f: &dyn Fn(vk::CommandBuffer)) -> Result<(), String> {
     let c = ctx();
     let mut g = BATCHED.lock();
     if g.is_none() {
         let pool = unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| format!("batched uploads' pool: {e}"))?;
-        *g = Some(Batched { pool, open: None, inflight: Default::default(), spare: Vec::new() });
+        *g = Some(Batched { pool, open: None, inflight: Default::default(), spare: Vec::new(), need_c: 0, need_n: 0 });
     }
     let Some(b) = g.as_mut() else { return Err("no batched uploads".into()) };
     b.reap(BATCHED_MAX_BYTES.saturating_sub(bytes));
@@ -2084,6 +2122,11 @@ fn record_batched(staging: (vk::Buffer, vk::DeviceMemory), bytes: u64, f: &dyn F
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
     f(o.0);
+    if need_c > 0 {
+        b.need_c = b.need_c.max(need_c);
+        b.need_n += 1;
+    }
+    let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
     o.2.push(staging);
     o.3 += bytes;
     BATCHED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2390,6 +2433,11 @@ pub struct Images {
     scrub_keys: Vec<ImageKey>,
     scrub_gen: u64,
     scrub_at: usize,
+    /// Textures used in the last 2 flips (`tune scrub_hot`), rebuilt every
+    /// 4th scrub tick, and the tick count and position.
+    hot_keys: Vec<ImageKey>,
+    hot_tick: u32,
+    hot_at: usize,
     /// GPU-owned images reloaded from guest memory after buffer writes
     /// covered them: cleared (all zero) / uploaded.
     pub overwrite_clears: u64,
@@ -2416,6 +2464,9 @@ thread_local! {
     /// The shader whose bindings are being resolved on this thread
     /// (diagnostics: which pass first writes an uploaded image).
     pub static BINDING_SHADER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The bindings being resolved are for a batch on the compute family's queue
+    /// (`upload_xq_wait`; stays set until the next binding phase on the thread).
+    pub static BINDING_C: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with the image cache.
@@ -2431,6 +2482,8 @@ static SCRUB_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Write-watch scrubbing (`tex_scrub` 2): takes and the pages they covered.
 static SCRUB_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_TAKE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `scrub_hot`: the in-view set's size (last, max), takes of hot textures, and those that found CPU writes.
+static HOT_SET: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static SCRUB_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2448,9 +2501,10 @@ fn scrubber() {
             // texture's own region included: re-uploaded at its next use).
             // In pieces of at most 16 MiB (the copy cache's lock is held
             // during a take).
-            let work = with(|im| im.scrub_regions(64));
+            let (work, hot) = with(|im| im.scrub_regions(64));
             let mut pages = Vec::new();
-            for (b, n) in work {
+            for (wi, (b, n)) in work.into_iter().enumerate() {
+                let is_hot = wi < hot;
                 let mut a = b;
                 while a < b + n {
                     let len = (b + n - a).min(16 << 20);
@@ -2459,6 +2513,10 @@ fn scrubber() {
                     SCRUB_TAKE_PAGES.fetch_add(len / 4096, std::sync::atomic::Ordering::Relaxed);
                     let _ = super::precache::take_written_for(a, len, &mut pages, None, 3);
                     SCRUB_DIRTY.fetch_add((!pages.is_empty()) as u64, std::sync::atomic::Ordering::Relaxed);
+                    if is_hot {
+                        HOT_SET[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        HOT_SET[3].fetch_add((!pages.is_empty()) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Written pages only where the texture shares a page with
                     // other data (its first and last page).
                     let (first, last) = (b & !4095, (b + n - 1) & !4095);
@@ -2485,8 +2543,14 @@ fn scrubber() {
 pub fn scrub_status() -> String {
     let takes = SCRUB_TAKES.load(std::sync::atomic::Ordering::Relaxed);
     if takes > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let hot = if super::tune::scrub_hot() != 0 {
+            format!("; hot set (`scrub_hot`) {} now, {} at most, {} hot takes, {} found CPU writes", HOT_SET[0].load(Relaxed), HOT_SET[1].load(Relaxed), HOT_SET[2].load(Relaxed), HOT_SET[3].load(Relaxed))
+        } else {
+            String::new()
+        };
         return format!(
-            "    texture scrubbing by write-watch marks: {takes} takes over {} pages, {} found CPU writes ({} only on a first or last page)\n",
+            "    texture scrubbing by write-watch marks: {takes} takes over {} pages, {} found CPU writes ({} only on a first or last page){hot}\n",
             SCRUB_TAKE_PAGES.load(std::sync::atomic::Ordering::Relaxed),
             SCRUB_DIRTY.load(std::sync::atomic::Ordering::Relaxed),
             SCRUB_EDGE.load(std::sync::atomic::Ordering::Relaxed)
@@ -3324,18 +3388,80 @@ pub fn finish_refreshes() -> Result<(), String> {
 /// `DS_TEX_STREAM=1`): their guest ranges and when, the last STREAM_KEEP.
 static STREAMED: Mutex<std::collections::VecDeque<(u64, u64, std::time::Instant)>> = Mutex::new(std::collections::VecDeque::new());
 const STREAM_KEEP: usize = 8192;
-/// [chunks, bytes]; the uploads made where a binding needs them by how long
+/// [chunks, bytes, chunks marked (`tex_chunk_mark`), their bytes]; the uploads made where a binding needs them by how long
 /// before them a chunk over their range completed: [first uploads, re-uploads]
 /// x [< 1 ms, 1-5, 5-20, 20-100, 100-1000, 1 s or more, none], with their
 /// ns of upload time.
-static STREAM_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static STREAM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static STREAM_UPLOADS: [[[std::sync::atomic::AtomicU64; 2]; 7]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 7] }; 2];
+
+/// Title mip churn and MIN_LOD use, from the full (memo-missing) lookups of sampled textures:
+/// per base address the last base level seen and the flip of its last drop (a higher base level).
+/// Counters: [drops, raises, drop-then-raise within 600 flips, lookups with MIN_LOD > 0, distinct
+/// bases with MIN_LOD > 0].
+static CHURN_LAST: Mutex<Option<std::collections::HashMap<u64, (u32, u64)>>> = Mutex::new(None);
+static CHURN_MIN_LOD: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static CHURN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn lod_churn_note(t: &Tsharp, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if t.min_lod > 0 {
+        CHURN[3].fetch_add(1, Relaxed);
+        if CHURN_MIN_LOD.lock().get_or_insert_with(Default::default).insert(t.base) {
+            CHURN[4].fetch_add(1, Relaxed);
+        }
+    }
+    let mut g = CHURN_LAST.lock();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() > 200_000 {
+        m.clear();
+    }
+    match m.get_mut(&t.base) {
+        Some(e) if e.0 != t.base_level => {
+            if t.base_level > e.0 {
+                CHURN[0].fetch_add(1, Relaxed);
+                e.1 = frame.max(1);
+            } else {
+                CHURN[1].fetch_add(1, Relaxed);
+                if e.1 != 0 && frame.saturating_sub(e.1) <= 600 {
+                    CHURN[2].fetch_add(1, Relaxed);
+                }
+            }
+            e.0 = t.base_level;
+        }
+        Some(_) => {}
+        None => {
+            m.insert(t.base, (t.base_level, 0));
+        }
+    }
+}
+
+/// The title's mip churn line ("" before any lookup).
+pub fn lod_churn_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c: Vec<u64> = CHURN.iter().map(|a| a.load(Relaxed)).collect();
+    if c.iter().sum::<u64>() == 0 {
+        return String::new();
+    }
+    format!(
+        "    texture mip churn (full lookups): {} base level drops, {} raises, {} drop-then-raise within 600 flips; MIN_LOD > 0 on {} lookups of {} textures
+",
+        c[0], c[1], c[2], c[3], c[4]
+    )
+}
 
 /// A streamed texture chunk's guest range holds its final data now.
 pub fn stream_chunk_done(a: u64, n: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     STREAM_STATS[0].fetch_add(1, Relaxed);
     STREAM_STATS[1].fetch_add(n, Relaxed);
+    // `tex_chunk_mark`: the chunk's data is final: its textures' regions are dirty over exactly that range
+    // now, not when the scrubber's sweep reaches them (the title raises the chunk right after this).
+    if super::tune::tex_chunk_mark() != 0 {
+        STREAM_STATS[2].fetch_add(1, Relaxed);
+        STREAM_STATS[3].fetch_add(n, Relaxed);
+        super::track::cpu_range(a, n, None);
+    }
     let mut g = STREAMED.lock();
     if g.len() >= STREAM_KEEP {
         g.pop_front();
@@ -3382,9 +3508,11 @@ pub fn stream_status() -> String {
         }).collect::<Vec<_>>().join(", ")
     };
     format!(
-        "    texture streaming (`DS_TEX_STREAM`): {chunks} chunks completed ({} MiB); uploads where a binding needed them by how long before a chunk over their range completed: first uploads {}; re-uploads {}
+        "    texture streaming (title hook): {chunks} chunks completed ({} MiB), {} marked by `tex_chunk_mark` ({} MiB); uploads where a binding needed them by how long before a chunk over their range completed: first uploads {}; re-uploads {}
 ",
         STREAM_STATS[1].load(Relaxed) >> 20,
+        STREAM_STATS[2].load(Relaxed),
+        STREAM_STATS[3].load(Relaxed) >> 20,
         part(0),
         part(1)
     )
@@ -3538,7 +3666,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
             let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("image cmd")[0];
             let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("image fence");
             let qp = upload_stamps();
-            *g = Some(Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: vk::CommandPool::null(), copy_spare: Vec::new(), copy_timeline: vk::Semaphore::null(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default() });
+            *g = Some(Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: vk::CommandPool::null(), copy_spare: Vec::new(), copy_timeline: vk::Semaphore::null(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, hot_keys: Vec::new(), hot_tick: 0, hot_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default() });
         }
     }
     let im = g.as_mut().unwrap();
@@ -4665,7 +4793,7 @@ impl Images {
         // (`tune upload_batch`: into the command buffer the uploads share,
         // not waited for; its own staging freed once that completes.)
         if super::tune::upload_batch() {
-            match record_batched((st.buf, st.mem), st.cap, &record) {
+            match record_batched((st.buf, st.mem), st.cap, self.xq_need(&key, first), &record) {
                 Ok(()) => {
                     UPLOAD_SPLIT[2].fetch_add(t_copy.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     // Batched uploads of 50 ms or more: where their time went (diagnosis).
@@ -6537,7 +6665,7 @@ impl Images {
             }
             let (image, buf, base, first) = (job.image, st.buf, job.t.base, job.first);
             let record = |cmd: vk::CommandBuffer| record_upload(cmd, image, first, buf, &regions, base);
-            if let Err(e) = record_batched((st.buf, st.mem), st.cap, &record) {
+            if let Err(e) = record_batched((st.buf, st.mem), st.cap, self.xq_need(&job.key, job.first), &record) {
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, Relaxed) {
                     crate::warn!("images: upload not batched: {e}");
@@ -6571,9 +6699,22 @@ impl Images {
         Ok(())
     }
 
+    /// `upload_xq_wait`: the compute family's queue batch a re-upload of `key` must wait for (the
+    /// latest one submitted) when a batch there bound the image, else 0.
+    fn xq_need(&self, key: &ImageKey, first: bool) -> u64 {
+        if first || super::tune::upload_xq_wait() == 0 {
+            return 0;
+        }
+        match self.map.get(key) {
+            Some(i) if i.used.xq() => super::exec::xq_submitted(),
+            _ => 0,
+        }
+    }
+
     /// The guest ranges of the next `max` uploaded textures not marked
     /// written yet (write-watch scrubbing).
-    fn scrub_regions(&mut self, max: usize) -> Vec<(u64, u64)> {
+    fn scrub_regions(&mut self, max: usize) -> (Vec<(u64, u64)>, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
         let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if self.scrub_gen != g || self.scrub_keys.is_empty() {
             self.scrub_keys = self.map.iter().filter(|(_, i)| !i.gpu_written && i.source.is_some()).map(|(k, _)| *k).collect();
@@ -6581,7 +6722,32 @@ impl Images {
         }
         let n = self.scrub_keys.len();
         let mut out = Vec::new();
-        for _ in 0..max.min(n) {
+        // Textures used in the last 2 flips first (`scrub_hot` of the `max`).
+        let hot_max = (super::tune::scrub_hot() as usize).min(max);
+        if hot_max > 0 {
+            if self.hot_tick % 4 == 0 {
+                let now = super::FRAMES.load(Relaxed);
+                self.hot_keys = self.map.iter().filter(|(_, i)| !i.gpu_written && i.source.is_some() && i.used.get() + 2 >= now).map(|(k, _)| *k).collect();
+                let len = self.hot_keys.len() as u64;
+                HOT_SET[0].store(len, Relaxed);
+                HOT_SET[1].fetch_max(len, Relaxed);
+            }
+            self.hot_tick = self.hot_tick.wrapping_add(1);
+            let hn = self.hot_keys.len();
+            for _ in 0..hot_max.min(hn) {
+                self.hot_at = (self.hot_at + 1) % hn;
+                let Some(img) = self.map.get(&self.hot_keys[self.hot_at]) else { continue };
+                let (false, Some(region)) = (img.gpu_written, img.source) else { continue };
+                if super::track::is_dirty(region) {
+                    continue;
+                }
+                if let Some(r) = super::track::range(region) {
+                    out.push(r);
+                }
+            }
+        }
+        let hot = out.len();
+        for _ in 0..(max - hot_max).min(n) {
             self.scrub_at = (self.scrub_at + 1) % n;
             let Some(img) = self.map.get(&self.scrub_keys[self.scrub_at]) else { continue };
             let (false, Some(region)) = (img.gpu_written, img.source) else { continue };
@@ -6592,7 +6758,7 @@ impl Images {
                 out.push(r);
             }
         }
-        out
+        (out, hot)
     }
 
     /// The next `max` uploaded textures to sample: (tracking region, guest
@@ -7696,6 +7862,9 @@ impl Images {
             }
         }
         let r = self.view_full(t, storage, frame, None)?;
+        if !storage {
+            lod_churn_note(t, frame);
+        }
         // The region of the image found (an alias of another format, or a
         // GPU-written image, has none): known before the lookup, or the
         // entry is good for this call only.

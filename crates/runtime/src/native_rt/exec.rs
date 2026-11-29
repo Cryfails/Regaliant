@@ -1094,6 +1094,14 @@ fn depth_watch() -> (u64, u64) {
     })
 }
 
+fn nan_watch() -> &'static [u64] {
+    static V: OnceLock<Vec<u64>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+/// The flip at which the NaN watch saw the rise (0: none yet), for the walk's drift check.
+static NAN_ONSET: AtomicU64 = AtomicU64::new(0);
+static NAN_ONSET_SENT: AtomicBool = AtomicBool::new(false);
+
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -4156,6 +4164,13 @@ impl Front {
         } else if req > 0 {
             crate::info!("native exec: a sync asked for at flip {} not made (checks {}, a reply pending {})", self.flips, self.checks, self.pending.is_some());
         }
+        if NAN_ONSET.swap(0, Ordering::Relaxed) != 0 && continuous() && self.checks >= 2 && self.pending.is_none() && !self.compare_next {
+            self.compare_next = true;
+            self.exact = true;
+            self.stats.drift_checks += 1;
+            crate::info!("native exec: the NaN watch's drift check: the frame ending at flip {}", self.flips + 1);
+            return;
+        }
         let at = DRIFT_AT.load(Ordering::Relaxed);
         if at > 0 && self.flips >= at && !self.compare_next && !self.resync_now && self.pending.is_none() {
             DRIFT_AT.store(0, Ordering::Relaxed);
@@ -4409,6 +4424,8 @@ impl Front {
 
 #[derive(Default)]
 struct XStats {
+    /// The NaN watch's last 30 totals (`DS_NATIVE_EXEC_NAN_WATCH`).
+    nan_hist: VecDeque<u64>,
     /// Traced dispatches whose inputs were read before they ran.
     read_traces: u64,
     /// Indirect dispatches left out for a group count past 2^24 in the
@@ -5449,6 +5466,45 @@ impl Run {
                     // `DS_NATIVE_EXEC_DEPTH_WATCH_FROM` on, the executor's depth image at that base read
                     // back after each flip's work: the share of its texels at 0 and at 1 and their
                     // mean, a line a flip in depth-watch.csv.)
+                    // (`DS_NATIVE_EXEC_NAN_WATCH=<hex base>+...`, diagnosis: from the title's flip
+                    // `DS_NATIVE_EXEC_DEPTH_WATCH_FROM` on, the NaN halves of the executor's
+                    // RGBA16F images at those bases (all layers) after each flip's work, a line a flip
+                    // in nan-watch.csv; a rise of more than 2000 over the lowest of the last 30 flips
+                    // asks for a drift check, `NAN_ONSET`.)
+                    if !nan_watch().is_empty() && tag >= depth_watch().1 {
+                        let mut counts: Vec<u64> = Vec::new();
+                        for &b in nan_watch() {
+                            let key = self.img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied();
+                            let mut nan = u64::MAX;
+                            if let Some(k) = key {
+                                let depth = if k.ty3d { k.layers.max(1) as u64 } else { k.layers.max(1) as u64 };
+                                let len = k.width as u64 * k.height as u64 * depth * 8;
+                                if let Ok(b) = self.ex.read_level(&self.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
+                                    nan = b.chunks_exact(2).filter(|c| {
+                                        let h = u16::from_le_bytes([c[0], c[1]]);
+                                        h & 0x7C00 == 0x7C00 && h & 0x03FF != 0
+                                    }).count() as u64;
+                                }
+                            }
+                            counts.push(nan);
+                        }
+                        let total: u64 = counts.iter().filter(|&&c| c != u64::MAX).sum();
+                        self.stats.nan_hist.push_back(total);
+                        while self.stats.nan_hist.len() > 30 {
+                            self.stats.nan_hist.pop_front();
+                        }
+                        let low = self.stats.nan_hist.iter().copied().min().unwrap_or(total);
+                        if total > low + 2000 && !NAN_ONSET_SENT.swap(true, Ordering::Relaxed) {
+                            NAN_ONSET.store(tag, Ordering::Relaxed);
+                            crate::info!("native exec: NaN watch: {total} NaN halves at flip {tag}, {} over the lowest of the last 30 flips: a drift check asked for", total - low);
+                        }
+                        if let Some(dir) = crate::run_dir() {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("nan-watch.csv")) {
+                                let _ = writeln!(f, "{tag},{}", counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","));
+                            }
+                        }
+                    }
                     let (wb, wf) = depth_watch();
                     if wb != 0 && tag >= wf {
                         let key = self.img.images.keys().find(|k| k.base == wb && crate::gpu::images::is_depth(k.format)).copied();

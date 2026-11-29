@@ -270,13 +270,13 @@ pub mod tune {
     Tunable { name: "draw_trace", env: "DS_DRAW_TRACE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_231", env: "DS_RESERVED_231", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rec_up", env: "DS_REC_UP", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "stage_rep", env: "DS_STAGE_REP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "stage_rep", env: "DS_STAGE_REP", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "reserved_234", env: "DS_RESERVED_234", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "slot_rep", env: "DS_SLOT_REP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "slot_rep", env: "DS_SLOT_REP", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "draw_snap", env: "DS_DRAW_SNAP", default: 2, value: AtomicU64::new(UNSET) },
-    Tunable { name: "read_lean", env: "DS_READ_LEAN", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "prep_recycle", env: "DS_PREP_RECYCLE", default: 0, value: AtomicU64::new(UNSET) },
-    Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "read_lean", env: "DS_READ_LEAN", default: 2, value: AtomicU64::new(UNSET) },
+    Tunable { name: "prep_recycle", env: "DS_PREP_RECYCLE", default: 2, value: AtomicU64::new(UNSET) },
+    Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "sub_snap", env: "DS_SUB_SNAP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -1926,7 +1926,7 @@ pub mod tune {
 
     /// Cheaper readability checks in the shader `Reader` (most-recent span first) and no forward
     /// overlay outside the span it holds (design-perdraw.md K5). 0 off (as before); 1 census (counts
-    /// only); 2 on; 3 check (on, and the old path computed and compared). Live; read where a Reader is made.
+    /// only); 2 on (the default); 3 check (on, and the old path computed and compared). Live; read where a Reader is made.
     #[inline]
     pub fn read_lean() -> u64 {
         get(237)
@@ -1934,7 +1934,7 @@ pub mod tune {
 
     /// Each image looked up once per draw instead of by view_hit, key_hit, ranges and hazards
     /// separately, and no image-cache lock wait once a frame's refresh was committed by another thread
-    /// (design-perdraw.md K7). 0 off (as before); 1 census; 2 on; 3 check (old lookups too, compared). Live.
+    /// (design-perdraw.md K7). 0 off (as before); 1 census; 2 on (the default); 3 check (old lookups too, compared). Live.
     #[inline]
     pub fn img_once() -> u64 {
         get(239)
@@ -1943,7 +1943,7 @@ pub mod tune {
     /// K1, stage repeat (`gpu::stagerep`): a graphics stage the draw before prepared with the same
     /// program, template, user data and mapping generations is that draw's again when every guest
     /// word it read still reads the same (all are read again: nothing is skipped). 0 off (as
-    /// before); 1 census (key hits, verified hits, time a hit would save); 2 on; 3 check (prepared
+    /// before); 1 census (key hits, verified hits, time a hit would save); 2 on (the default); 3 check (prepared
     /// in full too and compared, the full one used; the first 32 differences logged). Live.
     #[inline]
     pub fn stage_rep() -> u64 {
@@ -1953,7 +1953,7 @@ pub mod tune {
     /// K6, no per-draw `Found` allocation (`shaders::Prepared`'s drop gives a unique one back to a
     /// per-thread pool, the lean lane takes it from there). Named apart from `prep_pool` (index
     /// 71, the vector pool; DS_PREP_POOL). 0 off (as before); 1 census (shells that could be
-    /// recycled); 2 on; 3 as 2 with the pool's leak counts in the status line. Live.
+    /// recycled); 2 on (the default); 3 as 2 with the pool's leak counts in the status line. Live.
     #[inline]
     pub fn prep_recycle() -> u64 {
         get(238)
@@ -1961,7 +1961,7 @@ pub mod tune {
 
     /// Binding placement repeat (design-perdraw.md K3): a read-only binding that repeats a range bound
     /// earlier in the batch reuses its placement while the placement memo's own validity test holds.
-    /// 0 off (as before); 1 census (repeats, would-hit); 2 on; 3 check (the full placement is done
+    /// 0 off (as before); 1 census (repeats, would-hit); 2 on (the default); 3 check (the full placement is done
     /// too and compared). Live.
     #[inline]
     pub fn slot_rep() -> u64 {

@@ -416,6 +416,26 @@ pub struct Cp {
     /// (`take_rewind`: buffer, address).
     pub cur_buf: usize,
     rewind: Option<(usize, u64)>,
+    /// P3 (`tune overlap`, `exec::overlap`): a compute CP's stretch past a wait for another
+    /// queue's batch; the census's would-be stretch (since, commands, kind); when the armed
+    /// dispatch began.
+    ov: Option<Box<OvStretch>>,
+    ov_cen: Option<(Instant, u64, u8)>,
+    ov_t: Option<Instant>,
+}
+
+/// P3 (`tune overlap`): a compute command processor recording past a wait for another queue's
+/// batch (`Cp::ov_started`): where it began (the dispatch packet), what is put back if it is
+/// dropped, its journal (`exec::overlap::journal_begin`).
+struct OvStretch {
+    at: u64,
+    state: ChunkState,
+    stack: Vec<Vec<u32>>,
+    markers: Vec<String>,
+    pred: Option<Pred>,
+    fence_pending: bool,
+    began: Instant,
+    jid: u64,
 }
 
 /// The recording cost of a parallel run's commands as its workers measured
@@ -2777,6 +2797,9 @@ impl Cp {
             held_polls: Vec::new(),
             cur_buf: 0,
             rewind: None,
+            ov: None,
+            ov_cen: None,
+            ov_t: None,
         }
     }
 
@@ -2914,7 +2937,9 @@ impl Cp {
             op::COPY_DATA => Some("COPY_DATA"),
             op::REWIND => Some("REWIND"),
             op::COND_EXEC => Some("COND_EXEC"),
-            op::INDIRECT_BUFFER if self.past.is_some() || self.past_wait.is_some() => Some("indirect buffer"),
+            op::INDIRECT_BUFFER if self.past.is_some() || self.past_wait.is_some() || self.ov.is_some() => Some("indirect buffer"),
+            // (P3: a stretch past a foreign wait ends at a label wait, `Cp::ov_settle`.)
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 if self.ov.is_some() => Some("label wait"),
             _ => None,
         }
     }
@@ -5305,6 +5330,10 @@ impl Cp {
 
     /// Settles what was recorded past a parallel run or a label wait.
     fn settle_held(&mut self) -> Option<u64> {
+        // (P3: a stretch past a foreign wait, `ov_settle`.)
+        if self.ov.is_some() {
+            return self.ov_settle();
+        }
         if self.main_gfx && super::flightrec::phases() != 0 {
             super::flightrec::phase(super::flightrec::PH_COLLECT);
         }
@@ -6962,7 +6991,11 @@ impl Cp {
                 // Past a run, the buffer's end is a stop (what was recorded
                 // past it may be recorded again, from the run's end), unless
                 // the submission's next buffer goes on with it.
-                if (self.past.is_some() || self.past_wait.is_some()) && !self.past_goes_on() {
+                // (P3: a stretch past a foreign wait always stops here; its census window too.)
+                if self.ov_cen.is_some() {
+                    self.ov_cen_end();
+                }
+                if self.stretch_open() && !self.past_goes_on() {
                     self.held_stop("buffer end", cur);
                     match self.settle_held() {
                         Some(c) if c < end => {
@@ -7017,7 +7050,7 @@ impl Cp {
                 break;
             }
             if self.held.is_some() && self.held_halted(cur) {
-                if self.past.is_some() || self.past_wait.is_some() {
+                if self.stretch_open() {
                     match self.settle_held() {
                         Some(c) => {
                             cur = c;
@@ -7027,6 +7060,16 @@ impl Cp {
                     }
                 }
                 break;
+            }
+            // P3 (`tune overlap`): a stretch past a foreign wait settles once its writers completed.
+            if self.ov.is_some() && self.ov_due(cur) {
+                match self.settle_held() {
+                    Some(c) => {
+                        cur = c;
+                        continue;
+                    }
+                    None => break,
+                }
             }
             if let Some(w) = self.past_wait.as_deref_mut() {
                 w.ticks += 1;
@@ -7309,7 +7352,7 @@ impl Cp {
                     self.held_stop(why, cur);
                     // Past a run or a wait: the packet runs once what was
                     // recorded past it is settled.
-                    if self.past.is_some() || self.past_wait.is_some() {
+                    if self.stretch_open() {
                         match self.settle_held() {
                             Some(c) => {
                                 cur = c;
@@ -7358,12 +7401,18 @@ impl Cp {
                     fr::count(c);
                 }
             }
+            // P3 (`tune overlap`): a compute CP's dispatch armed to go past a foreign wait.
+            let ov_armed = (dispatch || self.ov_cen.is_some()) && self.ov_pre(opcode, n, &p, f.live);
             let flow = self.packet(opcode, h, cur, n, &p);
             self.wait_ctx = None;
             self.compile_ctx.set(None);
             class_end(class, t);
             acb_op_end(opcode, ta);
             stretch_op_end(opcode, tw);
+            // (P3: it stopped for a stretch past its wait: run again, held.)
+            if ov_armed && self.ov_started(cur) {
+                continue;
+            }
             if self.held.is_some() {
                 // Stopped inside it: it and what follows are left to the
                 // main command processor; done: what follows.
@@ -7374,7 +7423,7 @@ impl Cp {
                     }
                 }
                 if self.held_halted(cur) {
-                    if self.past.is_some() || self.past_wait.is_some() {
+                    if self.stretch_open() {
                         match self.settle_held() {
                             Some(c) => {
                                 cur = c;
@@ -7394,7 +7443,8 @@ impl Cp {
             }
             // (Past a label wait, the queue asking waits for what follows the
             // wait in any case: it gets the label when the stretch settles.)
-            if self.past.is_some() && self.exec.as_ref().is_some_and(|e| e.submit_requested() || e.held_label_requested()) {
+            // (P3: a stretch past a foreign wait settles when another queue waits for its label.)
+            if (self.past.is_some() && self.exec.as_ref().is_some_and(|e| e.submit_requested() || e.held_label_requested())) || (self.ov.is_some() && self.exec.as_ref().is_some_and(|e| e.ov_label_wanted())) {
                 // Another queue waits for a label written past the run (in
                 // the recording batch or one closed and held since).
                 self.held_stop("label", next);
@@ -7437,7 +7487,7 @@ impl Cp {
         // Every stop past a run settles it within its buffer (a stop at the
         // buffer's end included); leaving the buffer with one unsettled
         // would skip the packets after it.
-        if (self.past.is_some() || self.past_wait.is_some()) && !self.past_goes_on() && self.rewind.is_none() {
+        if self.stretch_open() && !self.past_goes_on() && self.rewind.is_none() {
             // (Waits ended by the shutdown leave it as well.)
             if !crate::gpu::shutting_down() {
                 crate::error!("gpu[{}]: left a command buffer at {cur:#x} while recording past a parallel run or label wait (settled here)", self.name);
@@ -9037,5 +9087,162 @@ mod tests {
         assert!(f[56..].iter().all(|&x| x == 1.25));
         // 48 known at 1 + 8 at 1.25 = 58: the cut at 29.
         assert_eq!(cost_firsts(&f, 8, 64, 2, 21), Some(vec![8, 37]));
+    }
+}
+
+// ---- P3 frame overlap (`tune overlap`, design-p3.md, `exec::overlap`) ---------------------------
+
+impl Cp {
+    /// A stretch is open: past a parallel run, a label wait, or (P3) a foreign wait.
+    fn stretch_open(&self) -> bool {
+        self.past.is_some() || self.past_wait.is_some() || self.ov.is_some()
+    }
+
+    /// P3, before packet `opcode` (`n` payload dwords, `p` its words; `live`: the buffer is read
+    /// as it executes): the census window counts it, or ends before a packet a stretch would stop
+    /// at; a dispatch that may begin a stretch arms the executor (`Exec::ov_arm`: a compute CP
+    /// recording as usual; with mode 1 the graphics CP too, counted only). Whether it armed.
+    fn ov_pre(&mut self, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32, live: bool) -> bool {
+        let mode = super::tune::overlap();
+        if let Some((t, cmds, k)) = self.ov_cen {
+            let stop = mode == 0 || matches!(opcode, op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::INDIRECT_BUFFER) || self.held_refuses(opcode, n, p).is_some() || cmds >= super::exec::overlap::OV_MAX_CMDS;
+            if stop {
+                super::exec::overlap::census_window(k, cmds, t.elapsed());
+                self.ov_cen = None;
+            } else if is_command(opcode) {
+                self.ov_cen = Some((t, cmds + 1, k));
+            }
+        }
+        if mode == 0 || !matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) || live {
+            return false;
+        }
+        if self.held.is_some() || self.par.is_some() || self.stretch_open() || self.settling || super::capture::capturing() {
+            return false;
+        }
+        let kind = if self.compute && !self.main_gfx {
+            1
+        } else if self.main_gfx && mode == 1 {
+            2
+        } else {
+            return false;
+        };
+        let Some(e) = self.exec.as_mut() else { return false };
+        if e.is_deferred() {
+            return false;
+        }
+        e.ov_arm(kind);
+        self.ov_t = Some(Instant::now());
+        true
+    }
+
+    /// P3, after the armed dispatch at `cur`: whether it stopped for a stretch past its wait,
+    /// which then begins (true: the dispatch runs again, held). Its work before goes to the GPU
+    /// (`submit_gpu`), its state is noted for a drop, its journal opens and the executor is held
+    /// (`Exec::ov_begin`). Census: counted, the would-be stretch's window opened.
+    fn ov_started(&mut self, cur: u64) -> bool {
+        let t = self.ov_t.take();
+        let Some(e) = self.exec.as_mut() else { return false };
+        let (req, stopped, kind) = e.ov_request();
+        if req.is_none() {
+            return false;
+        }
+        let mode = super::tune::overlap();
+        if !stopped {
+            super::exec::overlap::census_trigger(kind, t.map_or(0, |t| t.elapsed().as_nanos() as u64));
+            self.ov_cen_end();
+            if mode != 0 {
+                self.ov_cen = Some((Instant::now(), 0, kind));
+            }
+            return false;
+        }
+        // (Its preparations made ahead: it is prepared again.)
+        for s in self.take_ahead().iter().flatten() {
+            s.cancel();
+        }
+        if mode < 2 {
+            // (Switched below 2 since it stopped: it runs again as before.)
+            super::exec::overlap::note_reexec();
+            return true;
+        }
+        self.submit_gpu("overlap");
+        self.ov = Some(Box::new(OvStretch {
+            at: cur,
+            state: self.chunk_state(),
+            stack: self.ctx_stack.clone(),
+            markers: self.markers.clone(),
+            pred: self.pred,
+            fence_pending: self.fence_pending,
+            began: Instant::now(),
+            jid: super::exec::overlap::journal_begin(),
+        }));
+        self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
+        if let Some(e) = self.exec.as_mut() {
+            e.ov_begin();
+        }
+        true
+    }
+
+    /// P3, at the packet at `cur` of a stretch past a foreign wait: whether it settles here (its
+    /// writers completed, `OV_MAX_CMDS` commands held, or the switch went below 2), its stop
+    /// noted. Mode 3 hashes the CPU reads of the packets before.
+    fn ov_due(&mut self, cur: u64) -> bool {
+        let commands = self.held.as_ref().map_or(0, |h| h.commands);
+        let mode = super::tune::overlap();
+        let Some(e) = self.exec.as_mut() else { return false };
+        if mode == 3 {
+            e.ov_check_note();
+        }
+        let why = if e.ov_writers_done() {
+            "writers done"
+        } else if commands >= super::exec::overlap::OV_MAX_CMDS {
+            "commands"
+        } else if mode < 2 {
+            "switched off"
+        } else {
+            return false;
+        };
+        self.held_stop(why, cur);
+        true
+    }
+
+    /// P3: the census's would-be stretch ends at a buffer's end.
+    fn ov_cen_end(&mut self) {
+        if let Some((t, cmds, k)) = self.ov_cen.take() {
+            super::exec::overlap::census_window(k, cmds, t.elapsed());
+        }
+    }
+
+    /// P3: the stretch past a foreign wait stopped (`HeldCp::stop`) or its writers completed:
+    /// checked (`Exec::ov_check`: the writers waited for if still running, the words read on
+    /// speculation compared, its CPU reads against what batches submitted meanwhile wrote, images
+    /// with pending clears). Committed (`Exec::past_commit`), execution goes on at the stop; else
+    /// dropped (`Exec::past_drop`), the state put back, and the dispatch it began at runs again
+    /// unheld. Returns where.
+    fn ov_settle(&mut self) -> Option<u64> {
+        let w = self.ov.take()?;
+        let held = self.held.take();
+        let (why, at) = held.as_ref().and_then(|h| h.stop).unwrap_or(("stopped", w.at));
+        let commands = held.as_ref().map_or(0, |h| h.commands);
+        let writes = super::exec::overlap::journal_end(w.jid);
+        let e = self.exec.as_mut()?;
+        let dropped = e.ov_check(&writes);
+        super::exec::overlap::note_settle(why, dropped, commands, w.began.elapsed());
+        if dropped.is_some() {
+            e.past_drop();
+            e.ov_end(true);
+            self.set_chunk_state(&w.state);
+            self.ctx_stack = w.stack;
+            self.markers = w.markers;
+            self.pred = w.pred;
+            self.fence_pending = w.fence_pending;
+            self.drop_ahead();
+            return Some(w.at);
+        }
+        e.past_commit();
+        e.ov_end(false);
+        if why == "label" {
+            self.submit_gpu("label");
+        }
+        Some(at)
     }
 }

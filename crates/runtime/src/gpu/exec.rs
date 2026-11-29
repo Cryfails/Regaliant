@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
+// P3 frame overlap (`tune overlap`, design-p3.md).
+pub(super) mod overlap;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -8785,6 +8787,7 @@ pub(super) fn journal_end() -> super::ranges::Ranges {
 }
 
 fn journal_note(writes: &super::ranges::Ranges, who: &str) {
+    overlap::journal(writes); // P3
     if PAST_JOURNAL_ON.load(Ordering::Acquire) && !writes.is_empty() {
         if let Some(j) = PAST_JOURNAL.lock().as_mut() {
             j.extend(writes);
@@ -8801,6 +8804,7 @@ fn journal_note(writes: &super::ranges::Ranges, who: &str) {
 }
 
 fn journal_note_one(w: (u64, u64), who: &str) {
+    overlap::journal_one(w); // P3
     if PAST_JOURNAL_ON.load(Ordering::Acquire) && w.1 > 0 {
         if let Some(j) = PAST_JOURNAL.lock().as_mut() {
             j.insert(w.0, w.1);
@@ -13623,6 +13627,8 @@ pub struct Exec {
     /// still writing them (writer, guest range, hash of the bytes then): checked when the stretch
     /// settles (`sw_spec_changed`), dropped when one differs.
     sw_spec: Vec<(u64, u64, u64, u64)>,
+    /// P3 (`tune overlap`, `overlap.rs`): armed, requested and held state.
+    ov: overlap::Ov,
     join_acc: [u64; 11],
     /// `tune join`: resources the next `bind_stage` binds in place of its stage's own
     /// (`bind_only`; `join_fast`: the later command's buffers), and what its partial
@@ -15497,6 +15503,7 @@ impl Exec {
                 sw_why: None,
                 sw_words_wait: false,
                 sw_spec: Vec::new(),
+                ov: Default::default(),
                 join_acc: [0; 11],
                 bind_items: Vec::new(),
                 join_reads: Vec::new(),
@@ -20327,7 +20334,10 @@ impl Exec {
             } else {
                 None
             };
-            if !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some()) {
+            // P3 (`tune overlap`, `overlap.rs`): taken past the wait (speculated, or the command
+            // stopped for a held stretch) instead of the CPU wait.
+            let ov = !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some()) && self.ov_take(reads, s, &mut waited);
+            if !ov && !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some()) {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
@@ -26057,6 +26067,7 @@ pub fn status() -> String {
         + &xq_line()
         + &foreign_gpu_line()
         + &gpu_words_line()
+        + &overlap::status_line() // P3
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

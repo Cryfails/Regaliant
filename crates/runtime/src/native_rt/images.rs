@@ -33,6 +33,8 @@ pub struct Img {
 #[derive(Default, Clone, Copy)]
 pub struct IStats {
     pub images: u64,
+    /// Depth surfaces made again with the layers a texture over them reads.
+    pub depth_regrown: u64,
     pub views: u64,
     /// Views of depth images' stencil aspects (`note_stencil`).
     pub stencil_views: u64,
@@ -163,6 +165,9 @@ pub struct Reg {
     /// Alone mode: the T# each texture was asked of main's cache by (`new_image`), asked again at
     /// every flip (`refresh_inner`).
     alone_ts: HashMap<ImageKey, [u32; 8]>,
+    /// `native dumpframe` (diagnosis): the images stored to or drawn into during the frame being
+    /// recorded, in the order first touched, and what wrote each (`frame_dump_tick`).
+    frame_touched: Option<(Vec<ImageKey>, HashMap<ImageKey, u64>)>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -173,6 +178,18 @@ pub struct Reg {
 
 /// Formats one executor image of a memory serves: one depth format; colour
 /// of one texel size, block-compressed of one class or not compressed.
+/// Whether a texture of format `color` reads a depth surface of format `depth` (the title samples
+/// rendered depth through a colour format of its size: R32_SFLOAT for 32-bit depth, R16_UNORM for
+/// 16-bit).
+fn depth_view_format(depth: vk::Format, color: vk::Format) -> bool {
+    use vk::Format as F;
+    match depth {
+        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => matches!(color, F::R32_SFLOAT | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT),
+        F::D16_UNORM | F::D16_UNORM_S8_UINT => matches!(color, F::R16_UNORM | F::R16_SFLOAT | F::D16_UNORM | F::D16_UNORM_S8_UINT),
+        _ => false,
+    }
+}
+
 fn same_class(a: vk::Format, b: vk::Format) -> bool {
     use crate::gpu::images::is_depth;
     if is_depth(a) || is_depth(b) {
@@ -559,14 +576,20 @@ impl Reg {
                 levels = levels.max(k.levels);
                 from_main = true;
             }
-            if !from_main {
-                for (raw, _) in self.sampled.values().chain(self.storage.values()) {
-                    let t = Tsharp::decode(raw);
-                    if t.base == key.base {
-                        if let Some(k) = Images::key_of(&t) {
-                            if fits(&k) {
-                                layers = layers.max(k.layers);
-                            }
+            // (A depth surface: the layers of a texture over it too, in its depth's colour format,
+            // as the title samples rendered depth. The shadow atlas is drawn some layers at a time
+            // and sampled as 1024x1024x80 R32_SFLOAT: made with the layers its first target named,
+            // 6 or 16, the rest were missing, and alone mode's scene stood in shadow, run -140601.)
+            let over = |k: &ImageKey| crate::gpu::images::is_depth(key.format) && k.width == key.width && k.height == key.height && !k.ty3d && depth_view_format(key.format, k.format);
+            for k in main.iter().filter(|k| over(k)) {
+                layers = layers.max(k.layers);
+            }
+            for (raw, _) in self.sampled.values().chain(self.storage.values()) {
+                let t = Tsharp::decode(raw);
+                if t.base == key.base {
+                    if let Some(k) = Images::key_of(&t) {
+                        if (!from_main && fits(&k)) || over(&k) {
+                            layers = layers.max(k.layers);
                         }
                     }
                 }
@@ -983,6 +1006,26 @@ impl Reg {
         } else {
             Images::key_of(&t).and_then(|tk| self.at_base.get(&tk.base).and_then(|v| v.iter().filter(|k| crate::gpu::images::is_depth(k.format) && k.width == tk.width && k.height == tk.height && self.images.contains_key(k)).max_by_key(|k| k.layers).copied()))
         };
+        // (One with fewer layers than the texture reads, made with the drawn layers only: made again
+        // with the texture's, the smaller retired; its views and attachments follow, `new_image`.)
+        let depth_key = match (depth_key, Images::key_of(&t)) {
+            (Some(dk), Some(tk)) if !dk.ty3d && tk.layers > dk.layers && depth_view_format(dk.format, tk.format) => {
+                let want = ImageKey { layers: tk.layers, ..dk };
+                let k = self.new_image(ex, &want)?;
+                self.stats.depth_regrown += 1;
+                if self.stats.depth_regrown <= 8 {
+                    crate::info!("native exec: depth surface {:#x} {}x{}x{} {:?} made again with the {} layers a texture over it reads ({:?})", dk.base, dk.width, dk.height, dk.layers, dk.format, tk.layers, tk.format);
+                }
+                Some(k)
+            }
+            (d, _) => d,
+        };
+        if let Some(dk) = depth_key {
+            static ROUTED: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
+            if ROUTED.lock().map(|mut g| g.get_or_insert_with(HashSet::new).insert(dk.base)).unwrap_or(false) {
+                crate::info!("native exec: view {i} (a {:?} {}x{}x{} texture) reads the depth surface {:#x} {}x{}x{} {:?}", tformat, t.width, t.height, t.depth, dk.base, dk.width, dk.height, dk.layers, dk.format);
+            }
+        }
         let key = match depth_key {
             Some(k) => k,
             None => {
@@ -1237,6 +1280,11 @@ impl Reg {
                             self.written.insert(k, writer);
                             self.stores += 1;
                             self.write_gen.insert(k, self.stores);
+                            if let Some((order, by)) = self.frame_touched.as_mut() {
+                                if by.insert(k, writer).is_none() {
+                                    order.push(k);
+                                }
+                            }
                         }
                     }
                 }
@@ -1580,6 +1628,57 @@ impl Reg {
     /// Every frame drawn, at a flip: the images main wrote again since the executor filled them
     /// (`Image::content_seq`: a texture the title rewrote, streamed levels), filled again, unless
     /// the executor drew or stored to them. Main's cache is locked once for all of them.
+    /// `native dumpframe` (control, diagnosis), at every flip: once asked, the next frame's images
+    /// stored to or drawn into are recorded, and at the flip after it each one's first level
+    /// (layers up to 64 MiB) is written raw to the run's `frame-<flip>/` folder, named by its
+    /// order in the frame, base, format and size, with `images.txt` listing them and the first
+    /// writer (0: a draw's target): the same frame of an alone run and a verify run at one place
+    /// compared pass by pass.
+    pub fn frame_dump_tick(&mut self, ex: &mut Exec, flip: u64) {
+        if let Some((order, by)) = self.frame_touched.take() {
+            let Some(dir) = crate::run_dir() else { return };
+            let dir = dir.join(format!("frame-{flip}"));
+            let _ = std::fs::create_dir_all(&dir);
+            let mut list = String::new();
+            let (mut n, mut bytes) = (0u64, 0u64);
+            for (i, key) in order.iter().enumerate() {
+                let Some(img) = self.images.get(key) else { continue };
+                let unit = unit_of(key.format);
+                let per = Exec::level_bytes(&img.n, 0, 1, unit).max(1);
+                let count = if key.ty3d { 1 } else { (((64u64 << 20) / per).max(1) as u32).min(key.layers.max(1)) };
+                // (The layers past the first piece, in pieces of as many: `-from<layer>.part`.)
+                let mut first = count;
+                while !key.ty3d && first < key.layers.max(1) && bytes < (2u64 << 30) {
+                    let c = count.min(key.layers - first);
+                    let len = Exec::level_bytes(&img.n, 0, c, unit);
+                    if let Ok(b) = ex.read_level(&img.n, 0, first, c, len) {
+                        let _ = std::fs::write(dir.join(format!("{i:03}-{:x}-{:?}-{}x{}x{}-from{first}.part", key.base, key.format, key.width, key.height, c)), &b);
+                        bytes += b.len() as u64;
+                    }
+                    first += c;
+                }
+                let len = Exec::level_bytes(&img.n, 0, count, unit);
+                match ex.read_level(&img.n, 0, 0, count, len) {
+                    Ok(b) => {
+                        let name = format!("{i:03}-{:x}-{:?}-{}x{}x{}.bin", key.base, key.format, key.width, key.height, count);
+                        let _ = std::fs::write(dir.join(&name), &b);
+                        list.push_str(&format!("{name} writer {:016x} levels {} layers {}{}\n", by.get(key).copied().unwrap_or(0), key.levels, key.layers, if key.ty3d { " 3D" } else { "" }));
+                        n += 1;
+                        bytes += b.len() as u64;
+                    }
+                    Err(e) => list.push_str(&format!("{i:03}-{:x}-{:?}: not read ({e})\n", key.base, key.format)),
+                }
+            }
+            let _ = std::fs::write(dir.join("images.txt"), list);
+            crate::info!("native exec: frame dump at flip {flip}: {n} images ({} MiB) in {}", bytes >> 20, dir.display());
+            return;
+        }
+        if super::exec::take_frame_dump_request() {
+            self.frame_touched = Some((Vec::new(), HashMap::new()));
+            crate::info!("native exec: frame dump: the frame after flip {flip} recorded");
+        }
+    }
+
     pub fn refresh_changed(&mut self, ex: &mut Exec) {
         let t_all = std::time::Instant::now();
         self.refresh_inner(ex);
@@ -1876,6 +1975,11 @@ impl Reg {
         self.unfilled.remove(&k);
         self.drawn.insert(k);
         self.last_drawn.insert(k, self.now);
+        if let Some((order, by)) = self.frame_touched.as_mut() {
+            if by.insert(k, 0).is_none() {
+                order.push(k);
+            }
+        }
         let img = &self.images[&k];
         let level = s.mip.min(k.levels.max(1) - 1);
         let layer = if k.ty3d { 0 } else { s.slice.min(k.layers.max(1) - 1) };

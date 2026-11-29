@@ -605,8 +605,8 @@ const FIXES: &[Fix] = &[
         from: (6, 0x46dff7a8af79963b),
         change: Change::Hook { at: 0, handler: crate::engine::rb_census_hook },
         kind: "engine map (read only)",
-        why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census)",
-        only_with: Some("DS_RB_CENSUS"),
+        why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census); the native renderer's alone mode waits there for its GPU's results",
+        only_with: Some("DS_RB_CENSUS|DS_NATIVE_ALONE"),
     },
     // A static model section's hand-off of a mesh item to the GPU-driven batches
     // (eboot+0xa21e10) at its program check (`mov rax,[rbx+20h]; cmp dword ptr [rax+3D8h],4`,

@@ -1664,6 +1664,17 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     let records = w2 & 0xFFFF_FFFF;
     let total = stride.max(1) * records;
     let n = if off < total { size.min(total - off) } else { 0 };
+    // (The native renderer's alone mode, `DS_NATIVE_ALONE=1`, the hook installed for it too: the
+    // read waits until the executor's work that wrote the source is done and written back, as the
+    // console's GPU has done it by then.)
+    if crate::native_rt::exec::alone() {
+        if n > 0 {
+            let _ = crate::native_rt::exec::alone_wait_writes(&[(base + off, n)], std::time::Duration::from_secs(1));
+        }
+        if !rb_census_on() {
+            return;
+        }
+    }
     let caller = rd64(rsp).unwrap_or(0);
     let owner = owner(base + off);
     // (The native line's diagnosis, `DS_RB_LOG=<n>` with the census: the first n readbacks by

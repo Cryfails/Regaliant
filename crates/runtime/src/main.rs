@@ -801,7 +801,20 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_fliplog();
                         Ok(())
                     }
-                    _ => Err("usage: native sync [flips] | native drift | native fliplog".into()),
+                    // (`native dumpframe`: the next frame's images the executor wrote, dumped.)
+                    (Some("dumpframe"), _) => {
+                        native_rt::exec::request_frame_dump();
+                        Ok(())
+                    }
+                    // (`native tracetarget <hex base>`: what touches that surface, from the next flip.)
+                    (Some("tracetarget"), _) => match line.split_whitespace().nth(2).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                        Some(b) => {
+                            native_rt::exec::request_trace_target(b);
+                            Ok(())
+                        }
+                        None => Err("usage: native tracetarget <hex base>".into()),
+                    },
+                    _ => Err("usage: native sync [flips] | native drift | native fliplog | native dumpframe | native tracetarget <hex base>".into()),
                 }
             }
             "stick" => {

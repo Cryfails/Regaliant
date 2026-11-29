@@ -1586,6 +1586,11 @@ static SKIP_LOGS: AtomicU64 = AtomicU64::new(0);
 /// what touches that surface: its fast clears, the fills reaching its base and the draws into it
 /// (programs, blend, write mask, format).
 fn trace_target() -> (u64, u64, u64) {
+    // (`native tracetarget <hex base>`: that surface from the walk's next flip, 300 lines.)
+    let asked = TRACE_TARGET_ASKED.load(Ordering::Relaxed);
+    if asked != 0 {
+        return (asked, TRACE_TARGET_ASKED_FROM.load(Ordering::Relaxed), 300);
+    }
     static V: OnceLock<(u64, u64, u64)> = OnceLock::new();
     *V.get_or_init(|| {
         let base = std::env::var("DS_NATIVE_EXEC_TRACE_TARGET").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0);
@@ -1595,6 +1600,14 @@ fn trace_target() -> (u64, u64, u64) {
     })
 }
 static TRACE_TARGET_LINES: AtomicU64 = AtomicU64::new(0);
+static TRACE_TARGET_ASKED: AtomicU64 = AtomicU64::new(0);
+static TRACE_TARGET_ASKED_FROM: AtomicU64 = AtomicU64::new(0);
+static TRACE_TARGET_REQ: AtomicU64 = AtomicU64::new(0);
+
+/// `native tracetarget <hex base>` (control): the trace target from the walk's next flip.
+pub fn request_trace_target(base: u64) {
+    TRACE_TARGET_REQ.store(base, Ordering::Relaxed);
+}
 /// The draws into the traced target since the walk's last flip, by (vs, ps, CB_BLEND, mask),
 /// with their count and the first one's order among them (`trace_target`, summed a flip).
 static TRACE_TARGET_SUM: parking_lot::Mutex<Vec<(u64, u64, u32, u8, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
@@ -1701,6 +1714,17 @@ static FLIPLOG_REQ: AtomicBool = AtomicBool::new(false);
 
 pub fn request_fliplog() {
     FLIPLOG_REQ.store(true, Ordering::Relaxed);
+}
+
+/// `native dumpframe` (control): the next frame's images dumped (`Reg::frame_dump_tick`).
+static FRAME_DUMP_REQ: AtomicBool = AtomicBool::new(false);
+
+pub fn request_frame_dump() {
+    FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn take_frame_dump_request() -> bool {
+    FRAME_DUMP_REQ.swap(false, Ordering::Relaxed)
 }
 
 /// Set while the title's flips are in `fliplog_from`'s window.
@@ -2144,6 +2168,8 @@ struct DrawOp {
     /// the frame, in walk order: work another queue runs before it.
     args_log_at: usize,
     args_after: Vec<u64>,
+    /// Alone mode: the buffer ranges its programs store to that are written back (`alone_wb`).
+    wb: Vec<(u64, u64)>,
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -4151,6 +4177,13 @@ impl Front {
                 }
                 p
             }
+            Ok(p) if trace_target().0 != 0 && p.depth.as_ref().is_some_and(|(d, _)| d.key.base == trace_target().0) => {
+                if trace_target_on(self.flips) {
+                    let (d, _) = p.depth.as_ref().unwrap();
+                    crate::info!("native exec: trace target at flip {}: a draw into it as depth, vs {:016x} ps {:016x}: {:?} {}x{}x{} mip {} slice {}; colours {}; extent {:?}", self.flips, vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash), d.key.format, d.key.width, d.key.height, d.key.layers, d.mip, d.slice, p.colors.iter().flatten().count(), p.extent);
+                }
+                p
+            }
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
@@ -4395,9 +4428,15 @@ impl Front {
         let first_here = self.exact && !self.rule.inputs.contains_key(&draw_prog);
         let mut ins: Vec<(u64, u64)> = Vec::new();
         let mut ins_unreadable = 0u64;
+        // (Alone mode: the buffers the draw's programs store to, written back like a dispatch's:
+        // the engine's counters and statistics the CPU reads back may be a pixel program's.)
+        let mut dwr: Vec<(u64, u64)> = Vec::new();
         for (s, ranges) in stages.iter().zip(&stage_ranges) {
             for &(r, base, size) in ranges {
                 let write = s.prog.plan.resources.get(r).is_some_and(|x| x.written);
+                if write && alone() {
+                    dwr.push((base, size));
+                }
                 self.take(base, size, write, s.prog.hash, &mut ups);
                 if first_here && !write && in_span(base, size) {
                     ins.push((base, size.min(16 << 20)));
@@ -4491,7 +4530,7 @@ impl Front {
             _ => Vec::new(),
         };
         let args_note = args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}"));
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new() };
+        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -4864,6 +4903,13 @@ impl Front {
         }
         self.flips += 1;
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
+        let req = TRACE_TARGET_REQ.swap(0, Ordering::Relaxed);
+        if req != 0 {
+            TRACE_TARGET_ASKED_FROM.store(self.flips + 1, Ordering::Relaxed);
+            TRACE_TARGET_LINES.store(0, Ordering::Relaxed);
+            TRACE_TARGET_ASKED.store(req, Ordering::Relaxed);
+            crate::info!("native exec: trace target {req:#x} from the walk's flip {}", self.flips + 1);
+        }
         super::ww::new_epoch(self.flips);
         if own_ww() {
             self.rule.own_now = Pages::default();
@@ -6485,6 +6531,9 @@ impl Run {
             }
             Op::Draw(d) => {
                 self.seq += 1;
+                if alone() && !d.wb.is_empty() {
+                    self.wb_pending.extend_from_slice(&d.wb);
+                }
                 if d.plan.depth.as_ref().is_some_and(|(s, _)| trace_depth() != 0 && s.key.base == trace_depth()) {
                     self.order.push((self.seq, q, "draw".to_string()));
                 }
@@ -6681,6 +6730,7 @@ impl Run {
                     self.img.fill_pending(&mut self.ex);
                     doing("a flip: main's changed images");
                     self.img.refresh_changed(&mut self.ex);
+                    self.img.frame_dump_tick(&mut self.ex, self.flips);
                     doing("a flip: after the images");
                 }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);

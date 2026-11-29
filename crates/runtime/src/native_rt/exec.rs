@@ -1237,7 +1237,9 @@ fn exact_split(ranges: &[(u64, u64)], marked: bool) -> Vec<(u64, u64)> {
     }
     let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
     let w = WANTED.load(Ordering::Relaxed) as *const AtomicU32;
-    if !w.is_null() {
+    // (Every page wanted already with `exact_all`: a range of a GiB was 262,144 atomics a
+    // dispatch, gameplay's flips 47 s each, run -172129.)
+    if !w.is_null() && !exact_all() {
         for &(a, n) in ranges.iter().filter(|&&(a, n)| a >= MARKS_BASE && a + n <= end) {
             for p in ((a - MARKS_BASE) >> 12)..=((a + n - 1 - MARKS_BASE) >> 12) {
                 unsafe { (*w.add((p >> 5) as usize)).fetch_or(1 << (p & 31), Ordering::Relaxed) };

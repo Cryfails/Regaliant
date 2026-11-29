@@ -1909,9 +1909,9 @@ struct Rule {
     /// copy of such a page is applied (`Snap::own_merge`).
     own_now_bytes: Pages,
     /// Pages not owned: the hash of the mirror's copy (0: unreadable). Looked up for every page
-    /// the walk's large spans and the snapshots' spans hold: a fast hasher, as main's command
-    /// processors' hot maps. Never iterated: the order changes nothing.
-    hashes: crate::gpu::fx::Map<u64, u64>,
+    /// the walk's large spans and the snapshots' spans hold (`PageMap`: SipHash, or main's fast
+    /// hasher with `DS_NATIVE_EXEC_FAST_MAPS=1`). Never iterated: the order changes nothing.
+    hashes: PageMap<u64>,
     /// Pages checked in this submission (intervals: many of its commands
     /// name the same large ranges).
     checked: Pages,
@@ -1928,7 +1928,7 @@ struct Rule {
     /// walked or kept.
     samples: HashMap<(u64, u64), u64>,
     /// Per MiB: a bit for each of its pages that is hashed or owned.
-    known: crate::gpu::fx::Map<u64, [u64; 4]>,
+    known: PageMap<[u64; 4]>,
     /// The hash of each page the last sync wrote into the mirror.
     synced: HashMap<u64, u64>,
     /// The compared frame: each program's first dispatch's read-only ranges
@@ -1951,6 +1951,64 @@ struct Rule {
     root_labels: Vec<String>,
     root_ids: HashMap<String, u32>,
 }
+
+/// `DS_NATIVE_EXEC_FAST_MAPS=1`: the walk's page maps (`Rule::hashes`, `Rule::known`) on main's
+/// fast hasher instead of SipHash. The walk took ~27% less time standing at the gate, and the
+/// faster walk brought out a race: single scene-black frames at the title and menu in every
+/// run, worse arrivals and gameplay (NATIVE-TRIED.md, 2026-11-29): off until that race is fixed,
+/// on to reproduce it.
+fn fast_maps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_FAST_MAPS").ok().as_deref() == Some("1"))
+}
+
+/// The walk's page maps' hasher (`fast_maps`).
+#[derive(Clone)]
+struct PageMapHasher(Option<std::collections::hash_map::RandomState>);
+
+impl Default for PageMapHasher {
+    fn default() -> Self {
+        PageMapHasher(if fast_maps() { None } else { Some(Default::default()) })
+    }
+}
+
+enum PageHasher {
+    Fast(crate::gpu::fx::FxHasher),
+    Sip(std::collections::hash_map::DefaultHasher),
+}
+
+impl std::hash::Hasher for PageHasher {
+    fn write(&mut self, b: &[u8]) {
+        match self {
+            PageHasher::Fast(h) => h.write(b),
+            PageHasher::Sip(h) => h.write(b),
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        match self {
+            PageHasher::Fast(h) => h.write_u64(i),
+            PageHasher::Sip(h) => h.write_u64(i),
+        }
+    }
+    fn finish(&self) -> u64 {
+        match self {
+            PageHasher::Fast(h) => h.finish(),
+            PageHasher::Sip(h) => h.finish(),
+        }
+    }
+}
+
+impl std::hash::BuildHasher for PageMapHasher {
+    type Hasher = PageHasher;
+    fn build_hasher(&self) -> PageHasher {
+        match &self.0 {
+            None => PageHasher::Fast(Default::default()),
+            Some(s) => PageHasher::Sip(std::hash::BuildHasher::build_hasher(s)),
+        }
+    }
+}
+
+type PageMap<V> = HashMap<u64, V, PageMapHasher>;
 
 impl Rule {
     /// A page that was neither hashed nor owned now is one of them.

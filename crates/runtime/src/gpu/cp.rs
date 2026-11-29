@@ -3011,7 +3011,13 @@ impl Cp {
     /// Closes the batch a chunk recorded into.
     pub fn chunk_finish(&mut self) {
         if let Some(e) = self.exec.as_mut() {
-            e.close();
+            if super::tune::cold_chunk() != 0 {
+                let t = std::time::Instant::now();
+                e.close();
+                super::exec::cold_note_close(e.cold_kind(), t.elapsed().as_nanos() as u64);
+            } else {
+                e.close();
+            }
         }
     }
 

@@ -293,6 +293,7 @@ static SNAP: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Starts a profile window (`profile reset`).
 pub fn reset_window() {
+    super::epochcensus::reset();
     for (s, v) in SNAP.iter().zip(STATS.iter()).chain(ENDS_SNAP.iter().zip(ENDS.iter())) {
         s.store(v.load(Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -813,11 +814,15 @@ pub fn submitted(made: &[(u64, u64, u64, bool)], seq: u64) {
 /// `who`: the caller (`mem::WW_WHO_NAMES`; statistics).
 pub fn take_written_for(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: usize) -> Option<()> {
     let first = out.len();
+    let census = super::epochcensus::on().then(super::epochcensus::begin);
     let (mut g, r, upto) = take_unlocked(base, size, out, except, who);
     g.get_or_insert_with(Cache::default).dropped_by_take(base, size, r, &out[first..]);
     // Pages another take over the range reset are told to the texture
     // regions on them once it ends (as when it came first under one lock).
     drop(wait_takes(g, base, size, upto));
+    if let Some(start) = census {
+        super::epochcensus::note_take(base, size, who, out.len() - first, start);
+    }
     r
 }
 
@@ -943,6 +948,9 @@ pub fn submit_epoch() -> u64 {
 /// released, REWIND; any queue): entries are checked for CPU writes again at
 /// their next use.
 pub fn end_scope(why: usize) {
+    if super::epochcensus::on() {
+        super::epochcensus::epoch_end(why);
+    }
     ENDS[why.min(2)].fetch_add(1, Ordering::Relaxed);
     if why != 1 {
         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);

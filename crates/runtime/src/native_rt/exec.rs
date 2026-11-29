@@ -1359,6 +1359,26 @@ fn mirror_loads() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MIRROR_LOADS").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_ALONE_CHANNEL_WATCH=<hex base>+<hex base>...` (diagnosis): at every 10th flip, and
+/// at every flip once one went wrong, the executor's half-float RGBA images at those bases read back
+/// (their first level): each channel's largest finite value and mean logged; the first time a blue
+/// passes 50 a frame dump is asked for (the bloom's blue in some runs).
+fn channel_watch() -> &'static [u64] {
+    static B: OnceLock<Vec<u64>> = OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_NATIVE_ALONE_CHANNEL_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// A half float's value.
+fn half_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1F) as u32, (h & 0x3FF) as u32);
+    let v = match e {
+        0 => (m as f32) * 2f32.powi(-24),
+        31 => if m == 0 { f32::INFINITY } else { f32::NAN },
+        _ => (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15),
+    };
+    if s == 1 { -v } else { v }
+}
+
 /// `DS_NATIVE_ALONE_LOADS_WATCH=<hex program hash>` (diagnosis, `exec_takes`): that program's first
 /// dispatch each flip, its records' load words logged as the record holds them (read from guest
 /// memory now) and, for those copied from the mirror, the mirror's and guest memory's words.
@@ -5755,6 +5775,8 @@ struct XStats {
     /// `DS_NATIVE_ALONE_TAKE_CHECK`: takes checked, pages compared, pages that differed, and of
     /// those: marked by the write watch at the take, marked after it, marked by neither.
     take_checks: u64,
+    /// `DS_NATIVE_ALONE_CHANNEL_WATCH`: a watched image's blue went past 50.
+    chan_bad: bool,
     /// `DS_NATIVE_ALONE_LOADS_WATCH`: the flip last logged.
     loads_watch_flip: u64,
     /// `exec_takes`: records' load words copied from the mirror (GPU-written pages).
@@ -7187,6 +7209,54 @@ impl Run {
         Ok(())
     }
 
+    /// `DS_NATIVE_ALONE_CHANNEL_WATCH`: the watched images' channels (see `channel_watch`).
+    fn channel_watch_tick(&mut self) {
+        let bases = channel_watch();
+        if bases.is_empty() || self.flips % if self.stats.chan_bad { 1 } else { 10 } != 0 {
+            return;
+        }
+        let mut keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| bases.contains(&k.base) && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).map(|k| self.img.resolved(k)).collect();
+        keys.sort_by_key(|k| (k.base, k.width, k.height, k.layers, k.levels));
+        keys.dedup();
+        let mut parts = Vec::new();
+        let mut bad = false;
+        for k in keys {
+            let Some(img) = self.img.images.get(&k) else { continue };
+            let n = &img.n;
+            let len = ::native::exec::Exec::level_bytes(n, 0, 1, 8);
+            if len > (64 << 20) {
+                continue;
+            }
+            let Ok(b) = self.ex.read_level(n, 0, 0, 1, len) else { continue };
+            let (mut mx, mut sum, mut cnt, mut nonfinite) = ([f32::MIN; 3], [0f64; 3], 0u64, 0u64);
+            for t in b.chunks_exact(8) {
+                let c: [f32; 3] = [0, 1, 2].map(|i| half_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])));
+                if c.iter().any(|v| !v.is_finite()) {
+                    nonfinite += 1;
+                    continue;
+                }
+                for i in 0..3 {
+                    mx[i] = mx[i].max(c[i]);
+                    sum[i] += c[i] as f64;
+                }
+                cnt += 1;
+            }
+            let cn = cnt.max(1) as f64;
+            if mx[2] > 50.0 {
+                bad = true;
+            }
+            parts.push(format!("{:#x} {}x{}: max {:.3} {:.3} {:.3}, mean {:.4} {:.4} {:.4}, {nonfinite} non-finite", k.base, k.width, k.height, mx[0], mx[1], mx[2], sum[0] / cn, sum[1] / cn, sum[2] / cn));
+        }
+        if bad && !self.stats.chan_bad {
+            self.stats.chan_bad = true;
+            request_frame_dump();
+            crate::warn!("native exec: channel watch: a blue past 50 at flip {}: a frame dump asked for", self.flips);
+        }
+        if !parts.is_empty() {
+            crate::info!("native exec: channel watch at flip {}: {}", self.flips, parts.join("; "));
+        }
+    }
+
     /// `DS_NATIVE_ALONE_LOADS_WATCH`: one dispatch's load words, the record's (from guest memory) and
     /// the mirror's for those the GPU copies (read back: waits for the work so far).
     fn loads_watch_log(&mut self, rec: &[u32], gpu: &[(u32, u64, u32)], cpu: &[(u32, u64, u32)]) {
@@ -7686,6 +7756,7 @@ impl Run {
                     doing("a flip: main's changed images");
                     self.img.refresh_changed(&mut self.ex);
                     self.img.frame_dump_tick(&mut self.ex, self.flips);
+                    self.channel_watch_tick();
                     doing("a flip: after the images");
                 }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
@@ -8036,7 +8107,11 @@ impl Run {
                 self.stats.fill_no_span += 1;
                 continue;
             };
-            if !(k.base + span <= end && len <= 2 * span + (64 << 10)) {
+            // (A CP fill writes every byte of its range: each image it covers is filled, however
+            // large the fill. A program's write names a range that may be a pool it writes part of:
+            // only an image of about the range's size. The game clears its frame's transient memory
+            // with large fills, 18 MiB over the fog's volume and the bloom's mips at the gate.)
+            if !(k.base + span <= end && (value.is_some() || len <= 2 * span + (64 << 10))) {
                 continue;
             }
             let zero = match value {

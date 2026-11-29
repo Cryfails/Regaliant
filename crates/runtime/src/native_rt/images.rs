@@ -94,6 +94,8 @@ pub struct IStats {
 
 #[derive(Default)]
 pub struct Reg {
+    /// (base, program) pairs logged storing an uncompressed view over a block-compressed image.
+    bc_over_seen: HashSet<(u64, u64)>,
     sampled: HashMap<u32, ([u32; 8], View)>,
     storage: HashMap<u32, ([u32; 8], View)>,
     samplers: HashMap<u32, ([u32; 4], bool)>,
@@ -296,6 +298,13 @@ fn depth_measure(mine: &[u8], theirs: &[u8]) -> (u64, u64, u64, u64) {
 /// translated, to the run's folder once (`DS_NATIVE_EXEC_DUMP_IMAGES=1`),
 /// from the flip `DS_NATIVE_EXEC_DUMP_FROM` on (default 0: the loading
 /// screens' checks find the scene's surfaces cleared).
+/// `DS_NATIVE_EXEC_DUMP_SAMPLED=1` (diagnosis): frame dumps take the float images programs only
+/// sample too (`Reg::prepare`).
+fn dump_sampled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_SAMPLED").ok().as_deref() == Some("1"))
+}
+
 fn dump_images() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1275,7 +1284,32 @@ impl Reg {
             let at = h.at as usize;
             let get = |k: usize| rec.get(at + k).copied().unwrap_or(0);
             match h.kind {
-                HandleKind::Sampled { .. } => self.ensure_view(ex, get(0), false)?,
+                HandleKind::Sampled { .. } => {
+                    self.ensure_view(ex, get(0), false)?;
+                    // (The other order: a block-compressed image sampled where a program stored an
+                    // uncompressed view before.)
+                    if let Some(key) = self.sampled.get(&get(0)).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))).filter(|k| block_format(k.format)) {
+                        let stored: Vec<(ImageKey, u64)> = self.written.iter().filter(|(o, _)| o.base == key.base && !block_format(o.format)).map(|(o, w)| (*o, *w)).collect();
+                        if !stored.is_empty() && self.bc_over_seen.insert((key.base, writer ^ 0x5A)) && self.bc_over_seen.len() <= 200 {
+                            crate::info!("native exec: program {writer:016x} samples {:?} {}x{}x{} ({} levels) at {:#x} where uncompressed views were stored: {}", key.format, key.width, key.height, key.layers, key.levels, key.base, stored.iter().map(|(o, w)| format!("{:?} {}x{}x{} by {w:016x}", o.format, o.width, o.height, o.layers)).collect::<Vec<_>>().join(", "));
+                        }
+                    }
+                    // (`DS_NATIVE_EXEC_DUMP_SAMPLED=1`, diagnosis: a frame dump takes the float
+                    // images a program only samples too, its first sampler's program as the writer
+                    // with the top bit set: a pass's inputs beside its outputs.)
+                    if self.frame_touched.is_some() && dump_sampled() {
+                        if let Some((raw, _)) = self.sampled.get(&get(0)) {
+                            if let Some(key) = Images::key_of(&Tsharp::decode(raw)).filter(|k| matches!(k.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R32G32B32A32_SFLOAT)) {
+                                let k = self.resolved(&key);
+                                if let Some((order, by)) = self.frame_touched.as_mut() {
+                                    if by.insert(k, writer | (1 << 63)).is_none() {
+                                        order.push(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 HandleKind::Sampled3dOr2d { .. } => {
                     self.ensure_view(ex, get(0), false)?;
                     self.ensure_view(ex, get(1), false)?;
@@ -1285,6 +1319,16 @@ impl Reg {
                     self.ensure_view(ex, i, true)?;
                     if let Some((raw, _)) = self.storage.get(&i) {
                         if let Some(key) = Images::key_of(&Tsharp::decode(raw)) {
+                            // (A program storing an uncompressed view over memory a block-compressed
+                            // image holds: GPU block compression, each texel a 4x4 block. The two
+                            // are separate images here, so the compressed one never gets the
+                            // blocks: logged once a base and program, 200 at most.)
+                            if !block_format(key.format) {
+                                let over: Vec<ImageKey> = self.images.keys().filter(|o| o.base == key.base && block_format(o.format)).copied().collect();
+                                if !over.is_empty() && self.bc_over_seen.insert((key.base, writer)) && self.bc_over_seen.len() <= 200 {
+                                    crate::info!("native exec: program {writer:016x} stores {:?} {}x{}x{} over block-compressed image(s) at {:#x}: {}", key.format, key.width, key.height, key.layers, key.base, over.iter().map(|o| format!("{:?} {}x{}x{} ({} levels)", o.format, o.width, o.height, o.layers, o.levels)).collect::<Vec<_>>().join(", "));
+                                }
+                            }
                             let k = self.resolved(&key);
                             self.written.insert(k, writer);
                             self.stores += 1;

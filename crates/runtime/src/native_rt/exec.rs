@@ -5442,9 +5442,9 @@ impl Run {
         // its GPU passed them, the labels its shaders wrote read back from its mirror; and the
         // executor's own labels written since last read.)
         // (And the label's value when the title submitted the wait: set then, the GPU would have
-        // passed it, as main's command processor passes a write it missed. Left out, a flag the
-        // title sets before submitting and clears soon after held the compute queues until it
-        // set it again a frame later, ~6.25 s, the game's timeout, run -120308.)
+        // passed it, as main's command processor passes a write it missed. The ~6.25 s frames
+        // first put down to its absence, run -120308, were the snapshot marks' 1 s waits,
+        // `snap_apply`, run -123509.)
         if alone() {
             return walk.is_some_and(ok) || (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)) || guest_value(addr, wide).is_some_and(ok);
         }
@@ -5745,6 +5745,9 @@ impl Run {
                 let fliplog = FLIPLOG_ON.load(Ordering::Relaxed);
                 let cp0 = if fliplog { SNAPS.lock().get(&k).and_then(|s| s.cp).and_then(|(cq, i)| crate::gpu::queue_counts(cq).map(|c| (c.0, c.1, i))) } else { None };
                 let mut met_at: Option<Duration> = None;
+                // (Alone mode: how the wait before the mark passed, logged when guest memory does
+                // not show its label.)
+                let mut unmet = false;
                 loop {
                     let mut todo: VecDeque<(usize, Vec<(u64, u64)>)> = VecDeque::new();
                     {
@@ -5763,7 +5766,15 @@ impl Run {
                         // (Not begun by the watcher: its label met now or late, or the limit
                         // reached, the executor copies it: what guest memory holds now.)
                         if !sn.taking {
-                            let met = snap_met_now(sn) || (alone() && !sn.label);
+                            // (Alone mode: the executor is the only GPU and the wait before the
+                            // mark has passed: now is the label's moment. Waiting for guest memory
+                            // to show the label held each frame ~6 s, six 1 s waits on the compute
+                            // queues' labels, the executor's thread doing nothing else meanwhile,
+                            // its own work ~16 ms a frame, run -123509.)
+                            if alone() && sn.label && !snap_met_now(sn) {
+                                unmet = true;
+                            }
+                            let met = alone() || snap_met_now(sn);
                             if met || t0.elapsed() > SNAP_WAIT {
                                 sn.taking = true;
                                 met_at = Some(t0.elapsed());
@@ -5780,6 +5791,13 @@ impl Run {
                 }
                 if took {
                     self.stats.snaps_by_executor += 1;
+                }
+                if unmet {
+                    static UNMET: AtomicU64 = AtomicU64::new(0);
+                    if UNMET.fetch_add(1, Ordering::Relaxed) < 16 {
+                        let what = SNAPS.lock().get(&k).map(|s| format!("label {:#x} func {} reference {:#x}, at the walk {:x?}", s.addr, s.func, s.reference, s.walk_value)).unwrap_or_default();
+                        crate::info!("native exec: alone mode: a wait's snapshot taken at its mark at flip {} with its label not in guest memory (queue {q:#x}: {what}; the wait passed on {})", self.flips, self.last_wait.get(&q).map_or("?", |s| s.as_str()));
+                    }
                 }
                 // (Diagnosis: a snapshot the watcher took late, with the title's flip of the work
                 // after it, at most 300 lines.)

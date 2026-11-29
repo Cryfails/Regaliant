@@ -161,6 +161,23 @@ struct InFlight {
     cb: vk::CommandBuffer,
 }
 
+/// The graphics state a command buffer holds, as `draw` last set it (`Exec::gfx_state`): what a
+/// draw would set to the same values is left as it is. Reset for each command buffer begun.
+#[derive(Default)]
+pub(crate) struct GfxCache {
+    pub(crate) serial: u64,
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) sets: Option<(vk::PipelineLayout, vk::DescriptorSet, vk::DescriptorSet)>,
+    pub(crate) fixed: bool,
+    pub(crate) viewport: Option<[u32; 6]>,
+    pub(crate) scissor: Option<(i32, i32, u32, u32)>,
+    pub(crate) raster: Option<(vk::CullModeFlags, vk::FrontFace, vk::PrimitiveTopology, bool)>,
+    pub(crate) depth: Option<(bool, bool, vk::CompareOp)>,
+    pub(crate) stencil: Option<(bool, [(vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp, u32, u32, u32); 2])>,
+    pub(crate) bias: Option<Option<[u32; 3]>>,
+    pub(crate) blend: Option<[u32; 4]>,
+}
+
 pub struct Exec {
     pub gpu: Gpu,
     pub mirror: Mirror,
@@ -220,6 +237,11 @@ pub struct Exec {
     /// targets records into it (`draw`); anything else recorded ends it first (`cb`). A
     /// begin and end around every draw was ~9,800 rendering instances a frame at the gate.
     open_pass: Option<PassKey>,
+    /// The command buffers begun (a recording's serial), and the graphics state the current one
+    /// holds (`draw` sets only what changed: ~30 calls a draw were ~6.4 us of it, ~9,800 draws a
+    /// frame at the gate).
+    cb_serial: u64,
+    gfx_state: GfxCache,
     /// The checkpoints' ring: the program (and whether a draw) of each
     /// marker, and the markers set (`checkpoint`).
     marks: Vec<(u64, bool)>,
@@ -252,7 +274,7 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, open_pass: None, cb_serial: 0, gfx_state: GfxCache::default(), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -459,6 +481,7 @@ impl Exec {
             None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
         };
         vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        self.cb_serial += 1;
         self.full_barrier(cb);
         self.stats.full_barriers += 1;
         self.dirty = false;

@@ -382,8 +382,9 @@ impl Exec {
         if let Some(ss) = stencil.as_ref() {
             ri = ri.stencil_attachment(ss);
         }
-        let push = [(at_v / 4) as u32, (at_p / 4) as u32];
-        let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut push_bytes = [0u8; 8];
+        push_bytes[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
+        push_bytes[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
         let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
         let mut key = super::PassKey { colors: [vk::ImageView::null(); 8], n: colors.len(), depth: t.depth.map_or(vk::ImageView::null(), |(v, _)| v), stencil: stencil.is_some(), extent: t.extent };
         for (k, c) in t.colors.iter().enumerate().take(8) {
@@ -399,11 +400,32 @@ impl Exec {
                 d.cmd_begin_rendering(cb, &ri);
                 self.stats.passes += 1;
             }
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
-            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &[p.set, self.gpu.heap_set], &[]);
+            // (Only what changed since this command buffer's last draw, `GfxCache`.)
+            let c = &mut self.gfx_state;
+            if c.serial != self.cb_serial {
+                *c = super::GfxCache { serial: self.cb_serial, ..Default::default() };
+            }
+            if c.pipeline != p.pipeline {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
+                c.pipeline = p.pipeline;
+            }
+            let sets = (p.layout, p.set, self.gpu.heap_set);
+            if c.sets != Some(sets) {
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, p.layout, 0, &[p.set, self.gpu.heap_set], &[]);
+                c.sets = Some(sets);
+            }
             d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push_bytes);
-            d.cmd_set_viewport(cb, 0, &[s.viewport]);
-            d.cmd_set_scissor(cb, 0, &[s.scissor]);
+            let vp = s.viewport;
+            let vpk = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
+            if c.viewport != Some(vpk) {
+                d.cmd_set_viewport(cb, 0, &[s.viewport]);
+                c.viewport = Some(vpk);
+            }
+            let sc = (s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height);
+            if c.scissor != Some(sc) {
+                d.cmd_set_scissor(cb, 0, &[s.scissor]);
+                c.scissor = Some(sc);
+            }
             // (As main does it: the attachment cleared over the scissor.)
             if let Some((aspect, depth, stencil)) = t.ds_clear {
                 let ca = vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } } };
@@ -413,31 +435,55 @@ impl Exec {
                 let ca = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0x5A } } };
                 d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } }, base_array_layer: 0, layer_count: 1 }]);
             }
-            d.cmd_set_line_width(cb, 1.0);
-            d.cmd_set_cull_mode(cb, s.cull);
-            d.cmd_set_front_face(cb, s.front);
-            d.cmd_set_primitive_topology(cb, s.topology);
-            d.cmd_set_primitive_restart_enable(cb, s.restart);
-            d.cmd_set_rasterizer_discard_enable(cb, false);
-            d.cmd_set_depth_test_enable(cb, s.z_test);
-            d.cmd_set_depth_write_enable(cb, s.z_write);
-            d.cmd_set_depth_compare_op(cb, s.z_op);
-            d.cmd_set_depth_bounds_test_enable(cb, false);
-            d.cmd_set_stencil_test_enable(cb, s.s_test);
-            for (k, face) in [(0usize, vk::StencilFaceFlags::FRONT), (1, vk::StencilFaceFlags::BACK)] {
-                let o = s.stencil[k];
-                d.cmd_set_stencil_op(cb, face, o.0, o.1, o.2, o.3);
-                d.cmd_set_stencil_reference(cb, face, o.4);
-                d.cmd_set_stencil_compare_mask(cb, face, o.5);
-                d.cmd_set_stencil_write_mask(cb, face, o.6);
+            let c = &mut self.gfx_state;
+            if !c.fixed {
+                d.cmd_set_line_width(cb, 1.0);
+                d.cmd_set_rasterizer_discard_enable(cb, false);
+                d.cmd_set_depth_bounds_test_enable(cb, false);
+                c.fixed = true;
             }
-            d.cmd_set_depth_bias_enable(cb, s.bias.is_some());
-            if let Some((k, c, sl)) = s.bias {
-                d.cmd_set_depth_bias(cb, k, c, sl);
-            } else {
-                d.cmd_set_depth_bias(cb, 0.0, 0.0, 0.0);
+            let raster = (s.cull, s.front, s.topology, s.restart);
+            if c.raster != Some(raster) {
+                d.cmd_set_cull_mode(cb, s.cull);
+                d.cmd_set_front_face(cb, s.front);
+                d.cmd_set_primitive_topology(cb, s.topology);
+                d.cmd_set_primitive_restart_enable(cb, s.restart);
+                c.raster = Some(raster);
             }
-            d.cmd_set_blend_constants(cb, &s.blend_constants);
+            let depth = (s.z_test, s.z_write, s.z_op);
+            if c.depth != Some(depth) {
+                d.cmd_set_depth_test_enable(cb, s.z_test);
+                d.cmd_set_depth_write_enable(cb, s.z_write);
+                d.cmd_set_depth_compare_op(cb, s.z_op);
+                c.depth = Some(depth);
+            }
+            let st = (s.s_test, s.stencil);
+            if c.stencil != Some(st) {
+                d.cmd_set_stencil_test_enable(cb, s.s_test);
+                for (k, face) in [(0usize, vk::StencilFaceFlags::FRONT), (1, vk::StencilFaceFlags::BACK)] {
+                    let o = s.stencil[k];
+                    d.cmd_set_stencil_op(cb, face, o.0, o.1, o.2, o.3);
+                    d.cmd_set_stencil_reference(cb, face, o.4);
+                    d.cmd_set_stencil_compare_mask(cb, face, o.5);
+                    d.cmd_set_stencil_write_mask(cb, face, o.6);
+                }
+                c.stencil = Some(st);
+            }
+            let bias = s.bias.map(|(k, cl, sl)| [k.to_bits(), cl.to_bits(), sl.to_bits()]);
+            if c.bias != Some(bias) {
+                d.cmd_set_depth_bias_enable(cb, s.bias.is_some());
+                if let Some((k, cl, sl)) = s.bias {
+                    d.cmd_set_depth_bias(cb, k, cl, sl);
+                } else {
+                    d.cmd_set_depth_bias(cb, 0.0, 0.0, 0.0);
+                }
+                c.bias = Some(bias);
+            }
+            let blend = s.blend_constants.map(f32::to_bits);
+            if c.blend != Some(blend) {
+                d.cmd_set_blend_constants(cb, &s.blend_constants);
+                c.blend = Some(blend);
+            }
             match args {
                 _ if clear_only => {}
                 DrawArgs::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),

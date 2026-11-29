@@ -19,6 +19,7 @@ pub mod compare;
 pub mod draws;
 pub mod exec;
 pub mod images;
+pub mod imports;
 pub mod livecheck;
 pub mod present;
 pub mod ww;

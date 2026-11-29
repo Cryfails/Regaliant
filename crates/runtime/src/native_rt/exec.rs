@@ -1342,6 +1342,8 @@ fn wb_apply(ptr: usize, heads: usize, k: u64) {
         let rec = unsafe { hdr.add(rdna::kernels::WB_GATHER_HEADER_DWORDS as usize + (slot & (n - 1)) as usize * rec_dw) };
         let page = unsafe { std::ptr::read_volatile(rec) } as u64;
         let base = MARKS_BASE + page * 4096;
+        // (Not imported, or it would not have come through the ring: its window wanted.)
+        super::imports::ask(base);
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
             while m != 0 {
@@ -5617,6 +5619,8 @@ struct XStats {
     /// that needed none (no page of theirs written by GPU work since the last drain).
     sync_skipped: u64,
     sync_drains: u64,
+    /// Imports: gathers recorded before a copy from imported guest memory.
+    import_gathers: u64,
     sync_late: u64,
     t_sync: Duration,
     sync_rereads: u64,
@@ -5671,6 +5675,16 @@ struct Run {
     /// `native syncups`: the pages GPU work wrote since the last drain (`drain_guest`): an upload
     /// or a wait's snapshot drains first only when its pages meet them.
     gpu_dirty: Pages,
+    /// The same since the last gather: a copy from imported guest memory needs a gather before it
+    /// only when its pages meet them (`imports`).
+    dirty_gather: Pages,
+    /// The pages GPU fills and copies wrote since the last drain: no store marks there, so they
+    /// reach guest memory by the range write-backs (the guest thread), not the gather: uploads
+    /// over them take the drained way.
+    dma_dirty: Pages,
+    /// Alone mode's guest memory imported into the executor's device (`DS_NATIVE_ALONE_IMPORTS=1`
+    /// with exact write-backs): the gather stores into it, the uploads copy from it.
+    imports: Option<super::imports::Imports>,
     /// Each queued op's arrival order (the walk's, across queues), parallel
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
@@ -6646,9 +6660,21 @@ impl Run {
             h.append(&mut acts);
             acts = h;
         }
+        // (Imports asked for or dropped since: made or dropped before the gather reads the table.)
+        if let Some(im) = self.imports.as_mut() {
+            if super::imports::pending() || im.has_graves() {
+                let _ = self.ex.flush();
+                let (dev, sem, v) = self.ex.timeline_info();
+                let passed = unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
+                im.service(&self.ex.gpu, v, passed);
+            }
+        }
         // (Exact write-backs: the dwords the work since the last gather stored, gathered after it
         // and written to guest memory first, NATIVE-DESIGN.md 7k.)
         let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
+        if gathered {
+            self.dirty_gather = Pages::default();
+        }
         let gather_k = if gathered { Some(self.ex.wb_gather(MARKS_BASE)?) } else { None };
         if acts.is_empty() && wbs.is_empty() && !gathered {
             return Ok(());
@@ -6686,6 +6712,10 @@ impl Run {
             if t.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                 *t = Some(Instant::now());
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
+                if let Some(im) = self.imports.as_ref() {
+                    let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
+                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB), {} gathers before such a copy", im.live(), im.made, im.made_bytes >> 20, im.dropped, im.fails, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.import_gathers);
+                }
             }
         }
         LAST_SENT_V.fetch_max(v, Ordering::Release);
@@ -6708,6 +6738,7 @@ impl Run {
             self.stats.sync_late += 1;
         }
         self.gpu_dirty = Pages::default();
+        self.dma_dirty = Pages::default();
         self.stats.sync_drains += 1;
         self.stats.t_sync += t.elapsed();
         static REP: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
@@ -6749,7 +6780,39 @@ impl Run {
         let before = (self.stats.pipes + self.stats.gfx_pipes, self.img.stats.now_fills + self.img.stats.refills, self.ex.stats.binds, self.ex.stats.wait_ns, self.stats.t_frame_wait);
         let r = match o {
             Op::Upload(mut v) => {
-                if alone() && SYNC_UPS.load(Ordering::Relaxed) {
+                // (`native coherent` with imports: what imported guest memory holds is copied by the
+                // GPU in its order, after a gather where GPU work wrote its pages since the last one;
+                // no drain, no read of it here. The rest as before, its windows asked for.)
+                let mut gpu_r = Ok(());
+                if alone() && COHERENT.load(Ordering::Relaxed) && self.imports.is_some() {
+                    let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
+                    let mut rest: Vec<(u64, Vec<u8>)> = Vec::new();
+                    {
+                        let im = self.imports.as_ref().unwrap();
+                        for (a, b) in v.drain(..) {
+                            let dma = self.dma_dirty.overlaps(a >> 12, (a + b.len() as u64 + PAGE - 1) >> 12);
+                            match im.covering(a, b.len() as u64).filter(|_| !dma) {
+                                Some((buf, off)) => copies.push((buf, off, a, b.len() as u64)),
+                                None => {
+                                    super::imports::ask(a);
+                                    rest.push((a, b));
+                                }
+                            }
+                        }
+                    }
+                    v = rest;
+                    if !copies.is_empty() {
+                        if copies.iter().any(|&(_, _, a, n)| self.dirty_gather.overlaps(a >> 12, (a + n + PAGE - 1) >> 12)) {
+                            let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
+                            let _ = self.guest_point(empty, None, true);
+                            self.stats.import_gathers += 1;
+                        }
+                        let bytes: u64 = copies.iter().map(|c| c.3).sum();
+                        gpu_r = self.ex.copy_imports(&copies);
+                        QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    }
+                }
+                if !v.is_empty() && alone() && SYNC_UPS.load(Ordering::Relaxed) {
                     if v.iter().any(|(a, b)| self.gpu_dirty.overlaps(*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)) {
                         self.drain_guest();
                     } else {
@@ -6762,11 +6825,15 @@ impl Run {
                     }
                     self.stats.sync_rereads += 1;
                 }
-                let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
-                let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
-                let r = self.ex.upload_many(&items);
-                QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
-                r
+                if v.is_empty() {
+                    gpu_r
+                } else {
+                    let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
+                    let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
+                    let r = self.ex.upload_many(&items);
+                    QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    gpu_r.and(r)
+                }
             }
             Op::Dispatch(d) => {
                 self.seq += 1;
@@ -6797,6 +6864,7 @@ impl Run {
                 self.ex.order();
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
+                    self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                 }
                 self.ex.fill(addr, bytes, value)
             }
@@ -6807,6 +6875,7 @@ impl Run {
                 }
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
+                    self.dma_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                 }
                 self.ex.copy(src, dst, bytes)
             }
@@ -7581,6 +7650,7 @@ impl Run {
             if SYNC_UPS.load(Ordering::Relaxed) {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
                 }
             }
         }
@@ -7820,6 +7890,7 @@ impl Run {
             if SYNC_UPS.load(Ordering::Relaxed) {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
                 }
             }
         }
@@ -8567,7 +8638,15 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), dma_dirty: Pages::default(), imports: None, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
+    // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
+    if exact_wb() && std::env::var("DS_NATIVE_ALONE_IMPORTS").ok().as_deref() == Some("1") && r.ex.gpu.ext_host.is_some() {
+        if let Some(g) = r.ex.wbg.as_ref() {
+            r.imports = Some(super::imports::Imports::new(g.table.ptr, MARKS_BASE, rdna::kernels::MARK_SPAN_BYTES));
+            crate::info!("native exec: alone mode: guest memory imported on demand (alignment {:#x})", r.ex.gpu.import_align);
+        }
+    }
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

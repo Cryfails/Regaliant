@@ -491,6 +491,10 @@ pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
 /// records; the others' marks are cleared and they are counted skipped (output dword 4): every
 /// store of the window written back through the host was ~1.4 G dwords at the boot. Binding 0 the
 /// written-bit map, binding 1 the host output (records from dword WB_GATHER_HEADER_DWORDS).
+/// Binding 3 a u64 (two u32) a 16 KiB block of the window: the device address of the block's
+/// guest memory imported (0 none, NATIVE-DESIGN.md 7k's fast form): a page with marked dwords
+/// whose block has one, wanted or not, has them stored straight into guest memory, in the GPU's
+/// order, and takes no record (counted in output dword 5).
 /// Push constants `{mask, mirror (low, high), unused}`.
 pub fn native_wb_gather() -> Vec<u32> {
     build_wb_gather().expect("native write-back gather kernel")
@@ -534,13 +538,13 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
     let wid_v = global(&mut b, p_in, StorageClass::Input);
     b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
-    let mut bufs = [0; 3];
+    let mut bufs = [0; 4];
     for (i, v) in bufs.iter_mut().enumerate() {
         *v = global(&mut b, p_st, StorageClass::StorageBuffer);
         b.decorate(*v, Decoration::DescriptorSet, [lit(0)]);
         b.decorate(*v, Decoration::Binding, [lit(i as u32)]);
     }
-    let (marks, out, wanted) = (bufs[0], bufs[1], bufs[2]);
+    let (marks, out, wanted, table) = (bufs[0], bufs[1], bufs[2], bufs[3]);
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
     let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
     let (c0, c1, c2, c3, c5, c31, c32, c33) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 5), c(&mut b, 31), c(&mut b, 32), c(&mut b, 33));
@@ -630,6 +634,68 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.selection_merge(l_recd, SelectionControl::NONE)?;
     b.branch_conditional(any, l_rec, l_recd, [])?;
     b.begin_block(Some(l_rec))?;
+    // (Its block imported: the marked dwords straight into guest memory, no record.)
+    let blk = b.shift_right_logical(u32t, None, page, c2)?;
+    let tlo_i = b.i_mul(u32t, None, blk, c2)?;
+    let thi_i = b.i_add(u32t, None, tlo_i, c1)?;
+    let ptlo = b.access_chain(p_u, None, table, [c0, tlo_i])?;
+    let pthi = b.access_chain(p_u, None, table, [c0, thi_i])?;
+    let tlo = b.load(u32t, None, ptlo, None, [])?;
+    let thi = b.load(u32t, None, pthi, None, [])?;
+    let tlo64 = b.u_convert(u64t, None, tlo)?;
+    let thi64 = b.u_convert(u64t, None, thi)?;
+    let thi64 = b.shift_left_logical(u64t, None, thi64, c32_64)?;
+    let ent = b.bitwise_or(u64t, None, tlo64, thi64)?;
+    let c0_64 = b.constant_bit64(u64t, 0);
+    let has = b.i_not_equal(bool_, None, ent, c0_64)?;
+    let (l_dir, l_ring, l_rd) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_rd, SelectionControl::NONE)?;
+    b.branch_conditional(has, l_dir, l_ring, [])?;
+    b.begin_block(Some(l_dir))?;
+    {
+        let page64 = b.u_convert(u64t, None, page)?;
+        let pofs = b.i_mul(u64t, None, page64, c4096_64)?;
+        let lid64 = b.u_convert(u64t, None, lid)?;
+        let lofs = b.i_mul(u64t, None, lid64, c128_64)?;
+        let sbase = b.i_add(u64t, None, mirror, pofs)?;
+        let sbase = b.i_add(u64t, None, sbase, lofs)?;
+        let c3_32 = c(&mut b, 3);
+        let pin = b.bitwise_and(u32t, None, page, c3_32)?;
+        let pin64 = b.u_convert(u64t, None, pin)?;
+        let dofs = b.i_mul(u64t, None, pin64, c4096_64)?;
+        let dbase = b.i_add(u64t, None, ent, dofs)?;
+        let dbase = b.i_add(u64t, None, dbase, lofs)?;
+        for j in 0..32u32 {
+            let kj = c(&mut b, j);
+            let sh = b.shift_right_logical(u32t, None, mw, kj)?;
+            let bit = b.bitwise_and(u32t, None, sh, c1)?;
+            let set = b.i_not_equal(bool_, None, bit, c0)?;
+            let (l_s, l_sd) = (b.id(), b.id());
+            b.selection_merge(l_sd, SelectionControl::NONE)?;
+            b.branch_conditional(set, l_s, l_sd, [])?;
+            b.begin_block(Some(l_s))?;
+            let off = b.constant_bit64(u64t, 4 * j as u64);
+            let sa = b.i_add(u64t, None, sbase, off)?;
+            let sp = b.convert_u_to_ptr(p_dev, None, sa)?;
+            let v = b.load(u32t, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            let da = b.i_add(u64t, None, dbase, off)?;
+            let dp = b.convert_u_to_ptr(p_dev, None, da)?;
+            b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.branch(l_sd)?;
+            b.begin_block(Some(l_sd))?;
+        }
+        let (l_dc, l_dcd) = (b.id(), b.id());
+        b.selection_merge(l_dcd, SelectionControl::NONE)?;
+        b.branch_conditional(is0, l_dc, l_dcd, [])?;
+        b.begin_block(Some(l_dc))?;
+        let c5_32 = c(&mut b, 5);
+        let pdir = b.access_chain(p_u, None, out, [c0, c5_32])?;
+        b.atomic_i_add(u32t, None, pdir, scope_dev, sem_none, c1)?;
+        b.branch(l_dcd)?;
+        b.begin_block(Some(l_dcd))?;
+    }
+    b.branch(l_rd)?;
+    b.begin_block(Some(l_ring))?;
     // Lane 0 takes a record; the others learn its slot.
     let (l_t, l_td) = (b.id(), b.id());
     b.selection_merge(l_td, SelectionControl::NONE)?;
@@ -654,11 +720,11 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let s_lane0 = b.phi(u32t, None, [(s_taken, l_take), (none, l_t)])?;
     b.branch(l_td)?;
     b.begin_block(Some(l_td))?;
-    let s_phi = b.phi(u32t, None, [(s_lane0, l_taken), (c0, l_rec)])?;
+    let s_phi = b.phi(u32t, None, [(s_lane0, l_taken), (c0, l_ring)])?;
     let slot = b.group_non_uniform_broadcast_first(u32t, None, scope_sg, s_phi)?;
     let room = b.i_not_equal(bool_, None, slot, none)?;
-    let (l_r, l_drop, l_rd) = (b.id(), b.id(), b.id());
-    b.selection_merge(l_rd, SelectionControl::NONE)?;
+    let (l_r, l_drop, l_rd2) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_rd2, SelectionControl::NONE)?;
     b.branch_conditional(room, l_r, l_drop, [])?;
     b.begin_block(Some(l_r))?;
     let sm = b.bitwise_and(u32t, None, slot, mask)?;
@@ -696,7 +762,7 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         let po = b.access_chain(p_u, None, out, [c0, oi])?;
         b.store(po, v, None, [])?;
     }
-    b.branch(l_rd)?;
+    b.branch(l_rd2)?;
     // Past the capacity: counted dropped (its dwords not written back).
     b.begin_block(Some(l_drop))?;
     let (l_dc, l_dcd) = (b.id(), b.id());
@@ -708,6 +774,8 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.atomic_i_add(u32t, None, pdrop, scope_dev, sem_none, c1)?;
     b.branch(l_dcd)?;
     b.begin_block(Some(l_dcd))?;
+    b.branch(l_rd2)?;
+    b.begin_block(Some(l_rd2))?;
     b.branch(l_rd)?;
     b.begin_block(Some(l_rd))?;
     // The mask word cleared (bits a store sets meanwhile stay).

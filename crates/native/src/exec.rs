@@ -93,7 +93,14 @@ pub struct WbGather {
     pub heads: Buffer,
     /// Gathers recorded.
     pub n: u64,
+    /// A u64 a `WB_TABLE_BLOCK` block of the window (host-visible, mapped): the device address of
+    /// the block's guest memory imported, 0 none (the gather's binding 3: its pages' marked dwords
+    /// stored straight into guest memory; the runtime's imports fill it).
+    pub table: Buffer,
 }
+
+/// The gather's table's block (`WbGather::table`): the guest mappings' granularity.
+pub const WB_TABLE_BLOCK: u64 = 16 << 10;
 
 /// Exact write-backs: the gathers whose heads are kept (`WbGather::heads`).
 pub const WB_HEADS: u64 = 4096;
@@ -236,6 +243,9 @@ pub struct Stats {
     pub wb_stuck: u64,
     /// Exact write-backs: gathers recorded (`wb_gather`).
     pub wb_gathers: u64,
+    /// Copies into the mirror from imported guest memory (`copy_imports`) and their bytes.
+    pub import_copies: u64,
+    pub import_bytes: u64,
 }
 
 struct InFlight {
@@ -656,14 +666,22 @@ impl Exec {
         let wanted_bytes = rdna::kernels::MARK_SPAN_BYTES / 4096 / 8;
         let wanted = self.gpu.buffer(wanted_bytes, true)?;
         unsafe { std::ptr::write_bytes(wanted.ptr, 0, wanted_bytes as usize) };
-        let binds = [rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Marks }, rdna::translate::Binding { binding: 1, kind: rdna::translate::BindingKind::Debug }, rdna::translate::Binding { binding: 2, kind: rdna::translate::BindingKind::Gds }];
+        let table_bytes = rdna::kernels::MARK_SPAN_BYTES / WB_TABLE_BLOCK * 8;
+        let table = self.gpu.buffer(table_bytes, true)?;
+        unsafe { std::ptr::write_bytes(table.ptr, 0, table_bytes as usize) };
+        let binds = [
+            rdna::translate::Binding { binding: 0, kind: rdna::translate::BindingKind::Marks },
+            rdna::translate::Binding { binding: 1, kind: rdna::translate::BindingKind::Debug },
+            rdna::translate::Binding { binding: 2, kind: rdna::translate::BindingKind::Gds },
+            rdna::translate::Binding { binding: 3, kind: rdna::translate::BindingKind::Watchdog },
+        ];
         let (set_layout, layout) = self.gpu.module_layout(&binds)?;
-        let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size)])?;
+        let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
         let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
         let heads = self.gpu.buffer(WB_HEADS * 4, true)?;
         unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 4) as usize) };
         self.wmarks = Some(b);
-        self.wbg = Some(WbGather { pipeline, layout, set, ring, wanted, heads, n: 0 });
+        self.wbg = Some(WbGather { pipeline, layout, set, ring, wanted, heads, n: 0, table });
         Ok(())
     }
 
@@ -945,6 +963,38 @@ impl Exec {
             }
         }
         self.record_uploads(&mut regions)
+    }
+
+    /// Copies into the mirror from imported guest memory, by the GPU in its order (alone mode's
+    /// fast coherence, NATIVE-DESIGN.md 7k): each (imported buffer, offset in it, guest address,
+    /// bytes), the mirror's pages claimed first; one light barrier after them, as `upload_many`.
+    pub fn copy_imports(&mut self, copies: &[(vk::Buffer, u64, u64, u64)]) -> Result<(), String> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        for &(_, _, g, n) in copies {
+            self.mirror.claim(&self.gpu, g, n)?;
+        }
+        let cb = self.cb()?;
+        let mut k = 0;
+        while k < copies.len() {
+            let src = copies[k].0;
+            let mut regions: Vec<vk::BufferCopy> = Vec::new();
+            while k < copies.len() && copies[k].0 == src {
+                let (_, so, g, n) = copies[k];
+                let dst = g - self.mirror.base;
+                match regions.last_mut() {
+                    Some(r) if r.src_offset + r.size == so && r.dst_offset + r.size == dst => r.size += n,
+                    _ => regions.push(vk::BufferCopy { src_offset: so, dst_offset: dst, size: n }),
+                }
+                self.stats.import_copies += 1;
+                self.stats.import_bytes += n;
+                k += 1;
+            }
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, src, self.mirror.buffer, &regions) };
+        }
+        self.need_light();
+        Ok(())
     }
 
     /// Records the copies of staged uploads into the mirror (`upload_many`).

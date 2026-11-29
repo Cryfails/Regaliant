@@ -786,6 +786,7 @@ pub const REMAP_PROTECT: u8 = 2;
 pub fn remapped(base: u64, len: u64, op: u8) {
     note_event(["commit", "decommit", "protection"][(op as usize).min(2)], base, len);
     crate::native_rt::ww::host_written(base, len);
+    crate::native_rt::imports::remapped(base, len);
     super::exec::note_remap_over_imports(base, len, op);
     super::precache::invalidate(base, len);
     super::homes::remapped(base, len);

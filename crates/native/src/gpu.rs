@@ -37,6 +37,10 @@ pub struct Gpu {
     /// VK_NV_shader_subgroup_partitioned is enabled (store marks' partitioned form,
     /// `Spec::marks_part`).
     pub partitioned: bool,
+    /// VK_EXT_external_memory_host (guest memory imported: alone mode's write-backs and copies
+    /// in the GPU's order, `import_host`), and its pointers' and sizes' alignment.
+    pub ext_host: Option<ash::ext::external_memory_host::Device>,
+    pub import_align: u64,
     mem: vk::PhysicalDeviceMemoryProperties,
     pub heap_layout: vk::DescriptorSetLayout,
     heap_pool: vk::DescriptorPool,
@@ -449,6 +453,16 @@ impl Gpu {
         if want_ext_mem {
             ext_names.push(ash::khr::external_memory_win32::NAME.as_ptr());
         }
+        let want_host = has_ext(ash::ext::external_memory_host::NAME);
+        if want_host {
+            ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        let import_align = {
+            let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+            unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
+            hp.min_imported_host_pointer_alignment.max(4096)
+        };
         let device_uuid = {
             let mut idp = vk::PhysicalDeviceIDProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut idp);
@@ -472,6 +486,7 @@ impl Gpu {
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let ckpt = want_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
         let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
+        let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
@@ -495,7 +510,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -527,6 +542,53 @@ impl Gpu {
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let ptr = if host { vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8 } else { std::ptr::null_mut() };
         Ok(Buffer { buffer, memory, address, size, ptr })
+    }
+
+    /// Host memory [ptr, ptr + size) (`import_align`ed, committed) imported as a buffer the GPU
+    /// reads and writes in place, by device address and as a copy source or target
+    /// (VK_EXT_external_memory_host). `ptr` is kept as the buffer's pointer; nothing is mapped.
+    /// Freed with `free_buffer`, after the GPU's last use of it; the host memory must stay
+    /// committed until then.
+    pub fn import_host(&self, ptr: u64, size: u64) -> Result<Buffer, String> {
+        let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
+        if ptr % self.import_align != 0 || size % self.import_align != 0 || size == 0 {
+            return Err(format!("import of {ptr:#x}+{size:#x} not aligned to {:#x}", self.import_align));
+        }
+        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        unsafe {
+            let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
+            if r != vk::Result::SUCCESS {
+                return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+            }
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+            let buffer = vkr(self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut ebi), None), "imported buffer")?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let bits = req.memory_type_bits & props.memory_type_bits;
+            let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let Some(mt) = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv)).or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) else {
+                self.device.destroy_buffer(buffer, None);
+                return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
+            };
+            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
+            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt).push_next(&mut imp).push_next(&mut fl);
+            let memory = match self.device.allocate_memory(&ai, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(format!("vkAllocateMemory(import {ptr:#x}+{size:#x}): {e}"));
+                }
+            };
+            if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+                return Err(format!("bind imported buffer: {e}"));
+            }
+            let address = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            Ok(Buffer { buffer, memory, address, size, ptr: ptr as *mut u8 })
+        }
     }
 
     pub fn free_buffer(&self, b: Buffer) {

@@ -1,0 +1,200 @@
+//! Alone mode's guest memory imported into the executor's device (NATIVE-DESIGN.md 7k, the fast
+//! form of the coherence model): the write-back gather stores the GPU's dwords straight into
+//! guest memory through these imports (`native::exec::WbGather::table`), and the mirror's copies
+//! of guest memory read it through them (`Exec::copy_imports`), both in the GPU's order, so no
+//! CPU thread has to wait for the GPU between a write-back and a copy.
+//!
+//! Windows of 16 MiB clipped to the guest mapping run there (main's import windows' size), made
+//! on demand from the executor's thread (`ask`: the gather's ring records, the uploads), dropped
+//! when their memory's mapping changes (`remapped`, from main's remap notice through
+//! `ww::host_written`) and freed once the executor's GPU has passed the work that may use them.
+
+use ::native::exec::WB_TABLE_BLOCK as BLOCK;
+use ::native::gpu::{Buffer, Gpu};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Import windows (main's import windows' size).
+const WINDOW: u64 = 16 << 20;
+/// Live imports at most: the driver's memory allocations are ~4,096 in all on Windows, and the
+/// executor's images and buffers take their share.
+const MAX_LIVE: usize = 1500;
+
+static ON: AtomicBool = AtomicBool::new(false);
+/// Guest addresses whose windows are wanted imported (blocks, deduplicated as they come).
+static ASKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Guest ranges whose mappings changed since the last service.
+static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// A guest address whose block is wanted imported (nothing before the imports exist).
+pub fn ask(addr: u64) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let b = addr & !(BLOCK - 1);
+    let mut g = ASKS.lock();
+    if g.last() != Some(&b) && g.len() < 1 << 16 {
+        g.push(b);
+    }
+}
+
+/// Main's remap notice (a mapping committed, decommitted or protected over [base, base + len)):
+/// the imports over it are dropped at the executor's next service.
+pub fn remapped(base: u64, len: u64) {
+    if ON.load(Ordering::Relaxed) && len != 0 {
+        DROPS.lock().push((base, len));
+    }
+}
+
+/// Asks or drops waiting for a service (a cheap look before flushing anything).
+pub fn pending() -> bool {
+    ON.load(Ordering::Relaxed) && (!ASKS.lock().is_empty() || !DROPS.lock().is_empty())
+}
+
+pub struct Imports {
+    base: u64,
+    span: u64,
+    /// The gather's table (mapped): a u64 a block, the device address of the block in its import.
+    table: *mut u64,
+    /// Live imports by start: (end, the imported buffer).
+    live: BTreeMap<u64, (u64, Buffer)>,
+    /// Dropped imports and the executor's timeline value after which nothing uses them.
+    graveyard: Vec<(u64, Buffer)>,
+    /// Windows whose imports failed, and how often (tried at most three times).
+    failed: HashMap<u64, u32>,
+    pub made: u64,
+    pub made_bytes: u64,
+    pub dropped: u64,
+    pub fails: u64,
+}
+
+// (The table's pointer is the executor's own mapping, used on its thread only.)
+unsafe impl Send for Imports {}
+
+impl Imports {
+    /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
+    pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
+        ON.store(true, Ordering::Relaxed);
+        Imports { base, span, table: table as *mut u64, live: BTreeMap::new(), graveyard: Vec::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
+    }
+
+    pub fn live(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn has_graves(&self) -> bool {
+        !self.graveyard.is_empty()
+    }
+
+    /// The table's entries of the blocks of [a, b) (block-aligned): the device addresses from
+    /// `addr` on, or 0.
+    fn set_blocks(&self, a: u64, b: u64, addr: Option<u64>) {
+        let mut g = a;
+        while g < b {
+            let i = ((g - self.base) / BLOCK) as usize;
+            let v = addr.map_or(0, |d| d + (g - a));
+            unsafe { std::ptr::write_volatile(self.table.add(i), v) };
+            g += BLOCK;
+        }
+    }
+
+    /// The import holding [addr, addr + n) whole: its buffer and the offset of `addr` in it.
+    pub fn covering(&self, addr: u64, n: u64) -> Option<(ash::vk::Buffer, u64)> {
+        let (&s, (e, b)) = self.live.range(..=addr).next_back()?;
+        (n > 0 && addr + n <= *e).then(|| (b.buffer, addr - s))
+    }
+
+    /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
+    /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
+    pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64) {
+        // (Imports nothing uses any more: freed, their pages unpinned.)
+        let mut k = 0;
+        while k < self.graveyard.len() {
+            if self.graveyard[k].0 <= passed {
+                let (_, b) = self.graveyard.swap_remove(k);
+                gpu.free_buffer(b);
+            } else {
+                k += 1;
+            }
+        }
+        // (A mapping changed: its imports leave the table now and the graveyard later.)
+        let drops = std::mem::take(&mut *DROPS.lock());
+        for (a, n) in drops {
+            let end = a.saturating_add(n);
+            let hits: Vec<u64> = self.live.range(..end).filter(|(_, (e, _))| *e > a).map(|(&s, _)| s).collect();
+            for s in hits {
+                if let Some((e, b)) = self.live.remove(&s) {
+                    self.set_blocks(s, e, None);
+                    self.graveyard.push((submitted, b));
+                    self.dropped += 1;
+                    self.failed.remove(&(s & !(WINDOW - 1)));
+                }
+            }
+        }
+        let mut asks = std::mem::take(&mut *ASKS.lock());
+        asks.sort_unstable();
+        asks.dedup();
+        let align = gpu.import_align.max(BLOCK);
+        for addr in asks {
+            if self.live.len() >= MAX_LIVE {
+                break;
+            }
+            if addr < self.base || addr >= self.base + self.span || self.covering(addr, 1).is_some() {
+                continue;
+            }
+            let lo = addr & !(WINDOW - 1);
+            if self.failed.get(&lo).copied().unwrap_or(0) >= 3 {
+                continue;
+            }
+            let hi = (lo + WINDOW).min(self.base + self.span);
+            let Some((vs, ve, _)) = crate::gpu::exec::mapping_run(addr, lo, hi) else { continue };
+            let (start, end) = (vs.max(lo).next_multiple_of(align), ve.min(hi) & !(align - 1));
+            if end <= start {
+                continue;
+            }
+            // (The parts of [start, end) no live import covers.)
+            let mut gaps: Vec<(u64, u64)> = Vec::new();
+            let mut at = start;
+            for (&s, (e, _)) in self.live.range(..end) {
+                if *e <= at {
+                    continue;
+                }
+                if s > at {
+                    gaps.push((at, s.min(end)));
+                }
+                at = at.max(*e);
+                if at >= end {
+                    break;
+                }
+            }
+            if at < end {
+                gaps.push((at, end));
+            }
+            for (g0, g1) in gaps {
+                let (g0, g1) = (g0.next_multiple_of(align), g1 & !(align - 1));
+                if g1 <= g0 {
+                    continue;
+                }
+                // (No protection over pages the driver pins: as main's imports.)
+                crate::hosted::disarm_if_armed(g0, g1 - g0);
+                crate::hostcensus::release(g0, g1 - g0);
+                match gpu.import_host(g0, g1 - g0) {
+                    Ok(b) => {
+                        self.set_blocks(g0, g1, Some(b.address));
+                        self.live.insert(g0, (g1, b));
+                        self.made += 1;
+                        self.made_bytes += g1 - g0;
+                    }
+                    Err(e) => {
+                        *self.failed.entry(lo).or_insert(0) += 1;
+                        self.fails += 1;
+                        if self.fails <= 8 {
+                            crate::warn!("native exec: alone mode: guest memory {g0:#x}..{g1:#x} not imported: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

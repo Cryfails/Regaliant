@@ -1658,7 +1658,7 @@ fn mapping(addr: u64) -> Option<(u64, u64)> {
 /// clipped to [lo, hi): the title maps buffers in pieces (e.g.
 /// sceKernelBatchMap in 64 KiB steps), and a buffer may span several.
 /// Returns [start, end) and the number of mappings.
-fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
+pub(crate) fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     use crate::mem::VmaKind;
     // (The mixed range's view windows and private memory apart.)
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);

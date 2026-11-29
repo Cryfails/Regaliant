@@ -73,6 +73,8 @@ pub struct IStats {
     /// a base outside guest memory.
     pub null_tsharps: u64,
     pub outside_tsharps: u64,
+    /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
+    pub null_retries: u64,
     /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
     /// those that could not be, those given up for a write of the executor's (`writable`) and
     /// for main's image of them gone or moved, and imports given back.
@@ -93,6 +95,8 @@ pub struct Reg {
     samplers: HashMap<u32, ([u32; 4], bool)>,
     /// Indices made (true) or that could not be (false, with why).
     made: HashMap<(u32, u32), Result<(), String>>,
+    /// Indices whose view was left null for memory not readable when made: not kept in `made`.
+    unreadable_view: HashSet<(u32, u32)>,
     pub images: HashMap<ImageKey, Img>,
     views: Vec<vk::ImageView>,
     /// Attachment views by (image, format, level, layer).
@@ -189,6 +193,11 @@ pub fn traced(h: u64) -> bool {
 fn trace_from() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Whether main's cache holds an image of exactly `key` (its memory may be given back since).
+fn main_holds(key: &ImageKey) -> bool {
+    crate::gpu::images::with(|im| im.keys_at(key.base).iter().any(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && same_class(k.format, key.format)))
 }
 
 /// Image bases whose users are logged (`DS_NATIVE_EXEC_IMAGE_USERS`, `prepare`).
@@ -356,7 +365,7 @@ impl Reg {
         let t = Tsharp::decode(raw);
         let key = Images::key_of(&t).ok_or_else(|| format!("T# format {} unsupported", t.format))?;
         // (No image for a T# whose base is not guest memory: `make_view`.)
-        if !crate::gpu::cp::guest_readable(key.base, 4) {
+        if !crate::gpu::cp::guest_readable(key.base, 4) && !main_holds(&key) {
             return Err(format!("T# base {:#x} outside guest memory", key.base));
         }
         self.resolve(ex, &key)
@@ -862,7 +871,10 @@ impl Reg {
         // descriptor. At the gate's first gameplay frames such T#s (bases like 0x24c18f130500,
         // 15898x3212 R16G16_UINT) made ~6 GB of images in ten seconds and video memory ran out,
         // run -192652; main's cache gives them its dummy.)
-        let in_guest = crate::gpu::cp::guest_readable(t.base, 4);
+        // (Or main holds an image of the T#'s own key: a texture whose guest memory was given back
+        // while main's cache keeps it and main's draws sample it; the executor's view of it was a
+        // null one, a 128x128x64 BC7 array a material pass samples, run -005727.)
+        let in_guest = crate::gpu::cp::guest_readable(t.base, 4) || Images::key_of(&t).is_some_and(|k| main_holds(&k));
         if !in_guest {
             self.stats.outside_tsharps += 1;
         }
@@ -885,6 +897,9 @@ impl Reg {
             }
             self.dummy_at.insert((i, storage));
             self.stats.null_tsharps += 1;
+            if !in_guest {
+                self.unreadable_view.insert((i, storage as u32));
+            }
             return Ok(());
         };
         // (A stencil plane the draws bind, sampled as R8_UINT: the depth image's stencil aspect.)
@@ -1107,7 +1122,14 @@ impl Reg {
             self.stats.failed += 1;
             *self.why.entry(e.chars().take(60).collect()).or_insert(0) += 1;
         }
-        self.made.insert(k, r.clone());
+        // (A view left null for memory not readable then is made again at its next use: a
+        // streamed texture's memory is mapped later, and its view made before stayed a null one
+        // for good, a 128x128x64 BC7 array a material pass samples among them, run -005118.)
+        if !self.unreadable_view.remove(&k) {
+            self.made.insert(k, r.clone());
+        } else {
+            self.stats.null_retries += 1;
+        }
         r
     }
 

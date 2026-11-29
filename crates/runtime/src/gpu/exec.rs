@@ -4988,6 +4988,7 @@ pub(super) fn push_line() -> String {
         }
         + &place_census_line()
         + &super::takealloc::report()
+        + &super::reuse::line(profile_flips())
 }
 
 /// Why batched programs' commands did not join the open batched dispatch
@@ -20546,6 +20547,9 @@ impl Exec {
     fn bind_stage(&mut self, p: &mut Prepared, allow_shadow: bool) -> Result<Bound, String> {
         if replay_census_on() {
             replay_census(p, self.deferred);
+        }
+        if super::reuse::on() {
+            super::reuse::note(p, self.c2_kind(), CUR_PACKET.with(|c| c.get()), super::FRAMES.load(Ordering::Relaxed));
         }
         // (Its placements counted by where the stage was made, for
         // `DS_FE2_CALLERS`.)

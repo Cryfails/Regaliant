@@ -2730,7 +2730,7 @@ impl Cp {
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
             self.cur_packet = cur;
-            if super::exec::replay_census_on() {
+            if super::exec::replay_census_on() || super::reuse::on() {
                 super::exec::CUR_PACKET.with(|c| c.set(cur));
             }
             self.cur_opcode = opcode;
@@ -6337,7 +6337,7 @@ impl Cp {
                 crate::info!("cb shape: packet {} at {cur:#x}{}", op_name(opcode), self.held_tag());
             }
             self.cur_packet = cur;
-            if super::exec::replay_census_on() {
+            if super::exec::replay_census_on() || super::reuse::on() {
                 super::exec::CUR_PACKET.with(|c| c.set(cur));
             }
             self.cur_opcode = opcode;

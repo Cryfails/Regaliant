@@ -61,6 +61,11 @@ struct Presenter {
     shader_box: Option<TextBox>,
     /// The test menu's copy notice (`crate::testmenu::notice_picture`), made on first use.
     menu_box: Option<TextBox>,
+    /// The test menu's window, its tooltip (a fixed image) and the layout last drawn
+    /// (`crate::menubox`), made on first use.
+    menu_panel: Option<TextBox>,
+    menu_float: Option<TextBox>,
+    menu_layout: Option<(u64, std::sync::Arc<crate::menubox::Layout>)>,
     /// The last present's id on this swapchain (`DS_PRESENT_STATS=1`: `waiter`).
     present_id: u64,
 }
@@ -296,8 +301,8 @@ unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, 
     // A size whose image or staging buffers could not be made, and when: tried again after 2 s,
     // not every frame.
     static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
-    // (The text entry's box, or the save list's: `hle::libs::savedata`, or the test menu's.)
-    let Some((generation, content)) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay).or_else(crate::testmenu::overlay) else { return };
+    // (The text entry's box, or the save list's: `hle::libs::savedata`.)
+    let Some((generation, content)) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay) else { return };
     let c = ctx();
     let (rx, ry, rw, rh) = picture;
     let (w, h) = crate::textbox::size_for(rh, &content);
@@ -327,6 +332,82 @@ unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, 
         let x = rx + (rw - w) / 2;
         let y = (ry + rh * 38 / 100).saturating_sub(h / 2).max(ry);
         blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, (x, y, w, h));
+    }
+}
+
+/// Draws the test menu's window (`crate::testmenu`, `crate::menubox`) over the frame in `dst`
+/// (TRANSFER_DST_OPTIMAL) where the player put it, with its tooltip. The window is blitted in runs
+/// of rows so that its corners are rounded (no pipeline, no blending), and is drawn again only when
+/// its content changes: a drag moves the blit alone.
+unsafe fn draw_test_menu(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) {
+    static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
+    let Some((generation, view)) = crate::testmenu::view() else { return };
+    let (rx, ry, rw, rh) = picture;
+    let layout = match &p.menu_layout {
+        Some((g, l)) if *g == generation => l.clone(),
+        _ => {
+            let l = std::sync::Arc::new(crate::menubox::layout(&view));
+            p.menu_layout = Some((generation, l.clone()));
+            l
+        }
+    };
+    let s = crate::menubox::scale(rw, rh, &layout);
+    let (w, h) = crate::menubox::panel_size(&layout, s);
+    if w > rw || h > rh || FAILED.lock().is_some_and(|(sz, at)| sz == (w, h) && at.elapsed() < std::time::Duration::from_secs(2)) {
+        return;
+    }
+    let c = ctx();
+    unsafe {
+        if !ensure_box(&p.fences, slot, &mut p.menu_panel, w, h, "test menu") {
+            if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(sz, _)| sz != (w, h)) {
+                crate::warn!("test menu: no image of {w}x{h} for it (tried again every 2 s)");
+            }
+            return;
+        }
+        let hdr = p.hdr;
+        let t = p.menu_panel.as_mut().unwrap();
+        let key = (generation, rh, hdr);
+        if t.key != Some(key) {
+            let (mut px, _, _) = crate::menubox::render(&view, s);
+            if hdr {
+                crate::textbox::to_pq(&mut px, 203.0);
+            }
+            upload_box(cmd, t, slot, &px);
+            t.key = Some(key);
+        }
+        // Where the window is: the player's spot, kept on the picture. The window thread hit-tests
+        // against it.
+        let pos = crate::menubox::clamp_pos(crate::testmenu::pos(), layout.w, (rw as f32 / s, rh as f32 / s));
+        let origin = ((rx as f32 + pos.0 * s).round(), (ry as f32 + pos.1 * s).round());
+        crate::testmenu::set_placed(origin, s, picture, layout.clone());
+        let regions: Vec<_> = crate::menubox::blit_list(w, h, crate::menubox::corner_px(s), (origin.0 as i32, origin.1 as i32), (rx as i32, ry as i32, (rx + rw) as i32, (ry + rh) as i32));
+        // Over the frame just blitted to `dst`.
+        barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        blit_regions(c, cmd, t.image, dst, &regions);
+        // The tooltip, over the window.
+        let Some((fgen, f, anchor)) = crate::testmenu::float() else { return };
+        let (cw, ch) = crate::menubox::float_canvas(s);
+        let (fw, fh) = crate::menubox::float_size(&f, s);
+        if fw == 0 || fh == 0 || fw > cw || fh > ch || fw > rw || fh > rh {
+            return;
+        }
+        if !ensure_box(&p.fences, slot, &mut p.menu_float, cw, ch, "test menu tooltip") {
+            return;
+        }
+        let t = p.menu_float.as_mut().unwrap();
+        let key = (fgen, rh, hdr);
+        if t.key != Some(key) {
+            let (mut px, _, _) = crate::menubox::render_float(&f, s);
+            if hdr {
+                crate::textbox::to_pq(&mut px, 203.0);
+            }
+            upload_box(cmd, t, slot, &px);
+            t.key = Some(key);
+        }
+        let x = (anchor.0.round() as i64).clamp(rx as i64, (rx + rw - fw) as i64) as u32;
+        let y = (anchor.1.round() as i64).clamp(ry as i64, (ry + rh - fh) as i64) as u32;
+        barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, fw, fh), dst, (x, y, fw, fh));
     }
 }
 
@@ -898,6 +979,9 @@ pub fn init(title: &str) -> Result<(), String> {
             perf_box: None,
             shader_box: None,
             menu_box: None,
+            menu_panel: None,
+            menu_float: None,
+            menu_layout: None,
             present_id: 0,
         };
         super::framewatch::init_from_env();
@@ -1075,7 +1159,9 @@ pub fn present(src: Source) -> bool {
                 w.record(cmd, f, from, from_layout, fw, fh);
             }
         }
-        // The system text box (the character's name) over the frame.
+        // The test menu's window over the frame, then the system text box (the character's name) over
+        // it (the name entry opens from the menu).
+        draw_test_menu(p, cmd, f, dst, (rx, ry, rw, rh));
         draw_text_box(p, cmd, f, dst, (rx, ry, rw, rh));
         // The performance overlay (a PC setting) in the picture's corner.
         draw_perf(p, cmd, f, dst, (rx, ry, rw, rh));
@@ -1223,6 +1309,18 @@ pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
         let w = ((dh as u64 * sw as u64 + sh as u64 / 2) / sh as u64).clamp(1, dw as u64) as u32;
         ((dw - w) / 2, 0, w, dh)
     }
+}
+
+/// 1:1 blits of the listed (source, destination) rectangles (x, y, width, height) of `src`
+/// (TRANSFER_SRC_OPTIMAL) to `dst` (TRANSFER_DST_OPTIMAL), in one command.
+fn blit_regions(c: &super::Ctx, cmd: vk::CommandBuffer, src: vk::Image, dst: vk::Image, list: &[([u32; 4], [u32; 4])]) {
+    if list.is_empty() {
+        return;
+    }
+    let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+    let corners = |[x, y, w, h]: [u32; 4]| [vk::Offset3D { x: x as i32, y: y as i32, z: 0 }, vk::Offset3D { x: (x + w) as i32, y: (y + h) as i32, z: 1 }];
+    let regions: Vec<vk::ImageBlit> = list.iter().map(|&(s, d)| vk::ImageBlit { src_subresource: layers, src_offsets: corners(s), dst_subresource: layers, dst_offsets: corners(d) }).collect();
+    unsafe { c.device.cmd_blit_image(cmd, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions, vk::Filter::NEAREST) };
 }
 
 /// A linear blit of rectangle `s` (x, y, width, height) of `src` to rectangle

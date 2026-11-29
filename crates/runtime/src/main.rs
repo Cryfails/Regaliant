@@ -51,6 +51,7 @@ mod vrr;
 mod tls;
 mod prepplay;
 mod quit;
+mod menubox;
 mod testmenu;
 
 use std::path::{Path, PathBuf};

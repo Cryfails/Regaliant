@@ -469,6 +469,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
         let result = match cmd {
             "press" => {
                 let names = parts.next().unwrap_or("");
+                // (R3 snaps the camera: `DS_SPIKE_CAP` ignores the next 90 flips.)
+                if names.to_ascii_lowercase().contains("r3") {
+                    gpu::vk::framewatch::guard(90);
+                }
                 match parts.next() {
                     Some(h) if h.ends_with("ms") => match h.trim_end_matches("ms").parse::<u64>() {
                         Ok(ms) => input::press_for(names, Duration::from_millis(ms)),
@@ -793,6 +797,8 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
                 match (side, x, y) {
                     (Some(sd @ ("l" | "r")), Some(x), Some(y)) => {
+                        // (A turn's start: `DS_SPIKE_CAP` ignores the next 30 flips.)
+                        gpu::vk::framewatch::guard(30);
                         input::hold_stick(sd == "r", x, y, Duration::from_millis(ms));
                         Ok(())
                     }

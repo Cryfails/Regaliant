@@ -9,6 +9,15 @@
 //! `DS_FRAME_WATCH=2` also keeps the last 8 frames at 480x270 and saves the frames before, at
 //! and after a flash of 8 cells or more as `flash_<ms>_{a,b,c}.png` (at most 60, or
 //! `DS_FRAME_WATCH_SAVES`; from the log time `DS_FRAME_WATCH_FROM` in ms on, when given).
+//!
+//! `DS_SPIKE_CAP=1` (diagnosis, 2026-11-29: stretched triangles for one or two frames) turns the
+//! watch on and keeps the last `SPK_RING` frames at 960x540. A spike is an A B A or A B B A
+//! pattern in the grid: at least `SPK_CELLS` cells where the frames outside agree within
+//! `SPK_AGREE` and every bad frame differs from both of them by `SPK_JUMP` or more. Its frames, 3
+//! before to 2 after, are saved as `spike_<flip>_<frame's flip>_<pre|bad|post>.png` in the run
+//! directory (at most `DS_SPIKE_CAP_MAX`, default 40), with one log line naming the cells.
+//! Patterns within 90 flips after a `press r3` control and 30 after a `stick` control (camera
+//! snaps and turn starts) are ignored (`guard`). Without the variable nothing of this runs.
 
 use ash::vk;
 use std::collections::VecDeque;
@@ -50,6 +59,53 @@ fn save_from() -> f64 {
 /// Frames watched, flash frames, flash frames with a quarter of the picture or more.
 pub static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// `DS_SPIKE_CAP=1`: spikes' frames saved (see the module notes).
+pub static SPIKE: AtomicBool = AtomicBool::new(false);
+const SPK_W: u32 = 960;
+const SPK_H: u32 = 540;
+/// Frames kept (the presenter collects 2 frames behind; a dump spans at most 7).
+const SPK_RING: usize = 12;
+/// Frames a dump reads back at most: 3 before, 2 bad, 2 after.
+const SPK_MAX_FRAMES: usize = 7;
+const SPK_CELLS: usize = 3;
+const SPK_AGREE: i32 = 8;
+const SPK_JUMP: i32 = 20;
+/// Spikes found, dumped, ignored by a guard window.
+pub static SPIKE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Flip windows [from, until] in which spikes are ignored (`guard`), the last 16.
+static GUARDS: parking_lot::Mutex<VecDeque<(u64, u64)>> = parking_lot::Mutex::new(VecDeque::new());
+
+fn spike_max() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_SPIKE_CAP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
+
+/// Ignores spikes over the next `flips` flips from now (controls that snap or start turning the
+/// camera: `press r3`, `stick`). Nothing without `DS_SPIKE_CAP`.
+pub fn guard(flips: u64) {
+    if !SPIKE.load(Relaxed) {
+        return;
+    }
+    let f = SHOWN_FLIP.load(Relaxed);
+    let mut g = GUARDS.lock();
+    g.push_back((f, f + flips));
+    if g.len() > 16 {
+        g.pop_front();
+    }
+}
+
+fn guarded(lo: u64, hi: u64) -> bool {
+    GUARDS.lock().iter().any(|&(a, b)| a <= hi && b >= lo)
+}
+
+/// A spike waiting for its frames after the bad ones.
+struct SpikePending {
+    /// The bad frames' log times (one or two).
+    bad: Vec<f64>,
+    flip: u64,
+    line: String,
+}
+
 /// `DS_FRAME_WATCH=1` turns it on at start.
 pub fn init_from_env() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -64,6 +120,10 @@ fn init_env() {
             SAVE.store(true, Relaxed);
         }
         _ => {}
+    }
+    if std::env::var("DS_SPIKE_CAP").ok().as_deref() == Some("1") {
+        ON.store(true, Relaxed);
+        SPIKE.store(true, Relaxed);
     }
 }
 
@@ -91,7 +151,16 @@ pub struct Watch {
     ring: Vec<(vk::Image, vk::DeviceMemory)>,
     ring_t: Vec<f64>,
     ring_next: usize,
+    /// The kept frames' size (`RW`x`RH`, or `SPK_W`x`SPK_H` with `SPIKE`).
+    ring_w: u32,
+    ring_h: u32,
     saved: u32,
+    /// `SPIKE`: the last frames' log time, flip and grid; a spike waiting for its later frames;
+    /// frames to pass before the next spike is looked for; dumps made.
+    spk_hist: VecDeque<(f64, u64, [u8; CELLS])>,
+    spk_pending: Option<SpikePending>,
+    spk_skip: u32,
+    spk_dumps: u32,
     /// The saves' command buffer and fence (its own pool), and host buffer for three frames.
     pool: Option<vk::CommandPool>,
     one_shot: Option<(vk::CommandBuffer, vk::Fence)>,
@@ -132,23 +201,56 @@ impl Watch {
             let left_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-leftout.bin")).ok());
             let mut ring = Vec::new();
             let (mut pool, mut one_shot, mut ring_buf) = (None, None, None);
-            if SAVE.load(Relaxed) {
+            let spike = SPIKE.load(Relaxed);
+            let (ring_w, ring_h, ring_n, read_n) = if spike { (SPK_W, SPK_H, SPK_RING, SPK_MAX_FRAMES) } else { (RW, RH, RING, 3) };
+            if SAVE.load(Relaxed) || spike {
                 let p = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string())?;
                 let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(p).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
                 let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
                 pool = Some(p);
                 one_shot = Some((cmd, fence));
-                ring_buf = Some(c.host_buffer(3 * (RW * RH * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST)?);
-                for _ in 0..RING {
-                    let ici = ici.extent(vk::Extent3D { width: RW, height: RH, depth: 1 });
+                ring_buf = Some(c.host_buffer(read_n as u64 * (ring_w * ring_h * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST)?);
+                for _ in 0..ring_n {
+                    let ici = ici.extent(vk::Extent3D { width: ring_w, height: ring_h, depth: 1 });
                     let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
                     let mem = c.alloc(c.device.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
                     c.device.bind_image_memory(img, mem, 0).map_err(|e| e.to_string())?;
                     ring.push((img, mem));
                 }
             }
-            crate::info!("frame watch: on (each presented frame's 16x9 brightness grid; one-frame flashes logged; frames-luma.bin{})", if ring.is_empty() { "" } else { "; large flashes' frames saved" });
-            Ok(Watch { image, memory, bufs, pending: vec![None; slots], pending_flip: vec![0; slots], flip_file, pending_draws: vec![0; slots], draws_file, pending_left: vec![0; slots], left_file, grids: VecDeque::new(), file, logged: 0, ring_t: vec![-1.0; ring.len()], ring, ring_next: 0, saved: 0, pool, one_shot, ring_buf })
+            crate::info!(
+                "frame watch: on (each presented frame's 16x9 brightness grid; one-frame flashes logged; frames-luma.bin{}{})",
+                if SAVE.load(Relaxed) { "; large flashes' frames saved" } else { "" },
+                if spike { "; spikes' frames saved at 960x540 (`DS_SPIKE_CAP`)" } else { "" }
+            );
+            Ok(Watch {
+                image,
+                memory,
+                bufs,
+                pending: vec![None; slots],
+                pending_flip: vec![0; slots],
+                flip_file,
+                pending_draws: vec![0; slots],
+                draws_file,
+                pending_left: vec![0; slots],
+                left_file,
+                grids: VecDeque::new(),
+                file,
+                logged: 0,
+                ring_t: vec![-1.0; ring.len()],
+                ring,
+                ring_next: 0,
+                ring_w,
+                ring_h,
+                saved: 0,
+                spk_hist: VecDeque::new(),
+                spk_pending: None,
+                spk_skip: 0,
+                spk_dumps: 0,
+                pool,
+                one_shot,
+                ring_buf,
+            })
         }
     }
 
@@ -213,7 +315,7 @@ impl Watch {
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-            let region = vk::ImageBlit { dst_offsets: [vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: RW as i32, y: RH as i32, z: 1 }], ..region };
+            let region = vk::ImageBlit { dst_offsets: [vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: self.ring_w as i32, y: self.ring_h as i32, z: 1 }], ..region };
             unsafe {
                 c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
                 c.device.cmd_blit_image(cmd, src, layout, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::LINEAR);
@@ -231,26 +333,50 @@ impl Watch {
     /// to a host buffer with the watch's own command buffer (their frames' command buffers are
     /// done: collected frames are), written on a thread.
     fn save(&mut self, at: f64, times: [(f64, char); 3]) {
-        let c = super::ctx();
-        let mut found = Vec::new();
-        for (t, tag) in times {
-            if let Some(i) = self.ring_t.iter().position(|&x| x == t) {
-                found.push((self.ring[i].0, tag));
-            }
-        }
-        let (Some((cmd, fence)), Some(&(buf, _, ptr)), Some(dir)) = (self.one_shot, self.ring_buf.as_ref(), crate::run_dir()) else { return };
-        if found.len() < 3 {
+        let ts: Vec<f64> = times.iter().map(|&(t, _)| t).collect();
+        let Some(dir) = crate::run_dir() else { return };
+        let Some(frames) = self.read_ring(&ts) else { return };
+        if frames.len() < 3 {
             return;
         }
-        let bytes = (RW * RH * 4) as u64;
+        let (w, h) = (self.ring_w, self.ring_h);
+        for (k, px) in frames {
+            let path = dir.join(format!("flash_{:.0}_{}.png", at, times[k].1));
+            let _ = std::thread::Builder::new().name("flash-shot".into()).spawn(move || {
+                let _ = std::fs::write(&path, crate::gpu::png::encode(w, h, &px));
+            });
+        }
+        self.saved += 1;
+    }
+
+    /// The kept frames recorded at the log times `times` (their frames collected, so their
+    /// copies are done), read back with the watch's own command buffer: (index in `times`,
+    /// RGBA pixels) for each one still kept. None when the read-back failed.
+    fn read_ring(&mut self, times: &[f64]) -> Option<Vec<(usize, Vec<u8>)>> {
+        let c = super::ctx();
+        let (Some((cmd, fence)), Some(&(buf, _, ptr))) = (self.one_shot, self.ring_buf.as_ref()) else { return None };
+        let room = if SPIKE.load(Relaxed) { SPK_MAX_FRAMES } else { 3 };
+        let mut found = Vec::new();
+        for (k, &t) in times.iter().enumerate() {
+            if let Some(i) = self.ring_t.iter().position(|&x| x == t) {
+                if found.len() < room {
+                    found.push((self.ring[i].0, k));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Some(Vec::new());
+        }
+        let (w, h) = (self.ring_w, self.ring_h);
+        let bytes = (w * h * 4) as u64;
         unsafe {
             if c.device.reset_fences(&[fence]).is_err() || c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).is_err() {
-                return;
+                return None;
             }
             c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
             let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
-            for (k, (img, _)) in found.iter().enumerate() {
-                let copy = vk::BufferImageCopy::default().buffer_offset(k as u64 * bytes).image_subresource(layers).image_extent(vk::Extent3D { width: RW, height: RH, depth: 1 });
+            for (n, (img, _)) in found.iter().enumerate() {
+                let copy = vk::BufferImageCopy::default().buffer_offset(n as u64 * bytes).image_subresource(layers).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
                 c.device.cmd_copy_image_to_buffer(cmd, *img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[copy]);
             }
             let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -258,17 +384,126 @@ impl Watch {
             c.device.end_command_buffer(cmd).ok();
             if c.submit(cmd, &[], &[], fence).is_err() || c.device.wait_for_fences(&[fence], true, 2_000_000_000).is_err() {
                 crate::warn!("frame watch: the kept frames could not be read back");
+                return None;
+            }
+            Some(found.iter().enumerate().map(|(n, &(_, k))| (k, std::slice::from_raw_parts(ptr.add((n as u64 * bytes) as usize), bytes as usize).to_vec())).collect())
+        }
+    }
+
+    /// `SPIKE`: notes the collected frame and looks for an A B A or A B B A pattern in the last
+    /// four grids; a spike found waits for its two later frames, then its frames are saved.
+    fn spike_step(&mut self, t: f64, flip: u64, grid: [u8; CELLS]) {
+        self.spk_hist.push_back((t, flip, grid));
+        if self.spk_hist.len() > SPK_RING {
+            self.spk_hist.pop_front();
+        }
+        if let Some(p) = self.spk_pending.as_ref() {
+            let last = *p.bad.last().unwrap_or(&-1.0);
+            match self.spk_hist.iter().position(|e| e.0 == last) {
+                Some(pos) if self.spk_hist.len() - 1 - pos >= 2 => {
+                    let p = self.spk_pending.take().unwrap();
+                    self.spike_dump(p);
+                    self.spk_skip = 2;
+                }
+                Some(_) => {}
+                None => self.spk_pending = None,
+            }
+            return;
+        }
+        if self.spk_skip > 0 {
+            self.spk_skip -= 1;
+            return;
+        }
+        let n = self.spk_hist.len();
+        if n < 4 {
+            return;
+        }
+        let g: Vec<&(f64, u64, [u8; CELLS])> = self.spk_hist.range(n - 4..).collect();
+        // Cells where the outer frames `a`, `z` agree and every bad frame jumps against both:
+        // (cell, the first bad frame's smaller jump, signed).
+        let cells = |a: &[u8; CELLS], bad: &[&[u8; CELLS]], z: &[u8; CELLS]| -> Vec<(usize, i32)> {
+            (0..CELLS)
+                .filter_map(|k| {
+                    let (pa, pz) = (a[k] as i32, z[k] as i32);
+                    if (pa - pz).abs() > SPK_AGREE {
+                        return None;
+                    }
+                    let mut first = 0;
+                    for (j, b) in bad.iter().enumerate() {
+                        let v = b[k] as i32;
+                        let (d1, d2) = (v - pa, v - pz);
+                        if d1.abs().min(d2.abs()) < SPK_JUMP {
+                            return None;
+                        }
+                        if j == 0 {
+                            first = if d1.abs() <= d2.abs() { d1 } else { d2 };
+                        }
+                    }
+                    Some((k, first))
+                })
+                .collect()
+        };
+        // Two bad frames (g[1], g[2]) first, then one (g[2] between g[1] and g[3]).
+        let two = cells(&g[0].2, &[&g[1].2, &g[2].2], &g[3].2);
+        let (found, bad, lo, hi) = if two.len() >= SPK_CELLS {
+            (two, vec![g[1].0, g[2].0], g[0].1, g[3].1)
+        } else {
+            let one = cells(&g[1].2, &[&g[2].2], &g[3].2);
+            if one.len() < SPK_CELLS {
                 return;
             }
-            for (k, (_, tag)) in found.iter().enumerate() {
-                let px = std::slice::from_raw_parts(ptr.add((k as u64 * bytes) as usize), bytes as usize).to_vec();
-                let path = dir.join(format!("flash_{:.0}_{tag}.png", at));
-                let _ = std::thread::Builder::new().name("flash-shot".into()).spawn(move || {
-                    let _ = std::fs::write(&path, crate::gpu::png::encode(RW, RH, &px));
-                });
-            }
+            (one, vec![g[2].0], g[1].1, g[3].1)
+        };
+        let event_flip = if bad.len() == 2 { g[1].1 } else { g[2].1 };
+        if guarded(lo, hi) {
+            SPIKE_STATS[2].fetch_add(1, Relaxed);
+            self.spk_skip = 2;
+            return;
         }
-        self.saved += 1;
+        SPIKE_STATS[0].fetch_add(1, Relaxed);
+        let list: Vec<String> = found.iter().map(|&(k, d)| format!("r{}c{} {:+}", k / CELLS_X, k % CELLS_X, d)).collect();
+        let line = format!(
+            "spike cap: a {}-frame spike at flip {event_flip} (flips {lo}..{hi}): {} of {CELLS} cells jumped (row, column, levels against the outer frames): {}",
+            bad.len(),
+            found.len(),
+            list.join(", ")
+        );
+        if self.spk_dumps >= spike_max() {
+            if SPIKE_STATS[0].load(Relaxed) <= 200 {
+                crate::info!("{line} (not saved: {} dumps made)", self.spk_dumps);
+            }
+            self.spk_skip = 2;
+            return;
+        }
+        self.spk_pending = Some(SpikePending { bad, flip: event_flip, line });
+    }
+
+    /// Saves a spike's frames, 3 before its first bad frame to 2 after its last.
+    fn spike_dump(&mut self, p: SpikePending) {
+        let (Some(&first), Some(&last)) = (p.bad.first(), p.bad.last()) else { return };
+        let (Some(i0), Some(i1)) = (self.spk_hist.iter().position(|e| e.0 == first), self.spk_hist.iter().position(|e| e.0 == last)) else { return };
+        let span: Vec<(f64, u64, &str)> = (i0.saturating_sub(3)..=(i1 + 2).min(self.spk_hist.len() - 1))
+            .map(|i| {
+                let (t, f, _) = self.spk_hist[i];
+                (t, f, if i < i0 { "pre" } else if i <= i1 { "bad" } else { "post" })
+            })
+            .collect();
+        let times: Vec<f64> = span.iter().map(|s| s.0).collect();
+        let Some(dir) = crate::run_dir() else { return };
+        let Some(frames) = self.read_ring(&times) else { return };
+        let (w, h) = (self.ring_w, self.ring_h);
+        let mut names = Vec::new();
+        for (k, px) in frames {
+            let name = format!("spike_{}_{}_{}.png", p.flip, span[k].1, span[k].2);
+            let path = dir.join(&name);
+            names.push(name);
+            let _ = std::thread::Builder::new().name("spike-shot".into()).spawn(move || {
+                let _ = std::fs::write(&path, crate::gpu::png::encode(w, h, &px));
+            });
+        }
+        self.spk_dumps += 1;
+        SPIKE_STATS[1].fetch_add(1, Relaxed);
+        crate::info!("{}; dump {} saved {} frames ({})", p.line, self.spk_dumps, names.len(), names.join(" "));
     }
 
     /// Reads slot `slot`'s copy (its fence waited for) and checks the frame before it.
@@ -306,6 +541,9 @@ impl Watch {
         if let Some(f) = self.left_file.as_mut() {
             let _ = f.write_all(&self.pending_left[slot].to_le_bytes());
         }
+        if SPIKE.load(Relaxed) {
+            self.spike_step(t, self.pending_flip[slot], grid);
+        }
         self.grids.push_back((t, grid));
         if self.grids.len() > 3 {
             self.grids.pop_front();
@@ -336,7 +574,7 @@ impl Watch {
                         crate::info!("{}", l.trim_end());
                     }
                 }
-                if n >= SAVE_CELLS && !self.ring.is_empty() && self.saved < save_max() && tm >= save_from() {
+                if n >= SAVE_CELLS && SAVE.load(Relaxed) && !self.ring.is_empty() && self.saved < save_max() && tm >= save_from() {
                     let times = [(self.grids[0].0, 'a'), (tm, 'b'), (self.grids[2].0, 'c')];
                     self.save(tm, times);
                 }
@@ -461,5 +699,14 @@ pub fn line() -> String {
     if n == 0 {
         return String::new();
     }
-    format!("    frame watch: {n} frames watched, {} one-frame flashes ({} over a quarter of the picture)\n", STATS[1].load(Relaxed), STATS[2].load(Relaxed))
+    let mut s = format!("    frame watch: {n} frames watched, {} one-frame flashes ({} over a quarter of the picture)\n", STATS[1].load(Relaxed), STATS[2].load(Relaxed));
+    if SPIKE.load(Relaxed) {
+        s.push_str(&format!(
+            "    spike cap (`DS_SPIKE_CAP`): {} one- or two-frame spikes, {} dumped, {} ignored after camera controls\n",
+            SPIKE_STATS[0].load(Relaxed),
+            SPIKE_STATS[1].load(Relaxed),
+            SPIKE_STATS[2].load(Relaxed)
+        ));
+    }
+    s
 }

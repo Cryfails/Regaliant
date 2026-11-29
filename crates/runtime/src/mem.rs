@@ -1751,6 +1751,9 @@ pub static WW_TAIL: [[std::sync::atomic::AtomicU64; 4]; 10] = [const { [const { 
 
 fn ww_note(who: usize, pages: u64, ns: u64, clean: bool, others: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    if crate::gpu::epochcensus::on() {
+        crate::gpu::epochcensus::query_note(others, ns);
+    }
     if ns >= 1_000_000 {
         let t = &WW_TAIL[who.min(9)];
         t[0].fetch_add(1, Relaxed);

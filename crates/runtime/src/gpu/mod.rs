@@ -17,6 +17,7 @@ pub mod slotcensus;
 pub mod hitch;
 pub mod runprobe;
 pub mod runcensus;
+pub mod epochcensus;
 pub mod smalltrack;
 /// Run-time switches for A/B measurements within one run (`tune <name>
 /// <value>`; slowly varying load from other GPU users cancels out), each

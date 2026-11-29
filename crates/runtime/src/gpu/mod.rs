@@ -226,7 +226,7 @@ pub mod tune {
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_compute_at", env: "DS_ASYNC_COMPUTE_AT", default: 1800, value: AtomicU64::new(UNSET) },
-        Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pkrtz_rtz", env: "DS_PKRTZ_RTZ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_gfx_fallback", env: "DS_ASYNC_GFX_FALLBACK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "uncapped_hz", env: "DS_UNCAPPED_HZ", default: 1000, value: AtomicU64::new(UNSET) },

@@ -2297,6 +2297,7 @@ pub mod resident;
 pub mod slab;
 pub mod timeline;
 pub mod replay;
+pub mod reuse;
 pub mod threadcpu;
 
 /// Fast non-cryptographic hashing for maps on the command processors' hot
@@ -3621,6 +3622,7 @@ pub fn reset_profile() {
     cp::reset_classes();
     exec::wb_census_reset();
     exec::replay_census_reset();
+    reuse::reset();
     exec::cpw_census_reset();
     pm4_census_reset();
     fe3_probe::reset();

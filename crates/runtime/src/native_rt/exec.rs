@@ -1233,6 +1233,13 @@ static WALK_HASH_MARKED: AtomicU64 = AtomicU64::new(0);
 /// were the executor's own once (`OWN_RETURNED`'s pages, `Rule::returned`).
 static WALK_MARKED_OWNERS: parking_lot::Mutex<Option<HashMap<u8, u64>>> = parking_lot::Mutex::new(None);
 
+/// `DS_NATIVE_EXEC_OWN_MEMO=0`: own ranges handed to a submission's snapshots at every read, as
+/// before the memo (`Front::own_to_snaps`).
+fn own_memo_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_OWN_MEMO").ok().as_deref() != Some("0"))
+}
+
 /// `DS_NATIVE_EXEC_WATCH_WRITE=<hex address>` (diagnosis).
 fn watch_write() -> Option<u64> {
     static V: OnceLock<Option<u64>> = OnceLock::new();
@@ -2713,7 +2720,7 @@ impl Front {
         // dispatches of a submission read the same ranges again and again, and this cost the
         // walk ~125-145 ms a gameplay flip, run -051141.)
         let key = (first, end, self.own_now_ver, self.snap_of.get(&self.queue).copied().unwrap_or(usize::MAX));
-        if !self.own_memo.insert(key) {
+        if own_memo_on() && !self.own_memo.insert(key) {
             return;
         }
         let mut parts: Vec<(u64, u64)> = Vec::new();

@@ -17475,11 +17475,12 @@ impl Exec {
         let mut chk = std::mem::take(&mut self.late_chk);
         self.late_seen = [(0, 0); 64];
         late.sort_unstable();
-        let mut ints: Vec<(u64, u64)> = Vec::with_capacity(late.len().min(64));
-        for &(a, b) in &late {
+        // (Each interval with the index of its first range in `late`.)
+        let mut ints: Vec<(u64, u64, usize)> = Vec::with_capacity(late.len().min(64));
+        for (i, &(a, b)) in late.iter().enumerate() {
             match ints.last_mut() {
                 Some(l) if a <= l.1 && b.max(l.1) - l.0 <= 256 * PAGE => l.1 = l.1.max(b),
-                _ => ints.push((a, b)),
+                _ => ints.push((a, b, i)),
             }
         }
         late_add(k, L_BATCHES, 1);
@@ -17499,10 +17500,18 @@ impl Exec {
             let up0 = self.fe2_up.len();
             let was_unsized = std::mem::replace(&mut self.fe2_unsized, false);
             let mut pages = 0;
-            for &(a, b) in &ints {
+            for (j, &(a, b, i0)) in ints.iter().enumerate() {
                 pages += (b - a) / PAGE;
-                if self.fe2_place_inner(a, b - a, false).is_none() {
+                // (Placed short or not at all: the readability of a granule in it changed since
+                // its binds (a mapping change, R2 then refused and the end taken from the table's
+                // run at its start). Each of its ranges is placed by itself then, as at its bind,
+                // so that the ranges past that run are not left stale.)
+                if !self.fe2_place_inner(a, b - a, false).is_some_and(|r| r.2 >= b - a) {
                     late_add(k, L_NONE, 1);
+                    let i1 = ints.get(j + 1).map_or(late.len(), |n| n.2);
+                    for &(x, y) in &late[i0..i1] {
+                        let _ = self.fe2_place_inner(x, y - x, false);
+                    }
                 }
             }
             self.fe2_unsized = was_unsized;

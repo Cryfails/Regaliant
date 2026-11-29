@@ -8962,6 +8962,44 @@ const SW_CHECK_MAX: usize = 4096;
 const SW_UNSET: u64 = u64::MAX;
 /// Ranges one command copies on the GPU at most (`Exec::sw_hits`).
 const SW_HITS_MAX: usize = 256;
+/// `tune gpu_stage_words`' executor kinds (`Exec::sw_kind`), per queue (graphics, compute): the
+/// command processor's own executor, held past a parallel run (`past_begin`), a held run's chunk
+/// (a parallel worker held, `held_chunk_begin`), a parallel worker (`par_worker`, `deferred`),
+/// held past a label wait (`past_begin_growing`) or other held recording.
+const SW_KINDS: [&str; 10] = ["gfx main", "gfx past a run", "gfx held-run chunk", "gfx worker", "gfx past a wait", "compute main", "compute past a run", "compute held-run chunk", "compute worker", "compute past a wait"];
+const SW_KIND_N: usize = SW_KINDS.len();
+/// Per `SW_WHY` and `SW_KINDS`: [waits kept on the CPU, ns].
+static SW_KEPT_BY: [[[AtomicU64; 2]; SW_KIND_N]; SW_WHY.len()] = [const { [const { [AtomicU64::new(0), AtomicU64::new(0)] }; SW_KIND_N] }; SW_WHY.len()];
+/// Modes 1-2, a held, past or worker executor's wait (`SWR_HELD`): what mode 3 would have done
+/// with it, per `SW_KINDS`: [copied on the GPU, then per `SW_WHY` the reason it would stay].
+static SW_HELD_WOULD: [[AtomicU64; 1 + SW_WHY.len()]; SW_KIND_N] = [const { [const { AtomicU64::new(0) }; 1 + SW_WHY.len()] }; SW_KIND_N];
+/// Waits kept for words the CPU interprets (`SWR_WORDS`) whose stage was then prepared again,
+/// per `SW_KINDS`: [the words it read the same after the wait (preparing with the earlier values
+/// would have been right), changed].
+static SW_WORDS_SAME: [[AtomicU64; 2]; SW_KIND_N] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; SW_KIND_N];
+/// CPU waits avoided (copies recorded), per `SW_KINDS`.
+static SW_AVOID_BY: [AtomicU64; SW_KIND_N] = [const { AtomicU64::new(0) }; SW_KIND_N];
+/// Mode >= 3: [copies recorded behind a barrier of their own (a held, past or worker executor,
+/// or a parallel run's part, whose batch may begin without its full barrier), copy checks
+/// (mode >= 2) dropped with their batch (never submitted)].
+static SW3: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Mode 4 (`Exec::sw_speculate`): [stages of the command processor's held executor prepared with
+/// words another queue's unfinished batch writes, no wait, their ranges, settles that checked
+/// such ranges (`Exec::sw_spec_changed`), of them dropped (a word differed), writers waited for
+/// at a settle, ns of those waits, speculations refused (too many ranges, unreadable, a home)].
+static SW4: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Ranges one held stretch speculates on at most (`Exec::sw_spec`).
+const SW_SPEC_MAX: usize = 1024;
+
+/// `tune gpu_stage_words`: what `Exec::sw_classify` found for a stage's reads: the ranges to
+/// copy on the GPU, their guest ranges, the latest compute batch writing them (still running) and
+/// their latest writer.
+struct SwPlan {
+    hits: Vec<SwHit>,
+    ranges: Vec<(u64, u64)>,
+    xc: Option<u64>,
+    latest: u64,
+}
 
 /// Batch `done` completed (its CP effects ran): the avoided waits on it and earlier batches
 /// timed, and (mode 2) the bytes of the ranges copied after them hashed as a CPU read would
@@ -9057,6 +9095,76 @@ fn gpu_words_line() -> String {
         total[1] as f64 / 1e6,
         if kept.is_empty() { "" } else { ": " },
         kept.join(", ")
+    ) + &gpu_words_kinds_line()
+}
+
+/// `tune gpu_stage_words`' second status line: by executor kind (`SW_KINDS`), the waits kept
+/// per reason, what mode 3 would have done with the held, past and worker executors' waits
+/// (modes 1-2), the waits for interpreted words whose words were the same after the wait, the
+/// waits avoided; mode >= 3's own barriers and dropped checks; mode 4's speculation.
+fn gpu_words_kinds_line() -> String {
+    let by = |c: &[[AtomicU64; 2]; SW_KIND_N]| -> String {
+        let v: Vec<String> = SW_KINDS
+            .iter()
+            .zip(c.iter())
+            .filter_map(|(k, x)| {
+                let (n, ns) = (x[0].load(Ordering::Relaxed), x[1].load(Ordering::Relaxed));
+                (n != 0).then(|| format!("{k} {n} ({:.1} ms)", ns as f64 / 1e6))
+            })
+            .collect();
+        v.join(", ")
+    };
+    let kept: Vec<String> = SW_WHY
+        .iter()
+        .zip(SW_KEPT_BY.iter())
+        .filter(|(_, c)| c.iter().any(|x| x[0].load(Ordering::Relaxed) != 0))
+        .map(|(w, c)| format!("{w} [{}]", by(c)))
+        .collect();
+    let would: Vec<String> = SW_KINDS
+        .iter()
+        .zip(SW_HELD_WOULD.iter())
+        .filter(|(_, c)| c.iter().any(|x| x.load(Ordering::Relaxed) != 0))
+        .map(|(k, c)| {
+            let rest: Vec<String> = SW_WHY.iter().zip(c[1..].iter()).filter_map(|(w, x)| {
+                let n = x.load(Ordering::Relaxed);
+                (n != 0).then(|| format!("{w} {n}"))
+            }).collect();
+            format!("{k}: copied {}{}{}", c[0].load(Ordering::Relaxed), if rest.is_empty() { "" } else { ", kept for " }, rest.join(", "))
+        })
+        .collect();
+    let same: Vec<String> = SW_KINDS
+        .iter()
+        .zip(SW_WORDS_SAME.iter())
+        .filter_map(|(k, x)| {
+            let (a, b) = (x[0].load(Ordering::Relaxed), x[1].load(Ordering::Relaxed));
+            (a + b != 0).then(|| format!("{k} {a} of {}", a + b))
+        })
+        .collect();
+    let avoided: Vec<String> = SW_KINDS
+        .iter()
+        .zip(SW_AVOID_BY.iter())
+        .filter_map(|(k, x)| {
+            let n = x.load(Ordering::Relaxed);
+            (n != 0).then(|| format!("{k} {n}"))
+        })
+        .collect();
+    let s3: Vec<u64> = SW3.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let s4: Vec<u64> = SW4.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!(
+        "    `gpu_stage_words` by executor kind: waits kept on the CPU by reason: {}; held, past and worker executors' waits (modes 1-2) as mode 3 would take them: {}; waits for words the CPU interprets whose words were the same after the wait: {}; waits avoided: {}; mode 3: {} copies behind a barrier of their own, {} checks dropped with their batch; mode 4: {} held stages prepared with words still being written ({} ranges), {} settles checked them, {} of them dropped (a word changed), {} writers waited for there ({:.1} ms), {} speculations refused\n",
+        if kept.is_empty() { "none".to_string() } else { kept.join("; ") },
+        if would.is_empty() { "none".to_string() } else { would.join("; ") },
+        if same.is_empty() { "none".to_string() } else { same.join(", ") },
+        if avoided.is_empty() { "none".to_string() } else { avoided.join(", ") },
+        s3[0],
+        s3[1],
+        s4[0],
+        s4[1],
+        s4[2],
+        s4[3],
+        s4[4],
+        s4[5] as f64 / 1e6,
+        s4[6]
     )
 }
 
@@ -13134,6 +13242,13 @@ pub struct Exec {
     sw_n: u64,
     /// The reason (`SW_WHY`) a stage's wait stays on the CPU, for its count.
     sw_why: Option<usize>,
+    /// The command's stage waited for words the CPU interprets (`SWR_WORDS`): its preparation
+    /// again compares them (`SW_WORDS_SAME`).
+    sw_words_wait: bool,
+    /// Mode 4: ranges the command processor's held executor read with another queue's batch
+    /// still writing them (writer, guest range, hash of the bytes then): checked when the stretch
+    /// settles (`sw_spec_changed`), dropped when one differs.
+    sw_spec: Vec<(u64, u64, u64, u64)>,
     join_acc: [u64; 11],
     /// `tune join`: resources the next `bind_stage` binds in place of its stage's own
     /// (`bind_only`; `join_fast`: the later command's buffers), and what its partial
@@ -15006,6 +15121,8 @@ impl Exec {
                 sw_hits: Vec::new(),
                 sw_n: 0,
                 sw_why: None,
+                sw_words_wait: false,
+                sw_spec: Vec::new(),
                 join_acc: [0; 11],
                 bind_items: Vec::new(),
                 join_reads: Vec::new(),
@@ -19850,8 +19967,8 @@ impl Exec {
                     F7_KEPT[k][0].fetch_add(1, Ordering::Relaxed);
                     F7_KEPT[k][1].fetch_add(ns, Ordering::Relaxed);
                     if let Some(r) = self.sw_why.take() {
-                        SW_KEPT[r][0].fetch_add(1, Ordering::Relaxed);
-                        SW_KEPT[r][1].fetch_add(ns, Ordering::Relaxed);
+                        self.sw_kept(r, 1, ns);
+                        self.sw_words_wait |= r == SWR_WORDS;
                     }
                 }
             }
@@ -19995,11 +20112,112 @@ impl Exec {
         if redone {
             return Err(SWR_REDONE);
         }
-        // (Held work's reads are checked again when it settles; a parallel worker's batch may lose
-        // its leading barrier to an earlier part of its run, `seamless_replay`.)
-        if self.held || self.past || self.past_grow || self.deferred || self.par_worker {
+        let mode = super::tune::gpu_stage_words();
+        // Modes 1-2: held, past and worker executors keep the wait (their reads are checked again
+        // when held work settles; a parallel worker's batch may lose its leading barrier to an
+        // earlier part of its run, `seamless_replay`). What mode 3 would do is counted.
+        // Mode 3 copies for them too: the copy is behind a barrier of its own there (`sw_copy`),
+        // a compute writer's wait goes with the closed batch (`Closed::xq`), a held batch keeps
+        // its leading barrier (never a pure part) and is checked at its settle as before.
+        if (self.held || self.past || self.past_grow || self.deferred || self.par_worker) && mode < 3 {
+            let would = self.sw_classify(reads, s).map(|_| ());
+            SW_HELD_WOULD[self.sw_kind()][would.map_or_else(|r| 1 + r, |()| 0)].fetch_add(1, Ordering::Relaxed);
             return Err(SWR_HELD);
         }
+        match self.sw_classify(reads, s) {
+            Ok(plan) => self.sw_commit(plan),
+            // (Mode 4: the command processor's held executor goes on with the words as read,
+            // checked when its stretch settles.)
+            Err(SWR_WORDS) if mode >= 4 && self.held && !self.par_worker => self.sw_speculate(reads).map_err(|()| SWR_WORDS),
+            Err(r) => Err(r),
+        }
+    }
+
+    /// `tune gpu_stage_words`' executor kind (`SW_KINDS`).
+    fn sw_kind(&self) -> usize {
+        let e = if self.par_worker || (self.deferred && !self.held) {
+            if self.held { 2 } else { 3 }
+        } else if self.past && !self.past_grow {
+            1
+        } else if self.held || self.past || self.past_grow || self.deferred {
+            4
+        } else {
+            0
+        };
+        5 * self.compute_cp as usize + e
+    }
+
+    /// `tune gpu_stage_words`: `n` waits kept on the CPU for reason `why` (a `SW_WHY` index),
+    /// `ns` long, counted (by kind too).
+    fn sw_kept(&self, why: usize, n: u64, ns: u64) {
+        SW_KEPT[why][0].fetch_add(n, Ordering::Relaxed);
+        SW_KEPT[why][1].fetch_add(ns, Ordering::Relaxed);
+        let k = &SW_KEPT_BY[why][self.sw_kind()];
+        k[0].fetch_add(n, Ordering::Relaxed);
+        k[1].fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// `tune gpu_stage_words` mode 4: the command processor's held executor (past a run or a
+    /// label wait) read words another queue's unfinished batch writes, some of them words the CPU
+    /// interprets. It goes on with them as read (they are the same after the wait almost always,
+    /// `SW_WORDS_SAME`) and keeps each such range with its writer and a hash of its bytes: when
+    /// the stretch settles, before anything recorded in it goes to the GPU, the writers are
+    /// waited for and the bytes compared (`sw_spec_changed`); any difference drops the stretch,
+    /// which is recorded again from memory as it is then (`Exec::past_drop`). Err: not taken (a
+    /// home, unreadable memory, too many ranges), the CPU waits.
+    fn sw_speculate(&mut self, reads: &[(u64, u64)]) -> Result<(), ()> {
+        let done = done_seq();
+        let mut add: Vec<(u64, u64, u64, u64)> = Vec::new();
+        for &(a, n) in reads {
+            let Some(w) = INFLIGHT.latest(&[(a, n)]).filter(|&x| x > done) else { continue };
+            // (A home holds GPU writes guest memory lacks until written back.)
+            if n == 0 || super::homes::overlaps(a, n) || !super::cp::guest_readable(a, n) {
+                SW4[6].fetch_add(1, Ordering::Relaxed);
+                return Err(());
+            }
+            add.push((w, a, n, f7_hash(a, n)));
+        }
+        if add.is_empty() || self.sw_spec.len() + add.len() > SW_SPEC_MAX {
+            SW4[6].fetch_add(1, Ordering::Relaxed);
+            return Err(());
+        }
+        SW4[0].fetch_add(1, Ordering::Relaxed);
+        SW4[1].fetch_add(add.len() as u64, Ordering::Relaxed);
+        self.sw_spec.extend_from_slice(&add);
+        Ok(())
+    }
+
+    /// Mode 4: a held stretch settles (`Cp::past_wait_settle`, `Cp::past_settle`), its other
+    /// checks passed: whether a range it read on speculation (`sw_speculate`) differs once its
+    /// writers completed (waited for here on the CPU, as the read would have waited), which
+    /// drops the stretch. The ranges are forgotten either way.
+    pub fn sw_spec_changed(&mut self) -> bool {
+        if self.sw_spec.is_empty() {
+            return false;
+        }
+        let spec = std::mem::take(&mut self.sw_spec);
+        SW4[2].fetch_add(1, Ordering::Relaxed);
+        let s = spec.iter().map(|e| e.0).max().unwrap_or(0);
+        if s > done_seq() {
+            let t = std::time::Instant::now();
+            FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
+            let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
+            wait_done(s);
+            tw.end(&self.name, || format!("wait: batch #{s} writing words read past a wait"));
+            SW4[4].fetch_add(1, Ordering::Relaxed);
+            SW4[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let changed = spec.iter().any(|&(_, a, n, h)| !super::cp::guest_readable(a, n) || f7_hash(a, n) != h);
+        if changed {
+            SW4[3].fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// `tune gpu_stage_words`: whether every word unfinished batches of other queues write in the
+    /// stage's `reads` (latest writer `s`) is one of its data loads, and the ranges to copy on the
+    /// GPU (`stage_words_on_gpu`, which commits them, `sw_commit`). Err: why not (`SW_WHY`).
+    fn sw_classify(&self, reads: &[(u64, u64)], s: u64) -> Result<SwPlan, usize> {
         if verify::enabled() || super::capture::capturing() || DEVICE_LOST.load(Ordering::Relaxed) {
             return Err(SWR_CHECKS);
         }
@@ -20132,6 +20350,14 @@ impl Exec {
         if xc.is_some_and(|c| super::tune::async_compute() == 1 || ctx().compute.is_none() || !xq_compute_batch(c)) {
             return Err(SWR_TIMELINE);
         }
+        Ok(SwPlan { hits, ranges, xc, latest })
+    }
+
+    /// `tune gpu_stage_words`: a stage's plan (`sw_classify`) taken: its compute writer waited for
+    /// on that queue's timeline, its ranges kept from batch-start copies and left for `sw_copy`.
+    fn sw_commit(&mut self, plan: SwPlan) -> Result<(), usize> {
+        let SwPlan { mut hits, ranges, xc, latest } = plan;
+        let done = done_seq();
         if self.f7_ranges.len() + ranges.len() > F7_RANGES_MAX {
             self.f7_ranges.retain(|e| e.2 > done);
             if self.f7_ranges.len() + ranges.len() > F7_RANGES_MAX {
@@ -20170,8 +20396,7 @@ impl Exec {
             self.c2_wait(4, t.elapsed().as_nanos() as u64);
             tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
         }
-        SW_KEPT[why][0].fetch_add(n.max(1), Ordering::Relaxed);
-        SW_KEPT[why][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.sw_kept(why, n.max(1), t.elapsed().as_nanos() as u64);
     }
 
     /// `tune gpu_stage_words`: the command's ranges (`sw_hits`) copied into its stages' SGPR
@@ -20239,6 +20464,16 @@ impl Exec {
             let c = ctx();
             let cmd = self.cmd();
             let bytes: u64 = copies.iter().map(|x| x.2.size).sum();
+            // (Mode >= 3: a held, past or worker executor's batch, or a parallel run's part, may
+            // begin without its full barrier (`seamless_replay` cuts it between pure parts of one
+            // run; an earlier part may be the writer): the copies behind a barrier of their own,
+            // after all earlier work on this queue.)
+            let own_barrier = mode >= 3 && (self.deferred || self.par_worker || self.held || self.past || self.past_grow || self.fe2_run.0 != 0);
+            if own_barrier {
+                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                unsafe { c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+                SW3[0].fetch_add(1, Ordering::Relaxed);
+            }
             unsafe {
                 for (src, dst_buf, r) in &copies {
                     c.device.cmd_copy_buffer(cmd, *src, *dst_buf, std::slice::from_ref(r));
@@ -20255,6 +20490,7 @@ impl Exec {
         }
         if by_cpu.is_empty() {
             SW[draw as usize].fetch_add(avoided, Ordering::Relaxed);
+            SW_AVOID_BY[self.sw_kind()].fetch_add(avoided, Ordering::Relaxed);
             // (Timed when the writer completes, `sw_done`.)
             let s = hits.iter().map(|h| h.s).max().unwrap_or(0);
             let mut g = SW_PEND.lock();
@@ -20277,8 +20513,7 @@ impl Exec {
             tw.end(&self.name, || format!("wait: batch #{late} writing inputs"));
         }
         SW[7].fetch_add(by_cpu.len() as u64, Ordering::Relaxed);
-        SW_KEPT[SWR_SOURCE][0].fetch_add(avoided.max(1), Ordering::Relaxed);
-        SW_KEPT[SWR_SOURCE][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.sw_kept(SWR_SOURCE, avoided.max(1), t.elapsed().as_nanos() as u64);
         for (h, host) in by_cpu {
             match host {
                 Some(p) if super::cp::guest_readable(h.a, h.n) => unsafe { std::ptr::copy_nonoverlapping(h.a as *const u8, p as *mut u8, h.n as usize) },
@@ -21525,6 +21760,12 @@ impl Exec {
     /// `past_commit` up to the submission of its closed batches (`Cp::held_commit` submits
     /// them between the held runs' chunks).
     pub fn past_commit_begin(&mut self) {
+        // (`gpu_stage_words` 4: every settle checks the ranges read on speculation before it
+        // commits, `sw_spec_changed`; one left here missed that check.)
+        if !self.sw_spec.is_empty() && self.sw_spec_changed() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::error!("gpu[{}]: gpu_stage_words 4: a held stretch committed with words read on speculation changed since (no settle check)", self.name));
+        }
         // Its forwarded copies become everyone's before its batches are
         // submitted (`forward::submitted` dates them).
         super::forward::hold_commit();
@@ -21571,6 +21812,11 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            // (`gpu_stage_words` checks of copies that never ran: not compared at the slot's reuse.)
+            if !s.sw_checks.is_empty() {
+                SW3[1].fetch_add(s.sw_checks.len() as u64, Ordering::Relaxed);
+                s.sw_checks.clear();
+            }
             s.seq = 0;
         }
         self.deferred = false;
@@ -21588,6 +21834,7 @@ impl Exec {
         self.held_extra.clear();
         self.repair = false;
         self.past_stale.clear();
+        self.sw_spec.clear();
     }
 
     /// A stretch into held batches begins: not stopped, nothing read or
@@ -21605,6 +21852,7 @@ impl Exec {
         self.past_stale.clear();
         self.past_stale_err = false;
         self.repair = false;
+        self.sw_spec.clear();
     }
 
     /// A parallel worker begins a chunk of a held run (`par::Run::held`): it records as the
@@ -22143,6 +22391,11 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            // (`gpu_stage_words` checks of copies that never ran: not compared at the slot's reuse.)
+            if !s.sw_checks.is_empty() {
+                SW3[1].fetch_add(s.sw_checks.len() as u64, Ordering::Relaxed);
+                s.sw_checks.clear();
+            }
             s.seq = 0;
         }
     }
@@ -22172,6 +22425,11 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            // (`gpu_stage_words` checks of copies that never ran: not compared at the slot's reuse.)
+            if !s.sw_checks.is_empty() {
+                SW3[1].fetch_add(s.sw_checks.len() as u64, Ordering::Relaxed);
+                s.sw_checks.clear();
+            }
             s.seq = 0;
         }
         self.held_promises.clear();
@@ -23846,6 +24104,7 @@ impl Exec {
     fn dispatch_inner(&mut self, cp: &Cp, mut groups: [u32; 3], initiator: u32, indirect: Option<u64>) -> Result<(), String> {
         self.sw_hits.clear();
         self.sw_n = 0;
+        self.sw_words_wait = false;
         if ballast_progs().is_empty() || ballast_progs().contains(&cs_addr(cp)) {
             ballast_cp(self.ballast_kind, cp.ballast_part());
         }
@@ -24170,8 +24429,14 @@ impl Exec {
                 explain_wait(&self.name, c, &[&p]);
             }
             if fwd_words.is_none() {
-                READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                let same = shaders::words_unchanged(&p);
+                READ_WAIT_WORDS[if same { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                // (`tune gpu_stage_words`: a wait for words the CPU interprets.)
+                if std::mem::take(&mut self.sw_words_wait) {
+                    SW_WORDS_SAME[self.sw_kind()][!same as usize].fetch_add(1, Ordering::Relaxed);
+                }
             }
+            self.sw_words_wait = false;
             p = match lod_measure {
                 true => shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?,
                 false => shaders::prepare_compute(cp, wave64)?,

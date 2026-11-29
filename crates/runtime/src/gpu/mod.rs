@@ -1725,7 +1725,10 @@ pub mod tune {
     /// import, after a wait for the writer on the GPU) instead of the CP waiting on the CPU for
     /// the writer. Pointers, descriptors and every other word the CPU interprets keep the wait.
     /// 0 off (the default, as before), 1 on, 2 on with a check (the bytes the CPU would have
-    /// read once the writer completed compared with what the GPU copied).
+    /// read once the writer completed compared with what the GPU copied). 3 as 2, and held, past
+    /// and parallel workers' executors copy too (behind a barrier of their own). 4 as 3, and the
+    /// command processor's held executor (past a run or a label wait) goes on with interpreted
+    /// words as read, checked when its stretch settles (dropped when one changed).
     #[inline]
     pub fn gpu_stage_words() -> u64 {
         get(217)

@@ -1179,8 +1179,8 @@ const SL_SCALING_OUTPUT_COLOR: u32 = 4;
 /// kBufferTypeExposure (sl_core_types.h of Streamline: `constexpr BufferType kBufferTypeExposure = 13;`).
 const SL_EXPOSURE: u32 = 13;
 /// kBufferTypeBiasCurrentColorHint (sl_core_types.h of Streamline: lerp(history, current, bias),
-/// 1 rejects the history). Read from the public header on main; TO CONFIRM against the vendored
-/// 2.14.16 SDK (the headers are not in this repo).
+/// 1 rejects the history). Confirmed in the shipped sl.dlss.dll: its buffer-type name switch maps
+/// 29 to kBufferTypeBiasCurrentColorHint (and 13 to kBufferTypeExposure).
 const SL_BIAS_CURRENT_COLOR: u32 = 29;
 /// ResourceLifecycle::eValidUntilEvaluate.
 const SL_VALID_UNTIL_EVALUATE: u32 = 2;

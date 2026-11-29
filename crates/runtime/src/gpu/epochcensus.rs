@@ -53,7 +53,12 @@ const D_END: usize = D_HIST + 3 * HB;
 const E_BASE: usize = D_END;
 const E_PER: usize = 18;
 const E_END: usize = E_BASE + 8 * E_PER;
-const TOTAL: usize = E_END;
+// E by the engine allocator owning the first MiB of a big take (`engine::owner`, 256 ids), front end
+// 2 takes only: takes, pages, call ns, takes with a bound, span bytes, bound bytes.
+const O_BASE: usize = E_END;
+const O_PER: usize = 6;
+const O_END: usize = O_BASE + 256 * O_PER;
+const TOTAL: usize = O_END;
 
 static G: [AtomicU64; TOTAL] = [const { AtomicU64::new(0) }; TOTAL];
 /// Graphics raises by cause (title submission, label wait adoption, par-run view sync), if a caller notes them.
@@ -169,6 +174,8 @@ pub fn note_take(base: u64, size: u64, who: usize, found: usize, start: (u64, u6
                 EP_FOUND.store(1, Relaxed);
             }
         }
+        // A bound told for a take that is not big (or on another path) must not leak into the next one.
+        let bound = BOUND.with(|b| b.replace(0));
         if pages >= 256 {
             let e = E_BASE + (kind * 2 + fe2 as usize) * E_PER;
             l[e] += 1;
@@ -184,9 +191,19 @@ pub fn note_take(base: u64, size: u64, who: usize, found: usize, start: (u64, u6
                 l[e + 8] += qns;
                 l[e + 9] += others;
             }
-            let bound = BOUND.with(|b| b.replace(0));
+            let o = O_BASE + crate::engine::owner(base) as usize * O_PER;
+            if fe2 {
+                l[o] += 1;
+                l[o + 1] += pages;
+                l[o + 2] += ns;
+            }
             if bound != 0 {
                 let span = pages * 4096;
+                if fe2 {
+                    l[o + 3] += 1;
+                    l[o + 4] += span;
+                    l[o + 5] += bound;
+                }
                 l[e + 10] += 1;
                 l[e + 11] += span;
                 l[e + 12] += bound;
@@ -378,6 +395,30 @@ pub fn report() -> String {
             }
             out += &(s + "\n");
         }
+    }
+    // E by owner: the big front end 2 takes, grouped by the allocator owning the take's first MiB.
+    let mut owners: Vec<usize> = (0..256).filter(|&o| g(O_BASE + o * O_PER) != 0).collect();
+    owners.sort_by_key(|&o| std::cmp::Reverse(g(O_BASE + o * O_PER + 2)));
+    if !owners.is_empty() {
+        let top: Vec<String> = owners
+            .iter()
+            .take(10)
+            .map(|&o| {
+                let q = O_BASE + o * O_PER;
+                let mut s = format!("owner {o}: {} takes, {:.0} pages each, {:.1} ms ({:.1} us a take)", g(q), g(q + 1) as f64 / g(q) as f64, g(q + 2) as f64 / 1e6, g(q + 2) as f64 / 1e3 / g(q) as f64);
+                if g(q + 3) != 0 {
+                    s += &format!(", span {:.2}x bound on {} takes ({:.0} KiB taken, {:.0} KiB bound a take)", g(q + 4) as f64 / g(q + 5).max(1) as f64, g(q + 3), g(q + 4) as f64 / 1024.0 / g(q + 3) as f64, g(q + 5) as f64 / 1024.0 / g(q + 3) as f64);
+                }
+                s
+            })
+            .collect();
+        out += &format!("    epoch census E, big front end 2 takes by the engine allocator owning the first MiB (by ns, top {}): {}\n", top.len(), top.join("; "));
+    }
+    let (bt, bs, bb): (u64, u64, u64) = (0..8).fold((0, 0, 0), |a, k| (a.0 + g(E_BASE + k * E_PER + 10), a.1 + g(E_BASE + k * E_PER + 11), a.2 + g(E_BASE + k * E_PER + 12)));
+    if bt == 0 {
+        out += "    epoch census E: no big take had a bound told (`set_bound` not called, or no binding on these takes)\n";
+    } else {
+        out += &format!("    epoch census E, span taken against bytes bound: {bt} big takes with a bound, {:.1} MiB taken, {:.1} MiB bound, {:.2}x overall\n", bs as f64 / 1048576.0, bb as f64 / 1048576.0, bs as f64 / bb.max(1) as f64);
     }
     out
 }

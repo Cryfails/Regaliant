@@ -32,7 +32,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 199] = [
+    static ALL: [Tunable; 200] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -230,8 +230,9 @@ pub mod tune {
         Tunable { name: "uncapped_hz", env: "DS_UNCAPPED_HZ", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_cs_groups", env: "DS_ASYNC_CS_GROUPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "upscale_exposure", env: "DS_UPSCALE_EXPOSURE", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "turn_wake", env: "DS_TURN_WAKE", default: 2, value: AtomicU64::new(UNSET) },
+    Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "take_by_alloc", env: "DS_TAKE_BY_ALLOC", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1544,6 +1545,13 @@ pub mod tune {
         get(198)
     }
 
+    /// 0 as before; 1: the census (`takealloc`): each front end 2 take is predicted quiet or fresh from the GPU
+    /// arena's allocation table and compared with what the write watch found; no behavior change.
+    #[inline]
+    pub fn take_by_alloc() -> u64 {
+        get(199)
+    }
+
     /// `forward_compute` is not 0.
     #[inline]
     pub fn forward_compute_on() -> bool {
@@ -2272,6 +2280,7 @@ pub mod par;
 pub mod prio;
 pub mod precache;
 pub mod fe2;
+pub mod takealloc;
 pub mod zk;
 pub mod kco;
 pub mod fe2census;

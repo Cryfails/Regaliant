@@ -4987,6 +4987,7 @@ pub(super) fn push_line() -> String {
             String::new()
         }
         + &place_census_line()
+        + &super::takealloc::report()
 }
 
 /// Why batched programs' commands did not join the open batched dispatch
@@ -16169,6 +16170,9 @@ impl Exec {
         // run has no claims.)
         let run = Some(self.fe2_share()).filter(|r| r.0 != 0 && super::fe2::run_any(r.0)).unwrap_or((0, 0));
         let mine_any = !mine.is_empty() || run.0 != 0;
+        if super::takealloc::on() {
+            super::takealloc::place(lo, hi, super::FRAMES.load(Ordering::Relaxed), super::fe2::caller_class());
+        }
         let m1 = rd();
         let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
         // Past a label wait the CPU may write the pages it rewrites every

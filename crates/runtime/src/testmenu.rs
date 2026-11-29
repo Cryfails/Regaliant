@@ -557,7 +557,8 @@ enum Boot {
     Tune(&'static str, u64),
     Notice(u8),
     PreloadOff,
-    /// Saved On for the 16-byte wait fix: applied once the flip counter passes `FORWARD_FROM`.
+    /// Saved On for the 16-byte wait fix: applied once the flip counter passes `FORWARD_FROM` (unused since 2026-11-29: on from boot).
+    #[allow(dead_code)]
     ForwardLater,
     /// The row's env var is set: it wins.
     EnvWins(&'static str),
@@ -577,7 +578,7 @@ fn boot_plan(saved: &[(String, bool)], env_set: &dyn Fn(&str) -> bool) -> Vec<(S
                 }
             }
             "record_defer" => push(if env_set("DS_RECORD_DEFER") { Boot::EnvWins("DS_RECORD_DEFER") } else { Boot::Tune("record_defer", if on { 15 } else { 5 }) }),
-            "forward_compute" if on => push(if env_set("DS_FORWARD_COMPUTE") { Boot::EnvWins("DS_FORWARD_COMPUTE") } else { Boot::ForwardLater }),
+            "forward_compute" => push(if env_set("DS_FORWARD_COMPUTE") { Boot::EnvWins("DS_FORWARD_COMPUTE") } else { Boot::Tune("forward_compute", on as u64) }),
             "shader_notice" => push(if env_set("DS_SHADER_NOTICE") { Boot::EnvWins("DS_SHADER_NOTICE") } else { Boot::Notice(if on { 2 } else { 0 }) }),
             "startup_preload" if !on => push(if env_set("DS_STARTUP_PRELOAD") { Boot::EnvWins("DS_STARTUP_PRELOAD") } else { Boot::PreloadOff }),
             "pkrtz_rtz" => push(if env_set("DS_PKRTZ_RTZ") { Boot::EnvWins("DS_PKRTZ_RTZ") } else { Boot::Tune("pkrtz_rtz", on as u64) }),
@@ -1647,7 +1648,7 @@ mod tests {
         assert_eq!(steps(saved("record_defer", false), &none), vec![Boot::Tune("record_defer", 5)]);
         assert_eq!(steps(saved("record_defer", false), &|e| e == "DS_RECORD_DEFER"), vec![Boot::EnvWins("DS_RECORD_DEFER")]);
         // The 16-byte wait fix: never at boot; saved On waits for the flip counter.
-        assert_eq!(steps(saved("forward_compute", true), &none), vec![Boot::ForwardLater]);
+        assert_eq!(steps(saved("forward_compute", true), &none), vec![Boot::Tune("forward_compute", 1)]);
         assert!(steps(saved("forward_compute", false), &none).is_empty());
         assert_eq!(steps(saved("shader_notice", false), &none), vec![Boot::Notice(0)]);
         assert_eq!(steps(saved("startup_preload", false), &none), vec![Boot::PreloadOff]);

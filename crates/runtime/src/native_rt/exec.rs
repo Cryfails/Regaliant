@@ -1085,6 +1085,15 @@ fn evict_keep() -> Option<u64> {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_EVICT_KEEP").ok().and_then(|v| v.parse().ok()))
 }
 
+fn depth_watch() -> (u64, u64) {
+    static V: OnceLock<(u64, u64)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let b = std::env::var("DS_NATIVE_EXEC_DEPTH_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        let f = std::env::var("DS_NATIVE_EXEC_DEPTH_WATCH_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        (b, f)
+    })
+}
+
 fn drift() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -5436,6 +5445,35 @@ impl Run {
                     // (The title's flip this one is, the numbering the comparison and the traces'
                     // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
                     self.img.title_flip = tag;
+                    // (`DS_NATIVE_EXEC_DEPTH_WATCH=<hex base>`, diagnosis: from the title's flip
+                    // `DS_NATIVE_EXEC_DEPTH_WATCH_FROM` on, the executor's depth image at that base read
+                    // back after each flip's work: the share of its texels at 0 and at 1 and their
+                    // mean, a line a flip in depth-watch.csv.)
+                    let (wb, wf) = depth_watch();
+                    if wb != 0 && tag >= wf {
+                        let key = self.img.images.keys().find(|k| k.base == wb && crate::gpu::images::is_depth(k.format)).copied();
+                        if let Some(k) = key {
+                            let (w, h) = (k.width as u64, k.height as u64);
+                            let r = self.ex.read_level(&self.img.images[&k].n, 0, 0, 1, w * h * 4);
+                            if let (Ok(b), Some(dir)) = (r, crate::run_dir()) {
+                                let n = (b.len() / 4).max(1);
+                                let (mut z, mut o, mut sum) = (0u64, 0u64, 0f64);
+                                for c in b.chunks_exact(4) {
+                                    let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                    if x == 0.0 {
+                                        z += 1;
+                                    } else if x == 1.0 {
+                                        o += 1;
+                                    }
+                                    sum += x as f64;
+                                }
+                                use std::io::Write;
+                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("depth-watch.csv")) {
+                                    let _ = writeln!(f, "{tag},{:.4},{:.4},{:.6}", z as f64 / n as f64, o as f64 / n as f64, sum / n as f64);
+                                }
+                            }
+                        }
+                    }
                     // (Textures unused for 300 flips given back every 120: every frame drawn the
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)

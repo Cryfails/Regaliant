@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 214] = [
+    static ALL: [Tunable; 215] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -249,6 +249,7 @@ pub mod tune {
     Tunable { name: "ring_cap_gfx", env: "DS_RING_CAP_GFX", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "submit_lanes", env: "DS_SUBMIT_LANES", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "foreign_gpu_wait", env: "DS_FOREIGN_GPU_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1677,6 +1678,16 @@ pub mod tune {
     /// counted), 3 pipelined with every gated chunk dropped (tests the drop path). Read at each stop.
     pub fn pipe_runs() -> u64 {
         get(213)
+    }
+
+    /// F7: a read another queue's unfinished batch writes that only GPU work makes (a draw's
+    /// indices bound from guest memory in place) is waited for on the GPU instead of by the CP
+    /// on the CPU (`Exec::foreign_on_gpu`: the compute queue's timeline, or the main queue's
+    /// order); every read the CPU makes keeps its wait. 0 off (the default, as before), 1 on,
+    /// 2 on with a check (each such range's bytes compared once its writer completed).
+    #[inline]
+    pub fn foreign_gpu_wait() -> u64 {
+        get(214)
     }
 
     /// `forward_compute` is not 0.

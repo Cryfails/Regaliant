@@ -20046,6 +20046,51 @@ impl Exec {
                 return Err(SWR_WORDS);
             }
         }
+        // The same guest words may also be read as a pointer, a descriptor or a followed load
+        // (another register pointing there), which the address cover above takes for the data
+        // load's: every word the preparation read that is no data load's (`Found::words` in the
+        // order of `Found::reads`) is checked by where it was read, inside this sync's reads
+        // (forwarded words are not in them).
+        {
+            let words = &p.found.words;
+            let mut data = vec![false; words.len()];
+            for d in loads.iter() {
+                let (w0, w1) = (d.word as usize, d.word as usize + d.dwords as usize);
+                if w1 > data.len() {
+                    return Err(SWR_WORDS);
+                }
+                data[w0..w1].fill(true);
+            }
+            let mut k = 0usize;
+            for &(ra, rn) in p.found.reads.iter() {
+                let m = (rn / 4) as usize;
+                if k + m > data.len() {
+                    return Err(SWR_WORDS);
+                }
+                let mut j = 0usize;
+                while j < m {
+                    if data[k + j] {
+                        j += 1;
+                        continue;
+                    }
+                    let j0 = j;
+                    while j < m && !data[k + j] {
+                        j += 1;
+                    }
+                    let (lo, hi) = (ra + 4 * j0 as u64, ra + 4 * j as u64);
+                    for &(a, n) in reads {
+                        let (x, y) = (lo.max(a), hi.min(a.saturating_add(n)));
+                        if x < y && pending(x, y - x).is_some() {
+                            return Err(SWR_WORDS);
+                        }
+                    }
+                }
+                k += m;
+            }
+            if k != data.len() {
+                return Err(SWR_WORDS);
+            }
+        }
         if hits.is_empty() {
             // (Completed since the caller's check: the words may predate it.)
             return Err(SWR_RACE);
@@ -20198,8 +20243,11 @@ impl Exec {
                 for (src, dst_buf, r) in &copies {
                     c.device.cmd_copy_buffer(cmd, *src, *dst_buf, std::slice::from_ref(r));
                 }
+                // (Every later stage after the copies, not only the reader's: a later command of
+                // this batch writing a copy's source, a dispatch after a draw's copy, is ordered
+                // after its read.)
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ);
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, dst, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, dst | vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
             }
             SW[4].fetch_add(copies.len() as u64, Ordering::Relaxed);
             SW[5].fetch_add(bytes, Ordering::Relaxed);

@@ -2703,7 +2703,9 @@ impl Exec {
         self.sw_set(Some(&vs), 0, true, sw_refuse);
         let mut waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
         if let Some(p) = ps.as_ref() {
-            self.sw_set(Some(p), 1, true, sw_refuse);
+            // (Nor a pixel stage measuring LOD statistics: its fallback, `lod_fallback`, prepares
+            // it again from memory with another SGPR layout.)
+            self.sw_set(Some(p), 1, true, sw_refuse.or(lod_measure.then_some(super::SWR_USE)));
             waited |= self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
         }
         self.sw_set(None, 0, false, None);

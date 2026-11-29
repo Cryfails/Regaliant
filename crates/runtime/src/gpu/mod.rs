@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 228] = [
+    static ALL: [Tunable; 229] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -263,6 +263,7 @@ pub mod tune {
     Tunable { name: "draw_join", env: "DS_DRAW_JOIN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "overlap", env: "DS_OVERLAP", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "fwd_order", env: "DS_FWD_ORDER", default: 2, value: AtomicU64::new(UNSET) },
+    Tunable { name: "cold_chunk", env: "DS_COLD_CHUNK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1864,6 +1865,15 @@ pub mod tune {
     #[inline]
     pub fn fwd_order() -> u64 {
         get(227)
+    }
+
+    /// The helper threads' cold chunk starts (design-coldchunk.md). 0 off (as before); 1 census
+    /// (per executor kind: chunks, close time, takes at close, and how many of a chunk's close
+    /// intervals a window taken by the run's part 0 would cover; nothing changed); 2 and 3
+    /// (a run-wide take, and its check) are not built yet and count as 1. Live.
+    #[inline]
+    pub fn cold_chunk() -> u64 {
+        get(228)
     }
 
     /// `forward_compute` is not 0.

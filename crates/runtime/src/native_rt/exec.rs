@@ -8648,6 +8648,11 @@ fn run(rx: Receiver<Msg>) {
             crate::info!("native exec: alone mode: guest memory imported on demand (alignment {:#x})", r.ex.gpu.import_align);
         }
     }
+    // (`DS_NATIVE_ALONE_COHERENT=1`: the whole coherence model from the start, as `native
+    // coherent` switches it on mid-run.)
+    if exact_wb() && std::env::var("DS_NATIVE_ALONE_COHERENT").ok().as_deref() == Some("1") {
+        request_coherent();
+    }
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

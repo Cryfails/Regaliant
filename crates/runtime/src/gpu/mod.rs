@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 217] = [
+    static ALL: [Tunable; 218] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -252,6 +252,7 @@ pub mod tune {
     Tunable { name: "foreign_gpu_wait", env: "DS_FOREIGN_GPU_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_events", env: "DS_RUN_EVENTS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "chunk_steal", env: "DS_CHUNK_STEAL", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "gpu_stage_words", env: "DS_GPU_STAGE_WORDS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1715,6 +1716,15 @@ pub mod tune {
     /// before); e.g. 20: at 2x the mean.
     #[inline]
     pub fn chunk_steal() -> u64 {
+    /// A stage's data loads (`Plan::load_data`: words only copied into its SGPR data) over a
+    /// range an unfinished batch of another queue writes: copied into the stage's SGPR data on
+    /// the GPU (`Exec::stage_words_on_gpu`: from front end 2's mirror or the guest memory
+    /// import, after a wait for the writer on the GPU) instead of the CP waiting on the CPU for
+    /// the writer. Pointers, descriptors and every other word the CPU interprets keep the wait.
+    /// 0 off (the default, as before), 1 on, 2 on with a check (the bytes the CPU would have
+    /// read once the writer completed compared with what the GPU copied).
+    #[inline]
+    pub fn gpu_stage_words() -> u64 {
         get(216)
     }
 

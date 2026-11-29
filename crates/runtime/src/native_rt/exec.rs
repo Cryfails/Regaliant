@@ -217,9 +217,6 @@ struct Snap {
     /// The label set and the copy under way (outside the lock); `done` once it is complete.
     taking: bool,
     done: bool,
-    /// When its copy began (`taking` set): its pages are guest memory as of then or later
-    /// (`Run::frame_copies`).
-    taken: Option<Instant>,
     /// Every frame drawn, a submission's start (`Front::begin`): taken only once main's command
     /// processor has begun the submission (queue, its index there): the CPU writes some of what
     /// the work reads after submitting, with no wait before that work. `label`: a wait's (its
@@ -527,34 +524,6 @@ fn snap_patch_rec(g: &BTreeMap<usize, Snap>, si: usize, rec: &mut [u32], loads: 
     words
 }
 
-/// The record words `loads` names (record index, guest address, words) taken from the frame's
-/// snapshot copies (`Run::frame_copies`) begun after `since` (the walk of the work, at or after
-/// its snapshot's making): the words changed.
-fn frame_patch_rec(copies: &HashMap<u64, (std::sync::Arc<[u8]>, Instant)>, since: Instant, rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
-    let mut words = 0;
-    for &(at, a, n) in loads {
-        for k in 0..n as u64 {
-            let x = a + 4 * k;
-            let Some((page, taken)) = copies.get(&(x >> 12)) else { continue };
-            if *taken <= since {
-                continue;
-            }
-            let o = (x & (PAGE - 1)) as usize;
-            if o + 4 > page.len() {
-                continue;
-            }
-            let v = u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
-            if let Some(d) = rec.get_mut((at as u64 + k) as usize) {
-                if *d != v {
-                    *d = v;
-                    words += 1;
-                }
-            }
-        }
-    }
-    words
-}
-
 /// The bytes of `items` (guest address, bytes) on pages snapshot `s` holds taken from it: the
 /// bytes patched.
 fn snap_patch_items(s: &Snap, items: &mut [(u64, Vec<u8>)]) -> u64 {
@@ -680,9 +649,6 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
 /// (`Run::redo_tsharps`): the snapshot's copy of a page it copied, else guest memory now.
 struct SnapMem<'a> {
     snap: Option<&'a Snap>,
-    /// The frame's copies begun after the work's walk (`Run::frame_copies`): read where the
-    /// snapshot holds no copy of the page.
-    frame: Option<(&'a HashMap<u64, (std::sync::Arc<[u8]>, Instant)>, Instant)>,
 }
 
 impl SnapMem<'_> {
@@ -692,10 +658,9 @@ impl SnapMem<'_> {
     /// descriptors by then, and T#s read from it named images of garbage sizes, ~10 GiB of them
     /// made in seconds and the executor's device out of memory, run -171942.)
     fn tsharp(&mut self, a: u64) -> Option<[u32; 8]> {
+        let s = self.snap?;
         let o = (a & (PAGE - 1)) as usize;
-        // (The frame's latest copy begun after the walk, else the snapshot's own.)
-        let late = self.frame.and_then(|(f, since)| f.get(&(a >> 12)).filter(|(_, t)| *t > since).map(|(b, _)| b));
-        let pg = late.or_else(|| self.snap.and_then(|s| s.copied.get(&(a >> 12))))?;
+        let pg = s.copied.get(&(a >> 12))?;
         if o + 32 > pg.len() {
             return None;
         }
@@ -751,7 +716,6 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
         }
         if !s.label {
             s.taking = true;
-            s.taken = Some(Instant::now());
             todo.push_back((*k, s.spans.clone()));
             continue;
         }
@@ -781,7 +745,6 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
                 SNAP_LATE.fetch_add(1, Ordering::Relaxed);
             }
             s.taking = true;
-            s.taken = Some(Instant::now());
             todo.push_back((*k, s.spans.clone()));
         }
     }
@@ -2464,7 +2427,7 @@ impl Front {
             let index = self.sub_index;
             let k = SNAP_NEXT.fetch_add(1, Ordering::Relaxed);
             let mut g = SNAPS.lock();
-            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, taken: None, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
+            g.insert(k, Snap { addr: 0, wide: false, func: 0, reference: 0, mask: 0, created: Instant::now(), walk_value: None, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp: Some((queue, index)), label: false, max_range: sub_snap_range_max(), own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
             while g.len() > SNAPS_MAX {
                 g.pop_first();
                 self.stats.snaps_dropped += 1;
@@ -4030,7 +3993,7 @@ impl Front {
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
                     let mut g = SNAPS.lock();
-                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, taken: None, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
+                    g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new() });
                     while continuous() && g.len() > SNAPS_MAX {
                         g.pop_first();
                         self.stats.snaps_dropped += 1;
@@ -4685,13 +4648,6 @@ struct Run {
     sample_after: u32,
     /// Every frame drawn: each queue's wait snapshot in force (`snap_apply`).
     cur_snap: HashMap<u32, usize>,
-    /// Every frame drawn: the pages the snapshots applied so far in this frame uploaded, the
-    /// latest copy of each with the time its copy began (`snap_apply`): a record's load words and
-    /// T#s are taken from those begun after its walk, whichever snapshot took them. (A page the
-    /// CPU wrote after the title submitted is taken by one snapshot only, the earliest that reads
-    /// it: records under the later ones kept the walk's words while the mirror held the new
-    /// ones, the wind field's texture's flag new and its T# old, run -021947.)
-    frame_copies: HashMap<u64, (std::sync::Arc<[u8]>, Instant)>,
     /// Holds (syncs and checks) answered.
     holds: u64,
     /// The totals at the last time report (`report_time`).
@@ -5058,7 +5014,6 @@ impl Run {
                             let met = snap_met_now(sn);
                             if met || t0.elapsed() > SNAP_WAIT {
                                 sn.taking = true;
-                                sn.taken = Some(Instant::now());
                                 todo.push_back((k, sn.spans.clone()));
                             }
                         }
@@ -5090,15 +5045,7 @@ impl Run {
                 let items: Option<Vec<(u64, std::sync::Arc<[u8]>)>> = SNAPS.lock().get(&k).filter(|s| s.done).map(|s| s.copied.iter().map(|(p, b)| (p << 12, b.clone())).collect());
                 // (Pages this frame's work wrote: applied but for the bytes it wrote.)
                 let merged: Vec<(u64, std::sync::Arc<[u8]>, Vec<(u32, u32)>)> = SNAPS.lock().get_mut(&k).filter(|s| s.done).map(|s| std::mem::take(&mut s.merged)).unwrap_or_default();
-                // (The frame's copies: the records after it take their words from them.)
-                if let Some(taken) = SNAPS.lock().get(&k).filter(|s| s.done).and_then(|s| s.taken) {
-                    for (a, b) in items.iter().flatten() {
-                        self.frame_copies.insert(a >> 12, (b.clone(), taken));
-                    }
-                    for (p, b, _) in &merged {
-                        self.frame_copies.insert(*p, (b.clone(), taken));
-                    }
-                }
+
                 if !merged.is_empty() {
                     let mut parts: Vec<(u64, &[u8])> = Vec::new();
                     for (p, b, keep) in &merged {
@@ -5140,27 +5087,21 @@ impl Run {
             Op::Dispatch(d) => {
                 if let Some(si) = d.snap {
                     let loads = std::mem::take(&mut d.loads);
-                    let since = SNAPS.lock().get(&si).map(|s| s.created);
-                    if let Some(since) = since {
-                        self.stats.snap_words += frame_patch_rec(&self.frame_copies, since, &mut d.rec, &loads);
-                    }
+                    self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &loads);
                 }
             }
             Op::Draw(d) => {
                 if let Some(si) = d.snap {
-                    let since = SNAPS.lock().get(&si).map(|s| s.created);
-                    if let Some(since) = since {
-                        let vl = std::mem::take(&mut d.vs_loads);
-                        self.stats.snap_words += frame_patch_rec(&self.frame_copies, since, &mut d.vs.2, &vl);
-                        if let Some(ps) = d.ps.as_mut() {
-                            let pl = std::mem::take(&mut d.ps_loads);
-                            self.stats.snap_words += frame_patch_rec(&self.frame_copies, since, &mut ps.2, &pl);
-                        }
+                    let g = SNAPS.lock();
+                    let vl = std::mem::take(&mut d.vs_loads);
+                    self.stats.snap_words += snap_patch_rec(&g, si, &mut d.vs.2, &vl);
+                    if let Some(ps) = d.ps.as_mut() {
+                        let pl = std::mem::take(&mut d.ps_loads);
+                        self.stats.snap_words += snap_patch_rec(&g, si, &mut ps.2, &pl);
                     }
                 }
             }
             Op::Flip(..) => {
-                self.frame_copies.clear();
                 let ids: Vec<usize> = self.cur_snap.drain().map(|(_, k)| k).collect();
                 let mut g = SNAPS.lock();
                 for k in ids {
@@ -5572,20 +5513,44 @@ impl Run {
                     // asks for a drift check, `NAN_ONSET`.)
                     if !nan_watch().is_empty() && tag >= depth_watch().1 {
                         let mut counts: Vec<u64> = Vec::new();
+                        // (Per image: NaN, infinite and huge (4096 or more) halves, and the box of
+                        // texels holding any of them, x, y and z or layer: where the garbage is.)
+                        let mut details: Vec<String> = Vec::new();
                         for &b in nan_watch() {
                             let key = self.img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied();
                             let mut nan = u64::MAX;
+                            let mut detail = "-".to_string();
                             if let Some(k) = key {
                                 let depth = if k.ty3d { k.layers.max(1) as u64 } else { k.layers.max(1) as u64 };
                                 let len = k.width as u64 * k.height as u64 * depth * 8;
                                 if let Ok(b) = self.ex.read_level(&self.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
-                                    nan = b.chunks_exact(2).filter(|c| {
-                                        let h = u16::from_le_bytes([c[0], c[1]]);
-                                        h & 0x7C00 == 0x7C00 && h & 0x03FF != 0
-                                    }).count() as u64;
+                                    let (mut n, mut inf, mut huge) = (0u64, 0u64, 0u64);
+                                    let (w, h) = (k.width as u64, k.height as u64);
+                                    let mut bx = [u64::MAX, u64::MAX, u64::MAX, 0, 0, 0];
+                                    for (i, c) in b.chunks_exact(2).enumerate() {
+                                        let v = u16::from_le_bytes([c[0], c[1]]);
+                                        let e = (v >> 10) & 0x1F;
+                                        let bad = if e == 0x1F {
+                                            if v & 0x03FF != 0 { n += 1 } else { inf += 1 }
+                                            true
+                                        } else if e >= 27 {
+                                            huge += 1;
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        if bad {
+                                            let t = i as u64 / 4;
+                                            let (x, y, z) = (t % w, (t / w) % h, t / (w * h));
+                                            bx = [bx[0].min(x), bx[1].min(y), bx[2].min(z), bx[3].max(x), bx[4].max(y), bx[5].max(z)];
+                                        }
+                                    }
+                                    nan = n + inf + huge;
+                                    detail = if nan == 0 { format!("{n}/{inf}/{huge}") } else { format!("{n}/{inf}/{huge} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
                                 }
                             }
                             counts.push(nan);
+                            details.push(detail);
                         }
                         let total: u64 = counts.iter().filter(|&&c| c != u64::MAX).sum();
                         self.stats.nan_hist.push_back(total);
@@ -5595,12 +5560,12 @@ impl Run {
                         let low = self.stats.nan_hist.iter().copied().min().unwrap_or(total);
                         if total > low + 2000 && !NAN_ONSET_SENT.swap(true, Ordering::Relaxed) {
                             NAN_ONSET.store(tag, Ordering::Relaxed);
-                            crate::info!("native exec: NaN watch: {total} NaN halves at flip {tag}, {} over the lowest of the last 30 flips: a drift check asked for", total - low);
+                            crate::info!("native exec: NaN watch: {total} NaN, infinite or huge halves at flip {tag}, {} over the lowest of the last 30 flips: a drift check asked for ({})", total - low, details.join("; "));
                         }
                         if let Some(dir) = crate::run_dir() {
                             use std::io::Write;
                             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("nan-watch.csv")) {
-                                let _ = writeln!(f, "{tag},{}", counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","));
+                                let _ = writeln!(f, "{tag},{},{}", counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","), details.join(","));
                             }
                         }
                     }
@@ -5775,8 +5740,7 @@ impl Run {
     fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>) {
         let nows: Vec<(u32, u8, Option<[u32; 8]>)> = {
             let g = SNAPS.lock();
-            let sn = snap.and_then(|k| g.get(&k));
-            let mut m = SnapMem { snap: sn.filter(|s| s.done), frame: sn.map(|s| (&self.frame_copies, s.created)) };
+            let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
             let srcs = w.image_sources(&src.0, src.1, &mut m);
             srcs.into_iter().map(|(at, a, kind)| (at, kind, m.tsharp(a))).collect()
         };
@@ -5792,7 +5756,7 @@ impl Run {
                         let srcs = {
                             let g = SNAPS.lock();
                             let s = snap.and_then(|k| g.get(&k));
-                            let mut m = SnapMem { snap: s.filter(|s| s.done), frame: None };
+                            let mut m = SnapMem { snap: s.filter(|s| s.done) };
                             w.image_sources(&src.0, src.1, &mut m).into_iter().find(|x| x.0 == at).map(|(_, a, _)| {
                                 let p = a >> 12;
                                 let state = match s {
@@ -7121,7 +7085,7 @@ fn run(rx: Receiver<Msg>) {
         crate::gpu::images::content_changes_on();
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
-    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), frame_copies: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

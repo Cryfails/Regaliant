@@ -34,7 +34,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 210] = [
+    static ALL: [Tunable; 211] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -245,6 +245,7 @@ pub mod tune {
     Tunable { name: "stamp_max", env: "DS_STAMP_MAX", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "stage_reuse", env: "DS_STAGE_REUSE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ra_claims", env: "DS_RA_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pipe_runs", env: "DS_PIPE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1637,6 +1638,17 @@ pub mod tune {
     #[inline]
     pub fn ra_claims() -> u64 {
         get(209)
+    }
+
+    /// Pipelined next run (`Cp::pipe_not`, design-nextrun.md): at the stop "next run" of a stretch
+    /// recorded past a run, the next run is handed out gated while the run before it still records;
+    /// its chunks are recorded held and checked at their turn against what that run wrote and the
+    /// images it noted (`par::Run::gated`). 0 off (the default, as before), 1 pipelined, 2 census
+    /// (the next run handed out at the normal time, recorded gated and checked, the drops only
+    /// counted), 3 pipelined with every gated chunk dropped (tests the drop path). Read at each stop.
+    #[inline]
+    pub fn pipe_runs() -> u64 {
+        get(210)
     }
 
     /// `forward_compute` is not 0.

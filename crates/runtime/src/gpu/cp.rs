@@ -359,6 +359,12 @@ pub struct Cp {
     par_skip_n: usize,
     /// The next run planned before the stretch past a run settled (`plan_ahead`).
     pre_plan: Option<Box<PrePlan>>,
+    /// `tune pipe_runs`: `par_plan` plans a pipelined next run (`ParRun::gated`; its mode, 1 or
+    /// 3; 0: not); the run to be planned at a stop "next run" once settled (`PipeNext`); ns the
+    /// last `past_settle` waited for its run's chunks.
+    gating: u8,
+    pipe_next: Option<Box<PipeNext>>,
+    settle_wait_ns: u64,
     /// The serial run being watched (`RUN_EPOCHS`): its end, its epoch when
     /// planned, when.
     run_watch: Option<(u64, u32, Instant)>,
@@ -556,6 +562,24 @@ struct ParRun {
     held: bool,
     /// Its stretch settled before all its chunks were collected (`past_wait_settle`).
     unheld: Option<Box<Unheld>>,
+    /// A pipelined next run (`tune pipe_runs` 1 and 3, `par::Run::gated`): planned at the stop
+    /// "next run" of a stretch past a run, the stretch still held; the stretch settles at its
+    /// first collect (`Cp::run`) or an earlier stop (`past_settle`), before any turn.
+    gated: bool,
+}
+
+/// The run to be planned at a stop "next run" once its stretch settled (`tune pipe_runs`): where
+/// (command, buffer, submission), the run before it (`par::Run::prev`) and, for the census
+/// (mode 2: `want`), what the stretch's held work wrote and noted before it settled, then what the run
+/// before wrote and the images pending once it settled (`par::Run::prior`).
+struct PipeNext {
+    from: u64,
+    buf: usize,
+    sub: u64,
+    prev: u64,
+    want: bool,
+    census: Option<(Arc<super::ranges::Ranges>, Arc<HashMap<super::images::ImageKey, u8>>)>,
+    prior: Option<(Arc<super::ranges::Ranges>, Arc<HashSet<super::images::ImageKey>>)>,
 }
 
 /// A held run whose stretch settled before all its chunks were collected (`Cp::
@@ -1014,7 +1038,7 @@ fn plan_ahead_part() -> String {
     if v[0] == 0 {
         return String::new();
     }
-    format!("; runs planned ahead {} ({:.1} us each), taken {}, not taken {}", v[0], v[3] as f64 / v[0] as f64 / 1e3, v[1], v[2])
+    format!("; runs planned ahead {} ({:.1} us each), taken {}, not taken {}", v[0], v[3] as f64 / v[0] as f64 / 1e3, v[1], v[2]) + &super::par::pipe_part()
 }
 
 /// Batches with no command, writing labels and stamps only, that went on as
@@ -2461,6 +2485,9 @@ impl Cp {
             par_skip: (0, 0),
             par_skip_n: 0,
             pre_plan: None,
+            gating: 0,
+            pipe_next: None,
+            settle_wait_ns: 0,
             run_watch: None,
             par_pool: super::par::Pool::new(),
             chunk_costs: None,
@@ -3231,6 +3258,13 @@ impl Cp {
         }
     }
 
+    /// A gated run's chunk begins on this worker (`Exec::gated_chunk_begin`, `tune pipe_runs`).
+    pub fn gated_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>) {
+        if let Some(e) = self.exec.as_mut() {
+            e.gated_chunk_begin(writes, keys);
+        }
+    }
+
     /// The held chunk's end: its record (`Exec::held_chunk_end`).
     pub fn held_chunk_end(&mut self) -> super::exec::HeldChunk {
         self.exec.as_mut().map(|e| e.held_chunk_end()).unwrap_or_default()
@@ -3782,6 +3816,42 @@ impl Cp {
         }
     }
 
+    /// Why the run planned ahead at a stop "next run" (`plan_ahead`) is not pipelined (`tune
+    /// pipe_runs`; None: it may be). What `par_plan` does for a run only once the run before it
+    /// was collected must be empty: indirect arguments read (`sync_reads`), label waits it holds,
+    /// CP writes and own waits, fast clears and reloads pending, homes watched; and the stretch
+    /// must still be recording (no stop, its executor not stopped), not capturing.
+    fn pipe_not(&self) -> Option<&'static str> {
+        let Some(p) = self.pre_plan.as_deref() else { return Some("no plan ahead") };
+        Some(if !self.main_gfx || self.compute {
+            "not the graphics CP"
+        } else if !p.scan.args.is_empty() {
+            "indirect arguments"
+        } else if !p.scan.passed.is_empty() {
+            "label waits held"
+        } else if !p.scan.own_waits.is_empty() || !p.scan.cp_writes.is_empty() {
+            "CP writes or own waits"
+        } else if super::images::any_pending() {
+            "image notes pending"
+        } else if super::homes::any_watched() {
+            "homes watched"
+        } else if self.held.as_ref().is_none_or(|h| h.stop.is_some()) || self.past_wait.is_some() {
+            "stretch stopped"
+        } else if self.exec.as_ref().is_none_or(|e| e.stopped) {
+            "executor stopped"
+        } else if super::capture::capturing() {
+            "capturing"
+        } else {
+            return None;
+        })
+    }
+
+    /// A pipelined next run's chunks wait for a turn that has not come (`ParRun::gated`): they
+    /// hold their workers' command processors, so `par::Worker::with_cp` must not run now.
+    fn gated_waiting(&self) -> bool {
+        self.par.as_ref().is_some_and(|p| p.gated && p.next == 0)
+    }
+
     /// Splits the synchronization-free run that starts with the command at
     /// `from` into chunks when it is long enough: the first stays here, the
     /// others go to the workers' queue now (`gpu::par`).
@@ -3792,14 +3862,23 @@ impl Cp {
         // (Profile: `tune cp_classes`, `PLAN_PHASES`.)
         let mut lap = PlanLaps(super::tune::cp_classes().then(Instant::now));
         let k = if self.compute { compute_workers() } else { super::par::workers() };
+        // A pipelined next run (`tune pipe_runs` 1 and 3, the stop "next run"): planned while the
+        // stretch past the run before it is held and that run's chunks may still record; what
+        // needs that run collected is empty here (`pipe_not`) or not done, its chunks record
+        // gated (`par::Run::gated`).
+        let gating = self.gating;
         // Inside a stretch past a label wait (`held_runs_ok`): a held run (`par::Run::held`).
-        let held_run = self.held.is_some();
+        let held_run = self.held.is_some() && gating == 0;
+        // (`tune pipe_runs`: the run planned at the stop "next run" just settled, if this one.)
+        let pipe_next = self.pipe_next.take().filter(|p| gating == 0 && !held_run && p.from == from && p.buf == self.cur_buf && p.sub == self.sub_index);
         // A plan made ahead at the stop "next run" (`plan_ahead`), taken when it is this run's.
         let (scan, ahead) = match self.take_pre_plan(from, end, held_run) {
             Some(p) => {
                 let p = *p;
                 (p.scan, Some(p.chunks))
             }
+            // (Pipelined only as planned ahead, the plan `pipe_not` looked at.)
+            None if gating != 0 => return,
             None => (self.plan_scan(f, from, end), None),
         };
         let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end } = scan;
@@ -3844,6 +3923,13 @@ impl Cp {
                 HELD_RUNS[12].fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+        // Pipelined: the stretch's own fast clears whose values are known are applied before the
+        // run, as for a held run (its chunks stop on images the held work before them notes).
+        if gating != 0 {
+            if let Some(e) = self.exec.as_mut() {
+                e.resolve_own_held_clears();
+            }
+        }
         lap.mark(2);
         // The label waits the run holds take their effect on this queue's
         // view now, as each would when reached (`end_copy_scope_after_wait`):
@@ -3871,7 +3957,9 @@ impl Cp {
         // the image's first use in program order, so each stopped its chunk:
         // ~4 times per frame in the courtyard). The run's start is a
         // synchronization point; the clear lands before every use in it.
-        let clears = super::images::with(|im| im.pending_clear_keys());
+        // (Pipelined: none were pending when it was allowed, `pipe_not`; those the run before
+        // notes meanwhile drop the chunks using them at their turn, `par::gate_drop`.)
+        let clears = if gating != 0 { Vec::new() } else { super::images::with(|im| im.pending_clear_keys()) };
         if !clears.is_empty() {
             if let Some(e) = self.exec.as_mut() {
                 e.resolve_fast_clears(&clears);
@@ -3879,7 +3967,7 @@ impl Cp {
         }
         // Indirect arguments are read when the chunks run: GPU work still
         // writing them completes first.
-        if super::homes::any_watched() {
+        if gating == 0 && super::homes::any_watched() {
             if let Some(e) = self.exec.as_mut() {
                 e.evict_watched_homes();
             }
@@ -3928,6 +4016,10 @@ impl Cp {
             HELD_RUNS[11].fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // (Pipelined: the stretch stopped meanwhile; it settles at the stop "next run" as before.)
+        if gating != 0 && (self.exec.as_ref().is_none_or(|e| e.stopped) || self.held.as_ref().is_none_or(|h| h.stop.is_some())) {
+            return;
+        }
         // The chunks: planned ahead, else now.
         let pc = match ahead {
             Some(pc) => pc,
@@ -3952,7 +4044,8 @@ impl Cp {
         // run handed over first measured level: 2026-10-17, 2026-11-03).
         // (Held: nothing is submitted before the stretch settles; the workers stop on reading
         // what its held work writes, `par::Run::held_writes`.)
-        let main_writes = if held_run { Default::default() } else { self.exec.as_ref().map(|e| e.unsubmitted_writes()).unwrap_or_default() };
+        // (Pipelined the same: the stretch is held, its writes stop the chunks, `held_writes`.)
+        let main_writes = if held_run || gating != 0 { Default::default() } else { self.exec.as_ref().map(|e| e.unsubmitted_writes()).unwrap_or_default() };
         if lap.0.is_some() && !main_writes.is_empty() {
             // (Profile: how much of them the forwarded copies cover.)
             let ranges: Vec<(u64, u64)> = main_writes.iter().collect();
@@ -4003,7 +4096,30 @@ impl Cp {
             HELD_RUNS[1].fetch_add(starts.len() as u64, Ordering::Relaxed);
             HELD_RUNS[8].fetch_add((n - main_n) as u64, Ordering::Relaxed);
         }
-        if self.main_gfx && !self.compute && super::hscensus::on() && !held_run {
+        if gating != 0 {
+            // Its chunks stop on reading what the stretch's held work writes or using an image
+            // it notes (`Exec::gated_chunk_begin`), and are checked at their turn against what
+            // the run before writes and notes (`par::Run::prior`, set when it settles).
+            run.gated = gating;
+            if let Some(e) = self.exec.as_ref() {
+                run.held_writes = Arc::new(e.held_writes_now());
+                run.held_keys = Arc::new(e.held_note_keys());
+            }
+            run.prev = self.past.as_ref().map_or(0, |p| p.pr.run.id);
+            super::par::PIPE[1].fetch_add(1, Ordering::Relaxed);
+        } else if let Some(pn) = pipe_next.map(|b| *b) {
+            run.prev = pn.prev;
+            // The census (mode 2): handed out now, as before, its chunks recorded and checked
+            // as if pipelined (the stretch's held work and the run before as they were).
+            if let (Some((w, k)), Some((pw, pk))) = (pn.census, pn.prior) {
+                run.gated = 2;
+                run.held_writes = w;
+                run.held_keys = k;
+                run.set_prior(pw, pk);
+                super::par::PIPE[11].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if self.main_gfx && !self.compute && super::hscensus::on() && !held_run && gating == 0 {
             run.hs_seg = super::hscensus::next_segment();
             if let Some(e) = self.exec.as_mut() {
                 e.hs_seg = run.hs_seg;
@@ -4026,7 +4142,7 @@ impl Cp {
         super::par::RUNS.fetch_add(1, Ordering::Relaxed);
         super::par::CHUNKS.fetch_add(starts.len() as u64, Ordering::Relaxed);
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0 });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -4063,6 +4179,16 @@ impl Cp {
         let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
         let (done, waited) = run.collect(i);
         tw.end(&self.name, || "wait: parallel chunk".into());
+        if done.why == super::par::GATED_DROP {
+            // A gated run's chunk dropped at its turn (`tune pipe_runs`): recorded here from its
+            // start; the rest of its run goes (later parts may have left pages to its claims).
+            super::par::note_stop(done.why);
+            super::par::STOPS.fetch_add(1, Ordering::Relaxed);
+            super::par::PIPE[10].fetch_add(1, Ordering::Relaxed);
+            self.par_cancel();
+            self.set_chunk_state(&done.state);
+            return done.stopped.unwrap_or(to);
+        }
         // (Before the run ends below.)
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
         match self.par.as_mut() {
@@ -4222,6 +4348,7 @@ impl Cp {
                 if !h.clears.is_empty() || !h.over.is_empty() {
                     super::images::with(|im| im.apply_held(&h.clears, &h.over));
                 }
+                debug_assert!(!self.gated_waiting(), "with_cp while a gated run waits for its turn");
                 let seq = if h.batches > 0 { self.par_pool.get(done.worker).and_then(|w| w.with_cp(|c| c.submit_closed_first(h.batches))) } else { None };
                 if let (Some(s), Some(e)) = (seq, self.exec.as_mut()) {
                     e.depend_on(s, false);
@@ -4285,6 +4412,8 @@ impl Cp {
     /// Drops the closed batches of each worker's executor after the first `counts[i]` (none
     /// kept past `counts`' end).
     fn held_truncate(&self, counts: &[usize]) {
+        // (Workers waiting for a gated run's turn hold their command processors: `par::Worker::with_cp`.)
+        debug_assert!(!self.gated_waiting(), "with_cp while a gated run waits for its turn");
         for i in 0..self.par_pool.count() {
             let keep = counts.get(i).copied().unwrap_or(0);
             if let Some(w) = self.par_pool.get(i) {
@@ -4302,6 +4431,7 @@ impl Cp {
     /// batches from its worker's executor (this queue's later work follows them), then the
     /// rest of its own.
     fn held_commit(&mut self, segs: &[HeldSeg], counts: &[usize]) {
+        debug_assert!(!self.gated_waiting(), "with_cp while a gated run waits for its turn");
         let Some(e) = self.exec.as_mut() else { return };
         e.past_commit_begin();
         e.submit_repair_first();
@@ -4717,12 +4847,21 @@ impl Cp {
         let past = self.past.take().unwrap();
         let held = self.held.take();
         let (why, at) = held.as_ref().and_then(|h| h.stop).unwrap_or(("stopped", past.pr.end));
+        // A pipelined next run planned in the stretch (`tune pipe_runs`, `ParRun::gated`): none
+        // of its chunks has a turn yet. It goes on if the stretch commits (its chunks checked at
+        // their turns against what this run wrote and the images pending now), else it goes.
+        let gated = if self.gated_waiting() { self.par.take() } else { None };
+        if gated.is_some() && why != "pipelined run" {
+            super::par::PIPE[5].fetch_add(1, Ordering::Relaxed);
+        }
         let t = Instant::now();
+        self.settle_wait_ns = 0;
         let first_start = past.pr.starts.first().copied().unwrap_or(0);
         let mut pr = past.pr;
         let mut writes = super::ranges::Ranges::new();
         let mut end_state: Option<ChunkState> = None;
         let mut stopped: Option<(u64, ChunkState)> = None;
+        let mut gated_drop = false;
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
@@ -4731,6 +4870,9 @@ impl Cp {
             let (done, waited) = pr.run.collect(i);
             tw.end(&self.name, || format!("wait: parallel chunk (settling at {why})"));
             pr.waited_ns += waited;
+            self.settle_wait_ns += waited;
+            // (This run is a gated one, `tune pipe_runs`: a chunk dropped at its turn.)
+            gated_drop |= done.why == super::par::GATED_DROP;
             if let (Some(seq), Some(e)) = (done.last, self.exec.as_mut()) {
                 e.depend_on(seq, false);
             }
@@ -4771,13 +4913,39 @@ impl Cp {
         };
         super::par::note_past(why, dropped);
         if dropped.is_none() {
+            // (`tune pipe_runs`' census: what the stretch's held work wrote and noted, as a
+            // pipelined run's chunks would have stopped on.)
+            if let Some(pn) = self.pipe_next.as_deref_mut().filter(|p| p.want && p.census.is_none() && p.from == at) {
+                pn.census = Some((Arc::new(e.held_writes_now()), Arc::new(e.held_note_keys())));
+            }
             e.past_commit();
             super::par::PAST[1].fetch_add(1, Ordering::Relaxed);
+            // What this run wrote and the images with notes pending now (its chunks', the
+            // stretch's just applied): a pipelined run's chunks are checked against them at their
+            // turn, which comes only now (`par::gate_drop`; the census the same).
+            let census = self.pipe_next.as_ref().is_some_and(|p| p.census.is_some());
+            if gated.is_some() || census {
+                let prior = (Arc::new(writes), Arc::new(super::images::with(|im| im.pending_note_keys())));
+                if let Some(g) = gated {
+                    g.run.set_prior(prior.0.clone(), prior.1.clone());
+                    self.par = Some(g);
+                }
+                if let Some(pn) = self.pipe_next.as_deref_mut().filter(|p| p.census.is_some()) {
+                    pn.prior = Some(prior);
+                }
+            }
             if why == "label" {
                 self.submit_gpu("label");
             }
             return Some(at);
         }
+        if let Some(g) = gated {
+            // (Planned after this run: it goes with the stretch, its chunks never submitted.)
+            g.run.cancel();
+            super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
+            super::par::PIPE[10].fetch_add(1, Ordering::Relaxed);
+        }
+        self.pipe_next = None;
         e.past_drop();
         super::par::PAST[2].fetch_add(1, Ordering::Relaxed);
         // (Execution goes on from the run's end: the next run is planned again.)
@@ -4797,7 +4965,15 @@ impl Cp {
             Some((s, st)) => {
                 self.set_chunk_state(&st);
                 if pr.next < pr.starts.len() {
-                    self.par = Some(pr);
+                    if gated_drop {
+                        // (A gated run's chunk dropped at its turn: the rest of the run goes,
+                        // later parts may have left pages to its claims; `tune pipe_runs`.)
+                        pr.run.cancel();
+                        super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
+                        super::par::PIPE[10].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.par = Some(pr);
+                    }
                 }
                 s
             }
@@ -6232,6 +6408,30 @@ impl Cp {
             if let Some(pr) = &self.par {
                 if pr.starts[pr.next] == cur {
                     let t = class_start(classes);
+                    if pr.gated && pr.next == 0 && self.past.is_some() {
+                        // A pipelined next run's first collect (`tune pipe_runs`): the stretch
+                        // past the run before it settles first (that run's chunks collected and
+                        // checked, its writes and pending images the gated run's `prior`); then
+                        // this run is collected as any other, its first chunk's turn given.
+                        self.held_stop("pipelined run", cur);
+                        match self.past_settle() {
+                            Some(c) if c == cur && self.par.is_some() => {
+                                let ns = self.settle_wait_ns;
+                                super::par::PIPE[2].fetch_add(1, Ordering::Relaxed);
+                                super::par::PIPE[3].fetch_add(ns, Ordering::Relaxed);
+                                super::par::PIPE[4].fetch_add((ns == 0) as u64, Ordering::Relaxed);
+                            }
+                            Some(c) => {
+                                class_end(8, t);
+                                cur = c;
+                                continue;
+                            }
+                            None => {
+                                class_end(8, t);
+                                break;
+                            }
+                        }
+                    }
                     cur = self.par_collect();
                     class_end(8, t);
                     continue;
@@ -6308,14 +6508,44 @@ impl Cp {
             }
             let skip = self.par_skip.0 == end && cur < self.par_skip.1;
             if self.past.is_some() && self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
-                // The next parallel run: planned once this one is collected.
-                self.held_stop("next run", cur);
-                match self.past_settle() {
-                    Some(c) => {
-                        cur = c;
-                        continue;
+                // `tune pipe_runs` (read at each stop): 1 and 3 hand the next run out now, gated,
+                // while the run before it may still record (`pipe_not`: when nothing it needs
+                // waits for that run's collect); 2 the census of it, planned after the settle.
+                let mode = super::tune::pipe_runs();
+                if mode != 0 {
+                    super::par::PIPE[0].fetch_add(1, Ordering::Relaxed);
+                    let not = self.pipe_not();
+                    let prev = self.past.as_ref().map_or(0, |p| p.pr.run.id);
+                    match not {
+                        None if matches!(mode, 1 | 3) => {
+                            let t = class_start(classes);
+                            self.gating = mode as u8;
+                            self.par_plan(&f, cur, end);
+                            self.gating = 0;
+                            class_end(7, t);
+                            if self.par.is_none() {
+                                super::par::note_pipe_not("not planned");
+                            }
+                        }
+                        Some(w) => super::par::note_pipe_not(w),
+                        None => {}
                     }
-                    None => break,
+                    if self.par.is_none() {
+                        self.pipe_next = Some(Box::new(PipeNext { from: cur, buf: self.cur_buf, sub: self.sub_index, prev, want: mode == 2 && not.is_none(), census: None, prior: None }));
+                    }
+                }
+                // The next parallel run: planned once this one is collected. (Pipelined: the
+                // command processor goes on into the run's own part, held with the stretch, and
+                // the stretch settles at the run's first collect, below, or an earlier stop.)
+                if self.par.is_none() {
+                    self.held_stop("next run", cur);
+                    match self.past_settle() {
+                        Some(c) => {
+                            cur = c;
+                            continue;
+                        }
+                        None => break,
+                    }
                 }
             }
             if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {

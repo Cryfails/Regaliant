@@ -33,7 +33,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 201] = [
+    static ALL: [Tunable; 202] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -235,6 +235,7 @@ pub mod tune {
     Tunable { name: "read_wait_narrow", env: "DS_READ_WAIT_NARROW", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "take_by_alloc", env: "DS_TAKE_BY_ALLOC", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "log_scan", env: "DS_LOG_SCAN", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "run_answers", env: "DS_RUN_ANSWERS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1560,6 +1561,13 @@ pub mod tune {
     #[inline]
     pub fn log_scan() -> u64 {
         get(200)
+    }
+
+    /// Per-run "nothing to do" answers (`fe2::run_ans_*`): 0 off; 1 on, the epoch in the key; 2 on,
+    /// without it. With `DS_PAGE_MEMO_CHECK=1` each answer is also placed in full and compared.
+    #[inline]
+    pub fn run_answers() -> u64 {
+        get(201)
     }
 
     /// `forward_compute` is not 0.

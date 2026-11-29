@@ -12239,6 +12239,10 @@ pub struct Exec {
     /// A page of the placement now running was left to another part's run claim, or copied by the
     /// CPU, at its upload (`fe2_upload`): not answerable from the run answers (`tune ra_claims`).
     fe2_left: bool,
+    /// The length of `fe2_up` when the placement now running began: `fe2_upload` merges a copy into the
+    /// last run only past it, so each placement's uploads start an entry of their own (the run answers'
+    /// store test counts entries); 0 outside a placement.
+    fe2_up_floor: usize,
     fe2_marked: bool,
     /// Written ranges this batch placed whose import failed, each with the repage sequence at
     /// its placement: copied out after the batch's last write-back (`fallback`) and stored by the
@@ -14190,6 +14194,7 @@ impl Exec {
                 fe2_mine: Default::default(),
                 fe2_claimed: Vec::new(),
                 fe2_left: false,
+                fe2_up_floor: 0,
                 fe2_marked: false,
                 unimported: Vec::new(),
                 fallback: None,
@@ -15025,6 +15030,7 @@ impl Exec {
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
+                self.fe2_up_floor = 0;
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
             self.fe2_mine.clear();
@@ -15125,6 +15131,7 @@ impl Exec {
                 super::fe2::uploaded(&self.fe2_up, &self.fe2_gens, fe2_ep);
             }
             self.fe2_up.clear();
+            self.fe2_up_floor = 0;
         }
         if !self.fe2_spans.is_empty() {
             note_span_uses(&std::mem::take(&mut self.fe2_spans), seq);
@@ -15234,6 +15241,7 @@ impl Exec {
         self.resident.clear();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
+        self.fe2_up_floor = 0;
         self.fe2_spans.clear();
         self.fe2_mine.clear();
         self.f3_placed.clear();
@@ -15882,6 +15890,7 @@ impl Exec {
             // (Diagnosis: the full placement as well, compared.)
             let ups = self.fe2_up.len();
             let q = self.fe2_share().1;
+            let took0 = super::fe2::take_overs();
             super::fe2::set_last_ra_key(None);
             let full = self.fe2_place_timed(base, size, written);
             let moved = super::fe2::last_ra_key().is_some_and(|k| k != (want, gens, arm));
@@ -15892,8 +15901,15 @@ impl Exec {
                 // since the store, a write after the view began; uploaded and unexplained.)
                 // (Uploaded over a later part's run claim: a page this check copied that a part after
                 // this one had claimed, which this part's batch reads before that copy lands.)
-                let later = || self.fe2_up[ups..].iter().any(|&(a, b)| (a..b).step_by(PAGE as usize).any(|p| super::fe2::run_claim_chunk(p, run).is_some_and(|c| c > q)));
-                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else if moved { 23 } else if later() { 26 } else { 24 }, 1);
+                let took = super::fe2::take_overs() - took0;
+                if took != 0 {
+                    ra_count(28, took);
+                }
+                // (Split of the rest: the key read after the check differs from the one before it, a race;
+                // the pages current as they now stand, changed during the check, benign; else a key gap.)
+                let k2 = super::fe2::run_ans_gens(lo, top).map(|g| (want, g, super::fe2::run_ans_arm(lo, top).unwrap_or(0)));
+                let later = || took != 0 || self.fe2_up[ups..].iter().any(|&(a, b)| (a..b).step_by(PAGE as usize).any(|p| super::fe2::run_claim_chunk(p, run).is_some_and(|c| c > q)));
+                ra_count(if self.fe2_up.len() == ups { 21 } else if arm != stored_arm { 22 } else if moved { 23 } else if later() { 26 } else if super::fe2::last_ra_key() != k2 { 29 } else if super::fe2::quick_fine(lo, top, want) { 30 } else { 24 }, 1);
             }
             if full != Some(result) && super::fe2::RUN_ANS_C[19].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: run answer check: {base:#x}+{size:#x} answered {result:x?}, placed {full:x?}", self.name);
@@ -16326,6 +16342,8 @@ impl Exec {
         let mine = std::mem::take(&mut self.fe2_mine);
         let mut up = std::mem::take(&mut self.fe2_up);
         let first = up.len();
+        self.fe2_up_floor = first;
+        let up_last = up.last().copied();
         // (Asked per page of the runs a check needs: empty sets are not
         // hashed into.)
         // (Pages an earlier part or batch of this executor's parallel run
@@ -16435,6 +16453,10 @@ impl Exec {
                 Some(8)
             } else if r.is_err() || up.len() != first {
                 Some(6)
+            } else if up.last().copied() != up_last {
+                // (Cannot happen with the floor: a copy merged into the previous placement's run.)
+                super::fe2::ra_count(27, 1);
+                Some(6)
             } else if ra_own.get() {
                 Some(7)
             } else if self.fe2_left && super::tune::ra_claims() != 0 {
@@ -16453,6 +16475,7 @@ impl Exec {
         }
         self.fe2_mine = mine;
         self.fe2_up = up;
+        self.fe2_up_floor = 0;
         if let Err(e) = r {
             self.report_error(&format!("front end 2: {e} (bound as the mirror holds it)"), || format!("{lo:#x}..{hi:#x}"));
         }
@@ -16751,8 +16774,9 @@ impl Exec {
                         self.pre_copies.push((buf, mbuf, vk::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
+                        let merge = up.len() > self.fe2_up_floor;
                         match up.last_mut() {
-                            Some(l) if l.1 == cx => l.1 = ce,
+                            Some(l) if merge && l.1 == cx => l.1 = ce,
                             _ => up.push((cx, ce)),
                         }
                     }

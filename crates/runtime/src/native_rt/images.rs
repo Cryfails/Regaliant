@@ -21,7 +21,11 @@ use crate::gpu::images::{ImageKey, Images};
 use ash::vk;
 use rdna::translate::native::{HandleKind, Layout, HEAP_SAMPLED, HEAP_SAMPLERS, HEAP_STORAGE};
 use rdna::translate::{ImageDim, NumClass, MIP_VIEWS};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+// (The registry's maps hashed by main's fast hasher: keys are image keys, addresses and indices,
+// looked up ~20 times a draw; SipHash was ~8% of the executor's thread in heavy views, run -224612.)
+type HashMap<K, V> = crate::gpu::fx::Map<K, V>;
+type HashSet<T> = crate::gpu::fx::Set<T>;
 
 /// One of the executor's images.
 pub struct Img {
@@ -305,6 +309,15 @@ fn depth_measure(mine: &[u8], theirs: &[u8]) -> (u64, u64, u64, u64) {
 fn dump_sampled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_DUMP_SAMPLED").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_EXEC_BC_LOG=1` (diagnosis): block-compressed images sampled where uncompressed views
+/// were stored, and uncompressed views stored over block-compressed images, logged (`prepare`).
+/// Off by default: their scans over every image written and held, at every sampled and stored
+/// handle, were ~3% of the executor's thread in heavy views (run -224612).
+fn bc_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_BC_LOG").ok().as_deref() == Some("1"))
 }
 
 fn dump_images() -> bool {
@@ -1042,7 +1055,7 @@ impl Reg {
         };
         if let Some(dk) = depth_key {
             static ROUTED: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
-            if ROUTED.lock().map(|mut g| g.get_or_insert_with(HashSet::new).insert(dk.base)).unwrap_or(false) {
+            if ROUTED.lock().map(|mut g| g.get_or_insert_with(HashSet::default).insert(dk.base)).unwrap_or(false) {
                 crate::info!("native exec: view {i} (a {:?} {}x{}x{} texture) reads the depth surface {:#x} {}x{}x{} {:?}", tformat, t.width, t.height, t.depth, dk.base, dk.width, dk.height, dk.layers, dk.format);
             }
         }
@@ -1290,7 +1303,7 @@ impl Reg {
                     self.ensure_view(ex, get(0), false)?;
                     // (The other order: a block-compressed image sampled where a program stored an
                     // uncompressed view before.)
-                    if let Some(key) = self.sampled.get(&get(0)).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))).filter(|k| block_format(k.format)) {
+                    if let Some(key) = self.sampled.get(&get(0)).filter(|_| bc_log()).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))).filter(|k| block_format(k.format)) {
                         let stored: Vec<(ImageKey, u64)> = self.written.iter().filter(|(o, _)| o.base == key.base && !block_format(o.format)).map(|(o, w)| (*o, *w)).collect();
                         if !stored.is_empty() && self.bc_over_seen.insert((key.base, writer ^ 0x5A)) && self.bc_over_seen.len() <= 200 {
                             crate::info!("native exec: program {writer:016x} samples {:?} {}x{}x{} ({} levels) at {:#x} where uncompressed views were stored: {}", key.format, key.width, key.height, key.layers, key.levels, key.base, stored.iter().map(|(o, w)| format!("{:?} {}x{}x{} by {w:016x}", o.format, o.width, o.height, o.layers)).collect::<Vec<_>>().join(", "));
@@ -1325,7 +1338,7 @@ impl Reg {
                             // image holds: GPU block compression, each texel a 4x4 block. The two
                             // are separate images here, so the compressed one never gets the
                             // blocks: logged once a base and program, 200 at most.)
-                            if !block_format(key.format) {
+                            if bc_log() && !block_format(key.format) {
                                 let over: Vec<ImageKey> = self.images.keys().filter(|o| o.base == key.base && block_format(o.format)).copied().collect();
                                 if !over.is_empty() && self.bc_over_seen.insert((key.base, writer)) && self.bc_over_seen.len() <= 200 {
                                     crate::info!("native exec: program {writer:016x} stores {:?} {}x{}x{} over block-compressed image(s) at {:#x}: {}", key.format, key.width, key.height, key.layers, key.base, over.iter().map(|o| format!("{:?} {}x{}x{} ({} levels)", o.format, o.width, o.height, o.layers, o.levels)).collect::<Vec<_>>().join(", "));
@@ -1729,7 +1742,7 @@ impl Reg {
             return;
         }
         if super::exec::take_frame_dump_request() {
-            self.frame_touched = Some((Vec::new(), HashMap::new()));
+            self.frame_touched = Some((Vec::new(), HashMap::default()));
             crate::info!("native exec: frame dump: the frame after flip {flip} recorded");
         }
     }
@@ -1848,9 +1861,9 @@ impl Reg {
 
     /// The images the executor's dispatches wrote since the last sync, each
     /// level against main's (the frame just checked): a report line.
-    pub fn compare_written(&mut self, ex: &mut Exec, tainted: &HashSet<u64>) -> (String, Vec<u64>) {
+    pub fn compare_written(&mut self, ex: &mut Exec, tainted: &std::collections::HashSet<u64>) -> (String, Vec<u64>) {
         let (mut equal, mut differ, mut tainted_n, mut failed) = (0u64, 0u64, 0u64, 0u64);
-        let mut by_writer: HashMap<u64, (u64, u64, u64, String)> = HashMap::new();
+        let mut by_writer: HashMap<u64, (u64, u64, u64, String)> = HashMap::default();
         let mut lines: Vec<String> = Vec::new();
         // (In the order of their last store in the frame, `write_gen`: the first wrong one nearest the
         // cause.)

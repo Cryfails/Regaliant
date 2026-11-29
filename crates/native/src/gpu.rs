@@ -124,6 +124,18 @@ impl Mirror {
             return Err(format!("{guest:#x}+{len:#x} is outside the mirror"));
         }
         let (first, last) = ((guest - self.base) / self.page, (guest - self.base + len.max(1) - 1) / self.page);
+        // (All bound already, told a word at a time: a record's buffers span thousands of pages,
+        // claimed at every draw and dispatch, ~5% of the executor's thread page by page.)
+        let (w0, w1) = ((first / 64) as usize, (last / 64) as usize);
+        let all = (w0..=w1).all(|w| {
+            let lo = if w == w0 { first % 64 } else { 0 };
+            let hi = if w == w1 { last % 64 } else { 63 };
+            let m = (u64::MAX >> (63 - (hi - lo))) << lo;
+            self.bound[w] & m == m
+        });
+        if all {
+            return Ok(());
+        }
         for p in first..=last {
             let (w, b) = ((p / 64) as usize, p % 64);
             if self.bound[w] & (1 << b) != 0 {

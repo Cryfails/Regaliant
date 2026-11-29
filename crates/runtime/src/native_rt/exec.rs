@@ -1388,6 +1388,22 @@ fn look_shift() -> u32 {
     })
 }
 
+/// The takes' clock: the walk stamps each `Op::Take` with its value as it lists the command (the
+/// title's writes for it are done by then), each look of a window advances it and keeps its new
+/// value, and a passed wait advances it too (what the wait's producer wrote is done by then). A
+/// window is looked at again only when its last look is not later than both the command's stamp
+/// and the last passed wait: the CPU's writes the command may read are then all in sight. Before,
+/// every submission's end and every wait made every window be looked at again: ~10,000 looks a
+/// heavy flip, 11% of the executor's thread in the system call (run -224612).
+static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_ALONE_LOOK_EVERY_END=1` (diagnosis): every submission's end makes every window be
+/// looked at again, as before `LOOK_CLOCK`.
+fn look_every_end() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_LOOK_EVERY_END").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_ALONE_CHANNEL_WATCH=<hex base>+<hex base>...` (diagnosis): at every 10th flip, and
 /// at every flip once one went wrong, the executor's half-float RGBA images at those bases read back
 /// (their first level): each channel's largest finite value and mean logged; the first time a blue
@@ -1781,7 +1797,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
 
 fn op_kind(o: &Op) -> usize {
     match o {
-        Op::Upload(_) | Op::Take(_) => 0,
+        Op::Upload(_) | Op::Take(..) => 0,
         Op::Dispatch(_) => 1,
         Op::Write { .. } => 2,
         Op::Wait { .. } => 3,
@@ -1823,6 +1839,9 @@ struct TimeRep {
     full_barriers: u64,
     light_barriers: u64,
     draw_parts: [Duration; 4],
+    /// Rendering instances begun, indirect commands, those through the guard pass, looks of the
+    /// write watch and takes, so far.
+    counts: [u64; 5],
 }
 
 /// The flips among `ops`.
@@ -2236,15 +2255,43 @@ fn process_mib() -> (u64, u64) {
 /// What the executor's thread is doing now, since when, and a count of its changes (`doing`):
 /// the memory thread names it when it has stood 10 s (the executor stalled for a minute at
 /// gameplay's drift checks and said nothing, runs -204954, -205643).
-static EXEC_DOING: parking_lot::Mutex<(&'static str, Option<Instant>, u64)> = parking_lot::Mutex::new(("", None, 0));
+static EXEC_DOING: parking_lot::Mutex<(&'static str, Option<Tick>, u64)> = parking_lot::Mutex::new(("", None, 0));
 /// The last dispatch pipeline the executor began making (the watchdog's line).
 static CUR_PIPE_PROG: AtomicU64 = AtomicU64::new(0);
 
 fn doing(what: &'static str) {
     let mut g = EXEC_DOING.lock();
     g.0 = what;
-    g.1 = Some(Instant::now());
+    g.1 = Some(Tick::now());
     g.2 += 1;
+}
+
+/// The executor's clock for its own per-op timing: the TSC, not `Instant` (a
+/// QueryPerformanceCounter read cost ~100 ns here; the executor's ~8 reads an op were ~10% of its
+/// thread in heavy views, run -224612).
+#[derive(Clone, Copy, Debug)]
+struct Tick(u64);
+
+impl Tick {
+    #[inline]
+    fn now() -> Tick {
+        Tick(unsafe { core::arch::x86_64::_rdtsc() })
+    }
+
+    #[inline]
+    fn elapsed(self) -> Duration {
+        Tick::now() - self
+    }
+}
+
+impl std::ops::Sub for Tick {
+    type Output = Duration;
+    #[inline]
+    fn sub(self, earlier: Tick) -> Duration {
+        static NS: OnceLock<f64> = OnceLock::new();
+        let ns = *NS.get_or_init(|| 1e9 / crate::hle::kernel::time::tsc_hz().max(1) as f64);
+        Duration::from_nanos((self.0.saturating_sub(earlier.0) as f64 * ns) as u64)
+    }
 }
 
 fn memory_line(phys: u64, commit: u64) -> String {
@@ -2654,7 +2701,7 @@ enum Op {
     /// label's value in guest memory then.
     /// `exec_takes`: the map window's pages (page numbers [p0, p1)) the next command reads or
     /// writes: those the CPU wrote since the last take, and those never copied, copied first.
-    Take(Vec<(u64, u64)>),
+    Take(Vec<(u64, u64)>, u64),
     /// (`sub`: main's queue and its index of the wait's submission, the walk's `sub_index`.)
     Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64, walk: Option<u64>, sub: Option<(u32, u64)> },
     Fill { addr: u64, bytes: u64, value: u32 },
@@ -4141,7 +4188,7 @@ impl Front {
     fn upload(&mut self, mut ups: Vec<u64>) {
         if !self.take_pages.is_empty() {
             let t = std::mem::take(&mut self.take_pages);
-            self.ops.push(Op::Take(t));
+            self.ops.push(Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
         }
         if ups.is_empty() {
             return;
@@ -6001,8 +6048,9 @@ struct Run {
     /// copied since; the stretch of ops (between waits and submission ends) the write watch was
     /// last taken in for each 4 MiB window of it, and the stretch now.
     wdirty: Vec<u64>,
-    taken: HashMap<u64, u64>,
-    take_epoch: u64,
+    taken: crate::gpu::fx::Map<u64, u64>,
+    /// The takes' floor: `LOOK_CLOCK` at the last passed wait.
+    look_floor: u64,
     /// Each queued op's arrival order (the walk's, across queues), parallel
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
@@ -6021,18 +6069,18 @@ struct Run {
     ex: Exec,
     queues: BTreeMap<u32, VecDeque<Op>>,
     /// Dword addresses: the values the executor's CP writes gave them.
-    labels: HashMap<u64, u32>,
+    labels: crate::gpu::fx::Map<u64, u32>,
     /// Dword addresses: the queues whose CP writes (run or pending) target
     /// them.
     writers: HashMap<u64, Vec<u32>>,
     /// Addresses whose waits a forced pass let through once: guest memory
     /// may satisfy them too from then on.
     guest_too: HashSet<u64>,
-    pipes: HashMap<(usize, bool, [u32; 3], u32, u64), Option<Pipe>>,
+    pipes: crate::gpu::fx::Map<(usize, bool, [u32; 3], u32, u64), Option<Pipe>>,
     /// Its images, views and samplers (`native_rt::images`).
     img: super::images::Reg,
     /// Graphics pipelines by their key's hash.
-    gfx: HashMap<u64, Option<::native::exec::GfxPipe>>,
+    gfx: crate::gpu::fx::Map<u64, Option<::native::exec::GfxPipe>>,
     blocked: HashMap<u32, Instant>,
     flips: u64,
     /// Flips received (in submissions, run or not).
@@ -6075,12 +6123,12 @@ struct Run {
     watch_last: Option<[u8; 12]>,
     /// Label dwords the executor's CP writes set since the last check: a
     /// label's value from before passes a wait only as the walk saw it.
-    fresh: HashSet<u64>,
+    fresh: crate::gpu::fx::Set<u64>,
     watch_lines: u64,
     /// Each queue's last passed wait, how it passed (the guard's line).
     last_wait: HashMap<u32, String>,
     /// Queued CP writes by dword address: (walk sequence, queue) (`passes`).
-    pending_writes: HashMap<u64, BTreeSet<(u64, u32)>>,
+    pending_writes: crate::gpu::fx::Map<u64, BTreeSet<(u64, u32)>>,
     stats: XStats,
 }
 
@@ -6830,7 +6878,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -6893,6 +6941,8 @@ impl Run {
                 self.stats.tsharp_bad,
                 self.stats.tsharp_full
             );
+            let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes", fl as u64, per(0), per(1), per(2), per(3), per(4));
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
@@ -6934,7 +6984,7 @@ impl Run {
                 }
             }
         }
-        let t = Instant::now();
+        let t = Tick::now();
         self.run_op(q, o);
         self.stats.busy += t.elapsed();
     }
@@ -7138,8 +7188,11 @@ impl Run {
     /// the command: those imported guest memory covers by the GPU, in its order (a gather first
     /// where GPU work wrote them since the last one), the rest from here (a drain first where GPU
     /// work wrote them since the last drain).
-    fn take_op(&mut self, ranges: Vec<(u64, u64)>) -> Result<(), String> {
+    fn take_op(&mut self, ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
         let base = MARKS_BASE >> 12;
+        // (A window's last look counts when it came after the walk listed this command and after
+        // the last passed wait, `LOOK_CLOCK`.)
+        let req = at.max(self.look_floor);
         let words = ((rdna::kernels::MARK_SPAN_BYTES >> 12) / 64) as usize;
         if self.known.len() != words {
             self.known = vec![0u64; words];
@@ -7160,10 +7213,10 @@ impl Run {
             // ~19% of the executor's time, run -221700; larger looks cost more, `look_shift`.)
             let sh = look_shift();
             for win in (p0 >> sh)..=((p1 - 1) >> sh) {
-                if self.taken.get(&win) == Some(&self.take_epoch) {
+                if self.taken.get(&win).is_some_and(|&s| s > req) {
                     continue;
                 }
-                self.taken.insert(win, self.take_epoch);
+                self.taken.insert(win, LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1);
                 let (w0, w1) = ((win << sh).max(base), ((win + 1) << sh).min(base + 64 * words as u64));
                 let mut w = Vec::new();
                 if super::ww::dirty(w0, w1, &mut w) {
@@ -7480,7 +7533,7 @@ impl Run {
 
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
-        let t0 = Instant::now();
+        let t0 = Tick::now();
         // (`DS_NATIVE_EXEC_WATCH`: what this op is, when it can write memory.)
         let watched = watch_at().and_then(|_| match &o {
             Op::Dispatch(d) => Some(format!("dispatch {:016x}", d.prog.hash)),
@@ -7501,14 +7554,14 @@ impl Run {
         let ok = op_kind(&o);
         let mut o = o;
         if continuous() && snaps_on() && snaps_every() {
-            let ts = Instant::now();
+            let ts = Tick::now();
             self.snap_apply(q, &mut o);
             self.stats.t_snap_apply += ts.elapsed();
         }
-        let tk = Instant::now();
+        let tk = Tick::now();
         let before = (self.stats.pipes + self.stats.gfx_pipes, self.img.stats.now_fills + self.img.stats.refills, self.ex.stats.binds, self.ex.stats.wait_ns, self.stats.t_frame_wait);
         let r = match o {
-            Op::Take(ranges) => self.take_op(ranges),
+            Op::Take(ranges, at) => self.take_op(ranges, at),
             Op::Upload(mut v) => {
                 // (`native coherent` with imports: what imported guest memory holds is copied by the
                 // GPU in its order, after a gather where GPU work wrote its pages since the last one;
@@ -7612,7 +7665,7 @@ impl Run {
             // (A passed wait: what follows comes after its producer's work.)
             Op::Wait { .. } => {
                 self.ex.order();
-                self.take_epoch += 1;
+                self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(())
             }
             Op::Barrier => {
@@ -7870,7 +7923,9 @@ impl Run {
                 Ok(())
             }
             Op::End => {
-                self.take_epoch += 1;
+                if look_every_end() {
+                    self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                }
                 if alone() {
                     let n = {
                         let e = self.alone_ends.entry(q).or_insert(0);
@@ -7883,9 +7938,10 @@ impl Run {
             }
             Op::Guest(g) => self.guest(*g),
         };
-        self.stats.t_kinds[ok] += tk.elapsed();
+        let took = tk.elapsed();
+        self.stats.t_kinds[ok] += took;
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)
-        if continuous() && tk.elapsed() >= Duration::from_millis(30) {
+        if continuous() && took >= Duration::from_millis(30) {
             self.stats.long_ops += 1;
             let due = self.stats.long_ops <= 40 || self.stats.last_long_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
             if due {
@@ -7896,7 +7952,7 @@ impl Run {
                     "native exec: a long op at flip {} (queue {q:#x}): {} took {:.1} ms (in it: {} pipelines made, {} images filled, {} mirror binds, {:.1} ms waiting for its GPU, {:.1} ms of it for the frame before last)",
                     self.flips,
                     OP_KINDS[ok],
-                    tk.elapsed().as_secs_f64() * 1e3,
+                    took.as_secs_f64() * 1e3,
                     self.stats.pipes + self.stats.gfx_pipes - before.0,
                     self.img.stats.now_fills + self.img.stats.refills - before.1,
                     self.ex.stats.binds - before.2,
@@ -8392,9 +8448,9 @@ impl Run {
             }
         }
         let mut rec = d.rec;
-        let t0 = Instant::now();
+        let t0 = Tick::now();
         self.ex.place(d.w, &d.prog.plan, &mut rec)?;
-        let t1 = Instant::now();
+        let t1 = Tick::now();
         self.stats.t_place += t1 - t0;
         if !d.prog.layout.handles.is_empty() {
             if let Err(e) = self.img.prepare(&mut self.ex, &d.prog.layout, &rec, d.prog.hash) {
@@ -8402,7 +8458,7 @@ impl Run {
                 return Err(format!("program {:016x}: its images: {e}", d.prog.hash));
             }
         }
-        let t2 = Instant::now();
+        let t2 = Tick::now();
         self.stats.t_views += t2 - t1;
         // (An indirect dispatch's group count as the executor's memory holds it: past 2^24
         // groups it is not the console's work. In 2-1 such a dispatch ran the executor's GPU
@@ -8480,7 +8536,7 @@ impl Run {
                 }
             }
         }
-        let t0 = Instant::now();
+        let t0 = Tick::now();
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced pixel program's
         // draw, its depth and stencil state and the executor's stencil now.)
         if trace_read() && d.ps.as_ref().is_some_and(|x| super::images::traced(x.0.hash)) {
@@ -8631,7 +8687,7 @@ impl Run {
                 }
             }
         }
-        let t_key = Instant::now();
+        let t_key = Tick::now();
         let mut vrec = d.vs.2;
         self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
         if !d.vs.0.layout.handles.is_empty() {
@@ -8648,7 +8704,7 @@ impl Run {
             }
             None => None,
         };
-        let t_prep = Instant::now();
+        let t_prep = Tick::now();
         let mut colors = [None; 8];
         for (n, c) in p.colors.iter().enumerate() {
             if let Some(s) = c {
@@ -8715,7 +8771,7 @@ impl Run {
                 }
             }
         }
-        let t_tgt = Instant::now();
+        let t_tgt = Tick::now();
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
         self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
@@ -8726,7 +8782,7 @@ impl Run {
         self.ex.stencil_probe = probe;
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
         self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
-        let t_rec = Instant::now();
+        let t_rec = Tick::now();
         self.stats.draw_parts[0] += t_key - t0;
         self.stats.draw_parts[1] += t_prep - t_key;
         self.stats.draw_parts[2] += t_tgt - t_prep;
@@ -9376,7 +9432,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: HashMap::new(), take_epoch: 1, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: HashMap::new(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: HashMap::new(), img: super::images::Reg::default(), gfx: HashMap::new(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: HashSet::new(), last_wait: HashMap::new(), pending_writes: HashMap::new(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {
@@ -9416,6 +9472,7 @@ fn run(rx: Receiver<Msg>) {
                 {
                     let (what, since, n) = *EXEC_DOING.lock();
                     if let Some(t) = since.filter(|t| t.elapsed() >= Duration::from_secs(10)) {
+                        let t: Tick = t;
                         if stuck_said != n {
                             stuck_said = n;
                             let (prog, phase) = (CUR_PIPE_PROG.load(Ordering::Relaxed), ::native::exec::PIPE_PHASE.load(Ordering::Relaxed));

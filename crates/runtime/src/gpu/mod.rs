@@ -1644,7 +1644,9 @@ pub mod tune {
     /// GPU work (`cp::RUN_EVENT_TYPES`, `Cp::plan_scan`): 1 the CS partial flush, 2 all partial
     /// flushes, 3 also cache flushes and invalidations. The event's barrier stays in the chunk's
     /// batch (a chunk's leading barrier it falls on is kept: `Exec::note_sync_seam`); events that
-    /// write memory still end a run, and so does an indirect command after a crossed event. 0:
+    /// write memory still end a run, and so does an indirect command after a crossed event; a
+    /// chunk's CPU read after one of what an earlier part of the run writes on the GPU stops the
+    /// chunk there or drops it at its turn (`par::RunWrites`). 0:
     /// every EVENT_WRITE ends a run, as before.
     #[inline]
     pub fn run_events() -> u64 {

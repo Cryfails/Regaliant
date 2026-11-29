@@ -16199,6 +16199,10 @@ impl Exec {
         let lp = laps();
         let rd = || if lp { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let m0 = rd();
+        // (The run answer table's mappings, read before the range's end below is: an answer keyed
+        // by a newer MAP_GEN than its end was found under would serve the old end. `tune run_answers`.)
+        let ra = super::tune::run_answers();
+        let ra_map = if ra != 0 { crate::mem::MAP_GEN.load(Ordering::Acquire) } else { 0 };
         let (mbuf, _) = super::resident::mirror_buffer()?;
         let end = base.checked_add(size)?;
         if size == 0 || !super::fe2::in_span(base, size) {
@@ -16294,10 +16298,8 @@ impl Exec {
             super::takealloc::place(lo, hi, super::FRAMES.load(Ordering::Relaxed), super::fe2::caller_class());
         }
         // (The run answer table's key, read before the check: `tune run_answers`, `fe2::run_ans_gens`.)
-        let ra = super::tune::run_answers();
         let ra_run = if ra != 0 && !self.held && !self.past_grow { self.fe2_share().0 } else { 0 };
         let ra_gens = if ra_run != 0 && !written { super::fe2::run_ans_gens(lo, end.next_multiple_of(PAGE)) } else { None };
-        let ra_map = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let ra_own = std::cell::Cell::new(false);
         let m1 = rd();
         let r = super::fe2::ensure(

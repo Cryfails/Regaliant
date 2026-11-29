@@ -2520,7 +2520,7 @@ pub fn upscale_mask() -> Vec<u32> {
 }
 
 fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
-    use rspirv::spirv::{Dim, GlslStd450Op as G, ImageFormat};
+    use rspirv::spirv::{Dim, GlslStd450Op as G, ImageFormat, ImageOperands};
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -2561,6 +2561,7 @@ fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
     let (u0, u1, u2, u3) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2), b.constant_bit32(u32t, 3));
     let f0 = b.constant_bit32(f32t, 0f32.to_bits());
+    let i0 = b.constant_bit32(i32t, 0);
     let fty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
@@ -2586,7 +2587,8 @@ fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
     let y = b.bitcast(i32t, None, gy)?;
     let at = b.composite_construct(v2i, None, [x, y])?;
     let si = b.load(simg, None, src, None, [])?;
-    let t = b.image_fetch(v4f, None, si, at, None, [])?;
+    // (Lod 0 named, as the translator's fetches do: some compilers want it.)
+    let t = b.image_fetch(v4f, None, si, at, Some(ImageOperands::LOD), [Operand::IdRef(i0)])?;
     let r = b.composite_extract(f32t, None, t, [0])?;
     let bl = b.composite_extract(f32t, None, t, [2])?;
     let m = b.ext_inst(f32t, None, glsl, G::FMax as u32, [Operand::IdRef(bl), Operand::IdRef(r)])?;

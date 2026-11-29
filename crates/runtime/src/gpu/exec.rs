@@ -1604,7 +1604,8 @@ const DSNAP_SAMPLE: u32 = 64;
 /// The diagnostic switches the draw path reads, as of a batch (`tune draw_snap`; design-perdraw.md
 /// K4). Every one is either fixed for the process (an environment variable read once) or a switch
 /// of the tune table, whose changes bump `tune::generation()`: a snapshot holds while neither the
-/// generation nor the batch moved.
+/// generation nor the batch moved. (`watch_range` is not here: control `watchwrites` sets it
+/// without moving the generation.)
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct DrawSnap {
     profiling: bool,
@@ -1624,7 +1625,6 @@ struct DrawSnap {
     replay_census: bool,
     reuse: bool,
     imm_state: bool,
-    watch: bool,
     race_checks: bool,
     held_snap: bool,
     copy_snap: bool,
@@ -1662,7 +1662,6 @@ impl DrawSnap {
             replay_census: replay_census_on(),
             reuse: super::reuse::on(),
             imm_state: imm_state_on(),
-            watch: watch_range().is_some(),
             race_checks: super::tune::race_checks(),
             held_snap: super::tune::held_snap(),
             copy_snap: super::tune::copy_snap(),
@@ -14314,6 +14313,9 @@ pub struct Exec {
     ix_rep: Option<IxRep>,
     slot_rep_gen: u64,
     place_kind: u8,
+    /// `tune slot_rep`: the late placement refused the placement being made for its mirror pages
+    /// not backed yet, which a later bind may find backed (then late-placed): not stored.
+    rep_unbacked: bool,
     /// `tune rec_up` 1 and 2: (slot, page, its word generation at the draw, staged) of the pages
     /// counted or staged for the batches not yet queued (`rec_up_poison`).
     rec_up_gens: Vec<(usize, u64, u32, bool)>,
@@ -16149,6 +16151,7 @@ impl Exec {
                 ix_rep: None,
                 slot_rep_gen: 0,
                 place_kind: 0,
+                rep_unbacked: false,
                 rec_up_gens: Vec::new(),
                 past_want_min: u32::MAX,
                 past_ranges: Vec::new(),
@@ -17672,11 +17675,11 @@ impl Exec {
     #[inline]
     pub(super) fn tr_consts(&self, tr: &super::shaders::Translated) -> super::shaders::TrDerived {
         match self.dsnap_mode {
-            0 | 1 => tr.derive(),
+            0 | 1 => tr.derive_bind(),
             2 => *tr.derived(),
             _ => {
                 dsnap_check_derived(tr);
-                tr.derive()
+                tr.derive_bind()
             }
         }
     }
@@ -17753,7 +17756,14 @@ impl Exec {
         let e = self.slot_rep_tab[idx];
         SLOT_REP[0].fetch_add(1, Ordering::Relaxed);
         let same = e.kind != 0 && e.key == key && e.base == base && e.size == size && e.written == written;
-        let valid = same && e.stamp == stamp && e.gens == memo_gens(base, size);
+        // (A written range with ranges left for late placement on its pages: the late hook places
+        // those first, so the full path runs.)
+        let late_on_pages = written && !self.late.is_empty() && {
+            use super::resident::PAGE;
+            let (wlo, whi) = (base & !(PAGE - 1), base.saturating_add(size).saturating_add(PAGE - 1) & !(PAGE - 1));
+            self.late.iter().any(|&(a, b)| a < whi && wlo < b)
+        };
+        let valid = same && !late_on_pages && e.stamp == stamp && e.gens == memo_gens(base, size);
         if same {
             SLOT_REP[1].fetch_add(1, Ordering::Relaxed);
             if valid {
@@ -17770,6 +17780,7 @@ impl Exec {
         // (Before the placement: the generations its check is made under, as the memo reads them.)
         let (ep0, map0, gens0) = (stamp.ep, stamp.map_gen, memo_gens(base, size));
         self.place_kind = 0;
+        self.rep_unbacked = false;
         let r = self.fe2_place(base, size, written);
         if valid && mode == 3 {
             SLOT_REP[5].fetch_add(1, Ordering::Relaxed);
@@ -17783,7 +17794,7 @@ impl Exec {
         // Stored under the state after the placement (it may begin a batch), when nothing it
         // is keyed by moved while it ran.
         if let (Some(result), kind) = (r, self.place_kind) {
-            if kind != 0 && crate::mem::MAP_GEN.load(Ordering::Acquire) == map0 && super::precache::epoch() as u32 == ep0 {
+            if kind != 0 && !self.rep_unbacked && crate::mem::MAP_GEN.load(Ordering::Acquire) == map0 && super::precache::epoch() as u32 == ep0 {
                 if let Some(st) = self.rep_stamp() {
                     if st.ep == ep0 && st.map_gen == map0 {
                         self.slot_rep_tab[idx] = SlotRep { key, base, size, written, kind, stamp: st, gens: gens0, result };
@@ -17810,9 +17821,11 @@ impl Exec {
         SLOT_REP[7].fetch_add(1, Ordering::Relaxed);
         let mut hit = None;
         if let Some(e) = self.ix_rep {
-            if size > 0 && base >= e.lo && base.saturating_add(size) <= e.end {
+            if size > 0 && base >= e.lo && base.saturating_add(size) <= e.end.min(e.hi) {
                 SLOT_REP[8].fetch_add(1, Ordering::Relaxed);
-                if e.stamp == stamp && e.gens == memo_gens(e.lo, e.end - e.lo) {
+                // (As the page memo: only with its lane, and only a range whose words' generations
+                // are known, at most `PAGE_MEMO_RANGE` pages.)
+                if e.gens.is_some() && super::tune::lane() && e.stamp == stamp && e.gens == memo_gens(e.lo, e.end - e.lo) {
                     SLOT_REP[9].fetch_add(1, Ordering::Relaxed);
                     hit = Some((e.buf, base - super::resident::MIRROR_BASE, e.hi - base));
                 }
@@ -17839,7 +17852,7 @@ impl Exec {
         if let (Some(result), 2) = (r, self.place_kind) {
             if crate::mem::MAP_GEN.load(Ordering::Acquire) == map0 && super::precache::epoch() as u32 == ep0 {
                 if let Some(st) = self.rep_stamp() {
-                    if st.ep == ep0 && st.map_gen == map0 && size > 0 {
+                    if st.ep == ep0 && st.map_gen == map0 && size > 0 && gens0.is_some() && result.1 == base.wrapping_sub(super::resident::MIRROR_BASE) && super::resident::mirror_buffer().is_some_and(|(m, _)| m == result.0) {
                         self.ix_rep = Some(IxRep { lo: base, end: base + size, hi: base + result.2, stamp: st, gens: gens0, buf: result.0 });
                     }
                 }
@@ -18162,6 +18175,9 @@ impl Exec {
         let (lo, hi, want, mbuf) = match self.late_eligible(base, size, written) {
             Ok(v) => v,
             Err(r) => {
+                if r == L_REF_BACKED {
+                    self.rep_unbacked = true;
+                }
                 late_add(k, r, 1);
                 return None;
             }
@@ -24523,7 +24539,7 @@ impl Exec {
                             info = vk::DescriptorBufferInfo { buffer: hbuf, offset: off, range: (bias + size).next_multiple_of(4).min(bias + avail) };
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
-                                trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if dsw!(self, watch, watch_range().is_some()) { watch_resources(p) } else { String::new() }), base, size);
+                                trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                 bound.writes.push((base, size));
                                 if dsw!(self, write_journal, write_journal_on()) {
                                     let marks = found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks);
@@ -24574,7 +24590,7 @@ impl Exec {
                                         self.submit_after = self.submit_after.max(s);
                                     }
                                     if found.tr.plan.resources[i].written {
-                                        trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if dsw!(self, watch, watch_range().is_some()) { watch_resources(p) } else { String::new() }), base, size);
+                                        trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                         bound.writes.push((base, size));
                                         if dsw!(self, write_journal, write_journal_on()) {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);

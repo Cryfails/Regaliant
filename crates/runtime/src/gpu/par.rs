@@ -213,6 +213,8 @@ pub struct Run {
     rec_end: Box<[AtomicU64]>,
     turn_at: Box<[AtomicU64]>,
     by_main: Box<[AtomicBool]>,
+    /// The latest recording end of its chunks (ns since `born`; `DS_RUN_CENSUS`).
+    cen_end: AtomicU64,
 }
 
 /// Run ids (`Run::id`; 0: none).
@@ -257,7 +259,16 @@ impl Run {
             rec_end: (0..m).map(|_| AtomicU64::new(0)).collect(),
             turn_at: (0..m).map(|_| AtomicU64::new(0)).collect(),
             by_main: (0..m).map(|_| AtomicBool::new(false)).collect(),
+            cen_end: AtomicU64::new(0),
         }
+    }
+
+    /// The run census's end of the run, at main's resume after its last chunk
+    /// (`runcensus::run_end`).
+    pub fn census_end(&self) {
+        let end = self.cen_end.load(Ordering::Relaxed);
+        let now = self.born.elapsed().as_nanos() as u64;
+        super::runcensus::run_end(self.chunks.len(), (end != 0).then(|| now.saturating_sub(end)));
     }
 
     /// Waits for chunk `i` of a held run to be recorded (`Run::held`): it and how long the
@@ -735,6 +746,10 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         let Some((state, from, to)) = run.chunks.get(i) else { return };
         let Some(state) = state.lock().take() else { return };
         let (from, to) = (*from, *to);
+        let rc = super::runcensus::on();
+        if rc {
+            super::runcensus::chunk_begin();
+        }
         let mut t = std::time::Instant::now();
         if std::mem::take(&mut first) {
             PHASE_NS[0].fetch_add((t - run.born).as_nanos() as u64, Ordering::Relaxed);
@@ -756,6 +771,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
+        let rec_ns = if rc { t.elapsed().as_nanos() as u64 } else { 0 };
         lap(2, &mut t);
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);
@@ -763,9 +779,15 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
             let held = cp.held_chunk_end();
             lap(3, &mut t);
             post_held(run, i, cp, stopped, failed, state, held, w.idx);
+            if rc {
+                super::runcensus::chunk_end(run.id, 0, rec_ns);
+            }
             continue;
         }
         lap(3, &mut t);
+        if rc {
+            run.cen_end.fetch_max(run.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let mode = run.turn_mode;
         let own_end = if mode != 0 { run.born.elapsed().as_nanos() as u64 } else { 0 };
         if mode != 0 {
@@ -786,6 +808,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         };
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
+            let tw_rc = rc.then(std::time::Instant::now);
             let tl = super::timeline::mark();
             let c0 = if census { super::threadcpu::own_cycles() } else { 0 };
             TURNQ[0].fetch_add(1, Ordering::Relaxed);
@@ -814,8 +837,15 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
                 IDLE[k][3].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
             }
             super::timeline::end(name, tl, || "wait: chunk turn".into());
+            if let Some(t) = tw_rc {
+                super::runcensus::note_turn(t.elapsed().as_nanos() as u64);
+            }
         }
+        let tc = rc.then(std::time::Instant::now);
         commit(run, i, cp, stopped, failed, state, pre);
+        if let Some(tc) = tc {
+            super::runcensus::chunk_end(run.id, tc.elapsed().as_nanos() as u64, rec_ns);
+        }
     }
 }
 
@@ -842,11 +872,11 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     let done = if failed {
         Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else if let Some(p) = pre {
-        let last = cp.worker_submit();
+        let last = submit_timed(&mut cp);
         Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
         let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
-        let last = cp.worker_submit();
+        let last = submit_timed(&mut cp);
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
         Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
@@ -859,6 +889,18 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         run.notify();
     }
     lap4(&mut t);
+}
+
+/// `Cp::worker_submit`, its time counted by the run census.
+fn submit_timed(cp: &mut Cp) -> Option<u64> {
+    if super::runcensus::active() {
+        let t = std::time::Instant::now();
+        let r = cp.worker_submit();
+        super::runcensus::note_submit(t.elapsed().as_nanos() as u64);
+        r
+    } else {
+        cp.worker_submit()
+    }
 }
 
 /// Chunk `i` of a held run (`Run::held`), recorded in `cp`: posted as recorded with what the

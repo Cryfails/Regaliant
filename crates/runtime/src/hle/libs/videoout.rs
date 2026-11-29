@@ -428,6 +428,9 @@ fn vblank_thread() {
                     show = p.buffers[f.index as usize];
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
+                if crate::gpu::flightrec::on() {
+                    crate::gpu::flightrec::flip_presented(p.count as u64);
+                }
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
                 flipped = Some(p.count);
                 FLIP_CV.notify_all();
@@ -451,6 +454,9 @@ fn vblank_thread() {
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             crate::displayclock::note_present();
             present_buffer(&b);
+            if crate::gpu::flightrec::on() {
+                crate::gpu::flightrec::flip_shown(n as u64);
+            }
         }
     }
 }
@@ -482,6 +488,9 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
         }
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if crate::gpu::flightrec::on() {
+            crate::gpu::flightrec::flip_queued(p.count as u64 + p.pending.len() as u64, true);
+        }
         FLIP_READY.wake();
         0
     })
@@ -504,6 +513,9 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if crate::gpu::flightrec::on() {
+            crate::gpu::flightrec::flip_queued(p.count as u64 + p.pending.len() as u64, false);
+        }
         Ok(ticket)
     })
     .unwrap_or_else(Err)
@@ -513,8 +525,11 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
 pub fn commit_flip(ticket: u64) {
     let mut g = PORT.lock();
     if let Some(p) = g.as_mut() {
-        if let Some(f) = p.pending.iter_mut().find(|f| f.ticket == ticket) {
-            f.ready = true;
+        if let Some(k) = p.pending.iter().position(|f| f.ticket == ticket) {
+            p.pending[k].ready = true;
+            if crate::gpu::flightrec::on() {
+                crate::gpu::flightrec::flip_ready(p.count as u64 + k as u64 + 1, crate::gpu::cp::after_batch());
+            }
             FLIP_READY.wake();
         }
     }
@@ -670,12 +685,12 @@ sysv! {
         submit_flip(h, index, arg)
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
-        let _c = crate::hle::waitcensus::scope(|| "flip pending poll".into(), 0);
+        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip pending poll".into(), 0);
         port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
     }
     fn sceVideoOutWaitVblank(h: i32) -> i32 {
         if h != 1 { return ERR_INVALID_HANDLE; }
-        let _c = crate::hle::waitcensus::scope(|| "wait vblank".into(), 0);
+        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "wait vblank".into(), 0);
         let mut g = PORT.lock();
         let Some(start) = g.as_ref().map(|p| p.vblanks) else { return ERR_INVALID_HANDLE };
         while g.as_ref().is_some_and(|p| p.vblanks == start) {
@@ -685,7 +700,7 @@ sysv! {
     }
     fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
-        let _c = crate::hle::waitcensus::scope(|| "flip status poll".into(), 0);
+        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip status poll".into(), 0);
         port(h, |p| {
             std::ptr::write_bytes(st, 0, 0x88);
             *(st as *mut u64) = p.count;

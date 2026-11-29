@@ -324,6 +324,7 @@ fn own_flip(ring: i32) -> u64 {
 /// Diagnosis hook at CRenderContext::SubmitAndFlip's entry (rdi the context, esi the frame's
 /// number, edx the display buffer, rbx the caller's submit object).
 pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
+    crate::gpu::flightrec::guest_saf();
     {
         let frame = unsafe { *regs.add(6) } as u32;
         let seq = SUBMITS.fetch_add(1, Relaxed) + 1;
@@ -358,6 +359,7 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
 /// After the title's frame step returned (eboot+0xb27f7c: `mov rax,[rbx+28E8h]`; rbx the
 /// application object, r13b the title's own "one fixed step" request).
 pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
+    crate::gpu::flightrec::guest_step();
     let app = unsafe { *regs.add(3) };
     // (`DS_PACE_PAIR=1`: the flip that will show this frame, by the title's ring of frame
     // packets, whose index was just moved on for it.)

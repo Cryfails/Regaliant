@@ -40,11 +40,13 @@ pub fn report() -> String {
     s
 }
 
-/// Times a wait from here to its drop (nothing when the census is off).
-pub struct Scope(Option<(std::time::Instant, String, u64)>);
+/// Times a wait from here to its drop (nothing when the census is off), and
+/// for the title's render and main threads as a wait of kind `fr` in the
+/// flight recorder (`gpu::flightrec::GK_*`; nothing when it is off).
+pub struct Scope(Option<(std::time::Instant, String, u64)>, u64, u8);
 
-pub fn scope(kind: impl FnOnce() -> String, arg: u64) -> Scope {
-    Scope(on().then(|| (std::time::Instant::now(), kind(), arg)))
+pub fn scope(fr: u8, kind: impl FnOnce() -> String, arg: u64) -> Scope {
+    Scope(on().then(|| (std::time::Instant::now(), kind(), arg)), crate::gpu::flightrec::guest_begin(), fr)
 }
 
 impl Drop for Scope {
@@ -52,5 +54,6 @@ impl Drop for Scope {
         if let Some((t, kind, arg)) = self.0.take() {
             note(&kind, arg, t.elapsed().as_nanos() as u64);
         }
+        crate::gpu::flightrec::guest_end(self.1, self.2);
     }
 }

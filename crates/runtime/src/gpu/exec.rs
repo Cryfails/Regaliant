@@ -8342,7 +8342,10 @@ const XR_LABEL: usize = 1;
 const XR_UPLOAD: usize = 2;
 const XR_INDIRECT: usize = 3;
 const XR_OWN: usize = 4;
-const XR_N: usize = 5;
+/// A read the CP would have waited for on the CPU, waited for on the GPU instead (`tune
+/// foreign_gpu_wait`, `Exec::foreign_on_gpu`).
+const XR_FOREIGN: usize = 5;
+const XR_N: usize = 6;
 /// The census (`xq_line`): [compute batches, their uploaded pages, of them
 /// with image-cache work, main-queue batches, of them with a dependency,
 /// dependencies by reason (XR_*), compute prologues that waited for a
@@ -8527,8 +8530,10 @@ pub fn xq_line() -> String {
     if v[0] + v[3] == 0 {
         return String::new();
     }
+    // (`tune foreign_gpu_wait`'s reason only once it was given.)
+    let foreign = if v[5 + XR_FOREIGN] != 0 { format!(", reads waited for on the GPU instead of the CPU {}", v[5 + XR_FOREIGN]) } else { String::new() };
     format!(
-        "    ordered async compute{}: {} compute batches ({} pages uploaded, {} with image-cache work, {} closed for it; {} prologues after an unfinished compute batch on the main queue, {} on the compute queue ({} of them after one)), {} main-queue batches, {} of them after an unfinished compute batch (label waits passed on its promise {}, labels read from memory it writes {}, uploads into pages it writes {}, indirect arguments it writes {}, its compute queue's batch before {})\n",
+        "    ordered async compute{}: {} compute batches ({} pages uploaded, {} with image-cache work, {} closed for it; {} prologues after an unfinished compute batch on the main queue, {} on the compute queue ({} of them after one)), {} main-queue batches, {} of them after an unfinished compute batch (label waits passed on its promise {}, labels read from memory it writes {}, uploads into pages it writes {}, indirect arguments it writes {}, its compute queue's batch before {}{foreign})\n",
         if super::tune::async_compute() == 1 { "'s census" } else { "" },
         v[0], v[1], v[2], v[XS_IMAGE_CLOSES], v[XS_PRE_WAITS], v[XS_PRE_C], v[XS_PRE_C_UNDO], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
     )
@@ -8686,6 +8691,140 @@ fn cpu_wait_of(seq: u64) -> Option<u64> {
 
 /// CP reads that waited for another queue's batch (diagnostics).
 pub static FOREIGN_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// `tune foreign_gpu_wait` (`Exec::foreign_on_gpu`): [CPU waits for another queue's batch
+/// avoided, of them with a wait on the compute queue's timeline added, of them ordered after
+/// their writer on the main queue already (no wait added), batch-start copies refused over such
+/// ranges (`pre_copy`), checks (mode 2): ranges compared once their writer completed, of them
+/// changed by it, ranges not compared (over `F7_CHECK_MAX`, unreadable, or too many pending)].
+static F7: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Why a wait for another queue's batch stays on the CPU with the switch on (`F7_KEPT`). The
+/// first five are the sync's reason (`SYNC_*`): words the stage's preparation read (pointers,
+/// descriptors, data loads copied into SGPR data), CP reads (indirect arguments, counts,
+/// labels) and textures uploaded from guest memory (their change checks and CPU detiling read
+/// it, and their uploads are submitted ahead of the batch, `images::flush_uploads`).
+const F7_WHY: [&str; 13] = [
+    "CP reads",
+    "compute stage words",
+    "compute textures",
+    "draw stage words",
+    "draw textures",
+    "indices: held or past a wait",
+    "indices: self-checks or a capture",
+    "indices: over a home",
+    "indices: in the mirror's span",
+    "indices: no import to bind them from",
+    "indices: their writer's write-back stored by the CPU",
+    "indices: deferred CP writes there",
+    "indices: a compute writer whose queue's timeline cannot be waited on",
+];
+/// Per `F7_WHY`: [waits, ns].
+static F7_KEPT: [[AtomicU64; 2]; F7_WHY.len()] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; F7_WHY.len()];
+/// `foreign_gpu_wait` 2: reads waited for on the GPU (writer, address, bytes, hash of their
+/// bytes when the CPU wait was skipped), compared once the writer completed (`f7_verify_done`).
+static F7_CHECKS: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+static F7_CHECKS_N: AtomicU64 = AtomicU64::new(0);
+const F7_CHECK_MAX: u64 = 16 << 20;
+/// Ranges an executor waited for on the GPU at most (`Exec::f7_ranges`).
+const F7_RANGES_MAX: usize = 1024;
+
+fn f7_hash(a: u64, n: u64) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let end = a + n;
+    let mut p = a;
+    while p + 8 <= end {
+        let w = unsafe { std::ptr::read_unaligned(p as *const u64) };
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+        p += 8;
+    }
+    while p < end {
+        let b = unsafe { std::ptr::read_volatile(p as *const u8) };
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        p += 1;
+    }
+    h
+}
+
+/// `foreign_gpu_wait` 2: `reads`, waited for on the GPU after batch `seq`, as guest memory holds
+/// them now (what a CPU reader of them would have used).
+fn f7_verify_note(seq: u64, reads: &[(u64, u64)]) {
+    for &(a, n) in reads {
+        if n == 0 || n > F7_CHECK_MAX || !super::cp::guest_readable(a, n) {
+            F7[6].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let h = f7_hash(a, n);
+        let mut g = F7_CHECKS.lock();
+        if g.len() >= 4096 {
+            F7[6].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        g.push((seq, a, n, h));
+        F7_CHECKS_N.store(g.len() as u64, Ordering::Release);
+    }
+}
+
+/// Batch `done` completed (its CP effects ran): the reads waited for on the GPU after it or an
+/// earlier batch compared with what they held when their CPU wait was skipped (a difference: the
+/// writer changed them, so a CPU reader the switch missed would have read stale bytes).
+fn f7_verify_done(done: u64) {
+    if F7_CHECKS_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ready: Vec<(u64, u64, u64, u64)> = {
+        let mut g = F7_CHECKS.lock();
+        let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|e| e.0 <= done);
+        *g = keep;
+        F7_CHECKS_N.store(g.len() as u64, Ordering::Release);
+        ready
+    };
+    for (seq, a, n, h) in ready {
+        if !super::cp::guest_readable(a, n) {
+            F7[6].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        F7[4].fetch_add(1, Ordering::Relaxed);
+        if f7_hash(a, n) != h && F7[5].fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::info!("gpu: foreign_gpu_wait check: {a:#x}+{n:#x}, waited for on the GPU, changed by batch {seq} or one before it (its CPU wait was skipped)");
+        }
+    }
+}
+
+/// `tune foreign_gpu_wait`'s status line ("" while it is 0).
+fn foreign_gpu_line() -> String {
+    let mode = super::tune::foreign_gpu_wait();
+    if mode == 0 {
+        return String::new();
+    }
+    let f: Vec<u64> = F7.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let mut total = [0u64; 2];
+    let kept: Vec<String> = F7_WHY
+        .iter()
+        .zip(F7_KEPT.iter())
+        .filter_map(|(w, k)| {
+            let (n, ns) = (k[0].load(Ordering::Relaxed), k[1].load(Ordering::Relaxed));
+            total[0] += n;
+            total[1] += ns;
+            (n != 0).then(|| format!("{w} {n} ({:.1} ms)", ns as f64 / 1e6))
+        })
+        .collect();
+    let check = if mode >= 2 {
+        format!("; check: {} ranges compared once their writer completed, {} of them changed by it, {} not compared", f[4], f[5], f[6])
+    } else {
+        String::new()
+    };
+    format!(
+        "    another queue's writes waited for on the GPU (`foreign_gpu_wait` {mode}): {} CPU waits avoided ({} with a wait on the compute queue's timeline added, {} after their writer on the main queue already), {} batch-start copies refused over such ranges; still waited for on the CPU: {} ({:.1} ms){}{}{check}\n",
+        f[0],
+        f[1],
+        f[2],
+        f[3],
+        total[0],
+        total[1] as f64 / 1e6,
+        if kept.is_empty() { "" } else { ": " },
+        kept.join(", ")
+    )
+}
 
 /// A deferred CP copy (performed with its batch's actions) reads `src`:
 /// later GPU work binding it (it may overwrite it) is submitted after the
@@ -9239,6 +9378,8 @@ fn completion_thread() {
             *d = b.seq;
             DONE_ATOMIC.store(b.seq, Ordering::SeqCst);
         }
+        // (`tune foreign_gpu_wait` 2: reads waited for on the GPU after this batch, compared.)
+        f7_verify_done(b.seq);
         // Batches whose GPU-performed CP writes follow earlier batches'
         // effects wait for this (`Exec::order_after_cpu`): while one waits
         // for a value not signalled yet, every completion signals its
@@ -12417,6 +12558,12 @@ pub struct Exec {
     join_fast_done: bool,
     /// The reads being synced are a compute stage's (`forward::uncovered_foreign`).
     fwd_stage: bool,
+    /// The reason of the reads being synced (`SYNC_*`; `foreign_on_gpu`).
+    sync_why: usize,
+    /// Ranges waited for on the GPU instead of the CPU (`foreign_on_gpu`), with the latest
+    /// unfinished batch writing them: no batch-start copy is made of them while it runs
+    /// (`pre_copy`; in a fused submission every prologue runs before the group's commands).
+    f7_ranges: Vec<(u64, u64, u64)>,
     join_acc: [u64; 11],
     /// `tune join`: resources the next `bind_stage` binds in place of its stage's own
     /// (`bind_only`; `join_fast`: the later command's buffers), and what its partial
@@ -14268,6 +14415,8 @@ impl Exec {
                 join_out: 0,
                 join_fast_done: false,
                 fwd_stage: false,
+                sync_why: SYNC_CP,
+                f7_ranges: Vec::new(),
                 join_acc: [0; 11],
                 bind_items: Vec::new(),
                 join_reads: Vec::new(),
@@ -17368,6 +17517,16 @@ impl Exec {
         if super::homes::overlaps(base, size) {
             return None;
         }
+        // Refused over a range waited for on the GPU while its writer runs (`foreign_on_gpu`:
+        // a fused submission's prologues all run before its commands, an earlier batch's too).
+        if !self.f7_ranges.is_empty() {
+            let done = done_seq();
+            self.f7_ranges.retain(|e| e.2 > done);
+            if self.f7_ranges.iter().any(|&(a, n, _)| a < base + size && base < a + n) {
+                F7[3].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
         let r = [(base, size)];
         // Refused while this queue's batches, open or submitted, write it.
         let pending = self.overlaps_pending(&r);
@@ -18674,8 +18833,10 @@ impl Exec {
             None
         };
         self.fwd_stage = why == SYNC_CS_READS;
+        self.sync_why = why;
         let waited = self.sync_for_reads(reads);
         self.fwd_stage = false;
+        self.sync_why = SYNC_CP;
         let mut tp = self.sync_t;
         if tp != 0 {
             sync_parts_call();
@@ -19004,7 +19165,18 @@ impl Exec {
         lap(1, &mut t);
         sync_part(5, &mut tp);
         if let Some(s) = INFLIGHT.latest(reads) {
-            if s > done_seq() {
+            // (`tune foreign_gpu_wait`: a read only GPU work makes waits there, `foreign_on_gpu`;
+            // the others below, timed by reason.)
+            let f7 = super::tune::foreign_gpu_wait();
+            let kept = if f7 != 0 && s > done_seq() {
+                match self.foreign_on_gpu(reads, s, f7) {
+                    Ok(()) => None,
+                    Err(k) => Some((k, std::time::Instant::now())),
+                }
+            } else {
+                None
+            };
+            if s > done_seq() && (f7 == 0 || kept.is_some()) {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
@@ -19013,6 +19185,10 @@ impl Exec {
                 self.c2_wait(4, t.elapsed().as_nanos() as u64);
                 tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));
+                if let Some((k, t)) = kept {
+                    F7_KEPT[k][0].fetch_add(1, Ordering::Relaxed);
+                    F7_KEPT[k][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }
         }
         lap(2, &mut t);
@@ -19020,6 +19196,89 @@ impl Exec {
         self.sync_t = tp;
         self.dirty_reads = dirty;
         waited
+    }
+
+    /// F7 (`tune foreign_gpu_wait`): another queue's unfinished batch `s` (the latest writer)
+    /// writes into `reads`, which the CP would wait for on the CPU. Only a draw's indices are read
+    /// by GPU work alone: bound from guest memory in place (`draw.rs`: a batch-start copy is
+    /// refused over them while their writer runs, `pre_copy`, and a CPU snapshot refuses while any
+    /// batch writing them is in flight, `snapshot_as`), so the batch waits for the writers on the
+    /// GPU instead: on the compute queue's timeline for its latest batch writing them (`xq_need`,
+    /// `XC_WRITES`), and after every earlier main-queue batch anyway (batches are submitted in
+    /// sequence order there and each begins with a full barrier). Every other read is the CPU's
+    /// and keeps the wait (`F7_WHY`): the words a stage's preparation read (pointers,
+    /// descriptors, data loads it copies into SGPR data), CP reads (indirect arguments, counts,
+    /// labels), textures uploaded from guest memory (their change checks and CPU detiling read
+    /// it; their uploads go ahead of the batch, `images::flush_uploads`). Ok: waited for on the
+    /// GPU; Err: the reason (`F7_WHY` index) it stays on the CPU.
+    fn foreign_on_gpu(&mut self, reads: &[(u64, u64)], s: u64, mode: u64) -> Result<(), usize> {
+        let why = self.sync_why;
+        if why != SYNC_DRAW_INDICES {
+            return Err(why.min(4));
+        }
+        // (Held work's reads are checked again when it settles, against memory as it is then.)
+        if self.held || self.past || self.past_grow {
+            return Err(5);
+        }
+        // (Self-checks and captures read what draws bind on the CPU.)
+        if verify::enabled() || super::capture::capturing() || DEVICE_LOST.load(Ordering::Relaxed) {
+            return Err(6);
+        }
+        // (A home holds GPU writes guest memory lacks until they are written back by the CPU's
+        // request, `home_write_back`.)
+        if reads.iter().any(|&(a, n)| super::homes::overlaps(a, n)) {
+            return Err(7);
+        }
+        // (In the mirror's span GPU work writes the mirror, guest memory only through the
+        // write-back, which the CPU stores where there is no import, `fe2::store_fallback`; and
+        // the draw binds such indices from the mirror, never waiting here.)
+        let in_mirror = |a: u64, n: u64| a < super::resident::MIRROR_END && a.saturating_add(n) > super::resident::MIRROR_BASE;
+        if (super::fe2::on() || super::resident::mirror_mode()) && reads.iter().any(|&(a, n)| in_mirror(a, n)) {
+            return Err(8);
+        }
+        // (Bound from the import in place: without one the draw would take a CPU copy.)
+        if reads.iter().any(|&(a, n)| span(a, n).is_none()) {
+            return Err(9);
+        }
+        if super::fe2::fallback_pending_upto(s) {
+            return Err(10);
+        }
+        // (Written by the CPU after their batch: the batch is submitted after them anyway,
+        // `submit_after`.)
+        if CP_WRITES.latest(reads).is_some() {
+            return Err(11);
+        }
+        let done = done_seq();
+        let xc = XC_WRITES.latest(reads).filter(|&c| c > done);
+        // (With the switch at 1 compute queues' batches run on the main queue but count as the
+        // compute queue's.)
+        // (And one the compute queue's timeline cannot be waited on for.)
+        if xc.is_some_and(|c| super::tune::async_compute() == 1 || ctx().compute.is_none() || !xq_compute_batch(c)) {
+            return Err(12);
+        }
+        if self.f7_ranges.len() >= F7_RANGES_MAX {
+            self.f7_ranges.retain(|e| e.2 > done);
+            if self.f7_ranges.len() + reads.len() > F7_RANGES_MAX {
+                return Err(9);
+            }
+        }
+        F7[0].fetch_add(1, Ordering::Relaxed);
+        match xc {
+            Some(c) => {
+                self.xq_need(c, XR_FOREIGN);
+                F7[1].fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                F7[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for &(a, n) in reads {
+            self.f7_ranges.push((a, n, s));
+        }
+        if mode >= 2 {
+            f7_verify_note(s, reads);
+        }
+        Ok(())
     }
 
     /// Whether this queue's outstanding GPU work or deferred CP effects will
@@ -23909,6 +24168,7 @@ pub fn status() -> String {
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
         + &xq_line()
+        + &foreign_gpu_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

@@ -930,6 +930,12 @@ pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
 }
 
+/// The address of the epoch counter, for code inserted into the title (`engine::alloc_insert_code`
+/// stamps allocations with it: `take_by_alloc`).
+pub fn epoch_addr() -> u64 {
+    &EPOCH as *const AtomicU64 as u64
+}
+
 /// Epochs ended by title submissions and REWIND only (not by waits the CPU
 /// released): what write-watched homes check their pages once per with
 /// `tune home_submit_epochs`.

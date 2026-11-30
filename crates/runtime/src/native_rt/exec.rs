@@ -2010,8 +2010,9 @@ const COPY_CHUNK: usize = 4096;
 /// the takes copied after the title handed the submission over (`Run::loads_changed`); 0: every
 /// load read again. Off by default (`DS_NATIVE_EXEC_LOAD_FILTER=1` on): standing at Sec01's start it
 /// gained 5.4% but drew the courtyard's walls, a tree and a cart missing or misplaced (run -225148):
-/// words also change where the GPU's write-backs land, which the write watch does not see. To be
-/// made exact with the write-backs' landings stamped on the same clock (NATIVE-TRIED.md).
+/// words also change where the GPU's write-backs land, which the write watch does not see. With
+/// the landings stamped (`stamp_landed`) the picture is right and the gain gone (run -231341,
+/// NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn load_filter() -> bool {

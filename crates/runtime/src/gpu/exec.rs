@@ -305,6 +305,32 @@ fn sync_cs(addr: u64) -> bool {
     !s.is_empty() && super::tune::sync_cs() && s.contains(&addr)
 }
 pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Test switches `skip_fwd_copy` and `skip_ensure` (design-cpu-fable.md T1b, T8; measurement only):
+/// [0 copy dispatches not recorded, 1 copies the forward layer was asked about with the switch on,
+/// 2 ensures skipped, 3 pages in them, 4 placements looked at with the switch on]. Zero cost at
+/// 0 (one relaxed load per command or placement). Cleared by `profile reset`.
+pub static CEIL_SW: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The status line of the two test switches (nothing while both are 0 and nothing was counted).
+pub fn ceil_line() -> String {
+    let c: Vec<u64> = CEIL_SW.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    let (a, b) = (super::tune::skip_fwd_copy(), super::tune::skip_ensure());
+    if a == 0 && b == 0 && c.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let n = profile_flips().max(1) as f64;
+    format!(
+        "    ceiling switches: skip_fwd_copy {a} skip_ensure {b}: copy dispatches dropped {:.1} a flip ({} asked), ensures skipped {:.1} a flip ({:.1} pages, of {:.1} placements seen a flip), over {} flips
+",
+        c[0] as f64 / n,
+        c[1],
+        c[2] as f64 / n,
+        c[3] as f64 / n,
+        c[4] as f64 / n,
+        n as u64
+    )
+}
 pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
 /// Completions waited for so the CP could read memory, by reason: CP reads
 /// (indirect arguments, labels, ...), dispatch shader reads (descriptors and
@@ -14215,6 +14241,9 @@ pub fn reset_shader_profile() {
     *ZF_CENSUS.lock() = None;
     *FLUSH_SITES.lock() = None;
     MERGE_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+    for c in &CEIL_SW {
+        c.store(0, Ordering::Relaxed);
+    }
     *SEG_EMPTY.lock() = None;
     *SEG_PAIRS.lock() = None;
     *SEG_ENDS.lock() = None;
@@ -19552,7 +19581,19 @@ impl Exec {
         // (Lever E's census: the bytes this binding reads, for the take(s) inside `ensure`.)
         super::epochcensus::set_bound(hi - lo);
         let m1 = rd();
-        let r = super::fe2::ensure(
+        // `tune skip_ensure` (T8, measurement only): a range all of whose pages are valid in the
+        // mirror is not checked (no take, no upload). Never one that is not resident.
+        let skip_ens = super::tune::skip_ensure();
+        let skipped = skip_ens != 0 && {
+            CEIL_SW[4].fetch_add(1, Ordering::Relaxed);
+            (!written || skip_ens >= 2) && super::fe2::range_valid(lo, hi)
+        };
+        let r = if skipped {
+            CEIL_SW[2].fetch_add(1, Ordering::Relaxed);
+            CEIL_SW[3].fetch_add((hi - lo) / PAGE, Ordering::Relaxed);
+            Ok(())
+        } else {
+            super::fe2::ensure(
             lo,
             hi,
             want,
@@ -19568,7 +19609,8 @@ impl Exec {
             mine_any,
             &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up),
             &fe2_armable,
-        );
+            )
+        };
         if super::takealloc::on() {
             super::takealloc::clear_binding();
         }
@@ -27645,6 +27687,21 @@ impl Exec {
             }
             None => None,
         };
+        // `tune skip_fwd_copy` (T1b, measurement only): a pattern copy whose words the forward
+        // layer computes now is not recorded on the GPU (everything else about the command stays).
+        let pre_fwd = if forward_here && super::tune::skip_fwd_copy() != 0 && super::forward::is_copy_kernel(&p) {
+            let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
+            let c = super::forward::compute(&p, groups, local, busy);
+            CEIL_SW[1].fetch_add(1, Ordering::Relaxed);
+            if c.is_some() {
+                CEIL_SW[0].fetch_add(1, Ordering::Relaxed);
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let drop_vk = matches!(pre_fwd, Some(Some(_)));
+        if !drop_vk {
         // A batched program (`Spec::batched`): appended to the open batched
         // dispatch when nothing was recorded since it and its descriptors
         // match, else recorded as a new one (a direct 1-D dispatch) or on
@@ -27903,6 +27960,7 @@ impl Exec {
             }
         }
         }
+        }
         // The chosen upscaler after the title's TAA (`gpu::upscale`, `gpu::upmerge`).
         if !batched && p.addr == TAA_CS && indirect.is_none() {
             self.taa_upscale(&p, &bound);
@@ -28018,7 +28076,10 @@ impl Exec {
         }
         if forward_here {
             let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
-            let computed = super::forward::compute(&p, groups, local, busy);
+            let computed = match pre_fwd {
+                Some(c) => c,
+                None => super::forward::compute(&p, groups, local, busy),
+            };
             if let Some((base, words, from)) = computed {
                 // (Diagnostics: how this dispatch bound the destination.)
                 let how = match bound.shadows.iter().find(|s| s.guest <= base && base < s.guest + s.range) {

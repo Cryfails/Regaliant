@@ -318,6 +318,8 @@ pub struct Cp {
     /// submission, buffer, address; the worker keeps the submissions such a
     /// stretch runs through).
     pub sub_index: u64,
+    /// `tune ingest`: the open stretch of serial commands (commands, start tick, title submission).
+    cen_ser: (u32, u64, u64),
     rewind_sub: Option<(u64, usize, u64)>,
     /// Stage preparations made ahead for the commands after a label wait
     /// (`scan_through`), in packet order.
@@ -722,6 +724,19 @@ struct ParRun {
     /// A run across events (`par::Run::ev`): the writes of the chunk that stopped last, before
     /// its stop (its part's writes with what this command processor records of it next).
     ev_prefix: Option<super::ranges::Ranges>,
+    /// `tune ingest`: its census row, closed when the run goes (`CenRow`'s drop).
+    cen: Option<CenRow>,
+}
+
+/// A run's census row (`flightrec::run_planned`) and the run (for its helpers' recording):
+/// closed when its `ParRun` is dropped, on every path a run ends (collected, cancelled, held
+/// collect, its past stretch settled or dropped, a gated run cancelled).
+struct CenRow(u64, Arc<super::par::Run>);
+
+impl Drop for CenRow {
+    fn drop(&mut self) {
+        super::flightrec::run_done(self.0, self.1.cen_wk.load(Ordering::Relaxed));
+    }
 }
 
 /// The run to be planned at a stop "next run" once its stretch settled (`tune pipe_runs`): where
@@ -2768,6 +2783,7 @@ impl Cp {
             pred: None,
             submitted_at: None,
             sub_index: 0,
+            cen_ser: (0, 0, 0),
             rewind_sub: None,
             more_follows: None,
             next_in_submission: false,
@@ -3511,6 +3527,7 @@ impl Cp {
     /// come between submissions, so shared batch-start copies of the
     /// graphics queue are dropped (`gpu::precache`).
     pub fn new_submission(&mut self) {
+        self.cen_ser_flush();
         CUR_SUB.with(|c| c.set(self.sub_index));
         if self.main_gfx && super::drawtrace::mode() != 0 {
             super::drawtrace::note_submission(self.sub_index);
@@ -4683,7 +4700,15 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None });
+        // (`tune ingest`: a census row for every graphics run, 0 unheld, 2 held, 3 gated.)
+        self.cen_ser_flush();
+        let cen = if self.main_gfx && super::tune::ingest() != 0 && super::flightrec::on() {
+            let kind = if held_run { 2 } else if gating != 0 { 3 } else { 0 };
+            Some(CenRow(super::flightrec::run_planned(kind, self.sub_index, n as u32, starts.len() as u32), run.clone()))
+        } else {
+            None
+        };
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen });
         if ph {
             super::flightrec::count(super::flightrec::C_SPLIT);
         }
@@ -5639,6 +5664,14 @@ impl Cp {
             if !slot.is_finite() {
                 *slot = (sum / (costs.len() - 1) as f64) as f32;
             }
+        }
+    }
+
+    /// The open stretch of serial commands ended (`tune ingest`).
+    fn cen_ser_flush(&mut self) {
+        if self.cen_ser.0 != 0 {
+            super::flightrec::serial_done(self.cen_ser.2, self.cen_ser.0, self.cen_ser.1);
+            self.cen_ser = (0, 0, 0);
         }
     }
 
@@ -7023,6 +7056,8 @@ impl Cp {
         let acb_ops = self.compute && super::tune::cp_classes() && self.name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()) == Some(super::tune::cp_classes_acb());
         // The flight recorder's split of the graphics CP's time by phase (`tune cp_phases`).
         let ph = if self.main_gfx { super::flightrec::phases() } else { 0 };
+        // The census of runs and serial stretches (`tune ingest`).
+        let cen = self.main_gfx && super::tune::ingest() != 0 && super::flightrec::on();
         loop {
             if cur >= end {
                 // Past a run, the buffer's end is a stop (what was recorded
@@ -7400,6 +7435,12 @@ impl Cp {
                     }
                     break;
                 }
+            }
+            if cen && (command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) && self.par.is_none() && self.past.is_none() && self.past_wait.is_none() {
+                if self.cen_ser.0 == 0 {
+                    self.cen_ser = (0, super::flightrec::now(), self.sub_index);
+                }
+                self.cen_ser.0 += 1;
             }
             if ph != 0 {
                 use super::flightrec as fr;
@@ -8723,6 +8764,7 @@ impl Cp {
                 }
                 match r {
                     Ok(ticket) => {
+                        self.cen_ser_flush();
                         if !self.compute && super::flightrec::on() {
                             super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
                         }
@@ -8762,6 +8804,7 @@ impl Cp {
                     super::flightrec::end(fr, super::flightrec::W_FLIPQ);
                     set_state(&self.name, "running".into());
                 }
+                self.cen_ser_flush();
                 if r == 0 && !self.compute && super::flightrec::on() {
                     super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
                 }

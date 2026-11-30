@@ -215,6 +215,8 @@ pub struct Run {
     by_main: Box<[AtomicBool]>,
     /// The latest recording end of its chunks (ns since `born`; `DS_RUN_CENSUS`).
     cen_end: AtomicU64,
+    /// `tune ingest`: its chunks' and shares' recording (flight recorder ticks, `flightrec::chunk_detail`).
+    pub cen_wk: AtomicU64,
     /// When main's own part of the run ended (ns since `born`; 0: not noted; `DS_RUN_CENSUS`).
     main_end: AtomicU64,
     /// `tune pipe_runs` (design-nextrun.md): 0 not gated; 1 a pipelined next run, handed out at
@@ -524,6 +526,7 @@ impl Run {
             turn_at: (0..m).map(|_| AtomicU64::new(0)).collect(),
             by_main: (0..m).map(|_| AtomicBool::new(false)).collect(),
             cen_end: AtomicU64::new(0),
+            cen_wk: AtomicU64::new(0),
             main_end: AtomicU64::new(0),
             gated: 0,
             prior: std::sync::OnceLock::new(),
@@ -1226,7 +1229,10 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool) {
         let seg = if steal && seg.is_none() && r.is_err() { run.steals[i].get().map(|s| (s.clone(), 0, c1.wrapping_sub(c0), c1)) } else { seg };
         if fr != 0 {
             let (slow, op, _) = cp.chunk_slow;
-            super::flightrec::chunk_detail(fr, super::flightrec::ChunkDetail { cmds: cp.chunk_cmds as u32, first: from, slow_op: op, slow_cyc: slow, expect_cyc: run.expect.get(i).copied().unwrap_or(0), kind: seg.is_some() as u8 });
+            let dt = super::flightrec::chunk_detail(fr, super::flightrec::ChunkDetail { cmds: cp.chunk_cmds as u32, first: from, slow_op: op, slow_cyc: slow, expect_cyc: run.expect.get(i).copied().unwrap_or(0), kind: seg.is_some() as u8 });
+            if super::tune::ingest() != 0 {
+                run.cen_wk.fetch_add(dt, Ordering::Relaxed);
+            }
         }
         if steal {
             if seg.is_none() {
@@ -1578,7 +1584,10 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     let last = cp.chunk_split.take().map_or(b, |sp| sp.last);
     if fr != 0 {
         let (slow, op, _) = cp.chunk_slow;
-        super::flightrec::chunk_detail(fr, super::flightrec::ChunkDetail { cmds: cp.chunk_cmds as u32, first: from, slow_op: op, slow_cyc: slow, expect_cyc: 0, kind: 2 });
+        let dt = super::flightrec::chunk_detail(fr, super::flightrec::ChunkDetail { cmds: cp.chunk_cmds as u32, first: from, slow_op: op, slow_cyc: slow, expect_cyc: 0, kind: 2 });
+        if super::tune::ingest() != 0 {
+            run.cen_wk.fetch_add(dt, Ordering::Relaxed);
+        }
     }
     STEAL[2].fetch_add(1, Ordering::Relaxed);
     let failed = r.is_err();

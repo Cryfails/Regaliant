@@ -287,14 +287,19 @@ pub const GK_EQUEUE: u8 = 1;
 pub const GK_SLEEP: u8 = 2;
 pub const GK_SYNC: u8 = 3;
 /// 0: submission throttle; then render thread [flip/vblank, equeue, sleep, sync], main thread
-/// the same.
-const NG: usize = 9;
-const G_NAMES: [&str; NG] = ["submit throttle", "render: flip/vblank", "render: equeue", "render: sleep", "render: sync", "main: flip/vblank", "main: equeue", "main: sleep", "main: sync"];
-const G_SHORT: [&str; NG] = ["g_throttle", "g_r_flip", "g_r_equeue", "g_r_sleep", "g_r_sync", "g_m_flip", "g_m_equeue", "g_m_sleep", "g_m_sync"];
+/// the same; then the GPU readback waits of any title thread (cullread.rs).
+const NG: usize = 10;
+const G_NAMES: [&str; NG] = ["submit throttle", "render: flip/vblank", "render: equeue", "render: sleep", "render: sync", "main: flip/vblank", "main: equeue", "main: sleep", "main: sync", "gpu read"];
+const G_SHORT: [&str; NG] = ["g_throttle", "g_r_flip", "g_r_equeue", "g_r_sleep", "g_r_sync", "g_m_flip", "g_m_equeue", "g_m_sleep", "g_m_sync", "g_gpu_read"];
 static GW: [AtomicU64; NG] = [const { AtomicU64::new(0) }; NG];
 static LAST_SAF: AtomicU64 = AtomicU64::new(0);
 static LAST_STEP: AtomicU64 = AtomicU64::new(0);
 static STEP_DT: AtomicU64 = AtomicU64::new(0);
+/// The latest title submission's index, and the longest GPU readback wait since the last flip
+/// packet (ticks, and how many submissions after the flip's one it ended).
+static LAST_SUB: AtomicU64 = AtomicU64::new(0);
+static RB_LEN: AtomicU64 = AtomicU64::new(0);
+static RB_IDX: AtomicU64 = AtomicU64::new(0);
 
 /// The start of a title thread's wait (0: not recorded: off, or not its render or main thread).
 #[inline]
@@ -314,6 +319,28 @@ pub fn guest_end(t0: u64, kind: u8) {
 pub fn guest_throttle(d: std::time::Duration) {
     if on() {
         GW[0].fetch_add(ticks(d), R);
+    }
+}
+
+/// The start of a title thread's GPU readback wait (0: census off).
+#[inline]
+pub fn gpu_read_begin() -> u64 {
+    if on() { now() } else { 0 }
+}
+
+/// A title thread's GPU readback wait (cullread.rs) begun at `t0` ended: counted in the "gpu
+/// read" slot; the longest since the last flip packet is kept with its submission index.
+pub fn guest_gpu_read(t0: u64) {
+    if t0 == 0 {
+        return;
+    }
+    let len = now().saturating_sub(t0);
+    GW[9].fetch_add(len, R);
+    if len > RB_LEN.load(R) {
+        let f = &rings().flips;
+        let n = CUR_FLIP.load(R);
+        RB_LEN.store(len, R);
+        RB_IDX.store(LAST_SUB.load(R).saturating_sub(f.at(n, F_CP_SUB).load(R)), R);
     }
 }
 
@@ -368,6 +395,7 @@ pub fn guest_submit(index: u64, dwords: u64, behind: u64) {
     s.at(index, S_DW).store(dwords, R);
     s.at(index, S_BEHIND).store(behind, R);
     s.at(index, S_WK).store(WK_REC.load(R), R);
+    LAST_SUB.store(index, R);
     s.at(index, S_IDX).store(index, Ordering::Release);
 }
 
@@ -663,7 +691,7 @@ const F_PC: usize = F_PH + NPH;
 /// submission to Vulkan, then the queue time of the frame's first title submission (the one after
 /// the previous flip's; 0: not known) (`tune ingest`).
 const F_CEN: usize = F_PC + NPC_COUNTS;
-const F_W: usize = F_CEN + 5;
+const F_W: usize = F_CEN + 8;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -722,6 +750,16 @@ pub fn cp_flip(n: u64, sub: u64) {
         0
     };
     f.at(n, F_CEN + 4).store(first_q, R);
+    // (The first submission's "gpu read" total, so the window's share is the flip's less this.)
+    let first_gr = if first_q != 0 {
+        let prev = f.at(n - 1, F_CP_SUB).load(R);
+        sub_field(prev + 1, S_GW + 9)
+    } else {
+        0
+    };
+    f.at(n, F_CEN + 5).store(first_gr, R);
+    f.at(n, F_CEN + 6).store(RB_LEN.swap(0, R), R);
+    f.at(n, F_CEN + 7).store(RB_IDX.swap(0, R), R);
     CUR_FLIP.store(n, R);
     f.at(n, F_CP_NUM).store(n, Ordering::Release);
 }
@@ -948,6 +986,11 @@ struct Flip {
     tw_idx: u64,
     tw_at: u64,
     sub_grp: u64,
+    /// GPU readback wait inside the window (ticks), the longest one in the flip and how many
+    /// submissions after the flip's it ended.
+    rb_win: u64,
+    rb_long: u64,
+    rb_idx: u64,
     gpu_k: [u64; 3],
     gpu_unstarted: u64,
 }
@@ -1268,6 +1311,9 @@ pub fn report(at_flip: u64) -> String {
             tw_idx: if cen && cp_ok { load(r, n, F_CEN + 1) } else { 0 },
             tw_at: if cen && cp_ok { load(r, n, F_CEN + 2) } else { 0 },
             sub_grp: if cen && cp_ok { load(r, n, F_CEN + 3) } else { 0 },
+            rb_win: if cen && cp_ok && load(r, n, F_CEN + 4) != 0 { load(r, n, F_GW + 9).saturating_sub(load(r, n, F_CEN + 5)) } else { 0 },
+            rb_long: if cen && cp_ok { load(r, n, F_CEN + 6) } else { 0 },
+            rb_idx: if cen && cp_ok { load(r, n, F_CEN + 7) } else { 0 },
             gpu_k: if cen { [busy_in(&gk[0], f, p), busy_in(&gk[1], f, p), busy_in(&gk[2], f, p)] } else { [0; 3] },
             gpu_unstarted: if cen { busy_in(&gun, f, p) } else { 0 },
         });
@@ -1578,6 +1624,8 @@ fn census_part(all: &[Flip], rows: &[RunRow], first_full: u64, open: u32, csv: R
     let mut tp: Vec<f64> = flips.iter().filter(|x| x.title_prod != 0).map(|x| msi(x.title_prod)).collect();
     let tp_unknown = flips.iter().filter(|x| x.title_prod == 0).count();
     let mut grp: Vec<f64> = flips.iter().map(|x| x.sub_grp as f64).collect();
+    let mut own: Vec<f64> = flips.iter().filter(|x| x.title_prod != 0).map(|x| msi(x.title_prod) - ms(x.rb_win)).collect();
+    let mut rbw: Vec<f64> = flips.iter().filter(|x| x.title_prod != 0).map(|x| ms(x.rb_win)).collect();
     s.push_str(&format!(
         "        title submissions a flip: p50 {:.0} p90 {:.0}; production (first submission queued to the flip's) ms: p50 {:.2} p90 {:.2} ({} flips unknown); most batches of one Vulkan submission: p50 {:.0} max {}\n",
         quant(&mut ns, 0.5),
@@ -1587,6 +1635,14 @@ fn census_part(all: &[Flip], rows: &[RunRow], first_full: u64, open: u32, csv: R
         tp_unknown,
         quant(&mut grp, 0.5),
         flips.iter().map(|x| x.sub_grp).max().unwrap_or(0)
+    ));
+    s.push_str(&format!(
+        "        title readback waits in the production window ms: p50 {:.2} p90 {:.2}; title_own (production less those) ms: p50 {:.2} p90 {:.2}
+",
+        quant(&mut rbw, 0.5),
+        quant(&mut rbw, 0.9),
+        quant(&mut own, 0.5),
+        quant(&mut own, 0.9)
     ));
     let mut hist = [0usize; 6];
     for x in flips {
@@ -1730,7 +1786,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     }
     let cen = super::tune::ingest() != 0;
     if cen {
-        out.push_str(",n_subs,title_prod,tw_idx,tw_at,sub_grp,gpu_gfx,gpu_par,gpu_other,gpu_unstarted");
+        out.push_str(",n_subs,title_prod,tw_idx,tw_at,sub_grp,rb_win,rb_long,rb_idx,gpu_gfx,gpu_par,gpu_other,gpu_unstarted");
     }
     out.push('\n');
     for x in flips {
@@ -1772,7 +1828,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
             let _ = write!(out, ",{c}");
         }
         if cen {
-            let _ = write!(out, ",{},{:.3},{},{:.3},{},{:.3},{:.3},{:.3},{:.3}", x.n_subs, msi(x.title_prod), x.tw_idx, ms(x.tw_at), x.sub_grp, ms(x.gpu_k[0]), ms(x.gpu_k[1]), ms(x.gpu_k[2]), ms(x.gpu_unstarted));
+            let _ = write!(out, ",{},{:.3},{},{:.3},{},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3}", x.n_subs, msi(x.title_prod), x.tw_idx, ms(x.tw_at), x.sub_grp, ms(x.rb_win), ms(x.rb_long), x.rb_idx, ms(x.gpu_k[0]), ms(x.gpu_k[1]), ms(x.gpu_k[2]), ms(x.gpu_unstarted));
         }
         out.push('\n');
     }

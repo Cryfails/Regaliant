@@ -2426,6 +2426,9 @@ fn op_kind(o: &Op) -> usize {
 struct TimeRep {
     at: Instant,
     flips: u64,
+    /// The ops' time by queue and the queues (`XStats::t_queues`).
+    queues: [Duration; 8],
+    queue_ids: [u32; 8],
     /// The draws and dispatches run so far.
     draws: u64,
     dispatches: u64,
@@ -6921,6 +6924,11 @@ struct XStats {
     /// The thread's time by kind of op (`OP_KINDS`), and the snapshots' applying before ops
     /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
     t_kinds: [Duration; 16],
+    /// The ops' time by queue: the first 8 queues met, in the order met (`run_op`), for whether
+    /// the queues' recording could go on threads of their own.
+    t_queues: [Duration; 8],
+    t_queue_ids: [u32; 8],
+    t_queue_n: usize,
     t_snap_apply: Duration,
     /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
     /// and checks skipped (no probe slot).
@@ -7952,12 +7960,15 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
             let ms = |a: Duration, b: Duration| a.saturating_sub(b).as_secs_f64() * 1e3 / fl;
             let mut kinds: Vec<(f64, &str)> = (0..OP_KINDS.len()).map(|i| (ms(cur.kinds[i], p.kinds[i]), OP_KINDS[i])).filter(|k| k.0 >= 0.01).collect();
+            // (The ops' time by queue, a line of its own: `nwin.py` reads the line below.)
+            let byq: Vec<String> = (0..8).filter(|&i| cur.queue_ids[i] != 0 || cur.queues[i] > Duration::ZERO).map(|i| format!("{:#x} {:.2}", cur.queue_ids[i], ms(cur.queues[i], p.queues[i]))).collect();
+            crate::info!("native exec: the last {} flips' ops by queue (ms a flip): {}", fl as u64, byq.join(", "));
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
@@ -9252,6 +9263,19 @@ impl Run {
         self.prev_draw = is_draw;
         let took = tk.elapsed();
         self.stats.t_kinds[ok] += took;
+        let n = self.stats.t_queue_n;
+        let qi = match self.stats.t_queue_ids[..n].iter().position(|&x| x == q) {
+            Some(i) => Some(i),
+            None if n < 8 => {
+                self.stats.t_queue_ids[n] = q;
+                self.stats.t_queue_n = n + 1;
+                Some(n)
+            }
+            None => None,
+        };
+        if let Some(i) = qi {
+            self.stats.t_queues[i] += took;
+        }
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)
         if continuous() && took >= Duration::from_millis(30) {
             self.stats.long_ops += 1;

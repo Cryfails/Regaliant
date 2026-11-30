@@ -958,6 +958,28 @@ impl Gpu {
         true
     }
 
+    /// The faulting addresses the driver reports for the lost device (VK_EXT_device_fault).
+    pub fn fault_addresses(&self) -> Vec<u64> {
+        let Some(f) = &self.fault else { return Vec::new() };
+        let get = f.fp().get_device_fault_info_ext;
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        let r = unsafe { get(self.device.handle(), &mut counts, std::ptr::null_mut()) };
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return Vec::new();
+        }
+        let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        counts.vendor_binary_size = 0;
+        let mut info = vk::DeviceFaultInfoEXT::default();
+        info.p_address_infos = addrs.as_mut_ptr();
+        info.p_vendor_infos = vendors.as_mut_ptr();
+        let r = unsafe { get(self.device.handle(), &mut counts, &mut info) };
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return Vec::new();
+        }
+        addrs.iter().take(counts.address_info_count as usize).map(|a| a.reported_address).collect()
+    }
+
     /// What the driver says about the lost device (VK_EXT_device_fault): its
     /// description, the faulting addresses and the vendor's codes.
     pub fn fault_report(&self) -> String {

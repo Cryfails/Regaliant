@@ -32,6 +32,9 @@ static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// on the title's threads (`may_cover`).
 static LIVE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static GRAVES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// The last imports freed: device range, guest range, the executor's flip then (`Imports::which`,
+/// for a lost device's faulting address).
+static FREED: Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 
 /// Flips a dropped import is kept after the GPU has passed the work submitted when it was dropped:
 /// the device was lost in ~9 of ~35 gate runs, each as imports were dropped (a GPU write above the
@@ -140,6 +143,25 @@ impl Imports {
         }
     }
 
+    /// Which import's device range holds `dev` (a lost device's faulting address): live, dropped
+    /// and not yet freed, or freed lately, with its guest range; or none.
+    pub fn which(&self, dev: u64) -> String {
+        for (&s, (e, b)) in &self.live {
+            if dev >= b.address && dev < b.address + (e - s) {
+                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} (at {:#x} in it)", dev - b.address);
+            }
+        }
+        for (k, (v, b, (s, e))) in self.graveyard.iter().enumerate() {
+            if dev >= b.address && dev < b.address + (e - s) {
+                return format!("{dev:#x} in an import of guest {s:#x}..{e:#x} dropped at flip {} (timeline value {v}), not yet freed", self.grave_flips[k]);
+            }
+        }
+        if let Some(&(lo, _, s, e, fl)) = FREED.lock().iter().rev().find(|&&(lo, hi, ..)| dev >= lo && dev < hi) {
+            return format!("{dev:#x} in an import of guest {s:#x}..{e:#x} freed at flip {fl} (at {:#x} in it)", dev - lo);
+        }
+        format!("{dev:#x} in none of the imports' ranges (live, dropped or the last 4,096 freed)")
+    }
+
     /// The import holding [addr, addr + n) whole: its buffer and the offset of `addr` in it.
     pub fn covering(&self, addr: u64, n: u64) -> Option<(ash::vk::Buffer, u64)> {
         let (&s, (e, b)) = self.live.range(..=addr).next_back()?;
@@ -162,6 +184,13 @@ impl Imports {
             if self.graveyard[k].0 <= passed && flip >= self.grave_flips[k] + GRAVE_FLIPS {
                 let (_, b, r) = self.graveyard.swap_remove(k);
                 self.grave_flips.swap_remove(k);
+                {
+                    let mut f = FREED.lock();
+                    if f.len() >= 4096 {
+                        f.pop_front();
+                    }
+                    f.push_back((b.address, b.address + (r.1 - r.0), r.0, r.1, flip));
+                }
                 gpu.free_buffer(b);
                 GRAVES.lock().retain(|&x| x != r);
                 freed = true;

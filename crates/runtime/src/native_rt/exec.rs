@@ -8506,6 +8506,12 @@ impl Run {
                 if self.lost.is_none() {
                     self.lost = Some(self.flips);
                     crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report());
+                    // (Alone mode: whether a faulting address lies in an import, live, dropped or
+                    // freed: the losses at the title's remaps wrote past the mirror, NATIVE-FINDINGS.md.)
+                    if let Some(im) = self.imports.as_ref() {
+                        let w: Vec<String> = self.ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).map(|a| im.which(a)).collect();
+                        crate::error!("native exec: the faulting addresses against the imports: {}", if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
+                    }
                 }
             } else if e.contains("TIMEOUT") && self.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
                 crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.ex.checkpoint_report());

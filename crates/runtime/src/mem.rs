@@ -3251,6 +3251,16 @@ impl MemState {
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
         trace_map("protect", start, end, format_args!("prot {prot:#x}"));
+        // (Over a GPU import, the native executor's or main's: logged. The native executor's
+        // device was lost three times on 2026-11-30 by a GPU write inside a live import (its
+        // gather's write-backs), runs -114237, -165302, -190722; a protection change applies at
+        // once, where a decommit under an import waits for it, `imports_may_cover`.)
+        if end > start && crate::gpu::imports_may_cover(start, end - start) {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                crate::info!("memory: the title protects [{start:#x}, {end:#x}) to {prot:#x} under a GPU import");
+            }
+        }
         if prot & 7 == 0 {
             note_unmap(self, "protect none", start, end);
         }

@@ -31,6 +31,9 @@ static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// The ranges of the live imports and of those dropped but not yet freed, for main's memory manager
 /// on the title's threads (`may_cover`).
 static LIVE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+/// The last 256 mapping changes over live imports (`remapped`): when, the changed range and the
+/// import's, for a lost device's report (`Imports::which`).
+static RECENT: Mutex<std::collections::VecDeque<(std::time::Instant, u64, u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 static GRAVES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// The last imports freed: device range, guest range, the executor's flip then (`Imports::which`,
 /// for a lost device's faulting address).
@@ -85,6 +88,25 @@ pub fn ask(addr: u64) {
 /// the imports over it are dropped at the executor's next service.
 pub fn remapped(base: u64, len: u64) {
     if ON.load(Ordering::Relaxed) && len != 0 {
+        // (Over a live import: logged, the import still in the gather's table until the next
+        // service. The device was lost three times on 2026-11-30 by a GPU write inside a live
+        // import, runs -114237, -165302, -190722: matched against these lines.)
+        let end = base.saturating_add(len);
+        if let Some(live) = LIVE.try_lock() {
+            if let Some((&a, &e)) = live.range(..end).find(|&(_, &e)| e > base) {
+                {
+                    let mut r = RECENT.lock();
+                    if r.len() >= 256 {
+                        r.pop_front();
+                    }
+                    r.push_back((std::time::Instant::now(), base, end, a, e));
+                }
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 64 {
+                    crate::info!("native exec: alone mode: a mapping change over [{base:#x}, {end:#x}) under the live import of [{a:#x}, {e:#x})");
+                }
+            }
+        }
         DROPS.lock().push((base, len));
     }
 }
@@ -148,7 +170,10 @@ impl Imports {
     pub fn which(&self, dev: u64) -> String {
         for (&s, (e, b)) in &self.live {
             if dev >= b.address && dev < b.address + (e - s) {
-                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} (at {:#x} in it)", dev - b.address);
+                let (s, e) = (s, *e);
+                let now = std::time::Instant::now();
+                let near: Vec<String> = RECENT.lock().iter().rev().filter(|x| x.3 == s || (x.1 < e && s < x.2)).take(8).map(|&(t, b0, b1, ..)| format!("[{b0:#x}, {b1:#x}) {:.2} s before", now.duration_since(t).as_secs_f64())).collect();
+                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} (at {:#x} in it; the last mapping changes over it: {})", dev - b.address, if near.is_empty() { "none noted".to_string() } else { near.join(", ") });
             }
         }
         for (k, (v, b, (s, e))) in self.graveyard.iter().enumerate() {

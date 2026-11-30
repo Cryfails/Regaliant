@@ -203,6 +203,102 @@ pub struct Pipe {
     pub batched: bool,
 }
 
+/// What a compute pipeline needs from the device, for threads other than the executor's
+/// (`Exec::pipe_factory`): pipelines built ahead of their first dispatch (`build_compute`). The
+/// driver's cache is internally synchronized: pipelines made on several threads at once share it.
+#[derive(Clone)]
+pub struct PipeFactory {
+    device: ash::Device,
+    pcache: vk::PipelineCache,
+    heap_layout: vk::DescriptorSetLayout,
+}
+
+/// A compute pipeline made off the executor's thread, its descriptor set not yet made
+/// (`Exec::pipe_from`, on the executor's thread: the set binds the executor's buffers).
+pub struct Built {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    bindings: Vec<rdna::translate::Binding>,
+    pub made_in: Duration,
+    pub translated_in: Duration,
+    modes: String,
+    marked: bool,
+    heavy: usize,
+    batched: bool,
+}
+
+/// A program's compute pipeline (`spec` carries its group size, RSRC2 and wave size): its native
+/// module translated (made again unmarked when its marked form is too big, `MARKED_BLOCKS_MAX`),
+/// its layouts and the pipeline made through the driver's cache. On any thread
+/// (`PipeFactory`); its descriptor set is the executor's (`Exec::pipe_from`).
+pub fn build_compute(f: &PipeFactory, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Built, String> {
+    use rdna::translate::BindingKind as K;
+    let t = Instant::now();
+    let (mut out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+    let mut marked = out.bindings.iter().any(|b| matches!(b.kind, K::Marks));
+    let mut heavy = 0;
+    if marked && spv_blocks(&out.spirv) > MARKED_BLOCKS_MAX {
+        heavy = spv_blocks(&out.spirv);
+        out = rdna::translate::native::translate_native(insts, plan, &unmarked(spec))?.0;
+        marked = false;
+    }
+    if let Ok(mut m) = PIPE_MODULES.lock() {
+        *m = vec![out.spirv.clone()];
+    }
+    let translated_in = t.elapsed();
+    let mut b0 = Vec::new();
+    for b in &out.bindings {
+        let ty = match b.kind {
+            K::SgprUniform => vk::DescriptorType::UNIFORM_BUFFER,
+            K::SgprData | K::Buffer(_) | K::Gds | K::Debug | K::Watchdog | K::LodStats | K::Marks => vk::DescriptorType::STORAGE_BUFFER,
+            K::Address(_) => continue,
+            ref k => return Err(format!("binding {k:?} in a native module")),
+        };
+        b0.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
+    }
+    let d = &f.device;
+    let set_layout = vkr(unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None) }, "set 0 layout")?;
+    let sets = [set_layout, f.heap_layout];
+    let pc = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::ALL, offset: 0, size: crate::gpu::PUSH_BYTES }];
+    let layout = match vkr(unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None) }, "pipeline layout") {
+        Ok(l) => l,
+        Err(e) => {
+            unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+            return Err(e);
+        }
+    };
+    let made = (|| {
+        let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.spirv), None) }, "shader module")?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let r = unsafe { d.create_compute_pipelines(f.pcache, &info, None) };
+        unsafe { d.destroy_shader_module(sm, None) };
+        r.map(|v| v[0]).map_err(|(_, e)| format!("compute pipeline: {e:?}"))
+    })();
+    match made {
+        Ok(pipeline) => Ok(Built {
+            pipeline,
+            layout,
+            set_layout,
+            bindings: out.bindings.clone(),
+            made_in: t.elapsed(),
+            translated_in,
+            modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }),
+            marked,
+            heavy,
+            batched: spec.batched,
+        }),
+        Err(e) => {
+            unsafe {
+                d.destroy_pipeline_layout(layout, None);
+                d.destroy_descriptor_set_layout(set_layout, None);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Consecutive direct dispatches of one row of a program made batched (`Pipe::batched`) kept for
 /// one dispatch (`Exec::crun`): each workgroup's table entry (its command's record offset in
 /// dwords, its x within that command) in the record ring, the copies of their records' loads, and
@@ -514,29 +610,30 @@ impl Exec {
     /// (`spec` carries them): its native module and set 0 bound to the
     /// executor's record ring and helper buffers.
     pub fn pipe(&self, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Pipe, String> {
-        use rdna::translate::BindingKind as K;
-        let t = Instant::now();
         PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
-        let (mut out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
-        let mut marked = out.bindings.iter().any(|b| matches!(b.kind, K::Marks));
-        let mut heavy = 0;
-        if marked && spv_blocks(&out.spirv) > MARKED_BLOCKS_MAX {
-            heavy = spv_blocks(&out.spirv);
-            out = rdna::translate::native::translate_native(insts, plan, &unmarked(spec))?.0;
-            marked = false;
-        }
-        if let Ok(mut m) = PIPE_MODULES.lock() {
-            *m = vec![out.spirv.clone()];
-        }
+        let b = build_compute(&self.pipe_factory(), insts, plan, spec)?;
         PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
-        let translated_in = t.elapsed();
-        let (set_layout, layout) = self.gpu.module_layout(&out.bindings)?;
+        self.pipe_from(b)
+    }
+
+    /// The device's part of pipeline making for other threads (`build_compute`).
+    pub fn pipe_factory(&self) -> PipeFactory {
+        PipeFactory { device: self.gpu.device.clone(), pcache: self.gpu.pcache, heap_layout: self.gpu.heap_layout }
+    }
+
+    /// A pipeline built by `build_compute` made usable: its set 0 bound to the executor's record
+    /// ring and helper buffers.
+    pub fn pipe_from(&self, b: Built) -> Result<Pipe, String> {
+        use rdna::translate::BindingKind as K;
+        self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let Built { pipeline, layout, set_layout, bindings, made_in, translated_in, modes, marked, heavy, batched } = b;
         let destroy = |g: &Gpu| unsafe {
+            g.device.destroy_pipeline(pipeline, None);
             g.device.destroy_pipeline_layout(layout, None);
             g.device.destroy_descriptor_set_layout(set_layout, None);
         };
         let mut binds = Vec::new();
-        for b in &out.bindings {
+        for b in &bindings {
             match b.kind {
                 K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring.buffer, RING_BYTES)),
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
@@ -560,13 +657,15 @@ impl Exec {
                 return Err(e);
             }
         };
-        match self.gpu.compute_pipeline(&out.spirv, layout) {
-            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, marked, heavy, batched: spec.batched, modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
-            Err(e) => {
-                unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
-                destroy(&self.gpu);
-                Err(e)
-            }
+        Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy, batched, modes })
+    }
+
+    /// A pipeline built by `build_compute` and never used, destroyed (the executor's thread).
+    pub fn free_built(&self, b: Built) {
+        unsafe {
+            self.gpu.device.destroy_pipeline(b.pipeline, None);
+            self.gpu.device.destroy_pipeline_layout(b.layout, None);
+            self.gpu.device.destroy_descriptor_set_layout(b.set_layout, None);
         }
     }
 

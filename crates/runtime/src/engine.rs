@@ -1677,6 +1677,28 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     }
     let caller = rd64(rsp).unwrap_or(0);
     let owner = owner(base + off);
+    // (The native line's diagnosis, `DS_RB_VALUES=<n>` with the census: small readbacks (64 bytes
+    // or less) with the words the CPU is about to copy, every n-th of each caller, 600 lines in
+    // all: GPU results the title decides by.)
+    {
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static CALLS: parking_lot::Mutex<Option<std::collections::HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
+        static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let every = *EVERY.get_or_init(|| std::env::var("DS_RB_VALUES").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if every > 0 && n > 0 && n <= 64 && LINES.load(Ordering::Relaxed) < 600 {
+            let k = {
+                let mut g = CALLS.lock();
+                let c = g.get_or_insert_with(Default::default).entry(caller).or_insert(0);
+                *c += 1;
+                *c
+            };
+            if k % every == 1 || every == 1 {
+                let words: Vec<String> = (0..n / 4).filter_map(|i| rd64(base + off + 4 * i).map(|v| format!("{:08x}", v as u32))).collect();
+                LINES.fetch_add(1, Ordering::Relaxed);
+                crate::info!("engine readback values: {:#x}+{:#x} by caller {caller:#x} (call {k}) at flip {}: {}", base + off, n, crate::gpu::FRAMES.load(Ordering::Relaxed), words.join(" "));
+            }
+        }
+    }
     // (The native line's diagnosis, `DS_RB_LOG=<n>` with the census: the first n readbacks by
     // address, what the CPU reads of the GPU's results and from where.)
     {

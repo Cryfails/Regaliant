@@ -351,6 +351,35 @@ impl Exec {
         Ok(())
     }
 
+    /// Writes `bytes` (one texel's) into each of `texels` (level, layer, x, y) of `img`: buffer
+    /// stores that reached only some texels of an image's memory (a fill kernel's strided
+    /// element), one region a texel.
+    pub fn store_texels(&mut self, img: &NImage, texels: &[(u32, u32, u32, u32)], bytes: &[u8]) -> Result<(), String> {
+        if texels.is_empty() || bytes.is_empty() {
+            return Ok(());
+        }
+        let at = self.staging_alloc(bytes.len() as u64)?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
+        self.need_full();
+        let cb = self.cb()?;
+        for chunk in texels.chunks(8192) {
+            let regions: Vec<vk::BufferImageCopy> = chunk
+                .iter()
+                .map(|&(level, layer, x, y)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: img.aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                        .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+                        .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+                })
+                .collect();
+            unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &regions) };
+        }
+        self.need_full();
+        self.stats.upload_bytes += (bytes.len() * texels.len()) as u64;
+        Ok(())
+    }
+
     /// Level 0 of `src` into level 0 of `dst` (the same size), `layers`
     /// layers of `texel` bytes a texel, each through its own aspect by way of
     /// the staging buffer: a colour image's texels into a depth image's depth

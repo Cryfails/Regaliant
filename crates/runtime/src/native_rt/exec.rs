@@ -6771,6 +6771,8 @@ struct XStats {
     /// Fill kernels' fills over images they cover whose texels would not all be alike, or whose
     /// format has no exact clear (`image_fill_color`): left as they were.
     fill_uneven: u64,
+    /// Fill kernels' strided elements written into the texels they reach (`strided_texels`).
+    fill_strided: u64,
     /// Fast clears applied, and those not: no image of the surface yet, the
     /// metadata unread, not one code, a code not interpreted (`fast_clear`).
     fc_applied: u64,
@@ -9517,15 +9519,31 @@ impl Run {
                 Ok(k) => k,
                 Err(_) => continue,
             };
-            let Some(img) = self.img.images.get(&k) else { continue };
             // (Each texel's bytes, the same in every texel when the element and the texel tile each
             // other: the clear value that writes them, for the formats whose clears are exact.)
             let unit = if crate::gpu::images::is_depth(k.format) { if matches!(k.format, ash::vk::Format::D16_UNORM | ash::vk::Format::D16_UNORM_S8_UINT) { 2 } else { 4 } } else { crate::gpu::images::texel_bytes(k.format) as usize };
             let Some(texel) = c.texel(unit) else {
-                self.stats.fill_uneven += 1;
-                fill_skip_log(&k, &c, "its texels are not all alike");
+                // (An element every `stride` bytes, a texel each: the texels the image's swizzle
+                // puts at its offsets written alone. The title resets HBAO's history so, (1, 1)
+                // every 256 bytes: one texel an 8x4 tile.)
+                match self.img.strided_texels(&k, base, c.stride, c.size as usize, unit) {
+                    Some(list) if !list.is_empty() => {
+                        let Some(img) = self.img.images.get(&k) else { continue };
+                        self.ex.store_texels(&img.n, &list[..], &c.bytes[..c.size as usize])?;
+                        self.stats.fill_strided += 1;
+                        static NS: AtomicU64 = AtomicU64::new(0);
+                        if NS.fetch_add(1, Ordering::Relaxed) < 20 {
+                            crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes) writes {} texels of {:#x} {}x{}x{} {:?} at flip {}", c.size, &c.bytes[..c.size as usize], c.stride, list.len(), k.base, k.width, k.height, k.layers, k.format, self.flips);
+                        }
+                    }
+                    _ => {
+                        self.stats.fill_uneven += 1;
+                        fill_skip_log(&k, &c, "its texels are not all alike");
+                    }
+                }
                 continue;
             };
+            let Some(img) = self.img.images.get(&k) else { continue };
             let zero = texel.iter().all(|&b| b == 0);
             let value = if zero && !crate::gpu::images::is_depth(k.format) { Some(TexelClear::Color(ash::vk::ClearColorValue { uint32: [0; 4] })) } else { texel_clear(k.format, &texel) };
             let Some(value) = value else {

@@ -115,6 +115,9 @@ pub struct IStats {
 pub struct Reg {
     /// (base, program) pairs logged storing an uncompressed view over a block-compressed image.
     bc_over_seen: HashSet<(u64, u64)>,
+    /// The texels a strided store reaches (`strided_texels`), by image, swizzle mode, stride and
+    /// the image's offset from the store's start.
+    strided: HashMap<(ImageKey, u32, u32, u64), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
     /// The images traced programs sample (`DS_NATIVE_EXEC_TRACE`), for `note_buffer_stores`.
     traced_inputs: HashSet<ImageKey>,
 
@@ -1402,6 +1405,63 @@ impl Reg {
     /// A dispatch's buffer stores into the memory of an image named by `DS_NATIVE_EXEC_IMAGE_USERS`
     /// (diagnosis), logged at the store: texels the executor's image of it never sees (its images
     /// are their own, apart from the mirror).
+    /// The texels (level, layer, x, y) of `k` whose first byte a strided store reaches: an element
+    /// of `size` bytes every `stride` bytes from `from`, placed by the image's swizzle (its T#'s,
+    /// from the views bound so far, `sw_mode_of`). None when its T# or layout is unknown, the
+    /// element is not one texel, or the image is 3D, depth or block-compressed. Cached: the title
+    /// resets the same history images this way again and again.
+    pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
+        if k.ty3d || size != unit || unit == 0 || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || crate::gpu::images::is_depth(k.format) {
+            return None;
+        }
+        let sw = self.sw_mode_of(k)?;
+        let rel = k.base - from;
+        let key = (*k, sw, stride, rel);
+        if let Some(v) = self.strided.get(&key) {
+            return Some(v.clone());
+        }
+        let lay = crate::gpu::tiling::layout(sw, unit.trailing_zeros(), k.width, k.height, k.levels.max(1), false)?;
+        let mut out = Vec::new();
+        for level in 0..k.levels.max(1) {
+            let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
+            for layer in 0..k.layers.max(1) {
+                for y in 0..h {
+                    for x in 0..w {
+                        if (lay.offset(level as usize, layer, x, y) + rel) % stride as u64 == 0 {
+                            out.push((level, layer, x, y));
+                        }
+                    }
+                }
+                if out.len() > 4_000_000 {
+                    return None;
+                }
+            }
+        }
+        let v = std::sync::Arc::new(out);
+        if self.strided.len() > 64 {
+            self.strided.clear();
+        }
+        self.strided.insert(key, v.clone());
+        Some(v)
+    }
+
+    /// The swizzle mode of `k`'s T# among the views bound so far (the same format first).
+    fn sw_mode_of(&self, k: &ImageKey) -> Option<u32> {
+        let mut any = None;
+        for (raw, _) in self.storage.values().chain(self.sampled.values()) {
+            let t = Tsharp::decode(raw);
+            if let Some(kk) = Images::key_of(&t) {
+                if kk.base == k.base && kk.width == k.width && kk.height == k.height && kk.ty3d == k.ty3d {
+                    if kk.format == k.format {
+                        return Some(t.sw_mode);
+                    }
+                    any = Some(t.sw_mode);
+                }
+            }
+        }
+        any
+    }
+
     pub fn note_buffer_stores(&mut self, ranges: &[(u64, u64)], writer: u64) {
         if (image_users().is_empty() && self.traced_inputs.is_empty()) || ranges.is_empty() || self.title_flip < trace_from() {
             return;

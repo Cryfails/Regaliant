@@ -1638,6 +1638,12 @@ fn main_reaper_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MAIN_REAPER").ok().as_deref() != Some("0"))
 }
 
+/// The fill kernel (not in the game's shader library): each thread stores its user data s4-s7
+/// through the V# in s0-s3 at its index (`v_lshl_add_u32 v4, s8, 6, v0`, four `v_mov_b32` from
+/// s4-s7, `buffer_store_format_xyzw`): the game clears its frame's transient memory with it, 15-18
+/// MiB at a time (NATIVE-FINDINGS.md 2026-11-28 ~19:15).
+const FILL_KERNEL: u64 = 0xd5c64cacc06f6307;
+
 fn merged_takes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
@@ -3107,7 +3113,8 @@ enum Op {
     FastClear(Box<FastClearOp>),
     /// A write or fill over [base, base + len) that may cover images'
     /// memory, the value it stores when known (`Front::image_fills`).
-    ImageFill { base: u64, len: u64, value: Option<u32>, writer: u64 },
+    /// `color`: the four values a fill kernel stores in every element (`FILL_KERNEL`).
+    ImageFill { base: u64, len: u64, value: Option<u32>, writer: u64, color: Option<[u32; 4]> },
     /// The work after it in its submission reads what snapshot `k` holds
     /// (`Snap`): made an Upload of it at the release.
     SnapMark(usize),
@@ -5005,9 +5012,18 @@ impl Front {
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
+        // (The fill kernel, `FILL_KERNEL`: the values it stores are its user data s4-s7.)
+        let fill = (prog.hash == FILL_KERNEL && user.len() >= 8).then(|| [user[4], user[5], user[6], user[7]]);
         for (b, n) in wranges {
             self.fast_clears(b, b + n, None, prog.hash);
-            self.image_fills(b, n, None, prog.hash);
+            match fill {
+                Some(c) => {
+                    if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
+                        self.ops.push(Op::ImageFill { base: b, len: n, value: None, writer: prog.hash, color: Some(c) });
+                    }
+                }
+                None => self.image_fills(b, n, None, prog.hash),
+            }
         }
         self.stats.ns_fill += t_f.elapsed().as_nanos() as u64;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -5722,7 +5738,7 @@ impl Front {
             }
         }
         if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
-            self.ops.push(Op::ImageFill { base: b, len: n, value, writer });
+            self.ops.push(Op::ImageFill { base: b, len: n, value, writer, color: None });
         }
     }
 
@@ -8577,9 +8593,12 @@ impl Run {
                 self.cur_queue = q;
                 self.fast_clear(*c)
             }
-            Op::ImageFill { base, len, value, writer } => {
+            Op::ImageFill { base, len, value, writer, color } => {
                 self.cur_queue = q;
-                self.image_fill(base, len, value, writer)
+                match color {
+                    Some(c) => self.image_fill_color(base, len, c, writer),
+                    None => self.image_fill(base, len, value, writer),
+                }
             }
             // (Held frames: made an Upload at the release. Every frame drawn: applied before the
             // match, `snap_apply`.)
@@ -9228,6 +9247,50 @@ impl Run {
     /// zero-fills the volumetric fog's density volume with a compute shader
     /// every frame and draws fog volumes into its slices: the executor's
     /// image kept the frame before's and the fog came out twice main's.
+    /// A fill kernel's fill (`FILL_KERNEL`) of [base, base + len) with `c` in every element: each
+    /// image the range covers whole cleared to it (its number class's reading of the four values:
+    /// floats for float and normalized formats, the raw words for integer ones). The executor's
+    /// images are their own, apart from the mirror the kernel stores into: before, only a zero
+    /// fill was applied to them (`image_fill`, read back from the mirror), and the fog's froxel
+    /// volume kept whatever its image held in the froxels its writer leaves, garbage among it,
+    /// which the fog's scattering read as light (the picture going dark over a walk, 2026-11-30).
+    fn image_fill_color(&mut self, base: u64, len: u64, c: [u32; 4], writer: u64) -> Result<(), String> {
+        let end = base.saturating_add(len);
+        let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
+        for k in keys {
+            let span = crate::gpu::images::with(|im| im.span_of(&k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o))));
+            let Some(span) = span else {
+                self.stats.fill_no_span += 1;
+                continue;
+            };
+            // (The kernel writes every element of its range: each image the range covers whole.)
+            if k.base + span > end {
+                continue;
+            }
+            let k = match self.img.writable(&mut self.ex, &k) {
+                Ok(k) => k,
+                Err(_) => continue,
+            };
+            let Some(img) = self.img.images.get(&k) else { continue };
+            let zero = c == [0; 4];
+            if crate::gpu::images::is_depth(k.format) {
+                self.ex.clear_image(&img.n, Some((if zero { 0.0 } else { f32::from_bits(c[0]) }, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+            } else {
+                let name = format!("{:?}", k.format);
+                let color = if name.contains("UINT") || name.contains("SINT") { ash::vk::ClearColorValue { uint32: c } } else { ash::vk::ClearColorValue { float32: c.map(f32::from_bits) } };
+                self.ex.clear_image(&img.n, None, Some(color), 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+            }
+            self.stats.fill_clears += 1;
+            if !zero {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} clears {:#x} {}x{}x{} {:?} to {:08x?} at flip {}", k.base, k.width, k.height, k.layers, k.format, c, self.flips);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn image_fill(&mut self, base: u64, len: u64, value: Option<u32>, writer: u64) -> Result<(), String> {
         let end = base.saturating_add(len);
         let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
@@ -9453,6 +9516,7 @@ impl Run {
         };
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
+            self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {

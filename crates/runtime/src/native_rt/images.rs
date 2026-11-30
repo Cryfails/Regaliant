@@ -115,6 +115,9 @@ pub struct IStats {
 pub struct Reg {
     /// (base, program) pairs logged storing an uncompressed view over a block-compressed image.
     bc_over_seen: HashSet<(u64, u64)>,
+    /// The images traced programs sample (`DS_NATIVE_EXEC_TRACE`), for `note_buffer_stores`.
+    traced_inputs: HashSet<ImageKey>,
+
     /// Alone mode: the flips counted for the textures asked of main's cache in turn.
     retex_turn: usize,
     sampled: HashMap<u32, ([u32; 8], View)>,
@@ -1386,6 +1389,32 @@ impl Reg {
     /// Makes what a dispatch's handles name (its record's indices) and notes
     /// the images it binds for storage as written by `writer`.
     /// `alias_log`: sampled view `idx` against the images stored to at its base since its image was.
+    /// A dispatch's buffer stores into the memory of an image named by `DS_NATIVE_EXEC_IMAGE_USERS`
+    /// (diagnosis), logged at the store: texels the executor's image of it never sees (its images
+    /// are their own, apart from the mirror).
+    pub fn note_buffer_stores(&mut self, ranges: &[(u64, u64)], writer: u64) {
+        if (image_users().is_empty() && self.traced_inputs.is_empty()) || ranges.is_empty() || self.title_flip < trace_from() {
+            return;
+        }
+        let mut keys: Vec<ImageKey> = self.traced_inputs.iter().copied().collect();
+        for &b in image_users() {
+            if let Some(k) = self.images.keys().find(|k| k.base == b).copied() {
+                keys.push(k);
+            }
+        }
+        for k in keys {
+            let bytes = k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_size(k.format).max(1) as u64;
+            for &(a, n) in ranges {
+                if a < k.base + bytes.max(1) && k.base < a.saturating_add(n) {
+                    static NB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if NB.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+                        crate::info!("native exec: buffer store at flip {}: program {writer:016x} stores {a:#x}+{n:#x} into the memory of image {:#x} {}x{}x{} {:?}", self.title_flip, k.base, k.width, k.height, k.layers, k.format);
+                    }
+                }
+            }
+        }
+    }
+
     fn alias_check(&mut self, idx: u32, writer: u64) {
         if idx == 0 || self.bc_over_seen.len() > 600 {
             return;
@@ -1430,6 +1459,13 @@ impl Reg {
                     self.ensure_view(ex, get(0), false)?;
                     if alias_log() {
                         self.alias_check(get(0), writer);
+                    }
+                    // (A traced program's inputs, for `note_buffer_stores`.)
+                    if traced(writer) && self.traced_inputs.len() < 64 {
+                        if let Some(key) = self.sampled.get(&get(0)).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))) {
+                            let k = self.resolved(&key);
+                            self.traced_inputs.insert(k);
+                        }
                     }
                     // (The other order: a block-compressed image sampled where a program stored an
                     // uncompressed view before.)

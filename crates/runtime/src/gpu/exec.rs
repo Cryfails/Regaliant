@@ -17316,6 +17316,10 @@ impl Exec {
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
                 b.fe2_reads = std::mem::take(&mut self.fe2_reads);
+                // (`tune fuse_war` 3: a full batch's drop marks are its own.)
+                if self.fw_snap.len() >= FW_SNAP_MAX {
+                    self.fw_at.fill(FW_NONE);
+                }
                 b.fw_snap = std::mem::take(&mut self.fw_snap);
                 b.fw_bytes = std::mem::take(&mut self.fw_bytes);
                 self.fe2_up_floor = 0;
@@ -17388,6 +17392,9 @@ impl Exec {
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (self.fe2_up.clone(), self.fe2_reads.clone(), self.batch_shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
+        if self.fw_snap.len() >= FW_SNAP_MAX {
+            self.fw_at.fill(FW_NONE);
+        }
         let (fw_snap, fw_bytes) = (std::mem::take(&mut self.fw_snap), std::mem::take(&mut self.fw_bytes));
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
@@ -17427,6 +17434,9 @@ impl Exec {
             self.fe2_up_floor = 0;
         }
         self.fe2_reads.clear();
+        if self.fw_snap.len() >= FW_SNAP_MAX {
+            self.fw_at.fill(FW_NONE);
+        }
         self.fw_snap.clear();
         self.fw_bytes.clear();
         self.fw_late.clear();
@@ -17551,6 +17561,9 @@ impl Exec {
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
         self.fe2_reads.clear();
+        if self.fw_snap.len() >= FW_SNAP_MAX {
+            self.fw_at.fill(FW_NONE);
+        }
         self.fw_snap.clear();
         self.fw_bytes.clear();
         self.fw_late.clear();
@@ -19152,7 +19165,7 @@ impl Exec {
                 if n < self.fw_snap.len() && self.fw_snap[n].0 == p {
                     self.fw_snap[n].2 |= class;
                 } else if self.fw_snap.len() >= FW_SNAP_MAX {
-                    // (Once per page and batch; a mark left by an earlier batch only undercounts.)
+                    // (Once per page and batch; a full batch's marks are cleared at its close.)
                     if self.fw_at[s] != FW_DROP {
                         self.fw_at[s] = FW_DROP;
                         self.fw_acc[1] += 1;

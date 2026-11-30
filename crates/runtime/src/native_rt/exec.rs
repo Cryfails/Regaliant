@@ -6310,6 +6310,12 @@ struct XStats {
     /// only on its own value held past 100 ms after its effect wrote guest memory (`passes`).
     waits_walk_only: u64,
     waits_held_only: u64,
+    /// Alone mode, no queue able to go on: waits whose label was read back from the mirror (each
+    /// read waits for the GPU to be idle), the time those reads took, and waits not read back as
+    /// their label is one the executor's own CP writes set (`step_in_order`).
+    mirror_reads: u64,
+    t_mirror: Duration,
+    mirror_own_skips: u64,
     /// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (diagnosis): the producer's runs,
     /// those counted at the consumer's last run, the consumer's runs without a producer run
     /// between, and the last passed wait of each queue (`order_watch`).
@@ -6824,21 +6830,53 @@ impl Run {
                     // (A label a shader of the executor's work wrote stays in its mirror: read back
                     // once the GPU is idle and written to guest memory, where main's write-backs
                     // would have put it.)
-                    let waits: Vec<(u64, bool, u32, u64, u64)> = fronts
+                    let waits: Vec<(u32, u64, bool, u32, u64, u64)> = fronts
                         .iter()
                         .filter_map(|&(_, q)| match self.queues.get(&q).and_then(|v| v.front()) {
-                            Some(&Op::Wait { addr, wide, func, reference, mask, .. }) => Some((addr, wide, func, reference, mask)),
+                            Some(&Op::Wait { addr, wide, func, reference, mask, .. }) => Some((q, addr, wide, func, reference, mask)),
                             _ => None,
                         })
                         .collect();
                     let mut fixed = false;
-                    for (addr, wide, func, reference, mask) in waits {
+                    for (q, addr, wide, func, reference, mask) in waits {
+                        // (Not a label the executor's own CP writes set: their effects write it to
+                        // guest memory once the GPU has passed them (`label_due`), and the mirror
+                        // keeps the last of them, which the read-back brought over the title's
+                        // later reset of the label. The bloom's compute queue waits each frame for
+                        // a flag the graphics queue sets to 1 after its half-resolution downsample
+                        // and the title resets to 0: read back, the frame before's 1 passed the
+                        // wait before the downsample, the bloom ran on the frame before's picture,
+                        // which holds its own bloom, and the brightest channel ran away (the sky
+                        // blue, the flames red, then white), 40 such frames of the first 176, run
+                        // -095008. And each read waits for the GPU to be idle: ~4,000-5,400 a run.)
+                        if self.label_due.contains_key(&addr) || (wide && self.label_due.contains_key(&(addr + 4))) {
+                            self.stats.mirror_own_skips += 1;
+                            continue;
+                        }
+                        // (And with exact write-backs, only once the queue has waited 500 ms: a
+                        // shader's store of a label reaches guest memory through the gather once
+                        // the GPU has passed it (the point forced above), so the read-back is a
+                        // last resort. Read back at once, the mirror's stale 1 of a flag in the
+                        // ring the bloom's flags move through, at an address the executor's CP had
+                        // not written yet, passed the bloom's wait early 5 times in -100632, after
+                        // the reset the title had made there: its 23 read-backs were all such.)
+                        if exact_wb() && self.blocked.get(&q).is_none_or(|t| t.elapsed() < Duration::from_millis(500)) {
+                            continue;
+                        }
                         let n = if wide { 8 } else { 4 };
                         let mut b = [0u8; 8];
-                        if self.ex.read(addr, &mut b[..n]).is_ok() {
+                        let t_read = Instant::now();
+                        let read = self.ex.read(addr, &mut b[..n]);
+                        self.stats.mirror_reads += 1;
+                        self.stats.t_mirror += t_read.elapsed();
+                        if read.is_ok() {
                             let v = u64::from_le_bytes(b);
                             if compare(func, v & mask, reference & mask) {
                                 let words: Vec<u32> = (0..n / 4).map(|k| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]])).collect();
+                                static RB_LOG: AtomicU64 = AtomicU64::new(0);
+                                if RB_LOG.fetch_add(1, Ordering::Relaxed) < 24 {
+                                    crate::info!("native exec: alone mode: no queue can go on at flip {}: the label at {addr:#x} read back from the mirror, {:x?} (guest memory's {:x?}; function {func}, reference {reference:#x})", self.flips, &words, guest_value(addr, wide));
+                                }
                                 crate::gpu::cp::native_guest_write(addr, &words);
                                 if guest_value(addr, wide).is_some_and(|g| compare(func, g & mask, reference & mask)) {
                                     MIRROR_LABELS.fetch_add(1, Ordering::Relaxed);
@@ -6862,7 +6900,7 @@ impl Run {
                                 })
                             })
                             .collect();
-                        crate::info!("native exec: alone mode: no queue can go on at flip {} ({} labels read back from the mirror so far): {}", self.flips, MIRROR_LABELS.load(Ordering::Relaxed), what.join("; "));
+                        crate::info!("native exec: alone mode: no queue can go on at flip {} ({} labels read back from the mirror so far, {} reads taking {:.0} ms, {} labels of the executor's own CP writes not read): {}", self.flips, MIRROR_LABELS.load(Ordering::Relaxed), self.stats.mirror_reads, self.stats.t_mirror.as_secs_f64() * 1e3, self.stats.mirror_own_skips, what.join("; "));
                     }
                 }
                 return any;

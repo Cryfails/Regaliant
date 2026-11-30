@@ -754,20 +754,27 @@ fn snap_patch_rec(g: &BTreeMap<usize, Snap>, si: usize, rec: &mut [u32], loads: 
     let Some(s) = g.get(&si).filter(|s| s.done) else { return 0 };
     let mut words = 0;
     for &(at, a, n) in loads {
-        for k in 0..n as u64 {
+        // (A page looked up once for the words of the run on it.)
+        let mut k = 0u64;
+        while k < n as u64 {
             let x = a + 4 * k;
-            let Some(page) = s.copied.get(&(x >> 12)) else { continue };
-            let o = (x & (PAGE - 1)) as usize;
-            if o + 4 > page.len() {
-                continue;
-            }
-            let v = u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
-            if let Some(d) = rec.get_mut((at as u64 + k) as usize) {
-                if *d != v {
-                    *d = v;
-                    words += 1;
+            let on_page = ((PAGE - (x & (PAGE - 1))) / 4).max(1).min(n as u64 - k);
+            if let Some(page) = s.copied.get(&(x >> 12)) {
+                for j in 0..on_page {
+                    let o = ((x + 4 * j) & (PAGE - 1)) as usize;
+                    if o + 4 > page.len() {
+                        continue;
+                    }
+                    let v = u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
+                    if let Some(d) = rec.get_mut((at as u64 + k + j) as usize) {
+                        if *d != v {
+                            *d = v;
+                            words += 1;
+                        }
+                    }
                 }
             }
+            k += on_page;
         }
     }
     words
@@ -844,6 +851,7 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
     let mut n = 0;
     let mut since = 0usize;
     let (mut same, mut took) = (0u64, 0u64);
+    let mut ww_same = 0u64;
     loop {
         for (si, &(p0, p1)) in spans.iter().enumerate().skip(n) {
             let hv = hashes.get(si).cloned();
@@ -853,14 +861,29 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
             // them found unchanged, ~390 ms a gameplay flip, run -124307.)
             let mut marked: Vec<u64> = Vec::new();
             let by_ww = alone() && super::ww::peek_since(p0, p1, ww_epoch, &mut marked);
+            // (The marks walked in step with the pages: `marked` is sorted. A page passed over here
+            // took a map lookup and a search each, ~37,000 pages a flip, most of them unchanged.)
+            let mut mi = 0usize;
             for p in p0..p1 {
+                let wh = hv.as_ref().and_then(|h| h.get((p - p0) as usize)).copied().unwrap_or(0);
+                if by_ww && wh != 0 {
+                    while mi < marked.len() && marked[mi] < p {
+                        mi += 1;
+                    }
+                    if mi >= marked.len() || marked[mi] != p {
+                        same += 1;
+                        ww_same += 1;
+                        since += 1;
+                        if poll && since >= POLL_PAGES {
+                            since = 0;
+                            snap_poll(todo);
+                        }
+                        continue;
+                    }
+                }
                 if !copied.contains_key(&p) {
                     // (As the walk knew it: not copied.)
-                    let wh = hv.as_ref().and_then(|h| h.get((p - p0) as usize)).copied().unwrap_or(0);
-                    if wh != 0 && by_ww && marked.binary_search(&p).is_err() {
-                        same += 1;
-                        SNAP_PAGES_WW.fetch_add(1, Ordering::Relaxed);
-                    } else if wh != 0 && readable(p << 12, PAGE) && page_hash(p << 12) == wh {
+                    if wh != 0 && readable(p << 12, PAGE) && page_hash(p << 12) == wh {
                         same += 1;
                     } else if let Some(b) = copy_page(p) {
                         copied.insert(p, b);
@@ -905,6 +928,7 @@ fn snap_copy(k: usize, mut spans: Vec<(u64, u64)>, todo: &mut VecDeque<(usize, V
     }
     SNAP_PAGES_SAME.fetch_add(same, Ordering::Relaxed);
     SNAP_PAGES_COPIED.fetch_add(took, Ordering::Relaxed);
+    SNAP_PAGES_WW.fetch_add(ww_same, Ordering::Relaxed);
 }
 
 /// Guest memory for the work a wait's snapshot governs, read again when it runs
@@ -2479,6 +2503,7 @@ struct TimeRep {
     snap_bytes: u64,
     kinds: [Duration; 16],
     snap_apply: Duration,
+    snap_marks: Duration,
     snap_wait: Duration,
     snaps_missed: u64,
     frame_wait: Duration,
@@ -7006,6 +7031,8 @@ struct XStats {
     t_queue_ids: [u32; 8],
     t_queue_n: usize,
     t_snap_apply: Duration,
+    /// Of it, at the snapshots' marks (`snap_apply`'s copy and application).
+    t_snap_marks: Duration,
     /// Image fills and fast clears predicted (`predict`), their checks done, those found wrong,
     /// and checks skipped (no probe slot).
     /// Pipelines' time in the translator (of `compile`), and the flip the last was made at.
@@ -8041,7 +8068,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -8053,7 +8080,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -8062,6 +8089,7 @@ impl Run {
                 ms(cur.busy, p.busy),
                 kinds.join(", "),
                 ms(cur.snap_apply, p.snap_apply),
+                ms(cur.snap_marks, p.snap_marks),
                 ms(cur.snap_wait, p.snap_wait),
                 cur.snaps_missed.saturating_sub(p.snaps_missed),
                 SNAP_LATE.load(Ordering::Relaxed),
@@ -8903,8 +8931,13 @@ impl Run {
         let mut o = o;
         if continuous() && snaps_on() && snaps_every() {
             let ts = Tick::now();
+            let mark = matches!(o, Op::SnapMark(_));
             self.snap_apply(q, &mut o);
-            self.stats.t_snap_apply += ts.elapsed();
+            let e = ts.elapsed();
+            self.stats.t_snap_apply += e;
+            if mark {
+                self.stats.t_snap_marks += e;
+            }
         }
         // (A streak of a program's small dispatches ends at any other op but takes, `streak`.)
         if !matches!(o, Op::Take(..) | Op::Dispatch(_)) {

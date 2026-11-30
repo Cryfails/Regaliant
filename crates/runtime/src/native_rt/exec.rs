@@ -1442,6 +1442,16 @@ fn look_shift() -> u32 {
     })
 }
 
+/// `DS_NATIVE_WALK_STREAM_OPS=<n>` (alone mode, 384 by default): a submission's ops sent to the
+/// executor in parts of about this many while the walk is still on it (`Front::stream`), so the
+/// executor starts on a large submission before the walk has finished it: the walk of a ~26,000
+/// dword graphics submission took ~9 ms of a heavy frame's ~18 ms of the executor's idle (run
+/// -030038). 0: a submission's ops sent once it is walked, as before 2026-11-30.
+fn stream_ops() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_WALK_STREAM_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(384) } else { 0 })
+}
+
 /// `DS_NATIVE_EXEC_CHUNK_US=<us>` (alone mode, 2000 by default): the command buffer being recorded
 /// handed to the GPU once the op loop has recorded into it that long, so the GPU works on a large
 /// submission's first part while the rest is recorded (~20 more a heavy flip, the executor's idle
@@ -3217,6 +3227,8 @@ struct FStats {
     ns_upload_draws: u64,
     /// Of the hook's time: sending submissions to the executor (its waits for room among it).
     ns_send: u64,
+    /// `stream_ops`: parts of submissions sent before their end.
+    streamed: u64,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
     fliplog_parts: [u64; 11],
@@ -3986,6 +3998,24 @@ impl Front {
             self.held.push(sub);
             return;
         }
+        let ts = Instant::now();
+        self.send_sub(sub);
+        self.stats.ns_send += ts.elapsed().as_nanos() as u64;
+    }
+
+    /// `stream_ops`: a large submission's ops sent to the executor while the walk is still on it,
+    /// once that many are listed (the stretch so far closed with its take first). The executor
+    /// numbers ops as they arrive and the walk is on one submission at a time, so the order holds;
+    /// the submission's end comes with its last part.
+    pub fn stream(&mut self) {
+        let n = stream_ops();
+        if n == 0 || self.dead || self.ops.len() < n || (self.exact && hold_frame() && !continuous()) {
+            return;
+        }
+        self.flush_takes();
+        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes) };
+        self.stretch_start = 0;
+        self.stats.streamed += 1;
         let ts = Instant::now();
         self.send_sub(sub);
         self.stats.ns_send += ts.elapsed().as_nanos() as u64;

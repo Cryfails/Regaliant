@@ -653,6 +653,9 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                     let ns = record(st, &regs, &[0], Some(&c));
                     in_records += ns;
                     st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+                    if let Some(f) = st.exec.as_mut() {
+                        f.stream();
+                    }
                 }
                 Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
                     st.frame.commands += 1;
@@ -663,6 +666,7 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                     let ns = record(st, &regs, &[2, 1], None);
                     if let Some(f) = st.exec.as_mut() {
                         f.draw_end(&regs, &ds, &c);
+                        f.stream();
                     }
                     in_records += ns;
                     st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);

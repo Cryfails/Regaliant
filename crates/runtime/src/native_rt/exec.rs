@@ -1562,24 +1562,20 @@ fn patch_from_guest(rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
     // with a bounds check each, these patches were ~5% of the executor's thread in heavy views,
     // run -020852.)
     let mut buf = [0u32; 64];
-    // (The readable span around the last load checked: a record's loads mostly lie in one, and a
-    // check a load was ~1.6% of the executor's thread in heavy views, run -032744.)
-    let mut span = (0u64, 0u64);
+    // (The last range found readable: a record's loads often repeat one. A span looked up for the
+    // next loads cost more than the fast check it saved, ~3% of the executor's thread, run -045316.)
+    let mut ok = (0u64, 0u64);
     for &(at, a, n) in loads {
         let a = a & !3;
         if n == 0 {
             continue;
         }
         let len = 4 * n as u64;
-        if !(a >= span.0 && a.saturating_add(len) <= span.1) {
+        if !(a >= ok.0 && a.saturating_add(len) <= ok.1) {
             if !readable(a, len) {
                 continue;
             }
-            if let Some((s, e)) = crate::mem::readable_span(a) {
-                if crate::gpu::cp::valid(s, e - s) {
-                    span = (s, e);
-                }
-            }
+            ok = (a, a + len);
         }
         let at = at as usize;
         let n = (n as usize).min(rec.len().saturating_sub(at));
@@ -7858,10 +7854,23 @@ impl Run {
         // (Each set's span first: most loads lie outside them all, and three interval lookups a
         // load were ~5% of the executor's thread in heavy views, run -020852.)
         let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
-        let dirty = |s: &Self, a: u64, n: u32| {
+        // (The last few answers by page range: a record's loads mostly lie in one to three pages, and
+        // the sets' lookups were ~3.5% of the executor's thread in heavy views, run -045316.)
+        let mut memo = [(u64::MAX, 0u64, false); 4];
+        let mut mi = 0usize;
+        let mut dirty = |s: &Self, a: u64, n: u32| {
+            if !in_window(a, 4 * n as u64) {
+                return false;
+            }
             let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
+            if let Some(e) = memo.iter().find(|e| e.0 == p0 && e.1 == p1) {
+                return e.2;
+            }
             let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
-            in_window(a, 4 * n as u64) && ((near(0) && s.dirty_gather.overlaps(p0, p1)) || (near(1) && s.pending_union.overlaps(p0, p1)) || (near(2) && s.dma_dirty.overlaps(p0, p1)))
+            let r = (near(0) && s.dirty_gather.overlaps(p0, p1)) || (near(1) && s.pending_union.overlaps(p0, p1)) || (near(2) && s.dma_dirty.overlaps(p0, p1));
+            memo[mi & 3] = (p0, p1, r);
+            mi += 1;
+            r
         };
         if !mirror_loads() || !loads.iter().any(|&(_, a, n)| n > 0 && dirty(self, a & !3, n)) {
             return (Vec::new(), loads);

@@ -166,6 +166,7 @@ impl Registry for IdRegistry {
         };
         self.images.insert((*t, view), i);
         self.new_views.push((i, *raw, view));
+        VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
@@ -179,6 +180,7 @@ impl Registry for IdRegistry {
         self.next_sampler = i + 1;
         self.samplers.insert((*s, compare), i);
         self.new_samplers.push((i, *s, compare));
+        VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
     }
     fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
@@ -287,7 +289,8 @@ struct State {
     /// processor keeps it (`Cp::ctx_stack`).
     ctx_stacks: HashMap<u32, Vec<Vec<u32>>>,
     progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
-    reg: IdRegistry,
+    /// This submission's commands recorded so far (`pre_records`' key).
+    cmd_idx: u32,
     last_images: crate::gpu::fx::Set<[u32; 8]>,
     frame: Frame,
     flips: u64,
@@ -301,6 +304,116 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// The walk's image registry, shared with the pre-walk's records (`pre_records`): a T#'s heap slot
+/// is the same whichever thread writes the first record that names it, and the slots assigned go
+/// to the executor (`Front::views`) before the first op that uses them, as the walk takes them.
+static REG: Mutex<Option<IdRegistry>> = Mutex::new(None);
+
+/// Views or samplers assigned slots and not yet handed to the executor (the walk takes the
+/// registry's lock for them only then: with the pre-walk writing records under it, a lock a
+/// stage made the walk wait for the pre-walk's records).
+static VIEWS_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn reg() -> parking_lot::MappedMutexGuard<'static, IdRegistry> {
+    parking_lot::MutexGuard::map(REG.lock(), |r| r.get_or_insert_with(IdRegistry::default))
+}
+
+/// The pre-walk's thread writes each command's records as soon as the title hands the submission
+/// over, and the walk takes them in order instead of writing them (waiting up to 2 ms when the
+/// pre-walk is on the same submission behind it, writing it itself when the pre-walk is on an
+/// earlier one). The records were ~35-40% of the walk's busy time in heavy views, the walk the
+/// heavy frame's path (run -062721): with them the walk ~33 -> ~24 ms a heavy flip, heavy views
+/// ~15 -> ~16-17 flips a second (run -071958). Its check mode compared ~17.8 million records with
+/// the walk's own over a gate run: none differed outside the load words, which the executor reads
+/// again as each command runs (run -071228). `DS_NATIVE_PRE_RECORDS=0`: the walk writes them as
+/// before; `check`: it writes them and compares the pre-walk's.
+fn pre_records() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if prewalk_mode() == 0 {
+            return 0;
+        }
+        match std::env::var("DS_NATIVE_PRE_RECORDS").ok().as_deref() {
+            Some("0") => 0,
+            Some("check") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// A record the pre-walk wrote: its program, user words, words, sources, outcome and image owners.
+struct PreRec {
+    addr: u64,
+    user: Vec<u32>,
+    rec: Vec<u32>,
+    srcs: ::native::record::Sources,
+    outcome: Outcome,
+    owners: Vec<u8>,
+}
+
+/// The pre-walk's records by (submission, command, stage kind); its position, (submission << 24)
+/// | the commands done in it; the submission the walk is on.
+static PRE_RECS: Mutex<std::collections::BTreeMap<(u64, u32, u8), std::sync::Arc<PreRec>>> = Mutex::new(std::collections::BTreeMap::new());
+static PRE_POS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CUR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Records the walk took from the pre-walk, wrote itself, waited for (and its microseconds),
+/// compared (`check`), equal, differing in load words only, differing elsewhere.
+static PRE_REC_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The pre-walk's record of this command's stage `kind`, when it wrote one for the same program
+/// and user words.
+fn take_pre(idx: u32, kind: u8, addr: u64, user: &[u32], n: usize) -> Option<std::sync::Arc<PreRec>> {
+    use std::sync::atomic::Ordering;
+    let seq = CUR_SEQ.load(Ordering::Acquire);
+    let want = (seq << 24) | (idx as u64 + 1);
+    let p = PRE_POS.load(Ordering::Acquire);
+    if p < want && (p >> 24) == seq {
+        let t = Instant::now();
+        while PRE_POS.load(Ordering::Acquire) < want && t.elapsed() < std::time::Duration::from_micros(2000) {
+            std::hint::spin_loop();
+        }
+        PRE_REC_STATS[2].fetch_add(1, Ordering::Relaxed);
+        PRE_REC_STATS[3].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    let r = PRE_RECS.lock().remove(&(seq, idx, kind))?;
+    (r.addr == addr && r.user == user && r.rec.len() == n).then_some(r)
+}
+
+/// `DS_NATIVE_PRE_RECORDS=check`: the pre-walk's record against the one the walk just wrote.
+fn pre_check(p: &PreRec, rec: &[u32], srcs: &::native::record::Sources, r: &Result<Outcome, String>, owners: &[u8], kind: u8, addr: u64) {
+    use std::sync::atomic::Ordering;
+    PRE_REC_STATS[4].fetch_add(1, Ordering::Relaxed);
+    let in_loads = |i: usize| p.srcs.loads.iter().any(|&(at, _, c)| (at as usize) <= i && i < at as usize + c as usize);
+    let diff: Vec<usize> = (0..rec.len()).filter(|&i| p.rec[i] != rec[i]).collect();
+    let outside: Vec<usize> = diff.iter().copied().filter(|&i| !in_loads(i)).collect();
+    let mut what: Vec<String> = Vec::new();
+    if let Some(&i) = outside.first() {
+        what.push(format!("record word {i} (not a load word; {} such): {:#x}, the walk's {:#x}", outside.len(), p.rec[i], rec[i]));
+    }
+    if p.srcs.ranges != srcs.ranges {
+        what.push("buffer ranges".to_string());
+    }
+    if p.srcs.images != srcs.images {
+        what.push("image sources".to_string());
+    }
+    if r.as_ref().ok() != Some(&p.outcome) {
+        what.push(format!("outcome {:?}, the walk's {:?}", p.outcome, r));
+    }
+    if p.owners != owners {
+        what.push("image owners".to_string());
+    }
+    if !what.is_empty() {
+        let d = PRE_REC_STATS[7].fetch_add(1, Ordering::Relaxed);
+        if d < 12 {
+            crate::warn!("native shadow: a pre-walk record differed: kind {kind}, program {addr:#x}: {}", what.join("; "));
+        }
+    } else if diff.is_empty() {
+        PRE_REC_STATS[5].fetch_add(1, Ordering::Relaxed);
+    } else {
+        PRE_REC_STATS[6].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Stage kinds: 0 compute, 1 pixel, 2 NGG vertex.
 fn stage_regs(kind: u8) -> (u32, u32, u32, usize) {
@@ -388,6 +501,8 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
 /// dispatch (for the verify executor).
 fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u64 {
     let mut ns = 0u64;
+    let idx = st.cmd_idx;
+    st.cmd_idx += 1;
     for &kind in kinds {
         let (pgm, rsrc2_reg, user_reg, user_max) = stage_regs(kind);
         let lo = regs.get(Space::Sh, pgm) as u64;
@@ -416,23 +531,43 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         }
         let mut buf = std::mem::take(&mut st.buf);
         let t = super::exec::Tick::now();
-        st.reg.cmd_owners.clear();
+        let mut owners: Vec<u8> = Vec::new();
         // (The command's sources from the record's own pass, `Writer::write_ex`; or the last
         // record of this stage kind, the same program and user data, `LastRec`: the shadow draws'
-        // pixel stage, ~6,000 a heavy flip, is the same each time.)
+        // pixel stage, ~6,000 a heavy flip, is the same each time; or the pre-walk's record of
+        // this command, `pre_records`.)
         let mut srcs = ::native::record::Sources::default();
         let k = (kind as usize).min(3);
+        let pre = if pre_records() != 0 { take_pre(idx, kind, addr, user, n) } else { None };
         let reuse = reuse_on() && st.last_rec[k].as_ref().is_some_and(|l| l.valid && l.addr == addr && l.user == user && l.rec.len() == n);
-        let r = if reuse && reuse_mode() == 1 {
+        let r = if let Some(p) = pre.as_ref().filter(|_| pre_records() == 1) {
+            buf[..n].copy_from_slice(&p.rec);
+            srcs = p.srcs.clone();
+            owners.extend_from_slice(&p.owners);
+            PRE_REC_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(p.outcome)
+        } else if reuse && reuse_mode() == 1 {
             let l = st.last_rec[k].as_ref().unwrap();
             buf[..n].copy_from_slice(&l.rec);
             srcs = l.srcs.clone();
-            st.reg.cmd_owners.extend_from_slice(&l.owners);
+            owners.extend_from_slice(&l.owners);
             REUSED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(l.outcome)
         } else {
-            let r = w.write_ex(user, addr, &mut Guest, &mut st.reg, &mut buf[..n], Some(&mut srcs));
+            let r = {
+                let mut g = reg();
+                g.cmd_owners.clear();
+                let r = w.write_ex(user, addr, &mut Guest, &mut *g, &mut buf[..n], Some(&mut srcs));
+                owners.extend_from_slice(&g.cmd_owners);
+                r
+            };
             REUSED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if pre_records() != 0 {
+                PRE_REC_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(p) = pre.as_ref() {
+                pre_check(p, &buf[..n], &srcs, &r, &owners, kind, addr);
+            }
             if reuse {
                 // (`DS_NATIVE_WALK_REUSE=check`: what reuse would have given, against the record
                 // just written.)
@@ -457,8 +592,8 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 if r.as_ref().ok() != Some(&l.outcome) {
                     what.push(format!("outcome {:?}, written {:?}", l.outcome, r));
                 }
-                if l.owners != st.reg.cmd_owners {
-                    what.push(format!("image owners {:?}, written {:?}", l.owners, st.reg.cmd_owners));
+                if l.owners != owners {
+                    what.push(format!("image owners {:?}, written {:?}", l.owners, owners));
                 }
                 if !what.is_empty() {
                     let d = REUSED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -485,10 +620,10 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                     l.srcs.images.extend_from_slice(&srcs.images);
                     l.outcome = *o;
                     l.owners.clear();
-                    l.owners.extend_from_slice(&st.reg.cmd_owners);
+                    l.owners.extend_from_slice(&owners);
                 }
                 (Ok(o), None) if reuse_on() => {
-                    st.last_rec[k] = Some(LastRec { valid: true, addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs: srcs.clone(), outcome: *o, owners: st.reg.cmd_owners.clone() });
+                    st.last_rec[k] = Some(LastRec { valid: true, addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs: srcs.clone(), outcome: *o, owners: owners.clone() });
                 }
                 (_, Some(l)) => l.valid = false,
                 _ => {}
@@ -500,9 +635,15 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
         }
         if let Some(f) = st.exec.as_mut() {
-            f.image_owners(&st.reg.cmd_owners);
-            if !st.reg.new_views.is_empty() || !st.reg.new_samplers.is_empty() {
-                f.views(std::mem::take(&mut st.reg.new_views), std::mem::take(&mut st.reg.new_samplers));
+            f.image_owners(&owners);
+            if VIEWS_NEW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let (nv, nsm) = {
+                    let mut g = reg();
+                    (std::mem::take(&mut g.new_views), std::mem::take(&mut g.new_samplers))
+                };
+                if !nv.is_empty() || !nsm.is_empty() {
+                    f.views(nv, nsm);
+                }
             }
             match (kind, &r, cmd) {
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
@@ -600,7 +741,7 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
     // What the record read, through a logging view (the same words again).
     let mut reads = Vec::new();
     let mut scratch = vec![0u32; w.dwords()];
-    let _ = w.write(user, addr, &mut Logged(&mut reads), &mut st.reg, &mut scratch);
+    let _ = w.write(user, addr, &mut Logged(&mut reads), &mut *reg(), &mut scratch);
     let mut pages = HashMap::new();
     for &(a, n) in reads.iter() {
         super::livecheck::copy_pages(&mut pages, a, n);
@@ -806,8 +947,9 @@ fn flip(st: &mut State) {
         let p50 = v.get(v.len() / 2).copied().unwrap_or(0) as f64 / 1e3;
         let sum: u64 = v.iter().map(|&x| x as u64).sum();
         let n = v.len().max(1) as f64;
-        let again = st.reg.frame_images.iter().filter(|t| st.last_images.contains(*t)).count();
-        let mut churn: Vec<(&(u8, u32), &u64)> = st.reg.churn.iter().collect();
+        let rg = reg();
+        let again = rg.frame_images.iter().filter(|t| st.last_images.contains(*t)).count();
+        let mut churn: Vec<(&(u8, u32), &u64)> = rg.churn.iter().collect();
         churn.sort_by(|a, b| b.1.cmp(a.1));
         let churn: Vec<String> = churn.iter().take(6).map(|((w, x), n)| format!("w{w}^{x:#x} {n}")).collect();
         crate::info!("native shadow: new T#s of known images differ in (word^bits count): {}", churn.join(", "));
@@ -833,17 +975,23 @@ fn flip(st: &mut State) {
             f.failed_stages,
             f.unread_buffers,
             f.bad_packets,
-            st.reg.frame_images.len(),
+            rg.frame_images.len(),
             again,
-            st.reg.images.len(),
-            st.reg.samplers.len()
+            rg.images.len(),
+            rg.samplers.len()
         );
     }
-    st.last_images = std::mem::take(&mut st.reg.frame_images);
+    let mut rg = reg();
+    st.last_images = std::mem::take(&mut rg.frame_images);
     st.frame = Frame::default();
     // (The next flip's census: when it or the one after it is reported.)
     let e = every();
-    st.reg.census = (st.flips + 1) % e == 0 || (st.flips + 2) % e == 0;
+    rg.census = (st.flips + 1) % e == 0 || (st.flips + 2) % e == 0;
+    drop(rg);
+    if pre_records() != 0 && st.flips % 100 == 0 {
+        let s = |i: usize| PRE_REC_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+        crate::info!("native shadow: pre-walk records at walk flip {}: {} taken, {} written by the walk (waits for the pre-walk {}, {:.0} ms); compared {}: {} equal, {} in load words only, {} elsewhere", st.flips, s(0), s(1), s(2), s(3) as f64 / 1e3, s(4), s(5), s(6), s(7));
+    }
 }
 
 /// The hook's time on the title's thread (its lock's wait among it) and the submissions walked
@@ -885,11 +1033,11 @@ const WALK_QUEUE: usize = 64;
 /// ~30-40 ms for the walk of large graphics submissions it had just handed over, none of which
 /// wrote what it read (run -022547). `0`: off, every such read waits for the walk (as before
 /// 2026-11-30). `check`: on, and every range the walk notes looked up in the pre-walk's
-/// (`prewalk_verify`), the misses counted and the first ones logged. Off by default since
-/// 2026-11-30 ~06:10 (`=1` on): with the executor the frame's pace it gains nothing (heavy views
-/// 15.4-15.5 flips a second either way, runs -045811 and -044915), and with the title no longer
-/// held by the walk its memory remaps met the GPU's write-backs still in flight: the device was
-/// lost in 6 of ~25 gate runs since, none in ~25 before (NATIVE-FINDINGS.md, open).
+/// (`prewalk_verify`), the misses counted and the first ones logged. Off from 2026-11-30 ~06:10
+/// to ~08:30: by itself it gained nothing (heavy views 15.4-15.5 flips a second either way, runs
+/// -045811 and -044915), and the device losses then (dropped imports freed under late work, fixed
+/// since by `imports::GRAVE_FLIPS`) were laid to it at first. On again for the records it writes
+/// ahead for the walk (`pre_records`).
 fn prewalk_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -897,9 +1045,9 @@ fn prewalk_mode() -> u8 {
             return 0;
         }
         match std::env::var("DS_NATIVE_PREWALK").ok().as_deref() {
-            Some("1") => 1,
+            Some("0") => 0,
             Some("check") => 2,
-            _ => 0,
+            _ => 1,
         }
     })
 }
@@ -933,6 +1081,9 @@ struct PreState {
     queues: HashMap<u32, (Regs, DrawState)>,
     ctx_stacks: HashMap<u32, Vec<Vec<u32>>>,
     seq: u64,
+    /// This submission's commands so far, and its last record of each stage kind (`pre_records`).
+    cmd_idx: u32,
+    last: [Option<std::sync::Arc<PreRec>>; 4],
 }
 
 fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
@@ -942,6 +1093,19 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
         let mut sub = PreSub { ranges: Vec::new(), unknown: false };
+        if pre_records() != 0 {
+            ps.cmd_idx = 0;
+            ps.last = Default::default();
+            // (Records of submissions walked already, left by commands the walk did not take.)
+            let walked = WALKED.load(Ordering::Acquire);
+            let mut g = PRE_RECS.lock();
+            if g.first_key_value().is_some_and(|(k, _)| k.0 < walked) {
+                let keep = g.split_off(&(walked, 0, 0));
+                *g = keep;
+            }
+            drop(g);
+            PRE_POS.store(ps.seq << 24, Ordering::Release);
+        }
         for &(addr, dwords) in &b {
             pre_walk(&mut ps, q, addr, dwords, 0, &mut sub);
         }
@@ -961,6 +1125,9 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
         }
         let seq = ps.seq;
         ps.seq += 1;
+        if pre_records() != 0 {
+            PRE_POS.store(ps.seq << 24, Ordering::Release);
+        }
         {
             let mut g = PRE_SUBS.lock();
             let walked = WALKED.load(Ordering::Acquire);
@@ -990,10 +1157,18 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
             let Ok(p) = p else { break };
             let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
             match cmd {
-                Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) => pre_stage(&regs, 0, sub),
+                Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) => {
+                    let idx = ps.cmd_idx;
+                    ps.cmd_idx += 1;
+                    pre_stage(ps, &regs, 0, sub, idx);
+                    pre_done(ps, idx);
+                }
                 Some(Command::Draw { .. } | Command::DrawIndirect { .. }) => {
-                    pre_stage(&regs, 2, sub);
-                    pre_stage(&regs, 1, sub);
+                    let idx = ps.cmd_idx;
+                    ps.cmd_idx += 1;
+                    pre_stage(ps, &regs, 2, sub, idx);
+                    pre_stage(ps, &regs, 1, sub, idx);
+                    pre_done(ps, idx);
                 }
                 Some(Command::Call { addr: a, dwords: n, chain: true }) => {
                     next = Some((a, n));
@@ -1040,9 +1215,48 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
     ps.queues.insert(queue, (regs, ds));
 }
 
+/// The pre-walk past command `idx` of its submission (`pre_records`).
+fn pre_done(ps: &PreState, idx: u32) {
+    if pre_records() != 0 {
+        PRE_POS.store((ps.seq << 24) | (idx as u64 + 1), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The record of a stage, written ahead for the walk (`pre_records`): the last one of its kind in
+/// this submission again for the same program and user words (as the walk reuses them).
+fn pre_record(ps: &mut PreState, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32], idx: u32) {
+    // (The walk already past this submission: no use.)
+    if CUR_SEQ.load(std::sync::atomic::Ordering::Acquire) > ps.seq {
+        return;
+    }
+    let n = w.dwords();
+    let k = (kind as usize).min(3);
+    let rec = match ps.last[k].as_ref().filter(|l| l.addr == addr && l.user == user && l.rec.len() == n) {
+        Some(l) => l.clone(),
+        None => {
+            let mut buf = vec![0u32; n];
+            let mut srcs = ::native::record::Sources::default();
+            let (r, owners) = {
+                let mut g = reg();
+                g.cmd_owners.clear();
+                let r = w.write_ex(user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+                (r, g.cmd_owners.clone())
+            };
+            let Ok(outcome) = r else {
+                ps.last[k] = None;
+                return;
+            };
+            let p = std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf, srcs, outcome, owners });
+            ps.last[k] = Some(p.clone());
+            p
+        }
+    };
+    PRE_RECS.lock().insert((ps.seq, idx, kind), rec);
+}
+
 /// A stage's written buffer ranges, as the walk notes them (`record`, then the executor's front's
-/// `exec::wb_filter`).
-fn pre_stage(regs: &Regs, kind: u8, sub: &mut PreSub) {
+/// `exec::wb_filter`); and its record with `pre_records`.
+fn pre_stage(ps: &mut PreState, regs: &Regs, kind: u8, sub: &mut PreSub, idx: u32) {
     let (pgm, rsrc2_reg, user_reg, user_max) = stage_regs(kind);
     let lo = regs.get(Space::Sh, pgm) as u64;
     let hi = regs.get(Space::Sh, pgm + 1) as u64;
@@ -1055,10 +1269,13 @@ fn pre_stage(regs: &Regs, kind: u8, sub: &mut PreSub) {
         return;
     };
     let Some((prog, w)) = made else { return };
+    let user: Vec<u32> = (0..(nuser as usize).min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+    if pre_records() != 0 {
+        pre_record(ps, w, kind, addr, &user, idx);
+    }
     if !prog.plan.resources.iter().any(|r| r.written) {
         return;
     }
-    let user: Vec<u32> = (0..(nuser as usize).min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
     let wr: Vec<(u64, u64)> = w.buffer_ranges(&user, addr, &mut Guest).into_iter().filter(|&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
     for (a, n) in super::exec::wb_filter(&wr) {
         sub.ranges.push((a, a + n));
@@ -1218,6 +1435,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                     WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
                     crate::thread::pin_native();
                     while let Ok((q, b)) = rx.recv() {
+                        CUR_SEQ.store(WALKED.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
                         submit_now(q, &b);
                         WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
@@ -1285,6 +1503,7 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
     for l in st.last_rec.iter_mut().flatten() {
         l.valid = false;
     }
+    st.cmd_idx = 0;
     for &(addr, dwords) in buffers {
         walk(st, queue, addr, dwords, 0);
     }
@@ -1293,13 +1512,14 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
         // (The checked frame's flip walked: its held submissions made again as memory holds
         // them now, then sent.)
         if f.release_due() {
-            let reg = &mut st.reg;
+            let mut g = reg();
             f.rewrite_held(|w, user, code, rec| {
-                reg.cmd_owners.clear();
-                w.write(user, code, &mut Guest, reg, rec).is_ok()
+                g.cmd_owners.clear();
+                w.write(user, code, &mut Guest, &mut *g, rec).is_ok()
             });
-            let views = std::mem::take(&mut st.reg.new_views);
-            let samplers = std::mem::take(&mut st.reg.new_samplers);
+            let views = std::mem::take(&mut g.new_views);
+            let samplers = std::mem::take(&mut g.new_samplers);
+            drop(g);
             // (Sent at the check, once main is idle and every wait's snapshot is taken.)
             f.keep_views(views, samplers);
         }

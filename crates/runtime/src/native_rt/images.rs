@@ -118,6 +118,8 @@ pub struct Reg {
     /// The texels a strided store reaches (`strided_texels`), by image, swizzle mode, stride and
     /// the image's offset from the store's start.
     strided: HashMap<(ImageKey, u32, u32, u64), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
+    /// The guest memory an image spans, from a T# of it (`own_span`), by key.
+    spans: HashMap<ImageKey, u64>,
     /// The images traced programs sample (`DS_NATIVE_EXEC_TRACE`), for `note_buffer_stores`.
     traced_inputs: HashSet<ImageKey>,
 
@@ -1443,6 +1445,40 @@ impl Reg {
         }
         self.strided.insert(key, v.clone());
         Some(v)
+    }
+
+    /// The bytes of guest memory `k` spans, from a T# of it among the views bound so far
+    /// (`gpu::images::guest_size`, as main works out its own images' spans): the executor's fills
+    /// find an image's extent so when main's cache keeps no record of it. Main forgets the GPU's own
+    /// images at a level's reload and, in alone mode, never meets them again: every clear of the
+    /// fog's froxel volume was then left out (no span), the fog's additive draws piled up frame on
+    /// frame and the picture went to a flat fog after a death or a forced reload (2026-11-30).
+    pub fn own_span(&mut self, k: &ImageKey) -> Option<u64> {
+        if let Some(&s) = self.spans.get(k) {
+            return Some(s);
+        }
+        let mut found = None;
+        for (raw, _) in self.storage.values().chain(self.sampled.values()) {
+            let t = Tsharp::decode(raw);
+            let Some(kk) = Images::key_of(&t) else { continue };
+            if kk.base != k.base || kk.width != k.width || kk.height != k.height || kk.ty3d != k.ty3d || kk.layers < k.layers {
+                continue;
+            }
+            if let Some(s) = crate::gpu::images::guest_size(&t) {
+                if kk == *k {
+                    found = Some(s);
+                    break;
+                }
+                found = found.or(Some(s));
+            }
+        }
+        if let Some(s) = found {
+            if self.spans.len() > 8192 {
+                self.spans.clear();
+            }
+            self.spans.insert(*k, s);
+        }
+        found
     }
 
     /// The swizzle mode of `k`'s T# among the views bound so far (the same format first).

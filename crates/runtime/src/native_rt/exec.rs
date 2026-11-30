@@ -1911,6 +1911,16 @@ fn cond_log_every() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_COND_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// `DS_NATIVE_TAINT_ORIGINS=1` (diagnosis): the origin of every tainted 64 KiB chunk kept, for the
+/// taint report's roots (`Front::origin_of`, `taint_report`). Off by default: the taint itself (the
+/// work left out for reading left-out work's results) does not need them, and a tainted dispatch
+/// names ranges of up to hundreds of MiB, thousands of hash inserts each: ~14% of the walk's thread
+/// across the 1-1 walk, ~19% with the left-out work's own (run -155753).
+fn taint_origins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TAINT_ORIGINS").ok().as_deref() == Some("1"))
+}
+
 fn merged_takes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
@@ -2566,7 +2576,10 @@ fn trace_target() -> (u64, u64, u64) {
     // (`native tracetarget <hex base>`: that surface from the walk's next flip, 300 lines.)
     let asked = TRACE_TARGET_ASKED.load(Ordering::Relaxed);
     if asked != 0 {
-        return (asked, TRACE_TARGET_ASKED_FROM.load(Ordering::Relaxed), 300);
+        // (Its lines `DS_NATIVE_EXEC_TRACE_TARGET_N` too, 300 by default.)
+        static N: OnceLock<u64> = OnceLock::new();
+        let n = *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_TARGET_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300));
+        return (asked, TRACE_TARGET_ASKED_FROM.load(Ordering::Relaxed), n);
     }
     static V: OnceLock<(u64, u64, u64)> = OnceLock::new();
     *V.get_or_init(|| {
@@ -5287,7 +5300,12 @@ impl Front {
                         Groups::Direct(g) if b == el.base && local[0] == 64 && local[1] == 1 && local[2] == 1 => n.min(g[0] as u64 * 64 * el.stride as u64),
                         _ => n,
                     };
-                    if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
+                    let queued = n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some();
+                    let t = trace_target().0;
+                    if t != 0 && b <= t && t < b.saturating_add(n) && trace_target_on(self.flips) {
+                        crate::info!("native exec: trace target at walk flip {}: the fill kernel stores [{b:#x}, +{n:#x}) over its base (an element of {} bytes, stride {}, {}): {}", self.flips, el.size, el.stride, if el.bytes[..el.size as usize].iter().all(|&x| x == 0) { "zeros" } else { "values" }, if queued { "a fill op queued" } else { "no fill op (no image base known in the range)" });
+                    }
+                    if queued {
                         self.ops.push(Op::ImageFill { base: b, len: n, value: None, writer: prog.hash, color: Some(el) });
                     }
                 }
@@ -5322,7 +5340,7 @@ impl Front {
 
     fn taint_range(&mut self, a: u64, b: u64, origin: (bool, u64)) {
         self.rule.tainted.add(a, b);
-        if b > a && self.rule.origin_chunks.len() < 1 << 20 {
+        if taint_origins() && b > a && self.rule.origin_chunks.len() < 1 << 20 {
             for c in (a >> 4)..=((b - 1) >> 4) {
                 self.rule.origin_chunks.entry(c).or_insert(origin);
             }
@@ -5337,7 +5355,7 @@ impl Front {
     /// The origin of the taint an input of these pages or image bases carries.
     fn origin_of(&self, pages: &[(u64, u64)], bases: &[u64]) -> Option<(bool, u64)> {
         for &(a, b) in pages {
-            if b > a {
+            if taint_origins() && b > a {
                 for c in (a >> 4)..=((b - 1) >> 4) {
                     if let Some(o) = self.rule.origin_chunks.get(&c) {
                         return Some(*o);
@@ -6798,6 +6816,8 @@ struct XStats {
     fill_clears: u64,
     fill_not_zero: u64,
     fill_no_span: u64,
+    /// Fills whose image's span came from its T# (`Run::image_span`): main had no record of it.
+    fill_own_span: u64,
     /// Fill kernels' fills over images they cover whose texels would not all be alike, or whose
     /// format has no exact clear (`image_fill_color`): left as they were.
     fill_uneven: u64,
@@ -9532,23 +9552,58 @@ impl Run {
     /// fill was applied to them (`image_fill`, read back from the mirror), and the fog's froxel
     /// volume kept whatever its image held in the froxels its writer leaves, garbage among it,
     /// which the fog's scattering read as light (the picture going dark over a walk, 2026-11-30).
+    /// The guest memory an image spans: main's record of it, or else the executor's own from its
+    /// T# (`images::Reg::own_span`): main forgets the GPU's images at a level's reload.
+    fn image_span(&mut self, k: &crate::gpu::images::ImageKey) -> Option<u64> {
+        let main = crate::gpu::images::with(|im| im.span_of(k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o))));
+        match main {
+            Some(s) => Some(s),
+            None => {
+                let own = self.img.own_span(k);
+                if own.is_some() {
+                    self.stats.fill_own_span += 1;
+                }
+                own
+            }
+        }
+    }
+
     fn image_fill_color(&mut self, base: u64, len: u64, c: FillElement, writer: u64) -> Result<(), String> {
         let end = base.saturating_add(len);
         let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
+        // (The traced image's base inside the fill's range: the executor's images found there.)
+        let t = trace_target().0;
+        if t != 0 && base <= t && t < end && trace_target_on(self.flips) {
+            let found: Vec<String> = keys.iter().map(|k| format!("{:#x} {}x{}x{} {:?}{}", k.base, k.width, k.height, k.layers, k.format, if k.ty3d { " 3D" } else { "" })).collect();
+            let near: Vec<String> = self.img.images.keys().filter(|k| k.base <= t && t < k.base + 0x0200_0000).map(|k| format!("{:#x} {}x{}x{} {:?}", k.base, k.width, k.height, k.layers, k.format)).collect();
+            crate::info!("native exec: trace target at flip {}: a fill op by {writer:016x} of [{base:#x}, +{len:#x}) runs: the executor's images based in it: [{}]; images starting at most 32 MiB before the target: [{}]", self.flips, found.join(", "), near.join(", "));
+        }
         for k in keys {
-            let span = crate::gpu::images::with(|im| im.span_of(&k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o))));
+            let span = self.image_span(&k);
             let Some(span) = span else {
                 self.stats.fill_no_span += 1;
                 continue;
             };
+            let traced = k.base == trace_target().0 && trace_target_on(self.flips);
             // (The kernel writes every element of its range: each image the range covers whole.)
             if k.base + span > end {
+                if traced {
+                    crate::info!("native exec: trace target at flip {}: a fill by {writer:016x} of [{base:#x}, +{len:#x}) left out over {}x{}x{} {:?}: its {span:#x} bytes not covered whole", self.flips, k.width, k.height, k.layers, k.format);
+                }
                 continue;
             }
             let k = match self.img.writable(&mut self.ex, &k) {
                 Ok(k) => k,
-                Err(_) => continue,
+                Err(e) => {
+                    if traced {
+                        crate::info!("native exec: trace target at flip {}: a fill by {writer:016x} of [{base:#x}, +{len:#x}) left out: no writable image ({e})", self.flips);
+                    }
+                    continue;
+                }
             };
+            if traced {
+                crate::info!("native exec: trace target at flip {}: a fill by {writer:016x} of [{base:#x}, +{len:#x}) (an element of {} bytes {:02x?}, stride {}) over {}x{}x{} {:?}, span {span:#x}", self.flips, c.size, &c.bytes[..c.size as usize], c.stride, k.width, k.height, k.layers, k.format);
+            }
             // (Each texel's bytes, the same in every texel when the element and the texel tile each
             // other: the clear value that writes them, for the formats whose clears are exact.)
             let unit = if crate::gpu::images::is_depth(k.format) { if matches!(k.format, ash::vk::Format::D16_UNORM | ash::vk::Format::D16_UNORM_S8_UINT) { 2 } else { 4 } } else { crate::gpu::images::texel_bytes(k.format) as usize };
@@ -9631,7 +9686,7 @@ impl Run {
         let end = base.saturating_add(len);
         let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
         for k in keys {
-            let span = crate::gpu::images::with(|im| im.span_of(&k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o))));
+            let span = self.image_span(&k);
             let Some(span) = span else {
                 self.stats.fill_no_span += 1;
                 continue;
@@ -9640,7 +9695,11 @@ impl Run {
             // large the fill. A program's write names a range that may be a pool it writes part of:
             // only an image of about the range's size. The game clears its frame's transient memory
             // with large fills, 18 MiB over the fog's volume and the bloom's mips at the gate.)
+            let traced = k.base == trace_target().0 && trace_target_on(self.flips);
             if !(k.base + span <= end && (value.is_some() || len <= 2 * span + (64 << 10))) {
+                if traced {
+                    crate::info!("native exec: trace target at flip {}: a write or fill by {writer:016x} of [{base:#x}, +{len:#x}) (value {value:?}) left out over {}x{}x{} {:?}: not covered whole or too large a range (span {span:#x})", self.flips, k.width, k.height, k.layers, k.format);
+                }
                 continue;
             }
             let zero = match value {
@@ -9678,7 +9737,13 @@ impl Run {
             let img = &self.img.images[&k].n;
             // (Over main's memory: main's own fill writes it.)
             if img.shared {
+                if traced {
+                    crate::info!("native exec: trace target at flip {}: a zero fill by {writer:016x} of [{base:#x}, +{len:#x}) left out: the image stands over main's memory", self.flips);
+                }
                 continue;
+            }
+            if traced {
+                crate::info!("native exec: trace target at flip {}: a zero fill by {writer:016x} of [{base:#x}, +{len:#x}) clears {}x{}x{} {:?}", self.flips, k.width, k.height, k.layers, k.format);
             }
             if crate::gpu::images::is_depth(k.format) {
                 self.ex.clear_image(img, Some((0.0, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;

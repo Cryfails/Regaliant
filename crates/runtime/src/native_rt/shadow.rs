@@ -94,7 +94,20 @@ impl Memory for Guest {
 /// memoized native objects does).
 #[derive(Default)]
 struct IdRegistry {
-    images: crate::gpu::fx::Map<([u32; 8], View), u32>,
+    /// Each view's heap index and the walk's flip that last named it (`recycle`).
+    images: crate::gpu::fx::Map<([u32; 8], View), (u32, u64)>,
+    /// The walk's flips so far, for the views' ages.
+    flip: u64,
+    /// Heap indices given back by views not named for `view_age` flips: sampled, storage, and
+    /// storage mips views' runs of `MIP_VIEWS`.
+    free_sampled: Vec<u32>,
+    free_storage: Vec<u32>,
+    free_storage_mips: Vec<u32>,
+    /// No other scan for old views before this flip (the last gave too few back), the views given
+    /// back so far and the scans.
+    scan_after: u64,
+    recycled: u64,
+    scans: u64,
     samplers: crate::gpu::fx::Map<([u32; 4], bool), u32>,
     frame_images: crate::gpu::fx::Set<[u32; 8]>,
     /// Whether `frame_images` is kept this flip: only the two flips before its report (`every`),
@@ -116,6 +129,83 @@ struct IdRegistry {
     new_views: Vec<(u32, [u32; 8], View)>,
     new_samplers: Vec<(u32, [u32; 4], bool)>,
 }
+impl IdRegistry {
+    /// A heap index for a new view: one given back first, else the next never given (storage mips
+    /// views take `MIP_VIEWS` in a row). None when the heap's part is full.
+    fn take_index(&mut self, view: View) -> Option<u32> {
+        if view.storage {
+            let n = if view.mips { rdna::translate::MIP_VIEWS } else { 1 };
+            if let Some(i) = if view.mips { self.free_storage_mips.pop() } else { self.free_storage.pop() } {
+                return Some(i);
+            }
+            let i = self.next_storage.max(1);
+            if i + n > ::native::gpu::HEAP_STORAGE_MAX - ::native::gpu::HEAP_STORAGE_LOCAL {
+                return None;
+            }
+            self.next_storage = i + n;
+            Some(i)
+        } else {
+            if let Some(i) = self.free_sampled.pop() {
+                return Some(i);
+            }
+            let i = self.next_sampled.max(1);
+            if i >= ::native::gpu::HEAP_SAMPLED_MAX - ::native::gpu::HEAP_SAMPLED_LOCAL {
+                return None;
+            }
+            self.next_sampled = i + 1;
+            Some(i)
+        }
+    }
+
+    /// The heap full: the views no record has named for `view_age` flips give their indices back,
+    /// for new views (the executor makes an index's view again when it is given another,
+    /// `images::Reg::register`). Indices were never given back: over the 1-1 walk the streamed
+    /// textures' views filled the sampled heap's ~57,000 at the attacks of its sixth window, and
+    /// from then every draw naming a new view was left out (its record not written), ~240 a
+    /// flip and growing, with what their taint left out: the dark pictures after attacks and
+    /// deaths, run -175656. A view's age covers how far the walk runs ahead of the executor's GPU
+    /// many times over. Whether any came back.
+    fn recycle(&mut self) -> bool {
+        if self.flip < self.scan_after {
+            return false;
+        }
+        let (flip, age) = (self.flip, view_age());
+        let (fs, fst, fsm) = (&mut self.free_sampled, &mut self.free_storage, &mut self.free_storage_mips);
+        let mut n = 0u64;
+        self.images.retain(|(_, v), &mut (i, last)| {
+            if last.saturating_add(age) > flip {
+                return true;
+            }
+            if !v.storage {
+                fs.push(i);
+            } else if v.mips {
+                fsm.push(i);
+            } else {
+                fst.push(i);
+            }
+            n += 1;
+            false
+        });
+        self.scans += 1;
+        self.recycled += n;
+        // (Few came back: no other scan for 30 flips, each looks at every view.)
+        if n < 256 {
+            self.scan_after = flip + 30;
+        }
+        if self.scans <= 8 || self.scans % 32 == 0 {
+            crate::info!("native shadow: the view heap full at walk flip {flip}: {n} views not named for {age} flips gave their indices back ({} in all over {} scans; {} views kept)", self.recycled, self.scans, self.images.len());
+        }
+        n > 0
+    }
+}
+
+/// `DS_NATIVE_VIEW_AGE=<flips>`: the flips a view goes unnamed before the full heap takes its
+/// index back (`IdRegistry::recycle`; 300 by default, ~10 s at 30 flips a second).
+fn view_age() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_VIEW_AGE").ok().and_then(|v| v.parse().ok()).unwrap_or(300).max(16))
+}
+
 impl Registry for IdRegistry {
     fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
         // (The view's class the T#'s own, an integer image read and written as one; the
@@ -144,27 +234,17 @@ impl Registry for IdRegistry {
             }
             self.by_base.insert(base, *t);
         }
-        if let Some(&i) = self.images.get(&(*t, view)) {
-            return Ok(i);
+        if let Some(e) = self.images.get_mut(&(*t, view)) {
+            e.1 = self.flip;
+            return Ok(e.0);
         }
-        // An index per heap: storage mips views take `MIP_VIEWS` in a row.
-        let i = if view.storage {
-            let n = if view.mips { rdna::translate::MIP_VIEWS } else { 1 };
-            let i = self.next_storage.max(1);
-            if i + n > ::native::gpu::HEAP_STORAGE_MAX - ::native::gpu::HEAP_STORAGE_LOCAL {
-                return Err("the storage view heap is full".into());
-            }
-            self.next_storage = i + n;
-            i
-        } else {
-            let i = self.next_sampled.max(1);
-            if i >= ::native::gpu::HEAP_SAMPLED_MAX - ::native::gpu::HEAP_SAMPLED_LOCAL {
-                return Err("the sampled view heap is full".into());
-            }
-            self.next_sampled = i + 1;
-            i
+        let full = || format!("the {} view heap is full", if view.storage { "storage" } else { "sampled" });
+        let i = match self.take_index(view) {
+            Some(i) => i,
+            None if self.recycle() => self.take_index(view).ok_or_else(full)?,
+            None => return Err(full()),
         };
-        self.images.insert((*t, view), i);
+        self.images.insert((*t, view), (i, self.flip));
         self.new_views.push((i, *raw, view));
         VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
@@ -658,7 +738,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
                 (0, _, _) => f.no_program(addr, || match &r { Err(e) => format!("its record not written: {e:?}"), Ok(_) => "not a dispatch command".to_string() }),
-                _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok(), srcs),
+                _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
             }
         }
         st.buf = buf;
@@ -963,7 +1043,7 @@ fn flip(st: &mut State) {
         let churn: Vec<String> = churn.iter().take(6).map(|((w, x), n)| format!("w{w}^{x:#x} {n}")).collect();
         crate::info!("native shadow: new T#s of known images differ in (word^bits count): {}", churn.join(", "));
         crate::info!(
-            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls, {} chains; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}",
+            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls, {} chains; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}; views given back {} in {} scans",
             st.flips,
             f.commands,
             f.draws,
@@ -987,10 +1067,13 @@ fn flip(st: &mut State) {
             rg.frame_images.len(),
             again,
             rg.images.len(),
-            rg.samplers.len()
+            rg.samplers.len(),
+            rg.recycled,
+            rg.scans
         );
     }
     let mut rg = reg();
+    rg.flip += 1;
     st.last_images = std::mem::take(&mut rg.frame_images);
     st.frame = Frame::default();
     // (The next flip's census: when it or the one after it is reported.)

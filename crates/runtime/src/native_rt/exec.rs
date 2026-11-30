@@ -5157,19 +5157,6 @@ impl Front {
             for b in img_stored {
                 self.taint_base(b, (false, prog.hash));
             }
-            // (Every frame drawn: the pages it writes hold what this program computed, not what
-            // left-out work left there, so work taking its indirect arguments from them runs. The
-            // taint passed on through work that ran kept ~560 dispatches and ~1,000 draws a frame
-            // left out for good after a few left-out draws at the attacks (the probe relight and
-            // the reflections among them): the dark pictures after attacks and deaths, run -171519.)
-            if continuous() && !self.rule.tainted.is_empty() {
-                for &(r, base, size) in &ranges {
-                    if prog.plan.resources.get(r).is_some_and(|x| x.written) && in_span(base, size) {
-                        let p = page_span(base, size);
-                        self.rule.tainted.remove(*p.start(), *p.end() + 1);
-                    }
-                }
-            }
         } else if continuous() && (!self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty()) {
             // (Every frame drawn: what work run clean writes is the console's again. With no sync
             // to clear it, the taint of 12 dispatches left out at the gate's load stayed for good:
@@ -5376,7 +5363,19 @@ impl Front {
         (true, id as u64)
     }
 
+    /// (Every frame drawn nothing is tainted: the executor's memory is its own work's every frame,
+    /// and the indirect arguments' guard on its GPU zeroes counts past their limits
+    /// (`Exec::guard_args`, every indirect dispatch and draw), so no work is left out for what
+    /// left-out work wrote. The checks' taint, kept every frame drawn, left ~560 dispatches and
+    /// ~1,000 draws a frame out for good after one draw left out at the walk's attacks: it
+    /// tainted the page of ~40 dispatches' arguments between their writer and them every frame,
+    /// the probe relight and the reflections among them; the dark pictures after attacks and
+    /// deaths, runs -171519 and -175656. The left-out work itself is logged, `left out at walk
+    /// flip`.)
     fn taint_range(&mut self, a: u64, b: u64, origin: (bool, u64)) {
+        if continuous() {
+            return;
+        }
         self.rule.tainted.add(a, b);
         if taint_origins() && b > a && self.rule.origin_chunks.len() < 1 << 20 {
             for c in (a >> 4)..=((b - 1) >> 4) {
@@ -5386,6 +5385,9 @@ impl Front {
     }
 
     fn taint_base(&mut self, base: u64, origin: (bool, u64)) {
+        if continuous() {
+            return;
+        }
         self.rule.tainted_bases.insert(base);
         self.rule.origin_bases.entry(base).or_insert(origin);
     }
@@ -5449,14 +5451,14 @@ impl Front {
 
     /// A draw stage the walk recorded.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stage(&mut self, kind: u8, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: Option<&::native::record::Outcome>, srcs: ::native::record::Sources) {
+    pub(super) fn stage(&mut self, kind: u8, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: Option<&::native::record::Outcome>, err: Option<&str>, srcs: ::native::record::Sources) {
         let ok = out.is_some_and(|o| o.unresolved == 0 && o.unread == 0 && o.unplaced == 0) && prog.plan.errors.is_empty();
         let why = if ok {
             String::new()
         } else {
             match out {
                 Some(o) => format!("{} unresolved, {} unread, {} unplaced, plan errors {:?}", o.unresolved, o.unread, o.unplaced, prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
-                None => format!("its record not written, plan errors {:?}", prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
+                None => format!("its record not written ({}), plan errors {:?}", err.unwrap_or("no error given"), prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
             }
         };
         self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok, why, srcs: std::cell::OnceCell::from(srcs) });
@@ -5577,12 +5579,6 @@ impl Front {
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
             *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
-            if continuous() {
-                let (vh, ph) = (vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash));
-                if self.stats.left_out_logged.len() < 96 && self.stats.left_out_logged.insert((vh, ph, "indirect arguments from left-out work")) {
-                    crate::info!("native exec: left out at walk flip {}: draw vs {vh:016x} ps {ph:016x} (indirect arguments from left-out work): its arguments {:x?}", self.flips, plan.reads);
-                }
-            }
             if traced_depth_bound(regs) {
                 crate::info!("native exec: trace depth: draw left out (indirect arguments from left-out work): vs {:016x}", vs.map_or(0, |i| stages[i].prog.hash));
             }
@@ -5783,12 +5779,10 @@ impl Front {
                     ins.push((base, size.min(16 << 20)));
                     ins_unreadable += self.last_unreadable;
                 }
-                // (Every frame drawn: what a draw that runs writes is its own work's, tainted inputs
-                // or not, as for dispatches: only left-out work's writes leave pages tainted.)
-                if write && tainted && !continuous() && in_span(base, size) {
+                if write && tainted && in_span(base, size) {
                     let r = page_span(base, size);
                     self.taint_range(*r.start(), *r.end() + 1, (false, draw_prog));
-                } else if write && continuous() && in_span(base, size) && !self.rule.tainted.is_empty() {
+                } else if write && !tainted && continuous() && in_span(base, size) && !self.rule.tainted.is_empty() {
                     let r = page_span(base, size);
                     self.rule.tainted.remove(*r.start(), *r.end() + 1);
                 }

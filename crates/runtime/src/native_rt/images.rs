@@ -96,6 +96,8 @@ pub struct IStats {
     pub outside_tsharps: u64,
     /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
     pub null_retries: u64,
+    /// Heap indices the title's registry gave back and gave another view (`register`).
+    pub views_recycled: u64,
     /// New images main's cache did not hold yet, cleared to zeros meanwhile (`fill_now`).
     pub unfilled_zeroed: u64,
     /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
@@ -514,10 +516,18 @@ impl Reg {
     /// The indices the title side's registry gave since the last call.
     pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
         for (i, t, v) in views {
-            if v.storage {
-                self.storage.insert(i, (t, v));
-            } else {
-                self.sampled.insert(i, (t, v));
+            let prev = if v.storage { self.storage.insert(i, (t, v)) } else { self.sampled.insert(i, (t, v)) };
+            // (An index the title's registry gave back and gave again, `shadow::IdRegistry::recycle`:
+            // its view made again at its next use. The old view stays with its image's views, given
+            // up with the image.)
+            if let Some(p) = prev.filter(|p| *p != (t, v)) {
+                let n = if v.mips || p.1.mips { MIP_VIEWS } else { 1 };
+                for k in 0..n {
+                    self.made.remove(&(i + k, v.storage as u32));
+                    self.dummy_at.remove(&(i + k, v.storage));
+                    self.unreadable_view.remove(&(i + k, v.storage as u32));
+                }
+                self.stats.views_recycled += 1;
             }
         }
         for (i, s, c) in samplers {

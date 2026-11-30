@@ -3442,6 +3442,11 @@ fn waits_for_completion(bufs: &[(u64, u32)]) -> bool {
     });
     mode == 2 || (mode == 1 && bufs.iter().map(|x| x.1 as u64).sum::<u64>() <= SMALL_SUBMIT)
 }
+/// `DS_PROFILE_GUEST=2`: when the graphics CP's current wait for a title
+/// submission began (process time us; 0: not waiting).
+pub static STARVED_AT: AtomicU64 = AtomicU64::new(0);
+/// `DS_PROFILE_GUEST=2`: the host thread that made the last title submission.
+pub static LAST_SUB_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static THROTTLE_WAITS: AtomicU64 = AtomicU64::new(0);
 static THROTTLE_NS: AtomicU64 = AtomicU64::new(0);
 static THROTTLE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
@@ -3534,6 +3539,9 @@ fn worker(q: &'static Queue, name: &str) {
                 idle = idle.or_else(timeline::mark);
                 if fr_idle == 0 {
                     fr_idle = flightrec::begin();
+                    if q.id == GFX && tune::ingest() != 0 && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
+                        STARVED_AT.store(crate::hle::kernel::time::process_time_us().max(1), Ordering::Relaxed);
+                    }
                 }
                 if cp.holds_across() {
                     // (Recording past a run or a label wait with no title
@@ -3547,6 +3555,9 @@ fn worker(q: &'static Queue, name: &str) {
                     q.cv.wait(&mut g);
                 }
             };
+            if q.id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
+                STARVED_AT.store(0, Ordering::Relaxed);
+            }
             timeline::end(name, idle, || "idle: no title submission".into());
             flightrec::end(fr_idle, flightrec::W_STARVED);
             if q.id == GFX && fr_idle != 0 && tune::ingest() != 0 {
@@ -3952,6 +3963,9 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
         }
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+    if queue_id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
+        LAST_SUB_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    }
     if queue_id == GFX && flightrec::on() {
         flightrec::guest_submit(index, buffers.iter().map(|&(_, n)| n as u64).sum(), g.len() as u64);
     }

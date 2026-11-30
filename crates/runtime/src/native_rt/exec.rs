@@ -1029,6 +1029,7 @@ fn walk_order_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WALK_ORDER").ok().as_deref() != Some("0"))
 }
 
+
 /// `DS_NATIVE_EXEC_GUARD_READ=1`: indirect commands' records also read back
 /// to the CPU and judged there, with their lines (a GPU wait each). The guard
 /// pass on the executor's GPU (`Exec::guard_args`) zeroes such records either
@@ -1429,6 +1430,16 @@ fn look_shift() -> u32 {
         let kib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         (kib.max(64).next_power_of_two() / 4).trailing_zeros()
     })
+}
+
+/// `DS_NATIVE_ALONE_MERGED_TAKES=0`: a take before every command, as before 2026-11-30. Otherwise
+/// one take a stretch of a submission (its start to a wait, a wait to the next or to its end), at
+/// the stretch's start: the walk lists a whole submission at once, so the title's writes its
+/// commands read are all done by then, and only a wait can bring writes the commands after it
+/// read. A take a command was ~13,000 ops a heavy flip (~20 ms of the executor's thread).
+fn merged_takes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
 }
 
 /// The takes' clock: the walk stamps each `Op::Take` with its value as it lists the command (the
@@ -3252,6 +3263,10 @@ pub struct Front {
     sub_index: u64,
     /// `exec_takes`: the window's page ranges the command being walked reads or writes.
     take_pages: Vec<(u64, u64)>,
+    /// `merged_takes`: the take ranges of the stretch of the submission since its start or its last
+    /// wait, and where in `ops` the stretch began.
+    stretch_takes: Vec<(u64, u64)>,
+    stretch_start: usize,
     sub_snap: Option<usize>,
     /// The own ranges handed to this submission's snapshots (`own_to_snaps`), by the count of the
     /// executor's writes the walk had met (`own_now_ver`) and the wait snapshot in force.
@@ -3280,7 +3295,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -3893,8 +3908,21 @@ impl Front {
         self.stats.ns_own_cpu += t0.elapsed().as_nanos() as u64;
     }
 
+    /// `merged_takes`: the stretch's take ranges as one take at the stretch's start, stamped now (the
+    /// stretch's commands are all walked: the title's writes for them are done).
+    fn flush_takes(&mut self) {
+        if !self.stretch_takes.is_empty() {
+            let t = std::mem::take(&mut self.stretch_takes);
+            let at = self.stretch_start.min(self.ops.len());
+            self.ops.insert(at, Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
+        }
+        self.stretch_start = self.ops.len();
+    }
+
     /// The submission ends: its ops go to the executor.
     pub fn end(&mut self) {
+        self.flush_takes();
+        self.stretch_start = 0;
         if self.dead || self.ops.is_empty() {
             self.ops.clear();
             return;
@@ -4274,10 +4302,14 @@ impl Front {
     /// of consecutive pages together).
     fn upload(&mut self, mut ups: Vec<u64>) {
         if !self.take_pages.is_empty() {
-            // (The next command's list with room for its ranges: grown a push at a time it was ~3% of
-            // the walk, run -003633.)
-            let t = std::mem::replace(&mut self.take_pages, Vec::with_capacity(8));
-            self.ops.push(Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
+            if merged_takes() {
+                self.stretch_takes.append(&mut self.take_pages);
+            } else {
+                // (The next command's list with room for its ranges: grown a push at a time it was
+                // ~3% of the walk, run -003633.)
+                let t = std::mem::replace(&mut self.take_pages, Vec::with_capacity(8));
+                self.ops.push(Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
+            }
         }
         if ups.is_empty() {
             return;
@@ -5365,7 +5397,15 @@ impl Front {
                 let wide = opc == op::WAIT_REG_MEM64;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
                 let addr = a64(w(1), w(2));
+                // (The stretch before the wait taken at its start; the commands after the wait get
+                // their own, after it: what the CPU writes before releasing the wait.)
+                if merged_takes() {
+                    self.flush_takes();
+                }
                 self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
+                if merged_takes() {
+                    self.stretch_start = self.ops.len();
+                }
                 self.stats.waits += 1;
                 // (Every frame drawn too, the executor applying each at its wait: taken as the walk
                 // found them, the blocks the intro's CPU fills after submitting their readers made
@@ -7306,7 +7346,21 @@ impl Run {
     /// the command: those imported guest memory covers by the GPU, in its order (a gather first
     /// where GPU work wrote them since the last one), the rest from here (a drain first where GPU
     /// work wrote them since the last drain).
-    fn take_op(&mut self, ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+    fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+        // (A merged take's ranges, many of them the same constants' pages, sorted and joined.)
+        if ranges.len() > 4 {
+            ranges.sort_unstable();
+            let mut j = 0;
+            for i in 1..ranges.len() {
+                if ranges[i].0 <= ranges[j].1 {
+                    ranges[j].1 = ranges[j].1.max(ranges[i].1);
+                } else {
+                    j += 1;
+                    ranges[j] = ranges[i];
+                }
+            }
+            ranges.truncate(j + 1);
+        }
         let base = MARKS_BASE >> 12;
         // (A window's last look counts when it came after the walk listed this command and after
         // the last passed wait, `LOOK_CLOCK`.)

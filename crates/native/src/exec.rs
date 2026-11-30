@@ -365,6 +365,12 @@ pub struct Exec {
     pub light_uploads: bool,
     timeline: vk::Semaphore,
     value: u64,
+    /// The mirror's sparse binds' own timeline and its last value (`flush`): a bind is not ordered
+    /// against the command buffers submitted before it, and signalled on `timeline` it could pass a
+    /// value ahead of one of them still running, so that what is freed by the timeline (retired
+    /// images, the rings' space, dropped imports) was freed under running work.
+    bind_timeline: vk::Semaphore,
+    bind_value: u64,
     in_flight: VecDeque<InFlight>,
     /// Images retired since the last submission, and those submitted with the timeline value
     /// after which the GPU is done with them (`retire_image`).
@@ -480,11 +486,13 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
+        let mut ty2 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let bind_timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty2), None) }, "the binds' timeline")?;
         // (The GPU's own time a command buffer: the title's frame waits for the GPU's results of the
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1087,16 +1095,21 @@ impl Exec {
             unsafe { self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * s + 1) };
         }
         vkr(unsafe { self.gpu.device.end_command_buffer(cb) }, "end")?;
-        // (The claimed pages' bind signals the timeline; the work waits for it on the GPU,
-        // the thread does not: a waited bind drained the GPU, ~16 ms each in gameplay.)
+        // (The claimed pages' bind signals its own timeline (`bind_timeline`); the work waits for
+        // it on the GPU, the thread does not: a waited bind drained the GPU, ~16 ms each in
+        // gameplay. On the executor's timeline the bind, unordered against the command buffers
+        // before it, could pass a value ahead of one still running: the device lost three times in
+        // ~20 gate runs once the command buffers were handed over every 2 ms, each time by a GPU
+        // write past the mirror at the game's memory remaps, runs -030038, -034925, -041906.)
         let tb = Instant::now();
-        let bound = self.mirror.bind_signal(&self.gpu, self.timeline, self.value + 1)?;
+        let bound = self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?;
         if bound {
-            self.value += 1;
+            self.bind_value += 1;
             self.stats.binds += 1;
             self.stats.bind_ns += tb.elapsed().as_nanos() as u64;
         }
-        let wait_vals = [self.value];
+        let wait_vals = [self.bind_value];
+        let wait_sems = [self.bind_timeline];
         self.value += 1;
         let vals = [self.value];
         let sems = [self.timeline];
@@ -1108,7 +1121,7 @@ impl Exec {
         let cbs = [cb];
         let mut si0 = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems);
         if bound {
-            si0 = si0.wait_semaphores(&sems).wait_dst_stage_mask(&stages);
+            si0 = si0.wait_semaphores(&wait_sems).wait_dst_stage_mask(&stages);
         }
         let si = [si0.push_next(&mut ts)];
         vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
@@ -1553,6 +1566,7 @@ impl Drop for Exec {
             let d = &self.gpu.device;
             let _ = d.device_wait_idle();
             d.destroy_semaphore(self.timeline, None);
+            d.destroy_semaphore(self.bind_timeline, None);
             d.destroy_command_pool(self.pool, None);
             if let Some((pool, _)) = self.tq.take() {
                 d.destroy_query_pool(pool, None);

@@ -3514,7 +3514,20 @@ pub fn native_census() -> Option<String> {
     let sys: u64 = im.map.values().filter(|i| i.mem.in_system()).map(|i| i.bytes).sum();
     let held = super::slab::held_bytes().map_or("?".to_string(), |b| (b >> 20).to_string());
     let mirror = super::resident::mirror_bytes().map_or("?".to_string(), |b| (b >> 20).to_string());
-    Some(format!("main's images {} ({} MiB GPU-written and {} MiB textures in video memory, {} MiB in system memory), its slabs holding {held} MiB ({} MiB idle), {} dead images not yet freed, its mirror {mirror} MiB", im.map.len(), gw >> 20, tex >> 20, sys >> 20, super::slab::idle_bytes() >> 20, super::exec::grave_len()))
+    // (Pinned: a native image stands on it; the rest, by the frames since main last used it.)
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut pinned, mut young, mut old) = (0u64, 0u64, 0u64);
+    for i in im.map.values() {
+        if native_pinned(&i.mem) {
+            pinned += i.bytes;
+        } else if frame.saturating_sub(i.used.get()) >= EVICT_AGE {
+            old += i.bytes;
+        } else {
+            young += i.bytes;
+        }
+    }
+    let ev = [EVICTED[0].load(std::sync::atomic::Ordering::Relaxed), EVICTED[1].load(std::sync::atomic::Ordering::Relaxed) >> 20];
+    Some(format!("main's images {} ({} MiB GPU-written and {} MiB textures in video memory, {} MiB in system memory; {} MiB under native images, {} MiB unused {EVICT_AGE} flips or more, {} MiB used lately; {} evicted so far, {} MiB), its slabs holding {held} MiB ({} MiB idle), {} dead images not yet freed, its mirror {mirror} MiB", im.map.len(), gw >> 20, tex >> 20, sys >> 20, pinned >> 20, old >> 20, young >> 20, ev[0], ev[1], super::slab::idle_bytes() >> 20, super::exec::grave_len()))
 }
 
 #[track_caller]

@@ -36,7 +36,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 248] = [
+    static ALL: [Tunable; 254] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -285,6 +285,12 @@ pub mod tune {
     Tunable { name: "ingest_rec", env: "DS_INGEST_REC", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ingest_ser", env: "DS_INGEST_SER", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "ingest_cpus", env: "DS_INGEST_CPUS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "tex_preup", env: "DS_TEX_PREUP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "tex_async_up", env: "DS_TEX_ASYNC_UP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "tex_up_threads", env: "DS_TEX_UP_THREADS", default: 3, value: AtomicU64::new(UNSET) },
+    Tunable { name: "gpu_detile_late", env: "DS_GPU_DETILE_LATE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pass_seam", env: "DS_PASS_SEAM", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pcopy_hoist", env: "DS_PCOPY_HOIST", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2042,6 +2048,49 @@ pub mod tune {
     #[inline]
     pub fn ingest_cpus() -> u64 {
         get(247)
+    }
+
+    /// Re-upload a streamed chunk's texture parts on a background thread at the chunk hook
+    /// (design-uploads.md U1). 0 off; 1 at the chunk hook; 2 also the hot scrubber's finds; 3 as 1
+    /// plus a check at the next bind.
+    #[inline]
+    pub fn tex_preup() -> u64 {
+        get(248)
+    }
+
+    /// Texture upload jobs on upload threads, waited for before submit (design-uploads.md U2).
+    /// 0 off; 1 on; 2 on plus the check.
+    #[inline]
+    pub fn tex_async_up() -> u64 {
+        get(249)
+    }
+
+    /// Upload threads for `tex_async_up` (design-uploads.md U2).
+    #[inline]
+    pub fn tex_up_threads() -> u64 {
+        get(250)
+    }
+
+    /// GPU-detiled uploads deferred past the image-cache lock, their import windows built outside
+    /// it (design-uploads.md U3). 0 off; 1 on; 2 on plus the detile check.
+    #[inline]
+    pub fn gpu_detile_late() -> u64 {
+        get(251)
+    }
+
+    /// The full pass-end barrier at a pure chunk close made a light seam (design-gpulane-p0.md,
+    /// first cuts item 2). 0 off; 1 census; 2 light at pure-part closes; 3 also owed render target
+    /// switch barriers; 4 check.
+    #[inline]
+    pub fn pass_seam() -> u64 {
+        get(252)
+    }
+
+    /// Pattern copies hoisted to the batch start in place of the title's dispatch
+    /// (design-gpulane-p0.md, first cuts item 3). 0 off; 1 census; 2 on; 3 check.
+    #[inline]
+    pub fn pcopy_hoist() -> u64 {
+        get(253)
     }
 
     /// `forward_compute` is not 0.

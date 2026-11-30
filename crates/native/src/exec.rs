@@ -27,8 +27,10 @@ use ash::vk;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// The record ring's bytes.
-pub const RING_BYTES: u64 = 64 << 20;
+/// The record ring's bytes (64 MiB until 2026-11-30: a heavy flip writes ~21,500 records, and with
+/// the GPU up to two flips behind the executor waited for the ring's room, `wait_ring` ~1.6% of its
+/// thread, run -045316).
+pub const RING_BYTES: u64 = 128 << 20;
 /// What `pipe` is doing (diagnosis, the runtime's watchdog): 0 nothing, 1 translating, 2 the
 /// driver making the pipeline (left at 2 after it).
 pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

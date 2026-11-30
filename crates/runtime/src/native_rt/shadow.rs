@@ -848,7 +848,11 @@ const WALK_QUEUE: usize = 64;
 /// ~30-40 ms for the walk of large graphics submissions it had just handed over, none of which
 /// wrote what it read (run -022547). `0`: off, every such read waits for the walk (as before
 /// 2026-11-30). `check`: on, and every range the walk notes looked up in the pre-walk's
-/// (`prewalk_verify`), the misses counted and the first ones logged.
+/// (`prewalk_verify`), the misses counted and the first ones logged. Off by default since
+/// 2026-11-30 ~06:10 (`=1` on): with the executor the frame's pace it gains nothing (heavy views
+/// 15.4-15.5 flips a second either way, runs -045811 and -044915), and with the title no longer
+/// held by the walk its memory remaps met the GPU's write-backs still in flight: the device was
+/// lost in 6 of ~25 gate runs since, none in ~25 before (NATIVE-FINDINGS.md, open).
 fn prewalk_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -856,9 +860,9 @@ fn prewalk_mode() -> u8 {
             return 0;
         }
         match std::env::var("DS_NATIVE_PREWALK").ok().as_deref() {
-            Some("0") => 0,
+            Some("1") => 1,
             Some("check") => 2,
-            _ => 1,
+            _ => 0,
         }
     })
 }

@@ -748,6 +748,38 @@ const FIXES: &[Fix] = &[
         why: "stamps when the job that ends a starved graphics wait was first seen ready",
         only_with: Some("DS_PROFILE_GUEST=3"),
     },
+    // The second condition test (eboot+0x83a600, rsi the job; called from the submit
+    // 0x83a2db, the release 0x83b18f and the scan callback 0x83d6ef): jobs that pass leave
+    // through 0x83bfce and never reach the hooks above.
+    Fix {
+        name: "starve classifier: second test entry",
+        offset: 0x83a600,
+        from: (7, 0x3694ec4bea73c8c6),
+        change: Change::Hook { at: 0, handler: crate::jobidle::test_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps a job the second condition test sees first",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The scan callback after that test returned true: `mov rax,[rbx]; test [rax+128h],r12d`.
+    Fix {
+        name: "starve classifier: scan path true",
+        offset: 0x83d6f8,
+        from: (10, 0x86439bbc80d91c49),
+        change: Change::Hook { at: 0, handler: crate::jobidle::scan_true_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when a job passed the second test in the scan",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The release path after that test (`mov rax,[rbx+0AA0h]`; job at [rbp-38h]).
+    Fix {
+        name: "starve classifier: release path true",
+        offset: 0x83b1c0,
+        from: (7, 0xbb13d2f965b45737),
+        change: Change::Hook { at: 0, handler: crate::jobidle::release_true_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when a job passed the second test in the release",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
 ];
 
 /// Whether the fix of this name was applied.

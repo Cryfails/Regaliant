@@ -2645,6 +2645,8 @@ struct Disp {
     /// The snapshot governing it and its record's load sources (`Snap`).
     snap: Option<usize>,
     loads: Vec<(u32, u64, u32)>,
+    /// Its T#s' addresses as the walk read them (`Writer::sources`; `Run::mirror_split`).
+    images: Vec<u64>,
     /// A traced program's written ranges (`DS_NATIVE_EXEC_TRACE`), for the
     /// executor's order report.
     note: Option<Vec<(u64, u64)>>,
@@ -2667,6 +2669,9 @@ struct DrawOp {
     snap: Option<usize>,
     vs_loads: Vec<(u32, u64, u32)>,
     ps_loads: Vec<(u32, u64, u32)>,
+    /// The stages' T#s' addresses as the walk read them (`Run::mirror_split`).
+    vs_images: Vec<u64>,
+    ps_images: Vec<u64>,
     /// (`DS_NATIVE_EXEC_TRACE_DEPTH`: the draw's number and its input ranges,
     /// read from the mirror right before it runs, to the run folder.)
     xdump: Option<(u64, Vec<(String, u64, u64)>)>,
@@ -4596,7 +4601,7 @@ impl Front {
         let t_o = Tick::now();
         let own_loads = self.own_loads(&srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.iter().map(|&(_, a, _)| a).collect(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -5118,6 +5123,8 @@ impl Front {
             _ => Vec::new(),
         };
         let args_note = if args_note.is_empty() { args_note } else { args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}")) };
+        let vs_images: Vec<u64> = stages[vs.unwrap()].sources().images.iter().map(|&(_, a, _)| a).collect();
+        let ps_images: Vec<u64> = ps.map_or(Vec::new(), |i| stages[i].sources().images.iter().map(|&(_, a, _)| a).collect());
         // (The stages' records and user data moved into the op, not copied: ~3% of the walk in
         // heavy views, run -005705. Their sources are read by then.)
         let mut take = |i: usize| (stages[i].prog, stages[i].w, std::mem::take(&mut stages[i].rec), (std::mem::take(&mut stages[i].user), stages[i].code));
@@ -5126,7 +5133,7 @@ impl Front {
             Some((p, w, rec, src)) => (Some((p, w, rec)), Some(src)),
             None => (None, None),
         };
-        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
+        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, vs_images, ps_images, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -6816,7 +6823,7 @@ impl Run {
                     self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &loads);
                 } else if exec_takes() && !d.loads.is_empty() {
                     let loads = std::mem::take(&mut d.loads);
-                    let (gpu, cpu) = self.mirror_split(d.w, &d.src, loads);
+                    let (gpu, cpu) = self.mirror_split(&d.images, loads);
                     self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu);
                     if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
                         self.stats.loads_watch_flip = self.flips;
@@ -6836,12 +6843,12 @@ impl Run {
                     }
                 } else if exec_takes() {
                     let vl = std::mem::take(&mut d.vs_loads);
-                    let (gpu, cpu) = self.mirror_split(d.vs.1, &d.vs_src, vl);
+                    let (gpu, cpu) = self.mirror_split(&d.vs_images, vl);
                     self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu);
                     d.vs_own_loads.extend(gpu);
-                    if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.as_ref()) {
+                    if let Some(ps) = d.ps.as_mut() {
                         let pl = std::mem::take(&mut d.ps_loads);
-                        let (gpu, cpu) = self.mirror_split(ps.1, src, pl);
+                        let (gpu, cpu) = self.mirror_split(&d.ps_images, pl);
                         self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu);
                         d.ps_own_loads.extend(gpu);
                     }
@@ -7399,26 +7406,48 @@ impl Run {
         }
         let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
         let mut cpu: Vec<u64> = Vec::new();
+        let mut gpu_pages = 0u64;
         {
+            // (Runs of consecutive pages, one import lookup and one DMA check a run where an import
+            // covers it whole: page by page these lookups were a large part of the takes' own
+            // ~9% of the executor's thread in heavy views, run -011019.)
             let im = self.imports.as_ref();
-            for &p in &pages {
-                let a = p << 12;
-                match im.and_then(|im| im.covering(a, PAGE)).filter(|_| !self.dma_dirty.overlaps(p, p + 1)) {
-                    Some((buf, off)) => copies.push((buf, off, a, PAGE)),
-                    None => {
-                        super::imports::ask(a);
-                        cpu.push(p);
+            let mut k = 0;
+            while k < pages.len() {
+                let mut e = k + 1;
+                while e < pages.len() && pages[e] == pages[e - 1] + 1 {
+                    e += 1;
+                }
+                let (p0, p1) = (pages[k], pages[e - 1] + 1);
+                let whole = im.and_then(|im| im.covering(p0 << 12, (p1 - p0) * PAGE)).filter(|_| !self.dma_dirty.overlaps(p0, p1));
+                if let Some((buf, off)) = whole {
+                    copies.push((buf, off, p0 << 12, (p1 - p0) * PAGE));
+                    gpu_pages += p1 - p0;
+                } else {
+                    for &p in &pages[k..e] {
+                        let a = p << 12;
+                        match im.and_then(|im| im.covering(a, PAGE)).filter(|_| !self.dma_dirty.overlaps(p, p + 1)) {
+                            Some((buf, off)) => {
+                                copies.push((buf, off, a, PAGE));
+                                gpu_pages += 1;
+                            }
+                            None => {
+                                super::imports::ask(a);
+                                cpu.push(p);
+                            }
+                        }
                     }
                 }
+                k = e;
             }
         }
         if !copies.is_empty() {
-            if copies.iter().any(|&(_, _, a, _)| self.dirty_gather.overlaps(a >> 12, (a >> 12) + 1)) {
+            if copies.iter().any(|&(_, _, a, n)| self.dirty_gather.overlaps(a >> 12, (a + n) >> 12)) {
                 let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
                 let _ = self.guest_point(empty, None, true);
                 self.stats.import_gathers += 1;
             }
-            self.stats.take_gpu_pages += copies.len() as u64;
+            self.stats.take_gpu_pages += gpu_pages;
             self.ex.copy_imports(&copies)?;
         }
         if !cpu.is_empty() {
@@ -7513,7 +7542,7 @@ impl Run {
     /// `exec_takes`: a record's load words split into those copied from the mirror on the GPU (in
     /// the map window, in pages GPU work wrote since the last drain, not a T#'s) and those read
     /// from guest memory now (`mirror_loads`).
-    fn mirror_split(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
+    fn mirror_split(&mut self, tsharps: &[u64], loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
         // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
         // a heavy gameplay flip went to copying nearly every record's words from the mirror, run
@@ -7538,7 +7567,8 @@ impl Run {
         if !mirror_loads() || !loads.iter().any(|&(_, a, n)| n > 0 && dirty(self, a & !3, n)) {
             return (Vec::new(), loads);
         }
-        let tsharps: Vec<u64> = w.image_sources(&src.0, src.1, &mut super::shadow::Guest).into_iter().map(|(_, a, _)| a).collect();
+        // (The T#s' addresses as the walk read them, `Disp::images`: read again here they were ~3% of
+        // the executor's thread in heavy views, run -011019.)
         let (mut gpu, mut cpu) = (Vec::new(), Vec::new());
         for (at, a, n) in loads {
             let a = a & !3;

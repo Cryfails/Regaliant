@@ -417,6 +417,9 @@ pub struct Cp {
     /// The key of the last scout lookup (one per run) and what it found.
     scout_looked: (u64, usize, u64),
     scout_look: Option<ScoutLook>,
+    /// The label of the wait that ended the scout's plan, as the last take check read it (packet,
+    /// value): modes 1 and 3 tell a label released after the check from a differing plan.
+    scout_end_seen: Option<(u64, u64)>,
     /// Recording past a parallel run (`tune past_runs`).
     past: Option<Box<Past>>,
     /// Recording past a label wait (`Cp::past_wait_ok`), and whether such a
@@ -2983,6 +2986,7 @@ impl Cp {
             scout_keep: None,
             scout_looked: (0, 0, 0),
             scout_look: None,
+            scout_end_seen: None,
             past: None,
             past_wait: None,
             settling: false,
@@ -4534,7 +4538,9 @@ impl Cp {
         };
         if let Some(p) = &cen {
             super::scout::cp_ns(super::scout::NS_REPLACEABLE, t_own.map_or(Duration::ZERO, |t| t.elapsed()));
-            self.scout_cmp_scan(p, &scan);
+            if self.scout_cmp_scan(p, &scan) {
+                cen = None;
+            }
         }
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
@@ -4570,17 +4576,23 @@ impl Cp {
 
     /// The plan made ahead for the run at `from` (`plan_ahead`) if it is this run's: in the
     /// same command buffer and submission, not held, from the same state.
-    fn take_pre_plan(&mut self, from: u64, end: u64, held_run: bool) -> Option<Box<PrePlan>> {
+    fn take_pre_plan(&mut self, f: &Fetched, from: u64, end: u64, held_run: bool) -> Option<Box<PrePlan>> {
         let p = self.pre_plan.take()?;
         if p.from == from && p.end == end && p.buf == self.cur_buf && p.sub == self.sub_index && !held_run {
             let cur = self.chunk_state();
             if chunk_states_equal(&p.start, &cur, &[]) {
-                PLAN_AHEAD[1].fetch_add(1, Ordering::Relaxed);
-                return Some(p);
-            }
-            // (The scout's plan from another state: counted by it, and whether only SGPRs an
-            // indirect draw set differ.)
-            if let Some(chk) = &p.scout {
+                // (The scout's plan: its end wait again, at its use. Released since the take at
+                // `plan_ahead`, the command processor's own scan would make a longer run.)
+                match &p.scout {
+                    Some(chk) if !self.scout_end_wait_fails(f, chk) => super::scout::note_rej(super::scout::R_ENDWAIT_USE, chk.spec),
+                    _ => {
+                        PLAN_AHEAD[1].fetch_add(1, Ordering::Relaxed);
+                        return Some(p);
+                    }
+                }
+            } else if let Some(chk) = &p.scout {
+                // (The scout's plan from another state: counted by it, and whether only SGPRs an
+                // indirect draw set differ.)
                 super::scout::note_state_reject(chk.spec, chunk_states_equal(&p.start, &cur, &chk.unknown));
             }
         }
@@ -4657,7 +4669,7 @@ impl Cp {
         // A plan made ahead at the stop "next run" (`plan_ahead`), taken when it is this run's.
         // (`tune ingest_scout`: the scout's plan of it: mode 2 takes it, modes 1 and 3 compare, `cen`.)
         let mut cen: Option<Box<ScoutPlan>> = None;
-        let (scan, mut ahead) = match self.take_pre_plan(from, end, held_run) {
+        let (scan, mut ahead) = match self.take_pre_plan(f, from, end, held_run) {
             Some(p) => {
                 let p = *p;
                 self.scout_cur = p.scout;
@@ -9478,6 +9490,17 @@ impl Cp {
         }
         let hash = f.slice(from, ((rend - from) / 4) as usize).map(hash_dwords).unwrap_or(0);
         let end_wait = (brk < end && (scan.why == op::WAIT_REG_MEM as usize || scan.why == op::WAIT_REG_MEM64 as usize)).then_some((brk, scan.why == op::WAIT_REG_MEM64 as usize));
+        // (A wait whose label a timestamp of this run writes: the command processor's own scan
+        // writes the timestamp before it reads the label, the scout's and the take check do not,
+        // so they can disagree on it. Not filed.)
+        if !self.scout_ts.is_empty() {
+            let end_label = end_wait.map(|(at, _)| addr64(f.rd(at + 8), f.rd(at + 12)));
+            let near = |a: u64| self.scout_ts.iter().any(|&t| t < a + 8 && a < t + 8);
+            if end_label.is_some_and(&near) || scan.passed.iter().chain(self.scout_trim.iter()).any(|w| near(w.1)) {
+                super::scout::count(super::scout::C_TS_LABEL);
+                return None;
+            }
+        }
         let (chunks, start, reads) = if n < par_min || nchunks < 2 {
             (None, None, Vec::new())
         } else {
@@ -9546,6 +9569,7 @@ impl Cp {
             self.ts_log.clear();
         }
         self.scout_look = None;
+        self.scout_end_seen = None;
         if !self.main_gfx || self.compute || self.scout {
             return None;
         }
@@ -9609,17 +9633,6 @@ impl Cp {
                 return None;
             }
         }
-        if let Some((at, wide)) = plan.check.end_wait {
-            let p = |i: u64| f.rd(at + 4 * (1 + i));
-            let a = addr64(p(1), p(2));
-            if valid(a, 8) {
-                self.before_fetch(a, 8);
-            }
-            if self.run_pass_here(if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM }, &p).is_some() {
-                sc::note_rej(sc::R_ENDWAIT, spec);
-                return None;
-            }
-        }
         // The run's bytes are as the scout read them (titles patch submitted buffers).
         let th = Instant::now();
         let (a0, a1) = plan.check.range;
@@ -9627,6 +9640,12 @@ impl Cp {
         sc::cp_ns(sc::NS_HASH, th.elapsed());
         if !same {
             sc::note_rej(sc::R_BYTES, spec);
+            return None;
+        }
+        // The end wait last: its label is the input most likely to change while the checks run
+        // (the label is released around the take), so it is read as late as possible.
+        if !self.scout_end_wait_fails(f, &plan.check) {
+            sc::note_rej(sc::R_ENDWAIT, spec);
             return None;
         }
         let margin_us = Instant::now().saturating_duration_since(plan.check.filed).as_micros().min(u32::MAX as u128 - 2) as u32;
@@ -9649,6 +9668,25 @@ impl Cp {
         Some(plan)
     }
 
+    /// Whether the label wait that ended the scout's plan still fails now (true when the plan
+    /// ended otherwise), prepared as the scan's own pass prepares it. The value read is kept
+    /// (`scout_end_seen`) for modes 1 and 3. Called at the take and again at the use of a plan
+    /// kept for later (`take_pre_plan`, `scout_scan`): a label released in between ends the
+    /// command processor's own scan later than the plan, so the plan is refused.
+    fn scout_end_wait_fails(&mut self, f: &Fetched, chk: &ScoutCheck) -> bool {
+        let Some((at, wide)) = chk.end_wait else { return true };
+        let p = |i: u64| f.rd(at + 4 * (1 + i));
+        let a = addr64(p(1), p(2));
+        if valid(a, 8) {
+            self.before_fetch(a, 8);
+        }
+        if self.run_pass_here(if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM }, &p).is_some() {
+            return false;
+        }
+        self.scout_end_seen = valid(a, 8).then(|| (at, if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }));
+        true
+    }
+
     /// The scan for `par_plan`'s plan-it-now arm with the scout switch on: mode 2 takes the
     /// scan-only plan `plan_ahead` took, or the scout's plan (its chunks too, when it split);
     /// else the command processor scans itself, and in modes 1 and 3 compares with the scout's
@@ -9659,8 +9697,15 @@ impl Cp {
             if let Some(k) = self.scout_keep.take() {
                 // (Held runs are not eligible, as in `scout_find`.)
                 if !held_run && self.past_wait.is_none() && k.from == from && k.end == end && k.buf == self.cur_buf && k.sub == self.sub_index {
-                    self.scout_cur = Some(k.check);
-                    return (k.scan, None);
+                    // (Its end wait again, at its use: released since the take, the run is
+                    // longer, so the command processor scans itself.)
+                    if self.scout_end_wait_fails(f, &k.check) {
+                        self.scout_cur = Some(k.check);
+                        return (k.scan, None);
+                    }
+                    super::scout::note_rej(super::scout::R_ENDWAIT_USE, k.check.spec);
+                    // (The same key was looked up at `plan_ahead`: no second lookup.)
+                    return (self.plan_scan(f, from, end), None);
                 }
             }
         }
@@ -9674,9 +9719,12 @@ impl Cp {
             found => {
                 let t = Instant::now();
                 let scan = self.plan_scan(f, from, end);
+                let mut found = found;
                 if let Some(p) = &found {
                     super::scout::cp_ns(super::scout::NS_REPLACEABLE, t.elapsed());
-                    self.scout_cmp_scan(p, &scan);
+                    if self.scout_cmp_scan(p, &scan) {
+                        found = None;
+                    }
                 }
                 *cen = found;
                 (scan, None)
@@ -9701,8 +9749,34 @@ impl Cp {
 
     /// Modes 1 and 3: the command processor's own scan against the scout's (mode 1: the run's
     /// end, command count, why and signature; mode 3: every field, and the timestamps written).
-    fn scout_cmp_scan(&mut self, p: &ScoutPlan, scan: &PlanScan) {
+    /// Returns true when the plan is not compared: the label of the wait that ended it was
+    /// released after the take check read it (the command processor's own scan, made after the
+    /// check, passed that wait; the label's value now differs from the one the check read). Its
+    /// chunks are then not compared either.
+    fn scout_cmp_scan(&mut self, p: &ScoutPlan, scan: &PlanScan) -> bool {
         use super::scout as sc;
+        // (The check read the label as failing; the own scan passed the same packet; the label
+        // holds another value now. Nothing in the own scan before that wait writes the label:
+        // the scout files no plan whose waits read a label a timestamp of its run writes.)
+        if let (Some((at, wide)), Some((seen_at, seen))) = (p.check.end_wait, self.scout_end_seen) {
+            if seen_at == at && scan.passed.iter().any(|w| w.0 == at) {
+                let a = scan.passed.iter().find(|w| w.0 == at).map_or(0, |w| w.1);
+                let now = if !valid(a, 8) {
+                    seen
+                } else if wide {
+                    unsafe { rd64(a) }
+                } else {
+                    (unsafe { rd32(a) }) as u64
+                };
+                if now != seen {
+                    sc::count(sc::C_LATE_REL);
+                    if sc::late_log_ok() {
+                        crate::info!("gpu: scout check: sub {} buf {} from {:#x}: the end wait at {:#x} was released after the take check (label {:#x}: {:#x} -> {:#x}), not compared", p.key.0, p.key.1, p.key.2, at, a, seen, now);
+                    }
+                    return true;
+                }
+            }
+        }
         sc::count(sc::C_CMP_SCAN);
         if super::tune::ingest_scout() == 3 {
             let d = scan_diff(&p.scan, scan).or_else(|| (p.check.ts != self.ts_log).then_some("timestamps"));
@@ -9711,13 +9785,14 @@ impl Cp {
                 Some(field) => {
                     sc::count(sc::C_DIFF_SCAN);
                     if sc::log_ok() {
-                        crate::warn!("gpu: scout check: sub {} buf {} from {:#x}: the scans differ in {field} (speculative {}, scout {} commands to {:#x}, CP {} to {:#x})", p.key.0, p.key.1, p.key.2, p.check.spec, p.scan.ends.len(), p.scan.run_end, scan.ends.len(), scan.run_end);
+                        crate::warn!("gpu: scout check: sub {} buf {} from {:#x}: the scans differ in {field} (speculative {}, scout {} commands to {:#x} why {:#x} end wait {}, CP {} to {:#x} why {:#x}, CP passed {})", p.key.0, p.key.1, p.key.2, p.check.spec, p.scan.ends.len(), p.scan.run_end, p.scan.why, p.check.end_wait.map_or("none".to_string(), |w| format!("{:#x}", w.0)), scan.ends.len(), scan.run_end, scan.why, scan.passed.len());
                     }
                 }
             }
         } else if scan.run_end == p.scan.run_end && scan.ends.len() == p.scan.ends.len() && scan.why == p.scan.why && scan.sig == p.scan.sig {
             sc::count(sc::C_EQ_SCAN);
         }
+        false
     }
 
     /// Modes 1 and 3: the command processor's own chunks against the scout's (mode 1: the main

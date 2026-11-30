@@ -282,7 +282,7 @@ impl<'a> Writer<'a> {
     /// copy these to run the command on copies of its inputs).
     pub fn buffer_ranges(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(usize, u64, u64)> {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
-        let mut v = Vec::new();
+        let mut v = Vec::with_capacity(self.plan.resources.len());
         for (i, r) in self.plan.resources.iter().enumerate() {
             match r.kind {
                 ResKind::Buffer => {
@@ -312,7 +312,7 @@ impl<'a> Writer<'a> {
     /// as `write` reads them.
     pub fn load_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u32)> {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
-        let mut v = Vec::new();
+        let mut v = Vec::with_capacity(self.plan.loads.len());
         for (i, l) in self.plan.loads.iter().enumerate() {
             if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
                 continue;
@@ -332,7 +332,7 @@ impl<'a> Writer<'a> {
     /// writes some after submitting it.
     pub fn image_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u8)> {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
-        let mut v = Vec::new();
+        let mut v = Vec::with_capacity(self.layout.handles.len());
         for h in &self.layout.handles {
             let kind = match h.kind {
                 HandleKind::Sampled { .. } => 0u8,

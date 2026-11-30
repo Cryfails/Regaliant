@@ -1606,6 +1606,14 @@ static WB_APPLIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// console's GPU has run those culls by then; the executor runs behind, and the title walked
 /// masks seconds older than the draws' walk found, 202 of 16,946 bits changed, run -132628.)
 pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+    // (The submissions the title made before this read walked first: with the walk on a thread of
+    // its own the writers of these ranges may not be noted yet, `shadow::walked_up`.)
+    if !super::shadow::walked_up(limit) {
+        static LATE: AtomicU64 = AtomicU64::new(0);
+        if LATE.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::warn!("native exec: alone mode: a read of the title's GPU results waited {} ms for the walk of its submissions and went on", limit.as_millis());
+        }
+    }
     // (`DS_NATIVE_ALONE_WAIT_LOG=<n>`, diagnosis: the first n waits and every 50th after, each
     // with its range, the submissions it needs, how far the walk and the guest thread were then,
     // and its time.)
@@ -1886,7 +1894,7 @@ struct TimeRep {
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
     /// runs, so far.
-    counts: [u64; 11],
+    counts: [u64; 12],
 }
 
 /// The flips among `ops`.
@@ -4247,7 +4255,9 @@ impl Front {
     /// of consecutive pages together).
     fn upload(&mut self, mut ups: Vec<u64>) {
         if !self.take_pages.is_empty() {
-            let t = std::mem::take(&mut self.take_pages);
+            // (The next command's list with room for its ranges: grown a push at a time it was ~3% of
+            // the walk, run -003633.)
+            let t = std::mem::replace(&mut self.take_pages, Vec::with_capacity(8));
             self.ops.push(Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
         }
         if ups.is_empty() {
@@ -5534,7 +5544,7 @@ impl Front {
                 let d = |i: usize| now[i].saturating_sub(p[i]) as f64 / 1e6;
                 let ago = s.fliplog_at.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                 crate::info!(
-                    "native flip-log: title flip {} walked: since the last flip ({ago:.1} ms ago) the walk's hook {:.1} ms over {} submissions (waiting for its lock {:.1}); the front's commands {:.1} (ranges {:.1}, rule {:.1}, copies {:.1}, snapshots {:.1}, own loads {:.1}, fills {:.1}, draws' rule {:.1}, draws' copies {:.1}), sends {:.1}",
+                    "native flip-log: title flip {} walked: since the last flip ({ago:.1} ms ago) the walk's hook {:.1} ms over {} submissions (waiting for its lock {:.1}); the front's commands {:.1} (ranges {:.1}, rule {:.1}, copies {:.1}, snapshots {:.1}, own loads {:.1}, fills {:.1}, draws' rule {:.1}, draws' copies {:.1}), sends {:.1}; the title blocked handing submissions to the walk {:.1} ms in all so far",
                     self.flips,
                     d(10),
                     now[12].saturating_sub(p[12]),
@@ -5548,7 +5558,8 @@ impl Front {
                     d(6),
                     d(7),
                     d(8),
-                    d(9)
+                    d(9),
+                    super::shadow::SEND_BLOCKED_NS.load(Ordering::Relaxed) as f64 / 1e6
                 );
                 let parts = [WALK_WW_NS.load(Ordering::Relaxed), WALK_WW_N.load(Ordering::Relaxed), WALK_HASH_NS.load(Ordering::Relaxed), WALK_HASH_PAGES.load(Ordering::Relaxed), WALK_OWN_NS.load(Ordering::Relaxed), WALK_HASH_SMALL.load(Ordering::Relaxed), WALK_HASH_MARKED.load(Ordering::Relaxed), WALK_SPANS_NS.load(Ordering::Relaxed), WALK_SCAN_NS.load(Ordering::Relaxed), WALK_SCAN_PAGES.load(Ordering::Relaxed), WALK_JUDGE_NS.load(Ordering::Relaxed)];
                 let pp = self.stats.fliplog_parts;
@@ -5938,6 +5949,9 @@ struct XStats {
     guest_words: u64,
     takes: u64,
     take_looks: u64,
+    /// Passed waits that left the takes' floor (`LOOK_CLOCK`): met at the walk or by the executor's
+    /// own write of their label.
+    waits_quiet: u64,
     /// `DS_NATIVE_ALONE_TAKE_CHECK`: takes checked, pages compared, pages that differed, and of
     /// those: marked by the write watch at the take, marked after it, marked by neither.
     take_checks: u64,
@@ -6952,7 +6966,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -7016,7 +7030,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes; the title's reads of GPU results waited {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes)", fl as u64, per(0), per(1), per(2), per(3), per(4), per(5), per(6) / 1e3, per(7) / 1e6, per(8), per(9), per(10));
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes)", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(7) / 1e6, per(8), per(9), per(10));
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
@@ -7741,9 +7755,20 @@ impl Run {
                 self.ex.copy(src, dst, bytes)
             }
             // (A passed wait: what follows comes after its producer's work.)
-            Op::Wait { addr, .. } => {
+            Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
                 self.ex.order();
-                self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                // (The takes' floor raised only for a wait the CPU may have released after the walk:
+                // one met by its label's value at the walk, or by the executor's own write of it,
+                // brings no CPU writes the commands after it could read beyond those before their
+                // walk, which their stamps cover (`LOOK_CLOCK`). Every wait raised it before: ~9,400
+                // looks a heavy flip, a dozen waits in a row on one queue at times, run -003633.)
+                let ok = |v: u64| compare(func, v & mask, reference & mask);
+                let quiet = alone() && (walk.is_some_and(ok) || (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)));
+                if quiet {
+                    self.stats.waits_quiet += 1;
+                } else {
+                    self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                }
                 if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                     crate::info!("native exec: timeline: queue {q:#x} passed its wait at {addr:#x}");
                 }

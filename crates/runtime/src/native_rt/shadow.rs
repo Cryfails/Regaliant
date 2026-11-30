@@ -38,11 +38,19 @@ fn every() -> u64 {
 
 /// Guest memory read in place (the title's addresses are this process's).
 pub(super) struct Guest;
+/// The readable spans the walk's reads found last (`mem::readable_span`), eight replaced in turn,
+/// and the guest map's generation they hold for: a record's reads fall in a few of them (its
+/// command's data, its tables, its constants). Each read's own lookup was ~13% of the walk in heavy
+/// views (run -231318), and with one span kept still ~15%: the reads go from one to another (run
+/// -003633).
+struct Spans {
+    at: [(u64, u64); 8],
+    next: usize,
+    generation: u64,
+}
+
 thread_local! {
-    /// The last readable span a read found (`mem::readable_span`) and the guest map's generation
-    /// then: most of a record's reads fall in it. Each read's own lookup was ~13% of the walk in
-    /// heavy views (run -231318).
-    static LAST_SPAN: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, u64::MAX)) };
+    static SPANS: std::cell::RefCell<Spans> = const { std::cell::RefCell::new(Spans { at: [(0, 0); 8], next: 0, generation: u64::MAX }) };
 }
 
 impl Memory for Guest {
@@ -51,15 +59,29 @@ impl Memory for Guest {
         if addr == 0 {
             return false;
         }
+        let end = addr.saturating_add(n);
         let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-        let (lo, hi, g) = LAST_SPAN.with(|c| c.get());
-        if !(g == generation && addr >= lo && addr.saturating_add(n) <= hi) {
+        let known = SPANS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.generation != generation {
+                *c = Spans { at: [(0, 0); 8], next: 0, generation };
+            }
+            c.at.iter().any(|&(s, e)| addr >= s && end <= e)
+        });
+        if !known {
             if !crate::gpu::cp::guest_readable(addr, n) {
                 return false;
             }
             if let Some((s, e)) = crate::mem::readable_span(addr) {
-                if addr.saturating_add(n) <= e {
-                    LAST_SPAN.with(|c| c.set((s, e, generation)));
+                if end <= e {
+                    SPANS.with(|c| {
+                        let mut c = c.borrow_mut();
+                        if c.generation == generation {
+                            let k = c.next;
+                            c.at[k] = (s, e);
+                            c.next = (k + 1) % 8;
+                        }
+                    });
                 }
             }
         }
@@ -689,7 +711,76 @@ fn timeline_flip() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_TIMELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// Alone mode: submissions walked on a thread of their own, in order (`DS_NATIVE_WALK_THREAD=0`:
+/// on the title's thread, as before 2026-11-30). The walk was ~85 ms of a ~112 ms heavy frame on
+/// the title's own thread (run -004113); the title only waits for it where it reads GPU results
+/// (`walked_up`), or when it is `WALK_QUEUE` submissions ahead.
+fn walk_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::exec::alone() && std::env::var("DS_NATIVE_WALK_THREAD").ok().as_deref() != Some("0"))
+}
+
+/// Submissions the title may be ahead of the walk's thread (~1.5 heavy frames).
+const WALK_QUEUE: usize = 64;
+
+static WALK_TX: OnceLock<std::sync::mpsc::SyncSender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+/// Submissions handed to the walk's thread, and those it has walked.
+static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The title's time blocked handing submissions over (the walk `WALK_QUEUE` behind), ns.
+pub(crate) static SEND_BLOCKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits until every submission the title made before the call is walked (`walk_thread`), at most
+/// `limit`: false when not in time. A read of the title's GPU results waits for the submissions
+/// that write them, which the walk notes (`exec::alone_wait_writes`).
+pub fn walked_up(limit: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering;
+    if !walk_thread() {
+        return true;
+    }
+    let target = ENQUEUED.load(Ordering::Acquire);
+    let t = Instant::now();
+    while WALKED.load(Ordering::Acquire) < target {
+        if t.elapsed() > limit || crate::gpu::shutting_down() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+    true
+}
+
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
+    if walk_thread() {
+        let tx = WALK_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<(u64, u32)>)>(WALK_QUEUE);
+            std::thread::Builder::new()
+                .name("native-walk".into())
+                .spawn(move || {
+                    while let Ok((q, b)) = rx.recv() {
+                        submit_now(q, &b);
+                        WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                })
+                .expect("the native walk's thread");
+            crate::info!("native shadow: alone mode: submissions walked on a thread of their own (at most {WALK_QUEUE} ahead)");
+            tx
+        });
+        let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let t = Instant::now();
+        let _ = tx.send((queue, buffers.to_vec()));
+        let blocked = t.elapsed();
+        SEND_BLOCKED_NS.fetch_add(blocked.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // (The timeline's flips: the title's side, its hand-over and the walk's backlog then.)
+        if TIMELINE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            let dwords: u64 = buffers.iter().map(|b| b.1 as u64).sum();
+            crate::info!("native shadow: submit timeline: the title hands over queue {queue:#x} ({dwords} dwords), {} submissions not yet walked, blocked {:.2} ms; thread {}", n.saturating_sub(WALKED.load(std::sync::atomic::Ordering::Acquire)), blocked.as_secs_f64() * 1e3, crate::log::thread_name());
+        }
+        return;
+    }
+    submit_now(queue, buffers);
+}
+
+fn submit_now(queue: u32, buffers: &[(u64, u32)]) {
     let t_in = std::time::Instant::now();
     let mut g = STATE.lock();
     SUBMIT_LOCK_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

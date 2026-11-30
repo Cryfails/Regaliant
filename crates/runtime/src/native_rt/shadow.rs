@@ -1074,6 +1074,8 @@ static PRE_SUBS: Mutex<std::collections::BTreeMap<u64, PreSub>> = Mutex::new(std
 /// Submissions pre-walked.
 static PREWALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PRE_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+/// The split pre-walk's ranges thread (`prewalk_split`).
+static PRE_RANGES_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
 /// A made program, as the walk's cache holds it (None: none could be made).
 type Made = Option<(&'static Prog, &'static Writer<'static>)>;
 /// The walk's programs by (address, stage kind, user dwords) for the pre-walk.
@@ -1093,16 +1095,30 @@ struct PreState {
     /// This submission's commands so far, and its last record of each stage kind (`pre_records`).
     cmd_idx: u32,
     last: [Option<std::sync::Arc<PreRec>>; 4],
+    /// What this thread does (`prewalk_split`): the submissions' written ranges (the title's reads
+    /// of GPU results wait for those, `prewalk_clear`), the records written ahead, or both.
+    ranges: bool,
+    records: bool,
 }
 
-fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
+/// `DS_NATIVE_PREWALK_SPLIT=0`: one pre-walk thread finds a submission's written ranges and writes
+/// its records ahead, as before 2026-11-30 ~16:45. Otherwise two: the ranges on one thread
+/// (`native-preranges`), the records on the other. The title's ~6,300 reads of GPU results a heavy
+/// flip each waited until every submission handed over was pre-walked, records included (~31 ms
+/// of the pre-walk's thread a flip, run -152148), though they need only the ranges.
+fn prewalk_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pre_records() != 0 && std::env::var("DS_NATIVE_PREWALK_SPLIT").ok().as_deref() != Some("0"))
+}
+
+fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges: bool, records: bool) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
-    let mut ps = PreState::default();
+    let mut ps = PreState { ranges, records, ..Default::default() };
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
         let mut sub = PreSub { ranges: Vec::new(), unknown: false };
-        if pre_records() != 0 {
+        if ps.records && pre_records() != 0 {
             ps.cmd_idx = 0;
             ps.last = Default::default();
             // (Records of submissions walked already, left by commands the walk did not take.)
@@ -1134,8 +1150,13 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
         }
         let seq = ps.seq;
         ps.seq += 1;
-        if pre_records() != 0 {
+        if ps.records && pre_records() != 0 {
             PRE_POS.store(ps.seq << 24, Ordering::Release);
+        }
+        // (The records' thread of a split pre-walk: its ranges are the other thread's.)
+        if !ps.ranges {
+            PRE_STATS[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            continue;
         }
         {
             let mut g = PRE_SUBS.lock();
@@ -1209,7 +1230,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         _ => {}
                     }
                 }
-                Some(Command::Effect { op, payload }) => pre_effect(op, &payload, sub),
+                Some(Command::Effect { op, payload }) if ps.ranges => pre_effect(op, &payload, sub),
                 _ => {}
             }
         }
@@ -1227,7 +1248,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
 
 /// The pre-walk past command `idx` of its submission (`pre_records`).
 fn pre_done(ps: &PreState, idx: u32) {
-    if pre_records() != 0 {
+    if ps.records && pre_records() != 0 {
         PRE_POS.store((ps.seq << 24) | (idx as u64 + 1), std::sync::atomic::Ordering::Release);
     }
 }
@@ -1279,11 +1300,15 @@ fn pre_stage(ps: &mut PreState, regs: &Regs, kind: u8, sub: &mut PreSub, idx: u3
         return;
     };
     let Some((prog, w)) = made else { return };
+    // (The ranges' thread: only programs that write memory matter to it.)
+    if !ps.records && !prog.writes {
+        return;
+    }
     let user: Vec<u32> = (0..(nuser as usize).min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
-    if pre_records() != 0 {
+    if ps.records && pre_records() != 0 {
         pre_record(ps, w, kind, addr, &user, idx);
     }
-    if !prog.plan.resources.iter().any(|r| r.written) {
+    if !ps.ranges || !prog.writes {
         return;
     }
     let wr: Vec<(u64, u64)> = w.buffer_ranges(&user, addr, &mut Guest).into_iter().filter(|&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
@@ -1483,10 +1508,19 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         if prewalk_mode() != 0 {
             let ptx = PRE_TX.get_or_init(|| {
                 let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>)>();
-                std::thread::Builder::new().name("native-prewalk".into()).spawn(move || prewalk_thread(prx)).expect("the native pre-walk's thread");
-                crate::info!("native shadow: alone mode: each submission pre-walked for its written ranges (DS_NATIVE_PREWALK)");
+                let split = prewalk_split();
+                std::thread::Builder::new().name("native-prewalk".into()).spawn(move || prewalk_thread(prx, !split, true)).expect("the native pre-walk's thread");
+                crate::info!("native shadow: alone mode: each submission pre-walked for its written ranges (DS_NATIVE_PREWALK){}", if split { ", on a thread of their own beside the records' (DS_NATIVE_PREWALK_SPLIT)" } else { "" });
                 ptx
             });
+            if prewalk_split() {
+                let rtx = PRE_RANGES_TX.get_or_init(|| {
+                    let (rtx, rrx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>)>();
+                    std::thread::Builder::new().name("native-preranges".into()).spawn(move || prewalk_thread(rrx, true, false)).expect("the native pre-walk's ranges thread");
+                    rtx
+                });
+                let _ = rtx.send((queue, buffers.to_vec()));
+            }
             let _ = ptx.send((queue, buffers.to_vec()));
         }
         let t = Instant::now();

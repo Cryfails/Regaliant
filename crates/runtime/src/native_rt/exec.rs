@@ -1638,6 +1638,43 @@ fn main_reaper_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MAIN_REAPER").ok().as_deref() != Some("0"))
 }
 
+/// The runs (first word, words) of the `n` words at `a` that have a byte in `set` and do not start
+/// inside a T# of `tsharps` (32 bytes each): `Front::own_loads`' words this frame's work wrote,
+/// found from the set's intervals over the range. Each word was looked up in the set alone before
+/// (two ordered-map lookups a word of every load of both stages of every draw: `own_loads` ~13% of
+/// the walk's thread in section 1's heavy view, run -154320).
+fn written_word_runs(set: &Pages, a: u64, n: u32, tsharps: &[u64], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    if n == 0 {
+        return;
+    }
+    let end = a + 4 * n as u64;
+    let in_tsharp = |k: u32| {
+        let x = a + 4 * k as u64;
+        tsharps.iter().any(|&t| t <= x && x < t + 32)
+    };
+    for (s, e) in set.within(a, end) {
+        // (The words with a byte in [s, e), less those that start in a T#.)
+        let k1 = ((e - a).div_ceil(4)).min(n as u64) as u32;
+        let mut k = ((s - a) / 4) as u32;
+        while k < k1 {
+            if in_tsharp(k) {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < k1 && !in_tsharp(k) {
+                k += 1;
+            }
+            // (Joined to the run before where they touch: the runs are maximal.)
+            match out.last_mut() {
+                Some(r) if r.0 + r.1 >= start => r.1 = (r.0 + r.1).max(k) - r.0,
+                _ => out.push((start, k - start)),
+            }
+        }
+    }
+}
+
 /// The fill kernel (not in the game's shader library): each thread stores its user data s4-s7
 /// through the V# in s0-s3 at its index (`v_lshl_add_u32 v4, s8, 6, v0`, four `v_mov_b32` from
 /// s4-s7, `buffer_store_format_xyzw`): the game clears its frame's transient memory with it, 15-18
@@ -3167,6 +3204,12 @@ impl Pages {
 
     fn intervals(&self) -> Vec<(u64, u64)> {
         self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+
+    /// The parts of [a, b) in the set, in order: each interval that overlaps it, clipped to it.
+    fn within(&self, a: u64, b: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let first = self.0.range(..a).next_back().filter(|&(_, &e)| e > a).map(|(_, &e)| (a, e.min(b)));
+        first.into_iter().chain(self.0.range(a..b).map(move |(&s, &e)| (s, e.min(b))))
     }
 
     fn count(&self) -> u64 {
@@ -4982,22 +5025,11 @@ impl Front {
         // wrote NaN, run -021947.)
         let tsharps: Vec<u64> = srcs.images.iter().map(|&(_, a, _)| a).collect();
         let mut out = Vec::new();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
         for (at, a, n) in own {
-            let mut k = 0u32;
-            while k < n {
-                let written = |k: u32| {
-                    let x = a + 4 * k as u64;
-                    self.rule.own_now_bytes.overlaps(x, x + 4) && !tsharps.iter().any(|&t| t <= x && x < t + 32)
-                };
-                if !written(k) {
-                    k += 1;
-                    continue;
-                }
-                let k0 = k;
-                while k < n && written(k) {
-                    k += 1;
-                }
-                out.push((at + k0, a + 4 * k0 as u64, k - k0));
+            written_word_runs(&self.rule.own_now_bytes, a, n, &tsharps, &mut runs);
+            for &(k0, len) in &runs {
+                out.push((at + k0, a + 4 * k0 as u64, len));
             }
         }
         out
@@ -11156,6 +11188,51 @@ fn run(rx: Receiver<Msg>) {
 #[cfg(test)]
 mod tests {
     use super::Pages;
+
+    #[test]
+    fn written_word_runs_match_the_word_by_word_rule() {
+        // (The rule `own_loads` used before, one lookup a word.)
+        fn by_word(set: &Pages, a: u64, n: u32, tsharps: &[u64]) -> Vec<(u32, u32)> {
+            let written = |k: u32| {
+                let x = a + 4 * k as u64;
+                set.overlaps(x, x + 4) && !tsharps.iter().any(|&t| t <= x && x < t + 32)
+            };
+            let mut out = Vec::new();
+            let mut k = 0;
+            while k < n {
+                if !written(k) {
+                    k += 1;
+                    continue;
+                }
+                let k0 = k;
+                while k < n && written(k) {
+                    k += 1;
+                }
+                out.push((k0, k - k0));
+            }
+            out
+        }
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let mut runs = Vec::new();
+        for _ in 0..20_000 {
+            let mut set = Pages::default();
+            for _ in 0..next(6) {
+                let s = 1000 + next(600);
+                set.add(s, s + 1 + next(40));
+            }
+            let a = 1000 + next(500);
+            let n = next(100) as u32;
+            let tsharps: Vec<u64> = (0..next(3)).map(|_| 1000 + next(600)).collect();
+            super::written_word_runs(&set, a, n, &tsharps, &mut runs);
+            assert_eq!(runs, by_word(&set, a, n, &tsharps), "set {:?} a {a} n {n} tsharps {tsharps:?}", set.intervals());
+        }
+    }
 
     #[test]
     fn page_intervals_merge_and_answer() {

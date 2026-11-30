@@ -2001,9 +2001,11 @@ pub mod tune {
 
     /// Fused groups whose later batch's hoisted prologue overwrites mirror pages an earlier batch of
     /// the group reads (design-slabspike.md, `fuse_war`). 0 off (as before); 1 census (counted, no
-    /// change); 3 check (as 1, and the overlapping pages an earlier batch read are compared with the
-    /// bytes the hoisted upload sends, by program; draft-fusewar-mode3.md). Mode 2 (do not hoist those)
-    /// comes only if mode 3 finds differing bytes. Live.
+    /// change); 2 on: such a group is cut there into parts submitted in order, each part's prologues
+    /// hoisted over its own batches only (draft-fusewar-mode2.md); 3 check (as 1, and the overlapping
+    /// pages an earlier batch read are compared with the bytes the hoisted upload sends, by program;
+    /// draft-fusewar-mode3.md); 4 as 2 and 3 together and 5 as 3, each differing page also classed by
+    /// its reader's last upload (settled, done, queued). Live.
     #[inline]
     pub fn fuse_war() -> u64 {
         get(241)

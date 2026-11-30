@@ -1501,6 +1501,18 @@ fn merged_takes() -> bool {
 /// heavy flip, 11% of the executor's thread in the system call (run -224612).
 static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
 
+/// The takes' stamp (`LOOK_CLOCK`): the clock when the walk began the submission, or passed its
+/// last wait, not when it closed the stretch. The title's writes for a submission's commands are
+/// done when it hands the submission over (after a wait, when the walk reads the wait's label), so
+/// a look after that point is fresh for every stretch of it: a large submission's parts
+/// (`stream_ops`) each looked at the same windows again, ~3,400 looks a heavy flip, ~13% of the
+/// executor's thread in the system call (run -062400). `DS_NATIVE_ALONE_TAKE_STAMP=stretch`
+/// (diagnosis): stamped as the stretch closes, as before.
+fn take_stamp_sub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_STAMP").ok().as_deref() != Some("stretch"))
+}
+
 /// `DS_NATIVE_ALONE_LOOK_EVERY_END=1` (diagnosis): every submission's end makes every window be
 /// looked at again, as before `LOOK_CLOCK`.
 fn look_every_end() -> bool {
@@ -3368,6 +3380,8 @@ pub struct Front {
     /// wait, and where in `ops` the stretch began.
     stretch_takes: Vec<(u64, u64)>,
     stretch_start: usize,
+    /// The takes' stamp of this submission (`take_stamp_sub`).
+    take_stamp: u64,
     sub_snap: Option<usize>,
     /// The own ranges handed to this submission's snapshots (`own_to_snaps`), by the count of the
     /// executor's writes the walk had met (`own_now_ver`) and the wait snapshot in force.
@@ -3397,7 +3411,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -3728,6 +3742,7 @@ impl Front {
         self.queue = queue;
         self.ops.clear();
         self.upload_bytes = 0;
+        self.take_stamp = LOOK_CLOCK.load(Ordering::SeqCst);
         self.rule.checked = Pages::default();
         self.own_memo.clear();
         // (Main's index for this submission: its queue's count when the walk began, the walk
@@ -4031,7 +4046,8 @@ impl Front {
                 t.truncate(j + 1);
             }
             let at = self.stretch_start.min(self.ops.len());
-            self.ops.insert(at, Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
+            let stamp = if take_stamp_sub() { self.take_stamp } else { LOOK_CLOCK.load(Ordering::SeqCst) };
+            self.ops.insert(at, Op::Take(t, stamp));
         }
         self.stretch_start = self.ops.len();
     }
@@ -5584,6 +5600,9 @@ impl Front {
                     self.flush_takes();
                 }
                 self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
+                // (The commands after the wait: what the CPU wrote before releasing it, if it did
+                // before the walk read its label just now, `take_stamp_sub`.)
+                self.take_stamp = LOOK_CLOCK.load(Ordering::SeqCst);
                 if merged_takes() {
                     self.stretch_start = self.ops.len();
                 }

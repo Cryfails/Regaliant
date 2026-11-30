@@ -20,8 +20,17 @@
 //! (`titlefix`): `take_hook` at the end of a take's pass over one queue (the
 //! last queue's end is a failed take), `wait_hook` where the wait's scan
 //! found nothing, `run_hook` where the worker runs a job (it is busy again).
+//!
+//! With the classifier on (`DS_PROFILE_GUEST=3`) two more hooks stamp jobs
+//! (`putback_hook`: a take found a job's condition false and puts it back;
+//! `true_hook`: a take found all of a job's conditions true), so that a
+//! starve-ending submit can say when the job that made it was first seen and
+//! when its condition was first seen true (`note_job`, the window line of
+//! `status`). Both are installed only when `DS_PROFILE_GUEST` is set.
 
+use parking_lot::Mutex;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The three hooks are in place (`titlefix::apply`).
@@ -50,6 +59,9 @@ thread_local! {
     static NEXT: Cell<usize> = const { Cell::new(0) };
     /// When this thread last began a job (0: never one).
     static RUN_AT: Cell<u64> = const { Cell::new(0) };
+    /// The job this thread began last and its stamps from the job table (job,
+    /// first seen, first seen true, condition address).
+    static RUN_JOB: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
 }
 
 /// `DS_PROFILE_GUEST=3` only (set by `guestprof::start`): mode 2 keeps no
@@ -126,6 +138,193 @@ pub fn note_starved_submit(at_us: u64, same_thread: bool) {
     };
     CLASS[3 + 2 * class].fetch_add(1, Ordering::Relaxed);
     CLASS[4 + 2 * class].fetch_add(age, Ordering::Relaxed);
+    note_job(at_us, now, run_at != 0);
+}
+
+/// Marks a condition address that is code (a callback), not data.
+const CODE_BIT: u64 = 1 << 63;
+const JT: usize = 2048;
+/// Jobs seen by the take's put-back and true hooks while the classifier is
+/// on: [job, first seen (process_time_us), first seen true (0: not yet),
+/// condition address (`cond_addr`) at the first put-back]. A job's entry ends
+/// when a worker runs it (`run_hook` copies the stamps to its thread). Racy
+/// by design (diagnosis only: a torn entry is a lost sample).
+static JOBS: [[AtomicU64; 4]; JT] = [const { [const { AtomicU64::new(0) }; 4] }; JT];
+/// The title's image (base, size), for eboot offsets in the report.
+static IMAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Starves since the last `status`.
+#[derive(Default)]
+struct Window {
+    starves: u64,
+    /// The submitter was not in a job, or its job was never stamped.
+    unstamped: u64,
+    /// Stamped, but never seen true.
+    no_true: u64,
+    /// us: (first seen to submit), (true to submit), (wait start to true).
+    seen_to_submit: Vec<i64>,
+    true_to_submit: Vec<i64>,
+    start_to_true: Vec<i64>,
+    late: u64,
+    addrs: HashMap<u64, u64>,
+}
+
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+
+/// The title's image, for the report.
+pub fn set_image(base: u64, len: usize) {
+    IMAGE[0].store(base, Ordering::Relaxed);
+    IMAGE[1].store(len as u64, Ordering::Relaxed);
+}
+
+/// The table entry of `job`, else a free one (its key is not written).
+fn find(job: u64) -> &'static [AtomicU64; 4] {
+    let h = ((job >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
+    let mut free = None;
+    for k in 0..8 {
+        let e = &JOBS[(h + k) % JT];
+        let key = e[0].load(Ordering::Relaxed);
+        if key == job {
+            return e;
+        }
+        if key == 0 && free.is_none() {
+            free = Some(e);
+        }
+    }
+    free.unwrap_or(&JOBS[h])
+}
+
+fn rd(a: u64) -> u64 {
+    unsafe { (a as *const u64).read_unaligned() }
+}
+
+/// What a job's first unmet condition tests: a data address (`+0xa8`, then
+/// `+0xc0`: pointers to the value, cleared once met), else the callback's
+/// code (`+0xd8`, `+0xe0`, `+0xe8`: this, function or vtable offset | 1,
+/// adjustment).
+fn cond_addr(job: u64) -> u64 {
+    let (a, b) = (rd(job + 0xa8), rd(job + 0xc0));
+    if a != 0 {
+        return a;
+    }
+    if b != 0 {
+        return b;
+    }
+    let (this, mut f, adj) = (rd(job + 0xd8), rd(job + 0xe0), rd(job + 0xe8));
+    if this == 0 && f == 0 {
+        return 0;
+    }
+    if f & 1 != 0 {
+        f = rd(rd(this.wrapping_add(adj)).wrapping_add(f - 1));
+    }
+    f | CODE_BIT
+}
+
+/// A take found the condition of the job in r13 false and puts it back
+/// (eboot+0x83bda0): the first time stamps it.
+pub extern "sysv64" fn putback_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    let job = unsafe { *regs.add(13) };
+    let e = find(job);
+    if e[0].load(Ordering::Relaxed) == job && e[2].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    e[2].store(0, Ordering::Relaxed);
+    e[1].store(crate::hle::kernel::time::process_time_us().max(1), Ordering::Relaxed);
+    e[3].store(cond_addr(job), Ordering::Relaxed);
+    e[0].store(job, Ordering::Release);
+}
+
+/// A take found every condition of the job in r13 true (eboot+0x83bd40,
+/// before the worker mask test): the first time stamps when.
+pub extern "sysv64" fn true_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    let job = unsafe { *regs.add(13) };
+    let now = crate::hle::kernel::time::process_time_us().max(1);
+    let e = find(job);
+    if e[0].load(Ordering::Acquire) == job {
+        let _ = e[2].compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    } else {
+        // Never put back: it was ready when first seen.
+        e[1].store(now, Ordering::Relaxed);
+        e[2].store(now, Ordering::Relaxed);
+        e[3].store(0, Ordering::Relaxed);
+        e[0].store(job, Ordering::Release);
+    }
+}
+
+/// The submit (now) that ends a starved wait that began at `at_us`: what the
+/// stamps of the job this thread runs say. Under the queue's pending lock.
+fn note_job(at_us: u64, now: u64, in_job: bool) {
+    let mut g = WINDOW.lock();
+    let w = g.get_or_insert_with(Window::default);
+    w.starves += 1;
+    let [job, seen, truth, cond] = RUN_JOB.with(Cell::get);
+    if !in_job || job == 0 || (seen == 0 && truth == 0) {
+        w.unstamped += 1;
+        return;
+    }
+    let first = if seen != 0 { seen } else { truth };
+    w.seen_to_submit.push(now.saturating_sub(first) as i64);
+    if cond != 0 {
+        *w.addrs.entry(cond).or_insert(0) += 1;
+    }
+    if truth == 0 {
+        w.no_true += 1;
+        return;
+    }
+    w.true_to_submit.push(now.saturating_sub(truth) as i64);
+    w.start_to_true.push(truth as i64 - at_us as i64);
+    if truth > at_us {
+        w.late += 1;
+    }
+}
+
+fn pct(v: &[i64], p: usize) -> i64 {
+    v.get((v.len().saturating_sub(1) * p) / 100).copied().unwrap_or(0)
+}
+
+fn addr_name(a: u64) -> String {
+    let (base, len) = (IMAGE[0].load(Ordering::Relaxed), IMAGE[1].load(Ordering::Relaxed));
+    let (raw, code) = (a & !CODE_BIT, a & CODE_BIT != 0);
+    let off = (raw.wrapping_sub(base) < len).then(|| raw - base);
+    match (code, off) {
+        (true, Some(o)) => format!("eboot+{o:#x}"),
+        (true, None) => format!("code {raw:#x}"),
+        (false, Some(o)) => format!("guest {raw:#x} (eboot+{o:#x})"),
+        (false, None) => format!("guest {raw:#x}"),
+    }
+}
+
+/// The window line (starves since the previous report); it ends the window.
+fn window_line() -> String {
+    let Some(mut w) = WINDOW.lock().take() else {
+        return "    starve job stamps: no starves in this window\n".to_string();
+    };
+    for v in [&mut w.seen_to_submit, &mut w.true_to_submit, &mut w.start_to_true] {
+        v.sort_unstable();
+    }
+    let ms = |v: &[i64]| format!("p50 {} p90 {} us (n {})", pct(v, 50), pct(v, 90), v.len());
+    let mut top: Vec<(u64, u64)> = w.addrs.into_iter().collect();
+    top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let tops: Vec<String> = top.iter().take(5).map(|(a, n)| format!("{} x{n}", addr_name(*a))).collect();
+    format!(
+        "    starve job stamps (window since the last status): {} starves, {} without a stamp, {} never seen true\n      first seen to submit {}\n      condition true to submit {}\n      wait start to condition true {} (negative: true before the wait began)\n      condition true after the GPU end of submission 5 (the wait start): {:.1}% ({} of {})\n      top condition addresses: {}\n",
+        w.starves,
+        w.unstamped,
+        w.no_true,
+        ms(&w.seen_to_submit),
+        ms(&w.true_to_submit),
+        ms(&w.start_to_true),
+        100.0 * w.late as f64 / w.true_to_submit.len().max(1) as f64,
+        w.late,
+        w.true_to_submit.len(),
+        if tops.is_empty() { "none".to_string() } else { tops.join(", ") }
+    )
 }
 
 /// A worker's streak without work.
@@ -232,9 +431,15 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
 }
 
 /// The worker runs a job: its streak ends (a watcher stops watching).
-pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
+pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
     if mode() {
         RUN_AT.with(|c| c.set(crate::hle::kernel::time::process_time_us().max(1)));
+        // (r15: the job. Its table entry ends here; the thread keeps the stamps.)
+        let job = unsafe { *regs.add(15) };
+        let e = find(job);
+        let stamps = if e[0].load(Ordering::Acquire) == job { [job, e[1].load(Ordering::Relaxed), e[2].load(Ordering::Relaxed), e[3].load(Ordering::Relaxed)] } else { [job, 0, 0, 0] };
+        e[0].store(0, Ordering::Release);
+        RUN_JOB.with(|c| c.set(stamps));
     }
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
@@ -264,7 +469,7 @@ pub fn status() -> String {
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     let c: Vec<u64> = CLASS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let classes = if mode() { class_line(&c) } else { String::new() };
+    let classes = if mode() { class_line(&c) + &window_line() } else { String::new() };
     format!(
         "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}",
         crate::gpu::tune::job_idle(),

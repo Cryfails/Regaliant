@@ -28,6 +28,31 @@ static ON: AtomicBool = AtomicBool::new(false);
 static ASKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Guest ranges whose mappings changed since the last service.
 static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// The ranges of the live imports and of those dropped but not yet freed, for main's memory manager
+/// on the title's threads (`may_cover`).
+static LIVE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+static GRAVES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Whether an import of the executor's, live or dropped and not yet freed, may cover [base, base +
+/// len) (true when that cannot be told without waiting): main's memory manager defers a decommit
+/// under one until it is freed (`mem::retry_deferred`), as under its own imports. An import's host
+/// memory must stay valid while the GPU may use it: the gather stored the GPU's dwords into an
+/// import whose memory the title had just decommitted, and the device was lost in four gate runs,
+/// each at imports dropped (runs -030038, -034925, -041906, -043334; main lost its device so at
+/// level loads before its own deferral, FINDINGS.md 2026-10-13).
+pub fn may_cover(base: u64, len: u64) -> bool {
+    if !ON.load(Ordering::Relaxed) || len == 0 {
+        return false;
+    }
+    let end = base.saturating_add(len);
+    let Some(live) = LIVE.try_lock() else { return true };
+    if live.range(..end).any(|(_, &e)| e > base) {
+        return true;
+    }
+    drop(live);
+    let Some(graves) = GRAVES.try_lock() else { return true };
+    graves.iter().any(|&(a, e)| a < end && base < e)
+}
 
 /// Whether the imports exist (`Imports::new`).
 pub fn on() -> bool {
@@ -66,8 +91,9 @@ pub struct Imports {
     table: *mut u64,
     /// Live imports by start: (end, the imported buffer).
     live: BTreeMap<u64, (u64, Buffer)>,
-    /// Dropped imports and the executor's timeline value after which nothing uses them.
-    graveyard: Vec<(u64, Buffer)>,
+    /// Dropped imports, the executor's timeline value after which nothing uses them, and their
+    /// guest ranges.
+    graveyard: Vec<(u64, Buffer, (u64, u64))>,
     /// Windows whose imports failed, and how often (tried at most three times).
     failed: HashMap<u64, u32>,
     pub made: u64,
@@ -115,15 +141,22 @@ impl Imports {
     /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
     /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64) {
-        // (Imports nothing uses any more: freed, their pages unpinned.)
+        // (Imports nothing uses any more: freed, their pages unpinned; then the decommits deferred
+        // under them done, `may_cover`.)
         let mut k = 0;
+        let mut freed = false;
         while k < self.graveyard.len() {
             if self.graveyard[k].0 <= passed {
-                let (_, b) = self.graveyard.swap_remove(k);
+                let (_, b, r) = self.graveyard.swap_remove(k);
                 gpu.free_buffer(b);
+                GRAVES.lock().retain(|&x| x != r);
+                freed = true;
             } else {
                 k += 1;
             }
+        }
+        if freed {
+            crate::mem::retry_deferred();
         }
         // (A mapping changed: its imports leave the table now and the graveyard later.)
         let drops = std::mem::take(&mut *DROPS.lock());
@@ -133,7 +166,9 @@ impl Imports {
             for s in hits {
                 if let Some((e, b)) = self.live.remove(&s) {
                     self.set_blocks(s, e, None);
-                    self.graveyard.push((submitted, b));
+                    GRAVES.lock().push((s, e));
+                    LIVE.lock().remove(&s);
+                    self.graveyard.push((submitted, b, (s, e)));
                     self.dropped += 1;
                     self.failed.remove(&(s & !(WINDOW - 1)));
                 }
@@ -189,6 +224,7 @@ impl Imports {
                 match gpu.import_host(g0, g1 - g0) {
                     Ok(b) => {
                         self.set_blocks(g0, g1, Some(b.address));
+                        LIVE.lock().insert(g0, g1);
                         self.live.insert(g0, (g1, b));
                         self.made += 1;
                         self.made_bytes += g1 - g0;

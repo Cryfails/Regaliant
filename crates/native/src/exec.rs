@@ -475,12 +475,15 @@ enum Seg {
 
 /// Batches of draws recorded on a thread of their own (`Exec::end_pass`), each into a command buffer
 /// of its own submitted in order between the executor's: their Vulkan recording was ~16% of the
-/// executor's thread standing at Sec01's start (run -223424). `native set recworker 0|1`;
-/// `DS_NATIVE_EXEC_REC_WORKER=0` off from the start.
+/// executor's thread standing at Sec01's start (run -223424). Off by default
+/// (`DS_NATIVE_EXEC_REC_WORKER=1` or `native set recworker 1` on): in both standing A/Bs the device
+/// was lost 13-24 s after it was switched off, the same shader reading through a wild address
+/// (runs -230131, -230601), and its windows showed no gain (17.3-17.6 flips a second, the executor
+/// 44-46 ms). Not yet understood (NATIVE-TRIED.md).
 pub static AB_REC_WORKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn rec_worker_on() -> bool {
-    ab(&AB_REC_WORKER, || std::env::var("DS_NATIVE_EXEC_REC_WORKER").ok().as_deref() != Some("0"))
+    ab(&AB_REC_WORKER, || std::env::var("DS_NATIVE_EXEC_REC_WORKER").ok().as_deref() == Some("1"))
 }
 
 enum RecMsg {

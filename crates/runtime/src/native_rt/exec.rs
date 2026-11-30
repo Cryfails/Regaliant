@@ -8848,6 +8848,28 @@ impl Run {
         kept
     }
 
+    /// Pages the GPU's write-backs (gathers, range write-backs, CP writes, DMA copies) have changed
+    /// in guest memory, stamped on the takes' copy clock (`loads_changed`): the write watch does
+    /// not see them, and a record's words read before they landed are stale.
+    fn stamp_landed(&mut self, p: &Pages) {
+        if p.is_empty() || !load_filter() {
+            return;
+        }
+        let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+        let base = MARKS_BASE >> 12;
+        let end = base + (rdna::kernels::MARK_SPAN_BYTES >> 12);
+        for (&a, &b) in &p.0 {
+            for pg in a.max(base)..b.min(end) {
+                let i = (pg - base) as usize;
+                let (ci, k) = (i / COPY_CHUNK, i % COPY_CHUNK);
+                if self.copied_at.len() <= ci {
+                    self.copied_at.resize_with(ci + 1, || None);
+                }
+                self.copied_at[ci].get_or_insert_with(|| vec![0u64; COPY_CHUNK].into_boxed_slice())[k] = c;
+            }
+        }
+    }
+
     fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
         // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
@@ -8856,7 +8878,9 @@ impl Run {
         let done = GUEST_V_DONE.load(Ordering::Acquire);
         if self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
             while self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
-                self.gather_pending.pop_front();
+                if let Some((_, p)) = self.gather_pending.pop_front() {
+                    self.stamp_landed(&p);
+                }
             }
             let mut u = Pages::default();
             for (_, p) in &self.gather_pending {
@@ -8983,8 +9007,9 @@ impl Run {
         if GUEST_V_DONE.load(Ordering::Acquire) < want {
             self.stats.sync_late += 1;
         }
-        self.gpu_dirty = Pages::default();
-        self.dma_dirty = Pages::default();
+        let (g, d) = (std::mem::take(&mut self.gpu_dirty), std::mem::take(&mut self.dma_dirty));
+        self.stamp_landed(&g);
+        self.stamp_landed(&d);
         self.stats.sync_drains += 1;
         self.stats.t_sync += t.elapsed();
         static REP: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
@@ -9118,6 +9143,9 @@ impl Run {
                     if alone() {
                         self.label_due.insert(addr + 4 * k as u64, due);
                     }
+                }
+                if alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
+                    self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                 }
                 if in_span(addr, 4 * data.len() as u64) {
                     self.ex.write(addr, &data)

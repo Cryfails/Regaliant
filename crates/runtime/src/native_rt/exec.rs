@@ -9144,7 +9144,8 @@ impl Run {
                         self.label_due.insert(addr + 4 * k as u64, due);
                     }
                 }
-                if alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
+                // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)
+                if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                 }
                 if in_span(addr, 4 * data.len() as u64) {

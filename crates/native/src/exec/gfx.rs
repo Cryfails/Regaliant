@@ -620,6 +620,13 @@ impl Exec {
         self.stats.passes += 1;
         record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |cb, k, h| self.gmark(cb, k, h));
         self.gfx_state = cache;
+        // (Its guard passes bound the guard's pipeline: the compute binding this command buffer
+        // held is gone. Kept, the next dispatch of the program bound before ran the guard kernel
+        // with its record's offset for addresses, reading at wild ones until the device was lost,
+        // runs -230131, -230601, -231020.)
+        if !b.guards.is_empty() {
+            self.cbind = None;
+        }
     }
 
     /// One draw's commands inside its rendering instance (`record_draw_with`).

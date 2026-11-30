@@ -3353,6 +3353,10 @@ pub struct Front {
     /// Each fast-clear metadata block the draws bound and its surface
     /// (`fast_clears`; the last binding of an address wins).
     metas: BTreeMap<u64, (crate::gpu::images::ImageKey, [u32; 2])>,
+    /// The 64 KiB blocks holding a metadata block's start or a layer's (`fast_clears` looks at
+    /// `metas` only for a write over one of them: the search for every range every dispatch
+    /// writes was ~5% of the walk's thread in heavy views, run -062400). Only added to.
+    meta_blocks: crate::gpu::fx::Set<u64>,
     /// The images' bases the heap's views and the draws' targets name
     /// (`image_fills`).
     image_bases: BTreeSet<u64>,
@@ -3411,7 +3415,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -5296,8 +5300,12 @@ impl Front {
             }
         }
         for s in plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)) {
-            if s.meta != 0 {
-                self.metas.insert(s.meta, (s.key, s.clear));
+            if s.meta != 0 && self.metas.insert(s.meta, (s.key, s.clear)).is_none_or(|old| old.0 != s.key) {
+                let per = crate::gpu::images::meta_layer_bytes(&s.key);
+                let n = if per.is_some() { s.key.layers.min(128) as u64 } else { 1 };
+                for j in 0..n {
+                    self.meta_blocks.insert((s.meta + j * per.unwrap_or(0)) >> 16);
+                }
             }
             self.image_bases.insert(s.key.base);
         }
@@ -5454,6 +5462,11 @@ impl Front {
     /// fill must cover a block's first dword).
     fn fast_clears(&mut self, b: u64, e: u64, known: Option<u32>, writer: u64) {
         if self.metas.is_empty() || e <= b {
+            return;
+        }
+        // (Most writes reach no surface's metadata: the blocks holding any looked up first.)
+        let (b0, b1) = (b >> 16, (e - 1) >> 16);
+        if b1 - b0 < 64 && (b0..=b1).all(|k| !self.meta_blocks.contains(&k)) {
             return;
         }
         let fill = known.is_some();

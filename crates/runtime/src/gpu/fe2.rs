@@ -3097,6 +3097,22 @@ pub fn page_valid(p: u64) -> bool {
     chunk(p, false).is_some_and(|c| c.valid[idx(p) / 64].load(Ordering::Acquire) >> (idx(p) % 64) & 1 != 0)
 }
 
+/// Whether every page of [lo, hi) (page-aligned, inside the span) is valid in the mirror now
+/// (`tune skip_ensure`, measurement only).
+pub fn range_valid(lo: u64, hi: u64) -> bool {
+    let mut x = lo;
+    while x < hi {
+        let e = word_end(x, hi);
+        let Some(c) = chunk(x, false) else { return false };
+        let m = word_mask(x, e);
+        if c.valid[idx(x) / 64].load(Ordering::Acquire) & m != m {
+            return false;
+        }
+        x = e;
+    }
+    true
+}
+
 /// Whether every page of [a, a+n) is armed now (front end 2's bit and the
 /// host's): a CPU write to it faults first (R2's census of what stage
 /// preparations read, `DS_R2_ARMED_CENSUS`).

@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 254] = [
+    static ALL: [Tunable; 256] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -292,6 +292,8 @@ pub mod tune {
     Tunable { name: "gpu_detile_late", env: "DS_GPU_DETILE_LATE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "pass_seam", env: "DS_PASS_SEAM", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "pcopy_hoist", env: "DS_PCOPY_HOIST", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "skip_fwd_copy", env: "DS_SKIP_FWD_COPY", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "skip_ensure", env: "DS_SKIP_ENSURE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2099,6 +2101,22 @@ pub mod tune {
     #[inline]
     pub fn pcopy_hoist() -> u64 {
         get(253)
+    }
+
+    /// Measurement only (T1b, design-cpu-fable.md 4.2): 1: the Vulkan dispatch of a pattern copy
+    /// whose words the forward layer computed on the CPU is not recorded. A wrong picture where a
+    /// shader reads the block from the mirror.
+    #[inline]
+    pub fn skip_fwd_copy() -> u64 {
+        get(254)
+    }
+
+    /// Measurement only (T8, design-cpu-fable.md 4.3): 1: a read-only binding whose pages are all
+    /// valid in the mirror skips `fe2::ensure` (no write-watch take, no upload); 2: written ranges
+    /// too. Ranges not yet resident are never skipped. A wrong picture where the CPU wrote since.
+    #[inline]
+    pub fn skip_ensure() -> u64 {
+        get(255)
     }
 
     /// `forward_compute` is not 0.
@@ -4310,6 +4328,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::race_line());
     s.push_str(&exec::unordered_mirror_line());
     s.push_str(&forward::status_line());
+    s.push_str(&exec::ceil_line());
     s.push_str(&fe2::callers_line());
     s.push_str(&resident::backing_line());
     s.push_str(&fe2census::report());

@@ -2076,7 +2076,11 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
     let t = std::time::Instant::now();
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
     let mut at = lo;
-    if crate::gpu::tune::ww_probe() {
+    // (The native executor's looks, `who` 7, `native_rt::ww::take`: no probe. A look of the
+    // executor's mostly finds pages written, where the probe was a query more; on a clean range the
+    // resetting query costs what the probe does and resets nothing either. The queries were ~13%
+    // of the executor's thread in heavy views, run -045316.)
+    if crate::gpu::tune::ww_probe() && who != 7 {
         // Clean ranges (most takes) end with one query that resets nothing;
         // otherwise the resetting queries start at the first written page.
         let mut count: usize = 1;

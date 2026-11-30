@@ -3668,15 +3668,17 @@ pub fn stream_status() -> String {
             format!("{n} {} ({:.0} ms)", s[0].load(Relaxed), s[1].load(Relaxed) as f64 / 1e6)
         }).collect::<Vec<_>>().join(", ")
     };
+    let fl = if !stream_census_on() { String::new() } else {
     let fh: Vec<u64> = FLIP_HIST.iter().map(|h| h.load(Relaxed)).collect();
     let flips: u64 = fh.iter().sum();
-    let fl = format!(
+    format!(
         "    texture uploads per flip (flips with uploads): {flips}; 0 ms {}, <0.25 ms {}, 0.25-0.5 ms {}, 0.5-1 ms {}, 1-2 ms {}, 2-4 ms {}, 4 ms or more {}; total {:.0} ms, largest flip {:.2} ms
 ",
         fh[0], fh[1], fh[2], fh[3], fh[4], fh[5], fh[6],
         FLIP_NS[0].load(Relaxed) as f64 / 1e6,
         FLIP_NS[1].load(Relaxed) as f64 / 1e6
-    );
+    )
+    };
     format!(
         "    texture streaming (title hook): {chunks} chunks completed ({} MiB), {} marked by `tex_chunk_mark` ({} MiB); uploads where a binding needed them by how long before a chunk over their range completed: first uploads {}; re-uploads {}
 ",
@@ -3685,7 +3687,7 @@ pub fn stream_status() -> String {
         STREAM_STATS[3].load(Relaxed) >> 20,
         part(0),
         part(1)
-    ) + if stream_census_on() { &fl } else { "" }
+    ) + &fl
 }
 
 fn run_refresh(job: RefreshJob) -> Result<(), String> {
@@ -3709,8 +3711,10 @@ fn run_refresh(job: RefreshJob) -> Result<(), String> {
     } else {
         REFRESH_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     }
-    stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
-    flip_census(t0.elapsed().as_nanos() as u64);
+    // One clock read for both censuses: off, this site costs what it did before.
+    let ns = t0.elapsed().as_nanos() as u64;
+    stream_census(job.first, job.range.0, job.range.1, ns);
+    flip_census(ns);
     let r = with(|im| im.commit_refresh(&job, prepared, hashes, t0));
     *job.wait.done.lock() = true;
     job.wait.cv.notify_all();

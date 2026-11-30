@@ -1467,11 +1467,31 @@ fn chunk_us() -> u64 {
     *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_EXEC_CHUNK_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 })
 }
 
+/// The title's ordering events the walk made barriers of: EVENT_WRITE by its type (0-63), and
+/// ACQUIRE_MEM (64).
+static EVENTS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
+
 /// `DS_NATIVE_EXEC_WAIT_BARRIERS=all`: a full barrier at every passed wait, as before 2026-11-30
 /// night (`Run::wait_needs_barrier`).
 fn wait_barriers_all() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !alone() || std::env::var("DS_NATIVE_EXEC_WAIT_BARRIERS").ok().as_deref() == Some("all"))
+    !alone() || !::native::exec::ab(&AB_WAIT_RULE, || std::env::var("DS_NATIVE_EXEC_WAIT_BARRIERS").ok().as_deref() != Some("all"))
+}
+
+/// `native set waitrule 0|1` (`wait_barriers_all`).
+pub static AB_WAIT_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `native set <name> 0|1` (control, A/B tests while the game runs): `stretch`, `lightwrites`,
+/// `waitrule`.
+pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
+    let v = match name {
+        "stretch" => &::native::exec::AB_STRETCH,
+        "lightwrites" => &::native::exec::AB_LIGHT_WRITES,
+        "waitrule" => &AB_WAIT_RULE,
+        _ => return Err(format!("no switch {name} (stretch, lightwrites, waitrule)")),
+    };
+    v.store(on as u8, Ordering::Relaxed);
+    crate::info!("native exec: switch {name} {}", if on { "on" } else { "off" });
+    Ok(())
 }
 
 /// `DS_NATIVE_ALONE_LOOK_RUNS=0`: a take's look a window, as before 2026-11-30. Otherwise one look
@@ -6327,6 +6347,7 @@ impl Front {
                 self.ops.push(Op::Barrier);
                 let ev = if opc == op::EVENT_WRITE { w(0) & 0x3F } else { 0x100 };
                 *self.stats.events.entry(ev).or_insert(0) += 1;
+                EVENTS[if ev == 0x100 { 64 } else { ev as usize & 63 }].fetch_add(1, Ordering::Relaxed);
             }
             // (Alone mode: COPY_DATA into memory, as main's command processor makes it: a value
             // from guest memory, an immediate or the GPU clock, once the work before it is done.)
@@ -8116,7 +8137,7 @@ impl Run {
             {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
-                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); passed waits with no full barrier so far {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, self.stats.wait_barriers_skipped);
+                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); passed waits with no full barrier so far {}; the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, self.stats.wait_barriers_skipped, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
             }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();

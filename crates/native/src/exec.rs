@@ -353,18 +353,35 @@ pub(crate) struct IItem {
 /// test's five windows, run -215816. `DS_NATIVE_EXEC_LIGHT_WRITES=0`: a full barrier before and
 /// after each, as before 2026-11-30 night.
 pub fn light_writes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LIGHT_WRITES").ok().as_deref() != Some("0"))
+    ab(&AB_LIGHT_WRITES, || std::env::var("DS_NATIVE_EXEC_LIGHT_WRITES").ok().as_deref() != Some("0"))
 }
 
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
+/// Switches an A/B test sets while the game runs (`native set <name> 0|1`): 0 off, 1 on, 2 not yet
+/// read from the environment.
+pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+pub static AB_LIGHT_WRITES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// A switch's state (`AB_*`), from the environment the first time.
+pub fn ab(v: &std::sync::atomic::AtomicU8, env: impl Fn() -> bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match v.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = env();
+            let _ = v.compare_exchange(2, on as u8, Relaxed, Relaxed);
+            v.load(Relaxed) == 1
+        }
+    }
+}
+
 /// `DS_NATIVE_EXEC_STRETCH=0`: each indirect dispatch's guard pass and barrier recorded before it,
-/// as before 2026-11-30 night.
+/// as before 2026-11-30 night (`native set stretch`).
 fn stretch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_STRETCH").ok().as_deref() != Some("0"))
+    ab(&AB_STRETCH, || std::env::var("DS_NATIVE_EXEC_STRETCH").ok().as_deref() != Some("0"))
 }
 
 /// A run's workgroups at most (its table, `BATCH_ENTRY_DWORDS` each, allocated whole).

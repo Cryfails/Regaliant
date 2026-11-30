@@ -796,6 +796,14 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_drift();
                         Ok(())
                     }
+                    // (`native set <name> 0|1`: a switch an A/B test flips while the game runs.)
+                    (Some("set"), _) => {
+                        let mut it = line.split_whitespace().skip(2);
+                        match (it.next(), it.next()) {
+                            (Some(n), Some(v)) => native_rt::exec::set_switch(n, v == "1"),
+                            _ => Err("usage: native set <name> 0|1".into()),
+                        }
+                    }
                     // (`native timeline [flips]`: the submit timeline, `DS_NATIVE_SUBMIT_TIMELINE`, from
                     // the next flip.)
                     (Some("timeline"), k) => {

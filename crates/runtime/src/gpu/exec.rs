@@ -5866,6 +5866,11 @@ pub(super) struct SubmitSpec {
     /// `Exec::order_after_cpu`).
     cpu_wait: u64,
     name: String,
+    /// `tune fuse_war` 1 (census): the batch's uploads into the mirror, the pages its bindings read,
+    /// and its shader ids. Empty at 0.
+    ups: Vec<(u64, u64)>,
+    reads: Vec<(u64, u64)>,
+    shaders: Vec<u64>,
 }
 
 /// Batches submitted in one vkQueueSubmit2 with others (`tune
@@ -5879,6 +5884,72 @@ pub static FUSED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), Atomic
 /// replayed so, prologues moved into the first one's buffer, seams between
 /// a run's pure parts, write-backs left to a later batch, pure batches].
 pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// `tune fuse_war` 1 census: [fused groups seen, groups with an overlap, later batches whose uploads
+/// overlapped an earlier batch's reads, pages overlapping].
+pub static FUSE_WAR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Sorts and merges page ranges.
+fn fw_merge(v: &mut Vec<(u64, u64)>) {
+    v.sort_unstable();
+    let mut o = 0;
+    for k in 1..v.len() {
+        if v[k].0 <= v[o].1 {
+            v[o].1 = v[o].1.max(v[k].1);
+        } else {
+            o += 1;
+            v[o] = v[k];
+        }
+    }
+    if !v.is_empty() {
+        v.truncate(o + 1);
+    }
+}
+
+/// `tune fuse_war` 1: for a group about to be fused, counts the batches whose uploads (hoisted into
+/// the first batch's prologue) land on mirror pages an earlier batch of the group reads. No change.
+fn fuse_war_census(group: &[(u64, SubmitSpec)]) {
+    if group.len() < 2 {
+        return;
+    }
+    FUSE_WAR[0].fetch_add(1, Ordering::Relaxed);
+    let mut reads: Vec<(u64, u64)> = Vec::new();
+    let (mut batches, mut pages, mut first_k, mut first_p) = (0u64, 0u64, 0usize, 0u64);
+    for k in 1..group.len() {
+        reads.extend_from_slice(&group[k - 1].1.reads);
+        fw_merge(&mut reads);
+        if reads.is_empty() {
+            continue;
+        }
+        let mut hit = 0u64;
+        for &(a, b) in &group[k].1.ups {
+            for &(ra, rb) in &reads {
+                if ra >= b {
+                    break;
+                }
+                let (x, y) = (a.max(ra), b.min(rb));
+                if x < y {
+                    hit += (y - x) / super::resident::PAGE;
+                }
+            }
+        }
+        if hit != 0 {
+            if batches == 0 {
+                (first_k, first_p) = (k, hit);
+            }
+            batches += 1;
+            pages += hit;
+        }
+    }
+    if batches != 0 {
+        FUSE_WAR[1].fetch_add(1, Ordering::Relaxed);
+        FUSE_WAR[2].fetch_add(batches, Ordering::Relaxed);
+        FUSE_WAR[3].fetch_add(pages, Ordering::Relaxed);
+        if FUSE_WAR[1].load(Ordering::Relaxed) <= 20 {
+            let earlier: Vec<u64> = group[..first_k].iter().flat_map(|(_, s)| s.shaders.iter().copied()).take(24).collect();
+            crate::info!("fuse_war: group of {} on {}: batch {first_k}'s uploads overlap earlier batches' reads ({first_p} pages; {batches} batches, {pages} pages in all); earlier batches' programs {earlier:x?}", group.len(), group[0].1.name);
+        }
+    }
+}
 
 /// A fused group's replay with seamless chunks: every prologue first (into
 /// the first prologue's buffer: no upload lands between the batches'
@@ -6167,6 +6238,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             // (Seamless chunks: every prologue first, into the first one's
             // buffer, then the batches' commands with the seams between a
             // run's pure parts cut: `seamless_replay`.)
+            if super::tune::fuse_war() != 0 {
+                fuse_war_census(&specs[i..j]);
+            }
             let lists: Vec<super::vk::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
             let group_pre: Option<Option<vk::CommandBuffer>> = Some(seamless_replay(lists, first_cmd, None));
             let c = ctx();
@@ -10390,6 +10464,9 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
         let cdone_now = if ctx().compute.is_some() { ctx().batch_value_c() } else { 0 };
         let copied_now = ctx().copy.as_ref().map_or(u64::MAX, |q| unsafe { ctx().device.get_semaphore_counter_value(q.copied) }.unwrap_or(0));
         if super::tune::submit_fuse() && specs[i..j].iter().all(|(_, s)| s.lists.as_ref().is_some_and(|l| l.has_main())) && specs[i + 1..j].iter().all(|(_, s)| s.xwait <= cdone_now && s.wait <= copied_now) {
+            if super::tune::fuse_war() != 0 {
+                fuse_war_census(&specs[i..j]);
+            }
             let lists: Vec<super::vk::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
             let seams: Vec<super::vk::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
             let cross = lists.iter().all(|l| l.pre_raw() == 0) && cross_seam(&seams[0]);
@@ -14017,6 +14094,9 @@ pub struct Exec {
     /// work recorded since the last write-back marks dwords, and the word
     /// generations taken when the batch is queued (scratch).
     fe2_up: Vec<(u64, u64)>,
+    /// `tune fuse_war` 1: the mirror pages the batch's bindings read (page-aligned ranges, merged
+    /// when adjacent). Stays empty at 0.
+    fe2_reads: Vec<(u64, u64)>,
     /// Front end 2: the parallel run and part this executor records (`par::
     /// Run::id`, 0: none; part 0 the main command processor's own, parts
     /// past `fe2::RUN_CHUNKS` share nothing): its pages an earlier part or
@@ -15729,6 +15809,8 @@ struct Closed {
     /// other batches once it is queued, and the imports they read
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
+    /// `Exec::fe2_reads`, for the batch (empty unless `tune fuse_war`).
+    fe2_reads: Vec<(u64, u64)>,
     fe2_spans: Vec<(u64, vk::Buffer)>,
     /// Its commands as lists (`vk::defer`, a worker's batch with `tune
     /// record_defer` 4 or 8): replayed when it is submitted.
@@ -16067,6 +16149,7 @@ impl Exec {
                 res_need: Vec::new(),
                 stage_used: 0,
                 fe2_up: Vec::new(),
+                fe2_reads: Vec::new(),
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
@@ -16977,11 +17060,12 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
+                b.fe2_reads = std::mem::take(&mut self.fe2_reads);
                 self.fe2_up_floor = 0;
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
@@ -17051,13 +17135,14 @@ impl Exec {
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+        let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (self.fe2_up.clone(), self.fe2_reads.clone(), self.batch_shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders })
         });
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
@@ -17088,6 +17173,7 @@ impl Exec {
             self.fe2_up.clear();
             self.fe2_up_floor = 0;
         }
+        self.fe2_reads.clear();
         if !self.fe2_spans.is_empty() {
             note_span_uses(&std::mem::take(&mut self.fe2_spans), seq);
         }
@@ -17208,6 +17294,7 @@ impl Exec {
         self.resident.clear();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
+        self.fe2_reads.clear();
         self.fe2_up_floor = 0;
         self.fe2_spans.clear();
         self.fe2_mine.clear();
@@ -18805,6 +18892,12 @@ impl Exec {
             }
             if wb_empty_census() && !super::fe2::c4_all_held(lo, hi) {
                 self.wb_unheld |= 1u64 << crate::engine::owner(lo).min(63);
+            }
+        } else if super::tune::fuse_war() != 0 {
+            // (`tune fuse_war` 1: the pages this binding reads, for the census of fused groups.)
+            match self.fe2_reads.last_mut() {
+                Some(l) if l.1 >= lo && l.0 <= lo => l.1 = l.1.max(hi),
+                _ => self.fe2_reads.push((lo, hi)),
             }
         }
         // (Pages an earlier batch's write-back without an import has not stored yet: this batch
@@ -24046,12 +24139,13 @@ impl Exec {
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
             let rc1 = rc0.map(|t| (t.elapsed().as_nanos() as u64, std::time::Instant::now()));
+            let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
             let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders })
             });
             let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             if !b.watch_tags.is_empty() {
@@ -27515,6 +27609,7 @@ pub fn status() -> String {
         + &super::par::status()
         + &verify::args_line()
         + &wb_empty_line()
+        + &format!("    fuse_war census (`tune fuse_war` {}): {} fused groups, {} with a later batch's uploads over an earlier batch's reads, {} such batches, {} pages\n", super::tune::fuse_war(), FUSE_WAR[0].load(Ordering::Relaxed), FUSE_WAR[1].load(Ordering::Relaxed), FUSE_WAR[2].load(Ordering::Relaxed), FUSE_WAR[3].load(Ordering::Relaxed))
         + &format!(
             "    batches submitted together (`tune submit_coalesce` {}): {} calls with {} batches; fused into one command buffer (`tune submit_fuse` {}): {} submissions with {} batches, {} groups' first batch alone (the main queue idle)
 ",

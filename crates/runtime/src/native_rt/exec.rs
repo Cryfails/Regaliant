@@ -1469,6 +1469,13 @@ fn chunk_us() -> u64 {
 
 /// `DS_NATIVE_ALONE_LOOK_RUNS=0`: a take's look a window, as before 2026-11-30. Otherwise one look
 /// a run of neighbouring windows due (at most `LOOK_RUN_MAX` of them).
+/// `DS_NATIVE_TAKE_OWNERS=1` (diagnosis): the takes counted by the engine allocator owning their
+/// pages (looks, looks finding writes, pages copied), reported with the executor's work.
+fn take_owners() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_OWNERS").ok().as_deref() == Some("1"))
+}
+
 fn look_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_LOOK_RUNS").ok().as_deref() != Some("0"))
@@ -6924,6 +6931,9 @@ struct XStats {
     /// The thread's time by kind of op (`OP_KINDS`), and the snapshots' applying before ops
     /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
     t_kinds: [Duration; 16],
+    /// `take_owners`: the takes by the engine allocator owning their pages: looks, looks that
+    /// found pages written, pages copied.
+    take_by_owner: HashMap<u8, [u64; 3]>,
     /// The ops' time by queue: the first 8 queues met, in the order met (`run_op`), for whether
     /// the queues' recording could go on threads of their own.
     t_queues: [Duration; 8],
@@ -8029,6 +8039,13 @@ impl Run {
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21));
+            if take_owners() && !self.stats.take_by_owner.is_empty() {
+                let names = crate::engine::names();
+                let mut v: Vec<(u8, [u64; 3])> = self.stats.take_by_owner.drain().collect();
+                v.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(b.1[0].cmp(&a.1[0])));
+                let parts: Vec<String> = v.iter().take(12).map(|(o, c)| format!("{} {:.0}/{:.0}/{:.0}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), c[0] as f64 / fl, c[1] as f64 / fl, c[2] as f64 / fl)).collect();
+                crate::info!("native exec: the takes by allocator, a flip over the last {} flips (looks, of them finding writes, pages copied): {}", fl as u64, parts.join("; "));
+            }
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
@@ -8382,6 +8399,11 @@ impl Run {
             i = j;
             let mut w = Vec::new();
             if super::ww::dirty(w0, w1, &mut w) {
+                if take_owners() {
+                    let e = self.stats.take_by_owner.entry(crate::engine::owner(w0 << 12)).or_insert([0; 3]);
+                    e[0] += 1;
+                    e[1] += (!w.is_empty()) as u64;
+                }
                 for p in w {
                     if p >= w0 && p < w1 {
                         let i = (p - base) as usize;
@@ -8447,6 +8469,11 @@ impl Run {
         }
         pages.sort_unstable();
         pages.dedup();
+        if take_owners() {
+            for &p in &pages {
+                self.stats.take_by_owner.entry(crate::engine::owner(p << 12)).or_insert([0; 3])[2] += 1;
+            }
+        }
         for &p in &pages {
             let i = (p - base) as usize;
             self.known[i / 64] |= 1 << (i % 64);

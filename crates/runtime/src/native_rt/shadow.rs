@@ -386,6 +386,12 @@ struct State {
     live_skipped: u64,
     /// The verify executor's title side (`DS_NATIVE_EXEC=verify`, `exec`).
     exec: Option<super::exec::Front>,
+    /// `DS_NATIVE_STREAM_REUSE=1` (diagnosis): the command chunks walked this flip by their
+    /// contents' hash (dwords), those of the flip before, and since the last report the chunks
+    /// and dwords walked and those unchanged from the flip before.
+    chunks_now: crate::gpu::fx::Map<u64, u32>,
+    chunks_before: crate::gpu::fx::Set<u64>,
+    chunk_counts: [u64; 4],
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -887,6 +893,18 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
             break;
         }
         let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+        if stream_reuse() {
+            let mut h = crate::gpu::fx::FxHasher::default();
+            std::hash::Hash::hash_slice(words, &mut h);
+            let k = std::hash::Hasher::finish(&h);
+            st.chunk_counts[0] += 1;
+            st.chunk_counts[2] += dwords as u64;
+            if st.chunks_before.contains(&k) {
+                st.chunk_counts[1] += 1;
+                st.chunk_counts[3] += dwords as u64;
+            }
+            st.chunks_now.insert(k, dwords);
+        }
         let mut next: Option<(u64, u32)> = None;
         // (The dword the packets a COND_EXEC governs end before: the executor's ops of them
         // run under its word.)
@@ -1019,8 +1037,24 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
     st.queues.insert(queue, (regs, ds));
 }
 
+/// `DS_NATIVE_STREAM_REUSE=1` (diagnosis): how much of each flip's command stream is the flip
+/// before's, chunk by chunk (`State::chunks_now`): what reusing unchanged streams could skip.
+fn stream_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_STREAM_REUSE").ok().as_deref() == Some("1"))
+}
+
 fn flip(st: &mut State) {
     st.flips += 1;
+    if stream_reuse() {
+        st.chunks_before = st.chunks_now.keys().copied().collect();
+        st.chunks_now.clear();
+        if st.flips % 600 == 0 {
+            let c = st.chunk_counts;
+            crate::info!("native shadow: command chunks unchanged from the flip before over the last 600 flips: {} of {} chunks ({:.1}%), {} of {} dwords ({:.1}%)", c[1], c[0], 100.0 * c[1] as f64 / c[0].max(1) as f64, c[3], c[2], 100.0 * c[3] as f64 / c[2].max(1) as f64);
+            st.chunk_counts = [0; 4];
+        }
+    }
     if prewalk_mode() != 0 && st.flips % 100 == 0 {
         let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
         crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6);

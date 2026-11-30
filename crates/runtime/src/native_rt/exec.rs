@@ -2475,6 +2475,13 @@ fn watch_at() -> Option<u64> {
 static WATCH_FROM: OnceLock<u64> = OnceLock::new();
 
 /// A pipeline key's part for its images' classes: two bits each, in handle order.
+/// `DS_NATIVE_EXEC_JOIN_IMAGES=0`: a draw that writes a storage image does not join a batch of draws
+/// that write memory (`Exec::draw_join`), as before 2026-11-30.
+fn join_images() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_JOIN_IMAGES").ok().as_deref() != Some("0"))
+}
+
 /// A draw's colour and depth targets and their attachment views (`Run::last_tgt`).
 type LastTargets = ([Option<super::draws::Surface>; 8], Option<(super::draws::Surface, bool)>, [Option<ash::vk::ImageView>; 8], Option<(ash::vk::ImageView, bool)>);
 
@@ -5293,8 +5300,11 @@ impl Front {
         };
         let args_note = if args_note.is_empty() { args_note } else { args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}")) };
         // (`Exec::draw_join`: what the draw reads and writes of memory, as spans, and whether it may
-        // share a rendering instance with draws before it that write: it writes no image and no
-        // buffer it also reads but by atomics, and every buffer it writes has its range.)
+        // share a rendering instance with draws before it that write: it writes no buffer it also
+        // reads but by atomics, and every buffer it writes has its range. Storage images it writes
+        // do not keep it out: the order of such stores between draws is the title's own syncs',
+        // ACQUIRE_MEM and EVENT_WRITE, which end a batch (`Op::Barrier`), as on the console, and
+        // what the batch's copies and guard passes read before its instance is buffer memory.)
         let join = {
             let grow = |s: &mut Option<(u64, u64)>, a: u64, n: u64| {
                 let e = a.saturating_add(n.max(1));
@@ -5303,7 +5313,8 @@ impl Front {
             let (mut ok, mut rs, mut ws) = (true, None, None);
             for (s, ranges) in stages.iter().zip(&stage_ranges) {
                 for (r, x) in s.prog.plan.resources.iter().enumerate() {
-                    if x.written && (!matches!(x.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global) || (x.read && !x.atomic) || !ranges.iter().any(|&(i, _, _)| i == r)) {
+                    let buffer = matches!(x.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global);
+                    if x.written && ((buffer && ((x.read && !x.atomic) || !ranges.iter().any(|&(i, _, _)| i == r))) || (!buffer && !join_images())) {
                         ok = false;
                     }
                 }

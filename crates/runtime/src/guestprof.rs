@@ -21,12 +21,121 @@ static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 
 /// Starts the sampler if `DS_PROFILE_GUEST=1`.
 pub fn start() {
-    if std::env::var("DS_PROFILE_GUEST").ok().as_deref() != Some("1") {
+    let mode = std::env::var("DS_PROFILE_GUEST").ok();
+    if mode.as_deref() == Some("2") {
+        STARVED_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+        *STARVED.lock() = Some(Starved::default());
+        let _ = crate::thread::spawn_host("guest-profiler-starved", 1 << 20, Box::new(starved_sampler));
+        crate::info!("guest profiler: sampling the title's submitting thread while the graphics CP is starved (every 250 us after 300 us)");
+        return;
+    }
+    if mode.as_deref() != Some("1") {
         return;
     }
     *PROFILE.lock() = Some(Profile { labels: HashMap::new(), kinds: HashMap::new(), since: std::time::Instant::now() });
     let _ = crate::thread::spawn_host("guest-profiler", 1 << 20, Box::new(sampler));
     crate::info!("guest profiler: sampling the title's threads every 5 ms");
+}
+
+/// `DS_PROFILE_GUEST=2`: the starved-window mode is on (read by `gpu`).
+pub static STARVED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The starved-window mode's counts.
+#[derive(Default)]
+struct Starved {
+    waits: u64,
+    samples: u64,
+    labels: HashMap<String, u64>,
+    /// Job workers sampled once per starved wait, by label.
+    workers: HashMap<String, u64>,
+}
+
+static STARVED: Mutex<Option<Starved>> = Mutex::new(None);
+
+/// A sampled thread's label: the outermost host frame of ours (the HLE
+/// call), else the guest 64-byte bucket. `None` if it could not be sampled.
+fn label_of(tid: u32, ours: (u64, u64), guest_labels: &mut HashMap<u64, String>) -> Option<String> {
+    let (host, guest) = crate::exception::sample_frames(tid, 1)?;
+    Some(match host.iter().rev().find(|&&a| a >= ours.0 && a < ours.1) {
+        Some(&a) => format!("host {}", crate::exception::frame_label(a)),
+        None => match guest.first() {
+            Some(&g) => {
+                let b = g & !0x3F;
+                guest_labels.entry(b).or_insert_with(|| crate::loader::describe_addr(b)).clone()
+            }
+            None => "(no frames)".to_string(),
+        },
+    })
+}
+
+/// While the graphics CP has waited over 300 us for a title submission
+/// (`gpu::STARVED_AT`), samples the thread that made the last one every
+/// 250 us, CPU used or not. The suspension is `sample_frames`' (fixed
+/// arrays, no lock or allocation while the thread is stopped); the labels,
+/// the counts' lock and the thread list are touched only after it resumes,
+/// and the thread list by `try_lock`.
+fn starved_sampler() {
+    crate::log::set_thread_name("guest-profiler-starved");
+    crate::thread::sampler_priority();
+    let ours = crate::exception::host_image();
+    let mut guest_labels: HashMap<u64, String> = HashMap::new();
+    let mut last_wait = 0u64;
+    loop {
+        crate::thread::short_sleep(std::time::Duration::from_micros(250));
+        let at = crate::gpu::STARVED_AT.load(std::sync::atomic::Ordering::Relaxed);
+        if at == 0 {
+            last_wait = 0;
+            continue;
+        }
+        if crate::hle::kernel::time::process_time_us().saturating_sub(at) < 300 {
+            continue;
+        }
+        if at != last_wait {
+            last_wait = at;
+            // Once per wait: where each job worker is (no per-worker state is
+            // exposed, so its frame: a sleep shows as the jobidle hook's
+            // short_sleep, a job or poll as guest code).
+            let tids: Vec<u32> = match crate::thread::THREADS.try_lock() {
+                Some(t) => t
+                    .iter()
+                    .filter(|g| g.exited.try_lock().is_some_and(|e| e.is_none()))
+                    .map(|g| (g.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32, g.name()))
+                    .filter(|(tid, n)| *tid != 0 && n.starts_with("BPE JobWorkerThread"))
+                    .map(|(tid, _)| tid)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let states: Vec<String> = tids.iter().filter_map(|&tid| label_of(tid, ours, &mut guest_labels)).collect();
+            if let Some(p) = STARVED.lock().as_mut() {
+                p.waits += 1;
+                for l in states {
+                    *p.workers.entry(l).or_default() += 1;
+                }
+            }
+        }
+        let tid = crate::gpu::LAST_SUB_TID.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(label) = label_of(tid, ours, &mut guest_labels) else { continue };
+        if let Some(p) = STARVED.lock().as_mut() {
+            p.samples += 1;
+            *p.labels.entry(label).or_default() += 1;
+        }
+    }
+}
+
+fn starved_report(p: &Starved) -> String {
+    let top = |m: &HashMap<String, u64>, n: usize| {
+        let total: u64 = m.values().sum::<u64>().max(1);
+        let mut v: Vec<(&String, &u64)> = m.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        v.iter().take(n).map(|(l, c)| format!("      {:5.1}%  {:6}  {l}\n", **c as f64 * 100.0 / total as f64, c)).collect::<String>()
+    };
+    format!(
+        "    starved-window profile: {} starved waits (over 300 us) seen, {} samples of the last submitter\n    submitter by label (top 20):\n{}    job workers once per wait by label (frame; sleep = short_sleep in the jobidle hook):\n{}",
+        p.waits,
+        p.samples,
+        top(&p.labels, 20),
+        top(&p.workers, 20)
+    )
 }
 
 /// A thread's kind: its name without trailing digits or a CPU suffix.
@@ -95,6 +204,9 @@ fn sampler() {
 
 /// Clears the samples (`profile reset`).
 pub fn reset() {
+    if let Some(p) = STARVED.lock().as_mut() {
+        *p = Starved::default();
+    }
     if let Some(p) = PROFILE.lock().as_mut() {
         p.labels.clear();
         p.kinds.clear();
@@ -106,6 +218,9 @@ pub fn reset() {
 /// CPUs' worth over the window), then the CPU time by label overall and for
 /// the busiest kinds.
 pub fn report() -> String {
+    if let Some(p) = STARVED.lock().as_ref() {
+        return starved_report(p);
+    }
     let g = PROFILE.lock();
     let Some(p) = g.as_ref() else { return String::new() };
     let secs = p.since.elapsed().as_secs_f64().max(1e-3);

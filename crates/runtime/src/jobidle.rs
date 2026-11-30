@@ -33,6 +33,92 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 /// (`DS_IDLE_CENSUS=1`: polling, watching and the sleeps' overhead)].
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Starve-ending submit classifier (`DS_PROFILE_GUEST=3`), see
+/// `note_starved_submit`. [0] submits ending a wait, [1] of them under
+/// 300 us, [2] same thread as the previous submitter (starved ones), then per
+/// class (S1, S2, B in an HLE wait, B work or spin, L, X) a count at 3+2c and
+/// a sum of ages (us) at 4+2c, [15] S sleep overlap sum, [16] S sum of
+/// (submit - last wake), [17..20) its bins under 100 / 100-300 / over 300 us,
+/// [20] L sum of (run_at - wait start).
+static CLASS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+const RING: usize = 12;
+
+thread_local! {
+    /// (from, to, tag) in process_time_us; tag 0: a jobidle sleep, 1: an HLE
+    /// wait. `to == 0`: empty.
+    static MARKS: [Cell<(u64, u64, u8)>; RING] = const { [const { Cell::new((0, 0, 0)) }; RING] };
+    static NEXT: Cell<usize> = const { Cell::new(0) };
+    /// When this thread last began a job (0: never one).
+    static RUN_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline]
+fn mode() -> bool {
+    crate::guestprof::STARVED_MODE.load(Ordering::Relaxed)
+}
+
+/// Keeps a (from, to) span of this thread (`tag` 0: sleep, 1: HLE wait).
+pub fn mark(from: u64, to: u64, tag: u8) {
+    let n = NEXT.with(|c| {
+        let n = c.get();
+        c.set(if n + 1 == RING { 0 } else { n + 1 });
+        n
+    });
+    MARKS.with(|m| m[n].set((from, to.max(1), tag)));
+}
+
+/// The graphics queue's submit that ends a starved wait that began at
+/// `at_us`: classifies the submitting thread from its own marks. Runs under
+/// the queue's pending lock: thread-local reads and relaxed adds only.
+pub fn note_starved_submit(at_us: u64, same_thread: bool) {
+    let now = crate::hle::kernel::time::process_time_us();
+    let age = now.saturating_sub(at_us);
+    CLASS[0].fetch_add(1, Ordering::Relaxed);
+    if age < 300 {
+        CLASS[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if same_thread {
+        CLASS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    let run_at = RUN_AT.with(Cell::get);
+    let (mut sleep_ov, mut hle_ov, mut last_end, mut any) = (0u64, 0u64, 0u64, false);
+    MARKS.with(|m| {
+        for e in m.iter() {
+            let (f, t, tag) = e.get();
+            if t == 0 {
+                continue;
+            }
+            let ov = t.min(now).saturating_sub(f.max(at_us));
+            if tag == 0 {
+                any = true;
+                sleep_ov += ov;
+                if t <= now && t > last_end {
+                    last_end = t;
+                }
+            } else {
+                hle_ov += ov;
+            }
+        }
+    });
+    let class = if run_at == 0 && !any {
+        5
+    } else if sleep_ov > 0 {
+        let since = now.saturating_sub(last_end);
+        CLASS[15].fetch_add(sleep_ov, Ordering::Relaxed);
+        CLASS[16].fetch_add(since, Ordering::Relaxed);
+        CLASS[if since < 100 { 17 } else if since < 300 { 18 } else { 19 }].fetch_add(1, Ordering::Relaxed);
+        if last_end <= run_at { 0 } else { 1 }
+    } else if run_at < at_us {
+        if hle_ov > 0 { 2 } else { 3 }
+    } else {
+        CLASS[20].fetch_add(run_at - at_us, Ordering::Relaxed);
+        4
+    };
+    CLASS[3 + 2 * class].fetch_add(1, Ordering::Relaxed);
+    CLASS[4 + 2 * class].fetch_add(age, Ordering::Relaxed);
+}
+
 /// A worker's streak without work.
 #[derive(Clone, Copy, Default)]
 struct Streak {
@@ -103,7 +189,12 @@ fn nothing_found() {
         return;
     }
     let t = std::time::Instant::now();
+    let m = mode();
+    let from = if m { crate::hle::kernel::time::process_time_us() } else { 0 };
     crate::thread::short_sleep(std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1)));
+    if m {
+        mark(from, crate::hle::kernel::time::process_time_us(), 0);
+    }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if !st.slept {
@@ -133,6 +224,9 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
 
 /// The worker runs a job: its streak ends (a watcher stops watching).
 pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
+    if mode() {
+        RUN_AT.with(|c| c.set(crate::hle::kernel::time::process_time_us().max(1)));
+    }
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -160,8 +254,10 @@ pub fn status() -> String {
     }
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
+    let c: Vec<u64> = CLASS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let classes = if mode() { class_line(&c) } else { String::new() };
     format!(
-        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n",
+        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}",
         crate::gpu::tune::job_idle(),
         crate::gpu::tune::job_sleep(),
         crate::gpu::tune::job_watch(),
@@ -173,3 +269,26 @@ pub fn status() -> String {
         v[2]
     )
 }
+
+/// The classifier's cumulative line (the test diffs it around each dump).
+fn class_line(c: &[u64]) -> String {
+    let starved: u64 = (0..6).map(|i| c[3 + 2 * i]).sum();
+    let names = ["S1 slept in wait, took job", "S2 slept inside job", "B1 HLE wait inside job", "B2 work or spin", "L late take", "X not a worker"];
+    let mut s = format!("    starve-ending submits: {} (under 300 us {}, over {}; same thread as previous {})\n", c[0], c[1], starved, c[2]);
+    for (i, n) in names.iter().enumerate() {
+        let (k, a) = (c[3 + 2 * i], c[4 + 2 * i]);
+        s.push_str(&format!("      {n}: {k} ({:.1}%), mean age {:.0} us\n", 100.0 * k as f64 / starved.max(1) as f64, a as f64 / k.max(1) as f64));
+    }
+    let sn = (c[3] + c[5]).max(1) as f64;
+    s.push_str(&format!(
+        "      S sleep overlap mean {:.0} us, since last wake mean {:.0} us (under 100 us {}, 100-300 us {}, over 300 us {}); L late-take mean {:.0} us\n",
+        c[15] as f64 / sn,
+        c[16] as f64 / sn,
+        c[17],
+        c[18],
+        c[19],
+        c[20] as f64 / c[11].max(1) as f64
+    ));
+    s
+}
+

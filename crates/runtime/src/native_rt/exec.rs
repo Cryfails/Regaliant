@@ -1495,12 +1495,11 @@ fn chunk_us() -> u64 {
 /// ACQUIRE_MEM (64).
 static EVENTS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 
-/// `native set <name> 0|1` (control, A/B tests while the game runs): `stretch`, `lightwrites`.
+/// `native set <name> 0|1` (control, A/B tests while the game runs): `stretch`.
 pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
     let v = match name {
         "stretch" => &::native::exec::AB_STRETCH,
-        "lightwrites" => &::native::exec::AB_LIGHT_WRITES,
-        _ => return Err(format!("no switch {name} (stretch, lightwrites)")),
+        _ => return Err(format!("no switch {name} (stretch)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -9021,11 +9020,8 @@ impl Run {
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
                 }
-                // (RELEASE_MEM and WRITE_DATA write after the work before them; with
-                // `light_writes` the title's waits order what their labels release.)
-                if !::native::exec::light_writes() {
-                    self.ex.order_why(0);
-                }
+                // (RELEASE_MEM and WRITE_DATA write after the work before them.)
+                self.ex.order_why(0);
                 let due = self.ex.submitted() + 1;
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);

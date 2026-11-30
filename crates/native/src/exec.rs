@@ -347,22 +347,12 @@ pub(crate) struct IItem {
     hash: u64,
 }
 
-/// A CP write's words (labels, WRITE_DATA) ordered for what reads them after by a barrier from the
-/// transfer stage, not a full one, and none before them (the title's waits order the work its
-/// labels release, `Op::Wait`'s barrier): ~0.5-1.3 flips a second more in four of the short
-/// test's five windows, run -215816. `DS_NATIVE_EXEC_LIGHT_WRITES=0`: a full barrier before and
-/// after each, as before 2026-11-30 night.
-pub fn light_writes() -> bool {
-    ab(&AB_LIGHT_WRITES, || std::env::var("DS_NATIVE_EXEC_LIGHT_WRITES").ok().as_deref() != Some("0"))
-}
-
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
 /// Switches an A/B test sets while the game runs (`native set <name> 0|1`): 0 off, 1 on, 2 not yet
 /// read from the environment.
 pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-pub static AB_LIGHT_WRITES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// A switch's state (`AB_*`), from the environment the first time.
 pub fn ab(v: &std::sync::atomic::AtomicU8, env: impl Fn() -> bool) -> bool {
@@ -1781,13 +1771,7 @@ impl Exec {
         let cb = self.cb()?;
         let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
         unsafe { self.gpu.device.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
-        // (`light_writes`: what reads the words after waits for the write alone, not for all the work
-        // before it.)
-        if light_writes() {
-            self.need_light();
-        } else {
-            self.need_full();
-        }
+        self.need_full();
         self.stats.writes += 1;
         Ok(())
     }

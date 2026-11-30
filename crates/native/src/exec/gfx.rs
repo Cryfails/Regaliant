@@ -166,6 +166,38 @@ pub(super) struct Batch {
     guards: Vec<super::guard::GuardJob>,
     pub(super) draws: Vec<BatchDraw>,
     writes: bool,
+    /// `Exec::draw_join` of its draws: all that write may share it, the spans of what they read
+    /// and of what they write.
+    jok: bool,
+    rspan: Option<(u64, u64)>,
+    wspan: Option<(u64, u64)>,
+}
+
+/// `DS_NATIVE_EXEC_JOIN_WRITES=0`: a draw that writes memory ends its batch of draws, as before
+/// 2026-11-30. Otherwise a draw joins a batch whose draws write memory when it reads none of what
+/// they write, writes none of what they read, and it and they write no image and no buffer they
+/// also read but by atomics (`Exec::draw_join`): ~735 of ~870 rendering instances a heavy flip
+/// were begun after such draws (run -034113), each with its own copies and guard passes.
+fn join_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_JOIN_WRITES").ok().as_deref() != Some("0"))
+}
+
+/// Batches of writing draws not joined (`draw`): the join off, the batch's writing draws not
+/// joinable, the draw not joinable, it reads what they write, it writes what they read; and an
+/// example of each.
+pub static JOIN_WHY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub static JOIN_EXAMPLE: std::sync::Mutex<[String; 5]> = std::sync::Mutex::new([String::new(), String::new(), String::new(), String::new(), String::new()]);
+
+fn spans_meet(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
+    matches!((a, b), (Some((a0, a1)), Some((b0, b1))) if a0 < b1 && b0 < a1)
+}
+
+fn span_union(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+        (x, None) | (None, x) => x,
+    }
 }
 
 impl Exec {
@@ -467,11 +499,38 @@ impl Exec {
         self.rec_loads = [Vec::new(), Vec::new()];
         // (Other targets, a barrier due, no command buffer, or a batch a draw that writes memory
         // ended: the batch so far recorded, the barrier after it, and a new batch.)
-        if self.cb.is_none() || self.dirty || self.batch.as_ref().is_none_or(|b| b.key != key || b.writes) {
+        let (jok, rs, ws) = self.draw_join;
+        let joins = |b: &Batch| b.key == key && (!b.writes || (join_writes() && b.jok && jok && !spans_meet(rs, b.wspan) && !spans_meet(ws, b.rspan)));
+        if self.cb.is_none() || self.dirty || self.batch.as_ref().is_none_or(|b| !joins(b)) {
+            let why = if self.cb.is_none() {
+                1
+            } else if self.dirty {
+                2
+            } else {
+                match self.batch.as_ref() {
+                    None => 0,
+                    Some(b) if b.key != key => 3,
+                    Some(_) => 4,
+                }
+            };
+            self.stats.batch_why[why] += 1;
+            // (Why a batch whose draws write memory was not joined: counted, and logged with an
+            // example every 200,000.)
+            if why == 4 {
+                use std::sync::atomic::Ordering;
+                let b = self.batch.as_ref().unwrap();
+                let k = if !join_writes() { 0 } else if !b.jok { 1 } else if !jok { 2 } else if spans_meet(rs, b.wspan) { 3 } else { 4 };
+                let n = JOIN_WHY[k].fetch_add(1, Ordering::Relaxed);
+                if n % 50_000 == 0 {
+                    if let Ok(mut g) = JOIN_EXAMPLE.lock() {
+                        g[k] = format!("reads {rs:x?}, writes {ws:x?}; the batch's reads {:x?}, writes {:x?}", b.rspan, b.wspan);
+                    }
+                }
+            }
             self.cb_in(false)?;
             let mut colors = [None; 8];
             colors[..ncol].copy_from_slice(&t.colors[..ncol]);
-            self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: Vec::new(), guards: Vec::new(), draws: Vec::new(), writes: false });
+            self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: Vec::new(), guards: Vec::new(), draws: Vec::new(), writes: false, jok: true, rspan: None, wspan: None });
         }
         self.stats.ring_loads += copies.iter().map(|r| r.size / 4).sum::<u64>();
         let b = self.batch.as_mut().unwrap();
@@ -479,6 +538,11 @@ impl Exec {
         b.guards.extend(guard);
         b.draws.push(BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None, hash: 0 });
         b.writes |= self.draw_writes;
+        if self.draw_writes {
+            b.jok &= jok;
+        }
+        b.rspan = span_union(b.rspan, rs);
+        b.wspan = span_union(b.wspan, ws);
         if matches!(args, DrawArgs::Indirect { .. }) {
             self.stats.indirect += 1;
         }

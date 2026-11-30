@@ -1472,6 +1472,13 @@ fn look_runs() -> bool {
 }
 const LOOK_RUN_MAX: usize = 64;
 
+/// `DS_NATIVE_ALONE_LOOK_GAP=<windows>`: a take's due windows at most that many apart looked at in
+/// one query with those between them (0, by default: neighbours only).
+fn look_gap() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_ALONE_LOOK_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// `DS_NATIVE_ALONE_MERGED_TAKES=0`: a take before every command, as before 2026-11-30. Otherwise
 /// one take a stretch of a submission (its start to a wait, a wait to the next or to its end), at
 /// the stretch's start: the walk lists a whole submission at once, so the title's writes its
@@ -1976,7 +1983,7 @@ struct TimeRep {
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
     /// runs, so far.
-    counts: [u64; 17],
+    counts: [u64; 22],
 }
 
 /// The flips among `ops`.
@@ -2468,6 +2475,9 @@ fn watch_at() -> Option<u64> {
 static WATCH_FROM: OnceLock<u64> = OnceLock::new();
 
 /// A pipeline key's part for its images' classes: two bits each, in handle order.
+/// A draw's colour and depth targets and their attachment views (`Run::last_tgt`).
+type LastTargets = ([Option<super::draws::Surface>; 8], Option<(super::draws::Surface, bool)>, [Option<ash::vk::ImageView>; 8], Option<(ash::vk::ImageView, bool)>);
+
 /// A graphics pipeline key's parts (`Run::draw`): the stages' image classes, the programs, the
 /// baked state, the pixel stage's state, the vertex stage's wave size and its start instance SGPR.
 type GfxKeyParts = (u64, u64, usize, Option<usize>, ::native::exec::GfxDesc, super::draws::PsState, bool, Option<u16>);
@@ -2778,6 +2788,9 @@ struct DrawOp {
     args_after: Vec<u64>,
     /// Alone mode: the buffer ranges its programs store to that are written back (`alone_wb`).
     wb: Vec<(u64, u64)>,
+    /// `Exec::draw_join`: whether it may share a rendering instance with draws before it that write
+    /// memory, and the spans of the memory it reads and writes.
+    join: (bool, Option<(u64, u64)>, Option<(u64, u64)>),
 }
 
 /// A write that reached a surface's fast-clear metadata: the surface, its
@@ -5279,6 +5292,40 @@ impl Front {
             _ => Vec::new(),
         };
         let args_note = if args_note.is_empty() { args_note } else { args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}")) };
+        // (`Exec::draw_join`: what the draw reads and writes of memory, as spans, and whether it may
+        // share a rendering instance with draws before it that write: it writes no image and no
+        // buffer it also reads but by atomics, and every buffer it writes has its range.)
+        let join = {
+            let grow = |s: &mut Option<(u64, u64)>, a: u64, n: u64| {
+                let e = a.saturating_add(n.max(1));
+                *s = Some(s.map_or((a, e), |(lo, hi)| (lo.min(a), hi.max(e))));
+            };
+            let (mut ok, mut rs, mut ws) = (true, None, None);
+            for (s, ranges) in stages.iter().zip(&stage_ranges) {
+                for (r, x) in s.prog.plan.resources.iter().enumerate() {
+                    if x.written && (!matches!(x.kind, rdna::analysis::ResKind::Buffer | rdna::analysis::ResKind::Global) || (x.read && !x.atomic) || !ranges.iter().any(|&(i, _, _)| i == r)) {
+                        ok = false;
+                    }
+                }
+                for &(r, base, size) in ranges {
+                    if s.prog.plan.resources.get(r).is_some_and(|x| x.written) {
+                        grow(&mut ws, base, size);
+                    } else {
+                        grow(&mut rs, base, size);
+                    }
+                }
+                for &(_, a, n) in &s.sources().loads {
+                    grow(&mut rs, a & !3, 4 * n as u64);
+                }
+            }
+            if let Some((a, n)) = plan.indices {
+                grow(&mut rs, a, n);
+            }
+            for &(a, n) in &plan.reads {
+                grow(&mut rs, a, n);
+            }
+            (ok, rs, ws)
+        };
         let vs_images: Vec<u64> = stages[vs.unwrap()].sources().images.iter().map(|&(_, a, _)| a).collect();
         let ps_images: Vec<u64> = ps.map_or(Vec::new(), |i| stages[i].sources().images.iter().map(|&(_, a, _)| a).collect());
         // (The stages' records and user data moved into the op, not copied: ~3% of the walk in
@@ -5289,7 +5336,7 @@ impl Front {
             Some((p, w, rec, src)) => (Some((p, w, rec)), Some(src)),
             None => (None, None),
         };
-        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, vs_images, ps_images, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
+        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, vs_images, ps_images, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -6365,6 +6412,10 @@ struct Run {
     /// The last draw's pipeline key and what it was made of (`draw`): the next draw with the same
     /// takes it without hashing them again.
     last_gfx_key: Option<(GfxKeyParts, u64)>,
+    /// The last draw's targets and their attachment views (`draw`), and whether the op before
+    /// this one was a draw: a draw right after another with the same targets takes their views.
+    last_tgt: Option<LastTargets>,
+    prev_draw: bool,
     blocked: HashMap<u32, Instant>,
     flips: u64,
     /// Flips received (in submissions, run or not).
@@ -7167,7 +7218,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -7231,7 +7282,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16));
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21));
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
@@ -7546,13 +7597,22 @@ impl Run {
         due.sort_unstable();
         due.dedup();
         let run_max = if look_runs() { LOOK_RUN_MAX } else { 1 };
+        // (`look_gap`: windows due a few apart looked at in one query, those between them with them.)
+        let gap = if look_runs() { look_gap() } else { 0 };
         let mut i = 0;
         while i < due.len() {
             let mut j = i + 1;
-            while j < due.len() && due[j] == due[j - 1] + 1 && j - i < run_max {
+            while j < due.len() && due[j] <= due[j - 1] + 1 + gap && ((due[j] - due[i]) as usize) < run_max {
                 j += 1;
             }
             let (w0, w1) = ((due[i] << sh).max(base), ((due[j - 1] + 1) << sh).min(base + 64 * words as u64));
+            if gap > 0 {
+                for k in i + 1..j {
+                    for win in due[k - 1] + 1..due[k] {
+                        self.taken.insert(win, LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1);
+                    }
+                }
+            }
             i = j;
             let mut w = Vec::new();
             if super::ww::dirty(w0, w1, &mut w) {
@@ -7931,6 +7991,7 @@ impl Run {
         }
         let tk = Tick::now();
         let before = (self.stats.pipes + self.stats.gfx_pipes, self.img.stats.now_fills + self.img.stats.refills, self.ex.stats.binds, self.ex.stats.wait_ns, self.stats.t_frame_wait);
+        let is_draw = matches!(o, Op::Draw(_));
         let r = match o {
             Op::Take(ranges, at) => self.take_op(ranges, at),
             Op::Upload(mut v) => {
@@ -8085,6 +8146,12 @@ impl Run {
             }
             Op::Flip(buffer, tag) => {
                 self.flips += 1;
+                // (Why batches of writing draws were not joined, every 600 flips: `gfx::JOIN_WHY`.)
+                if self.flips % 600 == 0 {
+                    let w: Vec<u64> = ::native::exec::JOIN_WHY.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+                    let ex = ::native::exec::JOIN_EXAMPLE.lock().map(|g| g.clone()).unwrap_or_default();
+                    crate::info!("native exec: batches of writing draws not joined so far: the join off {}, the batch's writers not joinable {} ({}), the draw not joinable {} ({}), it reads what they write {} ({}), it writes what they read {} ({})", w[0], w[1], ex[1], w[2], ex[2], w[3], ex[3], w[4], ex[4]);
+                }
                 // (`DS_NATIVE_EXEC_GPU_PROFILE=<executor flip>`: that flip's work timed command by
                 // command on the GPU.)
                 if GPROF_REQ.swap(false, Ordering::Relaxed) {
@@ -8340,6 +8407,7 @@ impl Run {
             }
             Op::Guest(g) => self.guest(*g),
         };
+        self.prev_draw = is_draw;
         let took = tk.elapsed();
         self.stats.t_kinds[ok] += took;
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)
@@ -9142,19 +9210,32 @@ impl Run {
             None => None,
         };
         let t_prep = Tick::now();
-        let mut colors = [None; 8];
-        for (n, c) in p.colors.iter().enumerate() {
-            if let Some(s) = c {
-                colors[n] = Some(self.img.target_view(&mut self.ex, s).map_err(|e| format!("colour target {n}: {e}"))?);
+        // (A draw right after another with the same targets takes their views: looked up for every
+        // draw they were ~3.2 ms of a heavy flip, run -033612. The depth target's feed is asked
+        // every time: it follows what other work wrote.)
+        let same = self.prev_draw && self.last_tgt.as_ref().is_some_and(|c| c.0 == p.colors && c.1 == p.depth);
+        let (colors, depth) = if same {
+            let c = self.last_tgt.as_ref().unwrap();
+            (c.2, c.3)
+        } else {
+            let mut colors = [None; 8];
+            for (n, c) in p.colors.iter().enumerate() {
+                if let Some(s) = c {
+                    colors[n] = Some(self.img.target_view(&mut self.ex, s).map_err(|e| format!("colour target {n}: {e}"))?);
+                }
             }
-        }
-        let depth = match &p.depth {
-            Some((s, st)) => Some((self.img.target_view(&mut self.ex, s).map_err(|e| format!("depth target: {e}"))?, *st)),
-            None => None,
+            let depth = match &p.depth {
+                Some((s, st)) => Some((self.img.target_view(&mut self.ex, s).map_err(|e| format!("depth target: {e}"))?, *st)),
+                None => None,
+            };
+            self.last_tgt = Some((p.colors, p.depth, colors, depth));
+            (colors, depth)
         };
         if let Some((s, _)) = &p.depth {
             self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
-            self.img.note_stencil(s.stencil, &s.key);
+            if !same {
+                self.img.note_stencil(s.stencil, &s.key);
+            }
         }
         let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
             let mut a = ash::vk::ImageAspectFlags::empty();
@@ -9218,6 +9299,7 @@ impl Run {
         let probe = stencil_probe_on() && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
         self.ex.stencil_probe = probe;
         self.ex.draw_writes = writes;
+        self.ex.draw_join = d.join;
         if indirect_log_flip() != 0 && self.flips == indirect_log_flip() {
             static LINES: AtomicU32 = AtomicU32::new(0);
             if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, index } = p.args {
@@ -9236,6 +9318,7 @@ impl Run {
         self.stats.draw_parts[3] += t_rec - t_tgt;
         self.ex.stencil_probe = false;
         self.ex.draw_writes = false;
+        self.ex.draw_join = (false, None, None);
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         r?;
@@ -9920,7 +10003,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), last_gfx_key: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

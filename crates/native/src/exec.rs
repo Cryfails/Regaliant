@@ -21,7 +21,7 @@ mod share;
 mod images;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
-pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets};
+pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
 use std::collections::VecDeque;
@@ -272,6 +272,9 @@ pub struct Stats {
     pub run_dispatches: u64,
     pub runs: u64,
     pub run_breaks: u64,
+    /// Batches of draws begun (`gfx::draw`) for: no batch open (another command ended it), no
+    /// command buffer, a barrier due, other targets, the open batch's draws writing memory.
+    pub batch_why: [u64; 5],
     /// Alone mode's write-backs (`wb_copy_many`): ranges copied and their bytes, waits for older
     /// copies to be released (and their time), and copies left out after a wait's 5 s limit.
     pub wb_copies: u64,
@@ -403,6 +406,11 @@ pub struct Exec {
     /// The next draw writes memory (its stages store): the batch it joins ends after it, so that no
     /// later draw's copies or guard pass are recorded before it (set by the caller).
     pub draw_writes: bool,
+    /// The next draw's memory as the walk found it (`gfx::draw`'s batches): whether it may share
+    /// a rendering instance with draws before it that write memory (it writes no image, and no
+    /// buffer it also reads but by atomics), the span of the memory it reads (buffers, indices,
+    /// indirect arguments, its records' loads) and of the buffers it writes.
+    pub draw_join: (bool, Option<(u64, u64)>, Option<(u64, u64)>),
     /// The command buffers begun (a recording's serial), and the graphics state the current one
     /// holds (`draw` sets only what changed: ~30 calls a draw were ~6.4 us of it, ~9,800 draws a
     /// frame at the gate).
@@ -476,7 +484,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size

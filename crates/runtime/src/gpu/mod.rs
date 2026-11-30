@@ -36,7 +36,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 241] = [
+    static ALL: [Tunable; 248] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -278,6 +278,13 @@ pub mod tune {
     Tunable { name: "prep_recycle", env: "DS_PREP_RECYCLE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "img_once", env: "DS_IMG_ONCE", default: 2, value: AtomicU64::new(UNSET) },
     Tunable { name: "sub_snap", env: "DS_SUB_SNAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "fuse_war", env: "DS_FUSE_WAR", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ingest", env: "DS_INGEST", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ingest_scout", env: "DS_INGEST_SCOUT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ingest_cap", env: "DS_INGEST_CAP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ingest_rec", env: "DS_INGEST_REC", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ingest_ser", env: "DS_INGEST_SER", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "ingest_cpus", env: "DS_INGEST_CPUS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1984,6 +1991,57 @@ pub mod tune {
     #[inline]
     pub fn sub_snap() -> u64 {
         get(240)
+    }
+
+    /// Fused groups whose later batch's hoisted prologue overwrites mirror pages an earlier batch of
+    /// the group reads (design-slabspike.md, `fuse_war`). 0 off (as before); 1 census (counted, no
+    /// change). Modes 2 (do not hoist those) and 3 (check) come later. Live.
+    #[inline]
+    pub fn fuse_war() -> u64 {
+        get(241)
+    }
+
+    /// Record each run when the title submits it (design-bigfix.md, design-bigfix2.md, plan-sonnet.md
+    /// stage 2). 0 off (as before); 1 census of leads and idle helper time (needs DS_FLIGHTREC=1);
+    /// 2 census with the would-drop rate (costs helper CPU, no picture change). Live.
+    #[inline]
+    pub fn ingest() -> u64 {
+        get(242)
+    }
+
+    /// Scout decoder that plans runs at submission (plan-sonnet.md stage 4a). 0 off; 1 census;
+    /// 2 on (the CP takes the scout's plan after a start-state compare); 3 check (both plan, compared).
+    #[inline]
+    pub fn ingest_scout() -> u64 {
+        get(243)
+    }
+
+    /// Capture of CPU-written draw inputs at submission (plan-sonnet.md stage 4b). 0 off; 1 census;
+    /// 2 on; 3 check (staged bytes compared with memory at the draw).
+    #[inline]
+    pub fn ingest_cap() -> u64 {
+        get(244)
+    }
+
+    /// Record runs ahead on idle helpers, verify at arrival, commit in order (plan-sonnet.md
+    /// stage 4c). 0 off; 1 census; 2 on; 3 check (record both ways and compare); 4 always drop.
+    #[inline]
+    pub fn ingest_rec() -> u64 {
+        get(245)
+    }
+
+    /// Serial stretches recorded ahead as one-chunk runs (plan-sonnet.md stage 4c). 0 off; N: the
+    /// shortest serial stretch, in commands, that is recorded ahead.
+    #[inline]
+    pub fn ingest_ser() -> u64 {
+        get(246)
+    }
+
+    /// CPU mask for the ahead recorders (plan-sonnet.md stage 4d). 0: the helpers' own CPUs; else a
+    /// mask, written in decimal.
+    #[inline]
+    pub fn ingest_cpus() -> u64 {
+        get(247)
     }
 
     /// `forward_compute` is not 0.

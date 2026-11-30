@@ -399,6 +399,22 @@ pub struct Cp {
     pub(super) held: Option<Box<HeldCp>>,
     /// The graphics queue's command processor (`gpu-gfx`).
     main_gfx: bool,
+    /// The scout's command processor (`gpu::scout`, `tune ingest_scout`): plans, never executes.
+    scout: bool,
+    /// Scout: the timestamp addresses its scan passed, and where its scan broke.
+    scout_ts: Vec<u64>,
+    scan_brk: u64,
+    /// `tune ingest_scout` 3: the timestamps this command processor's own scan wrote for the run.
+    ts_log: Vec<u64>,
+    /// When this command processor's last label wait ended (the lead of a run planned after it).
+    last_label_end: Option<Instant>,
+    /// The check of the scout's plan being used, until its run's chunks are planned.
+    scout_cur: Option<Box<ScoutCheck>>,
+    /// A scan-only plan of the scout taken at `plan_ahead`, for `par_plan` (the same run).
+    scout_keep: Option<Box<ScoutKeep>>,
+    /// The key of the last scout lookup (one per run) and what it found.
+    scout_looked: (u64, usize, u64),
+    scout_look: Option<ScoutLook>,
     /// Recording past a parallel run (`tune past_runs`).
     past: Option<Box<Past>>,
     /// Recording past a label wait (`Cp::past_wait_ok`), and whether such a
@@ -600,7 +616,7 @@ pub(super) fn walk_chunk_state(st: &mut ChunkState, from: u64, to: u64) {
                 };
                 put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
             }
-            _ if Cp::acts_on_state(opc) => Cp::apply_state(st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i))),
+            _ if Cp::acts_on_state(opc) => Cp::apply_state::<false>(st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i))),
             _ => {}
         }
         c += 4 * (n + 1);
@@ -829,6 +845,131 @@ struct PrePlan {
     start: ChunkState,
     scan: PlanScan,
     chunks: PlanChunks,
+    /// Taken from the scout (`gpu::scout`): what the command processor still checks at its use.
+    scout: Option<Box<ScoutCheck>>,
+}
+
+/// What the command processor checks of a scout's plan before it uses it (`Cp::scout_find`,
+/// `Cp::par_plan`): the inputs the scout read when it planned that can have changed since.
+pub(super) struct ScoutCheck {
+    /// The planner's switches and counts (`Cp::scout_cfg`).
+    cfg: u64,
+    /// The run's bytes, [from, end of the packet that ended the scan), and their hash.
+    range: (u64, u64),
+    hash: u64,
+    /// The timestamps the scan passed (addresses, in order): written by the command processor.
+    ts: Vec<u64>,
+    /// The label wait that ended the scan (packet, 64-bit), which must still fail.
+    end_wait: Option<(u64, bool)>,
+    /// What the chunk walk read from memory: (address, value).
+    reads: Vec<(u64, u32)>,
+    /// The SH registers indirect draws set from arguments, in the scout's walk when it planned.
+    unknown: Vec<u32>,
+    /// When it was filed; whether a label wait before it was not released then.
+    filed: Instant,
+    spec: bool,
+}
+
+/// A run planned by the scout (`gpu::scout`): filed under (submission, command buffer, start).
+pub(super) struct ScoutPlan {
+    key: (u64, usize, u64),
+    end: u64,
+    scan: PlanScan,
+    /// The split run's chunks and the state it started from (None: not split).
+    chunks: Option<PlanChunks>,
+    start: Option<ChunkState>,
+    /// The indirect bases the scan used.
+    bases: (u64, u64),
+    check: Box<ScoutCheck>,
+    bytes: usize,
+}
+
+impl ScoutPlan {
+    pub(super) fn key(&self) -> (u64, usize, u64) {
+        self.key
+    }
+
+    /// Its size in memory, about.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn is_split(&self) -> bool {
+        self.chunks.is_some()
+    }
+
+    pub(super) fn is_spec(&self) -> bool {
+        self.check.spec
+    }
+}
+
+/// A scan-only plan of the scout taken at the stop "next run" (`Cp::plan_ahead`), kept for
+/// `Cp::par_plan`, which plans the same run next.
+struct ScoutKeep {
+    from: u64,
+    end: u64,
+    buf: usize,
+    sub: u64,
+    scan: PlanScan,
+    check: Box<ScoutCheck>,
+}
+
+/// A scout lookup's result, until the run's split is known (`Cp::scout_look_done`).
+struct ScoutLook {
+    ready: bool,
+    lead_ok: bool,
+    margin_us: u32,
+}
+
+/// Where the scout's walk of a command buffer stopped (`Cp::scout_buffer`).
+pub(super) enum ScoutStop {
+    /// The buffer's end.
+    End,
+    /// Before a FLIP packet; the walk goes on after it, at this address.
+    Flip(u64),
+    /// A run planned at the packet where the walk goes on.
+    Plan(Box<ScoutPlan>, u64),
+    /// A packet whose effect cannot be known (the cause).
+    Break(&'static str),
+}
+
+thread_local! {
+    /// The memory words the scout's chunk walk reads (`walk_rd32`; None: not recording).
+    static WALK_READS: std::cell::RefCell<Option<Vec<(u64, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A word of memory the walk of a command stream reads (indirect draws' arguments, loaded
+/// registers). The scout's walks (`REC`) read only mapped memory and keep what they read.
+#[inline(always)]
+unsafe fn walk_rd32<const REC: bool>(a: u64) -> u32 {
+    if !REC {
+        return unsafe { rd32(a) };
+    }
+    let v = if guest_readable(a, 4) { unsafe { rd32(a) } } else { 0 };
+    WALK_READS.with(|r| {
+        if let Some(l) = r.borrow_mut().as_mut() {
+            l.push((a, v));
+        }
+    });
+    v
+}
+
+/// A hash of command dwords (four lanes of multiply and xor over eight bytes each).
+fn hash_dwords(w: &[u32]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = [K, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
+    let mut it = w.chunks_exact(8);
+    for c in &mut it {
+        for (k, l) in h.iter_mut().enumerate() {
+            let v = c[2 * k] as u64 | (c[2 * k + 1] as u64) << 32;
+            *l = (*l ^ v).wrapping_mul(K).rotate_left(29);
+        }
+    }
+    let mut t = w.len() as u64;
+    for &x in it.remainder() {
+        t = (t ^ x as u64).wrapping_mul(K).rotate_left(29);
+    }
+    (h[0] ^ h[1].rotate_left(13) ^ h[2].rotate_left(27) ^ h[3].rotate_left(41) ^ t).wrapping_mul(K)
 }
 
 /// Runs planned ahead (`Cp::plan_ahead`): [made, taken, not taken (another run, a dropped
@@ -2749,6 +2890,16 @@ fn set_state(name: &str, s: String) {
 
 impl Cp {
     pub fn new(name: &str, compute: bool) -> Cp {
+        Self::build(name, compute, false)
+    }
+
+    /// The scout's command processor (`gpu::scout`): a graphics planner that never executes a
+    /// packet and makes no executor or workers.
+    pub(super) fn new_scout() -> Cp {
+        Self::build("gpu-scout", false, true)
+    }
+
+    fn build(name: &str, compute: bool, scout: bool) -> Cp {
         Cp {
             name: name.to_string(),
             last_draw: std::borrow::Cow::Borrowed(""),
@@ -2777,7 +2928,7 @@ impl Cp {
             depth: 0,
             exec: None,
             exec_failed: false,
-            fe2_view: (super::fe2::wanted() && super::fe2::views_on() && (compute || super::fe2::gfx_views())).then(|| super::fe2::view_cell(name)),
+            fe2_view: (!scout && super::fe2::wanted() && super::fe2::views_on() && (compute || super::fe2::gfx_views())).then(|| super::fe2::view_cell(name)),
             fence_pending: false,
             fence_kind: 0,
             pred: None,
@@ -2816,7 +2967,16 @@ impl Cp {
             passed: HashMap::new(),
             last_wait_epoch: 0,
             held: None,
-            main_gfx: name == "gpu-gfx",
+            main_gfx: name == "gpu-gfx" || scout,
+            scout,
+            scout_ts: Vec::new(),
+            scan_brk: 0,
+            ts_log: Vec::new(),
+            last_label_end: None,
+            scout_cur: None,
+            scout_keep: None,
+            scout_looked: (0, 0, 0),
+            scout_look: None,
             past: None,
             past_wait: None,
             settling: false,
@@ -3209,6 +3369,9 @@ impl Cp {
         if opc == op::RELEASE_MEM && !self.compute && self.main_gfx {
             let c = p(1);
             if (c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3) {
+                if super::tune::ingest_scout() == 3 {
+                    self.ts_log.push(addr64(p(2) & !3, p(3)));
+                }
                 cpu_timestamp(addr64(p(2) & !3, p(3)));
             }
         }
@@ -3233,6 +3396,23 @@ impl Cp {
         !self.compute && self.main_gfx && matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)
     }
 
+    /// The scan's pass of a packet its run holds: `run_pass`, the scout's without its effects.
+    #[inline(always)]
+    fn scan_pass(&mut self, opc: u32, p: &dyn Fn(u64) -> u32) -> Option<u8> {
+        if self.scout { self.scout_pass(opc, p) } else { self.run_pass(opc, p) }
+    }
+
+    /// `run_pass` for the scout's scan: the same answer without the planner's effects (no timestamp
+    /// written, no label read prepared); a timestamp's address is kept for the command processor
+    /// to write when it uses the plan.
+    fn scout_pass(&mut self, opc: u32, p: &dyn Fn(u64) -> u32) -> Option<u8> {
+        let k = self.run_pass_here(opc, p);
+        if k == Some(RUN_PASS_TS) {
+            self.scout_ts.push(addr64(p(2) & !3, p(3)));
+        }
+        k
+    }
+
     /// `run_pass` without preparing the label's read (the scan ahead).
     fn run_pass_here(&self, opc: u32, p: &dyn Fn(u64) -> u32) -> Option<u8> {
         if self.compute || !self.main_gfx {
@@ -3246,6 +3426,10 @@ impl Cp {
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
                 let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
                 if (c >> 4) & 3 != 1 || !valid(a, 8) {
+                    return None;
+                }
+                // (The scout reads mapped memory only.)
+                if self.scout && !guest_readable(a, 8) {
                     return None;
                 }
                 let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
@@ -3714,7 +3898,7 @@ impl Cp {
         )
     }
 
-    fn apply_state(st: &mut ChunkState, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn apply_state<const REC: bool>(st: &mut ChunkState, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         let set = |v: &mut Vec<u32>, space: Space, cap: usize, first: u32| {
             for i in 1..n {
                 put_reg(v, space, cap, (first + (i - 1) as u32) as usize, p(i));
@@ -3725,7 +3909,7 @@ impl Cp {
                 return;
             }
             for i in 0..count as u64 {
-                let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                let (o, val) = unsafe { (walk_rd32::<REC>(a + 8 * i), walk_rd32::<REC>(a + 8 * i + 4)) };
                 put_reg(v, space, cap, (o & 0xFFFF) as usize, val);
             }
         };
@@ -3759,7 +3943,7 @@ impl Cp {
                 if !index_ok {
                     return;
                 }
-                let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
+                let (bv, si) = unsafe { (walk_rd32::<REC>(a + 4 * k), walk_rd32::<REC>(a + 4 * (k + 1))) };
                 let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
                 let inst_loc = if inst_loc != 0 {
                     inst_loc
@@ -3787,7 +3971,7 @@ impl Cp {
                 let mut count = p(4);
                 if p(3) & (1 << 30) != 0 {
                     let ca = addr64(p(5), p(6));
-                    count = if valid(ca, 4) { count.min(unsafe { rd32(ca) }) } else { 0 };
+                    count = if valid(ca, 4) { count.min(unsafe { walk_rd32::<REC>(ca) }) } else { 0 };
                 }
                 let rec: u64 = if indexed { 20 } else { 16 };
                 let stride = if p(7) != 0 { p(7) as u64 } else { rec };
@@ -3801,7 +3985,7 @@ impl Cp {
                 }
                 let Some(i) = last else { return };
                 let a = first + i as u64 * stride;
-                let (bv, si) = unsafe { if indexed { (rd32(a + 12), rd32(a + 16)) } else { (rd32(a + 8), rd32(a + 12)) } };
+                let (bv, si) = unsafe { if indexed { (walk_rd32::<REC>(a + 12), walk_rd32::<REC>(a + 16)) } else { (walk_rd32::<REC>(a + 8), walk_rd32::<REC>(a + 12)) } };
                 let inst_loc = if inst_loc != 0 {
                     inst_loc
                 } else {
@@ -4016,7 +4200,7 @@ impl Cp {
                 sync = true;
             } else if let Some(k) = (cross && opc == op::EVENT_WRITE).then(|| run_event_kind(n, p(0))).flatten() {
                 pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[k] += 1;
-            } else if let Some(k) = self.run_pass(opc, &p) {
+            } else if let Some(k) = self.scan_pass(opc, &p) {
                 if k == RUN_PASS_WAIT {
                     passed.push((at, addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64));
                 }
@@ -4043,6 +4227,9 @@ impl Cp {
             }
             c = next;
         };
+        if self.scout {
+            self.scan_brk = run_end;
+        }
         // (`tune run_events`: events after its last command are left to this command processor,
         // with what follows them; so are label waits passed there.)
         let run_end = match pend {
@@ -4066,6 +4253,13 @@ impl Cp {
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
     fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool) -> PlanChunks {
+        self.plan_chunks_at::<false>(f, from, ends, run_end, n, chunks, chunk_min, sig, held_run, timing, None)
+    }
+
+    /// `plan_chunks` with the chunks' first commands given (`forced`: the scout's check mode
+    /// walks the states at its starts) and the walk's memory reads kept for the scout (`REC`).
+    #[allow(clippy::too_many_arguments)]
+    fn plan_chunks_at<const REC: bool>(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, forced: Option<&[usize]>) -> PlanChunks {
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
         let m = chunks - 1;
@@ -4074,9 +4268,11 @@ impl Cp {
         // commands, the rest to the workers' chunks.)
         let gfx = self.main_gfx && !self.compute;
         let cap = if gfx { super::tune::main_share() as usize } else { 0 };
+        // (The scout's plans are not counted as the command processor's.)
+        let stats = gfx && !self.scout;
         let by_weight = main_part(n, m, w, chunk_min, 0);
         let main_n = main_part(n, m, w, chunk_min, cap);
-        if gfx {
+        if stats {
             MAIN_SHARE[0].fetch_add(1, Ordering::Relaxed);
             MAIN_SHARE[1].fetch_add(by_weight as u64, Ordering::Relaxed);
             MAIN_SHARE[2].fetch_add(main_n as u64, Ordering::Relaxed);
@@ -4101,7 +4297,7 @@ impl Cp {
                 // before: its packets' signature or length changed), some, or all.)
                 let region = &rc.costs[main_n..n];
                 let known = region.iter().filter(|c| c.is_finite()).count();
-                if gfx {
+                if stats {
                     let k = if known == 0 {
                         4
                     } else if known < region.len() {
@@ -4114,7 +4310,9 @@ impl Cp {
                 // (`tune main_share`: with half of them measured or more, the others at a high
                 // estimate, `fill_unknown_costs`, instead of an equal-count split.)
                 let filled = (cap > 0 && known > 0 && known < region.len() && known * 2 >= region.len()).then(|| {
-                    MAIN_SHARE[7].fetch_add((region.len() - known) as u64, Ordering::Relaxed);
+                    if stats {
+                        MAIN_SHARE[7].fetch_add((region.len() - known) as u64, Ordering::Relaxed);
+                    }
                     fill_unknown_costs(&rc.costs, main_n, n)
                 });
                 let costs: &[f32] = filled.as_deref().unwrap_or(rc.costs.as_slice());
@@ -4124,20 +4322,24 @@ impl Cp {
                     (fs, expect)
                 })
             } else {
-                if gfx {
+                if stats {
                     MAIN_SHARE[4].fetch_add(1, Ordering::Relaxed);
                 }
                 None
             }
         };
-        if costed.is_some() {
+        if costed.is_some() && !self.scout {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
         let (costed, expect) = match costed {
             Some((fs, e)) => (Some(fs), e),
             None => (None, Vec::new()),
         };
-        let firsts: Vec<usize> = costed.unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
+        let firsts: Vec<usize> = match forced {
+            Some(fs) => fs.to_vec(),
+            None => costed.unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect()),
+        };
+        let expect = if forced.is_some() { Vec::new() } else { expect };
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
         // The state at each chunk's start.
         let mut st = self.chunk_state();
@@ -4178,19 +4380,19 @@ impl Cp {
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
-                        Self::apply_state(&mut st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                        Self::apply_state::<REC>(&mut st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i)));
                         PLAN_WALK[1].fetch_add(1, Ordering::Relaxed);
                         PLAN_WALK[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     // (Draws, dispatches, NOPs and events change no chunk state.)
-                    _ if Self::acts_on_state(opc) => Self::apply_state(&mut st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i))),
+                    _ if Self::acts_on_state(opc) => Self::apply_state::<REC>(&mut st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i))),
                     _ => {}
                 }
                 if timing {
                     PLAN_WALK[0].fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(st2) = check.as_mut() {
-                    Self::apply_state(st2, opc, n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                    Self::apply_state::<REC>(st2, opc, n, &|i: u64| f.rd(at + 4 * (1 + i)));
                 }
                 c += 4 * (n + 1);
             }
@@ -4258,7 +4460,7 @@ impl Cp {
                         }
                     }
                 }
-                Self::apply_state(&mut st, opc, n, &p);
+                Self::apply_state::<REC>(&mut st, opc, n, &p);
                 c += 4 * (n + 1);
             }
             st
@@ -4282,11 +4484,53 @@ impl Cp {
             super::flightrec::phase(super::flightrec::PH_PLAN);
         }
         self.pre_plan = None;
-        let scan = self.plan_scan(f, from, end);
+        // The scout's plan of this run (`tune ingest_scout`): mode 2 uses it; modes 1 and 3 plan as
+        // always and compare with it.
+        let mode = super::tune::ingest_scout();
+        let mut cen: Option<Box<ScoutPlan>> = None;
+        let mut kept: Option<Box<ScoutCheck>> = None;
+        let mut scan_in: Option<PlanScan> = None;
+        if mode != 0 && self.main_gfx && !self.compute {
+            self.scout_keep = None;
+            if let Some(p) = self.scout_find(f, from, end, false, false) {
+                if mode == 2 {
+                    let ScoutPlan { scan, chunks, start, check, .. } = *p;
+                    match (chunks, start) {
+                        (Some(chunks), Some(start)) => {
+                            self.scout_look_done(true);
+                            self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks, scout: Some(check) }));
+                            super::scout::count(super::scout::C_USED);
+                            PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+                            PLAN_AHEAD[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            return true;
+                        }
+                        _ => {
+                            scan_in = Some(scan);
+                            kept = Some(check);
+                        }
+                    }
+                } else {
+                    cen = Some(p);
+                }
+            }
+        }
+        let t_own = Instant::now();
+        let scan = match scan_in {
+            Some(scan) => {
+                super::scout::count(super::scout::C_USED);
+                scan
+            }
+            None => self.plan_scan(f, from, end),
+        };
+        if let Some(p) = &cen {
+            super::scout::cp_ns(super::scout::NS_REPLACEABLE, t_own.elapsed());
+            self.scout_cmp_scan(p, &scan);
+        }
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
         let chunk_min = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
         let chunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
+        self.scout_look_done(!(n < par_min || chunks < 2));
         if n < par_min || chunks < 2 {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
@@ -4294,11 +4538,21 @@ impl Cp {
             if ph {
                 super::flightrec::count(super::flightrec::C_LEFT);
             }
+            // (Kept for `par_plan`, which scans this run next.)
+            if let Some(check) = kept {
+                self.scout_keep = Some(Box::new(ScoutKeep { from, end, buf: self.cur_buf, sub: self.sub_index, scan, check }));
+            }
             return false;
         }
         let start = self.chunk_state();
-        let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, chunks, chunk_min, scan.sig, false, false);
-        self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks }));
+        let nchunks = chunks;
+        let t_own = Instant::now();
+        let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig, false, false);
+        if let Some(p) = &cen {
+            super::scout::cp_ns(super::scout::NS_REPLACEABLE, t_own.elapsed());
+            self.scout_cmp_chunks(p, &chunks, f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig);
+        }
+        self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks, scout: None }));
         PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
         PLAN_AHEAD[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         true
@@ -4308,13 +4562,20 @@ impl Cp {
     /// same command buffer and submission, not held, from the same state.
     fn take_pre_plan(&mut self, from: u64, end: u64, held_run: bool) -> Option<Box<PrePlan>> {
         let p = self.pre_plan.take()?;
-        if p.from == from && p.end == end && p.buf == self.cur_buf && p.sub == self.sub_index && !held_run && chunk_states_equal(&p.start, &self.chunk_state(), &[]) {
-            PLAN_AHEAD[1].fetch_add(1, Ordering::Relaxed);
-            Some(p)
-        } else {
-            PLAN_AHEAD[2].fetch_add(1, Ordering::Relaxed);
-            None
+        if p.from == from && p.end == end && p.buf == self.cur_buf && p.sub == self.sub_index && !held_run {
+            let cur = self.chunk_state();
+            if chunk_states_equal(&p.start, &cur, &[]) {
+                PLAN_AHEAD[1].fetch_add(1, Ordering::Relaxed);
+                return Some(p);
+            }
+            // (The scout's plan from another state: counted by it, and whether only SGPRs an
+            // indirect draw set differ.)
+            if let Some(chk) = &p.scout {
+                super::scout::note_state_reject(chk.spec, chunk_states_equal(&p.start, &cur, &chk.unknown));
+            }
         }
+        PLAN_AHEAD[2].fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     /// Why the run planned ahead at a stop "next run" (`plan_ahead`) is not pipelined (`tune
@@ -4361,6 +4622,8 @@ impl Cp {
     /// `from` into chunks when it is long enough: the first stays here, the
     /// others go to the workers' queue now (`gpu::par`).
     fn par_plan(&mut self, f: &Fetched, from: u64, end: u64) {
+        // (The scout's plan of the run before never outlives its call.)
+        self.scout_cur = None;
         if self.compute && super::tune::cp_classes() && self.name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()) == Some(super::tune::cp_classes_acb()) {
             self.handshake_census(f, from, end);
         }
@@ -4382,13 +4645,17 @@ impl Cp {
         // (`tune pipe_runs`: the run planned at the stop "next run" just settled, if this one.)
         let pipe_next = self.pipe_next.take().filter(|p| gating == 0 && !held_run && p.from == from && p.buf == self.cur_buf && p.sub == self.sub_index);
         // A plan made ahead at the stop "next run" (`plan_ahead`), taken when it is this run's.
-        let (scan, ahead) = match self.take_pre_plan(from, end, held_run) {
+        // (`tune ingest_scout`: the scout's plan of it: mode 2 takes it, modes 1 and 3 compare, `cen`.)
+        let mut cen: Option<Box<ScoutPlan>> = None;
+        let (scan, mut ahead) = match self.take_pre_plan(from, end, held_run) {
             Some(p) => {
                 let p = *p;
+                self.scout_cur = p.scout;
                 (p.scan, Some(p.chunks))
             }
             // (Pipelined only as planned ahead, the plan `pipe_not` looked at.)
             None if gating != 0 => return,
+            None if super::tune::ingest_scout() != 0 && self.main_gfx && !self.compute => self.scout_scan(f, from, end, held_run, &mut cen),
             None => (self.plan_scan(f, from, end), None),
         };
         let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev } = scan;
@@ -4412,6 +4679,9 @@ impl Cp {
         let chunks = ((k + 1) * super::par::split()).min(n / chunk_min);
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let chunks = if held_run { chunks.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { chunks };
+        if self.scout_look.is_some() {
+            self.scout_look_done(!(n < par_min || chunks < 2 || (held_run && n < super::tune::held_min())));
+        }
         if n < par_min || chunks < 2 || (held_run && n < super::tune::held_min()) {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
@@ -4552,10 +4822,25 @@ impl Cp {
         if gating != 0 && (self.exec.as_ref().is_none_or(|e| e.stopped) || self.held.as_ref().is_none_or(|h| h.stop.is_some())) {
             return;
         }
+        // (The scout's plan: what its chunk walk read is read again, after the arguments' sync;
+        // a word that changed: the chunks are planned now.)
+        if let Some(chk) = self.scout_cur.take() {
+            if ahead.is_some() && !self.scout_reads_hold(&chk) {
+                ahead = None;
+            }
+        }
         // The chunks: planned ahead, else now.
         let pc = match ahead {
             Some(pc) => pc,
-            None => self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some()),
+            None => {
+                let t_own = Instant::now();
+                let pc = self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some());
+                if let Some(p) = &cen {
+                    super::scout::cp_ns(super::scout::NS_REPLACEABLE, t_own.elapsed());
+                    self.scout_cmp_chunks(p, &pc, f, from, &ends, run_end, n, chunks, chunk_min, sig);
+                }
+                pc
+            }
         };
         let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, expect } = pc;
         lap.mark(4);
@@ -5665,6 +5950,10 @@ impl Cp {
                 *slot = (sum / (costs.len() - 1) as f64) as f32;
             }
         }
+        // (`tune ingest_scout`: the run's last chunk: its costs go to the scout's splits.)
+        if self.main_gfx && super::tune::ingest_scout() != 0 && first + costs.len() >= n {
+            super::scout::costs_publish(sig, &rc.costs);
+        }
     }
 
     /// The open stretch of serial commands ended (`tune ingest`).
@@ -6440,6 +6729,17 @@ impl Cp {
             }
             let at = cur;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
+            if Self::walk_packet::<false>(w, opcode, n, at, &p)? {
+                return Ok(true);
+            }
+            cur = at + 4 * (n + 1);
+        }
+        Ok(false)
+    }
+
+    /// One packet of `walk_state`'s walk: Ok(true) at a FLIP (the walk stops before it).
+    pub(super) fn walk_packet<const REC: bool>(w: &mut WalkState, opcode: u32, n: u64, at: u64, p: &dyn Fn(u64) -> u32) -> Result<bool, &'static str> {
+        {
             match opcode {
                 op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
                     pop::FLIP => {
@@ -6502,11 +6802,10 @@ impl Cp {
                             w.unknown.push(r);
                         }
                     }
-                    Self::apply_state(&mut w.st, opcode, n, &p);
+                    Self::apply_state::<REC>(&mut w.st, opcode, n, p);
                 }
-                _ => Self::apply_state(&mut w.st, opcode, n, &p),
+                _ => Self::apply_state::<REC>(&mut w.st, opcode, n, p),
             }
-            cur = at + 4 * (n + 1);
         }
         Ok(false)
     }
@@ -8618,6 +8917,11 @@ impl Cp {
         }
         ACTIVE_WAITS.lock().retain(|w| !std::sync::Arc::ptr_eq(&w.hit, &hit));
         ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if self.main_gfx && super::tune::ingest_scout() != 0 {
+            // (`tune ingest_scout`: the lead of the runs planned after this wait.)
+            self.last_label_end = Some(Instant::now());
+            super::scout::kick_label();
+        }
         if let Some(f) = self.wait_flag {
             f.store(false, Ordering::SeqCst);
         }
@@ -8776,6 +9080,11 @@ impl Cp {
                 super::capture::on_flip(n);
                 if !self.compute {
                     super::note_run_ahead();
+                    if self.main_gfx && self.depth == 1 && super::tune::ingest_scout() != 0 {
+                        let t = Instant::now();
+                        super::scout::at_flip(self.walk_start(), self.par_skip, self.sub_index, self.cur_buf, at + len);
+                        super::scout::cp_ns(super::scout::NS_PUBLISH, t.elapsed());
+                    }
                     if super::frameprobe::on() && self.name == "gpu-gfx" {
                         super::frameprobe::flip([&self.regs.ctx, &self.regs.sh, &self.regs.uc]);
                         super::frameprobe::flip_walk(self.walk_start(), at, len);
@@ -8788,6 +9097,7 @@ impl Cp {
             pop::FLIP => {
                 self.sync();
                 label_event(&self.name, b'F', 0, self.sub_index, 0, at);
+                let flip_len = 4 * (n + 3);
                 let handle = a(0) as i32;
                 let index = a(1) as i32;
                 let arg = addr64(a(3), a(4)) as i64;
@@ -8817,6 +9127,11 @@ impl Cp {
                 }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 super::capture::on_flip(n);
+                if self.main_gfx && self.depth == 1 && super::tune::ingest_scout() != 0 {
+                    let t = Instant::now();
+                    super::scout::at_flip(self.walk_start(), self.par_skip, self.sub_index, self.cur_buf, at + flip_len);
+                    super::scout::cp_ns(super::scout::NS_PUBLISH, t.elapsed());
+                }
             }
             pop::WAIT_SAFE_FOR_RENDERING => {
                 let (handle, index) = (a(0) as i32, a(1) as i32);
@@ -8940,6 +9255,514 @@ impl Cp {
             }
         }
         Flow::Next
+    }
+}
+
+/// Two walked states are the same: registers (SH registers an indirect draw set included), the
+/// command processor's own fields and the context stack's depth.
+pub(super) fn walk_same(a: &WalkState, b: &WalkState) -> bool {
+    chunk_states_equal(&a.st, &b.st, &[]) && a.stack.len() == b.stack.len()
+}
+
+/// The first field of two scans of the same run that differs (`tune ingest_scout` 3).
+fn scan_diff(a: &PlanScan, b: &PlanScan) -> Option<&'static str> {
+    if a.ends != b.ends {
+        Some("ends")
+    } else if a.args != b.args {
+        Some("args")
+    } else if a.passed != b.passed {
+        Some("passed")
+    } else if a.own_waits != b.own_waits {
+        Some("own_waits")
+    } else if a.cp_writes != b.cp_writes {
+        Some("cp_writes")
+    } else if a.sync != b.sync {
+        Some("sync")
+    } else if a.sig != b.sig {
+        Some("sig")
+    } else if a.why != b.why {
+        Some("why")
+    } else if a.run_end != b.run_end {
+        Some("run_end")
+    } else if a.ev != b.ev {
+        Some("ev")
+    } else if a.serial != b.serial {
+        Some("serial")
+    } else if a.first_ev != b.first_ev {
+        Some("first_ev")
+    } else {
+        None
+    }
+}
+
+/// The registers (and fields) where two states differ, up to six: space:index scout -> command
+/// processor.
+fn state_diff_str(a: &ChunkState, b: &ChunkState) -> String {
+    let mut out = Vec::new();
+    for (name, x, y) in [("ctx", &a.regs.ctx, &b.regs.ctx), ("sh", &a.regs.sh, &b.regs.sh), ("uc", &a.regs.uc, &b.regs.uc)] {
+        for i in 0..x.len().max(y.len()) {
+            let (u, v) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+            if u != v && out.len() < 6 {
+                out.push(format!("{name}:{i:#x} {u:#x} -> {v:#x}"));
+            }
+        }
+    }
+    if (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base) {
+        out.push("fields".to_string());
+    }
+    out.join(", ")
+}
+
+/// A state's size in memory, about.
+fn state_bytes(s: &ChunkState) -> usize {
+    4 * (s.regs.ctx.len() + s.regs.sh.len() + s.regs.uc.len()) + 64
+}
+
+/// The scout decoder (`gpu::scout`, `tune ingest_scout`): the scout's walk and plans, and the
+/// graphics command processor's lookups and checks.
+impl Cp {
+    pub(super) fn scout_skip(&self) -> (u64, u64) {
+        self.par_skip
+    }
+
+    pub(super) fn scout_set_skip(&mut self, s: (u64, u64)) {
+        self.par_skip = s;
+    }
+
+    /// The planner's switches and counts a plan depends on besides the stream and the state: the
+    /// scan's `gpu_dispatch_args` (`plan_scan`), the run events level, the split's counts, the
+    /// shader objects created (instance-offset slots).
+    fn scout_cfg(&self) -> u64 {
+        let gpu_dispatch_args = super::tune::gpu_indirect() && !super::capture::capturing() && !super::verify::enabled() && !(super::exec::enabled() && super::emucheck::wanted(self));
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [
+            super::tune::run_events(),
+            gpu_dispatch_args as u64,
+            super::tune::past_runs() as u64,
+            super::tune::plan_fast() as u64,
+            super::par::workers() as u64,
+            super::par::split() as u64,
+            super::par::graphics_min() as u64,
+            super::tune::main_share(),
+            super::par::main_weight().to_bits(),
+            super::fe2::on() as u64,
+            crate::hle::libs::agc::shader_registrations(),
+        ] {
+            h = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+        }
+        h
+    }
+
+    /// Whether the label wait holds in memory now.
+    fn scout_wait_holds(a: u64, wide: bool, func: u32, mask: u64, reference: u64) -> bool {
+        if !guest_readable(a, 8) {
+            return false;
+        }
+        let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+        compare(func, v & mask, reference & mask)
+    }
+
+    /// The scout walks the command buffer `buf` of submission `sub` (at `addr`, `size` dwords)
+    /// from `from`, following the state in `w`, until it plans a run (the rule of `Cp::run`: at a
+    /// command packet, in a buffer over `FETCH_DWORDS`, not before the end of the last scan),
+    /// reaches a flip or the buffer's end, or cannot know a packet's effect. `waits`: label waits
+    /// the walk passed that were not released.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scout_buffer(&mut self, w: &mut WalkState, sub: u64, buf: usize, addr: u64, size: u32, from: u64, waits: &mut Vec<(u64, bool, u32, u64, u64)>) -> ScoutStop {
+        let end = addr + 4 * size as u64;
+        if !guest_readable(addr, 4 * size as u64) {
+            return ScoutStop::Break("command buffer not mapped");
+        }
+        let f = Fetched::new(addr, size);
+        let big = f.words.is_empty();
+        let mut cur = from;
+        while cur < end {
+            let h = f.rd(cur);
+            match h >> 30 {
+                3 => {}
+                2 => {
+                    cur += 4;
+                    continue;
+                }
+                0 => {
+                    cur += 4 * (((h >> 16) & 0x3FFF) as u64 + 2);
+                    continue;
+                }
+                _ => return ScoutStop::Break("bad packet header"),
+            }
+            let count = (h >> 16) & 0x3FFF;
+            let opcode = (h >> 8) & 0xFF;
+            if count == 0x3FFF {
+                cur += 4;
+                continue;
+            }
+            let n = count as u64 + 1;
+            if cur + 4 * (n + 1) > end {
+                return ScoutStop::Break("packet overruns its buffer");
+            }
+            let at = cur;
+            let p = |i: u64| f.rd(at + 4 * (1 + i));
+            let skip = self.par_skip.0 == end && cur < self.par_skip.1;
+            if !skip && big && is_command(opcode) && h & 1 == 0 && super::par::workers() > 0 && !super::capture::capturing() {
+                if let Some(plan) = self.scout_plan(&f, w, sub, buf, cur, end, waits) {
+                    return ScoutStop::Plan(plan, cur);
+                }
+            }
+            if opcode == op::REWIND {
+                // (The CPU streams the packets behind it: read live, not known ahead.)
+                return ScoutStop::Break("REWIND");
+            }
+            if matches!(opcode, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && waits.len() < 16 {
+                let (c0, a) = (p(0), addr64(p(1), p(2)));
+                if (c0 >> 4) & 3 == 1 && valid(a, 8) {
+                    let wide = opcode == op::WAIT_REG_MEM64;
+                    let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+                    if !Self::scout_wait_holds(a, wide, c0 & 7, mask, reference) {
+                        waits.push((a, wide, c0 & 7, mask, reference));
+                    }
+                }
+            }
+            match Self::walk_packet::<true>(w, opcode, n, at, &p) {
+                Ok(true) => return ScoutStop::Flip(at + 4 * (n + 1)),
+                Ok(false) => {}
+                Err(e) => return ScoutStop::Break(e),
+            }
+            cur = at + 4 * (n + 1);
+        }
+        ScoutStop::End
+    }
+
+    /// The plan the command processor would make at `from` from state `w.st`: its scan, and for
+    /// a split run its chunks (None: no command to plan).
+    #[allow(clippy::too_many_arguments)]
+    fn scout_plan(&mut self, f: &Fetched, w: &WalkState, sub: u64, buf: usize, from: u64, end: u64, waits: &mut Vec<(u64, bool, u32, u64, u64)>) -> Option<Box<ScoutPlan>> {
+        waits.retain(|&(a, wide, func, mask, reference)| !Self::scout_wait_holds(a, wide, func, mask, reference));
+        let spec = !waits.is_empty();
+        self.set_chunk_state(&w.st);
+        self.scout_ts.clear();
+        self.scan_brk = from;
+        let bases = (self.draw_indirect_base, self.dispatch_indirect_base);
+        let cfg = self.scout_cfg();
+        let scan = self.plan_scan(f, from, end);
+        let n = scan.ends.len();
+        // (As the command processor: not again before this run's end; at least this packet.)
+        self.par_skip = (end, scan.run_end.max(from + 1));
+        if n == 0 {
+            return None;
+        }
+        let par_min = super::par::graphics_min();
+        let chunk_min = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
+        let nchunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
+        // The run's bytes: from its start to the end of the packet that ended the scan.
+        let brk = self.scan_brk.clamp(from, end);
+        let mut rend = brk;
+        if brk + 4 <= end {
+            let h = f.rd(brk);
+            rend = if h >> 30 == 3 && (h >> 16) & 0x3FFF != 0x3FFF { brk + 4 * (((h >> 16) & 0x3FFF) as u64 + 2) } else { brk + 4 };
+            rend = rend.min(end);
+        }
+        let hash = f.slice(from, ((rend - from) / 4) as usize).map(hash_dwords).unwrap_or(0);
+        let end_wait = (brk < end && (scan.why == op::WAIT_REG_MEM as usize || scan.why == op::WAIT_REG_MEM64 as usize)).then_some((brk, scan.why == op::WAIT_REG_MEM64 as usize));
+        let (chunks, start, reads) = if n < par_min || nchunks < 2 {
+            (None, None, Vec::new())
+        } else {
+            let start = self.chunk_state();
+            // The costs the command processor measured for this run (its key as `plan_chunks`).
+            let rsig = (scan.sig ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            match super::scout::costs_get(rsig) {
+                Some(c) if c.len() == n => {
+                    self.run_costs.insert(rsig, RunCost { costs: c.to_vec(), seen: super::FRAMES.load(Ordering::Relaxed) });
+                }
+                _ => {
+                    self.run_costs.remove(&rsig);
+                }
+            }
+            WALK_READS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            let pc = self.plan_chunks_at::<true>(f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig, false, false, None);
+            let reads = WALK_READS.with(|r| r.borrow_mut().take()).unwrap_or_default();
+            (Some(pc), Some(start), reads)
+        };
+        let mut bytes = 512 + scan.ends.capacity() * 8 + scan.args.len() * 16 + scan.passed.len() * 24 + scan.cp_writes.len() * 24 + reads.len() * 8 + self.scout_ts.len() * 8;
+        if let (Some(pc), Some(st)) = (&chunks, &start) {
+            bytes += state_bytes(st) + pc.states.iter().map(|s| state_bytes(s)).sum::<usize>() + pc.end_state.as_ref().map_or(0, state_bytes) + pc.starts.len() * 16;
+        }
+        let check = Box::new(ScoutCheck { cfg, range: (from, rend), hash, ts: std::mem::take(&mut self.scout_ts), end_wait, reads, unknown: w.unknown.clone(), filed: Instant::now(), spec });
+        Some(Box::new(ScoutPlan { key: (sub, buf, from), end, scan, chunks, start, bases, check, bytes }))
+    }
+
+    /// Whether the command processor's lead over the plan is 0.5 ms or more: since it could
+    /// have planned this run (the later of the submission's queue time and its last label wait's
+    /// end).
+    fn scout_lead_ok(&self) -> bool {
+        let since = match (self.submitted_at, self.last_label_end) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return true,
+        };
+        since.elapsed() >= Duration::from_micros(500)
+    }
+
+    /// The run being planned is known to split or not: the lookup's result is counted.
+    fn scout_look_done(&mut self, split: bool) {
+        if let Some(l) = self.scout_look.take() {
+            if split {
+                super::scout::note_split_run(l.ready, l.lead_ok, l.margin_us);
+            }
+        }
+    }
+
+    /// The scout's plan of the run at `from` of this command buffer (one lookup per run), if it
+    /// is filed and every check passes: the same `end`, planner settings, start state (when
+    /// `check_state`: else `take_pre_plan` compares it), label waits it passed (still passing) and
+    /// the one that ended it (still failing), and the run's bytes (a hash). Modes 2: also writes
+    /// its timestamps and touches its run costs. Held runs are not eligible.
+    fn scout_find(&mut self, f: &Fetched, from: u64, end: u64, check_state: bool, held_run: bool) -> Option<Box<ScoutPlan>> {
+        let t = Instant::now();
+        let r = self.scout_find_inner(f, from, end, check_state, held_run);
+        super::scout::cp_ns(super::scout::NS_CHECK, t.elapsed());
+        r
+    }
+
+    fn scout_find_inner(&mut self, f: &Fetched, from: u64, end: u64, check_state: bool, held_run: bool) -> Option<Box<ScoutPlan>> {
+        use super::scout as sc;
+        let mode = super::tune::ingest_scout();
+        if mode == 3 {
+            self.ts_log.clear();
+        }
+        self.scout_look = None;
+        if !self.main_gfx || self.compute || self.scout {
+            return None;
+        }
+        // (A held run splits by another rule and its scan reads `past_wait`.)
+        if held_run || self.past_wait.is_some() {
+            sc::count(sc::C_NOT_ELIG);
+            return None;
+        }
+        let key = (self.sub_index, self.cur_buf, from);
+        if self.scout_looked == key {
+            return None;
+        }
+        self.scout_looked = key;
+        sc::count(sc::C_LOOKUP);
+        let lead_ok = self.scout_lead_ok();
+        self.scout_look = Some(ScoutLook { ready: false, lead_ok, margin_us: 0 });
+        let plan = match sc::take(key) {
+            Ok(p) => p,
+            Err(m) => {
+                sc::note_miss(m);
+                return None;
+            }
+        };
+        let spec = plan.check.spec;
+        if plan.end != end {
+            sc::note_rej(sc::R_END, spec);
+            return None;
+        }
+        if self.scout_cfg() != plan.check.cfg {
+            sc::note_rej(sc::R_CONFIG, spec);
+            return None;
+        }
+        match &plan.start {
+            Some(st) => {
+                if check_state {
+                    let cur = self.chunk_state();
+                    if !chunk_states_equal(st, &cur, &[]) {
+                        sc::note_state_reject(spec, chunk_states_equal(st, &cur, &plan.check.unknown));
+                        return None;
+                    }
+                }
+            }
+            None => {
+                if (self.draw_indirect_base, self.dispatch_indirect_base) != plan.bases {
+                    sc::note_state_reject(spec, false);
+                    return None;
+                }
+            }
+        }
+        // The label waits its scan passed still pass, and the one that ended it still fails (a
+        // longer run than the scout's otherwise): each prepared as the scan's own pass does.
+        for &(at, a, wide) in &plan.scan.passed {
+            if valid(a, 8) {
+                self.before_fetch(a, 8);
+            }
+            let p = |i: u64| f.rd(at + 4 * (1 + i));
+            if self.run_pass_here(if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM }, &p) != Some(RUN_PASS_WAIT) {
+                sc::note_rej(sc::R_PASSED, spec);
+                return None;
+            }
+        }
+        if let Some((at, wide)) = plan.check.end_wait {
+            let p = |i: u64| f.rd(at + 4 * (1 + i));
+            let a = addr64(p(1), p(2));
+            if valid(a, 8) {
+                self.before_fetch(a, 8);
+            }
+            if self.run_pass_here(if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM }, &p).is_some() {
+                sc::note_rej(sc::R_ENDWAIT, spec);
+                return None;
+            }
+        }
+        // The run's bytes are as the scout read them (titles patch submitted buffers).
+        let th = Instant::now();
+        let (a0, a1) = plan.check.range;
+        let same = a1 >= a0 && f.slice(a0, ((a1 - a0) / 4) as usize).map(hash_dwords) == Some(plan.check.hash);
+        sc::cp_ns(sc::NS_HASH, th.elapsed());
+        if !same {
+            sc::note_rej(sc::R_BYTES, spec);
+            return None;
+        }
+        let margin_us = Instant::now().saturating_duration_since(plan.check.filed).as_micros().min(u32::MAX as u128 - 2) as u32;
+        if let Some(l) = self.scout_look.as_mut() {
+            l.ready = true;
+            l.margin_us = margin_us;
+        }
+        sc::count(sc::C_READY);
+        if mode == 2 {
+            // As its own scan would have: the timestamps written, the costs entry made.
+            for &a in &plan.check.ts {
+                cpu_timestamp(a);
+            }
+            if let Some(pc) = &plan.chunks {
+                let (n, frame) = (plan.scan.ends.len(), super::FRAMES.load(Ordering::Relaxed));
+                let rc = self.run_costs.entry(pc.sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], seen: frame });
+                rc.seen = frame;
+            }
+        }
+        Some(plan)
+    }
+
+    /// The scan for `par_plan`'s plan-it-now arm with the scout switch on: mode 2 takes the
+    /// scan-only plan `plan_ahead` took, or the scout's plan (its chunks too, when it split);
+    /// else the command processor scans itself, and in modes 1 and 3 compares with the scout's
+    /// plan (`cen`).
+    fn scout_scan(&mut self, f: &Fetched, from: u64, end: u64, held_run: bool, cen: &mut Option<Box<ScoutPlan>>) -> (PlanScan, Option<PlanChunks>) {
+        let mode = super::tune::ingest_scout();
+        if mode == 2 {
+            if let Some(k) = self.scout_keep.take() {
+                if k.from == from && k.end == end && k.buf == self.cur_buf && k.sub == self.sub_index {
+                    self.scout_cur = Some(k.check);
+                    return (k.scan, None);
+                }
+            }
+        }
+        match self.scout_find(f, from, end, true, held_run) {
+            Some(p) if mode == 2 => {
+                let ScoutPlan { scan, chunks, check, .. } = *p;
+                self.scout_cur = Some(check);
+                super::scout::count(super::scout::C_USED);
+                (scan, chunks)
+            }
+            found => {
+                let t = Instant::now();
+                let scan = self.plan_scan(f, from, end);
+                if let Some(p) = &found {
+                    super::scout::cp_ns(super::scout::NS_REPLACEABLE, t.elapsed());
+                    self.scout_cmp_scan(p, &scan);
+                }
+                *cen = found;
+                (scan, None)
+            }
+        }
+    }
+
+    /// What the scout's chunk walk read from memory is read again (after the arguments' sync):
+    /// false when any word changed.
+    fn scout_reads_hold(&self, chk: &ScoutCheck) -> bool {
+        if chk.reads.is_empty() {
+            return true;
+        }
+        let t = Instant::now();
+        let ok = chk.reads.iter().all(|&(a, v)| (if valid(a, 4) { unsafe { rd32(a) } } else { 0 }) == v);
+        super::scout::cp_ns(super::scout::NS_CHECK, t.elapsed());
+        if !ok {
+            super::scout::note_rej(super::scout::R_READS, chk.spec);
+        }
+        ok
+    }
+
+    /// Modes 1 and 3: the command processor's own scan against the scout's (mode 1: the run's
+    /// end, command count, why and signature; mode 3: every field, and the timestamps written).
+    fn scout_cmp_scan(&mut self, p: &ScoutPlan, scan: &PlanScan) {
+        use super::scout as sc;
+        sc::count(sc::C_CMP_SCAN);
+        if super::tune::ingest_scout() == 3 {
+            let d = scan_diff(&p.scan, scan).or_else(|| (p.check.ts != self.ts_log).then_some("timestamps"));
+            match d {
+                None => sc::count(sc::C_EQ_SCAN),
+                Some(field) => {
+                    sc::count(sc::C_DIFF_SCAN);
+                    if sc::log_ok() {
+                        crate::warn!("gpu: scout check: sub {} buf {} from {:#x}: the scans differ in {field} (speculative {}, scout {} commands to {:#x}, CP {} to {:#x})", p.key.0, p.key.1, p.key.2, p.check.spec, p.scan.ends.len(), p.scan.run_end, scan.ends.len(), scan.run_end);
+                    }
+                }
+            }
+        } else if scan.run_end == p.scan.run_end && scan.ends.len() == p.scan.ends.len() && scan.why == p.scan.why && scan.sig == p.scan.sig {
+            sc::count(sc::C_EQ_SCAN);
+        }
+    }
+
+    /// Modes 1 and 3: the command processor's own chunks against the scout's (mode 1: the main
+    /// part and the starts; mode 3: also the run-cost key, the start states at the scout's
+    /// starts, the end state and the SGPRs indirect draws set). Starts that differ are counted
+    /// apart ("split differs": the split follows measured costs); the states are then compared at
+    /// the scout's starts, walked by the command processor for them.
+    #[allow(clippy::too_many_arguments)]
+    fn scout_cmp_chunks(&mut self, p: &ScoutPlan, pc: &PlanChunks, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64) {
+        use super::scout as sc;
+        let Some(sch) = &p.chunks else {
+            sc::count(sc::C_SPLIT_DIFF);
+            return;
+        };
+        sc::count(sc::C_CMP_CH);
+        let same_split = sch.firsts == pc.firsts;
+        if !same_split {
+            sc::count(sc::C_SPLIT_DIFF);
+        }
+        if super::tune::ingest_scout() != 3 {
+            if sch.main_n == pc.main_n && sch.starts == pc.starts {
+                sc::count(sc::C_EQ_CH);
+            }
+            return;
+        }
+        let mut diffs: Vec<String> = Vec::new();
+        if sch.main_n != pc.main_n {
+            diffs.push(format!("main_n {} -> {}", sch.main_n, pc.main_n));
+        }
+        if sch.sig != pc.sig {
+            diffs.push("run cost key".to_string());
+        }
+        let alt;
+        let cp_states: &[Box<ChunkState>] = if same_split {
+            &pc.states
+        } else {
+            alt = self.plan_chunks_at::<false>(f, from, ends, run_end, n, chunks, chunk_min, sig, false, false, Some(&sch.firsts));
+            &alt.states
+        };
+        if sch.states.len() != cp_states.len() {
+            diffs.push("number of chunk states".to_string());
+        }
+        for (i, (a, b)) in sch.states.iter().zip(cp_states).enumerate() {
+            if !chunk_states_equal(a, b, &[]) {
+                diffs.push(format!("state at chunk {i}: {}", state_diff_str(a, b)));
+            }
+        }
+        match (&sch.end_state, &pc.end_state) {
+            (Some(a), Some(b)) if !chunk_states_equal(a, b, &[]) => diffs.push(format!("end state: {}", state_diff_str(a, b))),
+            (Some(_), None) | (None, Some(_)) => diffs.push("end state present".to_string()),
+            _ => {}
+        }
+        if sch.end_unknown != pc.end_unknown {
+            diffs.push("end SGPRs set by indirect draws".to_string());
+        }
+        if diffs.is_empty() {
+            sc::count(sc::C_EQ_CH);
+        } else {
+            sc::count(sc::C_DIFF_CH);
+            if sc::log_ok() {
+                crate::warn!("gpu: scout check: sub {} buf {} from {:#x}: the chunks differ: {}", p.key.0, p.key.1, p.key.2, diffs.join("; "));
+            }
+        }
     }
 }
 

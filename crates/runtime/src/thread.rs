@@ -85,7 +85,11 @@ pub struct WaitGuard(Option<&'static GuestThread>);
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         if let Some(t) = self.0 {
-            *t.wait.lock() = None;
+            let w = t.wait.lock().take();
+            if let Some(w) = w.filter(|_| crate::guestprof::STARVED_MODE.load(std::sync::atomic::Ordering::Relaxed)) {
+                let end = crate::hle::kernel::time::process_time_us();
+                crate::jobidle::mark(end.saturating_sub(w.since.elapsed().as_micros() as u64), end, 1);
+            }
         }
     }
 }

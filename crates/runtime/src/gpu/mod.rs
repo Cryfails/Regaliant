@@ -3972,7 +3972,12 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     if queue_id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
-        LAST_SUB_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let at = STARVED_AT.load(Ordering::Relaxed);
+        if at != 0 {
+            crate::jobidle::note_starved_submit(at, LAST_SUB_TID.load(Ordering::Relaxed) == me);
+        }
+        LAST_SUB_TID.store(me, Ordering::Relaxed);
     }
     if queue_id == GFX && flightrec::on() {
         flightrec::guest_submit(index, buffers.iter().map(|&(_, n)| n as u64).sum(), g.len() as u64);

@@ -26,7 +26,7 @@
 //! `true_hook`: a take found all of a job's conditions true), so that a
 //! starve-ending submit can say when the job that made it was first seen and
 //! when its condition was first seen true (`note_job`, the window line of
-//! `status`). Both are installed only when `DS_PROFILE_GUEST` is set.
+//! `status`). Both are installed only with `DS_PROFILE_GUEST=3`.
 
 use parking_lot::Mutex;
 use std::cell::Cell;
@@ -215,7 +215,17 @@ fn cond_addr(job: u64) -> u64 {
         return 0;
     }
     if f & 1 != 0 {
-        f = rd(rd(this.wrapping_add(adj)).wrapping_add(f - 1));
+        // Virtual: follow the vtable only if the object is not near null and
+        // its vtable is in the title's image (else keep the raw offset).
+        let obj = this.wrapping_add(adj);
+        if obj < 0x10000 {
+            return f | CODE_BIT;
+        }
+        let vt = rd(obj);
+        if vt.wrapping_sub(IMAGE[0].load(Ordering::Relaxed)) >= IMAGE[1].load(Ordering::Relaxed) {
+            return f | CODE_BIT;
+        }
+        f = rd(vt.wrapping_add(f - 1));
     }
     f | CODE_BIT
 }
@@ -437,8 +447,14 @@ pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
         // (r15: the job. Its table entry ends here; the thread keeps the stamps.)
         let job = unsafe { *regs.add(15) };
         let e = find(job);
-        let stamps = if e[0].load(Ordering::Acquire) == job { [job, e[1].load(Ordering::Relaxed), e[2].load(Ordering::Relaxed), e[3].load(Ordering::Relaxed)] } else { [job, 0, 0, 0] };
-        e[0].store(0, Ordering::Release);
+        // (Only a matching entry is freed: a miss can return another job's.)
+        let stamps = if e[0].load(Ordering::Acquire) == job {
+            let s = [job, e[1].load(Ordering::Relaxed), e[2].load(Ordering::Relaxed), e[3].load(Ordering::Relaxed)];
+            e[0].store(0, Ordering::Release);
+            s
+        } else {
+            [job, 0, 0, 0]
+        };
         RUN_JOB.with(|c| c.set(stamps));
     }
     crate::placement::note(&|| crate::log::thread_name());

@@ -28,7 +28,8 @@ struct Fix {
     kind: &'static str,
     why: &'static str,
     /// Applied only when one of these environment variables (`|`-separated) is set
-    /// (diagnosis); `!NAME`: only when NAME is not set.
+    /// (diagnosis); `!NAME`: only when NAME is not set; `NAME=value`: only when
+    /// NAME has that value.
     only_with: Option<&'static str>,
 }
 
@@ -725,16 +726,16 @@ const FIXES: &[Fix] = &[
         only_with: None,
     },
     // Starve classifier stamps (`jobidle::putback_hook`, installed only with
-    // `DS_PROFILE_GUEST`): BPE's take puts back a job whose condition is false
+    // `DS_PROFILE_GUEST=3`): BPE's take puts back a job whose condition is false
     // (r13 the job): `or byte [r13+118h],10h`.
     Fix {
         name: "starve classifier: job put back",
         offset: 0x83bda0,
         from: (8, 0x687b6716302f4858),
         change: Change::Hook { at: 0, handler: crate::jobidle::putback_hook },
-        kind: "diagnosis, `DS_PROFILE_GUEST`",
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
         why: "stamps when the job that ends a starved graphics wait was first seen and what it waits for",
-        only_with: Some("DS_PROFILE_GUEST"),
+        only_with: Some("DS_PROFILE_GUEST=3"),
     },
     // The take found every condition of a job true (r13), before the worker
     // mask test: `mov eax,[rbp-4Ch]; test [r13+128h],eax`.
@@ -743,9 +744,9 @@ const FIXES: &[Fix] = &[
         offset: 0x83bd40,
         from: (10, 0x12b7ba316dcecc2f),
         change: Change::Hook { at: 0, handler: crate::jobidle::true_hook },
-        kind: "diagnosis, `DS_PROFILE_GUEST`",
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
         why: "stamps when the job that ends a starved graphics wait was first seen ready",
-        only_with: Some("DS_PROFILE_GUEST"),
+        only_with: Some("DS_PROFILE_GUEST=3"),
     },
 ];
 
@@ -789,7 +790,11 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             None => match n.strip_prefix('@') {
                 Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() == 0,
                 Some(_) => true,
-                None => std::env::var_os(n).is_none(),
+                // "NAME=value": met while that variable has that value.
+                None => match n.split_once('=') {
+                    Some((k, v)) => std::env::var(k).ok().as_deref() != Some(v),
+                    None => std::env::var_os(n).is_none(),
+                },
             },
         };
         if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {

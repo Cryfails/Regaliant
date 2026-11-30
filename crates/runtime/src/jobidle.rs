@@ -230,13 +230,17 @@ fn cond_addr(job: u64) -> u64 {
     f | CODE_BIT
 }
 
-/// A take found the condition of the job in r13 false and puts it back
-/// (eboot+0x83bda0): the first time stamps it.
-pub extern "sysv64" fn putback_hook(regs: *const u64, _: u32) {
-    if !classify() {
-        return;
-    }
-    let job = unsafe { *regs.add(13) };
+/// How often each stamp hook ran: put-back, all-true, test entry, scan true,
+/// release true (the report's "hook fires").
+static FIRES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A guest pointer worth reading (not near null, inside the user range).
+fn plausible(a: u64) -> bool {
+    (0x10000..0x7fff_ffff_0000).contains(&a)
+}
+
+/// First sight of `job` (not put back): stamps it with its condition.
+fn stamp_seen(job: u64) {
     let e = find(job);
     if e[0].load(Ordering::Relaxed) == job && e[2].load(Ordering::Relaxed) == 0 {
         return;
@@ -247,13 +251,8 @@ pub extern "sysv64" fn putback_hook(regs: *const u64, _: u32) {
     e[0].store(job, Ordering::Release);
 }
 
-/// A take found every condition of the job in r13 true (eboot+0x83bd40,
-/// before the worker mask test): the first time stamps when.
-pub extern "sysv64" fn true_hook(regs: *const u64, _: u32) {
-    if !classify() {
-        return;
-    }
-    let job = unsafe { *regs.add(13) };
+/// The first time `job` is seen with every condition true: stamps when.
+fn stamp_true(job: u64) {
     let now = crate::hle::kernel::time::process_time_us().max(1);
     let e = find(job);
     if e[0].load(Ordering::Acquire) == job {
@@ -264,6 +263,80 @@ pub extern "sysv64" fn true_hook(regs: *const u64, _: u32) {
         e[2].store(now, Ordering::Relaxed);
         e[3].store(0, Ordering::Relaxed);
         e[0].store(job, Ordering::Release);
+    }
+}
+
+/// A take found the condition of the job in r13 false and puts it back
+/// (eboot+0x83bda0): the first time stamps it.
+pub extern "sysv64" fn putback_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    FIRES[0].fetch_add(1, Ordering::Relaxed);
+    stamp_seen(unsafe { *regs.add(13) });
+}
+
+/// A take found every condition of the job in r13 true (eboot+0x83bd40,
+/// before the worker mask test): the first time stamps when.
+pub extern "sysv64" fn true_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    FIRES[1].fetch_add(1, Ordering::Relaxed);
+    stamp_true(unsafe { *regs.add(13) });
+}
+
+/// The entry of the second condition test (eboot+0x83a600, rsi the job):
+/// a job without an entry is first seen now.
+pub extern "sysv64" fn test_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    FIRES[2].fetch_add(1, Ordering::Relaxed);
+    let job = unsafe { *regs.add(6) };
+    if !plausible(job) {
+        return;
+    }
+    let e = find(job);
+    if e[0].load(Ordering::Acquire) != job {
+        stamp_seen(job);
+    }
+}
+
+/// The scan callback after the second test returned true (eboot+0x83d6f8,
+/// the job at [rbx]): the first time stamps when.
+pub extern "sysv64" fn scan_true_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    FIRES[3].fetch_add(1, Ordering::Relaxed);
+    let slot = unsafe { *regs.add(3) };
+    if !plausible(slot) {
+        return;
+    }
+    let job = rd(slot);
+    if plausible(job) {
+        stamp_true(job);
+    }
+}
+
+/// The release path after the second test (eboot+0x83b1c0, the job at
+/// [rbp-38h]); true only if r13b is not 0.
+pub extern "sysv64" fn release_true_hook(regs: *const u64, _: u32) {
+    if !classify() {
+        return;
+    }
+    FIRES[4].fetch_add(1, Ordering::Relaxed);
+    if unsafe { *regs.add(13) } & 0xff == 0 {
+        return;
+    }
+    let bp = unsafe { *regs.add(5) };
+    if !plausible(bp) {
+        return;
+    }
+    let job = rd(bp - 0x38);
+    if plausible(job) {
+        stamp_true(job);
     }
 }
 
@@ -485,7 +558,7 @@ pub fn status() -> String {
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     let c: Vec<u64> = CLASS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let classes = if mode() { class_line(&c) + &window_line() } else { String::new() };
+    let classes = if mode() { class_line(&c) + &window_line() + &fires_line() } else { String::new() };
     format!(
         "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}",
         crate::gpu::tune::job_idle(),
@@ -498,6 +571,13 @@ pub fn status() -> String {
         v[4],
         v[2]
     )
+}
+
+/// How often each of the five stamp hooks fired (cumulative).
+fn fires_line() -> String {
+    let f: Vec<u64> = FIRES.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!("    stamp hook fires: put-back {}, all-true {}, test entry {}, scan true {}, release true {}
+", f[0], f[1], f[2], f[3], f[4])
 }
 
 /// The classifier's cumulative line (the test diffs it around each dump).

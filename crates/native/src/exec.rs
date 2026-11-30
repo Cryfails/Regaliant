@@ -347,12 +347,14 @@ pub(crate) struct IItem {
     hash: u64,
 }
 
-/// `DS_NATIVE_EXEC_LIGHT_WRITES=1`: a CP write's words (labels, WRITE_DATA) ordered for what reads
-/// them after by a barrier from the transfer stage, not a full one, and none before them (the
-/// title's waits order the work its labels release, `Op::Wait`'s barrier).
+/// A CP write's words (labels, WRITE_DATA) ordered for what reads them after by a barrier from the
+/// transfer stage, not a full one, and none before them (the title's waits order the work its
+/// labels release, `Op::Wait`'s barrier): ~0.5-1.3 flips a second more in four of the short
+/// test's five windows, run -215816. `DS_NATIVE_EXEC_LIGHT_WRITES=0`: a full barrier before and
+/// after each, as before 2026-11-30 night.
 pub fn light_writes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LIGHT_WRITES").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LIGHT_WRITES").ok().as_deref() != Some("0"))
 }
 
 /// A stretch's dispatches at most.

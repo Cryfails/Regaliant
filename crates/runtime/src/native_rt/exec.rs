@@ -2339,6 +2339,14 @@ fn depth_watch() -> (u64, u64) {
     })
 }
 
+/// `DS_NATIVE_EXEC_NAN_WATCH_EVERY=<n>` (diagnosis): the NaN watch reads its volumes back at every
+/// n-th flip only (default 1: every flip; three fog volumes at every flip held the game at ~3
+/// flips a second, run -120300).
+fn nan_watch_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_EVERY").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1))
+}
+
 fn nan_watch() -> &'static [u64] {
     static V: OnceLock<Vec<u64>> = OnceLock::new();
     V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
@@ -8646,7 +8654,7 @@ impl Run {
                     // in nan-watch.csv; a rise of more than 2000 over the lowest of the last 30 flips
                     // asks for a drift check, `NAN_ONSET`.)
                     // (Alone mode: from the executor's flip, its flips carrying no tag.)
-                    if !nan_watch().is_empty() && (if alone() { self.flips } else { tag }) >= nan_watch_from() {
+                    if !nan_watch().is_empty() && (if alone() { self.flips } else { tag }) >= nan_watch_from() && (if alone() { self.flips } else { tag }) % nan_watch_every() == 0 {
                         let mut counts: Vec<u64> = Vec::new();
                         // (Per image: NaN, infinite and huge (4096 or more) halves, and the box of
                         // texels holding any of them, x, y and z or layer: where the garbage is.)
@@ -8709,6 +8717,8 @@ impl Run {
                         static PARTIAL_DUMPED: AtomicBool = AtomicBool::new(false);
                         if partial_total > 0 && !PARTIAL_DUMPED.swap(true, Ordering::Relaxed) {
                             FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
+                            // (`DS_NATIVE_EXEC_TRACE_AT_NAN=1`: the traced programs from the next flip.)
+                            super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
                             crate::info!("native exec: NaN watch: {partial_total} texels NaN in some channels at flip {}: the next frame's images dumped ({})", if alone() { self.flips } else { tag }, details.join("; "));
                         }
                         self.stats.nan_hist.push_back(total);

@@ -289,7 +289,21 @@ pub fn traced(h: u64) -> bool {
 /// `DS_NATIVE_EXEC_TRACE_FROM=<flip>`: traced programs' images logged from that flip of the
 /// executor's on (`prepare`); `native watchfrom` (control) sets it to the executor's next flip
 /// (`WATCH_FROM`).
+/// `DS_NATIVE_EXEC_TRACE_AT_NAN=1` (diagnosis): traced programs logged only from the flip after the
+/// NaN watch first saw texels NaN in some of their channels (the exec's NaN watch sets it): their
+/// inputs as the fog's first computed NaN appears, the traces' 400 dispatches not spent before.
+pub static TRACE_ONSET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn trace_at_nan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_AT_NAN").ok().as_deref() == Some("1"))
+}
+
 pub fn trace_from() -> u64 {
+    if trace_at_nan() {
+        let o = TRACE_ONSET.load(std::sync::atomic::Ordering::Relaxed);
+        return if o == 0 { u64::MAX } else { o };
+    }
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let w = WATCH_FROM.load(std::sync::atomic::Ordering::Relaxed);
     if w != 0 {

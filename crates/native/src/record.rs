@@ -171,6 +171,20 @@ pub struct Writer<'a> {
 /// The guest address bits a pointer or descriptor base carries.
 const ADDR_MASK: u64 = (1 << 48) - 1;
 
+/// Records written for programs that measure the LOD statistics, those of them binding a texture
+/// whose T# enables counting, and such textures bound (diagnosis: the GetLodStats log line).
+pub static LOD_RECORDS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A T#'s LOD-statistics information for the translated sampling instructions
+/// (`rdna::translate::LOD_INFO_ENABLED`): its counter bank (word 6 bits 0..7) and base level
+/// (word 3 bits 12..15) when it enables counting (word 5 bit 25, LOD_HDW_CNT_EN), else 0.
+pub fn lod_info(t: &[u32; 8]) -> u32 {
+    if (t[5] >> 25) & 1 == 0 {
+        return 0;
+    }
+    tl::LOD_INFO_ENABLED | (((t[3] >> 12) & 0xF) << 8) | (t[6] & 0xFF)
+}
+
 /// V# fields.
 fn vsharp(w: &[u32; 4]) -> (u64, u32, u32, u8) {
     let base = w[0] as u64 | (((w[1] & 0xFFFF) as u64) << 32);
@@ -402,6 +416,32 @@ impl<'a> Writer<'a> {
         if out.len() < self.dwords() {
             return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
         }
+        let r = self.write_inner(user, code_base, mem, reg, out, srcs);
+        if self.spec.lod_stats {
+            use std::sync::atomic::Ordering::Relaxed;
+            let ri = self.res_info as usize;
+            let mut counted = 0u64;
+            for (i, res) in self.plan.resources.iter().enumerate() {
+                if res.kind == ResKind::Image && out.get(ri + tl::RES_INFO_DWORDS as usize * i).is_some_and(|&w| w >= tl::LOD_INFO_ENABLED) {
+                    counted += 1;
+                }
+            }
+            for (i, res) in self.plan.resources.iter().enumerate() {
+                if res.kind == ResKind::ImageTable {
+                    let at = (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, i)) as usize;
+                    counted += out.get(at..at + tl::IMAGE_TABLE_LEN as usize).map_or(0, |s| s.iter().filter(|&&w| w >= tl::LOD_INFO_ENABLED).count() as u64);
+                }
+            }
+            LOD_RECORDS[0].fetch_add(1, Relaxed);
+            if counted > 0 {
+                LOD_RECORDS[1].fetch_add(1, Relaxed);
+                LOD_RECORDS[2].fetch_add(counted, Relaxed);
+            }
+        }
+        r
+    }
+
+    fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
         if let Some(s) = srcs.as_deref_mut() {
             *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new() };
         }
@@ -515,12 +555,18 @@ impl<'a> Writer<'a> {
                     let mips = matches!(h.kind, HandleKind::StorageMips { .. });
                     if let Some(t) = self.descriptor::<8>(&r.dwords, c) {
                         out[at] = reg.image(&t, View { dim, class, depth, storage, mips })?;
+                        if self.spec.lod_stats && !storage {
+                            out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = lod_info(&t);
+                        }
                     }
                 }
                 HandleKind::Sampled3dOr2d { class, depth, cube } => {
                     if let Some(t) = self.descriptor::<8>(&r.dwords, c) {
                         out[at] = reg.image(&t, View { dim: if cube { ImageDim::Cube } else { ImageDim::D3 }, class, depth, storage: false, mips: false })?;
                         out[at + 1] = reg.image(&t, View { dim: ImageDim::D2, class, depth, storage: false, mips: false })?;
+                        if self.spec.lod_stats {
+                            out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = lod_info(&t);
+                        }
                     }
                 }
                 HandleKind::Sampler => {
@@ -560,6 +606,9 @@ impl<'a> Writer<'a> {
                         (false, _) if v_entries > MAIN_TABLE_LEN => v_entries.min(limit),
                         _ => MAIN_TABLE_LEN,
                     } as usize;
+                    // (The entries' LOD-statistics information: main's 64 a table, the translated
+                    // sampling of an entry past them counting nothing.)
+                    let lod_at = (self.spec.lod_stats && self.plan.resources[h.resource].kind == ResKind::ImageTable).then(|| (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, h.resource)) as usize);
                     for k in 0..entries {
                         let mut t = [0u32; 8];
                         if !c.mem.read(base + 32 * k as u64, &mut t) {
@@ -567,6 +616,9 @@ impl<'a> Writer<'a> {
                             break;
                         }
                         c.o.read += 8;
+                        if let Some(l) = lod_at.filter(|_| k < tl::IMAGE_TABLE_LEN as usize) {
+                            out[l + k] = lod_info(&t);
+                        }
                         // (An all-zero entry is no image: index 0, the heap's null view.)
                         if t.iter().any(|&w| w != 0) {
                             match reg.image(&t, View { dim, class, depth: false, storage: false, mips: false }) {

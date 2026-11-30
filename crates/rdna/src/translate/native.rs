@@ -223,14 +223,21 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
     Ok(Layout { handles, dwords: at })
 }
 
+/// The native binding model's LOD statistics (`Spec::lod_stats`): their dwords (as
+/// `LOD_STATS_DWORDS`) this many bytes past the zero page, whose device address the address
+/// block's header holds; the executor keeps them there (the zero page's buffer is that much
+/// larger), copies them out at the title's GetLodStats and starts them again.
+pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
+
+/// Native translations of programs that sample with `Spec::lod_stats`: [measuring, pixel stages
+/// left without the statistics as their tests run after them] (diagnosis).
+pub static LOD_TRANSLATIONS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Translates a program for the native binding model: the module, and the
 /// handle layout its executor fills.
 pub fn translate_native(code: &[Inst], plan: &Plan, spec: &Spec) -> R<(Output, Layout)> {
     if !spec.addresses {
         return Err("the native binding model reads buffers through device addresses (`Spec::addresses`)".into());
-    }
-    if spec.lod_stats {
-        return Err("LOD statistics are not part of the native binding model yet".into());
     }
     let lay = layout(code, plan, spec)?;
     let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone())))?;

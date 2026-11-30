@@ -937,6 +937,13 @@ fn reaper_thread() {
     }
 }
 
+/// The native line's alone mode (main's queues get nothing, so no batch completes): the reaper
+/// woken by the native executor a few times a second (eviction, dead images and imports freed,
+/// deferred decommits), the native's images over main's memory pinned (`images::native_pin`).
+pub fn alone_reap_tick() {
+    after_completion();
+}
+
 /// After a batch's completion: the reaper runs `reap_spans`.
 fn after_completion() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -958,6 +965,11 @@ struct DeadImage {
 
 static IMAGE_GRAVE: Mutex<Vec<DeadImage>> = Mutex::new(Vec::new());
 static IMAGE_GRAVE_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Dead images not yet freed (`reap_dead_images`; the native line's memory line).
+pub(crate) fn grave_len() -> u64 {
+    IMAGE_GRAVE_LEN.load(Ordering::Relaxed)
+}
 
 /// Images the cache dropped, to destroy once no batch can name them (a
 /// batch can only name images it looked up while it recorded).
@@ -991,7 +1003,7 @@ fn reap_dead_images() {
             if d.seq.is_none() && oldest_open >= d.generation {
                 d.seq = Some(next - 1);
             }
-            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
+            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES && !super::images::native_pinned(&d.img.mem) {
                 let d = g.swap_remove(i);
                 bytes += d.img.mem.bytes();
                 out.push(d.img);

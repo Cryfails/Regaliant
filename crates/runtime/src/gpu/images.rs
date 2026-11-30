@@ -3474,6 +3474,49 @@ fn push_zero_regions(lay: &tiling::Layout, block: bool, off: u64, zeroed: &[(usi
     }
 }
 
+/// The native line's executor (alone mode) makes images over main's texture memory
+/// (`share_source`): those regions pinned, by (memory, offset) with a count, so that this cache's
+/// eviction, its moves back to video memory and the freeing of its dead images never give them to
+/// another image while the native one stands. Main's reaper runs in alone mode only since
+/// 2026-11-30 (`exec::alone_reap_tick`): before, nothing was ever evicted or freed there.
+static NATIVE_PINS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), u32>>> = parking_lot::Mutex::new(None);
+
+pub fn native_pin(memory: u64, offset: u64) {
+    *NATIVE_PINS.lock().get_or_insert_with(std::collections::HashMap::new).entry((memory, offset)).or_insert(0) += 1;
+}
+
+pub fn native_unpin(memory: u64, offset: u64) {
+    let mut g = NATIVE_PINS.lock();
+    if let Some(m) = g.as_mut() {
+        if let Some(n) = m.get_mut(&(memory, offset)) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&(memory, offset));
+            }
+        }
+    }
+}
+
+/// Whether a native image stands on `m`'s region (`NATIVE_PINS`).
+pub fn native_pinned(m: &super::slab::Mem) -> bool {
+    let g = NATIVE_PINS.lock();
+    let Some(p) = g.as_ref().filter(|p| !p.is_empty()) else { return false };
+    super::slab::block_of(m).is_some_and(|(mem, _, _)| p.contains_key(&(vk::Handle::as_raw(mem), m.offset)))
+}
+
+/// The native line's memory line (alone mode, where main's cache is the native renderer's texture
+/// source): main's images in video memory (GPU-written, textures), in system memory, their count,
+/// and the slabs' video memory held and idle, in MiB. None while the cache is busy.
+pub fn native_census() -> Option<String> {
+    let g = IMAGES.try_lock()?;
+    let im = g.as_ref()?;
+    let (gw, tex, _) = im.video_census(0);
+    let sys: u64 = im.map.values().filter(|i| i.mem.in_system()).map(|i| i.bytes).sum();
+    let held = super::slab::held_bytes().map_or("?".to_string(), |b| (b >> 20).to_string());
+    let mirror = super::resident::mirror_bytes().map_or("?".to_string(), |b| (b >> 20).to_string());
+    Some(format!("main's images {} ({} MiB GPU-written and {} MiB textures in video memory, {} MiB in system memory), its slabs holding {held} MiB ({} MiB idle), {} dead images not yet freed, its mirror {mirror} MiB", im.map.len(), gw >> 20, tex >> 20, sys >> 20, super::slab::idle_bytes() >> 20, super::exec::grave_len()))
+}
+
 #[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     static SCRUBBER: std::sync::Once = std::sync::Once::new();
@@ -6143,7 +6186,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey, u64)> = self
             .map
             .iter()
-            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k))
+            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k) && !native_pinned(&i.mem))
             .map(|(k, i)| (i.used.get(), *k, i.bytes))
             .collect();
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
@@ -6169,7 +6212,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
+            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE } && !native_pinned(&i.mem))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);

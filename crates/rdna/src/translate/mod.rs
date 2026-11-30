@@ -1111,6 +1111,9 @@ pub(crate) struct T<'a> {
     pub dump_buf: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
+    /// The native binding model's LOD statistics, by device address past the zero page
+    /// (`native::NATIVE_LOD_STATS_AT`; `lod_stats_var` then None).
+    pub lod_stats_native: bool,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
@@ -2837,6 +2840,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         loop_ctr: None,
         dump_buf: None,
         lod_stats_var: None,
+        lod_stats_native: false,
         helper_var: None,
         wg_id: None,
         vertex_ids: None,
@@ -2904,10 +2908,18 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.dump_buf = Some(v);
     }
     if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
-        let v = tr.sb_var();
-        let bnd = tr.alloc_binding(BindingKind::LodStats);
-        tr.decorate_binding(v, bnd);
-        tr.lod_stats_var = Some(v);
+        if tr.native.is_some() {
+            // (The native binding model: by device address, no binding. A pixel stage counts only
+            // where its depth and stencil tests run before it (EarlyFragmentTests below): the
+            // atomics would otherwise make the driver run it for every fragment, hidden ones too.)
+            tr.lod_stats_native = spec.stage != Stage::Fragment || spec.early_tests || (spec.early_ok && !writes_memory(code));
+            native::LOD_TRANSLATIONS[if tr.lod_stats_native { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let v = tr.sb_var();
+            let bnd = tr.alloc_binding(BindingKind::LodStats);
+            tr.decorate_binding(v, bnd);
+            tr.lod_stats_var = Some(v);
+        }
     }
     // Images whose instructions select a mip level (bound one view per level
     // when they are storage images).

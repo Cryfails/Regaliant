@@ -2818,7 +2818,10 @@ fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -
 /// lanes of a subgroup sampling one bank add one atomic pair.
 #[allow(clippy::too_many_arguments)]
 fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
-    let Some(stats) = tr.lod_stats_var else { return Ok(()) };
+    let stats = tr.lod_stats_var;
+    if stats.is_none() && !tr.lod_stats_native {
+        return Ok(());
+    }
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
     let f = tr.t.f32;
@@ -2883,7 +2886,8 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         cond = e(tr.b.logical_and(bt, None, cond, nh))?;
     }
     // `Spec::lod_lean`: this invocation's count slot, by its position.
-    let slot = if tr.spec.lod_lean { Some(lod_count_slot(tr)?) } else { None };
+    // (Not under the native binding model: its load of a bank's mip would need an alignment.)
+    let slot = if tr.spec.lod_lean && stats.is_some() { Some(lod_count_slot(tr)?) } else { None };
     tr.guarded(cond, &mut |tr| {
         tr.b.capability(spirv::Capability::GroupNonUniform);
         tr.b.capability(spirv::Capability::GroupNonUniformBallot);
@@ -2891,7 +2895,6 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         let sg = tr.u(spirv::Scope::Subgroup as u32);
         let scope = tr.u(spirv::Scope::Device as u32);
         let sem = tr.u(0);
-        let zero = tr.u(0);
         let k256 = tr.u(256);
         let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, bank))?;
         let same = e(tr.b.i_equal(bt, None, bank, first))?;
@@ -2925,9 +2928,9 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
             let n = e(tr.b.group_non_uniform_i_add(u, None, sg, spirv::GroupOperation::Reduce, one, None))?;
             let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
             tr.guarded(el, &mut |tr| {
-                let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, bank]))?;
+                let p = lod_stats_ptr(tr, stats, bank)?;
                 store_min(tr, p, mm)?;
-                let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, count_at]))?;
+                let p = lod_stats_ptr(tr, stats, count_at)?;
                 e(tr.b.atomic_i_add(u, None, p, scope, sem, n))?;
                 Ok(())
             })
@@ -2935,13 +2938,34 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         let other = e(tr.b.logical_not(bt, None, same))?;
         tr.guarded(other, &mut |tr| {
             let one = tr.u(1);
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, bank]))?;
+            let p = lod_stats_ptr(tr, stats, bank)?;
             store_min(tr, p, mip)?;
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, count_at]))?;
+            let p = lod_stats_ptr(tr, stats, count_at)?;
             e(tr.b.atomic_i_add(u, None, p, scope, sem, one))?;
             Ok(())
         })
     })
+}
+
+/// A pointer to dword `idx` (u32) of the LOD statistics: into their binding (`stats`), or under
+/// the native binding model a device pointer `native::NATIVE_LOD_STATS_AT` bytes past the zero
+/// page (`Spec::lod_stats`).
+fn lod_stats_ptr(tr: &mut T, stats: Option<Word>, idx: Word) -> R<Word> {
+    let u = tr.t.u32;
+    if let Some(v) = stats {
+        let zero = tr.u(0);
+        return e(tr.b.access_chain(tr.t.sb_u32, None, v, [zero, idx]));
+    }
+    let u64t = tr.t.u64;
+    let k2 = tr.u(2);
+    let at = tr.u(super::native::NATIVE_LOD_STATS_AT);
+    let off = e(tr.b.shift_left_logical(u, None, idx, k2))?;
+    let off = e(tr.b.i_add(u, None, off, at))?;
+    let off = e(tr.b.u_convert(u64t, None, off))?;
+    let z = zero_page(tr)?;
+    let a = e(tr.b.i_add(u64t, None, z, off))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    e(tr.b.convert_u_to_ptr(pt, None, a))
 }
 
 /// The LOD-statistics count slot of this invocation (`Spec::lod_lean`):
@@ -3270,7 +3294,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     };
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
-    if tr.lod_stats_var.is_some() && !gather && !has_c {
+    if (tr.lod_stats_var.is_some() || tr.lod_stats_native) && !gather && !has_c {
         let how = match (&derivs, cube) {
             (Some((dx, dy)), false) => LodHow::Grad(dx.clone(), dy.clone()),
             _ if has_l => LodHow::Explicit(lod_or_clamp.unwrap()),

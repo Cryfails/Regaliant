@@ -1894,7 +1894,9 @@ enum GuestDone {
     Eop(u32),
     Commit(u64),
     Copy(u64, u64, u64),
-    Lod(u64, bool),
+    /// GetLodStats: the title's buffer, the reset, and with measured statistics main's readback
+    /// slot number and the host address of the executor's copy of them (`Exec::lod_stats_copy`).
+    Lod(u64, bool, Option<(usize, usize)>),
     /// Write-backs: the ring's address, (ring offset, guest address, bytes), the release handle and
     /// the value to release.
     WriteBacks(usize, Vec<(u64, u64, u64)>, std::sync::Arc<AtomicU64>, u64),
@@ -1957,7 +1959,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Eop(c) => format!("interrupt {c:#x}"),
                             GuestDone::Commit(t) => format!("flip commit {t}"),
                             GuestDone::Copy(src, dst, n) => format!("copy {src:#x} to {dst:#x}+{n:#x}"),
-                            GuestDone::Lod(buf, _) => format!("texture LOD statistics {buf:#x}"),
+                            GuestDone::Lod(buf, _, m) => format!("texture LOD statistics {buf:#x}{}", if m.is_some() { " (measured)" } else { "" }),
                             GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
                             GuestDone::SubEnd(q, n) => format!("submission {n} of queue {q:#x} done"),
                             GuestDone::Written(v) => format!("{} written ranges told to main", v.len()),
@@ -2000,11 +2002,31 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 }
                                 rel.fetch_max(v, Ordering::Release);
                             }
-                            GuestDone::Lod(buf, reset) => {
-                                if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
-                                    unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
+                            GuestDone::Lod(buf, reset, measured) => match measured {
+                                // (Measured by the native modules: written as main writes its measurements.)
+                                Some((slot, p)) => {
+                                    let n = (::native::exec::LOD_STATS_BYTES / 4) as usize;
+                                    let words: Vec<u32> = (0..n).map(|k| unsafe { std::ptr::read_volatile((p as *const u32).add(k)) }).collect();
+                                    if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
+                                        let (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) };
+                                        static LOD_LOG: AtomicU64 = AtomicU64::new(0);
+                                        let k = LOD_LOG.fetch_add(1, Ordering::Relaxed);
+                                        if k < 4 || k.is_power_of_two() || k % 300 == 0 {
+                                            let mips: Vec<String> = by_mip.iter().enumerate().filter(|&(_, &c)| c > 0).map(|(m, c)| format!("{m}:{c}")).collect();
+                                            let lr: Vec<u64> = ::native::record::LOD_RECORDS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+                                            let lt: Vec<u64> = rdna::translate::native::LOD_TRANSLATIONS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+                                            crate::info!("native exec: alone mode: GetLodStats #{k} ({buf:#x}): {sampled} of 256 counter banks sampled (finest mip:banks {}; measured by the native modules: {} programs translated measuring, {} pixel stages without as their tests run after them; {} records of measuring programs so far, {} binding {} counted textures)", mips.join(" "), lt[0], lt[1], lr[0], lr[1], lr[2]);
+                                        }
+                                    } else {
+                                        crate::gpu::lodstats::release_slot(slot);
+                                    }
                                 }
-                            }
+                                None => {
+                                    if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
+                                        unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
+                                    }
+                                }
+                            },
                             GuestDone::Copy(src, dst, n) => {
                                 if crate::gpu::cp::guest_readable(src, n) {
                                     let words: Vec<u32> = (0..n / 4).map(|k| unsafe { std::ptr::read_volatile((src + 4 * k) as *const u32) }).collect();
@@ -2534,6 +2556,11 @@ impl std::ops::Sub for Tick {
 }
 
 fn memory_line(phys: u64, commit: u64) -> String {
+    let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
+    format!("{}; {main}", memory_line_own(phys, commit))
+}
+
+fn memory_line_own(phys: u64, commit: u64) -> String {
     let (private, resident) = process_mib();
     let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
     let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
@@ -7648,7 +7675,23 @@ impl Run {
         }
         if let Some((buf, size, flags)) = g.lod {
             if buf != 0 && size >= crate::gpu::lodstats::BUFFER_BYTES {
-                acts.push(GuestDone::Lod(buf, (flags >> 19) & 1 != 0));
+                let reset = (flags >> 19) & 1 != 0;
+                // (Measured by the native modules, `compile::lod_stats_on`: the statistics copied
+                // after the work so far, read once the GPU passed it.)
+                let measured = if ::native::compile::lod_stats_on() {
+                    let slot = crate::gpu::lodstats::take_slot();
+                    match self.ex.lod_stats_copy(slot as u64, reset) {
+                        Ok(()) => Some((slot, self.ex.lod_stats_slot(slot as u64))),
+                        Err(e) => {
+                            crate::gpu::lodstats::release_slot(slot);
+                            crate::warn!("native exec: alone mode: the LOD statistics not copied: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                acts.push(GuestDone::Lod(buf, reset, measured));
             }
         }
         // (The small ranges the dispatches since the last effect wrote, copied after their work and
@@ -8651,6 +8694,16 @@ impl Run {
                     doing("a flip: after the images");
                 }
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
+                // (Alone mode: main's reaper woken, ~4 times a second: its cache evicts and frees
+                // what no native image stands on, `gpu::exec::alone_reap_tick`.)
+                if alone() {
+                    static REAP_AT: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+                    let mut t = REAP_AT.lock();
+                    if t.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                        *t = Some(Instant::now());
+                        crate::gpu::exec::alone_reap_tick();
+                    }
+                }
                 if FLIPLOG_ON.load(Ordering::Relaxed) {
                     let (b, i, w) = (self.stats.busy, self.stats.idle, self.stats.snap_wait);
                     let (pb, pi, pw) = self.stats.fliplog_last;

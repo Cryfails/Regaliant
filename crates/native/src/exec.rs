@@ -167,6 +167,13 @@ pub const PROBE_BYTES: u64 = 256;
 const CHUNK: usize = 32 << 20;
 /// The zero page (out-of-range reads).
 pub const ZERO_BYTES: u64 = 64 << 10;
+/// The LOD statistics past the zero page (`rdna::translate::native::NATIVE_LOD_STATS_AT`): each
+/// bank's finest mip (dwords 0..256, 15: none), then the sampling lanes' counts.
+pub const LOD_STATS_BYTES: u64 = rdna::translate::LOD_STATS_DWORDS as u64 * 4;
+const LOD_MIN_BYTES: u64 = 256 * 4;
+/// GetLodStats readback slots (as main's `lodstats::RING`).
+pub const LOD_SLOTS: u64 = 16;
+const _: () = assert!(ZERO_BYTES == rdna::translate::native::NATIVE_LOD_STATS_AT as u64);
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
@@ -353,6 +360,10 @@ pub struct Exec {
     st_marks: RingMarks,
     ring_marks: RingMarks,
     pub zero: Buffer,
+    /// The zero page zeroed and the LOD statistics started (the first command buffer).
+    zero_ready: bool,
+    /// GetLodStats readback slots (`lod_stats_copy`), host-visible.
+    lod_rb: Buffer,
     gds: Buffer,
     /// The loop watchdog's flag (non-zero once a module's loop gave up).
     pub watch: Buffer,
@@ -475,13 +486,15 @@ impl Exec {
         let mirror = gpu.mirror(base, size)?;
         let ring = gpu.buffer(RING_BYTES, true)?;
         let staging = gpu.buffer(STAGING_BYTES, true)?;
-        let zero = gpu.buffer(ZERO_BYTES, true)?;
+        // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
+        // by the first command buffer, `cb_in`.)
+        let zero = gpu.buffer(ZERO_BYTES + LOD_STATS_BYTES, false)?;
+        let lod_rb = gpu.buffer(LOD_SLOTS * LOD_STATS_BYTES, true)?;
         let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true)?;
         let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true)?;
         let debug = gpu.buffer(4096, true)?;
         let probes = gpu.buffer(PROBE_SLOTS as u64 * PROBE_BYTES, true)?;
         unsafe {
-            std::ptr::write_bytes(zero.ptr, 0, ZERO_BYTES as usize);
             std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
             std::ptr::write_bytes(watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize);
         }
@@ -494,7 +507,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -994,6 +1007,17 @@ impl Exec {
             None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
         };
         vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        // (The first command buffer: the zero page zeroed and the LOD statistics started, before
+        // the full barrier below.)
+        if !self.zero_ready {
+            unsafe {
+                let d = &self.gpu.device;
+                d.cmd_fill_buffer(cb, self.zero.buffer, 0, ZERO_BYTES, 0);
+                d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES, LOD_MIN_BYTES, 15);
+                d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES + LOD_MIN_BYTES, LOD_STATS_BYTES - LOD_MIN_BYTES, 0);
+            }
+            self.zero_ready = true;
+        }
         if let Some((pool, _)) = self.tq {
             let slot = self.tq_next;
             self.tq_next = (self.tq_next + 1) % TQ_PAIRS;
@@ -1428,6 +1452,37 @@ impl Exec {
         Ok(())
     }
 
+    /// GetLodStats with statistics measured by the native modules (`Spec::lod_stats`): after the
+    /// work recorded so far, the statistics copied into readback slot `slot` and, with `reset`,
+    /// started again (no bank sampled). The slot's words are read (`lod_stats_words`) once the
+    /// GPU has passed this work.
+    pub fn lod_stats_copy(&mut self, slot: u64, reset: bool) -> Result<(), String> {
+        self.need_full();
+        let cb = self.cb()?;
+        let (zero, rb) = (self.zero.buffer, self.lod_rb.buffer);
+        unsafe {
+            let d = &self.gpu.device;
+            d.cmd_copy_buffer(cb, zero, rb, &[vk::BufferCopy { src_offset: ZERO_BYTES, dst_offset: (slot % LOD_SLOTS) * LOD_STATS_BYTES, size: LOD_STATS_BYTES }]);
+            if reset {
+                // (The fills after the copy has read the counters.)
+                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[]);
+                d.cmd_fill_buffer(cb, zero, ZERO_BYTES, LOD_MIN_BYTES, 15);
+                d.cmd_fill_buffer(cb, zero, ZERO_BYTES + LOD_MIN_BYTES, LOD_STATS_BYTES - LOD_MIN_BYTES, 0);
+            }
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &mb, &[], &[]);
+        }
+        self.need_full();
+        self.stats.copies += 1;
+        Ok(())
+    }
+
+    /// The host address of readback slot `slot`'s words (`lod_stats_copy`; `LOD_STATS_BYTES` of
+    /// them), for the thread that reads them once the GPU passed the copy.
+    pub fn lod_stats_slot(&self, slot: u64) -> usize {
+        self.lod_rb.ptr as usize + ((slot % LOD_SLOTS) * LOD_STATS_BYTES) as usize
+    }
+
     /// The work recorded so far comes before what is recorded next (a full
     /// memory barrier before the next command): the title's partial flushes,
     /// cache operations, label writes and passed waits.
@@ -1579,7 +1634,7 @@ impl Drop for Exec {
         // (Images themselves are their owner's to destroy first; their memory goes here.)
         self.images.free(&self.gpu.device);
         let g = &self.gpu;
-        for b in [&self.ring, &self.staging, &self.zero, &self.gds, &self.watch, &self.debug, &self.probes] {
+        for b in [&self.ring, &self.staging, &self.zero, &self.lod_rb, &self.gds, &self.watch, &self.debug, &self.probes] {
             unsafe {
                 g.device.destroy_buffer(b.buffer, None);
                 g.device.free_memory(b.memory, None);

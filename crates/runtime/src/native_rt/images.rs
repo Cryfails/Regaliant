@@ -566,6 +566,10 @@ impl Reg {
         ex.images.bytes = 0;
         // (Samplers stay: views are made again as handles bind them.)
         self.made.retain(|&(_, kind), _| kind == 2);
+        // (The images over main's memory are gone with the rest: their regions unpinned.)
+        for (_, at) in self.shared.drain() {
+            crate::gpu::images::native_unpin(at.0, at.1);
+        }
         self.at_base.clear();
         self.alias.clear();
         self.written.clear();
@@ -760,7 +764,7 @@ impl Reg {
         self.images.insert(grown, Img { n, synced: false });
         self.at_base.entry(base).or_default().push(grown);
         if let Some(at) = share_at {
-            self.shared.insert(grown, at);
+            self.shared_insert(grown, at);
             self.stats.shared += 1;
             if self.stats.shared <= 4 {
                 crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels) made over main's memory of it (shared, no fill)", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels);
@@ -844,7 +848,7 @@ impl Reg {
                     self.retire_one(ex, k);
                     self.images.insert(k, Img { n, synced: true });
                     self.at_base.entry(k.base).or_default().push(k);
-                    self.shared.insert(k, at);
+                    self.shared_insert(k, at);
                     self.unfilled.remove(&k);
                     self.stats.promoted += 1;
                     self.stats.shared += 1;
@@ -902,6 +906,21 @@ impl Reg {
     }
 
     /// Whether the image of `key` is made over main's memory (`share`).
+    /// An image made over main's memory at `at` (memory, offset): that region pinned in main's
+    /// cache while it stands (`gpu::images::native_pin`).
+    fn shared_insert(&mut self, k: ImageKey, at: (u64, u64)) {
+        crate::gpu::images::native_pin(at.0, at.1);
+        if let Some(old) = self.shared.insert(k, at) {
+            crate::gpu::images::native_unpin(old.0, old.1);
+        }
+    }
+
+    fn shared_remove(&mut self, k: &ImageKey) {
+        if let Some(at) = self.shared.remove(k) {
+            crate::gpu::images::native_unpin(at.0, at.1);
+        }
+    }
+
     pub fn is_shared(&self, key: &ImageKey) -> bool {
         self.shared.contains_key(key)
     }
@@ -927,7 +946,7 @@ impl Reg {
     /// indices and attachment views over it made again at their next use. Its bytes, if any.
     fn retire_one(&mut self, ex: &mut Exec, k: ImageKey) -> Option<u64> {
         let img = self.images.remove(&k)?;
-        self.shared.remove(&k);
+        self.shared_remove(&k);
         let mut views = Vec::new();
         for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
             self.made.remove(&(i, st as u32));

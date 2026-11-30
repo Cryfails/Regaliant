@@ -132,11 +132,23 @@ pub fn native_spec(kind: Kind, obj: &Object, insts: &[rdna::Inst], plan: &Plan, 
     }
     s.resources = resources;
     s.early_tests = early_tests;
+    // (The texture-streaming statistics measured where a program samples: only those programs'
+    // translations change with it.)
+    s.lod_stats = lod_stats_on() && insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample")));
     // (Stages share set 0: the pixel stage's bindings start where the runtime's do.)
     if stage == Stage::Fragment {
         s.binding_base = 32;
     }
     Ok(s)
+}
+
+/// The native modules measure the texture-streaming statistics the title reads (GetLodStats):
+/// on unless `DS_NATIVE_LOD_STATS=0` (every bank then reported sampled at mip 0, which streams
+/// every mip: the title's texture pool and the caches grew until memory ran short at the first
+/// teleport or level load, 2026-11-30).
+pub fn lod_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LOD_STATS").ok().as_deref() != Some("0"))
 }
 
 /// The native binding model's spec of a stage before any program's facts:

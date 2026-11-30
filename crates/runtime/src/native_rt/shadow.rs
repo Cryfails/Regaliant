@@ -454,6 +454,9 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         spec.user_base = base;
         spec.wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
         spec.resources = ::native::compile::resources_for(&insts, &plan);
+        // (The texture-streaming statistics measured where the program samples,
+        // `compile::lod_stats_on`.)
+        spec.lod_stats = ::native::compile::lod_stats_on() && insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample")));
         if kind == 0 {
             // The per-program translation modes main's runtime gives compute programs
             // (subgroup waves, per-lane, no lockstep by its lists; per-subgroup appends for

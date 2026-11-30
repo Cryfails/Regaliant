@@ -50,7 +50,25 @@ pub struct PsState {
     pub input_addr: u32,
     pub mrt: [(u8, u8); 8],
     pub early: bool,
+    /// The draw's state lets the tests run before a program that writes no memory
+    /// (`Spec::early_ok`, `early_ok`).
+    pub early_ok: bool,
     pub wave64: bool,
+}
+
+/// Whether the draw's state lets the depth and stencil tests run before a pixel program that
+/// writes no memory (`Spec::early_ok`, main's rule in `gpu::shaders`): it exports no depth,
+/// stencil or coverage, and it cannot kill (DB_SHADER_CONTROL.KILL_ENABLE clear, no alpha to
+/// coverage) or the draw writes neither depth nor stencil. Such programs keep their early tests
+/// with the LOD statistics' atomics.
+fn early_ok(r: &dyn Fn(u32) -> u32) -> bool {
+    let dsc = r(0x2880C);
+    let dctl = r(0x28800);
+    let z_write = dctl & 6 == 6;
+    let s_write = dctl & 1 != 0 && (r(0x28430) | r(0x28434)) & 0x00FF_0000 != 0 && r(0x2842C) & 0xFF_FFFF != 0;
+    let exports = dsc & (0x7 | 0x3 << 7) != 0;
+    let may_kill = dsc & (1 << 6) != 0 || r(0x28B70) & 1 != 0;
+    !exports && (!may_kill || !(z_write || s_write))
 }
 
 impl PsState {
@@ -61,6 +79,7 @@ impl PsState {
             s.mrt[m] = MrtSpec { export_format, class };
         }
         s.early_tests = self.early;
+        s.early_ok = self.early_ok;
         s.wave64 = self.wave64;
         // (The stages share set 0: the pixel stage's bindings after the vertex stage's.)
         s.binding_base = 32;
@@ -309,7 +328,7 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
         };
         *slot = (((col_format >> (4 * m)) & 0xF) as u8, cls);
     }
-    let ps = PsState { inputs, input_addr: r(0x286D0), mrt: mrt_spec, early: r(0x2880C) & (1 << 12) != 0, wave64: (in_control >> 15) & 1 == 0 };
+    let ps = PsState { inputs, input_addr: r(0x286D0), mrt: mrt_spec, early: r(0x2880C) & (1 << 12) != 0, early_ok: early_ok(&r), wave64: (in_control >> 15) & 1 == 0 };
     let vs_wave64 = (r(0x28B54) >> 22) & 1 == 0;
     // Arguments.
     let instances = ds.instances.max(1);

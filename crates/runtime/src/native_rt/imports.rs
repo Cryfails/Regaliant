@@ -33,6 +33,13 @@ static DROPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static LIVE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static GRAVES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Flips a dropped import is kept after the GPU has passed the work submitted when it was dropped:
+/// the device was lost in ~9 of ~35 gate runs, each as imports were dropped (a GPU write above the
+/// mirror's addresses), and in none of 4 with dropped imports never freed
+/// (`DS_NATIVE_ALONE_KEEP_GRAVES=1`, runs -055023, -055333, -055641, -055951): some work still uses a
+/// dropped import after that value, not yet found (NATIVE-FINDINGS.md).
+const GRAVE_FLIPS: u64 = 4;
+
 /// Whether an import of the executor's, live or dropped and not yet freed, may cover [base, base +
 /// len) (true when that cannot be told without waiting): main's memory manager defers a decommit
 /// under one until it is freed (`mem::retry_deferred`), as under its own imports. An import's host
@@ -92,8 +99,9 @@ pub struct Imports {
     /// Live imports by start: (end, the imported buffer).
     live: BTreeMap<u64, (u64, Buffer)>,
     /// Dropped imports, the executor's timeline value after which nothing uses them, and their
-    /// guest ranges.
+    /// guest ranges; and the executor's flip each was dropped at (`GRAVE_FLIPS`).
     graveyard: Vec<(u64, Buffer, (u64, u64))>,
+    grave_flips: Vec<u64>,
     /// Windows whose imports failed, and how often (tried at most three times).
     failed: HashMap<u64, u32>,
     pub made: u64,
@@ -109,7 +117,7 @@ impl Imports {
     /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
     pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
         ON.store(true, Ordering::Relaxed);
-        Imports { base, span, table: table as *mut u64, live: BTreeMap::new(), graveyard: Vec::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
+        Imports { base, span, table: table as *mut u64, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
     }
 
     pub fn live(&self) -> usize {
@@ -140,14 +148,20 @@ impl Imports {
 
     /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
     /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
-    pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64) {
+    pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
         // (Imports nothing uses any more: freed, their pages unpinned; then the decommits deferred
         // under them done, `may_cover`.)
         let mut k = 0;
         let mut freed = false;
-        while k < self.graveyard.len() {
-            if self.graveyard[k].0 <= passed {
+        // (`DS_NATIVE_ALONE_KEEP_GRAVES=1`, diagnosis: dropped imports never freed, their memory never
+        // decommitted: whether the device losses at the title's remaps are an import freed under
+        // work still using it.)
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let keep = *KEEP.get_or_init(|| std::env::var("DS_NATIVE_ALONE_KEEP_GRAVES").ok().as_deref() == Some("1"));
+        while !keep && k < self.graveyard.len() {
+            if self.graveyard[k].0 <= passed && flip >= self.grave_flips[k] + GRAVE_FLIPS {
                 let (_, b, r) = self.graveyard.swap_remove(k);
+                self.grave_flips.swap_remove(k);
                 gpu.free_buffer(b);
                 GRAVES.lock().retain(|&x| x != r);
                 freed = true;
@@ -169,6 +183,7 @@ impl Imports {
                     GRAVES.lock().push((s, e));
                     LIVE.lock().remove(&s);
                     self.graveyard.push((submitted, b, (s, e)));
+                    self.grave_flips.push(flip);
                     self.dropped += 1;
                     self.failed.remove(&(s & !(WINDOW - 1)));
                 }

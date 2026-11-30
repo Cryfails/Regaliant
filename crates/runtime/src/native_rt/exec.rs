@@ -7475,7 +7475,7 @@ impl Run {
                 let _ = self.ex.flush();
                 let (dev, sem, v) = self.ex.timeline_info();
                 let passed = unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
-                im.service(&self.ex.gpu, v, passed);
+                im.service(&self.ex.gpu, v, passed, self.flips);
             }
         }
         // (Exact write-backs: the dwords the work since the last gather stored, gathered after it

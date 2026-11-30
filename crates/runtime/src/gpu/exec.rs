@@ -18702,6 +18702,9 @@ impl Exec {
                     use super::resident::PAGE;
                     let stamp = self.pm_gen_for(ep, want, map_gen);
                     self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
+                    if super::tune::fuse_war() != 0 {
+                        self.fw_note_read(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE));
+                    }
                     self.place_kind = 2;
                     return Some(result);
                 }
@@ -18719,6 +18722,10 @@ impl Exec {
                             use super::resident::PAGE;
                             let stamp = self.pm_gen_for(ep, want, map_gen);
                             self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
+                        }
+                        if super::tune::fuse_war() != 0 {
+                            use super::resident::PAGE;
+                            self.fw_note_read(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE));
                         }
                         self.place_kind = 2;
                         return Some(result);
@@ -18816,6 +18823,16 @@ impl Exec {
         r
     }
 
+    /// `tune fuse_war` 1: notes pages [lo, hi) (page-aligned) a read-only binding of this batch
+    /// reads (the full placement, the lean check and the run answers), merged with the last range
+    /// when they touch.
+    fn fw_note_read(&mut self, lo: u64, hi: u64) {
+        match self.fe2_reads.last_mut() {
+            Some(l) if l.1 >= lo && l.0 <= lo => l.1 = l.1.max(hi),
+            _ => self.fe2_reads.push((lo, hi)),
+        }
+    }
+
     fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
         use super::resident::{MIRROR_BASE, PAGE};
         // (Parts timed for `DS_FE2_CALLERS`.)
@@ -18895,10 +18912,7 @@ impl Exec {
             }
         } else if super::tune::fuse_war() != 0 {
             // (`tune fuse_war` 1: the pages this binding reads, for the census of fused groups.)
-            match self.fe2_reads.last_mut() {
-                Some(l) if l.1 >= lo && l.0 <= lo => l.1 = l.1.max(hi),
-                _ => self.fe2_reads.push((lo, hi)),
-            }
+            self.fw_note_read(lo, hi);
         }
         // (Pages an earlier batch's write-back without an import has not stored yet: this batch
         // waits on the GPU for those CPU stores, `fe2::fallback_over`.)

@@ -1543,6 +1543,21 @@ fn order_watch() -> Option<(u64, u64)> {
     })
 }
 
+/// The player suite's frame windows (the title's `dsport-frames: <name>` marks, `reset` at a
+/// window's start; `window_mark`): at its next flip the walk logs its time since the last mark,
+/// and the executor makes its time report (`Run::report_time`), from the first mark at the marks
+/// only. So each area's window says which stage its frames waited for.
+static WINDOW_MARK_EXEC: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+static WINDOW_MARK_WALK: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+static WINDOWS: AtomicBool = AtomicBool::new(false);
+
+/// A frame window's mark (`WINDOW_MARK_EXEC`).
+pub fn window_mark(name: &str) {
+    WINDOWS.store(true, Ordering::Relaxed);
+    *WINDOW_MARK_EXEC.lock() = Some(name.to_string());
+    *WINDOW_MARK_WALK.lock() = Some(name.to_string());
+}
+
 fn merged_takes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
@@ -3337,6 +3352,9 @@ struct FStats {
     ns_send: u64,
     /// `stream_ops`: parts of submissions sent before their end.
     streamed: u64,
+    /// The frame windows' marks (`window_mark`): the counters at the last, and when.
+    window_prev: [u64; 5],
+    window_at: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
     fliplog_parts: [u64; 11],
@@ -5839,6 +5857,18 @@ impl Front {
         }
         self.flips += 1;
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
+        let mark = WINDOW_MARK_WALK.lock().take();
+        if let Some(n) = mark {
+            use super::shadow::{SEND_BLOCKED_NS, SUBMIT_N, SUBMIT_NS};
+            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed)];
+            let p = self.stats.window_prev;
+            let fl = now[3].saturating_sub(p[3]).max(1) as f64;
+            let secs = self.stats.window_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
+            let d = |i: usize| now[i].saturating_sub(p[i]) as f64;
+            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the title's hand-over {:.1} ms a flip over {:.1} submissions (blocked {:.1}), the walk's commands {:.1} ms a flip", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl);
+            self.stats.window_prev = now;
+            self.stats.window_at = Some(Instant::now());
+        }
         let req = TRACE_TARGET_REQ.swap(0, Ordering::Relaxed);
         if req != 0 {
             TRACE_TARGET_ASKED_FROM.store(self.flips + 1, Ordering::Relaxed);
@@ -8594,7 +8624,11 @@ impl Run {
                     EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                 }
-                if continuous() && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
+                let mark = WINDOW_MARK_EXEC.lock().take();
+                if let Some(n) = mark {
+                    crate::info!("native exec: window \"{n}\" at executor flip {}: the executor since the last mark in the next line", self.flips);
+                    self.report_time();
+                } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
                 }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)

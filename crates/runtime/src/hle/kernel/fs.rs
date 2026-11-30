@@ -328,7 +328,6 @@ fn title_args() -> Option<String> {
     if crate::pcsettings::store::value("Setting_PC_SkipIntro") == Some(1) {
         v.push_str(" +cp11_debug_skipSplashScreens=1");
     }
-
     let v = v.trim();
     (!v.is_empty()).then(|| v.to_string())
 }
@@ -492,10 +491,8 @@ fn console_write(fd: i32, data: &[u8]) {
     for line in s.trim_end_matches('\n').split('\n') {
         crate::info!("[guest fd{fd}] {line}");
         // The title loads a world (its own line at every level load): `maskwait subload`'s window.
-        if let Some(rest) = line.split("Loading world ").nth(1) {
+        if line.contains("Loading world") {
             crate::cullread::note_level_load();
-            // (The world's name, "1-1", for the pipelines' use record: `pipeuse::note_world`.)
-            crate::gpu::pipeuse::note_world(rest.split([' ', '(']).next().unwrap_or(""));
         }
         // Developer automation (tools/tour.py) asks for a screenshot by
         // printing `dsport-shot: <name>` (taken at the next flip).
@@ -511,6 +508,7 @@ fn console_write(fd: i32, data: &[u8]) {
         if let Some(rest) = line.split("dsport-frames:").nth(1) {
             let rest = rest.trim();
             let report = crate::gpu::pacing::report_and_reset();
+            crate::native_rt::exec::window_mark(rest);
             if rest != "reset" {
                 crate::info!("frames at {rest}: {report}");
             }

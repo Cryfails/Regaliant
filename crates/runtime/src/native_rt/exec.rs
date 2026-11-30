@@ -2015,7 +2015,7 @@ const LANDED_SHIFT: u64 = 4;
 /// gained 5.4% but drew the courtyard's walls, a tree and a cart missing or misplaced (run -225148):
 /// words also change where the GPU's write-backs land, which the write watch does not see. With
 /// the landings stamped a 64 KiB block at a time (`stamp_landed`) the picture is right and the
-/// gain ~1.5% (run -232739, NATIVE-TRIED.md).
+/// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn load_filter() -> bool {

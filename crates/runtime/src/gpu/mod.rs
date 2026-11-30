@@ -3974,8 +3974,11 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     if queue_id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
         let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let at = STARVED_AT.load(Ordering::Relaxed);
-        if at != 0 {
+        if at != 0 && crate::jobidle::classify() {
             crate::jobidle::note_starved_submit(at, LAST_SUB_TID.load(Ordering::Relaxed) == me);
+            // One submit ends the wait: a second one before the CP wakes is
+            // not counted (the CP clears it again when it wakes).
+            STARVED_AT.store(0, Ordering::Relaxed);
         }
         LAST_SUB_TID.store(me, Ordering::Relaxed);
     }

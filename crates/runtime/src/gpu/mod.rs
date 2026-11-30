@@ -3500,6 +3500,9 @@ fn worker(q: &'static Queue, name: &str) {
             };
             timeline::end(name, idle, || "idle: no title submission".into());
             flightrec::end(fr_idle, flightrec::W_STARVED);
+            if q.id == GFX && fr_idle != 0 && tune::ingest() != 0 {
+                flightrec::starved_for(fr_idle, b.index);
+            }
             b
         };
         if let Some(c) = batch.ctl {
@@ -3901,7 +3904,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     if queue_id == GFX && flightrec::on() {
-        flightrec::guest_submit(index);
+        flightrec::guest_submit(index, buffers.iter().map(|&(_, n)| n as u64).sum(), g.len() as u64);
     }
     if trace_submit() {
         let (d, w, o) = buffers.iter().map(|&(a, n)| packet_mix(a, n)).fold((0, 0, 0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2));

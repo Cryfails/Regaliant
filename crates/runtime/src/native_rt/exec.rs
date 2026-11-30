@@ -1554,8 +1554,13 @@ static WINDOWS: AtomicBool = AtomicBool::new(false);
 /// A frame window's mark (`WINDOW_MARK_EXEC`).
 pub fn window_mark(name: &str) {
     WINDOWS.store(true, Ordering::Relaxed);
-    *WINDOW_MARK_EXEC.lock() = Some(name.to_string());
-    *WINDOW_MARK_WALK.lock() = Some(name.to_string());
+    // (A window's end and the next one's `reset` come in one frame: the name kept.)
+    for slot in [&WINDOW_MARK_EXEC, &WINDOW_MARK_WALK] {
+        let mut g = slot.lock();
+        if name != "reset" || g.as_deref().is_none_or(|n| n == "reset") {
+            *g = Some(name.to_string());
+        }
+    }
 }
 
 fn merged_takes() -> bool {
@@ -5865,7 +5870,7 @@ impl Front {
             let fl = now[3].saturating_sub(p[3]).max(1) as f64;
             let secs = self.stats.window_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let d = |i: usize| now[i].saturating_sub(p[i]) as f64;
-            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the title's hand-over {:.1} ms a flip over {:.1} submissions (blocked {:.1}), the walk's commands {:.1} ms a flip", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl);
+            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl);
             self.stats.window_prev = now;
             self.stats.window_at = Some(Instant::now());
         }

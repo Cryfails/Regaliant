@@ -1555,10 +1555,24 @@ fn patch_from_guest(rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
     // with a bounds check each, these patches were ~5% of the executor's thread in heavy views,
     // run -020852.)
     let mut buf = [0u32; 64];
+    // (The readable span around the last load checked: a record's loads mostly lie in one, and a
+    // check a load was ~1.6% of the executor's thread in heavy views, run -032744.)
+    let mut span = (0u64, 0u64);
     for &(at, a, n) in loads {
         let a = a & !3;
-        if n == 0 || !readable(a, 4 * n as u64) {
+        if n == 0 {
             continue;
+        }
+        let len = 4 * n as u64;
+        if !(a >= span.0 && a.saturating_add(len) <= span.1) {
+            if !readable(a, len) {
+                continue;
+            }
+            if let Some((s, e)) = crate::mem::readable_span(a) {
+                if crate::gpu::cp::valid(s, e - s) {
+                    span = (s, e);
+                }
+            }
         }
         let at = at as usize;
         let n = (n as usize).min(rec.len().saturating_sub(at));
@@ -3981,7 +3995,22 @@ impl Front {
     /// stretch's commands are all walked: the title's writes for them are done).
     fn flush_takes(&mut self) {
         if !self.stretch_takes.is_empty() {
-            let t = std::mem::take(&mut self.stretch_takes);
+            let mut t = std::mem::take(&mut self.stretch_takes);
+            // (Sorted and joined here, on the walk's thread: in the executor's take they were ~2.4%
+            // of its thread in heavy views, run -032744.)
+            if t.len() > 1 {
+                t.sort_unstable();
+                let mut j = 0;
+                for i in 1..t.len() {
+                    if t[i].0 <= t[j].1 {
+                        t[j].1 = t[j].1.max(t[i].1);
+                    } else {
+                        j += 1;
+                        t[j] = t[i];
+                    }
+                }
+                t.truncate(j + 1);
+            }
             let at = self.stretch_start.min(self.ops.len());
             self.ops.insert(at, Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
         }
@@ -7465,8 +7494,9 @@ impl Run {
     /// where GPU work wrote them since the last one), the rest from here (a drain first where GPU
     /// work wrote them since the last drain).
     fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
-        // (A merged take's ranges, many of them the same constants' pages, sorted and joined.)
-        if ranges.len() > 4 {
+        // (A merged take's ranges, many of them the same constants' pages, sorted and joined: the
+        // walk sorts and joins a stretch's, `Front::flush_takes`.)
+        if ranges.len() > 4 && !ranges.is_sorted() {
             ranges.sort_unstable();
             let mut j = 0;
             for i in 1..ranges.len() {

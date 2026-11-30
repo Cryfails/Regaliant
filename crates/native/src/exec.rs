@@ -476,9 +476,9 @@ enum Seg {
 /// Batches of draws recorded on a thread of their own (`Exec::end_pass`), each into a command buffer
 /// of its own submitted in order between the executor's: their Vulkan recording was ~16% of the
 /// executor's thread standing at Sec01's start (run -223424). Off by default
-/// (`DS_NATIVE_EXEC_REC_WORKER=1` or `native set recworker 1` on) until measured: its first A/Bs
-/// lost the device to a bug of the inline path's (`Exec::cbind` after guard passes, fixed), and
-/// their windows showed no gain yet (17.3-17.6 flips a second, the executor 44-46 ms).
+/// (`DS_NATIVE_EXEC_REC_WORKER=1` or `native set recworker 1` on): +1.6% standing at Sec01's start
+/// (run -232018), but the picture after it was switched off missed geometry, not understood
+/// (NATIVE-TRIED.md).
 pub static AB_REC_WORKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn rec_worker_on() -> bool {

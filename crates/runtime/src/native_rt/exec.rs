@@ -2005,6 +2005,9 @@ pub(super) fn look_clock() -> u64 {
 
 /// Pages a chunk of the takes' copy clocks holds (`Run::copied_at`): 16 MiB of the window.
 const COPY_CHUNK: usize = 4096;
+/// The write-backs' landings stamped a block of 1 << LANDED_SHIFT pages (64 KiB) at a time
+/// (`Run::landed_at`).
+const LANDED_SHIFT: u64 = 4;
 
 /// `native set loadfilter 0|1` (A/B): records' load words read again from guest memory only on pages
 /// the takes copied after the title handed the submission over (`Run::loads_changed`); 0: every
@@ -7179,6 +7182,9 @@ struct Run {
     /// in chunks of `COPY_CHUNK` pages made as copies reach them (a map lookup a load cost more than
     /// the reads it saved, run -224248).
     copied_at: Vec<Option<Box<[u64]>>>,
+    /// The look clock at which the GPU's write-backs last landed in each 64 KiB block of the window
+    /// (`stamp_landed`; made at its first use).
+    landed_at: Vec<u64>,
     /// The A/B phase under way: the switch changes seen, and the flip, the GPU's busy time and the
     /// executor's at its start.
     ab_phase: (u64, u64, u64, Duration),
@@ -8822,9 +8828,11 @@ impl Run {
         let mut kept = loads;
         let copied = &self.copied_at;
         let base = MARKS_BASE >> 12;
+        let landed = &self.landed_at;
         let clock = |p: u64| -> u64 {
             let i = (p - base) as usize;
-            copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK])
+            let copy = copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK]);
+            copy.max(landed.get(i >> LANDED_SHIFT).copied().unwrap_or(0))
         };
         // (The last page's answer kept: a record's loads lie in one to three pages.)
         let mut memo = (u64::MAX, false);
@@ -8859,14 +8867,16 @@ impl Run {
         let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
         let base = MARKS_BASE >> 12;
         let end = base + (rdna::kernels::MARK_SPAN_BYTES >> 12);
+        if self.landed_at.is_empty() {
+            self.landed_at = vec![0u64; ((end - base) >> LANDED_SHIFT) as usize];
+        }
         for (&a, &b) in &p.0 {
-            for pg in a.max(base)..b.min(end) {
-                let i = (pg - base) as usize;
-                let (ci, k) = (i / COPY_CHUNK, i % COPY_CHUNK);
-                if self.copied_at.len() <= ci {
-                    self.copied_at.resize_with(ci + 1, || None);
-                }
-                self.copied_at[ci].get_or_insert_with(|| vec![0u64; COPY_CHUNK].into_boxed_slice())[k] = c;
+            let (a, b) = (a.max(base), b.min(end));
+            if b <= a {
+                continue;
+            }
+            for blk in (a - base) >> LANDED_SHIFT..=(b - 1 - base) >> LANDED_SHIFT {
+                self.landed_at[blk as usize] = c;
             }
         }
     }
@@ -11403,7 +11413,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

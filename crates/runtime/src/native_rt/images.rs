@@ -197,6 +197,9 @@ pub struct Reg {
     /// `native dumpframe` (diagnosis): the images stored to or drawn into during the frame being
     /// recorded, in the order first touched, and what wrote each (`frame_dump_tick`).
     frame_touched: Option<(Vec<ImageKey>, HashMap<ImageKey, u64>)>,
+    /// `native dumpframe`: the dumped frame's dispatches and draws in order (`note_frame_op`),
+    /// written beside its images as `programs.txt`.
+    frame_progs: Vec<String>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -567,6 +570,13 @@ impl Reg {
     /// out frames for memory gives its images back).
     pub fn clear_used(&mut self) {
         self.used.clear();
+    }
+
+    /// A dispatch or draw of the frame being dumped (`native dumpframe`), for its `programs.txt`.
+    pub fn note_frame_op(&mut self, line: impl FnOnce() -> String) {
+        if self.frame_touched.is_some() && self.frame_progs.len() < 200_000 {
+            self.frame_progs.push(line());
+        }
     }
 
     pub fn release_unused(&mut self, ex: &mut Exec) -> (u64, u64, u64) {
@@ -1917,11 +1927,14 @@ impl Reg {
                 }
             }
             let _ = std::fs::write(dir.join("images.txt"), list);
+            let progs = std::mem::take(&mut self.frame_progs);
+            let _ = std::fs::write(dir.join("programs.txt"), progs.join("\n") + "\n");
             crate::info!("native exec: frame dump at flip {flip}: {n} images ({} MiB) in {}", bytes >> 20, dir.display());
             return;
         }
         if super::exec::take_frame_dump_request() {
             self.frame_touched = Some((Vec::new(), HashMap::default()));
+            self.frame_progs.clear();
             crate::info!("native exec: frame dump: the frame after flip {flip} recorded");
         }
     }

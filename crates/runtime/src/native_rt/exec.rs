@@ -1644,6 +1644,236 @@ fn main_reaper_on() -> bool {
 /// MiB at a time (NATIVE-FINDINGS.md 2026-11-28 ~19:15).
 const FILL_KERNEL: u64 = 0xd5c64cacc06f6307;
 
+/// The element a fill kernel stores at each index (`FILL_KERNEL`): its four values packed by its
+/// V#'s format as the hardware's typed store packs them, `size` bytes every `stride` bytes from
+/// `base` (the V#'s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FillElement {
+    base: u64,
+    bytes: [u8; 16],
+    size: u8,
+    stride: u32,
+}
+
+impl FillElement {
+    /// The bytes of every texel of `t` bytes in the memory it fills, when they are all alike: the
+    /// element repeated (a texel of whole elements), or the one piece it repeats (elements of
+    /// whole texels). None when the elements leave gaps or the texels differ.
+    fn texel(&self, t: usize) -> Option<Vec<u8>> {
+        let s = self.size as usize;
+        if t == 0 || s == 0 || self.stride as usize != s {
+            return None;
+        }
+        let e = &self.bytes[..s];
+        if t % s == 0 {
+            Some(e.repeat(t / s))
+        } else if s % t == 0 {
+            let first = &e[..t];
+            e.chunks(t).all(|c| c == first).then(|| first.to_vec())
+        } else {
+            None
+        }
+    }
+}
+
+/// A fill kernel's element from its user data (the V# in s0-s3, the values in s4-s7): None for a
+/// format the packing does not cover (block, 11- and 10-bit floats, over 16 bytes).
+fn fill_element(user: &[u32]) -> Option<FillElement> {
+    let v = crate::gpu::desc::Vsharp::decode(&user[0..4]);
+    let fm = rdna::format::gfx10(v.format as u16).filter(|f| !f.block && f.components() > 0)?;
+    let size = fm.bytes();
+    if size == 0 || size > 16 {
+        return None;
+    }
+    let mut bits: u128 = 0;
+    let mut at = 0u32;
+    for (c, &w) in fm.bits.iter().enumerate() {
+        let w = w as u32;
+        if w == 0 {
+            break;
+        }
+        let raw = pack_component(user[4 + c], w, fm.num)? as u128;
+        bits |= (raw & ((1u128 << w) - 1)) << at;
+        at += w;
+    }
+    Some(FillElement { base: v.base, bytes: bits.to_le_bytes(), size: size as u8, stride: if v.stride == 0 { size } else { v.stride } })
+}
+
+/// A register value as a typed store writes one component of `w` bits (the translator's
+/// `pack_component` on the host): normalized formats clamp and round to even (NaN to 0), scaled
+/// ones convert, integers keep their low bits, floats are 32 or 16 bits.
+fn pack_component(v: u32, w: u32, num: rdna::format::Num) -> Option<u32> {
+    use rdna::format::Num;
+    let mask = if w >= 32 { u32::MAX } else { (1u32 << w) - 1 };
+    let x = f32::from_bits(v);
+    let r = match num {
+        Num::Unorm | Num::Srgb => (if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) } * mask as f32).round_ties_even() as u32,
+        Num::Snorm => ((if x.is_nan() { 0.0 } else { x.clamp(-1.0, 1.0) } * ((1u64 << (w - 1)) - 1) as f32).round_ties_even() as i32) as u32,
+        Num::Uscaled => x as u32,
+        Num::Sscaled => (x as i32) as u32,
+        Num::Uint | Num::Sint => v,
+        Num::Float => match w {
+            32 => v,
+            16 => f32_to_f16(x) as u32,
+            _ => return None,
+        },
+    };
+    Some(r & mask)
+}
+
+/// An f32 as a half's bits, rounded to the nearest even (NaN kept quiet, overflow to infinity).
+fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let man = b & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if man != 0 { 0x200 | (man >> 13) as u16 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1F {
+        return sign | 0x7C00;
+    }
+    let round = |h: u32, rem: u32, half: u32| if rem > half || (rem == half && h & 1 == 1) { h + 1 } else { h };
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        return sign | round(m >> shift, m & ((1 << shift) - 1), 1 << (shift - 1)) as u16;
+    }
+    sign | round(((e as u32) << 10) | (man >> 13), man & 0x1FFF, 0x1000) as u16
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let man = (h & 0x3FF) as u32;
+    f32::from_bits(if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            let (mut e, mut m) = (113u32, man);
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3FF) << 13)
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (man << 13)
+    })
+}
+
+enum TexelClear {
+    Color(ash::vk::ClearColorValue),
+    Depth(f32),
+}
+
+/// The clear value that writes a texel's bytes, for the formats whose clears give them back
+/// exactly (floats, integers, unsigned normalized, the packed float and 10-bit formats, depth);
+/// None for the others (sRGB, signed normalized, block formats).
+fn texel_clear(f: ash::vk::Format, p: &[u8]) -> Option<TexelClear> {
+    use ash::vk::Format as F;
+    let u16s = |i: usize| u16::from_le_bytes([p[2 * i], p[2 * i + 1]]);
+    let u32s = |i: usize| u32::from_le_bytes([p[4 * i], p[4 * i + 1], p[4 * i + 2], p[4 * i + 3]]);
+    let fl = |v: [f32; 4]| Some(TexelClear::Color(ash::vk::ClearColorValue { float32: v }));
+    let ui = |v: [u32; 4]| Some(TexelClear::Color(ash::vk::ClearColorValue { uint32: v }));
+    let si = |v: [i32; 4]| Some(TexelClear::Color(ash::vk::ClearColorValue { int32: v }));
+    let h = |i: usize| f16_to_f32(u16s(i));
+    let f11 = |v: u32, mb: u32| -> f32 {
+        let (e, m) = ((v >> mb) & 0x1F, v & ((1 << mb) - 1));
+        let frac = m as f32 / (1u32 << mb) as f32;
+        match e {
+            0 => frac * 2f32.powi(-14),
+            0x1F => {
+                if m == 0 {
+                    f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            }
+            _ => (1.0 + frac) * 2f32.powi(e as i32 - 15),
+        }
+    };
+    match f {
+        F::R16G16B16A16_SFLOAT if p.len() == 8 => fl([h(0), h(1), h(2), h(3)]),
+        F::R16G16_SFLOAT if p.len() == 4 => fl([h(0), h(1), 0.0, 0.0]),
+        F::R16_SFLOAT if p.len() == 2 => fl([h(0), 0.0, 0.0, 0.0]),
+        F::R32G32B32A32_SFLOAT if p.len() == 16 => fl([0, 1, 2, 3].map(|i| f32::from_bits(u32s(i)))),
+        F::R32G32_SFLOAT if p.len() == 8 => fl([f32::from_bits(u32s(0)), f32::from_bits(u32s(1)), 0.0, 0.0]),
+        F::R32_SFLOAT if p.len() == 4 => fl([f32::from_bits(u32s(0)), 0.0, 0.0, 0.0]),
+        F::R32G32B32A32_UINT if p.len() == 16 => ui([0, 1, 2, 3].map(u32s)),
+        F::R32G32_UINT if p.len() == 8 => ui([u32s(0), u32s(1), 0, 0]),
+        F::R32_UINT if p.len() == 4 => ui([u32s(0), 0, 0, 0]),
+        F::R32G32B32A32_SINT if p.len() == 16 => si([0, 1, 2, 3].map(|i| u32s(i) as i32)),
+        F::R32G32_SINT if p.len() == 8 => si([u32s(0) as i32, u32s(1) as i32, 0, 0]),
+        F::R32_SINT if p.len() == 4 => si([u32s(0) as i32, 0, 0, 0]),
+        F::R16G16B16A16_UINT if p.len() == 8 => ui([0, 1, 2, 3].map(|i| u16s(i) as u32)),
+        F::R16G16_UINT if p.len() == 4 => ui([u16s(0) as u32, u16s(1) as u32, 0, 0]),
+        F::R16_UINT if p.len() == 2 => ui([u16s(0) as u32, 0, 0, 0]),
+        F::R16G16B16A16_SINT if p.len() == 8 => si([0, 1, 2, 3].map(|i| u16s(i) as i16 as i32)),
+        F::R16G16_SINT if p.len() == 4 => si([u16s(0) as i16 as i32, u16s(1) as i16 as i32, 0, 0]),
+        F::R16_SINT if p.len() == 2 => si([u16s(0) as i16 as i32, 0, 0, 0]),
+        F::R8G8B8A8_UINT if p.len() == 4 => ui([p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32]),
+        F::R8G8_UINT if p.len() == 2 => ui([p[0] as u32, p[1] as u32, 0, 0]),
+        F::R8_UINT if p.len() == 1 => ui([p[0] as u32, 0, 0, 0]),
+        F::R8G8B8A8_UNORM if p.len() == 4 => fl([p[0], p[1], p[2], p[3]].map(|b| b as f32 / 255.0)),
+        F::B8G8R8A8_UNORM if p.len() == 4 => fl([p[2], p[1], p[0], p[3]].map(|b| b as f32 / 255.0)),
+        F::R8G8_UNORM if p.len() == 2 => fl([p[0] as f32 / 255.0, p[1] as f32 / 255.0, 0.0, 0.0]),
+        F::R8_UNORM if p.len() == 1 => fl([p[0] as f32 / 255.0, 0.0, 0.0, 0.0]),
+        F::R16G16B16A16_UNORM if p.len() == 8 => fl([0, 1, 2, 3].map(|i| u16s(i) as f32 / 65535.0)),
+        F::R16G16_UNORM if p.len() == 4 => fl([u16s(0) as f32 / 65535.0, u16s(1) as f32 / 65535.0, 0.0, 0.0]),
+        F::R16_UNORM if p.len() == 2 => fl([u16s(0) as f32 / 65535.0, 0.0, 0.0, 0.0]),
+        F::A2B10G10R10_UNORM_PACK32 if p.len() == 4 => {
+            let v = u32s(0);
+            fl([(v & 1023) as f32 / 1023.0, ((v >> 10) & 1023) as f32 / 1023.0, ((v >> 20) & 1023) as f32 / 1023.0, (v >> 30) as f32 / 3.0])
+        }
+        F::B10G11R11_UFLOAT_PACK32 if p.len() == 4 => {
+            let v = u32s(0);
+            fl([f11(v & 0x7FF, 6), f11((v >> 11) & 0x7FF, 6), f11(v >> 22, 5), 1.0])
+        }
+        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT if p.len() == 4 => Some(TexelClear::Depth(f32::from_bits(u32s(0)))),
+        F::D16_UNORM | F::D16_UNORM_S8_UINT if p.len() == 2 => Some(TexelClear::Depth(u16s(0) as f32 / 65535.0)),
+        _ => None,
+    }
+}
+
+/// The fill kernel's dispatches, once for each V# format, stride and values met (the first 40).
+fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
+    static SEEN: parking_lot::Mutex<Option<HashSet<(u32, u32, [u32; 4])>>> = parking_lot::Mutex::new(None);
+    if user.len() < 8 {
+        return;
+    }
+    let v = crate::gpu::desc::Vsharp::decode(&user[0..4]);
+    let key = (v.format as u32, v.stride, [user[4], user[5], user[6], user[7]]);
+    let mut g = SEEN.lock();
+    let seen = g.get_or_insert_with(HashSet::new);
+    if seen.len() >= 40 || !seen.insert(key) {
+        return;
+    }
+    let name = rdna::format::gfx10(v.format as u16).map_or("?", |f| f.name);
+    crate::info!("native exec: the fill kernel at {:#x}: V# format {} ({name}), stride {}, {} records; values {:08x?}; groups {}; its element {}", v.base, v.format, v.stride, v.num_records, &user[4..8], match groups { Groups::Direct(g) => format!("{g:?}"), _ => "indirect".into() }, match el { Some(e) => format!("{:02x?} ({} bytes)", &e.bytes[..e.size as usize], e.size), None => "not packed (its format)".into() });
+}
+
+/// A fill kernel's fill left out over an image (`image_fill_color`): the first 30 logged.
+fn fill_skip_log(k: &crate::gpu::images::ImageKey, el: &FillElement, why: &str) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 30 {
+        crate::warn!("native exec: a fill kernel's fill over {:#x} {}x{}x{} {:?} left out: {why} (an element of {} bytes {:02x?}, stride {})", k.base, k.width, k.height, k.layers, k.format, el.size, &el.bytes[..el.size as usize], el.stride);
+    }
+}
+
+/// `DS_NATIVE_EXEC_COND_LOG=<n>` (diagnosis): the COND_EXEC words of every n-th flip
+/// (`Run::cond_log_tick`); 0 (default): off.
+fn cond_log_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_COND_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 fn merged_takes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
@@ -3113,8 +3343,8 @@ enum Op {
     FastClear(Box<FastClearOp>),
     /// A write or fill over [base, base + len) that may cover images'
     /// memory, the value it stores when known (`Front::image_fills`).
-    /// `color`: the four values a fill kernel stores in every element (`FILL_KERNEL`).
-    ImageFill { base: u64, len: u64, value: Option<u32>, writer: u64, color: Option<[u32; 4]> },
+    /// `color`: the element a fill kernel stores at every index (`FILL_KERNEL`, `fill_element`).
+    ImageFill { base: u64, len: u64, value: Option<u32>, writer: u64, color: Option<FillElement> },
     /// The work after it in its submission reads what snapshot `k` holds
     /// (`Snap`): made an Upload of it at the release.
     SnapMark(usize),
@@ -5012,14 +5242,23 @@ impl Front {
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
-        // (The fill kernel, `FILL_KERNEL`: the values it stores are its user data s4-s7.)
-        let fill = (prog.hash == FILL_KERNEL && user.len() >= 8).then(|| [user[4], user[5], user[6], user[7]]);
+        // (The fill kernel, `FILL_KERNEL`: the element it stores at each index, its user data
+        // s4-s7 packed by the V# in s0-s3, and the bytes its groups reach.)
+        let fill = if prog.hash == FILL_KERNEL && user.len() >= 8 { fill_element(&user[..8]) } else { None };
+        if prog.hash == FILL_KERNEL {
+            fill_log(&user[..user.len().min(8)], fill.as_ref(), groups);
+        }
         for (b, n) in wranges {
             self.fast_clears(b, b + n, None, prog.hash);
             match fill {
-                Some(c) => {
+                Some(el) => {
+                    // (Its groups' 64 threads store an element each: the bytes past them stay.)
+                    let n = match groups {
+                        Groups::Direct(g) if b == el.base && local[0] == 64 && local[1] == 1 && local[2] == 1 => n.min(g[0] as u64 * 64 * el.stride as u64),
+                        _ => n,
+                    };
                     if n >= 4096 && self.image_bases.range(b..b.saturating_add(n)).next().is_some() {
-                        self.ops.push(Op::ImageFill { base: b, len: n, value: None, writer: prog.hash, color: Some(c) });
+                        self.ops.push(Op::ImageFill { base: b, len: n, value: None, writer: prog.hash, color: Some(el) });
                     }
                 }
                 None => self.image_fills(b, n, None, prog.hash),
@@ -6529,6 +6768,9 @@ struct XStats {
     fill_clears: u64,
     fill_not_zero: u64,
     fill_no_span: u64,
+    /// Fill kernels' fills over images they cover whose texels would not all be alike, or whose
+    /// format has no exact clear (`image_fill_color`): left as they were.
+    fill_uneven: u64,
     /// Fast clears applied, and those not: no image of the surface yet, the
     /// metadata unread, not one code, a code not interpreted (`fast_clear`).
     fc_applied: u64,
@@ -6716,6 +6958,9 @@ struct Run {
     streak: ((usize, bool, [u32; 3], u32, u64), u32),
     /// Compute pipelines built ahead on worker threads (`Prebuild`), once started.
     prebuild: Option<Prebuild>,
+    /// `DS_NATIVE_EXEC_COND_LOG=<n>` (diagnosis): the dispatches and draws under each COND_EXEC
+    /// word this flip (`cond_log_tick`).
+    cond_seen: HashMap<u64, (u32, u32)>,
     /// Its images, views and samplers (`native_rt::images`).
     img: super::images::Reg,
     /// Graphics pipelines by their key's hash.
@@ -8844,6 +9089,7 @@ impl Run {
                         crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
                     }
                     self.img.frame_dump_tick(&mut self.ex, self.flips);
+                    self.cond_log_tick();
                     self.channel_watch_tick();
                     doing("a flip: after the images");
                 }
@@ -9254,7 +9500,7 @@ impl Run {
     /// fill was applied to them (`image_fill`, read back from the mirror), and the fog's froxel
     /// volume kept whatever its image held in the froxels its writer leaves, garbage among it,
     /// which the fog's scattering read as light (the picture going dark over a walk, 2026-11-30).
-    fn image_fill_color(&mut self, base: u64, len: u64, c: [u32; 4], writer: u64) -> Result<(), String> {
+    fn image_fill_color(&mut self, base: u64, len: u64, c: FillElement, writer: u64) -> Result<(), String> {
         let end = base.saturating_add(len);
         let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
         for k in keys {
@@ -9272,23 +9518,65 @@ impl Run {
                 Err(_) => continue,
             };
             let Some(img) = self.img.images.get(&k) else { continue };
-            let zero = c == [0; 4];
-            if crate::gpu::images::is_depth(k.format) {
-                self.ex.clear_image(&img.n, Some((if zero { 0.0 } else { f32::from_bits(c[0]) }, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
-            } else {
-                let name = format!("{:?}", k.format);
-                let color = if name.contains("UINT") || name.contains("SINT") { ash::vk::ClearColorValue { uint32: c } } else { ash::vk::ClearColorValue { float32: c.map(f32::from_bits) } };
-                self.ex.clear_image(&img.n, None, Some(color), 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+            // (Each texel's bytes, the same in every texel when the element and the texel tile each
+            // other: the clear value that writes them, for the formats whose clears are exact.)
+            let unit = if crate::gpu::images::is_depth(k.format) { if matches!(k.format, ash::vk::Format::D16_UNORM | ash::vk::Format::D16_UNORM_S8_UINT) { 2 } else { 4 } } else { crate::gpu::images::texel_bytes(k.format) as usize };
+            let Some(texel) = c.texel(unit) else {
+                self.stats.fill_uneven += 1;
+                fill_skip_log(&k, &c, "its texels are not all alike");
+                continue;
+            };
+            let zero = texel.iter().all(|&b| b == 0);
+            let value = if zero && !crate::gpu::images::is_depth(k.format) { Some(TexelClear::Color(ash::vk::ClearColorValue { uint32: [0; 4] })) } else { texel_clear(k.format, &texel) };
+            let Some(value) = value else {
+                self.stats.fill_uneven += 1;
+                fill_skip_log(&k, &c, "no exact clear of its format");
+                continue;
+            };
+            match value {
+                TexelClear::Depth(d) => self.ex.clear_image(&img.n, Some((d, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                TexelClear::Color(v) => self.ex.clear_image(&img.n, None, Some(v), 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
             }
             self.stats.fill_clears += 1;
             if !zero {
                 static N: AtomicU64 = AtomicU64::new(0);
                 if N.fetch_add(1, Ordering::Relaxed) < 20 {
-                    crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} clears {:#x} {}x{}x{} {:?} to {:08x?} at flip {}", k.base, k.width, k.height, k.layers, k.format, c, self.flips);
+                    crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes, stride {}) clears {:#x} {}x{}x{} {:?} to the texel {:02x?} at flip {}", c.size, c.stride, k.base, k.width, k.height, k.layers, k.format, texel, self.flips);
                 }
             }
         }
         Ok(())
+    }
+
+    /// `DS_NATIVE_EXEC_COND_LOG=<n>` (diagnosis), at a flip: every n-th flip, each COND_EXEC word
+    /// the flip's dispatches and draws ran under, with how many, the executor's mirror's word once
+    /// that work is done (what its conditional rendering read, an unbound page reading zero) and
+    /// guest memory's word now; a mirror word of zero where guest memory's is not, at once.
+    fn cond_log_tick(&mut self) {
+        let every = cond_log_every();
+        if every == 0 {
+            return;
+        }
+        let seen = std::mem::take(&mut self.cond_seen);
+        let mut list: Vec<(u64, (u32, u32))> = seen.into_iter().collect();
+        list.sort();
+        let mut lines: Vec<String> = Vec::new();
+        let mut odd = false;
+        for (a, (nd, ng)) in &list {
+            let mut b = [0u8; 4];
+            let mirror = if self.ex.mirror.contains(*a, 4) { self.ex.read(*a, &mut b).ok().map(|_| u32::from_le_bytes(b)) } else { None };
+            let guest = if readable(*a & !0xFFF, PAGE) { Some(unsafe { std::ptr::read_volatile(*a as *const u32) }) } else { None };
+            if mirror == Some(0) && guest.is_some_and(|g| g != 0) || mirror.is_none() {
+                odd = true;
+            }
+            lines.push(format!("{a:#x}: {nd} dispatches, {ng} draws, mirror {}, guest {}", mirror.map_or("-".to_string(), |v| format!("{v:#x}")), guest.map_or("-".to_string(), |v| format!("{v:#x}"))));
+        }
+        if self.flips % every == 0 || odd {
+            static ODD: AtomicU64 = AtomicU64::new(0);
+            if !odd || ODD.fetch_add(1, Ordering::Relaxed) < 100 {
+                crate::info!("native exec: COND_EXEC words at flip {}{}: {}", self.flips, if odd { " (a mirror word unlike guest memory's)" } else { "" }, if lines.is_empty() { "none".to_string() } else { lines.join("; ") });
+            }
+        }
     }
 
     fn image_fill(&mut self, base: u64, len: u64, value: Option<u32>, writer: u64) -> Result<(), String> {
@@ -9585,6 +9873,13 @@ impl Run {
             return Ok(());
         }
         self.ex.when = d.cond;
+        if let (Some(a), true) = (d.cond, cond_log_every() > 0) {
+            self.cond_seen.entry(a).or_default().0 += 1;
+        }
+        {
+            let (h, q, g) = (d.prog.hash, self.cur_queue, d.groups);
+            self.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
+        }
         self.ex.rec_loads[0] = d.own_loads.clone();
         // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
         // new run, `Exec::disp_writes`.)
@@ -9882,6 +10177,14 @@ impl Run {
         let t_tgt = Tick::now();
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
+        if let (Some(a), true) = (d.cond, cond_log_every() > 0) {
+            self.cond_seen.entry(a).or_default().1 += 1;
+        }
+        {
+            let (vs, q) = (d.vs.0.hash, self.cur_queue);
+            let ps = prec.as_ref().map_or(0, |x| x.1);
+            self.img.note_frame_op(|| format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}"));
+        }
         self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
         // (`DS_NATIVE_EXEC_STENCIL_PROBE=1` with a traced pixel program: its first draw a checked
         // frame clears a 64x64 corner of its stencil inside the rendering, and the stencil is read
@@ -10593,7 +10896,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: HashMap::new(), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: HashMap::new(), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

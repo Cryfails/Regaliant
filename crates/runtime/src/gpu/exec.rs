@@ -5893,17 +5893,35 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 pub static FUSE_WAR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `tune fuse_war` 3 (byte check) over the census's overlaps, by (later batch, page): [0 pages with
 /// the same bytes, 1 pages with different bytes, 2 bytes that differ, 3 pages without a copy at the
-/// earlier read, 4 pages a batch of the group at or before the reader uploads itself, 5 pages not
+/// first reader's read, 4 pages a batch of the group at or before the first reader uploads (not taught), 5 pages not
 /// readable now, 6 groups with a differing page, 7 later batches with a differing page, 8 later
-/// batches checked with none, 9 pages copied at reads, 10 copies dropped (`FW_SNAP_MAX`), 11
-/// record-thread cycles (`fw_snap_hot`), 12 submit-thread ns (`fw_check`)].
-pub static FUSE_WAR3: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// batches checked with none, 9 pages copied at reads, 10 pages dropped (`FW_SNAP_MAX`), once per
+/// page and batch, 11 record-thread cycles (`fw_snap_hot`, `fw_class_or`; added every 256 calls),
+/// 12 submit-thread ns (`fw_check`), 13 pages taught to `FW_HOT`, 14 of 3, the reader's copies were
+/// full].
+pub static FUSE_WAR3: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// The slab spike's programs (design-slabspike.md; draw_trace's default list).
 const FW_PROGS: [u64; 8] = [0x1843e4c183739599, 0xac757bf840914c7a, 0x01b9d45912dc7237, 0xf610784eb7531dcc, 0xe483874cd58054d7, 0x451fc39002300e1c, 0x22d250101b38605c, 0x2db369df433e82b5];
 /// `tune fuse_war` 3 by reader class (`fw_class`: the 8 `FW_PROGS`, another program, not known):
 /// [pages same, pages differing, bytes differing] at 3 * class.
-pub static FUSE_WAR3_PROG: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
-/// `tune fuse_war` 3: pages the check met in an overlap (direct-mapped, `fw_hot_slot`; 0 empty). A
+pub static FUSE_WAR3_PROG: [AtomicU64; 3 * FW_CLASSES] = [const { AtomicU64::new(0) }; 3 * FW_CLASSES];
+/// Reader classes (`Exec::fw_read_class`): bits 0-7 `FW_PROGS`, 8 another program, 9 not known,
+/// 10 an index buffer, 11 per-item chains (stage F3), 12 another path (indirect arguments, SwHit
+/// copies), 13 placed at the batch's close (late placement; its binds' classes are added there).
+const FW_CLASSES: usize = 14;
+const FW_C_INDEX: u16 = 1 << 10;
+const FW_C_CHAIN: u16 = 1 << 11;
+const FW_C_PATH: u16 = 1 << 12;
+const FW_C_LATE: u16 = 1 << 13;
+/// The shader address each `FW_PROGS` program was last bound at (0: not seen), for reads that
+/// know only the address (`Exec::fw_addr`).
+static FW_PROG_ADDR: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// `Exec::fw_at`: no copy, and dropped this batch.
+const FW_NONE: u16 = u16::MAX;
+const FW_DROP: u16 = u16::MAX - 1;
+/// Differing pages logged at most (all of them at this session's rate, about 1 in 48 flips).
+const FW_LOG_MAX: u64 = 2000;
+/// `tune fuse_war` 3: pages the check met in a checkable overlap (direct-mapped, `fw_hot_slot`; 0 empty). A
 /// read-only binding's read of one copies it (`Exec::fw_snap_hot`).
 static FW_HOT: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 /// Pages one batch copies at most for the check (512 KiB).
@@ -5916,7 +5934,8 @@ fn fw_hot_slot(p: u64) -> usize {
     ((p >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize
 }
 
-/// A reader program's class bit: bits 0-7 `FW_PROGS`, 8 another program, 9 not known (0).
+/// A reader program's class bit: bits 0-7 `FW_PROGS`, 8 another program, 9 not known (0); the
+/// path bits 10-13 are set by `Exec::fw_read_class`.
 fn fw_class(h: u64) -> u16 {
     if h == 0 {
         return 1 << 9;
@@ -5946,16 +5965,17 @@ fn fw_check_line() -> String {
         return String::new();
     }
     let v: Vec<u64> = FUSE_WAR3.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let by: Vec<String> = (0..10)
+    let by: Vec<String> = (0..FW_CLASSES)
         .map(|c| {
-            let name = if c < 8 { format!("{:016x}", FW_PROGS[c]) } else if c == 8 { "other".into() } else { "unknown".into() };
+            let name = if c < 8 { format!("{:016x}", FW_PROGS[c]) } else { ["other", "unknown", "index", "chains", "other path", "late"][c - 8].to_string() };
             let q = |m: usize| FUSE_WAR3_PROG[3 * c + m].load(Ordering::Relaxed);
             format!("{name} {}/{}/{}", q(0), q(1), q(2))
         })
         .collect();
+    let hot = FW_HOT.iter().filter(|h| h.load(Ordering::Relaxed) != 0).count();
     format!(
-        "    fuse_war check (`tune fuse_war` 3): overlap pages checked {} ({} same, {} differ: {} of {} bytes); not checked: {} without a copy at the read, {} uploaded by the group at or before the reader, {} unreadable; groups with a difference {}; later batches with a difference {}, checked without {}; copies {} ({} dropped at {FW_SNAP_MAX} a batch); cost: record {:.1} Mcycles, check {:.1} ms\n    fuse_war check by reader program (same/differ/bytes): {}\n",
-        v[0] + v[1], v[0], v[1], v[2], (v[0] + v[1]) * 4096, v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11] as f64 / 1e6, v[12] as f64 / 1e6, by.join(", ")
+        "    fuse_war check (`tune fuse_war` 3): overlap pages checked {} ({} same, {} differ: {} of {} bytes); not checked: {} without a copy at the read ({} with the reader's copies full), {} uploaded by the group at or before the first reader, {} unreadable; groups with a difference {}; later batches with a difference {}, checked without {}; copies {} ({} pages dropped at {FW_SNAP_MAX} a batch); hot pages {} of {} ({} taught); cost: record {:.1} Mcycles, check {:.1} ms\n    fuse_war check by reader program (same/differ/bytes): {}\n",
+        v[0] + v[1], v[0], v[1], v[2], (v[0] + v[1]) * 4096, v[3], v[14], v[4], v[5], v[6], v[7], v[8], v[9], v[10], hot, FW_HOT.len(), v[13], v[11] as f64 / 1e6, v[12] as f64 / 1e6, by.join(", ")
     )
 }
 
@@ -6044,23 +6064,62 @@ fn fuse_war_census(group: &[(u64, SubmitSpec)]) {
 }
 
 /// `tune fuse_war` 3: the census's overlap [x, y) of batch k's uploads with earlier batches' reads,
-/// page by page: the earliest batch before k that copied the page at its read (`Exec::fw_snap_hot`,
-/// what it reads from the mirror unless a hoisted upload lands first) against the CPU's bytes now
-/// (the import copy reads them at GPU time, later still). Teaches `FW_HOT` every page it meets.
+/// page by page: the first batch before k that reads the page (each batch's `reads`); a page a
+/// batch at or before it uploads is left out and not taught; else the page is taught to `FW_HOT`,
+/// and the first copy from that reader on, before a batch that uploads the page, is compared with
+/// the CPU's bytes now (the import copy reads them at GPU time, later still).
 /// (any page checked, any page differing).
 fn fw_check(group: &[(u64, SubmitSpec)], k: usize, x: u64, y: u64) -> (bool, bool) {
     use super::resident::PAGE;
     let (mut checked, mut differed) = (false, false);
+    // (Whether a list of ranges touches page p.)
+    let has = |v: &[(u64, u64)], p: u64| v.iter().any(|&(a, b)| a < p + PAGE && p < b);
     let mut p = x & !(PAGE - 1);
     while p < y {
-        FW_HOT[fw_hot_slot(p)].store(p, Ordering::Relaxed);
-        let found = group[..k].iter().enumerate().find_map(|(i, (_, s))| s.snap.iter().position(|e| e.0 == p).map(|n| (i, n)));
+        // The first batch before k that reads p, unless a batch at or before it uploads p.
+        let mut reader = None;
+        let mut own = false;
+        for (i, (_, s)) in group[..k].iter().enumerate() {
+            if has(&s.ups[..], p) {
+                own = true;
+                break;
+            }
+            if has(&s.reads[..], p) {
+                reader = Some(i);
+                break;
+            }
+        }
+        if own {
+            FUSE_WAR3[4].fetch_add(1, Ordering::Relaxed);
+            p += PAGE;
+            continue;
+        }
+        // (Only pages the check can check are taught.)
+        let slot = &FW_HOT[fw_hot_slot(p)];
+        if slot.load(Ordering::Relaxed) != p {
+            slot.store(p, Ordering::Relaxed);
+            FUSE_WAR3[13].fetch_add(1, Ordering::Relaxed);
+        }
+        // The reader's bytes: the first copy from the reader on, before a batch that uploads p.
+        let (mut found, mut full) = (None, false);
+        if let Some(j) = reader {
+            for (i, (_, s)) in group.iter().enumerate().take(k).skip(j) {
+                if i > j && has(&s.ups[..], p) {
+                    break;
+                }
+                if let Some(n) = s.snap.iter().position(|e| e.0 == p) {
+                    found = Some((i, n));
+                    break;
+                }
+                full |= s.snap.len() >= FW_SNAP_MAX;
+            }
+        }
         match found {
             None => {
                 FUSE_WAR3[3].fetch_add(1, Ordering::Relaxed);
-            }
-            Some((i, _)) if group[..=i].iter().any(|(_, s)| s.ups.iter().any(|&(a, b)| a <= p && p < b)) => {
-                FUSE_WAR3[4].fetch_add(1, Ordering::Relaxed);
+                if full {
+                    FUSE_WAR3[14].fetch_add(1, Ordering::Relaxed);
+                }
             }
             Some(_) if crate::mem::rg_readable(p, PAGE) != Some(true) => {
                 FUSE_WAR3[5].fetch_add(1, Ordering::Relaxed);
@@ -6077,7 +6136,7 @@ fn fw_check(group: &[(u64, SubmitSpec)], k: usize, x: u64, y: u64) -> (bool, boo
                 let kind = (d != 0) as usize;
                 FUSE_WAR3[kind].fetch_add(1, Ordering::Relaxed);
                 FUSE_WAR3[2].fetch_add(d, Ordering::Relaxed);
-                for c in 0..10 {
+                for c in 0..FW_CLASSES {
                     if class & (1 << c) != 0 {
                         FUSE_WAR3_PROG[3 * c + kind].fetch_add(1, Ordering::Relaxed);
                         FUSE_WAR3_PROG[3 * c + 2].fetch_add(d, Ordering::Relaxed);
@@ -6085,7 +6144,7 @@ fn fw_check(group: &[(u64, SubmitSpec)], k: usize, x: u64, y: u64) -> (bool, boo
                 }
                 if d != 0 {
                     differed = true;
-                    if FW_LOG.fetch_add(1, Ordering::Relaxed) < 20 {
+                    if FW_LOG.fetch_add(1, Ordering::Relaxed) < FW_LOG_MAX {
                         let at = first.unwrap_or(0);
                         let o = at & !15;
                         let w = |b: &[u8]| -> Vec<u32> { (0..4).map(|m| u32::from_le_bytes(b[o + 4 * m..o + 4 * m + 4].try_into().unwrap())).collect() };
@@ -14261,6 +14320,21 @@ pub struct Exec {
     fw_bytes: Vec<u8>,
     /// The program whose binding is being placed (`p.code_hash`; 0 else). Read only at `fuse_war` 3.
     fw_prog: u64,
+    /// `tune fuse_war` 3: the shader address of the program being bound, or of the per-item chains
+    /// being placed (0 else), and the class bits of a read outside a binding (`FW_C_*`, 0 else).
+    fw_addr: u64,
+    fw_path: u16,
+    /// `tune fuse_war` 3: by `FW_HOT` slot, the index in `fw_snap` of that slot's page copied this
+    /// batch (valid only while `fw_snap` holds that page there), `FW_DROP` or `FW_NONE`. Empty until
+    /// the first mode 3 read.
+    fw_at: Vec<u16>,
+    /// `tune fuse_war` 3: record-side counts not yet in `FUSE_WAR3` (pages copied, pages dropped,
+    /// cycles), and the calls since the last add.
+    fw_acc: [u64; 3],
+    fw_calls: u32,
+    /// `tune fuse_war` 3: the class of each binding the late placement left for the close (page
+    /// range, class), added to the copies at the close (`late_flush`).
+    fw_late: Vec<(u64, u64, u16)>,
     /// Front end 2: the parallel run and part this executor records (`par::
     /// Run::id`, 0: none; part 0 the main command processor's own, parts
     /// past `fe2::RUN_CHUNKS` share nothing): its pages an earlier part or
@@ -16320,6 +16394,12 @@ impl Exec {
                 fw_snap: Vec::new(),
                 fw_bytes: Vec::new(),
                 fw_prog: 0,
+                fw_addr: 0,
+                fw_path: 0,
+                fw_at: Vec::new(),
+                fw_acc: [0; 3],
+                fw_calls: 0,
+                fw_late: Vec::new(),
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
@@ -17349,6 +17429,7 @@ impl Exec {
         self.fe2_reads.clear();
         self.fw_snap.clear();
         self.fw_bytes.clear();
+        self.fw_late.clear();
         if !self.fe2_spans.is_empty() {
             note_span_uses(&std::mem::take(&mut self.fe2_spans), seq);
         }
@@ -17472,6 +17553,7 @@ impl Exec {
         self.fe2_reads.clear();
         self.fw_snap.clear();
         self.fw_bytes.clear();
+        self.fw_late.clear();
         self.fe2_up_floor = 0;
         self.fe2_spans.clear();
         self.fe2_mine.clear();
@@ -17522,7 +17604,14 @@ impl Exec {
         // Front end 2: the mirror, inside its span.
         if super::fe2::on() && super::fe2::in_span(base, size) {
             // (`tune slot_rep`: an index range inside the batch's last placed one.)
-            let r = if kind == HomeUse::Index && !written { self.place_index(base, size) } else { self.fe2_place(base, size, written) };
+            let r = if kind == HomeUse::Index && !written {
+                let fp = std::mem::replace(&mut self.fw_path, FW_C_INDEX);
+                let r = self.place_index(base, size);
+                self.fw_path = fp;
+                r
+            } else {
+                self.fe2_place(base, size, written)
+            };
             return r.map(|(b, o, a)| (b, o, a, None));
         }
         if !super::tune::homes() && super::homes::any() {
@@ -18401,6 +18490,12 @@ impl Exec {
 
     #[inline]
     fn fe2_memo_answer(&mut self, base: u64, size: u64, written: bool, want: u32) {
+        // (`tune fuse_war` 3: a later reader of this batch's copies adds its class. Empty unless 3.)
+        if !written && !self.fw_snap.is_empty() {
+            use super::resident::PAGE;
+            let c = self.fw_read_class();
+            self.fw_class_or(base & !(PAGE - 1), base.saturating_add(size).next_multiple_of(PAGE), c);
+        }
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
             self.submit_after = self.submit_after.max(s);
         }
@@ -18505,6 +18600,13 @@ impl Exec {
             }
         };
         late_add(k, L_ELIGIBLE, 1);
+        // (`tune fuse_war` 3: this bind's class, for its copies at the close; repeats included.)
+        if mode >= 2 && super::tune::fuse_war() == 3 {
+            let c = self.fw_read_class();
+            if self.fw_late.last() != Some(&(lo, hi, c)) {
+                self.fw_late.push((lo, hi, c));
+            }
+        }
         // (An exact repeat of a range this batch left is not left twice: the filter is exact, a
         // slot holds the pair itself.)
         let h = ((lo >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi >> 12).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> 58;
@@ -18551,6 +18653,7 @@ impl Exec {
             self.late_seen = [(0, 0); 64];
         }
         self.late_chk.clear();
+        self.fw_late.clear();
     }
 
     /// Places what late placement left for the batch being recorded: the ranges sorted and merged
@@ -18598,6 +18701,9 @@ impl Exec {
                     }
                 }
             }
+            // (`tune fuse_war` 3: copies taken here are classed "late"; an early flush from a written
+            // binding's hook must not class them by that binding's program.)
+            let fw_keep = (std::mem::replace(&mut self.fw_prog, 0), std::mem::replace(&mut self.fw_addr, 0), std::mem::replace(&mut self.fw_path, FW_C_LATE));
             let up0 = self.fe2_up.len();
             let was_unsized = std::mem::replace(&mut self.fe2_unsized, false);
             let mut pages = 0;
@@ -18616,6 +18722,15 @@ impl Exec {
                 }
             }
             self.fe2_unsized = was_unsized;
+            (self.fw_prog, self.fw_addr, self.fw_path) = fw_keep;
+            // (`tune fuse_war` 3: the binds' classes onto the copies the close just took.)
+            if !self.fw_late.is_empty() {
+                let fl = std::mem::take(&mut self.fw_late);
+                for &(a, b, c) in &fl {
+                    self.fw_class_or(a, b, c);
+                }
+                self.fw_late = fl;
+            }
             let up: u64 = self.fe2_up.get(up0..).map_or(0, |u| u.iter().map(|&(a, b)| (b - a) / PAGE).sum());
             late_add(k, L_PAGES, pages);
             late_add(k, L_UPPAGES, up);
@@ -18631,6 +18746,7 @@ impl Exec {
         chk.clear();
         self.late = late;
         self.late_chk = chk;
+        self.fw_late.clear();
     }
 
     /// This executor's kind for the cold-chunk census (`c2_kind`).
@@ -19013,33 +19129,114 @@ impl Exec {
         }
     }
 
-    /// `tune fuse_war` 3: copies the pages of [lo, hi) the check met in an overlap (`FW_HOT`) as the
-    /// CPU holds them now (unless this placement uploads them, the generations found them unchanged
-    /// since their last upload, so the mirror holds these bytes), once per batch, at most
-    /// `FW_SNAP_MAX`; a later read of a copied page adds its program's class (`fw_class`).
+    /// `tune fuse_war` 3: copies the pages of [lo, hi) the check met in a checkable overlap
+    /// (`FW_HOT`) as the CPU holds them now (unless this placement uploads them, the generations
+    /// found them unchanged since their last upload, so the mirror holds these bytes), once per
+    /// batch, at most `FW_SNAP_MAX`; a later read of a copied page adds its class
+    /// (`fw_read_class`). O(1) a hot page (`fw_at`); counts added every 256 calls (`fw_flush`).
     fn fw_snap_hot(&mut self, lo: u64, hi: u64) {
         use super::resident::PAGE;
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-        let class = fw_class(self.fw_prog);
+        if self.fw_at.is_empty() {
+            self.fw_at = vec![FW_NONE; FW_HOT.len()];
+        }
+        let mut class = 0u16;
         let mut p = lo;
         while p < hi {
-            if FW_HOT[fw_hot_slot(p)].load(Ordering::Relaxed) == p {
-                if let Some(e) = self.fw_snap.iter_mut().find(|e| e.0 == p) {
-                    e.2 |= class;
+            let s = fw_hot_slot(p);
+            if FW_HOT[s].load(Ordering::Relaxed) == p {
+                if class == 0 {
+                    class = self.fw_read_class();
+                }
+                let n = self.fw_at[s] as usize;
+                if n < self.fw_snap.len() && self.fw_snap[n].0 == p {
+                    self.fw_snap[n].2 |= class;
                 } else if self.fw_snap.len() >= FW_SNAP_MAX {
-                    FUSE_WAR3[10].fetch_add(1, Ordering::Relaxed);
+                    // (Once per page and batch; a mark left by an earlier batch only undercounts.)
+                    if self.fw_at[s] != FW_DROP {
+                        self.fw_at[s] = FW_DROP;
+                        self.fw_acc[1] += 1;
+                    }
                 } else if crate::mem::rg_readable(p, PAGE) == Some(true) {
+                    if self.fw_bytes.capacity() == 0 {
+                        self.fw_bytes.reserve(16 * PAGE as usize);
+                    }
                     // (Guest memory, readable per the readability map; the title may be writing it.)
                     let n = self.fw_bytes.len();
                     self.fw_bytes.resize(n + PAGE as usize, 0);
                     unsafe { std::ptr::copy_nonoverlapping(p as *const u8, self.fw_bytes.as_mut_ptr().add(n), PAGE as usize) };
+                    self.fw_at[s] = self.fw_snap.len() as u16;
                     self.fw_snap.push((p, self.fw_prog, class));
-                    FUSE_WAR3[9].fetch_add(1, Ordering::Relaxed);
+                    self.fw_acc[0] += 1;
                 }
             }
             p += PAGE;
         }
-        FUSE_WAR3[11].fetch_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0), Ordering::Relaxed);
+        self.fw_acc[2] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+        self.fw_calls = self.fw_calls.wrapping_add(1);
+        if self.fw_calls & 255 == 0 {
+            self.fw_flush();
+        }
+    }
+
+    /// `tune fuse_war` 3: the class of a read now (`FW_PROGS` bits by program, or by shader address
+    /// for a read that knows only that; `FW_C_*` for a read outside a binding).
+    fn fw_read_class(&self) -> u16 {
+        let c = if self.fw_prog != 0 {
+            let c = fw_class(self.fw_prog);
+            if c < 1 << 8 && self.fw_addr != 0 {
+                let a = &FW_PROG_ADDR[c.trailing_zeros() as usize];
+                if a.load(Ordering::Relaxed) != self.fw_addr {
+                    a.store(self.fw_addr, Ordering::Relaxed);
+                }
+            }
+            c
+        } else if self.fw_addr != 0 {
+            FW_PROG_ADDR.iter().position(|a| a.load(Ordering::Relaxed) == self.fw_addr).map_or(1 << 8, |i| 1 << i)
+        } else if self.fw_path != 0 {
+            0
+        } else {
+            1 << 9
+        };
+        c | self.fw_path
+    }
+
+    /// `tune fuse_war` 3: adds `class` to this batch's copies of the pages of [lo, hi) (a memo's
+    /// answer, or the late placement's binds at the close). No copies: nothing.
+    fn fw_class_or(&mut self, lo: u64, hi: u64, class: u16) {
+        use super::resident::PAGE;
+        if self.fw_snap.is_empty() || self.fw_at.is_empty() {
+            return;
+        }
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut p = lo & !(PAGE - 1);
+        while p < hi {
+            let n = self.fw_at[fw_hot_slot(p)] as usize;
+            if n < self.fw_snap.len() && self.fw_snap[n].0 == p {
+                self.fw_snap[n].2 |= class;
+            }
+            p += PAGE;
+        }
+        self.fw_acc[2] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+    }
+
+    /// `tune fuse_war` 3: adds the record-side counts (`fw_acc`) to `FUSE_WAR3` [9, 10, 11].
+    fn fw_flush(&mut self) {
+        for (i, c) in [9usize, 10, 11].into_iter().enumerate() {
+            let v = std::mem::take(&mut self.fw_acc[i]);
+            if v != 0 {
+                FUSE_WAR3[c].fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A read-only placement outside a binding (indirect arguments, SwHit copies), classed
+    /// `FW_C_PATH` for `tune fuse_war` 3.
+    fn fw_place_path(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+        let fp = std::mem::replace(&mut self.fw_path, FW_C_PATH);
+        let r = self.fe2_place(base, size, false);
+        self.fw_path = fp;
+        r
     }
 
     fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
@@ -19342,7 +19539,10 @@ impl Exec {
         ranges.clear();
         loads.clear();
         reads.clear();
+        // (`tune fuse_war` 3: reads of the chains are classed by the program at `addr`.)
+        let fw_keep = (std::mem::replace(&mut self.fw_addr, addr), std::mem::replace(&mut self.fw_path, FW_C_CHAIN));
         let r = self.fe2_gpu_ranges_in(found, addr, user, &mut loads, &mut ranges, &mut reads);
+        (self.fw_addr, self.fw_path) = fw_keep;
         self.f3_ranges = ranges;
         self.f3_loads = loads;
         self.f3_reads = reads;
@@ -22466,7 +22666,7 @@ impl Exec {
             let src = if host.is_none() {
                 None
             } else if fe2 && super::fe2::in_span(h.a, h.n) {
-                self.fe2_place(h.a, h.n, false).filter(|x| x.2 >= h.n).map(|(b, off, _)| (b, off, true))
+                self.fw_place_path(h.a, h.n).filter(|x| x.2 >= h.n).map(|(b, off, _)| (b, off, true))
             } else {
                 span(h.a, h.n).map(|(b, start, _)| (b, h.a - start, false))
             };
@@ -24837,10 +25037,12 @@ impl Exec {
                                 }
                             }
                             self.fw_prog = p.code_hash;
+                            self.fw_addr = p.addr;
                             self.late_ok = true;
                             let r = self.place_binding(std::sync::Arc::as_ptr(&found.tr) as usize ^ (i << 48), base, size, found.tr.plan.resources[i].written);
                             self.rec_up = 0;
                             self.fw_prog = 0;
+                            self.fw_addr = 0;
                             self.late_ok = false;
                             self.fe2_unsized = false;
                             r
@@ -25932,8 +26134,10 @@ impl Exec {
             let lay = j.lay;
             let items = std::mem::take(&mut self.bind_items);
             self.fw_prog = j.proto.code_hash;
+            self.fw_addr = j.proto.addr;
             let r = self.join_bind_lean(&lay, &mut j.proto.sgpr_data, &items);
             self.fw_prog = 0;
+            self.fw_addr = 0;
             self.bind_items = items;
             lean = r?;
             JOIN_STATS[32 + !lean as usize].fetch_add(1, Ordering::Relaxed);
@@ -27222,7 +27426,7 @@ impl Exec {
                 SHADOW_ARGS.fetch_add(1, Ordering::Relaxed);
                 self.resident_args(a)
             }
-            Some(a) if super::fe2::on() && super::fe2::in_span(a, 12) => match self.fe2_place(a, 12, false) {
+            Some(a) if super::fe2::on() && super::fe2::in_span(a, 12) => match self.fw_place_path(a, 12) {
                 Some((buffer, off, _)) => Some((buffer, off)),
                 None => return Err(format!("cs {:#x}: indirect arguments {a:#x} are not mapped GPU memory (dispatch skipped)", p.addr)),
             },

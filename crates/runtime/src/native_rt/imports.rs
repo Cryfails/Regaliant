@@ -67,6 +67,60 @@ pub fn may_cover(base: u64, len: u64) -> bool {
     graves.iter().any(|&(a, e)| a < end && base < e)
 }
 
+/// The working-set state of guest pages `pages` (QueryWorkingSetEx's): for each, whether it is
+/// resident (valid) and locked. An import pins its pages for the GPU only if the driver locks them;
+/// a page the CPU never touches the memory manager may trim from the working set, where the GPU's
+/// stores then fault (the lost devices' writes inside live imports, the lead of 2026-11-30 night).
+fn residency(pages: &[u64]) -> Vec<(bool, bool)> {
+    use windows_sys::Win32::System::ProcessStatus::{QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut v: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = pages.iter().map(|&a| {
+        let mut e: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+        e.VirtualAddress = a as *mut core::ffi::c_void;
+        e
+    }).collect();
+    let ok = unsafe { QueryWorkingSetEx(GetCurrentProcess(), v.as_mut_ptr() as *mut core::ffi::c_void, (v.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    v.iter().map(|e| {
+        let f = unsafe { e.VirtualAttributes.Flags };
+        (f & 1 != 0, (f >> 22) & 1 != 0)
+    }).collect()
+}
+
+/// The CPU protection of guest page `a` (VirtualQuery's), or None.
+fn protection(a: u64) -> Option<u32> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(a as *const core::ffi::c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    (n != 0).then_some(info.Protect)
+}
+
+/// The parts of [a, b) whose pages the CPU cannot write (their protection), for an import's check:
+/// an import pins its pages for the GPU, and a page the CPU may only read may be pinned read-only
+/// for the GPU too, where the gather's write-backs store (a lost device's lead, 2026-11-30 night).
+fn unwritable(a: u64, b: u64) -> Vec<(u64, u64, u32)> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut out = Vec::new();
+    let mut at = a;
+    while at < b {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(at as *const core::ffi::c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 {
+            break;
+        }
+        let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(b).max(at + 4096);
+        // (PAGE_READWRITE 0x04, PAGE_WRITECOPY 0x08, PAGE_EXECUTE_READWRITE 0x40,
+        // PAGE_EXECUTE_WRITECOPY 0x80; the guard, no-cache and write-combine bits aside.)
+        if info.Protect & 0xCC == 0 {
+            out.push((at, end, info.Protect));
+        }
+        at = end;
+    }
+    out
+}
+
 /// Whether the imports exist (`Imports::new`).
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
@@ -173,7 +227,11 @@ impl Imports {
                 let (s, e) = (s, *e);
                 let now = std::time::Instant::now();
                 let near: Vec<String> = RECENT.lock().iter().rev().filter(|x| x.3 == s || (x.1 < e && s < x.2)).take(8).map(|&(t, b0, b1, ..)| format!("[{b0:#x}, {b1:#x}) {:.2} s before", now.duration_since(t).as_secs_f64())).collect();
-                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} (at {:#x} in it; the last mapping changes over it: {})", dev - b.address, if near.is_empty() { "none noted".to_string() } else { near.join(", ") });
+                let g = s + (dev - b.address);
+                let prot = protection(g).map_or("unknown".to_string(), |p| format!("{p:#x}"));
+                let res = residency(&[g & !4095]).first().map_or("unknown".to_string(), |&(v, l)| format!("resident {v}, locked {l}"));
+                let prot = format!("{prot}, {res}");
+                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} (at {:#x} in it, guest {g:#x}: its protection now {prot}, armed by the host {}; the last mapping changes over it: {})", dev - b.address, crate::hosted::armed(g), if near.is_empty() { "none noted".to_string() } else { near.join(", ") });
             }
         }
         for (k, (v, b, (s, e))) in self.graveyard.iter().enumerate() {
@@ -196,6 +254,22 @@ impl Imports {
     /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
     /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
+        // (Every 10 s: every 16th page of every live import, resident or not, `residency`.)
+        {
+            static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            let due = LAST.lock().is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+            if due && !self.live.is_empty() {
+                *LAST.lock() = Some(std::time::Instant::now());
+                let pages: Vec<u64> = self.live.iter().flat_map(|(&s, (e, _))| (s..*e).step_by(16 * 4096)).collect();
+                let r = residency(&pages);
+                let out: Vec<u64> = pages.iter().zip(&r).filter(|(_, x)| !x.0).map(|(&a, _)| a).collect();
+                let locked = r.iter().filter(|x| x.1).count();
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if !out.is_empty() || N.fetch_add(1, Ordering::Relaxed) < 3 {
+                    crate::info!("native exec: alone mode: the live imports' pages (every 16th of {} imports): {} sampled, {} not resident, {} locked{}", self.live.len(), r.len(), out.len(), locked, if out.is_empty() { String::new() } else { format!("; not resident: {}", out.iter().take(6).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(", ")) });
+                }
+            }
+        }
         // (Imports nothing uses any more: freed, their pages unpinned; then the decommits deferred
         // under them done, `may_cover`.)
         let mut k = 0;
@@ -290,6 +364,14 @@ impl Imports {
                 // (No protection over pages the driver pins: as main's imports.)
                 crate::hosted::disarm_if_armed(g0, g1 - g0);
                 crate::hostcensus::release(g0, g1 - g0);
+                let ro = unwritable(g0, g1);
+                if !ro.is_empty() {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                        let parts: Vec<String> = ro.iter().take(4).map(|(a, e, pr)| format!("[{a:#x}, {e:#x}) protection {pr:#x}")).collect();
+                        crate::warn!("native exec: alone mode: importing guest {g0:#x}..{g1:#x} over pages the CPU cannot write: {}", parts.join(", "));
+                    }
+                }
                 match gpu.import_host(g0, g1 - g0) {
                     Ok(b) => {
                         self.set_blocks(g0, g1, Some(b.address));

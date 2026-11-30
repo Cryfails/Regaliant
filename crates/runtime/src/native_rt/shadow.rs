@@ -896,6 +896,7 @@ struct PreState {
 
 fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
     use std::sync::atomic::Ordering;
+    crate::thread::pin_native();
     let mut ps = PreState::default();
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
@@ -1174,6 +1175,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                 .name("native-walk".into())
                 .spawn(move || {
                     WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
+                    crate::thread::pin_native();
                     while let Ok((q, b)) = rx.recv() {
                         submit_now(q, &b);
                         WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);

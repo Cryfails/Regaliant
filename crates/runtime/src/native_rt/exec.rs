@@ -1429,7 +1429,7 @@ fn mirror_loads() -> bool {
 }
 
 /// `exec_takes`: the pages a look of the write watch covers, as a shift (`DS_NATIVE_ALONE_LOOK_KIB`,
-/// a power of two, 64 at least, default 1024). Looks of 64 MiB were a third as many and the takes
+/// a power of two, 64 at least, default 256). Looks of 64 MiB were a third as many and the takes
 /// cost three times as much (~100 ms a heavy flip, run -222243): a look resets and hands over every
 /// page the CPU wrote in its span, read by this stretch or not. 1 MiB against 4 (the default
 /// until 2026-11-30): ~9,400 looks a heavy flip instead of ~4,300, the takes ~27.5 ms instead of
@@ -1437,7 +1437,9 @@ fn mirror_loads() -> bool {
 fn look_shift() -> u32 {
     static V: OnceLock<u32> = OnceLock::new();
     *V.get_or_init(|| {
-        let kib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        // (256 KiB by default: with a take's due windows looked at by runs, smaller windows scan
+        // fewer pages for the same ranges, the takes ~13.5 -> ~12.7 ms a heavy flip, run -031512.)
+        let kib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         (kib.max(64).next_power_of_two() / 4).trailing_zeros()
     })
 }
@@ -1826,6 +1828,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
         std::thread::Builder::new()
             .name("native-guest".into())
             .spawn(move || {
+                crate::thread::pin_native();
                 while let Ok((v, acts)) = rx.recv() {
                     let (sems, vals) = ([sem], [v]);
                     loop {
@@ -2451,6 +2454,10 @@ fn watch_at() -> Option<u64> {
 static WATCH_FROM: OnceLock<u64> = OnceLock::new();
 
 /// A pipeline key's part for its images' classes: two bits each, in handle order.
+/// A graphics pipeline key's parts (`Run::draw`): the stages' image classes, the programs, the
+/// baked state, the pixel stage's state, the vertex stage's wave size and its start instance SGPR.
+type GfxKeyParts = (u64, u64, usize, Option<usize>, ::native::exec::GfxDesc, super::draws::PsState, bool, Option<u16>);
+
 fn class_key(classes: &[(usize, rdna::translate::NumClass)]) -> u64 {
     classes.iter().enumerate().fold(0u64, |a, (k, &(_, c))| {
         let b = match c {
@@ -3349,6 +3356,7 @@ impl Front {
             .name("native-exec".into())
             .spawn(move || {
                 EXEC_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+                crate::thread::pin_native();
                 run(rx)
             })
             .expect("native executor thread");
@@ -6325,6 +6333,9 @@ struct Run {
     img: super::images::Reg,
     /// Graphics pipelines by their key's hash.
     gfx: crate::gpu::fx::Map<u64, Option<::native::exec::GfxPipe>>,
+    /// The last draw's pipeline key and what it was made of (`draw`): the next draw with the same
+    /// takes it without hashing them again.
+    last_gfx_key: Option<(GfxKeyParts, u64)>,
     blocked: HashMap<u32, Instant>,
     flips: u64,
     /// Flips received (in submissions, run or not).
@@ -9010,16 +9021,27 @@ impl Run {
         }
         let vclasses = self.image_classes(&d.vs.0.layout, &d.vs.2);
         let pclasses = d.ps.as_ref().map(|x| self.image_classes(&x.0.layout, &x.2)).unwrap_or_default();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        class_key(&vclasses).hash(&mut h);
-        class_key(&pclasses).hash(&mut h);
-        (d.vs.0 as *const Prog as usize).hash(&mut h);
-        d.ps.as_ref().map(|x| x.0 as *const Prog as usize).hash(&mut h);
-        p.desc.hash(&mut h);
-        p.ps.hash(&mut h);
-        p.vs_wave64.hash(&mut h);
-        p.base_instance.hash(&mut h);
-        let key = h.finish();
+        // (The key's parts compared with the last draw's first: hashed for every draw they were ~2% of
+        // the executor's thread in heavy views, run -025608, and a batch's draws share them.)
+        let (vck, pck) = (class_key(&vclasses), class_key(&pclasses));
+        let (vsp, psp) = (d.vs.0 as *const Prog as usize, d.ps.as_ref().map(|x| x.0 as *const Prog as usize));
+        let key = match &self.last_gfx_key {
+            Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance => *k,
+            _ => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                vck.hash(&mut h);
+                pck.hash(&mut h);
+                vsp.hash(&mut h);
+                psp.hash(&mut h);
+                p.desc.hash(&mut h);
+                p.ps.hash(&mut h);
+                p.vs_wave64.hash(&mut h);
+                p.base_instance.hash(&mut h);
+                let k = h.finish();
+                self.last_gfx_key = Some(((vck, pck, vsp, psp, p.desc, p.ps.clone(), p.vs_wave64, p.base_instance), k));
+                k
+            }
+        };
         if !self.gfx.contains_key(&key) {
             let mut vspec = d.vs.0.spec.clone();
             apply_classes(&mut vspec, &vclasses);
@@ -9868,7 +9890,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), last_gfx_key: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

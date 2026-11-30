@@ -188,6 +188,17 @@ pub fn enter(t: &'static GuestThread) {
     }
 }
 
+/// `DS_NATIVE_AFFINITY=<hex mask>` (diagnosis): the native renderer's own threads (the walk, the
+/// pre-walk, the executor and its guest thread) on the logical CPUs of the mask, e.g. those of
+/// one L3 cache, so that the guest memory and records they hand each other stay in one cache.
+pub fn pin_native() {
+    static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let m = *MASK.get_or_init(|| std::env::var("DS_NATIVE_AFFINITY").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    if m != 0 {
+        set_cpus(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, m);
+    }
+}
+
 /// Restricts a host thread to the logical CPUs of `mask` (0: all of the
 /// process's).
 fn set_cpus(h: windows_sys::Win32::Foundation::HANDLE, mask: u64) {

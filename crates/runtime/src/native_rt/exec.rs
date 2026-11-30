@@ -1402,7 +1402,7 @@ static COHERENT: AtomicBool = AtomicBool::new(false);
 /// watch's marks of them as it reaches the command and copies the pages the CPU wrote (and those
 /// it never copied) from imported guest memory by the GPU. Records' load words are read from
 /// guest memory as the executor runs them.
-fn exec_takes() -> bool {
+pub(super) fn exec_takes() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     alone() && COHERENT.load(Ordering::Relaxed) && super::imports::on() && *ENV.get_or_init(|| alone_default("DS_NATIVE_ALONE_EXEC_TAKES"))
 }
@@ -1905,7 +1905,7 @@ struct TimeRep {
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
     /// runs, so far.
-    counts: [u64; 14],
+    counts: [u64; 16],
 }
 
 /// The flips among `ops`.
@@ -2344,16 +2344,16 @@ fn doing(what: &'static str) {
 /// QueryPerformanceCounter read cost ~100 ns here; the executor's ~8 reads an op were ~10% of its
 /// thread in heavy views, run -224612).
 #[derive(Clone, Copy, Debug)]
-struct Tick(u64);
+pub(super) struct Tick(u64);
 
 impl Tick {
     #[inline]
-    fn now() -> Tick {
+    pub(super) fn now() -> Tick {
         Tick(unsafe { core::arch::x86_64::_rdtsc() })
     }
 
     #[inline]
-    fn elapsed(self) -> Duration {
+    pub(super) fn elapsed(self) -> Duration {
         Tick::now() - self
     }
 }
@@ -4356,7 +4356,15 @@ impl Front {
     /// (every page of it own when the walk meets the command): those come
     /// from the mirror on the GPU before the command (`Exec::rec_loads`).
     fn own_loads(&self, srcs: &::native::record::Sources) -> Vec<(u32, u64, u32)> {
-        if self.rule.own.is_empty() || !own_loads_on() {
+        if self.rule.own.is_empty() || !own_loads_on() || srcs.loads.is_empty() {
+            return Vec::new();
+        }
+        // (One look over the span of all its loads first: in alone mode the own pages lie outside
+        // the window the loads mostly come from, and a lookup a load was still ~7% of the walk in
+        // heavy views, run -014009.)
+        let lo = srcs.loads.iter().map(|&(_, a, _)| a >> 12).min().unwrap_or(0);
+        let hi = srcs.loads.iter().map(|&(_, a, n)| ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1).max().unwrap_or(0);
+        if !self.rule.own.overlaps(lo, hi) {
             return Vec::new();
         }
         let own: Vec<(u32, u64, u32)> = srcs
@@ -7036,7 +7044,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed)] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed)] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -7100,7 +7108,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes)", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10));
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15));
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }

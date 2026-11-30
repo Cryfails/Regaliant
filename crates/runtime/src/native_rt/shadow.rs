@@ -225,8 +225,53 @@ struct Frame {
     ctx_pops_unmatched: u64,
 }
 
+/// The last record a stage kind made in the submission being walked (`record`): a stage of the same
+/// program with the same user data gets the same record, sources, outcome and image owners (the
+/// title writes nothing while one submission is walked).
+struct LastRec {
+    addr: u64,
+    user: Vec<u32>,
+    rec: Vec<u32>,
+    srcs: ::native::record::Sources,
+    outcome: Outcome,
+    owners: Vec<u8>,
+}
+
+/// Alone mode with the executor's takes only, where every load word of a record is read again as
+/// its command runs (`exec::patch_from_guest`, the mirror's): a reused record's load words may be
+/// a few microseconds older than a written one's, nothing else of it (run -020348: of ~7 million
+/// records compared, ~3,100 differed, in load words only). `DS_NATIVE_WALK_REUSE=0`: every stage's
+/// record written, as before 2026-11-30 (0). `=check`: every stage's record written, and each one
+/// `LastRec` would have given compared with it (2), the differences counted (`REUSED[2..]`) and
+/// the first ones outside load words logged.
+fn reuse_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    let m = *ON.get_or_init(|| match std::env::var("DS_NATIVE_WALK_REUSE").ok().as_deref() {
+        Some("0") => 0,
+        Some("check") => 2,
+        _ => 1,
+    });
+    // (Asked each time: the takes depend on the executor's coherent memory, set once it runs.)
+    if m != 0 && super::exec::alone() && super::exec::exec_takes() {
+        m
+    } else {
+        0
+    }
+}
+fn reuse_on() -> bool {
+    reuse_mode() != 0
+}
+
+/// Records reused (`LastRec`) and written so far; with `DS_NATIVE_WALK_REUSE=check`, the records
+/// compared with what reuse would have given, those that differed only in load words (read again
+/// as the command runs in alone mode: `exec::patch_from_guest`, the mirror's), and those that
+/// differed elsewhere.
+pub(crate) static REUSED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 #[derive(Default)]
 struct State {
+    /// `LastRec` by stage kind, cleared at each submission.
+    last_rec: [Option<LastRec>; 4],
     queues: HashMap<u32, (Regs, DrawState)>,
     /// Each queue's context-register stack (the port's private CONTEXT_STATE
     /// packet: 0 clear, 1 push, 2 pop, 3 push and clear), as main's command
@@ -353,11 +398,66 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             st.buf.resize(n, 0);
         }
         let mut buf = std::mem::take(&mut st.buf);
-        let t = Instant::now();
+        let t = super::exec::Tick::now();
         st.reg.cmd_owners.clear();
-        // (The command's sources from the record's own pass, `Writer::write_ex`.)
+        // (The command's sources from the record's own pass, `Writer::write_ex`; or the last
+        // record of this stage kind, the same program and user data, `LastRec`: the shadow draws'
+        // pixel stage, ~6,000 a heavy flip, is the same each time.)
         let mut srcs = ::native::record::Sources::default();
-        let r = w.write_ex(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n], Some(&mut srcs));
+        let k = (kind as usize).min(3);
+        let reuse = reuse_on() && st.last_rec[k].as_ref().is_some_and(|l| l.addr == addr && l.user == user && l.rec.len() == n);
+        let r = if reuse && reuse_mode() == 1 {
+            let l = st.last_rec[k].as_ref().unwrap();
+            buf[..n].copy_from_slice(&l.rec);
+            srcs = l.srcs.clone();
+            st.reg.cmd_owners.extend_from_slice(&l.owners);
+            REUSED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(l.outcome)
+        } else {
+            let r = w.write_ex(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n], Some(&mut srcs));
+            REUSED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if reuse {
+                // (`DS_NATIVE_WALK_REUSE=check`: what reuse would have given, against the record
+                // just written.)
+                let l = st.last_rec[k].as_ref().unwrap();
+                let mut what: Vec<String> = Vec::new();
+                REUSED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let in_loads = |i: usize| l.srcs.loads.iter().any(|&(at, _, c)| (at as usize) <= i && i < at as usize + c as usize);
+                let diff: Vec<usize> = (0..n).filter(|&i| l.rec[i] != buf[i]).collect();
+                let outside: Vec<usize> = diff.iter().copied().filter(|&i| !in_loads(i)).collect();
+                if let Some(&i) = outside.first() {
+                    what.push(format!("record word {i} (not a load word; {} such): {:#x}, written {:#x}", outside.len(), l.rec[i], buf[i]));
+                }
+                if l.srcs.ranges != srcs.ranges {
+                    what.push(format!("buffer ranges {:x?}, written {:x?}", l.srcs.ranges, srcs.ranges));
+                }
+                if l.srcs.loads != srcs.loads {
+                    what.push(format!("load sources {:x?}, written {:x?}", l.srcs.loads, srcs.loads));
+                }
+                if l.srcs.images != srcs.images {
+                    what.push(format!("image sources {:x?}, written {:x?}", l.srcs.images, srcs.images));
+                }
+                if r.as_ref().ok() != Some(&l.outcome) {
+                    what.push(format!("outcome {:?}, written {:?}", l.outcome, r));
+                }
+                if l.owners != st.reg.cmd_owners {
+                    what.push(format!("image owners {:?}, written {:?}", l.owners, st.reg.cmd_owners));
+                }
+                if !what.is_empty() {
+                    let d = REUSED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if d < 12 {
+                        crate::warn!("native shadow: a reused record would have differed: kind {kind}, program {addr:#x}, {} user words: {}", user.len(), what.join("; "));
+                    }
+                } else if !diff.is_empty() {
+                    REUSED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            st.last_rec[k] = match &r {
+                Ok(o) if reuse_on() => Some(LastRec { addr, user: user.clone(), rec: buf[..n].to_vec(), srcs: srcs.clone(), outcome: *o, owners: st.reg.cmd_owners.clone() }),
+                _ => None,
+            };
+            r
+        };
         ns += t.elapsed().as_nanos() as u64;
         if kind == 0 && r.is_ok() && super::livecheck::on() {
             live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
@@ -650,6 +750,10 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
 
 fn flip(st: &mut State) {
     st.flips += 1;
+    if reuse_mode() == 2 && st.flips % 100 == 0 {
+        let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);
+        crate::info!("native shadow: reuse check at walk flip {}: {} records compared with what reuse would have given, {} differed in load words only (read again as their commands run), {} elsewhere", st.flips, r(2), r(3), r(4));
+    }
     if st.flips % every() == 0 {
         let f = &st.frame;
         let mut v = f.record_ns.clone();
@@ -824,6 +928,7 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
     if super::exec::on() {
         st.exec.get_or_insert_with(super::exec::Front::new).begin(queue);
     }
+    st.last_rec = [None, None, None, None];
     for &(addr, dwords) in buffers {
         walk(st, queue, addr, dwords, 0);
     }

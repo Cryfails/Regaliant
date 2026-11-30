@@ -209,6 +209,11 @@ pub(super) struct Prog {
     pub(super) plan: rdna::analysis::Plan,
     pub(super) spec: rdna::translate::Spec,
     pub(super) layout: rdna::translate::native::Layout,
+    /// The colour targets its exports name (`draws::mrt_mask`) and whether it writes buffers or
+    /// storage images, found once: every draw asked them of its stages, a scan of the pixel
+    /// program's instructions a draw (~2% of the walk's thread in heavy views, run -151221).
+    pub(super) mrt: u32,
+    pub(super) writes: bool,
 }
 
 #[derive(Default)]
@@ -466,7 +471,8 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
             crate::gpu::shaders::apply_modes(&mut spec, mh);
         }
         let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
-        let p: &'static Prog = Box::leak(Box::new(Prog { hash, insts, plan, spec, layout }));
+        let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
+        let p: &'static Prog = Box::leak(Box::new(Prog { hash, insts, plan, spec, layout, mrt, writes }));
         // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
         // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
         // programs not in the game's shader library have no other record.)
@@ -1140,6 +1146,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
             g.insert(seq, sub);
         }
         PREWALKED.store(seq + 1, Ordering::Release);
+        progress_notify();
         PRE_STATS[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
@@ -1334,13 +1341,9 @@ pub fn prewalk_clear(ranges: &[(u64, u64)], limit: std::time::Duration) -> Optio
         return None;
     }
     let target = ENQUEUED.load(Ordering::Acquire);
-    let t = Instant::now();
-    while PREWALKED.load(Ordering::Acquire) < target {
-        if t.elapsed() > limit || crate::gpu::shutting_down() {
-            PRE_STATS[1].fetch_add(1, Ordering::Relaxed);
-            return Some(false);
-        }
-        std::thread::sleep(std::time::Duration::from_micros(20));
+    if !progress_wait(limit, || PREWALKED.load(Ordering::Acquire) >= target) {
+        PRE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        return Some(false);
     }
     // (The walk may have passed the target since: later submissions handed over meanwhile.)
     let walked = WALKED.load(Ordering::Acquire).min(target);
@@ -1412,17 +1415,43 @@ pub fn walked_up(limit: std::time::Duration) -> bool {
         return true;
     }
     let t = Instant::now();
-    let mut ok = true;
-    while WALKED.load(Ordering::Acquire) < target {
-        if t.elapsed() > limit || crate::gpu::shutting_down() {
-            ok = false;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_micros(50));
-    }
+    let ok = progress_wait(limit, || WALKED.load(Ordering::Acquire) >= target);
     WALK_WAITS[0].fetch_add(1, Ordering::Relaxed);
     WALK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     ok
+}
+
+/// The walk's, the pre-walk's and the executor's progress, told to the title's reads of GPU results
+/// that wait for it (`progress_wait`). They polled with sleeps of 20-100 us, and a sleep on Windows
+/// lasts a timer period or more: ~555 such reads a heavy flip, the title's job threads ~30 ms a
+/// frame in those sleeps at section 1 (run -151221).
+static PROGRESS: (parking_lot::Mutex<()>, parking_lot::Condvar) = (parking_lot::Mutex::new(()), parking_lot::Condvar::new());
+
+/// After progress (its counters stored first): every waiter looks again. The lock taken first so
+/// that a waiter between its look and its wait is not missed.
+pub(crate) fn progress_notify() {
+    drop(PROGRESS.0.lock());
+    PROGRESS.1.notify_all();
+}
+
+/// Waits until `cond` holds, at most `limit`: false when not in time (or at shutdown). `cond` may
+/// take other locks; the notifiers release theirs before `progress_notify`.
+pub(crate) fn progress_wait(limit: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
+    if cond() {
+        return true;
+    }
+    let deadline = Instant::now() + limit;
+    let mut g = PROGRESS.0.lock();
+    loop {
+        if cond() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline || crate::gpu::shutting_down() {
+            return false;
+        }
+        PROGRESS.1.wait_for(&mut g, (deadline - now).min(std::time::Duration::from_millis(20)));
+    }
 }
 
 /// The title's reads of GPU results that waited for the walk (`walked_up`), and their microseconds.
@@ -1441,6 +1470,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                         CUR_SEQ.store(WALKED.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
                         submit_now(q, &b);
                         WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        progress_notify();
                     }
                 })
                 .expect("the native walk's thread");

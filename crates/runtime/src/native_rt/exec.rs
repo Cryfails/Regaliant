@@ -2152,14 +2152,9 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
     }
     let t = Instant::now();
     let before = (log_n > 0).then(|| (ALONE_DONE.lock().clone(), ALONE_WALKED.lock().clone()));
-    let mut ok = true;
-    while !met() {
-        if t.elapsed() > limit || EXEC_STOP.load(Ordering::Relaxed) || crate::gpu::shutting_down() {
-            ok = false;
-            break;
-        }
-        std::thread::sleep(Duration::from_micros(100));
-    }
+    // (Woken as the guest thread notes submissions done, `shadow::progress_notify`, instead of
+    // polling in 100 us sleeps.)
+    let ok = super::shadow::progress_wait(limit, || met() || EXEC_STOP.load(Ordering::Relaxed)) && met();
     if let Some((done, walked)) = before {
         let k = ALONE_READ_WAITS[0].load(Ordering::Relaxed);
         if k < log_n || k % 50 == 0 {
@@ -2294,9 +2289,12 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             // sampled, so the title streams its textures' finer mips.)
                             GuestDone::Gather(ptr, heads, k) => wb_apply(ptr, heads, k),
                             GuestDone::SubEnd(q, n) => {
-                                let mut d = ALONE_DONE.lock();
-                                let e = d.entry(q).or_insert(0);
-                                *e = (*e).max(n);
+                                {
+                                    let mut d = ALONE_DONE.lock();
+                                    let e = d.entry(q).or_insert(0);
+                                    *e = (*e).max(n);
+                                }
+                                super::shadow::progress_notify();
                             }
                             GuestDone::Written(v) => {
                                 for (b, n) in v {
@@ -5390,8 +5388,8 @@ impl Front {
         } else if vs.is_none_or(|i| !stages[i].ok) || ps.is_some_and(|i| !stages[i].ok) {
             Err("stages not recorded whole")
         } else {
-            let writes = stages.iter().any(|s| s.prog.plan.resources.iter().any(|r| r.written));
-            super::draws::plan(regs, ds, cmd, ps.map(|i| super::draws::mrt_mask(&stages[i].prog.insts)), writes)
+            let writes = stages.iter().any(|s| s.prog.writes);
+            super::draws::plan(regs, ds, cmd, ps.map(|i| stages[i].prog.mrt), writes)
         };
         let plan = match plan {
             Ok(p) if trace_target().0 != 0 && p.colors.iter().any(|c| c.is_some_and(|c| c.key.base == trace_target().0)) => {

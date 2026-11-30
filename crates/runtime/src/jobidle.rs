@@ -52,9 +52,18 @@ thread_local! {
     static RUN_AT: Cell<u64> = const { Cell::new(0) };
 }
 
+/// `DS_PROFILE_GUEST=3` only (set by `guestprof::start`): mode 2 keeps no
+/// marks and does not classify.
+pub static CLASSIFY: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn classify() -> bool {
+    CLASSIFY.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn mode() -> bool {
-    crate::guestprof::STARVED_MODE.load(Ordering::Relaxed)
+    classify()
 }
 
 /// Keeps a (from, to) span of this thread (`tag` 0: sleep, 1: HLE wait).
@@ -291,4 +300,3 @@ fn class_line(c: &[u64]) -> String {
     ));
     s
 }
-

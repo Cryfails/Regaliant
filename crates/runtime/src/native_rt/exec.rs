@@ -8080,6 +8080,11 @@ impl Run {
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21));
+            {
+                let w = self.ex.stats.barrier_why;
+                let all = self.ex.stats.full_barriers.max(1) as f64;
+                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes)", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks);
+            }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
                 let mut by: HashMap<u8, [[u64; 5]; 4]> = HashMap::new();
@@ -8949,8 +8954,11 @@ impl Run {
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
                 }
-                // (RELEASE_MEM and WRITE_DATA write after the work before them.)
-                self.ex.order();
+                // (RELEASE_MEM and WRITE_DATA write after the work before them; with
+                // `light_writes` the title's waits order what their labels release.)
+                if !::native::exec::light_writes() {
+                    self.ex.order_why(0);
+                }
                 let due = self.ex.submitted() + 1;
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
@@ -8966,7 +8974,7 @@ impl Run {
                 }
             }
             Op::Fill { addr, bytes, value } => {
-                self.ex.order();
+                self.ex.order_why(1);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
@@ -8974,7 +8982,7 @@ impl Run {
                 self.ex.fill(addr, bytes, value)
             }
             Op::Copy { src, dst, bytes } => {
-                self.ex.order();
+                self.ex.order_why(2);
                 if alone() && alone_wb_on() {
                     self.wb_pending.push((dst, bytes));
                 }
@@ -9020,7 +9028,7 @@ impl Run {
                 if addr == label_watch() && label_line() {
                     crate::info!("native exec: label {addr:#x} at flip {}: queue {q:#x} passes its wait (function {func}, reference {reference:#x}, mask {mask:#x}): the walk's value {walk:x?}, the executor's own {:x?} (fresh {}), guest memory's {:x?}", self.flips, self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide));
                 }
-                self.ex.order();
+                self.ex.order_why(3);
                 // (The takes' floor raised only for a wait the CPU may have released after the walk:
                 // one met by its label's value at the walk, or by the executor's own write of it,
                 // brings no CPU writes the commands after it could read beyond those before their
@@ -9039,7 +9047,7 @@ impl Run {
                 Ok(())
             }
             Op::Barrier => {
-                self.ex.order();
+                self.ex.order_why(4);
                 Ok(())
             }
             Op::Draw(d) => {

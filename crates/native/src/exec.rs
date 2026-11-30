@@ -320,6 +320,51 @@ pub(crate) struct CsRun {
     hash: u64,
 }
 
+/// Indirect dispatches between two of the title's ordering points (`dispatch_stretch`), recorded
+/// together when anything else is (`end_pass`): their records' copies, their guard passes, one
+/// barrier, then the dispatches in order. A guard pass and its barrier a dispatch made each wait
+/// for the one before (~30 us each, two stretches of 173 in a flip of Doran's walk, ~11 ms of the
+/// GPU's time, run -214210's GPU profile), where the title lets them overlap.
+pub(crate) struct IStretch {
+    copies: Vec<vk::BufferCopy>,
+    guards: Vec<guard::GuardJob>,
+    items: Vec<IItem>,
+    /// The guest ranges its dispatches write: a dispatch whose arguments or records' loads they
+    /// hold begins a new stretch, after a full barrier.
+    writes: Vec<(u64, u64)>,
+}
+
+/// One dispatch of a stretch: its pipeline, its record's offset pushed, its guarded arguments, its
+/// checkpoint marker and program (`checkpoint`).
+pub(crate) struct IItem {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+    push: u32,
+    buf: vk::Buffer,
+    off: u64,
+    marker: Option<u64>,
+    hash: u64,
+}
+
+/// `DS_NATIVE_EXEC_LIGHT_WRITES=1`: a CP write's words (labels, WRITE_DATA) ordered for what reads
+/// them after by a barrier from the transfer stage, not a full one, and none before them (the
+/// title's waits order the work its labels release, `Op::Wait`'s barrier).
+pub fn light_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_LIGHT_WRITES").ok().as_deref() == Some("1"))
+}
+
+/// A stretch's dispatches at most.
+const STRETCH_MAX: usize = 1024;
+
+/// `DS_NATIVE_EXEC_STRETCH=0`: each indirect dispatch's guard pass and barrier recorded before it,
+/// as before 2026-11-30 night.
+fn stretch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_STRETCH").ok().as_deref() != Some("0"))
+}
+
 /// A run's workgroups at most (its table, `BATCH_ENTRY_DWORDS` each, allocated whole).
 const RUN_GROUPS: u32 = 1024;
 /// A dispatch joins a run with at most this many workgroups (main's `BATCH_SMALL`).
@@ -352,6 +397,14 @@ pub struct Stats {
     pub submits: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
     pub full_barriers: u64,
+    /// Full barriers by what first asked for them since the last (`order_why`): CP writes, fills,
+    /// copies, waits, the title's barriers, the gathers.
+    pub barrier_why: [u64; 6],
+    /// Stretches of indirect dispatches recorded, their dispatches, and those begun anew for what
+    /// an earlier dispatch of the stretch writes (`IStretch`).
+    pub stretches: u64,
+    pub stretch_dispatches: u64,
+    pub stretch_breaks: u64,
     pub light_barriers: u64,
     /// Waits for all work because a ring wrapped.
     pub ring_waits: u64,
@@ -574,6 +627,8 @@ pub struct Exec {
     /// The next dispatch's written guest ranges (set by the caller): a dispatch whose record loads
     /// words from a range an earlier dispatch of the open run writes begins a new run.
     pub disp_writes: Vec<(u64, u64)>,
+    /// The open stretch of indirect dispatches (`IStretch`).
+    istretch: Option<IStretch>,
 }
 
 impl Exec {
@@ -603,7 +658,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), istretch: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -936,7 +991,7 @@ impl Exec {
         let pc = [WB_RING_N.load(std::sync::atomic::Ordering::Relaxed) - 1, at as u32, (at >> 32) as u32, 0];
         let pcb: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
         let list = rdna::kernels::MARK_LIST_AT as u64 * 4;
-        self.need_full();
+        self.order_why(5);
         let cb = self.cb()?;
         let heap = self.gpu.heap_set;
         unsafe {
@@ -999,6 +1054,89 @@ impl Exec {
         if let Some(r) = self.crun.take() {
             self.record_run(cb, r);
         }
+        if let Some(st) = self.istretch.take() {
+            self.record_stretch(cb, st);
+        }
+    }
+
+    /// Records a stretch of indirect dispatches (`IStretch`): their records' copies, their guard
+    /// passes, one barrier, then the dispatches in order.
+    fn record_stretch(&mut self, cb: vk::CommandBuffer, st: IStretch) {
+        if !st.copies.is_empty() {
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &st.copies) };
+            self.gmark(cb, GK_COPY, 0);
+        }
+        self.record_guards(cb, &st.guards);
+        self.gmark(cb, GK_GUARD, 0);
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ)];
+        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+        self.cbind = None;
+        for it in &st.items {
+            unsafe {
+                let d = &self.gpu.device;
+                if self.cbind != Some((self.cb_serial, it.pipeline, it.set)) {
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, it.pipeline);
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, it.layout, 0, &[it.set, self.gpu.heap_set], &[]);
+                    self.cbind = Some((self.cb_serial, it.pipeline, it.set));
+                }
+                d.cmd_push_constants(cb, it.layout, vk::ShaderStageFlags::ALL, 0, &it.push.to_le_bytes());
+                d.cmd_dispatch_indirect(cb, it.buf, it.off);
+            }
+            if let (Some(mk), Some(ck)) = (it.marker, self.gpu.ckpt.as_ref()) {
+                unsafe { ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void) };
+            }
+            if it.hash != 0 {
+                self.gmark(cb, GK_DISPATCH, it.hash);
+            }
+        }
+        self.stats.stretches += 1;
+    }
+
+    /// An indirect dispatch joined into the open stretch, or a new stretch begun (`IStretch`): its
+    /// record into the ring, its guard pass's job, its records' copies.
+    fn dispatch_stretch(&mut self, pipe: &Pipe, rec: &[u32], a: u64) -> Result<(), String> {
+        if !self.mirror.contains(a, 12) {
+            return Err(format!("indirect arguments at {a:#x} outside the mirror"));
+        }
+        // (The ring and the guard's scratch first: either may record the open stretch and wait.)
+        let at = self.ring_alloc(4 * rec.len() as u64)?;
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        self.mirror.claim(&self.gpu, a, 12)?;
+        let (buf, off, job) = self.guard_alloc(a, 1, 12, 3, 1 << 24, guard::GUARD_DISPATCH)?;
+        let mut copies: Vec<vk::BufferCopy> = Vec::new();
+        let mut reads: Vec<(u64, u64)> = vec![(a, 12)];
+        for &(d, x, n) in &self.rec_loads[0] {
+            if n > 0 && x & 3 == 0 && self.mirror.contains(x, 4 * n as u64) {
+                copies.push(vk::BufferCopy { src_offset: x - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
+                reads.push((x, 4 * n as u64));
+            }
+        }
+        self.rec_loads[0].clear();
+        // (What an earlier dispatch of the stretch writes, its arguments or its records' words: a
+        // new stretch after a full barrier, so its guard and copies see them.)
+        let hazard = self.istretch.as_ref().is_some_and(|st| reads.iter().any(|&(x, n)| st.writes.iter().any(|&(y, m)| x < y + m && y < x + n)));
+        if hazard {
+            self.stats.stretch_breaks += 1;
+            self.need_full();
+        }
+        let join = !hazard && self.cb.is_some() && !self.dirty && self.batch.is_none() && self.crun.is_none() && self.istretch.as_ref().is_some_and(|st| st.items.len() < STRETCH_MAX);
+        if !join {
+            self.cb_in(false)?;
+            self.istretch = Some(IStretch { copies: Vec::new(), guards: Vec::new(), items: Vec::new(), writes: Vec::new() });
+        }
+        self.stats.ring_loads += copies.iter().map(|c| c.size / 4).sum::<u64>();
+        let off32 = (at / 4) as u32;
+        let push = if pipe.batched { rdna::translate::BATCH_SINGLE | off32 } else { off32 };
+        let writes = std::mem::take(&mut self.disp_writes);
+        let st = self.istretch.as_mut().ok_or("no stretch")?;
+        st.copies.extend(copies);
+        st.guards.push(job);
+        st.items.push(IItem { pipeline: pipe.pipeline, layout: pipe.layout, set: pipe.set, push, buf, off, marker: None, hash: 0 });
+        st.writes.extend(writes);
+        self.stats.indirect += 1;
+        self.stats.dispatches += 1;
+        self.stats.stretch_dispatches += 1;
+        Ok(())
     }
 
     /// Records a run of dispatches (`CsRun`): its records' copies and a barrier, then one dispatch
@@ -1150,6 +1288,8 @@ impl Exec {
                 d.hash = hash;
             } else if let Some(r) = self.crun.as_mut().filter(|_| !draw) {
                 r.hash = hash;
+            } else if let Some(it) = self.istretch.as_mut().and_then(|st| st.items.last_mut()).filter(|_| !draw) {
+                it.hash = hash;
             } else if let Some(cb) = self.cb {
                 self.gmark(cb, if draw { GK_DRAW } else { GK_DISPATCH }, hash);
             }
@@ -1168,6 +1308,10 @@ impl Exec {
         }
         if let Some(r) = self.crun.as_mut().filter(|_| !draw) {
             r.marker = Some(self.marked);
+            return;
+        }
+        if let Some(it) = self.istretch.as_mut().and_then(|st| st.items.last_mut()).filter(|_| !draw) {
+            it.marker = Some(self.marked);
             return;
         }
         unsafe { c.cmd_set_checkpoint(cb, self.marked as usize as *const std::ffi::c_void) };
@@ -1493,6 +1637,11 @@ impl Exec {
                 return self.dispatch_run(pipe, rec, g[0]);
             }
         }
+        if let Groups::Indirect(a) = groups {
+            if stretch_on() && self.when.is_none() && !self.serial && !self.serial_dispatches {
+                return self.dispatch_stretch(pipe, rec, a);
+            }
+        }
         let at = self.ring_alloc(4 * rec.len() as u64)?;
         unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
         if let Groups::Indirect(a) = groups {
@@ -1589,6 +1738,17 @@ impl Exec {
         self.need_full();
     }
 
+    /// `order`, counting why (`Stats::barrier_why`) when nothing asked for a full barrier since the
+    /// last one.
+    pub fn order_why(&mut self, k: usize) {
+        if !self.dirty || self.dirty_light {
+            if let Some(c) = self.stats.barrier_why.get_mut(k) {
+                *c += 1;
+            }
+        }
+        self.need_full();
+    }
+
     /// A CP write of dwords into the mirror.
     pub fn write(&mut self, guest: u64, dwords: &[u32]) -> Result<(), String> {
         if dwords.is_empty() {
@@ -1602,7 +1762,13 @@ impl Exec {
         let cb = self.cb()?;
         let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
         unsafe { self.gpu.device.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
-        self.need_full();
+        // (`light_writes`: what reads the words after waits for the write alone, not for all the work
+        // before it.)
+        if light_writes() {
+            self.need_light();
+        } else {
+            self.need_full();
+        }
         self.stats.writes += 1;
         Ok(())
     }

@@ -796,6 +796,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_drift();
                         Ok(())
                     }
+                    // (`native timeline [flips]`: the submit timeline, `DS_NATIVE_SUBMIT_TIMELINE`, from
+                    // the next flip.)
+                    (Some("timeline"), k) => {
+                        native_rt::shadow::request_timeline(k.unwrap_or(3));
+                        Ok(())
+                    }
                     // (`native fliplog`: the flip log, `DS_NATIVE_EXEC_FLIPLOG`, from the next flip.)
                     (Some("fliplog"), _) => {
                         native_rt::exec::request_fliplog();
@@ -835,7 +841,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         None => Err("usage: native tracetarget <hex base>".into()),
                     },
-                    _ => Err("usage: native sync [flips] | native drift | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base>".into()),
+                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base>".into()),
                 }
             }
             "stick" => {

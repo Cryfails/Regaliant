@@ -181,6 +181,9 @@ pub struct Imports {
     /// guest ranges; and the executor's flip each was dropped at (`GRAVE_FLIPS`).
     graveyard: Vec<(u64, Buffer, (u64, u64))>,
     grave_flips: Vec<u64>,
+    /// Each live import's making, by start: the executor's flip then and when (a lost device's
+    /// report gives the faulting import's age).
+    made_at: HashMap<u64, (u64, std::time::Instant)>,
     /// Windows whose imports failed, and how often (tried at most three times).
     failed: HashMap<u64, u32>,
     pub made: u64,
@@ -196,7 +199,7 @@ impl Imports {
     /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
     pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
         ON.store(true, Ordering::Relaxed);
-        Imports { base, span, table: table as *mut u64, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
+        Imports { base, span, table: table as *mut u64, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
     }
 
     pub fn live(&self) -> usize {
@@ -231,7 +234,15 @@ impl Imports {
                 let prot = protection(g).map_or("unknown".to_string(), |p| format!("{p:#x}"));
                 let res = residency(&[g & !4095]).first().map_or("unknown".to_string(), |&(v, l)| format!("resident {v}, locked {l}"));
                 let prot = format!("{prot}, {res}");
-                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} (at {:#x} in it, guest {g:#x}: its protection now {prot}, armed by the host {}; the last mapping changes over it: {})", dev - b.address, crate::hosted::armed(g), if near.is_empty() { "none noted".to_string() } else { near.join(", ") });
+                let made = self.made_at.get(&s).map_or("unknown".to_string(), |&(f, t)| format!("at flip {f}, {:.2} s before", now.duration_since(t).as_secs_f64()));
+                // (The title's unmaps and protection removals noted over the page and the pages
+                // just outside the import: the losses came in imports made again beside the
+                // title's unmaps, 2026-11-30 night.)
+                let notes = |a: u64| {
+                    let v = crate::mem::unmaps_covering(a);
+                    if v.is_empty() { "none".to_string() } else { v.join("; ") }
+                };
+                return format!("{dev:#x} in a live import of guest {s:#x}..{e:#x} made {made} (at {:#x} in it, guest {g:#x}: its protection now {prot}, armed by the host {}; the last mapping changes over it: {}; the title's unmaps over the page: {}, over the page before the import: {}, after it: {})", dev - b.address, crate::hosted::armed(g), if near.is_empty() { "none noted".to_string() } else { near.join(", ") }, notes(g & !4095), notes(s.saturating_sub(4096)), notes(e));
             }
         }
         for (k, (v, b, (s, e))) in self.graveyard.iter().enumerate() {
@@ -307,6 +318,7 @@ impl Imports {
             let hits: Vec<u64> = self.live.range(..end).filter(|(_, (e, _))| *e > a).map(|(&s, _)| s).collect();
             for s in hits {
                 if let Some((e, b)) = self.live.remove(&s) {
+                    self.made_at.remove(&s);
                     self.set_blocks(s, e, None);
                     GRAVES.lock().push((s, e));
                     LIVE.lock().remove(&s);
@@ -377,6 +389,7 @@ impl Imports {
                         self.set_blocks(g0, g1, Some(b.address));
                         LIVE.lock().insert(g0, g1);
                         self.live.insert(g0, (g1, b));
+                        self.made_at.insert(g0, (flip, std::time::Instant::now()));
                         self.made += 1;
                         self.made_bytes += g1 - g0;
                     }

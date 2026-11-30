@@ -2956,9 +2956,17 @@ fn memory_line(phys: u64, commit: u64) -> String {
     format!("{}; {main}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit))
 }
 
+/// The process's use of the largest heap that is not device-local and its budget (VK_EXT_memory_budget).
+pub(super) fn host_heap() -> String {
+    crate::gpu::vk::ctx().host_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20))
+}
+
 fn memory_line_own(phys: u64, commit: u64) -> String {
     let (private, resident) = process_mib();
     let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
+    // (The system-memory heap: the imports of guest memory and every host-visible allocation of
+    // both devices count there; a lost device's report gives it too.)
+    let vram = format!("{vram}, system memory's heap {}", host_heap());
     let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
     format!(
         "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory), its mirror's pages {} MiB (in {} MiB of blocks), snapshots held {} MiB, queued uploads {} MiB",
@@ -9381,7 +9389,7 @@ impl Run {
             if e.contains("DEVICE_LOST") {
                 if self.lost.is_none() {
                     self.lost = Some(self.flips);
-                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report());
+                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report(), host_heap(), crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
                     // (Alone mode: whether a faulting address lies in an import, live, dropped or
                     // freed: the losses at the title's remaps wrote past the mirror, NATIVE-FINDINGS.md.)
                     if let Some(im) = self.imports.as_ref() {

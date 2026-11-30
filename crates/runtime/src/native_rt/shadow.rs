@@ -1363,8 +1363,23 @@ pub static SUBMIT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub(crate) static TIMELINE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn timeline_flip() -> u64 {
+    let at = TIMELINE_AT.load(std::sync::atomic::Ordering::Relaxed);
+    if at > 0 {
+        return at;
+    }
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_TIMELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// `native timeline [flips]` (control): the submit timeline from the title's next flip for that
+/// many flips (3 by default), so a script starts it where it wants (`request_timeline`).
+static TIMELINE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TIMELINE_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3);
+static TIMELINE_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_timeline(flips: u64) {
+    TIMELINE_LEN.store(flips.clamp(1, 60), std::sync::atomic::Ordering::Relaxed);
+    TIMELINE_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Alone mode: submissions walked on a thread of their own, in order (`DS_NATIVE_WALK_THREAD=0`:
@@ -1979,9 +1994,14 @@ fn submit_now(queue: u32, buffers: &[(u64, u32)]) {
     drop(g);
     SUBMIT_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     SUBMIT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if TIMELINE_REQ.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        TIMELINE_AT.store(flip + 1, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("native shadow: submit timeline asked for: from the title's flip {} for {} flips", flip + 1, TIMELINE_LEN.load(std::sync::atomic::Ordering::Relaxed));
+    }
     let tf = timeline_flip();
-    TIMELINE_ON.store(tf != 0 && flip >= tf && flip < tf + 3, std::sync::atomic::Ordering::Relaxed);
-    if tf != 0 && flip >= tf && flip < tf + 3 {
+    let tl = TIMELINE_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    TIMELINE_ON.store(tf != 0 && flip >= tf && flip < tf + tl, std::sync::atomic::Ordering::Relaxed);
+    if tf != 0 && flip >= tf && flip < tf + tl {
         static T0: parking_lot::Mutex<Option<(std::time::Instant, std::time::Instant)>> = parking_lot::Mutex::new(None);
         let mut t = T0.lock();
         let (first, last_end) = *t.get_or_insert((t_in, t_in));

@@ -3617,6 +3617,43 @@ fn stream_census(first: bool, a: u64, n: u64, ns: u64) {
     s[1].fetch_add(ns, Relaxed);
 }
 
+/// Per-flip upload census (`DS_TEX_STREAM`): the flip being summed, its upload count and ns.
+static FLIP_CUR: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Finished flips by total upload ms: 0, <0.25, 0.25-0.5, 0.5-1, 1-2, 2-4, 4 or more.
+static FLIP_HIST: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// Total ns of all filed flips, and the largest flip's ns.
+static FLIP_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Adds an upload of `ns` to the current flip's total; a new flip files the finished one.
+fn flip_census(ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stream_census_on() {
+        return;
+    }
+    let f = crate::hle::libs::videoout::QUEUED_FLIP.load(Relaxed);
+    let prev = FLIP_CUR[0].load(Relaxed);
+    if f != prev && FLIP_CUR[0].compare_exchange(prev, f, Relaxed, Relaxed).is_ok() {
+        let (n, t) = (FLIP_CUR[1].swap(0, Relaxed), FLIP_CUR[2].swap(0, Relaxed));
+        if n != 0 {
+            let us = t / 1_000;
+            let k = match us {
+                0 => 0,
+                1..=249 => 1,
+                250..=499 => 2,
+                500..=999 => 3,
+                1_000..=1_999 => 4,
+                2_000..=3_999 => 5,
+                _ => 6,
+            };
+            FLIP_HIST[k].fetch_add(1, Relaxed);
+            FLIP_NS[0].fetch_add(t, Relaxed);
+            FLIP_NS[1].fetch_max(t, Relaxed);
+        }
+    }
+    FLIP_CUR[1].fetch_add(1, Relaxed);
+    FLIP_CUR[2].fetch_add(ns, Relaxed);
+}
+
 /// The texture streaming census's line ("" before a chunk).
 pub fn stream_status() -> String {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3631,6 +3668,15 @@ pub fn stream_status() -> String {
             format!("{n} {} ({:.0} ms)", s[0].load(Relaxed), s[1].load(Relaxed) as f64 / 1e6)
         }).collect::<Vec<_>>().join(", ")
     };
+    let fh: Vec<u64> = FLIP_HIST.iter().map(|h| h.load(Relaxed)).collect();
+    let flips: u64 = fh.iter().sum();
+    let fl = format!(
+        "    texture uploads per flip (flips with uploads): {flips}; 0 ms {}, <0.25 ms {}, 0.25-0.5 ms {}, 0.5-1 ms {}, 1-2 ms {}, 2-4 ms {}, 4 ms or more {}; total {:.0} ms, largest flip {:.2} ms
+",
+        fh[0], fh[1], fh[2], fh[3], fh[4], fh[5], fh[6],
+        FLIP_NS[0].load(Relaxed) as f64 / 1e6,
+        FLIP_NS[1].load(Relaxed) as f64 / 1e6
+    );
     format!(
         "    texture streaming (title hook): {chunks} chunks completed ({} MiB), {} marked by `tex_chunk_mark` ({} MiB); uploads where a binding needed them by how long before a chunk over their range completed: first uploads {}; re-uploads {}
 ",
@@ -3639,7 +3685,7 @@ pub fn stream_status() -> String {
         STREAM_STATS[3].load(Relaxed) >> 20,
         part(0),
         part(1)
-    )
+    ) + if stream_census_on() { &fl } else { "" }
 }
 
 fn run_refresh(job: RefreshJob) -> Result<(), String> {
@@ -3664,6 +3710,7 @@ fn run_refresh(job: RefreshJob) -> Result<(), String> {
         REFRESH_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
+    flip_census(t0.elapsed().as_nanos() as u64);
     let r = with(|im| im.commit_refresh(&job, prepared, hashes, t0));
     *job.wait.done.lock() = true;
     job.wait.cv.notify_all();

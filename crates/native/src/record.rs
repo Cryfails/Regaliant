@@ -392,8 +392,18 @@ impl<'a> Writer<'a> {
     /// Writes the record of a command with these user data words into `out`
     /// (`dwords()` long). `code_base`: the program's guest address.
     pub fn write(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32]) -> Result<Outcome, String> {
+        self.write_ex(user, code_base, mem, reg, out, None)
+    }
+
+    /// `write`, and with `srcs` the command's `sources` as well, from the same pass: the pointers
+    /// and descriptors the record reads are those the sources name (a second pass read them all
+    /// again, ~33% of the walk the record writing, run -011019).
+    pub fn write_ex(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
         if out.len() < self.dwords() {
             return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
+        }
+        if let Some(s) = srcs.as_deref_mut() {
+            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new() };
         }
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let c = &mut c;
@@ -411,6 +421,9 @@ impl<'a> Writer<'a> {
                 continue;
             };
             let dst = &mut out[at..at + l.dwords as usize];
+            if let (Some(s), Some(a)) = (srcs.as_deref_mut(), base.checked_add(l.offset as u64)) {
+                s.loads.push((self.load_offsets[i], a, l.dwords));
+            }
             if base.checked_add(l.offset as u64).is_some_and(|a| c.mem.read(a, dst)) {
                 c.o.read += l.dwords;
             } else {
@@ -435,6 +448,10 @@ impl<'a> Writer<'a> {
                     };
                     let (base, stride, records, oob) = vsharp(&v);
                     let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+                    if let Some(s) = srcs.as_deref_mut() {
+                        let b3 = base & 3;
+                        s.ranges.push((i, base - b3, (b3 + extent).next_multiple_of(4)));
+                    }
                     let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
                     let bias = base & mark_align();
                     let range = (bias + extent).next_multiple_of(4);
@@ -461,6 +478,10 @@ impl<'a> Writer<'a> {
                     let Some(w) = self.descriptor::<2>(&r.dwords, c) else { continue };
                     let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
                     let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
+                    if let Some(s) = srcs.as_deref_mut() {
+                        let b3 = base & 3;
+                        s.ranges.push((i, base - b3, (b3 + size).next_multiple_of(4)));
+                    }
                     let bias = base & mark_align();
                     out[ri] = bias as u32;
                     out[ri + 2] = size.min(u32::MAX as u64) as u32;
@@ -572,6 +593,10 @@ impl<'a> Writer<'a> {
         out[self.code_base_at as usize] = code_base as u32;
         out[self.code_base_at as usize + 1] = (code_base >> 32) as u32;
         let _ = self.spec;
+        // (The image sources from the same pointers, read once: `image_sources`.)
+        if let Some(sr) = srcs {
+            sr.images = self.image_sources_in(c);
+        }
         Ok(c.o)
     }
 }

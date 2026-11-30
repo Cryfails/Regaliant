@@ -4380,7 +4380,7 @@ impl Front {
         self.exact || (continuous() && (alone() || self.flips >= check_from()) && !self.paused)
     }
 
-    pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32) {
+    pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32, srcs: ::native::record::Sources) {
         if !self.active() {
             return;
         }
@@ -4403,7 +4403,6 @@ impl Front {
             None
         };
         let t_r = Tick::now();
-        let srcs = w.sources(user, code, &mut super::shadow::Guest);
         let ranges = srcs.ranges.clone();
         self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
@@ -4703,7 +4702,7 @@ impl Front {
 
     /// A draw stage the walk recorded.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stage(&mut self, kind: u8, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: Option<&::native::record::Outcome>) {
+    pub(super) fn stage(&mut self, kind: u8, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: Option<&::native::record::Outcome>, srcs: ::native::record::Sources) {
         let ok = out.is_some_and(|o| o.unresolved == 0 && o.unread == 0 && o.unplaced == 0) && prog.plan.errors.is_empty();
         let why = if ok {
             String::new()
@@ -4713,7 +4712,7 @@ impl Front {
                 None => format!("its record not written, plan errors {:?}", prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
             }
         };
-        self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok, why, srcs: Default::default() });
+        self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok, why, srcs: std::cell::OnceCell::from(srcs) });
     }
 
     /// The draw's end: for the executor when the first slice takes it, else

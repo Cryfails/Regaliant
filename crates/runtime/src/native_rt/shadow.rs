@@ -355,7 +355,9 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         let mut buf = std::mem::take(&mut st.buf);
         let t = Instant::now();
         st.reg.cmd_owners.clear();
-        let r = w.write(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n]);
+        // (The command's sources from the record's own pass, `Writer::write_ex`.)
+        let mut srcs = ::native::record::Sources::default();
+        let r = w.write_ex(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n], Some(&mut srcs));
         ns += t.elapsed().as_nanos() as u64;
         if kind == 0 && r.is_ok() && super::livecheck::on() {
             live_capture(st, regs, prog, w, addr, &user, &buf[..n]);
@@ -366,10 +368,10 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 f.views(std::mem::take(&mut st.reg.new_views), std::mem::take(&mut st.reg.new_samplers));
             }
             match (kind, &r, cmd) {
-                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator),
-                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator),
+                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
+                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
                 (0, _, _) => f.no_program(),
-                _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok()),
+                _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok(), srcs),
             }
         }
         st.buf = buf;

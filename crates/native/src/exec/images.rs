@@ -375,6 +375,26 @@ impl Exec {
         Ok(())
     }
 
+    /// Levels [0, `levels`) and layers [0, `layers`) of `src`, an uncompressed image whose texels
+    /// are `dst`'s blocks (the same bytes a texel as a block; `dst` four times its size), copied
+    /// into `dst`, block-compressed: the GPU's block compression stores the blocks through such a
+    /// view of the compressed image's memory, which here is an image of its own.
+    pub fn copy_blocks(&mut self, src: &NImage, dst: &NImage, levels: u32, layers: u32) -> Result<(), String> {
+        self.need_full();
+        let cb = self.cb()?;
+        let regions: Vec<vk::ImageCopy> = (0..levels.max(1))
+            .map(|k| {
+                let (w, h) = ((src.desc.width >> k).max(1), (src.desc.height >> k).max(1));
+                let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: k, base_array_layer: 0, layer_count: layers.max(1) };
+                vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            })
+            .collect();
+        unsafe { self.gpu.device.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
+        self.need_full();
+        self.stats.copies += 1;
+        Ok(())
+    }
+
     /// Clears layers [first, first + count) of `img` (every level): a depth
     /// image's depth and stencil to `depth`, else its colour to `color` (the
     /// title's fast clears).

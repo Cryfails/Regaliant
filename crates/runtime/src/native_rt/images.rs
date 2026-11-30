@@ -44,6 +44,9 @@ pub struct IStats {
     pub stencil_views: u64,
     /// Images released at the syncs, and made again there (`release_unused`).
     pub released: u64,
+    /// Block-compressed images given the blocks GPU work stored through an uncompressed view of
+    /// their memory (`feed_blocks`).
+    pub block_feeds: u64,
     /// Dummy views reported (`make_view`).
     pub dummy_reports: u64,
     pub storage_dummy_reports: u64,
@@ -176,6 +179,9 @@ pub struct Reg {
     /// Alone mode: the T# each texture was asked of main's cache by (`new_image`), asked again at
     /// every flip (`refresh_inner`).
     alone_ts: HashMap<ImageKey, [u32; 8]>,
+    /// Uncompressed images of 8- or 16-byte texels GPU work stored, by base: the blocks of a
+    /// block-compressed image there when one is (`feed_blocks`).
+    block_srcs: HashMap<u64, Vec<ImageKey>>,
     /// `native dumpframe` (diagnosis): the images stored to or drawn into during the frame being
     /// recorded, in the order first touched, and what wrote each (`frame_dump_tick`).
     frame_touched: Option<(Vec<ImageKey>, HashMap<ImageKey, u64>)>,
@@ -249,6 +255,15 @@ fn retex_ask(list: &[[u32; 8]], frame: u64) {
     crate::gpu::images::flush_uploads_wait();
 }
 
+/// `DS_NATIVE_EXEC_ALIAS_LOG=1` (diagnosis): a program sampling an image while another image of
+/// the executor's at the same base (another format class or size) was stored to by GPU work after
+/// it: the sampled one never sees those stores (the images here do not share memory). Logged once
+/// a pair, 300 at most.
+fn alias_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_ALIAS_LOG").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_ALONE_RETEX=0` (diagnosis): alone mode's textures asked of main's cache at their
 /// first use only (`Reg::refresh_inner`).
 fn alone_retex() -> bool {
@@ -284,6 +299,15 @@ static USERS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// A block-compressed format (BC1-BC7): images of it cannot be cleared.
 fn block_format(f: vk::Format) -> bool {
     (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&f.as_raw())
+}
+
+/// A block-compressed format's bytes a 4x4 block: 8 for BC1 and BC4, else 16.
+fn bc_block_bytes(f: vk::Format) -> u32 {
+    use vk::Format as F;
+    match f {
+        F::BC1_RGB_UNORM_BLOCK | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
+        _ => 16,
+    }
 }
 
 /// Whether main's cache holds an image of exactly `key` (its memory may be given back since).
@@ -1314,6 +1338,27 @@ impl Reg {
 
     /// Makes what a dispatch's handles name (its record's indices) and notes
     /// the images it binds for storage as written by `writer`.
+    /// `alias_log`: sampled view `idx` against the images stored to at its base since its image was.
+    fn alias_check(&mut self, idx: u32, writer: u64) {
+        if idx == 0 || self.bc_over_seen.len() > 600 {
+            return;
+        }
+        let Some(key) = self.sampled.get(&idx).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))) else { return };
+        let k = self.resolved(&key);
+        let mine = self.write_gen.get(&k).copied().unwrap_or(0);
+        let newer: Vec<ImageKey> = self.at_base.get(&k.base).map(|v| v.iter().filter(|o| **o != k && self.write_gen.get(*o).is_some_and(|&g| g > mine)).copied().collect()).unwrap_or_default();
+        for o in newer {
+            let tag = (k.base ^ (o.width as u64) << 40 ^ (o.format.as_raw() as u64) << 48, writer ^ 0xA11A5);
+            if self.bc_over_seen.insert(tag) {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+                    let by = self.written.get(&o).copied().unwrap_or(0);
+                    crate::info!("native exec: alias at flip {}: program {writer:016x} samples {:#x} {}x{}x{} {:?} ({} levels; its last store {}) while {}x{}x{} {:?} ({} levels) at that base was stored after it by {by:016x}", self.title_flip, k.base, k.width, k.height, k.layers, k.format, k.levels, if mine == 0 { "none".to_string() } else { format!("#{mine}") }, o.width, o.height, o.layers, o.format, o.levels);
+                }
+            }
+        }
+    }
+
     pub fn prepare(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) -> Result<(), String> {
         // (`DS_NATIVE_EXEC_IMAGE_USERS=<base>+<base>`: every program that samples or stores
         // those images, a line each time, in the executor's order.)
@@ -1336,6 +1381,9 @@ impl Reg {
             match h.kind {
                 HandleKind::Sampled { .. } => {
                     self.ensure_view(ex, get(0), false)?;
+                    if alias_log() {
+                        self.alias_check(get(0), writer);
+                    }
                     // (The other order: a block-compressed image sampled where a program stored an
                     // uncompressed view before.)
                     if let Some(key) = self.sampled.get(&get(0)).filter(|_| bc_log()).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))).filter(|k| block_format(k.format)) {
@@ -1363,6 +1411,10 @@ impl Reg {
                 HandleKind::Sampled3dOr2d { .. } => {
                     self.ensure_view(ex, get(0), false)?;
                     self.ensure_view(ex, get(1), false)?;
+                    if alias_log() {
+                        self.alias_check(get(0), writer);
+                        self.alias_check(get(1), writer);
+                    }
                 }
                 HandleKind::Storage { .. } | HandleKind::StorageMips { .. } => {
                     let i = get(0);
@@ -1383,6 +1435,12 @@ impl Reg {
                             self.written.insert(k, writer);
                             self.stores += 1;
                             self.write_gen.insert(k, self.stores);
+                            if !block_format(k.format) && !k.ty3d && matches!(texel_size(k.format), 8 | 16) {
+                                let v = self.block_srcs.entry(k.base).or_default();
+                                if !v.contains(&k) {
+                                    v.push(k);
+                                }
+                            }
                             if let Some((order, by)) = self.frame_touched.as_mut() {
                                 if by.insert(k, writer).is_none() {
                                     order.push(k);
@@ -1394,6 +1452,9 @@ impl Reg {
                 HandleKind::Table { .. } => {
                     for k in 0..::native::record::TABLE_LEN as usize {
                         self.ensure_view(ex, get(k), false)?;
+                        if alias_log() {
+                            self.alias_check(get(k), writer);
+                        }
                     }
                 }
                 HandleKind::Sampler => {
@@ -1782,6 +1843,51 @@ impl Reg {
         }
     }
 
+    /// At a flip: every block-compressed image at a base where GPU work stored an uncompressed view
+    /// of its blocks since it was last fed (the same bytes a texel as a block, a quarter its size)
+    /// gets those levels (`Exec::copy_blocks`), and is marked written so that main's copy of its
+    /// memory, which never sees the GPU's stores, does not replace them (`refresh_inner`). The
+    /// title compresses some textures on the GPU (the character's face among them: 2048x2048 BC7
+    /// and BC3 stored as 512x512 RGBA32_UINT, run -083541), which here were never seen: the face
+    /// showed garbage blocks.
+    pub fn feed_blocks(&mut self, ex: &mut Exec) -> Result<(), String> {
+        if self.block_srcs.is_empty() {
+            return Ok(());
+        }
+        let mut todo: Vec<(ImageKey, ImageKey, u64)> = Vec::new();
+        for (base, srcs) in &self.block_srcs {
+            let Some(others) = self.at_base.get(base) else { continue };
+            for src in srcs {
+                let Some(&g) = self.write_gen.get(src) else { continue };
+                for k in others.iter().filter(|k| block_format(k.format) && !k.ty3d && bc_block_bytes(k.format) == texel_size(src.format) && k.width.div_ceil(4) == src.width && k.height.div_ceil(4) == src.height) {
+                    if self.fed.get(k).is_none_or(|&f| f < g) && self.images.contains_key(k) && self.images.contains_key(src) {
+                        todo.push((*src, *k, g));
+                    }
+                }
+            }
+        }
+        for (src, k, g) in todo {
+            // (A texture made over main's memory, as most are: made the executor's own first, as a
+            // depth image fed so is, `writable`.)
+            let k = self.writable(ex, &k)?;
+            if !self.images.contains_key(&k) || !self.images.contains_key(&src) {
+                continue;
+            }
+            let (s, d) = (&self.images[&src].n, &self.images[&k].n);
+            let levels = src.levels.min(k.levels).max(1);
+            let layers = src.layers.min(k.layers).max(1);
+            ex.copy_blocks(s, d, levels, layers)?;
+            self.fed.insert(k, g);
+            let by = self.written.get(&src).copied().unwrap_or(0);
+            self.written.insert(k, by);
+            self.stats.block_feeds += 1;
+            if self.stats.block_feeds <= 16 {
+                crate::info!("native exec: {:?} {}x{} ({} levels) at {:#x} given {} levels of the blocks {by:016x} stored as {:?} {}x{}", k.format, k.width, k.height, k.levels, k.base, levels, src.format, src.width, src.height);
+            }
+        }
+        Ok(())
+    }
+
     pub fn refresh_changed(&mut self, ex: &mut Exec) {
         let t_all = std::time::Instant::now();
         self.refresh_inner(ex);
@@ -1842,6 +1948,14 @@ impl Reg {
         let retry = std::mem::take(&mut self.refill_retry);
         let keys: Vec<ImageKey> = self.seqs.keys().filter(|k| (all || set.contains(&k.base) || retry.contains(*k)) && self.images.contains_key(k) && !self.written.contains_key(k) && !self.drawn.contains(k)).copied().collect();
         if keys.is_empty() {
+            return;
+        }
+        // (The refresh's thread on a batch: these read back at a later flip rather than wait for
+        // it (`MAIN_TEX`). Waited for, the flips' op took 50-170 ms while it re-uploaded large
+        // textures at the route's streaming, heavy views ~9 flips a second there, run -092953.)
+        if retex_thread() && MAIN_TEX.is_locked() {
+            self.refill_retry.extend(keys);
+            self.stats.retex_skipped += 1;
             return;
         }
         let now: Vec<Option<(u64, bool)>> = crate::gpu::images::with(|im| keys.iter().map(|k| im.content_seq_for(k)).collect());

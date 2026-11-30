@@ -1487,6 +1487,62 @@ fn look_gap() -> u64 {
 /// the stretch's start: the walk lists a whole submission at once, so the title's writes its
 /// commands read are all done by then, and only a wait can bring writes the commands after it
 /// read. A take a command was ~13,000 ops a heavy flip (~20 ms of the executor's thread).
+/// `DS_NATIVE_WATCH_BASES=<hex base>[:<hex len>]+...` (diagnosis): for 3 walk flips from
+/// `DS_NATIVE_WATCH_FROM` (default 2900), every dispatch that reads or stores an image at a watched
+/// base, or writes a buffer range over one (64 KiB unless a length is given), and every draw into
+/// one, logged in the walk's order: a chain's writers and readers of its images.
+fn watch_bases() -> &'static [(u64, u64)] {
+    static W: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    W.get_or_init(|| {
+        std::env::var("DS_NATIVE_WATCH_BASES")
+            .unwrap_or_default()
+            .split(['+', ','])
+            .filter_map(|e| {
+                let mut it = e.trim().split(':');
+                let b = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+                let n = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0x10000);
+                Some((b, n))
+            })
+            .collect()
+    })
+}
+
+fn watch_on(flip: u64) -> bool {
+    static F: OnceLock<u64> = OnceLock::new();
+    let f = *F.get_or_init(|| std::env::var("DS_NATIVE_WATCH_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(2900));
+    !watch_bases().is_empty() && flip >= f && flip < f + 3
+}
+
+fn watched(b: u64) -> bool {
+    watch_bases().iter().any(|&(s, n)| b >= s && b < s + n)
+}
+
+/// `DS_NATIVE_LABEL_WATCH=<hex address>` (diagnosis): every wait on that label as the executor
+/// passes it (the walk's value, the executor's own and whether fresh, guest memory's now), every CP
+/// write of it and every effect that writes it, logged with the queue and the executor's flip (at
+/// most 3,000 lines).
+fn label_watch() -> u64 {
+    static A: OnceLock<u64> = OnceLock::new();
+    *A.get_or_init(|| std::env::var("DS_NATIVE_LABEL_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0))
+}
+
+static LABEL_LINES: AtomicU64 = AtomicU64::new(0);
+
+fn label_line() -> bool {
+    LABEL_LINES.fetch_add(1, Ordering::Relaxed) < 3000
+}
+
+/// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (diagnosis): a consumer program that runs
+/// with no run of its producer since its own last run, logged with its queue's last passed wait.
+fn order_watch() -> Option<(u64, u64)> {
+    static W: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *W.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_ORDER_WATCH").ok()?;
+        let mut it = v.split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok());
+        Some((it.next()?, it.next()?))
+    })
+}
+
 fn merged_takes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
@@ -4631,6 +4687,15 @@ impl Front {
             Groups::Direct(_) => None,
         };
         let (img_read, img_stored) = self.handle_bases(prog, rec);
+        if watch_on(self.flips) {
+            let rs: Vec<String> = img_read.iter().filter(|&&b| watched(b)).map(|b| format!("{b:#x}")).collect();
+            let st: Vec<String> = img_stored.iter().filter(|&&b| watched(b)).map(|b| format!("{b:#x}")).collect();
+            let wr: Vec<String> = ranges.iter().filter(|&&(r, b, n)| prog.plan.resources.get(r).is_some_and(|x| x.written) && watch_bases().iter().any(|&(s, l)| b < s + l && s < b + n.max(1))).map(|&(_, b, n)| format!("{b:#x}+{n:#x}")).collect();
+            let rd: Vec<String> = ranges.iter().filter(|&&(r, b, n)| !prog.plan.resources.get(r).is_some_and(|x| x.written) && watch_bases().iter().any(|&(s, l)| b < s + l && s < b + n.max(1))).map(|&(_, b, n)| format!("{b:#x}+{n:#x}")).collect();
+            if !rs.is_empty() || !st.is_empty() || !wr.is_empty() || !rd.is_empty() {
+                crate::info!("native exec: watch at walk flip {}: dispatch {:016x} queue {:#x}: reads images [{}], stores images [{}], writes buffers [{}], reads buffers [{}]", self.flips, prog.hash, self.queue, rs.join(" "), st.join(" "), wr.join(" "), rd.join(" "));
+            }
+        }
         let tainted = (!self.rule.tainted.is_empty() && (args.is_some_and(|p| self.rule.tainted.contains(p)) || ranges.iter().any(|&(_, base, size)| {
             let r = page_span(base, size);
             self.rule.tainted.overlaps(*r.start(), *r.end() + 1)
@@ -5297,6 +5362,12 @@ impl Front {
             if plan.dynamic.s_test && (r(0x28430) | r(0x28434)) & 0x00FF_0000 != 0 {
                 let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
                 self.taint_base(stencil_base, (false, draw_prog));
+            }
+        }
+        if watch_on(self.flips) {
+            let t: Vec<String> = plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)).filter(|s| watched(s.key.base)).map(|s| format!("{:#x} {}x{} {:?}", s.key.base, s.key.width, s.key.height, s.key.format)).collect();
+            if !t.is_empty() {
+                crate::info!("native exec: watch at walk flip {}: a draw (vs {:016x}) into [{}]", self.flips, draw_prog, t.join(", "));
             }
         }
         for s in plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)) {
@@ -6235,6 +6306,17 @@ struct XStats {
     /// Passed waits that left the takes' floor (`LOOK_CLOCK`): met at the walk or by the executor's
     /// own write of their label.
     waits_quiet: u64,
+    /// Alone mode: waits on a label of the executor's own that passed only on the walk's value, or
+    /// only on its own value held past 100 ms after its effect wrote guest memory (`passes`).
+    waits_walk_only: u64,
+    waits_held_only: u64,
+    /// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (diagnosis): the producer's runs,
+    /// those counted at the consumer's last run, the consumer's runs without a producer run
+    /// between, and the last passed wait of each queue (`order_watch`).
+    ow_prod: u64,
+    ow_seen: u64,
+    ow_early: u64,
+    last_wait_why: HashMap<u32, String>,
     /// `chunk_us`: command buffers handed to the GPU early.
     chunk_flushes: u64,
     /// `DS_NATIVE_ALONE_TAKE_CHECK`: takes checked, pages compared, pages that differed, and of
@@ -6413,6 +6495,11 @@ struct Run {
     taken: crate::gpu::fx::Map<u64, u64>,
     /// The takes' floor: `LOOK_CLOCK` at the last passed wait.
     look_floor: u64,
+    /// Alone mode: each label dword the executor's CP writes set, and the timeline value of the
+    /// command buffer that wrote it: its effect (`Op::Guest`) writes guest memory once the guest
+    /// thread is past that value (`GUEST_V_DONE`), and from then guest memory decides a wait on it
+    /// (`passes`).
+    label_due: HashMap<u64, u64>,
     /// `chunk_us`: when the command buffer being recorded was first seen by the op loop.
     chunk_t: Option<Tick>,
     /// Each queued op's arrival order (the walk's, across queues), parallel
@@ -6594,8 +6681,21 @@ impl Run {
         // passed it, as main's command processor passes a write it missed. The ~6.25 s frames
         // first put down to its absence, run -120308, were the snapshot marks' 1 s waits,
         // `snap_apply`, run -123509.)
+        // (The executor's own value counts only until its effect has written guest memory: from then
+        // guest memory holds it, or a later write, the title's reset of a flag among them. The
+        // bloom's compute queue waits each frame for a flag (equal to 1) the graphics queue sets
+        // after its half-resolution downsample and the title resets: passed on the frame before's
+        // own value, the bloom ran on the frame before's filtered half-resolution picture, which
+        // holds its own bloom, a loop that ran away in the brightest channel looking at the sky or
+        // the flames, the screen blue or red then white, runs -084423, -085037, -092322. Held over
+        // 100 ms, the own value passes all the same, should an effect never write guest memory.)
         if alone() {
-            return walk.is_some_and(ok) || (self.wait_value(addr, wide).is_some_and(ok) && self.is_fresh(addr, wide)) || guest_value(addr, wide).is_some_and(ok);
+            let own = self.wait_value(addr, wide).filter(|_| self.is_fresh(addr, wide));
+            let done = GUEST_V_DONE.load(Ordering::Acquire);
+            let due = |a: u64| self.label_due.get(&a).copied().unwrap_or(0);
+            let delivered = done >= due(addr) && (!wide || done >= due(addr + 4));
+            let held = self.blocked.get(&q).is_some_and(|t| t.elapsed() > Duration::from_millis(100));
+            return walk.is_some_and(ok) || (own.is_some_and(ok) && (!delivered || held)) || guest_value(addr, wide).is_some_and(ok);
         }
         // (Every frame drawn, beside main: a wait main's command processor has gone past (it has
         // begun a later submission of the wait's queue) was met for the console's CP, whoever set
@@ -7421,6 +7521,10 @@ impl Run {
     /// processor does); the writes, timestamps, interrupts and the flip's commit are made by the
     /// guest thread once the GPU has passed the work submitted so far.
     fn guest(&mut self, g: GuestOp) -> Result<(), String> {
+        let lw = label_watch();
+        if lw != 0 && g.addr <= lw && lw < g.addr + 4 * g.data.len().max(1) as u64 && label_line() {
+            crate::info!("native exec: label {lw:#x} at flip {}: an effect of queue {:#x} writes {:x?} (timestamp {}, copy {:?})", self.flips, self.cur_queue, g.data, g.timestamp, g.copy);
+        }
         self.guest_with(g, None)
     }
 
@@ -8121,11 +8225,19 @@ impl Run {
                 self.dispatch(*d)
             }
             Op::Write { addr, data } => {
+                let lw = label_watch();
+                if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
+                    crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
+                }
                 // (RELEASE_MEM and WRITE_DATA write after the work before them.)
                 self.ex.order();
+                let due = self.ex.submitted() + 1;
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
                     self.fresh.insert(addr + 4 * k as u64);
+                    if alone() {
+                        self.label_due.insert(addr + 4 * k as u64, due);
+                    }
                 }
                 if in_span(addr, 4 * data.len() as u64) {
                     self.ex.write(addr, &data)
@@ -8154,6 +8266,40 @@ impl Run {
             }
             // (A passed wait: what follows comes after its producer's work.)
             Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
+                // (Alone mode: what passed a wait on a label the executor's own writes set.)
+                if alone() && self.label_due.contains_key(&addr) {
+                    let ok = |v: u64| compare(func, v & mask, reference & mask);
+                    let own = self.wait_value(addr, wide).filter(|_| self.is_fresh(addr, wide));
+                    let done = GUEST_V_DONE.load(Ordering::Acquire);
+                    let delivered = self.label_due.get(&addr).is_some_and(|&d| done >= d);
+                    let (walk_ok, guest_ok) = (walk.is_some_and(ok), guest_value(addr, wide).is_some_and(ok));
+                    let own_ok = own.is_some_and(ok) && !delivered;
+                    let why = if own_ok || guest_ok {
+                        None
+                    } else if walk_ok {
+                        self.stats.waits_walk_only += 1;
+                        Some("the walk's value")
+                    } else {
+                        self.stats.waits_held_only += 1;
+                        Some("its own value held past 100 ms")
+                    };
+                    if let Some(why) = why {
+                        static N: AtomicU64 = AtomicU64::new(0);
+                        if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                            crate::info!("native exec: alone mode: queue {q:#x}'s wait on {addr:#x} at flip {} passed on {why} only (reference {reference:#x}, function {func}; the walk's {walk:x?}, own {own:x?} delivered {delivered}, guest memory's {:x?}; blocked {:.1} ms)", self.flips, guest_value(addr, wide), self.blocked.get(&q).map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3));
+                        }
+                    }
+                }
+                if order_watch().is_some() {
+                    let ok = |v: u64| compare(func, v & mask, reference & mask);
+                    let done = GUEST_V_DONE.load(Ordering::Acquire);
+                    let due = self.label_due.get(&addr).copied();
+                    let w = format!("{addr:#x} (function {func}, reference {reference:#x}): the walk's {walk:x?} {}, own {:x?} fresh {} due {due:?} done {done}, guest memory's {:x?} {}", walk.is_some_and(ok), self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide), guest_value(addr, wide).is_some_and(ok));
+                    self.stats.last_wait_why.insert(q, w);
+                }
+                if addr == label_watch() && label_line() {
+                    crate::info!("native exec: label {addr:#x} at flip {}: queue {q:#x} passes its wait (function {func}, reference {reference:#x}, mask {mask:#x}): the walk's value {walk:x?}, the executor's own {:x?} (fresh {}), guest memory's {:x?}", self.flips, self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide));
+                }
                 self.ex.order();
                 // (The takes' floor raised only for a wait the CPU may have released after the walk:
                 // one met by its label's value at the walk, or by the executor's own write of it,
@@ -8168,7 +8314,7 @@ impl Run {
                     self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
                 }
                 if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
-                    crate::info!("native exec: timeline: queue {q:#x} passed its wait at {addr:#x}");
+                    crate::info!("native exec: timeline: queue {q:#x} passed its wait at {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}; the walk's value {walk:x?}, the executor's own {:x?} fresh {}, guest memory's {:x?})", self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide));
                 }
                 Ok(())
             }
@@ -8419,6 +8565,10 @@ impl Run {
                     self.img.fill_pending(&mut self.ex);
                     doing("a flip: main's changed images");
                     self.img.refresh_changed(&mut self.ex);
+                    doing("a flip: blocks the GPU compressed");
+                    if let Err(e) = self.img.feed_blocks(&mut self.ex) {
+                        crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
+                    }
                     self.img.frame_dump_tick(&mut self.ex, self.flips);
                     self.channel_watch_tick();
                     doing("a flip: after the images");
@@ -8857,6 +9007,19 @@ impl Run {
     }
 
     fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
+        if let Some((consumer, producer)) = order_watch() {
+            if d.prog.hash == producer {
+                self.stats.ow_prod += 1;
+            } else if d.prog.hash == consumer {
+                if self.stats.ow_prod == self.stats.ow_seen {
+                    self.stats.ow_early += 1;
+                    if self.stats.ow_early <= 40 {
+                        crate::warn!("native exec: order watch at flip {}: {consumer:016x} ran on queue {:#x} with no run of {producer:016x} since its last ({} so far); its queue's last passed wait: {}", self.flips, self.cur_queue, self.stats.ow_early, self.stats.last_wait_why.get(&self.cur_queue).cloned().unwrap_or_default());
+                    }
+                }
+                self.stats.ow_seen = self.stats.ow_prod;
+            }
+        }
         if continuous() && !d.prog.layout.handles.is_empty() {
             self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap, &d.images);
             self.note_null_tsharps(d.prog, &d.rec);
@@ -10080,7 +10243,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: HashMap::new(), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

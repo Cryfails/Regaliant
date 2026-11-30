@@ -2754,7 +2754,7 @@ struct Disp {
     snap: Option<usize>,
     loads: Vec<(u32, u64, u32)>,
     /// Its T#s' addresses as the walk read them (`Writer::sources`; `Run::mirror_split`).
-    images: Vec<u64>,
+    images: Vec<(u32, u64, u8)>,
     /// A traced program's written ranges (`DS_NATIVE_EXEC_TRACE`), for the
     /// executor's order report.
     note: Option<Vec<(u64, u64)>>,
@@ -2778,8 +2778,8 @@ struct DrawOp {
     vs_loads: Vec<(u32, u64, u32)>,
     ps_loads: Vec<(u32, u64, u32)>,
     /// The stages' T#s' addresses as the walk read them (`Run::mirror_split`).
-    vs_images: Vec<u64>,
-    ps_images: Vec<u64>,
+    vs_images: Vec<(u32, u64, u8)>,
+    ps_images: Vec<(u32, u64, u8)>,
     /// (`DS_NATIVE_EXEC_TRACE_DEPTH`: the draw's number and its input ranges,
     /// read from the mirror right before it runs, to the run folder.)
     xdump: Option<(u64, Vec<(String, u64, u64)>)>,
@@ -4777,7 +4777,7 @@ impl Front {
         let t_o = Tick::now();
         let own_loads = self.own_loads(&srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.iter().map(|&(_, a, _)| a).collect(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -5337,8 +5337,8 @@ impl Front {
             }
             (ok, rs, ws)
         };
-        let vs_images: Vec<u64> = stages[vs.unwrap()].sources().images.iter().map(|&(_, a, _)| a).collect();
-        let ps_images: Vec<u64> = ps.map_or(Vec::new(), |i| stages[i].sources().images.iter().map(|&(_, a, _)| a).collect());
+        let vs_images = stages[vs.unwrap()].sources().images.clone();
+        let ps_images = ps.map_or(Vec::new(), |i| stages[i].sources().images.clone());
         // (The stages' records and user data moved into the op, not copied: ~3% of the walk in
         // heavy views, run -005705. Their sources are read by then.)
         let mut take = |i: usize| (stages[i].prog, stages[i].w, std::mem::take(&mut stages[i].rec), (std::mem::take(&mut stages[i].user), stages[i].code));
@@ -6420,6 +6420,8 @@ struct Run {
     img: super::images::Reg,
     /// Graphics pipelines by their key's hash.
     gfx: crate::gpu::fx::Map<u64, Option<::native::exec::GfxPipe>>,
+    /// `note_null_tsharps`: each program's last look, by 300 flips.
+    null_checked: crate::gpu::fx::Map<u64, u64>,
     /// The last draw's pipeline key and what it was made of (`draw`): the next draw with the same
     /// takes it without hashing them again.
     last_gfx_key: Option<(GfxKeyParts, u64)>,
@@ -7835,7 +7837,7 @@ impl Run {
     /// `exec_takes`: a record's load words split into those copied from the mirror on the GPU (in
     /// the map window, in pages GPU work wrote since the last drain, not a T#'s) and those read
     /// from guest memory now (`mirror_loads`).
-    fn mirror_split(&mut self, tsharps: &[u64], loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
+    fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
         // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
         // a heavy gameplay flip went to copying nearly every record's words from the mirror, run
@@ -7875,7 +7877,7 @@ impl Run {
             }
             let is_t = |k: u32| {
                 let x = a + 4 * k as u64;
-                tsharps.iter().any(|&t| t <= x && x < t + 32)
+                tsharps.iter().any(|&(_, t, _)| t <= x && x < t + 32)
             };
             let mut k = 0u32;
             while k < n {
@@ -8478,6 +8480,13 @@ impl Run {
         if self.stats.null_reported.len() >= 32 || self.stats.null_reported.contains(&prog.hash) {
             return;
         }
+        // (A diagnostic: each program looked at once every 300 flips. For every draw it was a
+        // registry lookup and a decode a handle, run -033612.)
+        let epoch = self.flips / 300;
+        if self.null_checked.get(&prog.hash) == Some(&epoch) {
+            return;
+        }
+        self.null_checked.insert(prog.hash, epoch);
         for h in &prog.layout.handles {
             if matches!(h.kind, H::Sampler | H::Table { .. }) {
                 continue;
@@ -8499,8 +8508,15 @@ impl Run {
     /// were zeros or garbage (formats 0, 240, 479, 504), and the gate's fog failed on them in
     /// gameplay (run -170807). A T# changed since the walk gets an index of the executor's own
     /// (`Reg::local_index`), the record that index.
-    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>) {
-        let nows: Vec<(u32, u8, Option<[u32; 8]>)> = {
+    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>, walk: &[(u32, u64, u8)]) {
+        // (Alone mode with the takes: the T#s read again where the walk found them, their pointer
+        // chains not walked again: those were ~4% of the executor's thread in heavy views and in
+        // ~34 million T#s read again none had changed, run -033612. The title writes T#s after
+        // submitting, not the tables' pointers.)
+        let nows: Vec<(u32, u8, Option<[u32; 8]>)> = if snap.is_none() && exec_takes() {
+            let mut m = SnapMem { snap: None };
+            walk.iter().map(|&(at, a, kind)| (at, kind, m.tsharp(a))).collect()
+        } else {
             let g = SNAPS.lock();
             let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
             let srcs = w.image_sources(&src.0, src.1, &mut m);
@@ -8791,7 +8807,7 @@ impl Run {
 
     fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
         if continuous() && !d.prog.layout.handles.is_empty() {
-            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap);
+            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap, &d.images);
             self.note_null_tsharps(d.prog, &d.rec);
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
@@ -9026,16 +9042,15 @@ impl Run {
     fn draw(&mut self, mut d: DrawOp) -> Result<(), String> {
         use std::hash::{Hash, Hasher};
         if continuous() {
+            // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
             if !d.vs.0.layout.handles.is_empty() {
-                let src = d.vs_src.clone();
-                self.redo_tsharps(d.vs.1, &src, &mut d.vs.2, d.snap);
+                self.redo_tsharps(d.vs.1, &d.vs_src, &mut d.vs.2, d.snap, &d.vs_images);
                 self.note_null_tsharps(d.vs.0, &d.vs.2);
             }
-            if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.clone()) {
+            if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.as_ref()) {
                 if !ps.0.layout.handles.is_empty() {
-                    self.redo_tsharps(ps.1, &src, &mut ps.2, d.snap);
-                    let (prog, rec) = (ps.0, ps.2.clone());
-                    self.note_null_tsharps(prog, &rec);
+                    self.redo_tsharps(ps.1, src, &mut ps.2, d.snap, &d.ps_images);
+                    self.note_null_tsharps(ps.0, &ps.2);
                 }
             }
         }
@@ -10014,7 +10029,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

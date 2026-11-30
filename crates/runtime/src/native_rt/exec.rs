@@ -1454,14 +1454,17 @@ fn stream_ops() -> usize {
     *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_WALK_STREAM_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(384) } else { 0 })
 }
 
-/// `DS_NATIVE_EXEC_CHUNK_US=<us>` (alone mode, 2000 by default): the command buffer being recorded
-/// handed to the GPU once the op loop has recorded into it that long, so the GPU works on a large
-/// submission's first part while the rest is recorded (~20 more a heavy flip, the executor's idle
-/// ~19 -> ~16 ms a flip, run -025118). 0: only where the work needs it, at submissions' ends,
-/// labels and flips, as before 2026-11-30.
+/// `DS_NATIVE_EXEC_CHUNK_US=<us>` (alone mode): the command buffer being recorded handed to the GPU
+/// once the op loop has recorded into it that long, so the GPU works on a large submission's first
+/// part while the rest is recorded (2000: ~20 more a heavy flip, the executor's idle ~19 -> ~16 ms
+/// a flip, run -025118). 0 by default since 2026-11-30 ~06:50: with a submission's ops handed over
+/// in parts (`stream_ops`) it gained nothing (the executor busy ~44-46 ms a heavy flip without,
+/// ~46-50 with, runs -052100, -052407, -052716), and with it on the executor's device was lost in
+/// 8 of ~30 gate runs (NATIVE-FINDINGS.md), none in 3 without. Handed over only where the work
+/// needs it then: submissions' ends, labels and flips.
 fn chunk_us() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_EXEC_CHUNK_US").ok().and_then(|v| v.parse().ok()).unwrap_or(2000) } else { 0 })
+    *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_EXEC_CHUNK_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 })
 }
 
 /// `DS_NATIVE_ALONE_LOOK_RUNS=0`: a take's look a window, as before 2026-11-30. Otherwise one look

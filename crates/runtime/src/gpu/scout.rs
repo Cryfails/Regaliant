@@ -53,7 +53,11 @@ pub(super) const C_PUB_BUSY: usize = 27;
 pub(super) const C_CAP: usize = 28;
 pub(super) const C_TABLE_MAX: usize = 29;
 pub(super) const C_TABLE_BYTES_MAX: usize = 30;
-const N_COUNTERS: usize = 31;
+/// Modes 1 and 3: plans not compared, the label of their end wait released after the take check.
+pub(super) const C_LATE_REL: usize = 31;
+/// Plans not filed: a wait of the run reads a label a timestamp of the run writes.
+pub(super) const C_TS_LABEL: usize = 32;
+const N_COUNTERS: usize = 33;
 
 // Nanosecond sums (`NS`), by index.
 pub(super) const NS_HASH: usize = 0;
@@ -72,11 +76,13 @@ pub(super) const R_PASSED: usize = 3;
 pub(super) const R_ENDWAIT: usize = 4;
 pub(super) const R_BYTES: usize = 5;
 pub(super) const R_READS: usize = 6;
-const REJ_NAMES: [&str; 7] = ["end", "config", "start state", "passed wait not met", "end wait passes now", "bytes changed", "walk reads changed"];
+/// Mode 2: a plan kept from `plan_ahead` whose end wait passes at its use in `par_plan`.
+pub(super) const R_ENDWAIT_USE: usize = 7;
+const REJ_NAMES: [&str; 8] = ["end", "config", "start state", "passed wait not met", "end wait passes now", "bytes changed", "walk reads changed", "end wait passes at use"];
 
 static CNT: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 static NS: [AtomicU64; N_NS] = [const { AtomicU64::new(0) }; N_NS];
-static REJ: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static REJ: [AtomicU64; 2 * REJ_NAMES.len()] = [const { AtomicU64::new(0) }; 2 * REJ_NAMES.len()];
 /// Walk breaks by cause.
 static BREAKS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 /// The scout thread's cycles so far (its own counter, stored by it).
@@ -86,6 +92,8 @@ static BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static BASE_CYCLES: AtomicU64 = AtomicU64::new(0);
 /// Differences logged (`log_ok`).
 static DIFFS_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// End waits released after the take check logged (`late_log_ok`).
+static LATE_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// Margins (us, plus 1; 0: empty) of plans found: when the command processor looked them up
 /// minus when they were filed.
 static MARGINS: [AtomicU32; 4096] = [const { AtomicU32::new(0) }; 4096];
@@ -102,6 +110,11 @@ pub(super) fn cp_ns(i: usize, d: Duration) {
 /// The first 20 differences of the check mode are logged.
 pub(super) fn log_ok() -> bool {
     DIFFS_LOGGED.fetch_add(1, Ordering::Relaxed) < 20
+}
+
+/// The first 5 end waits released after the take check are logged.
+pub(super) fn late_log_ok() -> bool {
+    LATE_LOGGED.fetch_add(1, Ordering::Relaxed) < 5
 }
 
 pub(super) fn note_rej(code: usize, spec: bool) {
@@ -726,7 +739,7 @@ pub fn report() -> String {
         .collect();
     s.push_str(&format!("  rejected: {}\n", rej.join(", ")));
     s.push_str(&format!(
-        "  used a flip {:.1} (mode 2); equal: scans {:.1}% of {}, chunks {:.1}% of {} (mode 1 cheap: run end, commands, why, signature; starts and main part); differing (mode 3): scans {}, chunks {}; split differs {}\n",
+        "  used a flip {:.1} (mode 2); equal: scans {:.1}% of {}, chunks {:.1}% of {} (mode 1 cheap: run end, commands, why, signature; starts and main part); differing (mode 3): scans {}, chunks {}; split differs {}; not compared, end wait released after the check {}; not filed, a wait on a label its run's timestamp writes {}\n",
         per(c(C_USED)),
         pct(c(C_EQ_SCAN), c(C_CMP_SCAN)),
         c(C_CMP_SCAN),
@@ -734,7 +747,9 @@ pub fn report() -> String {
         c(C_CMP_CH),
         c(C_DIFF_SCAN),
         c(C_DIFF_CH),
-        c(C_SPLIT_DIFF)
+        c(C_SPLIT_DIFF),
+        c(C_LATE_REL),
+        c(C_TS_LABEL)
     ));
     let hash = ms(NS[NS_HASH].load(Ordering::Relaxed));
     let check = ms(NS[NS_CHECK].load(Ordering::Relaxed));

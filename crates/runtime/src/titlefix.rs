@@ -724,6 +724,29 @@ const FIXES: &[Fix] = &[
         why: "the title steps the game by 1/59.94 s at least and in halves of it, whatever the frames' real spacing",
         only_with: None,
     },
+    // Starve classifier stamps (`jobidle::putback_hook`, installed only with
+    // `DS_PROFILE_GUEST`): BPE's take puts back a job whose condition is false
+    // (r13 the job): `or byte [r13+118h],10h`.
+    Fix {
+        name: "starve classifier: job put back",
+        offset: 0x83bda0,
+        from: (8, 0x687b6716302f4858),
+        change: Change::Hook { at: 0, handler: crate::jobidle::putback_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST`",
+        why: "stamps when the job that ends a starved graphics wait was first seen and what it waits for",
+        only_with: Some("DS_PROFILE_GUEST"),
+    },
+    // The take found every condition of a job true (r13), before the worker
+    // mask test: `mov eax,[rbp-4Ch]; test [r13+128h],eax`.
+    Fix {
+        name: "starve classifier: job condition true",
+        offset: 0x83bd40,
+        from: (10, 0x12b7ba316dcecc2f),
+        change: Change::Hook { at: 0, handler: crate::jobidle::true_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST`",
+        why: "stamps when the job that ends a starved graphics wait was first seen ready",
+        only_with: Some("DS_PROFILE_GUEST"),
+    },
 ];
 
 /// Whether the fix of this name was applied.
@@ -758,6 +781,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::dispmode::init();
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
+    crate::jobidle::set_image(p.base, p.image.len());
     for (i, f) in FIXES.iter().enumerate() {
         // "@name": met while that tune switch is not 0 (its default counts).
         let unmet = |n: &str| match n.strip_prefix('!') {

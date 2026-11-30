@@ -3532,6 +3532,9 @@ fn worker(q: &'static Queue, name: &str) {
             let mut idle = None;
             let mut fr_idle = 0u64;
             let mut since: Option<std::time::Instant> = None;
+            // (`STARVED_AT` set for this wait: once, since `fr_idle` stays 0
+            // with the flight recorder off.)
+            let mut starved_set = false;
             let b = loop {
                 if let Some(b) = g.pop_front() {
                     break b;
@@ -3539,9 +3542,10 @@ fn worker(q: &'static Queue, name: &str) {
                 idle = idle.or_else(timeline::mark);
                 if fr_idle == 0 {
                     fr_idle = flightrec::begin();
-                    if q.id == GFX && tune::ingest() != 0 && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
-                        STARVED_AT.store(crate::hle::kernel::time::process_time_us().max(1), Ordering::Relaxed);
-                    }
+                }
+                if !starved_set && q.id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) && tune::ingest() != 0 {
+                    STARVED_AT.store(crate::hle::kernel::time::process_time_us().max(1), Ordering::Relaxed);
+                    starved_set = true;
                 }
                 if cp.holds_across() {
                     // (Recording past a run or a label wait with no title
@@ -3555,7 +3559,7 @@ fn worker(q: &'static Queue, name: &str) {
                     q.cv.wait(&mut g);
                 }
             };
-            if q.id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
+            if starved_set {
                 STARVED_AT.store(0, Ordering::Relaxed);
             }
             timeline::end(name, idle, || "idle: no title submission".into());

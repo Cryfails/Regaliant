@@ -1471,28 +1471,21 @@ fn chunk_us() -> u64 {
 /// ACQUIRE_MEM (64).
 static EVENTS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 
-/// `DS_NATIVE_EXEC_WAIT_BARRIERS=all`: a full barrier at every passed wait, as before 2026-11-30
-/// night (`Run::wait_needs_barrier`).
-fn wait_barriers_all() -> bool {
-    !alone() || !::native::exec::ab(&AB_WAIT_RULE, || std::env::var("DS_NATIVE_EXEC_WAIT_BARRIERS").ok().as_deref() != Some("all"))
-}
-
-/// `native set waitrule 0|1` (`wait_barriers_all`).
-pub static AB_WAIT_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-/// `native set <name> 0|1` (control, A/B tests while the game runs): `stretch`, `lightwrites`,
-/// `waitrule`.
+/// `native set <name> 0|1` (control, A/B tests while the game runs): `stretch`, `lightwrites`.
 pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
     let v = match name {
         "stretch" => &::native::exec::AB_STRETCH,
         "lightwrites" => &::native::exec::AB_LIGHT_WRITES,
-        "waitrule" => &AB_WAIT_RULE,
-        _ => return Err(format!("no switch {name} (stretch, lightwrites, waitrule)")),
+        _ => return Err(format!("no switch {name} (stretch, lightwrites)")),
     };
     v.store(on as u8, Ordering::Relaxed);
+    SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
     crate::info!("native exec: switch {name} {}", if on { "on" } else { "off" });
     Ok(())
 }
+
+/// Switch changes so far (`set_switch`): each ends an A/B phase (`Run::ab_phase`).
+static SWITCH_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_NATIVE_ALONE_LOOK_RUNS=0`: a take's look a window, as before 2026-11-30. Otherwise one look
 /// a run of neighbouring windows due (at most `LOOK_RUN_MAX` of them).
@@ -6998,8 +6991,10 @@ struct XStats {
     /// `take_owners`: the takes by the engine allocator owning their pages: looks, looks that
     /// found pages written, pages copied.
     take_by_owner: HashMap<(u8, u8), [u64; 5]>,
-    /// Passed waits that needed no full barrier (`wait_needs_barrier`).
-    wait_barriers_skipped: u64,
+    /// The gathers' pages since the last report: summed over the gathers, and each flip's
+    /// distinct ones summed.
+    gath_sum: u64,
+    gath_union: u64,
     /// `DS_NATIVE_TAKE_OWNERS=1`: each page's last copy as a blind take would make it (the look
     /// clock then): the pages a take copying what its commands read, with no look, would copy.
     blind_clock: HashMap<u64, u64>,
@@ -7115,9 +7110,11 @@ struct Run {
     /// thread is past that value (`GUEST_V_DONE`), and from then guest memory decides a wait on it
     /// (`passes`).
     label_due: HashMap<u64, u64>,
-    /// Each label dword the executor's CP writes set: its full barriers recorded so far then
-    /// (`wait_needs_barrier`).
-    label_bar: HashMap<u64, u64>,
+    /// The pages this flip's gathers wrote back (`gath_union`).
+    gath_flip: Pages,
+    /// The A/B phase under way: the switch changes seen, and the flip, the GPU's busy time and the
+    /// executor's at its start.
+    ab_phase: (u64, u64, u64, Duration),
     /// `chunk_us`: when the command buffer being recorded was first seen by the op loop.
     chunk_t: Option<Tick>,
     /// Each queued op's arrival order (the walk's, across queues), parallel
@@ -7291,27 +7288,6 @@ impl Run {
         q.extend(ops);
         let lag: usize = self.queues.values().map(|q| q.len()).sum();
         self.stats.lag_max = self.stats.lag_max.max(lag);
-    }
-
-    /// Whether a passed wait on a label needs a full barrier before the work after it
-    /// (`wait_barriers_all`): only where the label's release by the executor's own CP write is not
-    /// yet delivered (the GPU not past it) and no full barrier was recorded since that write.
-    fn wait_needs_barrier(&self, addr: u64, wide: bool, func: u32, reference: u64, mask: u64) -> bool {
-        let ok = |v: u64| compare(func, v & mask, reference & mask);
-        let words: &[u64] = if wide { &[addr, addr + 4] } else { &[addr] };
-        if self.label_due.contains_key(&addr) {
-            let done = GUEST_V_DONE.load(Ordering::Acquire);
-            let delivered = words.iter().all(|a| self.label_due.get(a).is_none_or(|&d| done >= d));
-            if delivered {
-                return false;
-            }
-            if self.wait_value(addr, wide).is_some_and(ok) {
-                let at = words.iter().map(|a| self.label_bar.get(a).copied().unwrap_or(u64::MAX)).max().unwrap_or(u64::MAX);
-                return at == u64::MAX || self.ex.stats.full_barriers <= at;
-            }
-        }
-        // (Not the executor's own: the CPU's, met in guest memory; else kept as before.)
-        !guest_value(addr, wide).is_some_and(ok)
     }
 
     /// The value the executor's own CP writes gave a label, if they did.
@@ -8137,7 +8113,7 @@ impl Run {
             {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
-                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); passed waits with no full barrier so far {}; the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, self.stats.wait_barriers_skipped, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
+                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
             }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
@@ -8372,6 +8348,10 @@ impl Run {
             static TELL: OnceLock<bool> = OnceLock::new();
             if *TELL.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TELL_MAIN").ok().as_deref() == Some("1")) {
                 written = d.0.iter().map(|(&a, &b)| (a << 12, (b - a) << 12)).collect();
+            }
+            self.stats.gath_sum += d.len();
+            for (&a, &b) in &d.0 {
+                self.gath_flip.add(a, b);
             }
             gathered_pages = Some(d);
         }
@@ -9014,9 +8994,7 @@ impl Run {
                     self.ex.order_why(0);
                 }
                 let due = self.ex.submitted() + 1;
-                let bars = self.ex.stats.full_barriers;
                 for (k, v) in data.iter().enumerate() {
-                    self.label_bar.insert(addr + 4 * k as u64, bars);
                     self.labels.insert(addr + 4 * k as u64, *v);
                     self.fresh.insert(addr + 4 * k as u64);
                     if alone() {
@@ -9084,17 +9062,7 @@ impl Run {
                 if addr == label_watch() && label_line() {
                     crate::info!("native exec: label {addr:#x} at flip {}: queue {q:#x} passes its wait (function {func}, reference {reference:#x}, mask {mask:#x}): the walk's value {walk:x?}, the executor's own {:x?} (fresh {}), guest memory's {:x?}", self.flips, self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide));
                 }
-                // (A full barrier only where the work that released the label may still be running
-                // on the executor's GPU: released by its own CP write not yet delivered, with no full
-                // barrier recorded since. A label the CPU set, or one whose CP write the GPU has
-                // passed (the guest thread wrote it), orders nothing on the GPU: a wait of the
-                // console's does not order the work before it on its own queue either. ~46% of
-                // the full barriers a flip were the waits', run -215816.)
-                if wait_barriers_all() || self.wait_needs_barrier(addr, wide, func, reference, mask) {
-                    self.ex.order_why(3);
-                } else {
-                    self.stats.wait_barriers_skipped += 1;
-                }
+                self.ex.order_why(3);
                 // (The takes' floor raised only for a wait the CPU may have released after the walk:
                 // one met by its label's value at the walk, or by the executor's own write of it,
                 // brings no CPU writes the commands after it could read beyond those before their
@@ -9148,6 +9116,24 @@ impl Run {
             Op::Flip(buffer, tag) => {
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
+                // (An A/B phase ended by a switch change: its flips, the GPU's busy time and the
+                // executor's a flip.)
+                let g = SWITCH_GEN.load(Ordering::Relaxed);
+                if g != self.ab_phase.0 {
+                    let (_, f0, gpu0, busy0) = self.ab_phase;
+                    let n = self.flips.saturating_sub(f0).max(1);
+                    if f0 > 0 {
+                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64);
+                    }
+                    self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy);
+                }
+                self.stats.gath_union += self.gath_flip.len();
+                self.gath_flip = Pages::default();
+                if self.flips % 600 == 0 && self.stats.gath_sum > 0 {
+                    crate::info!("native exec: the gathers' pages a flip over the last 600 flips: {:.0} in all, {:.0} distinct", self.stats.gath_sum as f64 / 600.0, self.stats.gath_union as f64 / 600.0);
+                    self.stats.gath_sum = 0;
+                    self.stats.gath_union = 0;
+                }
                 // (Why batches of writing draws were not joined, every 600 flips: `gfx::JOIN_WHY`.)
                 if self.flips % 600 == 0 {
                     let w: Vec<u64> = ::native::exec::JOIN_WHY.iter().map(|x| x.load(Ordering::Relaxed)).collect();
@@ -11264,7 +11250,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: HashMap::new(), label_bar: HashMap::new(), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: HashMap::new(), gath_flip: Pages::default(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

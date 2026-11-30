@@ -1894,7 +1894,7 @@ struct TimeRep {
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
     /// runs, so far.
-    counts: [u64; 12],
+    counts: [u64; 14],
 }
 
 /// The flips among `ops`.
@@ -2590,6 +2590,12 @@ impl Pages {
         self.overlaps(p, p + 1)
     }
 
+    /// Whether every page of [a, b) is in the set (its intervals are merged where they touch: one
+    /// holds them all), with no list made (`gaps(a, b).is_empty()` made one).
+    fn covers(&self, a: u64, b: u64) -> bool {
+        a >= b || self.0.range(..=a).next_back().is_some_and(|(_, &e)| e >= b)
+    }
+
     /// The parts of [a, b) not in the set, in order.
     fn gaps(&self, a: u64, b: u64) -> Vec<(u64, u64)> {
         let mut v = Vec::new();
@@ -2752,6 +2758,14 @@ struct Stage {
     ok: bool,
     /// Why it is not recorded whole (when it is not).
     why: String,
+    /// Its buffer ranges, load and image sources, read once (`Writer::sources`).
+    srcs: std::cell::OnceCell<::native::record::Sources>,
+}
+
+impl Stage {
+    fn sources(&self) -> &::native::record::Sources {
+        self.srcs.get_or_init(|| self.w.sources(&self.user, self.code, &mut super::shadow::Guest))
+    }
 }
 
 enum Op {
@@ -4304,16 +4318,19 @@ impl Front {
     /// A record's load words whose memory the executor's own work writes
     /// (every page of it own when the walk meets the command): those come
     /// from the mirror on the GPU before the command (`Exec::rec_loads`).
-    fn own_loads(&self, w: &'static Writer<'static>, user: &[u32], code: u64) -> Vec<(u32, u64, u32)> {
+    fn own_loads(&self, srcs: &::native::record::Sources) -> Vec<(u32, u64, u32)> {
         if self.rule.own.is_empty() || !own_loads_on() {
             return Vec::new();
         }
-        let own: Vec<(u32, u64, u32)> = w
-            .load_sources(user, code, &mut super::shadow::Guest)
-            .into_iter()
+        let own: Vec<(u32, u64, u32)> = srcs
+            .loads
+            .iter()
+            .copied()
             .filter(|&(_, a, n)| {
                 let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
-                in_span(a, 4 * n as u64) && self.rule.own.gaps(p0, p1).is_empty()
+                // (~15% of the walk in heavy views with a list of gaps made for every load of both
+                // stages of every draw, run -005705.)
+                in_span(a, 4 * n as u64) && self.rule.own.covers(p0, p1)
             })
             .collect();
         if !own_ww() {
@@ -4331,7 +4348,7 @@ impl Front {
         // global wind texture's T# came from the mirror (the level's 128^3 volume, type 3D) while
         // its binding was the walk's 4x4 placeholder: the module took the 3D view, a dummy, and
         // wrote NaN, run -021947.)
-        let tsharps: Vec<u64> = w.image_sources(user, code, &mut super::shadow::Guest).into_iter().map(|(_, a, _)| a).collect();
+        let tsharps: Vec<u64> = srcs.images.iter().map(|&(_, a, _)| a).collect();
         let mut out = Vec::new();
         for (at, a, n) in own {
             let mut k = 0u32;
@@ -4386,7 +4403,8 @@ impl Front {
             None
         };
         let t_r = Tick::now();
-        let ranges = w.buffer_ranges(user, code, &mut super::shadow::Guest);
+        let srcs = w.sources(user, code, &mut super::shadow::Guest);
+        let ranges = srcs.ranges.clone();
         self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
             *self.stats.skipped.entry(why).or_insert(0) += 1;
@@ -4448,9 +4466,9 @@ impl Front {
         // left the executor stale data, a menu picture 14/255 off, NATIVE-TRIED.md 2026-11-28.)
         let t_s = Tick::now();
         let (snap, loads) = match self.snap_of.get(&self.queue).copied().filter(|_| !exec_takes()) {
-            None if exec_takes() => (None, w.load_sources(user, code, &mut super::shadow::Guest)),
+            None if exec_takes() => (None, srcs.loads.clone()),
             Some(k) => {
-                let loads = w.load_sources(user, code, &mut super::shadow::Guest);
+                let loads = srcs.loads.clone();
                 let mut sr: Vec<(u64, u64)> = loads.iter().map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
                 for &(r, base, size) in &ranges {
                     if !prog.plan.resources.get(r).is_some_and(|x| x.written) && size <= snap_range_max() {
@@ -4459,7 +4477,7 @@ impl Front {
                 }
                 // (The T#s' pages too: the title writes some after submitting, `Run::redo_tsharps`.)
                 if continuous() {
-                    for (_, a, _) in w.image_sources(user, code, &mut super::shadow::Guest) {
+                    for &(_, a, _) in &srcs.images {
                         sr.push((a & !3, 32));
                     }
                 }
@@ -4577,7 +4595,7 @@ impl Front {
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
         let wranges_note = wranges.clone();
         let t_o = Tick::now();
-        let own_loads = self.own_loads(w, user, code);
+        let own_loads = self.own_loads(&srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
         self.stats.dispatches += 1;
@@ -4695,13 +4713,13 @@ impl Front {
                 None => format!("its record not written, plan errors {:?}", prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
             }
         };
-        self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok, why });
+        self.stages.push(Stage { kind, prog, w, user: user.to_vec(), code, rec: rec.to_vec(), ok, why, srcs: Default::default() });
     }
 
     /// The draw's end: for the executor when the first slice takes it, else
     /// left out (its writes and targets taint what reads them).
     pub fn draw_end(&mut self, regs: &::native::pm4::Regs, ds: &::native::pm4::DrawState, cmd: &::native::pm4::Command) {
-        let stages = std::mem::take(&mut self.stages);
+        let mut stages = std::mem::take(&mut self.stages);
         if !self.active() {
             return;
         }
@@ -4790,7 +4808,7 @@ impl Front {
                 }
                 let origin = self.root(format!("left-out draws ({why})"));
                 for s in &stages {
-                    let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
+                    let ranges = s.sources().ranges.clone();
                     self.note_skipped(s.prog, &ranges, origin);
                     let (_, stored) = self.handle_bases(s.prog, &s.rec);
                     for b in stored {
@@ -4815,7 +4833,7 @@ impl Front {
             self.note_taint(vs_hash ^ 0x5EED, o);
             let origin = self.root("left-out draws (indirect arguments from left-out work)".to_string());
             for s in &stages {
-                let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
+                let ranges = s.sources().ranges.clone();
                 self.note_skipped(s.prog, &ranges, origin);
                 let (_, stored) = self.handle_bases(s.prog, &s.rec);
                 for b in stored {
@@ -4834,7 +4852,7 @@ impl Front {
         let mut in_pages: Vec<(u64, u64)> = Vec::new();
         let mut in_bases: Vec<u64> = Vec::new();
         for s in &stages {
-            let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
+            let ranges = s.sources().ranges.clone();
             let (read, stored) = self.handle_bases(s.prog, &s.rec);
             tainted |= (!self.rule.tainted.is_empty()
                 && ranges.iter().any(|&(_, base, size)| {
@@ -4894,7 +4912,7 @@ impl Front {
             let p = rd64(t + 0x10).unwrap_or(0) & ((1 << 48) - 1);
             let a = rd64(t).unwrap_or(0) & ((1 << 48) - 1);
             let b = rd64(t + 8).unwrap_or(0) & ((1 << 48) - 1);
-            let ranges = s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest);
+            let ranges = s.sources().ranges.clone();
             let rs: Vec<String> = ranges.iter().map(|(r, base, size)| format!("r{r} {base:#x}+{size:#x}")).collect();
             // (The draw's inputs to the run's folder, for an offline transform of its vertices.)
             if let (Some(dir), Some((ia, ib)), true) = (crate::run_dir(), plan.indices, (!self.dumps_done && self.depth_frames >= trace_depth_skip()) || is_target) {
@@ -4927,8 +4945,8 @@ impl Front {
             // (Who wrote B's page in the frame so far: the walk's write log, 0 for the CP.)
             let bp = (b + 0xc0) >> 12;
             let bw: Vec<String> = self.rule.log.iter().enumerate().filter(|(_, (f, e, _))| *f <= bp && bp < *e).map(|(i, (_, _, w))| format!("#{i} {w:016x}")).collect();
-            let ol = self.own_loads(s.w, &s.user, s.code);
-            let all = s.w.load_sources(&s.user, s.code, &mut super::shadow::Guest);
+            let ol = self.own_loads(s.sources());
+            let all = s.sources().loads.clone();
             crate::info!("native exec: trace depth: B's page {:#x}: own {}, its writers in the frame's log ({} entries): {}; the vertex stage's loads {:x?}, from the mirror {:x?}", bp << 12, self.rule.own.contains(bp), self.rule.log.len(), bw.join(", "), all, ol);
             crate::info!(
                 "native exec: trace depth: vs {:016x} user {:?}; table {t:#x}: [{}]; at +0x10 {p:#x}: its V# at +0x10 [{}]; A {a:#x}: V# at +0x10 [{}], +0x40 [{}]; B {b:#x}: +0xc0 [{}]; the record's buffer ranges: {}",
@@ -4953,16 +4971,16 @@ impl Front {
         }
         let mut ups = Vec::new();
         // (Each stage's buffer ranges once, for the snapshot and the rule.)
-        let stage_ranges: Vec<Vec<(usize, u64, u64)>> = stages.iter().map(|s| s.w.buffer_ranges(&s.user, s.code, &mut super::shadow::Guest)).collect();
+        let stage_ranges: Vec<Vec<(usize, u64, u64)>> = stages.iter().map(|s| s.sources().ranges.clone()).collect();
         // (Under a wait's snapshot, as for dispatches.)
         let t_s = Tick::now();
         let (snap, vs_loads, ps_loads) = match self.snap_of.get(&self.queue).copied().filter(|_| !exec_takes()) {
             None if exec_takes() => {
-                let loads = |i: usize| stages[i].w.load_sources(&stages[i].user, stages[i].code, &mut super::shadow::Guest);
+                let loads = |i: usize| stages[i].sources().loads.clone();
                 (None, loads(vs.unwrap()), ps.map(loads).unwrap_or_default())
             }
             Some(k) => {
-                let loads = |i: usize| stages[i].w.load_sources(&stages[i].user, stages[i].code, &mut super::shadow::Guest);
+                let loads = |i: usize| stages[i].sources().loads.clone();
                 let (vl, pl) = (loads(vs.unwrap()), ps.map(loads).unwrap_or_default());
                 let mut sr: Vec<(u64, u64)> = vl.iter().chain(&pl).map(|&(_, a, n)| (a & !3, 4 * n as u64)).collect();
                 for (s, ranges) in stages.iter().zip(&stage_ranges) {
@@ -4974,7 +4992,7 @@ impl Front {
                 }
                 if continuous() {
                     for s in &stages {
-                        for (_, a, _) in s.w.image_sources(&s.user, s.code, &mut super::shadow::Guest) {
+                        for &(_, a, _) in &s.sources().images {
                             sr.push((a & !3, 32));
                         }
                     }
@@ -5082,16 +5100,14 @@ impl Front {
                 self.taint_base(stencil_base, (false, draw_prog));
             }
         }
-        let take = |i: usize| (stages[i].prog, stages[i].w, stages[i].rec.clone());
         for s in plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)) {
             if s.meta != 0 {
                 self.metas.insert(s.meta, (s.key, s.clear));
             }
             self.image_bases.insert(s.key.base);
         }
-        let src = |i: usize| (stages[i].user.clone(), stages[i].code);
-        let vs_own_loads = { let s = &stages[vs.unwrap()]; self.own_loads(s.w, &s.user, s.code) };
-        let ps_own_loads = ps.map_or(Vec::new(), |i| { let s = &stages[i]; self.own_loads(s.w, &s.user, s.code) });
+        let vs_own_loads = self.own_loads(stages[vs.unwrap()].sources());
+        let ps_own_loads = ps.map_or(Vec::new(), |i| self.own_loads(stages[i].sources()));
         let args_writers: Vec<u64> = match plan.args {
             ::native::exec::DrawArgs::Indirect { args, .. } if guard_read() => {
                 let p0 = args >> 12;
@@ -5103,7 +5119,15 @@ impl Front {
             _ => Vec::new(),
         };
         let args_note = if args_note.is_empty() { args_note } else { args_note.replace("uploaded at the walk ?", &format!("uploaded at the walk {args_up}")) };
-        let op = DrawOp { vs: take(vs.unwrap()), ps: ps.map(take), plan, cond: self.cond, vs_src: src(vs.unwrap()), ps_src: ps.map(src), vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
+        // (The stages' records and user data moved into the op, not copied: ~3% of the walk in
+        // heavy views, run -005705. Their sources are read by then.)
+        let mut take = |i: usize| (stages[i].prog, stages[i].w, std::mem::take(&mut stages[i].rec), (std::mem::take(&mut stages[i].user), stages[i].code));
+        let (vp, vw, vrec, vs_src) = take(vs.unwrap());
+        let (ps, ps_src) = match ps.map(&mut take) {
+            Some((p, w, rec, src)) => (Some((p, w, rec)), Some(src)),
+            None => (None, None),
+        };
+        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() } };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -6966,7 +6990,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed)] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -7030,7 +7054,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes)", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(7) / 1e6, per(8), per(9), per(10));
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes)", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10));
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }

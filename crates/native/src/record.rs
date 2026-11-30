@@ -108,6 +108,15 @@ pub struct Outcome {
     pub table_long_base: u64,
 }
 
+/// A command's buffer ranges, load sources and image sources (`Writer::sources`), as
+/// `buffer_ranges`, `load_sources` and `image_sources` give them.
+#[derive(Clone, Default)]
+pub struct Sources {
+    pub ranges: Vec<(usize, u64, u64)>,
+    pub loads: Vec<(u32, u64, u32)>,
+    pub images: Vec<(u32, u64, u8)>,
+}
+
 /// One record's working state: the command's words, memory, the pointer
 /// chains read so far, and the counts.
 struct Ctx<'m> {
@@ -282,6 +291,19 @@ impl<'a> Writer<'a> {
     /// copy these to run the command on copies of its inputs).
     pub fn buffer_ranges(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(usize, u64, u64)> {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
+        self.buffer_ranges_in(&mut c)
+    }
+
+    /// `buffer_ranges`, `load_sources` and `image_sources` in one pass over one pointer memo: the
+    /// walk asked for each up to four times a command, its pointer chains read again each time
+    /// (~15% of the walk with the pointer chase, run -005705).
+    pub fn sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Sources {
+        let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
+        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c) }
+    }
+
+    fn buffer_ranges_in(&self, c: &mut Ctx) -> Vec<(usize, u64, u64)> {
+        let mut c = c;
         let mut v = Vec::with_capacity(self.plan.resources.len());
         for (i, r) in self.plan.resources.iter().enumerate() {
             match r.kind {
@@ -312,12 +334,16 @@ impl<'a> Writer<'a> {
     /// as `write` reads them.
     pub fn load_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u32)> {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
+        self.load_sources_in(&mut c)
+    }
+
+    fn load_sources_in(&self, c: &mut Ctx) -> Vec<(u32, u64, u32)> {
         let mut v = Vec::with_capacity(self.plan.loads.len());
         for (i, l) in self.plan.loads.iter().enumerate() {
             if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let Some(base) = self.ptr(&l.ptr, &mut c) else { continue };
+            let Some(base) = self.ptr(&l.ptr, c) else { continue };
             if let Some(a) = base.checked_add(l.offset as u64) {
                 v.push((self.load_offsets[i], a, l.dwords));
             }
@@ -332,6 +358,10 @@ impl<'a> Writer<'a> {
     /// writes some after submitting it.
     pub fn image_sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Vec<(u32, u64, u8)> {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
+        self.image_sources_in(&mut c)
+    }
+
+    fn image_sources_in(&self, c: &mut Ctx) -> Vec<(u32, u64, u8)> {
         let mut v = Vec::with_capacity(self.layout.handles.len());
         for h in &self.layout.handles {
             let kind = match h.kind {
@@ -344,7 +374,7 @@ impl<'a> Writer<'a> {
             let Some(r) = self.plan.resources.get(h.resource) else { continue };
             if let Some(Prov::Mem(p0, o0)) = r.dwords.first() {
                 if r.dwords.len() >= 8 && r.dwords.iter().take(8).enumerate().all(|(k, d)| matches!(d, Prov::Mem(p, o) if *o == o0 + 4 * k as u32 && p == p0)) {
-                    if let Some(a) = self.ptr(p0, &mut c).and_then(|b| b.checked_add(*o0 as u64)) {
+                    if let Some(a) = self.ptr(p0, c).and_then(|b| b.checked_add(*o0 as u64)) {
                         v.push((h.at, a, kind));
                     }
                 }

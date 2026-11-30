@@ -94,13 +94,13 @@ impl Memory for Guest {
 /// memoized native objects does).
 #[derive(Default)]
 struct IdRegistry {
-    images: HashMap<([u32; 8], View), u32>,
-    samplers: HashMap<([u32; 4], bool), u32>,
-    frame_images: HashSet<[u32; 8]>,
+    images: crate::gpu::fx::Map<([u32; 8], View), u32>,
+    samplers: crate::gpu::fx::Map<([u32; 4], bool), u32>,
+    frame_images: crate::gpu::fx::Set<[u32; 8]>,
     /// The last T# of each image base, and for new T#s of a known base the
     /// words that differ from it: (word, changed bits) -> count.
-    by_base: HashMap<u64, [u32; 8]>,
-    churn: HashMap<(u8, u32), u64>,
+    by_base: crate::gpu::fx::Map<u64, [u32; 8]>,
+    churn: crate::gpu::fx::Map<(u8, u32), u64>,
     /// The engine allocators owning the images the record being written
     /// names (`engine::owner` of each T#'s base; the verify executor's census).
     cmd_owners: Vec<u8>,
@@ -234,7 +234,7 @@ struct State {
     ctx_stacks: HashMap<u32, Vec<Vec<u32>>>,
     progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
     reg: IdRegistry,
-    last_images: HashSet<[u32; 8]>,
+    last_images: crate::gpu::fx::Set<[u32; 8]>,
     frame: Frame,
     flips: u64,
     buf: Vec<u32>,
@@ -724,6 +724,8 @@ fn walk_thread() -> bool {
 const WALK_QUEUE: usize = 64;
 
 static WALK_TX: OnceLock<std::sync::mpsc::SyncSender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+/// The walk's thread's id (the guest profiler's `DS_PROFILE_EXEC=1`).
+pub static WALK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Submissions handed to the walk's thread, and those it has walked.
 static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The title's time blocked handing submissions over (the walk `WALK_QUEUE` behind), ns.
@@ -739,15 +741,25 @@ pub fn walked_up(limit: std::time::Duration) -> bool {
         return true;
     }
     let target = ENQUEUED.load(Ordering::Acquire);
+    if WALKED.load(Ordering::Acquire) >= target {
+        return true;
+    }
     let t = Instant::now();
+    let mut ok = true;
     while WALKED.load(Ordering::Acquire) < target {
         if t.elapsed() > limit || crate::gpu::shutting_down() {
-            return false;
+            ok = false;
+            break;
         }
         std::thread::sleep(std::time::Duration::from_micros(50));
     }
-    true
+    WALK_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    WALK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    ok
 }
+
+/// The title's reads of GPU results that waited for the walk (`walked_up`), and their microseconds.
+pub(crate) static WALK_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     if walk_thread() {
@@ -756,6 +768,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             std::thread::Builder::new()
                 .name("native-walk".into())
                 .spawn(move || {
+                    WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
                     while let Ok((q, b)) = rx.recv() {
                         submit_now(q, &b);
                         WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);

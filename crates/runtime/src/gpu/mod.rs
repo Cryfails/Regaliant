@@ -15,6 +15,7 @@ pub mod drawring;
 pub mod drawtrace;
 pub mod subsnap;
 pub mod frameprobe;
+pub mod scout;
 pub mod slotcensus;
 pub mod hitch;
 pub mod runprobe;
@@ -2019,8 +2020,11 @@ pub mod tune {
         get(242)
     }
 
-    /// Scout decoder that plans runs at submission (plan-sonnet.md stage 4a). 0 off; 1 census;
-    /// 2 on (the CP takes the scout's plan after a start-state compare); 3 check (both plan, compared).
+    /// Scout decoder that plans runs at submission (plan-sonnet.md stage 4a, `gpu::scout`). 0 off (no
+    /// thread; one relaxed load at each site); 1 census (the scout plans and files; the CP looks each
+    /// run up, runs every check and counts, plans itself and uses its own plan); 2 on (the CP uses the
+    /// scout's plan when every check passes, else plans itself); 3 check (as 1, with a full compare of
+    /// every plan that passed every check; the first 20 differences are logged). Live.
     #[inline]
     pub fn ingest_scout() -> u64 {
         get(243)
@@ -3581,6 +3585,10 @@ fn worker(q: &'static Queue, name: &str) {
                     if let Some(s) = &saved[k] {
                         cp.set_chunk_state(s);
                     }
+                    if q.id == GFX {
+                        // (The scout's chain no longer follows the command processor's state.)
+                        scout::state_jumped();
+                    }
                 }
             }
             let _g = q.pending.lock();
@@ -3732,6 +3740,9 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
     cp.submitted_at = Some(batch.at);
     cp.sub_index = batch.index;
     cp.new_submission();
+    if name == "gpu-gfx" && tune::ingest_scout() != 0 {
+        scout::at_submission(cp, batch.index, batch.bufs.first().copied());
+    }
     let nbufs = batch.bufs.len();
     // (Recording past a parallel run may go back to an earlier buffer of
     // the submission: `Cp::take_rewind`.)
@@ -3951,6 +3962,8 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     let hashes = if check_submit() { buffers.iter().map(|&(a, n)| buffer_hash(a, n)).collect() } else { Vec::new() };
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
     let snap = if queue_id == GFX { subsnap::at_submit() } else { None };
+    // (`tune ingest_scout`: the scout gets the submission's buffers once the queue's lock is released.)
+    let scout_bufs = (queue_id == GFX && tune::ingest_scout() != 0).then(|| buffers.clone());
     let mut g = q.pending.lock();
     if throttle() {
         let t0 = std::time::Instant::now();
@@ -4010,6 +4023,9 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     }
     drop(g);
     q.cv.notify_one();
+    if let Some(b) = scout_bufs {
+        scout::kick(index, b);
+    }
 }
 
 /// `DS_PROFILE_GPU=1`: samples the GPU queue threads every 10 ms; the most
@@ -4262,6 +4278,7 @@ pub fn reset_profile() {
     smalltrack::reset();
     RUN_AHEAD.lock().clear();
     frameprobe::reset();
+    scout::reset();
     runprobe::reset();
     crate::mem::reset_host_calls();
     threadcpu::reset_window();
@@ -4362,6 +4379,7 @@ pub fn profile_report() -> String {
     if frameprobe::on() {
         s.push_str(&frameprobe::report());
     }
+    s.push_str(&scout::report());
     if runprobe::on() {
         s.push_str(&runprobe::report());
     }

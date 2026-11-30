@@ -2347,6 +2347,13 @@ fn nan_watch_every() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_EVERY").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1))
 }
 
+/// `DS_NATIVE_EXEC_NAN_WATCH_NEG=1` (diagnosis): the watch's computed-bad texels include those with a
+/// negative colour channel (below -1/1024: a light's in-scattering cannot be negative).
+fn nan_watch_neg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_NEG").ok().as_deref() == Some("1"))
+}
+
 fn nan_watch() -> &'static [u64] {
     static V: OnceLock<Vec<u64>> = OnceLock::new();
     V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
@@ -8678,7 +8685,14 @@ impl Run {
                                             let h = u16::from_le_bytes([t[2 * c], t[2 * c + 1]]);
                                             h & 0x7C00 == 0x7C00 && h & 0x03FF != 0
                                         }).count();
-                                        if (1..4).contains(&k) {
+                                        // (`DS_NATIVE_EXEC_NAN_WATCH_NEG=1`: a finite negative colour channel
+                                        // counts too: the fog's in-scattering went negative before the
+                                        // picture went dark, run -122933.)
+                                        let neg = nan_watch_neg() && (0..3).any(|c| {
+                                            let h = u16::from_le_bytes([t[2 * c], t[2 * c + 1]]);
+                                            h & 0x8000 != 0 && h & 0x7C00 != 0x7C00 && h & 0x7FFF >= 0x1400
+                                        });
+                                        if (1..4).contains(&k) || neg {
                                             r_only += 1;
                                         }
                                     }

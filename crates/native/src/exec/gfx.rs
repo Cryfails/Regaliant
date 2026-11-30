@@ -608,159 +608,204 @@ impl Exec {
     }
 
     /// Records a batch (`Exec::end_pass`): its records' copies and guard passes, one barrier, its
-    /// rendering instance and draws.
+    /// rendering instance and draws (`record_batch_with`).
     pub(super) fn record_batch(&mut self, cb: vk::CommandBuffer, b: Batch) {
-        if !b.copies.is_empty() {
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &b.copies) };
-            self.gmark(cb, super::GK_COPY, 0);
-        }
-        if !b.guards.is_empty() {
-            self.record_guards(cb, &b.guards);
-            self.gmark(cb, super::GK_GUARD, 0);
-        }
+        let ctx = self.rec_ctx();
+        let guard = self.guard_pipe();
+        let mut cache = std::mem::take(&mut self.gfx_state);
+        let serial = self.cb_serial;
         if !b.copies.is_empty() || !b.guards.is_empty() {
-            self.full_barrier(cb);
             self.stats.full_barriers += 1;
-            self.gmark(cb, super::GK_BARRIER, 0);
         }
-        let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
-        let colors: Vec<vk::RenderingAttachmentInfo> = b.colors[..b.key.n].iter().map(|c| c.map_or(vk::RenderingAttachmentInfo::default(), att)).collect();
-        let depth = b.depth.map(|(v, _)| att(v));
-        let stencil = b.depth.filter(|(_, st)| *st).map(|(v, _)| att(v));
-        let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: b.extent.0, height: b.extent.1 } }).layer_count(1).color_attachments(&colors);
-        if let Some(dd) = depth.as_ref() {
-            ri = ri.depth_attachment(dd);
-        }
-        if let Some(ss) = stencil.as_ref() {
-            ri = ri.stencil_attachment(ss);
-        }
-        unsafe { self.gpu.device.cmd_begin_rendering(cb, &ri) };
         self.stats.passes += 1;
-        for dr in &b.draws {
-            self.record_draw(cb, dr, false);
-        }
-        unsafe { self.gpu.device.cmd_end_rendering(cb) };
+        record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |cb, k, h| self.gmark(cb, k, h));
+        self.gfx_state = cache;
     }
 
-    /// One draw's commands inside its rendering instance: what changed of its state since the
-    /// command buffer's last draw (`GfxCache`), its records' offsets, its clear, the draw.
+    /// One draw's commands inside its rendering instance (`record_draw_with`).
     fn record_draw(&mut self, cb: vk::CommandBuffer, dr: &BatchDraw, probe: bool) {
-        let d = &self.gpu.device;
-        let s = &dr.state;
-        unsafe {
-            // (Only what changed since this command buffer's last draw, `GfxCache`.)
-            let c = &mut self.gfx_state;
-            if c.serial != self.cb_serial {
-                *c = super::GfxCache { serial: self.cb_serial, ..Default::default() };
+        let ctx = self.rec_ctx();
+        let mut cache = std::mem::take(&mut self.gfx_state);
+        let serial = self.cb_serial;
+        record_draw_with(&ctx, cb, dr, probe, &mut cache, serial, &mut |cb, k, h| self.gmark(cb, k, h));
+        self.gfx_state = cache;
+    }
+}
+
+impl Batch {
+    /// Whether it has records' copies or guard passes (a barrier before its rendering instance).
+    pub(crate) fn copies_or_guards(&self) -> bool {
+        !self.copies.is_empty() || !self.guards.is_empty()
+    }
+}
+
+/// What recording a batch needs of the executor besides the batch (`record_batch_with`): the
+/// device, the buffers its copies and calls read, the descriptor heap, the checkpoints. Made once
+/// (`Exec::rec_ctx`); the recording worker holds one too (`RecWorker`).
+pub(crate) struct RecCtx {
+    pub(crate) device: ash::Device,
+    pub(crate) mirror: vk::Buffer,
+    pub(crate) ring: vk::Buffer,
+    pub(crate) heap_set: vk::DescriptorSet,
+    pub(crate) ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+}
+
+/// Records batch `b` into `cb`: its records' copies, its guard passes (`guard`, the guard pass's
+/// pipeline and layout) and a barrier after them, then its rendering instance with its draws.
+/// `cache` the command buffer's graphics state (`serial` its number), `mark` the GPU profile's
+/// marks (none on the recording worker).
+pub(crate) fn record_batch_with(ctx: &RecCtx, guard: Option<(vk::Pipeline, vk::PipelineLayout)>, cb: vk::CommandBuffer, b: &Batch, cache: &mut super::GfxCache, serial: u64, mark: &mut dyn FnMut(vk::CommandBuffer, u8, u64)) {
+    let d = &ctx.device;
+    if !b.copies.is_empty() {
+        unsafe { d.cmd_copy_buffer(cb, ctx.mirror, ctx.ring, &b.copies) };
+        mark(cb, super::GK_COPY, 0);
+    }
+    if !b.guards.is_empty() {
+        if let Some(g) = guard {
+            super::guard::record_guards_with(d, cb, g, &b.guards);
+        }
+        mark(cb, super::GK_GUARD, 0);
+    }
+    if !b.copies.is_empty() || !b.guards.is_empty() {
+        super::full_barrier_on(d, cb);
+        mark(cb, super::GK_BARRIER, 0);
+    }
+    let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+    let colors: Vec<vk::RenderingAttachmentInfo> = b.colors[..b.key.n].iter().map(|c| c.map_or(vk::RenderingAttachmentInfo::default(), att)).collect();
+    let depth = b.depth.map(|(v, _)| att(v));
+    let stencil = b.depth.filter(|(_, st)| *st).map(|(v, _)| att(v));
+    let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: b.extent.0, height: b.extent.1 } }).layer_count(1).color_attachments(&colors);
+    if let Some(dd) = depth.as_ref() {
+        ri = ri.depth_attachment(dd);
+    }
+    if let Some(ss) = stencil.as_ref() {
+        ri = ri.stencil_attachment(ss);
+    }
+    unsafe { d.cmd_begin_rendering(cb, &ri) };
+    for dr in &b.draws {
+        record_draw_with(ctx, cb, dr, false, cache, serial, mark);
+    }
+    unsafe { d.cmd_end_rendering(cb) };
+}
+
+/// One draw's commands inside its rendering instance: what changed of its state since the command
+/// buffer's last draw (`GfxCache`), its records' offsets, its clear, the draw.
+pub(crate) fn record_draw_with(ctx: &RecCtx, cb: vk::CommandBuffer, dr: &BatchDraw, probe: bool, cache: &mut super::GfxCache, serial: u64, mark: &mut dyn FnMut(vk::CommandBuffer, u8, u64)) {
+    let d = &ctx.device;
+    let s = &dr.state;
+    unsafe {
+        // (Only what changed since this command buffer's last draw, `GfxCache`.)
+        let c = &mut *cache;
+        if c.serial != serial {
+            *c = super::GfxCache { serial, ..Default::default() };
+        }
+        if c.pipeline != dr.pipeline {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, dr.pipeline);
+            c.pipeline = dr.pipeline;
+        }
+        let sets = (dr.layout, dr.set, ctx.heap_set);
+        if c.sets != Some(sets) {
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, dr.layout, 0, &[dr.set, ctx.heap_set], &[]);
+            c.sets = Some(sets);
+        }
+        d.cmd_push_constants(cb, dr.layout, vk::ShaderStageFlags::ALL, 0, &dr.push);
+        let vp = s.viewport;
+        let vpk = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
+        if c.viewport != Some(vpk) {
+            d.cmd_set_viewport(cb, 0, &[s.viewport]);
+            c.viewport = Some(vpk);
+        }
+        let sc = (s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height);
+        if c.scissor != Some(sc) {
+            d.cmd_set_scissor(cb, 0, &[s.scissor]);
+            c.scissor = Some(sc);
+        }
+        // (As main does it: the attachment cleared over the scissor.)
+        if let Some((aspect, depth, stencil)) = dr.ds_clear {
+            let ca = vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } } };
+            d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: s.scissor, base_array_layer: 0, layer_count: 1 }]);
+        }
+        if probe {
+            let ca = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0x5A } } };
+            d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } }, base_array_layer: 0, layer_count: 1 }]);
+        }
+        let c = &mut *cache;
+        if !c.fixed {
+            d.cmd_set_line_width(cb, 1.0);
+            d.cmd_set_rasterizer_discard_enable(cb, false);
+            d.cmd_set_depth_bounds_test_enable(cb, false);
+            c.fixed = true;
+        }
+        let raster = (s.cull, s.front, s.topology, s.restart);
+        if c.raster != Some(raster) {
+            d.cmd_set_cull_mode(cb, s.cull);
+            d.cmd_set_front_face(cb, s.front);
+            d.cmd_set_primitive_topology(cb, s.topology);
+            d.cmd_set_primitive_restart_enable(cb, s.restart);
+            c.raster = Some(raster);
+        }
+        let depth = (s.z_test, s.z_write, s.z_op);
+        if c.depth != Some(depth) {
+            d.cmd_set_depth_test_enable(cb, s.z_test);
+            d.cmd_set_depth_write_enable(cb, s.z_write);
+            d.cmd_set_depth_compare_op(cb, s.z_op);
+            c.depth = Some(depth);
+        }
+        let st = (s.s_test, s.stencil);
+        if c.stencil != Some(st) {
+            d.cmd_set_stencil_test_enable(cb, s.s_test);
+            for (k, face) in [(0usize, vk::StencilFaceFlags::FRONT), (1, vk::StencilFaceFlags::BACK)] {
+                let o = s.stencil[k];
+                d.cmd_set_stencil_op(cb, face, o.0, o.1, o.2, o.3);
+                d.cmd_set_stencil_reference(cb, face, o.4);
+                d.cmd_set_stencil_compare_mask(cb, face, o.5);
+                d.cmd_set_stencil_write_mask(cb, face, o.6);
             }
-            if c.pipeline != dr.pipeline {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, dr.pipeline);
-                c.pipeline = dr.pipeline;
+            c.stencil = Some(st);
+        }
+        let bias = s.bias.map(|(k, cl, sl)| [k.to_bits(), cl.to_bits(), sl.to_bits()]);
+        if c.bias != Some(bias) {
+            d.cmd_set_depth_bias_enable(cb, s.bias.is_some());
+            if let Some((k, cl, sl)) = s.bias {
+                d.cmd_set_depth_bias(cb, k, cl, sl);
+            } else {
+                d.cmd_set_depth_bias(cb, 0.0, 0.0, 0.0);
             }
-            let sets = (dr.layout, dr.set, self.gpu.heap_set);
-            if c.sets != Some(sets) {
-                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, dr.layout, 0, &[dr.set, self.gpu.heap_set], &[]);
-                c.sets = Some(sets);
+            c.bias = Some(bias);
+        }
+        let blend = s.blend_constants.map(f32::to_bits);
+        if c.blend != Some(blend) {
+            d.cmd_set_blend_constants(cb, &s.blend_constants);
+            c.blend = Some(blend);
+        }
+        let m = ctx.mirror;
+        match dr.call {
+            _ if dr.clear_only => {}
+            Call::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
+            Call::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
+                d.cmd_bind_index_buffer(cb, m, index, ty);
+                d.cmd_draw_indexed(cb, count, instances.max(1), 0, base_vertex, first_instance);
             }
-            d.cmd_push_constants(cb, dr.layout, vk::ShaderStageFlags::ALL, 0, &dr.push);
-            let vp = s.viewport;
-            let vpk = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
-            if c.viewport != Some(vpk) {
-                d.cmd_set_viewport(cb, 0, &[s.viewport]);
-                c.viewport = Some(vpk);
-            }
-            let sc = (s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height);
-            if c.scissor != Some(sc) {
-                d.cmd_set_scissor(cb, 0, &[s.scissor]);
-                c.scissor = Some(sc);
-            }
-            // (As main does it: the attachment cleared over the scissor.)
-            if let Some((aspect, depth, stencil)) = dr.ds_clear {
-                let ca = vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } } };
-                d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: s.scissor, base_array_layer: 0, layer_count: 1 }]);
-            }
-            if probe {
-                let ca = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0x5A } } };
-                d.cmd_clear_attachments(cb, &[ca], &[vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } }, base_array_layer: 0, layer_count: 1 }]);
-            }
-            let c = &mut self.gfx_state;
-            if !c.fixed {
-                d.cmd_set_line_width(cb, 1.0);
-                d.cmd_set_rasterizer_discard_enable(cb, false);
-                d.cmd_set_depth_bounds_test_enable(cb, false);
-                c.fixed = true;
-            }
-            let raster = (s.cull, s.front, s.topology, s.restart);
-            if c.raster != Some(raster) {
-                d.cmd_set_cull_mode(cb, s.cull);
-                d.cmd_set_front_face(cb, s.front);
-                d.cmd_set_primitive_topology(cb, s.topology);
-                d.cmd_set_primitive_restart_enable(cb, s.restart);
-                c.raster = Some(raster);
-            }
-            let depth = (s.z_test, s.z_write, s.z_op);
-            if c.depth != Some(depth) {
-                d.cmd_set_depth_test_enable(cb, s.z_test);
-                d.cmd_set_depth_write_enable(cb, s.z_write);
-                d.cmd_set_depth_compare_op(cb, s.z_op);
-                c.depth = Some(depth);
-            }
-            let st = (s.s_test, s.stencil);
-            if c.stencil != Some(st) {
-                d.cmd_set_stencil_test_enable(cb, s.s_test);
-                for (k, face) in [(0usize, vk::StencilFaceFlags::FRONT), (1, vk::StencilFaceFlags::BACK)] {
-                    let o = s.stencil[k];
-                    d.cmd_set_stencil_op(cb, face, o.0, o.1, o.2, o.3);
-                    d.cmd_set_stencil_reference(cb, face, o.4);
-                    d.cmd_set_stencil_compare_mask(cb, face, o.5);
-                    d.cmd_set_stencil_write_mask(cb, face, o.6);
-                }
-                c.stencil = Some(st);
-            }
-            let bias = s.bias.map(|(k, cl, sl)| [k.to_bits(), cl.to_bits(), sl.to_bits()]);
-            if c.bias != Some(bias) {
-                d.cmd_set_depth_bias_enable(cb, s.bias.is_some());
-                if let Some((k, cl, sl)) = s.bias {
-                    d.cmd_set_depth_bias(cb, k, cl, sl);
+            Call::Indirect { buf, off, max, stride, count, index } => {
+                if let Some((i, ty)) = index {
+                    d.cmd_bind_index_buffer(cb, m, i, ty);
+                    match count {
+                        Some(c) => d.cmd_draw_indexed_indirect_count(cb, buf, off, m, c, max, stride),
+                        None => d.cmd_draw_indexed_indirect(cb, buf, off, max, stride),
+                    }
                 } else {
-                    d.cmd_set_depth_bias(cb, 0.0, 0.0, 0.0);
-                }
-                c.bias = Some(bias);
-            }
-            let blend = s.blend_constants.map(f32::to_bits);
-            if c.blend != Some(blend) {
-                d.cmd_set_blend_constants(cb, &s.blend_constants);
-                c.blend = Some(blend);
-            }
-            let m = self.mirror.buffer;
-            match dr.call {
-                _ if dr.clear_only => {}
-                Call::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
-                Call::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
-                    d.cmd_bind_index_buffer(cb, m, index, ty);
-                    d.cmd_draw_indexed(cb, count, instances.max(1), 0, base_vertex, first_instance);
-                }
-                Call::Indirect { buf, off, max, stride, count, index } => {
-                    if let Some((i, ty)) = index {
-                        d.cmd_bind_index_buffer(cb, m, i, ty);
-                        match count {
-                            Some(c) => d.cmd_draw_indexed_indirect_count(cb, buf, off, m, c, max, stride),
-                            None => d.cmd_draw_indexed_indirect(cb, buf, off, max, stride),
-                        }
-                    } else {
-                        match count {
-                            Some(c) => d.cmd_draw_indirect_count(cb, buf, off, m, c, max, stride),
-                            None => d.cmd_draw_indirect(cb, buf, off, max, stride),
-                        }
+                    match count {
+                        Some(c) => d.cmd_draw_indirect_count(cb, buf, off, m, c, max, stride),
+                        None => d.cmd_draw_indirect(cb, buf, off, max, stride),
                     }
                 }
             }
-            if let (Some(mk), Some(ck)) = (dr.marker, self.gpu.ckpt.as_ref()) {
-                ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void);
-            }
         }
-        if dr.hash != 0 {
-            self.gmark(cb, super::GK_DRAW, dr.hash);
+        if let (Some(mk), Some(ck)) = (dr.marker, ctx.ckpt.as_ref()) {
+            ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void);
         }
+    }
+    if dr.hash != 0 {
+        mark(cb, super::GK_DRAW, dr.hash);
     }
 }

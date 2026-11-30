@@ -1865,7 +1865,12 @@ pub fn prewalk_verify(ranges: &[(u64, u64)], queue: u32) {
     }
 }
 
-static WALK_TX: OnceLock<std::sync::mpsc::SyncSender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+static WALK_TX: OnceLock<std::sync::mpsc::SyncSender<(u32, Vec<(u64, u32)>, u64)>> = OnceLock::new();
+
+/// The takes' look clock when the title handed over the submission being walked (`exec::look_clock`):
+/// its records' words were all read after it (the pre-walk's as the walk's), so a page the takes
+/// copied no later than it holds no CPU write those words miss (`Run::loads_changed`).
+pub(crate) static CUR_H: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The walk's thread's id (the guest profiler's `DS_PROFILE_EXEC=1`).
 pub static WALK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Submissions handed to the walk's thread, and those it has walked.
@@ -1932,14 +1937,15 @@ pub(crate) static WALK_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     if walk_thread() {
         let tx = WALK_TX.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<(u64, u32)>)>(WALK_QUEUE);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<(u64, u32)>, u64)>(WALK_QUEUE);
             std::thread::Builder::new()
                 .name("native-walk".into())
                 .spawn(move || {
                     WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
                     crate::thread::pin_native();
-                    while let Ok((q, b)) = rx.recv() {
+                    while let Ok((q, b, h)) = rx.recv() {
                         CUR_SEQ.store(WALKED.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
+                        CUR_H.store(h, std::sync::atomic::Ordering::Release);
                         submit_now(q, &b);
                         WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);
                         progress_notify();
@@ -1951,6 +1957,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         });
         // (The pre-walk gets each submission first, in the same order as the walk.)
         let order = SUBMIT_ORDER.lock();
+        let h = super::exec::look_clock();
         let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         if prewalk_mode() != 0 {
             let ptx = PRE_TX.get_or_init(|| {
@@ -1971,7 +1978,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             let _ = ptx.send((queue, buffers.to_vec()));
         }
         let t = Instant::now();
-        let _ = tx.send((queue, buffers.to_vec()));
+        let _ = tx.send((queue, buffers.to_vec(), h));
         drop(order);
         let blocked = t.elapsed();
         SEND_BLOCKED_NS.fetch_add(blocked.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1982,6 +1989,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         }
         return;
     }
+    CUR_H.store(super::exec::look_clock(), std::sync::atomic::Ordering::Release);
     submit_now(queue, buffers);
 }
 
@@ -2017,7 +2025,9 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
         State::default()
     });
     if super::exec::on() {
-        st.exec.get_or_insert_with(super::exec::Front::new).begin(queue);
+        let f = st.exec.get_or_insert_with(super::exec::Front::new);
+        f.begin(queue);
+        f.set_load_h(CUR_H.load(std::sync::atomic::Ordering::Acquire));
     }
     for l in st.last_rec.iter_mut().flatten() {
         l.valid = false;

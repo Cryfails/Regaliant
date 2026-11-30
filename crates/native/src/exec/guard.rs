@@ -277,16 +277,13 @@ impl Exec {
     /// Records guard passes (`guard_alloc`'s jobs), without the barrier after them (the caller's).
     pub(crate) fn record_guards(&mut self, cb: vk::CommandBuffer, jobs: &[GuardJob]) {
         self.cbind = None;
-        let Some(g) = self.guard.as_ref() else { return };
-        let d = &self.gpu.device;
-        unsafe {
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, g.pipeline);
-            for j in jobs {
-                let pcb: Vec<u8> = j.pc.iter().flat_map(|w| w.to_le_bytes()).collect();
-                d.cmd_push_constants(cb, g.layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
-                d.cmd_dispatch(cb, j.groups, 1, 1);
-            }
-        }
+        let Some(g) = self.guard_pipe() else { return };
+        record_guards_with(&self.gpu.device, cb, g, jobs);
+    }
+
+    /// The guard pass's pipeline and layout, once made.
+    pub(crate) fn guard_pipe(&self) -> Option<(vk::Pipeline, vk::PipelineLayout)> {
+        self.guard.as_ref().map(|g| (g.pipeline, g.layout))
     }
 
     /// Indirect dispatches and draw records the guard has zeroed so far (its
@@ -307,6 +304,19 @@ impl Exec {
             }
             self.gpu.free_buffer(g.scratch);
             self.gpu.free_buffer(g.counts);
+        }
+    }
+}
+
+/// Records guard passes into `cb` with the guard's pipeline and layout `g` (`Exec::record_guards`,
+/// and the recording worker's batches).
+pub(crate) fn record_guards_with(d: &ash::Device, cb: vk::CommandBuffer, g: (vk::Pipeline, vk::PipelineLayout), jobs: &[GuardJob]) {
+    unsafe {
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, g.0);
+        for j in jobs {
+            let pcb: Vec<u8> = j.pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+            d.cmd_push_constants(cb, g.1, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+            d.cmd_dispatch(cb, j.groups, 1, 1);
         }
     }
 }

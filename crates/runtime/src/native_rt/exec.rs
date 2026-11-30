@@ -1499,7 +1499,9 @@ static EVENTS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
     let v = match name {
         "stretch" => &::native::exec::AB_STRETCH,
-        _ => return Err(format!("no switch {name} (stretch)")),
+        "loadfilter" => &AB_LOAD_FILTER,
+        "recworker" => &::native::exec::AB_REC_WORKER,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, recworker)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -1995,6 +1997,26 @@ fn merged_takes() -> bool {
 /// every submission's end and every wait made every window be looked at again: ~10,000 looks a
 /// heavy flip, 11% of the executor's thread in the system call (run -224612).
 static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// The takes' look clock now (`shadow::CUR_H`).
+pub(super) fn look_clock() -> u64 {
+    LOOK_CLOCK.load(Ordering::SeqCst)
+}
+
+/// Pages a chunk of the takes' copy clocks holds (`Run::copied_at`): 16 MiB of the window.
+const COPY_CHUNK: usize = 4096;
+
+/// `native set loadfilter 0|1` (A/B): records' load words read again from guest memory only on pages
+/// the takes copied after the title handed the submission over (`Run::loads_changed`); 0: every
+/// load read again. Off by default (`DS_NATIVE_EXEC_LOAD_FILTER=1` on): standing at Sec01's start it
+/// gained 5.4% but drew the courtyard's walls, a tree and a cart missing or misplaced (run -225148):
+/// words also change where the GPU's write-backs land, which the write watch does not see. To be
+/// made exact with the write-backs' landings stamped on the same clock (NATIVE-TRIED.md).
+pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn load_filter() -> bool {
+    ::native::exec::ab(&AB_LOAD_FILTER, || std::env::var("DS_NATIVE_EXEC_LOAD_FILTER").ok().as_deref() == Some("1"))
+}
 
 /// The takes' stamp (`LOOK_CLOCK`): the clock when the walk began the submission, or passed its
 /// last wait, not when it closed the stretch. The title's writes for a submission's commands are
@@ -3334,6 +3356,8 @@ struct Disp {
     /// Alone mode: its small written ranges, written back to guest memory at the next label or
     /// submission end (`Run::guest`).
     wb: Vec<(u64, u64)>,
+    /// The look clock at its submission's hand-over (`Run::loads_changed`).
+    h: u64,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -3350,6 +3374,8 @@ struct DrawOp {
     snap: Option<usize>,
     vs_loads: Vec<(u32, u64, u32)>,
     ps_loads: Vec<(u32, u64, u32)>,
+    /// The look clock at its submission's hand-over (`Run::loads_changed`).
+    h: u64,
     /// The stages' T#s' addresses as the walk read them (`Run::mirror_split`).
     vs_images: Vec<(u32, u64, u8)>,
     ps_images: Vec<(u32, u64, u8)>,
@@ -3955,6 +3981,8 @@ pub struct Front {
     stretch_start: usize,
     /// The takes' stamp of this submission (`take_stamp_sub`).
     take_stamp: u64,
+    /// The look clock at the title's hand-over of this submission (`shadow::CUR_H`).
+    load_h: u64,
     sub_snap: Option<usize>,
     /// The own ranges handed to this submission's snapshots (`own_to_snaps`), by the count of the
     /// executor's writes the walk had met (`own_now_ver`) and the wait snapshot in force.
@@ -3984,7 +4012,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -4623,6 +4651,11 @@ impl Front {
             self.ops.insert(at, Op::Take(t, stamp));
         }
         self.stretch_start = self.ops.len();
+    }
+
+    /// The look clock at the title's hand-over of the submission being walked (`shadow::CUR_H`).
+    pub fn set_load_h(&mut self, h: u64) {
+        self.load_h = h;
     }
 
     /// The submission ends: its ops go to the executor.
@@ -5378,7 +5411,7 @@ impl Front {
         let t_o = Tick::now();
         let own_loads = self.own_loads(&srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() } })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         // (The fill kernel, `FILL_KERNEL`: the element it stores at each index, its user data
@@ -6023,7 +6056,7 @@ impl Front {
             Some((p, w, rec, src)) => (Some((p, w, rec)), Some(src)),
             None => (None, None),
         };
-        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, vs_images, ps_images, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join };
+        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, h: self.load_h, vs_images, ps_images, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -7019,6 +7052,9 @@ struct XStats {
     /// distinct ones summed.
     gath_sum: u64,
     gath_union: u64,
+    /// Records' loads read again from guest memory, and those passed over (`loads_changed`).
+    loads_kept: u64,
+    loads_skipped: u64,
     /// `DS_NATIVE_TAKE_OWNERS=1`: each page's last copy as a blind take would make it (the look
     /// clock then): the pages a take copying what its commands read, with no look, would copy.
     blind_clock: HashMap<u64, u64>,
@@ -7135,9 +7171,13 @@ struct Run {
     /// command buffer that wrote it: its effect (`Op::Guest`) writes guest memory once the guest
     /// thread is past that value (`GUEST_V_DONE`), and from then guest memory decides a wait on it
     /// (`passes`).
-    label_due: HashMap<u64, u64>,
+    label_due: crate::gpu::fx::Map<u64, u64>,
     /// The pages this flip's gathers wrote back (`gath_union`).
     gath_flip: Pages,
+    /// Each page of the window the takes copied: the look clock of its last copy (`loads_changed`),
+    /// in chunks of `COPY_CHUNK` pages made as copies reach them (a map lookup a load cost more than
+    /// the reads it saved, run -224248).
+    copied_at: Vec<Option<Box<[u64]>>>,
     /// The A/B phase under way: the switch changes seen, and the flip, the GPU's busy time and the
     /// executor's at its start.
     ab_phase: (u64, u64, u64, Duration),
@@ -7895,6 +7935,7 @@ impl Run {
                 } else if exec_takes() && !d.loads.is_empty() {
                     let loads = std::mem::take(&mut d.loads);
                     let (gpu, cpu) = self.mirror_split(&d.images, loads);
+                    let cpu = self.loads_changed(cpu, d.h);
                     self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu);
                     if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
                         self.stats.loads_watch_flip = self.flips;
@@ -7915,11 +7956,13 @@ impl Run {
                 } else if exec_takes() {
                     let vl = std::mem::take(&mut d.vs_loads);
                     let (gpu, cpu) = self.mirror_split(&d.vs_images, vl);
+                    let cpu = self.loads_changed(cpu, d.h);
                     self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu);
                     d.vs_own_loads.extend(gpu);
                     if let Some(ps) = d.ps.as_mut() {
                         let pl = std::mem::take(&mut d.ps_loads);
                         let (gpu, cpu) = self.mirror_split(&d.ps_images, pl);
+                        let cpu = self.loads_changed(cpu, d.h);
                         self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu);
                         d.ps_own_loads.extend(gpu);
                     }
@@ -8616,10 +8659,16 @@ impl Run {
                 self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 5])[2] += 1;
             }
         }
+        let c = LOOK_CLOCK.load(Ordering::SeqCst);
         for &p in &pages {
             let i = (p - base) as usize;
             self.known[i / 64] |= 1 << (i % 64);
             self.wdirty[i / 64] &= !(1 << (i % 64));
+            let (ci, k) = (i / COPY_CHUNK, i % COPY_CHUNK);
+            if self.copied_at.len() <= ci {
+                self.copied_at.resize_with(ci + 1, || None);
+            }
+            self.copied_at[ci].get_or_insert_with(|| vec![0u64; COPY_CHUNK].into_boxed_slice())[k] = c;
         }
         let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
         let mut cpu: Vec<u64> = Vec::new();
@@ -8759,6 +8808,46 @@ impl Run {
     /// `exec_takes`: a record's load words split into those copied from the mirror on the GPU (in
     /// the map window, in pages GPU work wrote since the last drain, not a T#'s) and those read
     /// from guest memory now (`mirror_loads`).
+    /// The loads whose words may differ from the record's (`load_filter`): those on a page the takes
+    /// copied after the look clock `h` of their submission's hand-over (a CPU write after the
+    /// records' words were read), and those outside the takes' window. A page copied no later than
+    /// `h` was read by the walk as it was then or later. Reading every load again from guest
+    /// memory was ~8% of the executor's thread standing at Sec01's start (run -223424).
+    fn loads_changed(&mut self, loads: Vec<(u32, u64, u32)>, h: u64) -> Vec<(u32, u64, u32)> {
+        if !load_filter() || loads.is_empty() {
+            return loads;
+        }
+        let n0 = loads.len() as u64;
+        let mut kept = loads;
+        let copied = &self.copied_at;
+        let base = MARKS_BASE >> 12;
+        let clock = |p: u64| -> u64 {
+            let i = (p - base) as usize;
+            copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK])
+        };
+        // (The last page's answer kept: a record's loads lie in one to three pages.)
+        let mut memo = (u64::MAX, false);
+        kept.retain(|&(_, a, n)| {
+            let a = a & !3;
+            if n == 0 {
+                return false;
+            }
+            let len = 4 * n as u64;
+            if !in_window(a, len) {
+                return true;
+            }
+            (a >> 12..=(a + len - 1) >> 12).any(|p| {
+                if memo.0 != p {
+                    memo = (p, clock(p) > h);
+                }
+                memo.1
+            })
+        });
+        self.stats.loads_skipped += n0 - kept.len() as u64;
+        self.stats.loads_kept += kept.len() as u64;
+        kept
+    }
+
     fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
         // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
@@ -9158,6 +9247,11 @@ impl Run {
                 }
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();
+                if self.flips % 600 == 0 && self.stats.loads_kept + self.stats.loads_skipped > 0 {
+                    crate::info!("native exec: records' loads read again from guest memory over the last 600 flips: {:.0} a flip, {:.0} passed over (their pages not copied since their submission's hand-over); chunks of copy clocks {}", self.stats.loads_kept as f64 / 600.0, self.stats.loads_skipped as f64 / 600.0, self.copied_at.iter().filter(|c| c.is_some()).count());
+                    self.stats.loads_kept = 0;
+                    self.stats.loads_skipped = 0;
+                }
                 if self.flips % 600 == 0 && self.stats.gath_sum > 0 {
                     crate::info!("native exec: the gathers' pages a flip over the last 600 flips: {:.0} in all, {:.0} distinct", self.stats.gath_sum as f64 / 600.0, self.stats.gath_union as f64 / 600.0);
                     self.stats.gath_sum = 0;
@@ -11279,7 +11373,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: HashMap::new(), gath_flip: Pages::default(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

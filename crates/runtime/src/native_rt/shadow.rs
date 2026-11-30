@@ -97,6 +97,9 @@ struct IdRegistry {
     images: crate::gpu::fx::Map<([u32; 8], View), u32>,
     samplers: crate::gpu::fx::Map<([u32; 4], bool), u32>,
     frame_images: crate::gpu::fx::Set<[u32; 8]>,
+    /// Whether `frame_images` is kept this flip: only the two flips before its report (`every`),
+    /// an insert for each image a record names was ~4% of the walk's thread, run -062400.
+    census: bool,
     /// The last T# of each image base, and for new T#s of a known base the
     /// words that differ from it: (word, changed bits) -> count.
     by_base: crate::gpu::fx::Map<u64, [u32; 8]>,
@@ -124,7 +127,9 @@ impl Registry for IdRegistry {
         }
         // (Keyed by identity: the streaming feedback's bits rotate every frame.)
         let t = &::native::record::image_identity(raw);
-        self.frame_images.insert(*t);
+        if self.census {
+            self.frame_images.insert(*t);
+        }
         let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
         self.cmd_owners.push(crate::engine::owner(base));
         if !self.images.contains_key(&(*t, view)) {
@@ -229,6 +234,10 @@ struct Frame {
 /// program with the same user data gets the same record, sources, outcome and image owners (the
 /// title writes nothing while one submission is walked).
 struct LastRec {
+    /// Whether it holds a record (its buffers are kept and refilled: a new one for every record
+    /// written, ~14,000 a heavy flip, with the stage's user words, was ~10% of the walk's thread in
+    /// the allocator and in copies, run -062400).
+    valid: bool,
     addr: u64,
     user: Vec<u32>,
     rec: Vec<u32>,
@@ -395,7 +404,12 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             }
             continue;
         };
-        let user: Vec<u32> = (0..nuser.min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+        let mut ubuf = [0u32; 32];
+        let nu = nuser.min(user_max).min(32);
+        for (k, u) in ubuf[..nu].iter_mut().enumerate() {
+            *u = regs.get(Space::Sh, user_reg + k as u32);
+        }
+        let user: &[u32] = &ubuf[..nu];
         let n = w.dwords();
         if st.buf.len() < n {
             st.buf.resize(n, 0);
@@ -408,7 +422,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         // pixel stage, ~6,000 a heavy flip, is the same each time.)
         let mut srcs = ::native::record::Sources::default();
         let k = (kind as usize).min(3);
-        let reuse = reuse_on() && st.last_rec[k].as_ref().is_some_and(|l| l.addr == addr && l.user == user && l.rec.len() == n);
+        let reuse = reuse_on() && st.last_rec[k].as_ref().is_some_and(|l| l.valid && l.addr == addr && l.user == user && l.rec.len() == n);
         let r = if reuse && reuse_mode() == 1 {
             let l = st.last_rec[k].as_ref().unwrap();
             buf[..n].copy_from_slice(&l.rec);
@@ -417,7 +431,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             REUSED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(l.outcome)
         } else {
-            let r = w.write_ex(&user, addr, &mut Guest, &mut st.reg, &mut buf[..n], Some(&mut srcs));
+            let r = w.write_ex(user, addr, &mut Guest, &mut st.reg, &mut buf[..n], Some(&mut srcs));
             REUSED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if reuse {
                 // (`DS_NATIVE_WALK_REUSE=check`: what reuse would have given, against the record
@@ -455,10 +469,30 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                     REUSED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            st.last_rec[k] = match &r {
-                Ok(o) if reuse_on() => Some(LastRec { addr, user: user.clone(), rec: buf[..n].to_vec(), srcs: srcs.clone(), outcome: *o, owners: st.reg.cmd_owners.clone() }),
-                _ => None,
-            };
+            match (&r, st.last_rec[k].as_mut()) {
+                (Ok(o), Some(l)) if reuse_on() => {
+                    l.valid = true;
+                    l.addr = addr;
+                    l.user.clear();
+                    l.user.extend_from_slice(user);
+                    l.rec.clear();
+                    l.rec.extend_from_slice(&buf[..n]);
+                    l.srcs.ranges.clear();
+                    l.srcs.ranges.extend_from_slice(&srcs.ranges);
+                    l.srcs.loads.clear();
+                    l.srcs.loads.extend_from_slice(&srcs.loads);
+                    l.srcs.images.clear();
+                    l.srcs.images.extend_from_slice(&srcs.images);
+                    l.outcome = *o;
+                    l.owners.clear();
+                    l.owners.extend_from_slice(&st.reg.cmd_owners);
+                }
+                (Ok(o), None) if reuse_on() => {
+                    st.last_rec[k] = Some(LastRec { valid: true, addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs: srcs.clone(), outcome: *o, owners: st.reg.cmd_owners.clone() });
+                }
+                (_, Some(l)) => l.valid = false,
+                _ => {}
+            }
             r
         };
         ns += t.elapsed().as_nanos() as u64;
@@ -807,6 +841,9 @@ fn flip(st: &mut State) {
     }
     st.last_images = std::mem::take(&mut st.reg.frame_images);
     st.frame = Frame::default();
+    // (The next flip's census: when it or the one after it is reported.)
+    let e = every();
+    st.reg.census = (st.flips + 1) % e == 0 || (st.flips + 2) % e == 0;
 }
 
 /// The hook's time on the title's thread (its lock's wait among it) and the submissions walked
@@ -1245,7 +1282,9 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
     if super::exec::on() {
         st.exec.get_or_insert_with(super::exec::Front::new).begin(queue);
     }
-    st.last_rec = [None, None, None, None];
+    for l in st.last_rec.iter_mut().flatten() {
+        l.valid = false;
+    }
     for &(addr, dwords) in buffers {
         walk(st, queue, addr, dwords, 0);
     }

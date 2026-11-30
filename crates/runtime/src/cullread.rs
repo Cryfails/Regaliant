@@ -122,7 +122,9 @@ pub extern "sysv64" fn read_wait(r10: u64) {
         return;
     }
     let t = std::time::Instant::now();
+    let gr = crate::gpu::flightrec::gpu_read_begin();
     let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+    crate::gpu::flightrec::guest_gpu_read(gr);
     READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
     READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     if !ok {
@@ -291,7 +293,10 @@ fn wait_masks(masks: &[(u64, u64)]) {
     let mut caught = false;
     if sub {
         let t = std::time::Instant::now();
-        match crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100)) {
+        let gr = crate::gpu::flightrec::gpu_read_begin();
+        let w = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        crate::gpu::flightrec::guest_gpu_read(gr);
+        match w {
             None => caught = true,
             Some(ok) => {
                 caught = ok;
@@ -309,7 +314,9 @@ fn wait_masks(masks: &[(u64, u64)]) {
     let latest = masks.iter().filter_map(|&(m, n)| crate::gpu::exec::pending_writes(m, n)).max();
     if let Some(seq) = latest.filter(|&s| s > crate::gpu::exec::done_now()) {
         let t = std::time::Instant::now();
+        let gr = crate::gpu::flightrec::gpu_read_begin();
         let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+        crate::gpu::flightrec::guest_gpu_read(gr);
         MASK_WAITS[0].fetch_add(1, Ordering::Relaxed);
         MASK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         if !ok {
@@ -377,13 +384,17 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
     }
     let bytes = (count as u64).div_ceil(32) * 4;
     if mode >= 2 {
+        let gr = crate::gpu::flightrec::gpu_read_begin();
         let _ = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        crate::gpu::flightrec::guest_gpu_read(gr);
     }
     if mode >= 1 {
         match crate::gpu::exec::pending_writes(mask, bytes) {
             Some(seq) if seq > crate::gpu::exec::done_now() => {
                 let t = std::time::Instant::now();
+                let gr = crate::gpu::flightrec::gpu_read_begin();
                 let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+                crate::gpu::flightrec::guest_gpu_read(gr);
                 DECAL_WAITS[1].fetch_add(1, Ordering::Relaxed);
                 DECAL_WAITS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 if !ok {

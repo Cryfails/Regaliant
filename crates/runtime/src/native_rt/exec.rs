@@ -1630,6 +1630,14 @@ impl Prebuild {
     }
 }
 
+/// Alone mode: main's reaper woken by the executor (`gpu::exec::alone_reap_tick`): its cache
+/// evicts and frees what no native image stands on. `DS_NATIVE_MAIN_REAPER=0`: never (as before
+/// 2026-11-30: main's cache only grew).
+fn main_reaper_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MAIN_REAPER").ok().as_deref() != Some("0"))
+}
+
 fn merged_takes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
@@ -8799,7 +8807,7 @@ impl Run {
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
                 // (Alone mode: main's reaper woken, ~4 times a second: its cache evicts and frees
                 // what no native image stands on, `gpu::exec::alone_reap_tick`.)
-                if alone() {
+                if alone() && main_reaper_on() {
                     static REAP_AT: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
                     let mut t = REAP_AT.lock();
                     if t.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {

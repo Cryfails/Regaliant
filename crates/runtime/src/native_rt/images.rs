@@ -32,7 +32,16 @@ pub struct Img {
     pub n: NImage,
     /// Filled from main's cache at least once.
     pub synced: bool,
+    /// The title's flip it was last bound at (`Reg::title_flip`; `retex_recent`).
+    pub last: u64,
 }
+
+/// Alone mode: textures re-asked of main's cache at the flips (`refresh_inner`) only while the
+/// executor bound them in the last this many flips. All of them were, every texture the
+/// executor had ever met: main stamped each as used every few flips and could never evict any (in
+/// the 1-1 walk its cache held 7.6 GB, none unused, the process ~28 GB of video memory against a
+/// 23 GB budget and stalled, run -114237). A texture bound again is asked again from then.
+const RETEX_RECENT: u64 = 120;
 
 #[derive(Default, Clone, Copy)]
 pub struct IStats {
@@ -508,8 +517,10 @@ impl Reg {
     /// atlas's draws gave five, each its own image, which their readers
     /// never saw).
     fn resolve(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        let tf = self.title_flip;
         if let Some(k) = self.alias.get(key).copied() {
-            if self.images.contains_key(&k) {
+            if let Some(img) = self.images.get_mut(&k) {
+                img.last = tf;
                 self.used.insert(k);
                 return Ok(k);
             }
@@ -519,6 +530,9 @@ impl Reg {
             None => self.new_image(ex, key)?,
         };
         self.alias.insert(*key, k);
+        if let Some(img) = self.images.get_mut(&k) {
+            img.last = tf;
+        }
         self.used.insert(k);
         Ok(k)
     }
@@ -761,7 +775,7 @@ impl Reg {
             self.att.retain(|(k, ..), _| k.base != base);
             self.alias.retain(|_, v| v.base != base);
         }
-        self.images.insert(grown, Img { n, synced: false });
+        self.images.insert(grown, Img { n, synced: false, last: self.title_flip });
         self.at_base.entry(base).or_default().push(grown);
         if let Some(at) = share_at {
             self.shared_insert(grown, at);
@@ -846,7 +860,7 @@ impl Reg {
             match self.share(ex, &k, &d, true) {
                 Ok((n, at)) => {
                     self.retire_one(ex, k);
-                    self.images.insert(k, Img { n, synced: true });
+                    self.images.insert(k, Img { n, synced: true, last: self.title_flip });
                     self.at_base.entry(k.base).or_default().push(k);
                     self.shared_insert(k, at);
                     self.unfilled.remove(&k);
@@ -1928,7 +1942,9 @@ impl Reg {
             let every = (*EVERY.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))).max(1);
             self.retex_turn = self.retex_turn.wrapping_add(1);
             let phase = self.retex_turn % every;
-            let list: Vec<[u32; 8]> = self.alone_ts.values().enumerate().filter(|(i, _)| i % every == phase).map(|(_, r)| *r).collect();
+            let tf = self.title_flip;
+            let images = &self.images;
+            let list: Vec<[u32; 8]> = self.alone_ts.iter().filter(|(k, _)| images.get(k).is_some_and(|i| tf.saturating_sub(i.last) <= RETEX_RECENT)).enumerate().filter(|(i, _)| i % every == phase).map(|(_, (_, r))| *r).collect();
             if retex_thread() {
                 let tx = RETEX_TX.get_or_init(|| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<[u32; 8]>, u64)>(1);

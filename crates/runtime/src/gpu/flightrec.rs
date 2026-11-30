@@ -381,7 +381,8 @@ pub fn sub_taken(index: u64) {
 
 // ---- Census of runs and serial stretches (`tune ingest`) -----------------------------------
 
-// Runs ring: one row per split run (kind 0) or serial stretch (kind 1) of the graphics command
+// Runs ring: one row per split run (kind 0 unheld, 2 held: inside a stretch past a label wait, 3 gated:
+// `tune pipe_runs`) or serial stretch (kind 1) of the graphics command
 // processor. Flip `R_FLIP` is the last flip packet it had reached when the row was made: the row
 // belongs to the interval of flip `R_FLIP + 1`.
 const R_SEQ: usize = 0;
@@ -400,8 +401,10 @@ const R_WK_PLAN: usize = 9;
 const R_WK_END: usize = 10;
 const R_CMDS: usize = 11;
 const R_CHUNKS: usize = 12;
-const R_W: usize = 13;
-const RUNS: usize = 1 << 14;
+/// The run's own helper recording (`par::Run::cen_wk`, ticks; kinds 0, 2, 3).
+const R_WK_RUN: usize = 13;
+const R_W: usize = 14;
+const RUNS: usize = 1 << 16;
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 /// The longest wait for a title submission since the last flip packet: its ticks, how many
 /// submissions after the flip's one it began, and when after the last flip packet.
@@ -418,7 +421,7 @@ fn sub_field(sub: u64, f: usize) -> u64 {
 }
 
 fn run_row(seq: u64, kind: u64, sub: u64, cmds: u32, chunks: u32, t_plan: u64, t_end: u64) {
-    let q = &rings().runs;
+    let q = runs_ring();
     let tq = sub_field(sub, S_T);
     let wk = WK_REC.load(R);
     q.at(seq, R_KIND).store(kind, R);
@@ -433,21 +436,24 @@ fn run_row(seq: u64, kind: u64, sub: u64, cmds: u32, chunks: u32, t_plan: u64, t
     q.at(seq, R_WK_END).store(wk, R);
     q.at(seq, R_CMDS).store(cmds as u64, R);
     q.at(seq, R_CHUNKS).store(chunks as u64, R);
+    q.at(seq, R_WK_RUN).store(0, R);
     q.at(seq, R_SEQ).store(seq, Ordering::Release);
 }
 
-/// The graphics command processor planned a split run of `cmds` commands in `chunks` chunks in
-/// title submission `sub`. Returns its number for `run_done`.
-pub fn run_planned(sub: u64, cmds: u32, chunks: u32) -> u64 {
+/// The graphics command processor planned a split run (`kind` 0, 2 or 3) of `cmds` commands in
+/// `chunks` chunks in title submission `sub`. Returns its number for `run_done`.
+pub fn run_planned(kind: u64, sub: u64, cmds: u32, chunks: u32) -> u64 {
     let seq = RUN_SEQ.fetch_add(1, R) + 1;
-    run_row(seq, 0, sub, cmds, chunks, now(), 0);
+    run_row(seq, kind, sub, cmds, chunks, now(), 0);
     seq
 }
 
-/// Run `seq` ended (collected, cancelled or settled).
-pub fn run_done(seq: u64) {
-    let q = &rings().runs;
+/// Run `seq`'s `ParRun` went (collected, cancelled, held collect, or its past stretch settled);
+/// `wk` its helpers' recording.
+pub fn run_done(seq: u64, wk: u64) {
+    let q = runs_ring();
     if q.at(seq, R_SEQ).load(Ordering::Acquire) == seq {
+        q.at(seq, R_WK_RUN).store(wk, R);
         q.at(seq, R_WK_END).store(WK_REC.load(R), R);
         q.at(seq, R_TEND).store(now(), R);
     }
@@ -502,9 +508,9 @@ static WK_STEALS: AtomicU64 = AtomicU64::new(0);
 static WK_MOVED: AtomicU64 = AtomicU64::new(0);
 
 /// A graphics worker recorded a chunk from `t0` to now (0: not recorded), `d` its detail.
-pub fn chunk_detail(t0: u64, d: ChunkDetail) {
+pub fn chunk_detail(t0: u64, d: ChunkDetail) -> u64 {
     if t0 == 0 {
-        return;
+        return 0;
     }
     let dt = now().saturating_sub(t0);
     WK_REC.fetch_add(dt, R);
@@ -515,6 +521,7 @@ pub fn chunk_detail(t0: u64, d: ChunkDetail) {
             *g = Some((dt, d));
         }
     }
+    dt
 }
 
 /// A split chunk was posted (`tune chunk_steal`): `moved` TSC cycles of it were recorded by idle
@@ -653,9 +660,10 @@ const F_PH: usize = F_L + 7;
 const F_PC: usize = F_PH + NPH;
 /// The longest wait for a title submission since the last flip packet (`starved_for`: ticks,
 /// submissions after the flip's, ticks after the flip packet), and the most batches of one
-/// submission to Vulkan (`tune ingest`).
+/// submission to Vulkan, then the queue time of the frame's first title submission (the one after
+/// the previous flip's; 0: not known) (`tune ingest`).
 const F_CEN: usize = F_PC + NPC_COUNTS;
-const F_W: usize = F_CEN + 4;
+const F_W: usize = F_CEN + 5;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -707,6 +715,13 @@ pub fn cp_flip(n: u64, sub: u64) {
     for k in 0..NG {
         f.at(n, F_GW + k).store(g(S_GW + k), R);
     }
+    let first_q = if super::tune::ingest() != 0 && n > 1 && f.at(n - 1, F_CP_NUM).load(Ordering::Acquire) == n - 1 {
+        let prev = f.at(n - 1, F_CP_SUB).load(R);
+        if prev != 0 && sub > prev { sub_field(prev + 1, S_T) } else { 0 }
+    } else {
+        0
+    };
+    f.at(n, F_CEN + 4).store(first_q, R);
     CUR_FLIP.store(n, R);
     f.at(n, F_CP_NUM).store(n, Ordering::Release);
 }
@@ -776,12 +791,17 @@ struct Rings {
     batches: Ring,
     spans: Ring,
     subs: Ring,
-    runs: Ring,
 }
 
 fn rings() -> &'static Rings {
     static RINGS: OnceLock<Rings> = OnceLock::new();
-    RINGS.get_or_init(|| Rings { flips: Ring::new(FLIPS, F_W), batches: Ring::new(BATCHES, B_W), spans: Ring::new(SPANS, 4), subs: Ring::new(SUBS, S_W), runs: Ring::new(RUNS, R_W) })
+    RINGS.get_or_init(|| Rings { flips: Ring::new(FLIPS, F_W), batches: Ring::new(BATCHES, B_W), spans: Ring::new(SPANS, 4), subs: Ring::new(SUBS, S_W) })
+}
+
+/// The runs ring (`tune ingest`), made at its first use (1 << 16 rows of 14 fields: 7 MiB).
+fn runs_ring() -> &'static Ring {
+    static RUNS_RING: OnceLock<Ring> = OnceLock::new();
+    RUNS_RING.get_or_init(|| Ring::new(RUNS, R_W))
 }
 
 /// A new window from the next flip (`profile reset`, `flightrec reset`).
@@ -1260,7 +1280,7 @@ pub fn report(at_flip: u64) -> String {
     let median = iv[iv.len() / 2];
     let slow_cut = median + ticks(std::time::Duration::from_micros(1500));
     let csv = write_csv(&flips, at_flip, slow_cut);
-    let rows = if cen { run_rows(r, &flips) } else { Vec::new() };
+    let (rows, first_full, open) = if cen { run_rows(r, &flips) } else { (Vec::new(), 0, 0) };
     let runs_csv = if cen { Some(write_runs_csv(&rows, at_flip)) } else { None };
     let (slow, normal): (Vec<&Flip>, Vec<&Flip>) = flips.iter().partition(|x| x.interval > slow_cut);
     let mut s = format!(
@@ -1331,7 +1351,7 @@ pub fn report(at_flip: u64) -> String {
     }
     s.push_str(&phases_part(&slow, &normal));
     if let Some(c) = runs_csv {
-        s.push_str(&census_part(&flips, &rows, c));
+        s.push_str(&census_part(&flips, &rows, first_full, open, c));
     }
     s.push_str(&longest_line(&slow));
     let mut worst: Vec<&Flip> = flips.iter().collect();
@@ -1358,12 +1378,10 @@ pub fn report(at_flip: u64) -> String {
     s
 }
 
-/// Flip `n`'s submission's queue time less that of its frame's first submission (ticks; 0: not
-/// known).
+/// Flip `n`'s submission's queue time less that of its frame's first submission, both taken at
+/// the flip packet (ticks; 0: not known).
 fn title_prod(r: &Rings, n: u64) -> i64 {
-    let (sub, prev) = (load(r, n, F_CP_SUB), load(r, n - 1, F_CP_SUB));
-    let q = |i: u64| if r.subs.at(i, S_IDX).load(Ordering::Acquire) == i { r.subs.at(i, S_T).load(R) } else { 0 };
-    if prev == 0 || sub <= prev { 0 } else { d(q(sub), q(prev + 1)) }
+    d(load(r, n, F_G_T), load(r, n, F_CEN + 4))
 }
 
 /// One run or serial stretch of the census with its derived numbers (ms).
@@ -1379,6 +1397,8 @@ struct RunRow {
     lead_q_ms: f64,
     span_ms: f64,
     wk_ms: f64,
+    /// The recorder's total between plan and end (all helpers; for comparison).
+    wk_win_ms: f64,
     idle_ms: f64,
     cmds: u64,
     chunks: u64,
@@ -1386,26 +1406,38 @@ struct RunRow {
 }
 
 /// The census rows of the runs and stretches in the window's flips' intervals.
-fn run_rows(r: &Rings, flips: &[Flip]) -> Vec<RunRow> {
+fn run_rows(r: &Rings, flips: &[Flip]) -> (Vec<RunRow>, u64, u32) {
     let n = RUN_SEQ.load(R);
-    let q = &r.runs;
+    let q = runs_ring();
     let workers = super::par::workers() as f64;
     let mut v = Vec::new();
-    for s in n.saturating_sub(RUNS as u64 - 64).max(1)..=n {
+    let lo = n.saturating_sub(RUNS as u64 - 64).max(1);
+    let (wrapped, mut first_full, mut open) = (lo > 1, 0u64, 0u32);
+    for s in lo..=n {
         if q.at(s, R_SEQ).load(Ordering::Acquire) != s {
             continue;
         }
         let g = |f: usize| q.at(s, f).load(R);
         let (kind, tq, tready, tplan, tend) = (g(R_KIND), g(R_TQ), g(R_TREADY), g(R_TPLAN), g(R_TEND));
         let flip = g(R_FLIP) + 1;
+        if wrapped && first_full == 0 {
+            first_full = flip + 1;
+        }
+        if flip < first_full {
+            continue;
+        }
         let Ok(i) = flips.binary_search_by_key(&flip, |x| x.n) else { continue };
+        if kind != 1 && tend == 0 {
+            open += 1;
+            continue;
+        }
         if tend == 0 || tplan == 0 || tend < tplan {
             continue;
         }
         let lead = if tready == 0 { 0 } else { tplan.saturating_sub(tready) };
         // (The workers' recording since the submission was queued, as far as the lead: the stretch's
         // total was taken at its end, a run's at its plan.)
-        let at = if kind == 0 { tplan } else { tend };
+        let at = if kind == 1 { tend } else { tplan };
         let (wk_q, wk_plan) = (g(R_WK_Q), g(R_WK_PLAN));
         let wk_in_lead = if tq != 0 && at > tq && wk_q != 0 { wk_plan.saturating_sub(wk_q) as f64 * lead as f64 / (at - tq) as f64 } else { 0.0 };
         let prev = if flip > 1 && load(r, flip - 1, F_CP_NUM) == flip - 1 { load(r, flip - 1, F_CP_SUB) } else { 0 };
@@ -1418,7 +1450,8 @@ fn run_rows(r: &Rings, flips: &[Flip]) -> Vec<RunRow> {
             lead_ms: ms(lead),
             lead_q_ms: if tq == 0 { 0.0 } else { msi(tplan as i64 - tq as i64) },
             span_ms: ms(tend - tplan),
-            wk_ms: ms(g(R_WK_END).saturating_sub(g(R_WK_PLAN))),
+            wk_ms: if kind == 1 { 0.0 } else { ms(g(R_WK_RUN)) },
+            wk_win_ms: ms(g(R_WK_END).saturating_sub(g(R_WK_PLAN))),
             idle_ms: (ms(lead) * workers - wk_in_lead * 1e3 / freq()).max(0.0),
             cmds: g(R_CMDS),
             chunks: g(R_CHUNKS),
@@ -1426,7 +1459,7 @@ fn run_rows(r: &Rings, flips: &[Flip]) -> Vec<RunRow> {
         });
     }
     v.sort_by_key(|x| x.seq);
-    v
+    (v, first_full, open)
 }
 
 fn write_runs_csv(rows: &[RunRow], at: u64) -> Result<String, String> {
@@ -1434,9 +1467,9 @@ fn write_runs_csv(rows: &[RunRow], at: u64) -> Result<String, String> {
     let dir = crate::run_dir().ok_or("no run directory")?;
     let path = dir.join(format!("flightrec-runs-{at}.csv"));
     let mut out = String::with_capacity(rows.len() * 80 + 100);
-    out.push_str("seq,kind,flip,sub,sub_in_frame,lead_ms,lead_q_ms,span_ms,wk_ms,idle_ms,cmds,chunks,flip_ms\n");
+    out.push_str("seq,kind,flip,sub,sub_in_frame,lead_ms,lead_q_ms,span_ms,wk_ms,idle_ms,cmds,chunks,flip_ms,wk_win_ms\n");
     for x in rows {
-        let _ = writeln!(out, "{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.3}", x.seq, x.kind, x.flip, x.sub, x.sub_in_frame, x.lead_ms, x.lead_q_ms, x.span_ms, x.wk_ms, x.idle_ms, x.cmds, x.chunks, x.flip_ms);
+        let _ = writeln!(out, "{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.3},{:.3}", x.seq, x.kind, x.flip, x.sub, x.sub_in_frame, x.lead_ms, x.lead_q_ms, x.span_ms, x.wk_ms, x.idle_ms, x.cmds, x.chunks, x.flip_ms, x.wk_win_ms);
     }
     std::fs::write(&path, out).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
@@ -1454,13 +1487,23 @@ fn quant(v: &mut [f64], q: f64) -> f64 {
 /// The report's "ingest census" (`tune ingest`): how early the runs' data was there and how idle
 /// the workers were, by the flips' time; serial stretches by length; the title's production and
 /// waits; GPU time by queue kind.
-fn census_part(flips: &[Flip], rows: &[RunRow], csv: Result<String, String>) -> String {
+fn census_part(all: &[Flip], rows: &[RunRow], first_full: u64, open: u32, csv: Result<String, String>) -> String {
     const BINS: [(&str, f64); 5] = [("< 17", 17.0), ("17-19", 19.0), ("19-22", 22.0), ("22-27", 27.0), (">= 27", f64::MAX)];
     let bin = |t: f64| BINS.iter().position(|b| t < b.1).unwrap_or(BINS.len() - 1);
+    let flips = all;
+    let cov: Vec<&Flip> = all.iter().filter(|x| x.n >= first_full).collect();
     let mut s = format!("      ingest census (`tune ingest` {}; {} runs and stretches in the window's flips; rows: {}):\n", super::tune::ingest(), rows.len(), csv.unwrap_or_else(|e| format!("CSV not written ({e})")));
+    s.push_str(&format!(
+        "        rows cover flips {}-{} ({} of {} flips; rows' numbers use these only), {} runs not ended at the dump\n",
+        cov.first().map_or(0, |x| x.n),
+        cov.last().map_or(0, |x| x.n),
+        cov.len(),
+        all.len(),
+        open
+    ));
     s.push_str("        flip time (ms) | flips | runs, run cmds a flip | lead ms p10 p50 p90 | lead scaled p50 | f | f_scaled\n");
     for (b, (name, _)) in BINS.iter().enumerate() {
-        let nf = flips.iter().filter(|x| bin(ms(x.interval)) == b).count();
+        let nf = cov.iter().filter(|x| bin(ms(x.interval)) == b).count();
         let runs: Vec<&RunRow> = rows.iter().filter(|x| x.kind == 0 && bin(x.flip_ms) == b).collect();
         if nf == 0 {
             continue;
@@ -1484,6 +1527,41 @@ fn census_part(flips: &[Flip], rows: &[RunRow], csv: Result<String, String>) -> 
             fs
         ));
     }
+    let mut per: std::collections::BTreeMap<u64, (f64, u32)> = std::collections::BTreeMap::new();
+    let mut by_kind = [0usize; 4];
+    let (mut wk_all, mut wk_unheld) = (0.0f64, 0.0f64);
+    for x in rows.iter().filter(|x| x.kind != 1) {
+        let e = per.entry(x.flip).or_insert((0.0, 0));
+        e.0 += x.wk_ms;
+        e.1 += 1;
+        by_kind[(x.kind as usize).min(3)] += 1;
+        wk_all += x.wk_ms;
+        if x.kind == 0 {
+            wk_unheld += x.wk_ms;
+        }
+    }
+    let nc = cov.len().max(1) as f64;
+    let rec: f64 = cov.iter().map(|x| ms(x.wk_rec)).sum();
+    let mut ratio: Vec<f64> = cov.iter().filter(|x| x.wk_rec > 0).map(|x| per.get(&x.n).map_or(0.0, |e| e.0) / ms(x.wk_rec)).collect();
+    let within = ratio.iter().filter(|r| (**r - 1.0).abs() <= 0.05).count();
+    let nr = ratio.len();
+    s.push_str(&format!(
+        "        gates: run rows a flip by kind: unheld {:.1}, held {:.1}, gated {:.1}; helper recording a flip: rows' total {:.2} ms (unheld only {:.2}) against {:.2} ms recorded; window ratio {:.3}; per-flip ratio p50 {:.3}; flips within 5%: {} of {}\n",
+        by_kind[0] as f64 / nc,
+        by_kind[2] as f64 / nc,
+        by_kind[3] as f64 / nc,
+        wk_all / nc,
+        wk_unheld / nc,
+        rec / nc,
+        wk_all / rec.max(1e-9),
+        quant(&mut ratio, 0.5),
+        within,
+        nr
+    ));
+    if super::tune::cp_phases() != 0 {
+        let eq = cov.iter().filter(|x| per.get(&x.n).map_or(0, |e| e.1) as u64 == x.pc[C_SPLIT]).count();
+        s.push_str(&format!("        gates: flips whose rows of kinds 0, 2, 3 equal n_runs_split: {} of {}\n", eq, cov.len()));
+    }
     s.push_str("        serial stretches by commands | count | commands | ms | ms with lead >= 2 ms\n");
     for (name, lo, hi) in [("1-7", 1u64, 7u64), ("8-31", 8, 31), ("32-63", 32, 63), ("64+", 64, u64::MAX)] {
         let v: Vec<&RunRow> = rows.iter().filter(|x| x.kind == 1 && x.cmds >= lo && x.cmds <= hi).collect();
@@ -1497,14 +1575,16 @@ fn census_part(flips: &[Flip], rows: &[RunRow], csv: Result<String, String>) -> 
         ));
     }
     let mut ns: Vec<f64> = flips.iter().map(|x| x.n_subs as f64).collect();
-    let mut tp: Vec<f64> = flips.iter().map(|x| msi(x.title_prod)).collect();
+    let mut tp: Vec<f64> = flips.iter().filter(|x| x.title_prod != 0).map(|x| msi(x.title_prod)).collect();
+    let tp_unknown = flips.iter().filter(|x| x.title_prod == 0).count();
     let mut grp: Vec<f64> = flips.iter().map(|x| x.sub_grp as f64).collect();
     s.push_str(&format!(
-        "        title submissions a flip: p50 {:.0} p90 {:.0}; production (first submission queued to the flip's) ms: p50 {:.2} p90 {:.2}; most batches of one Vulkan submission: p50 {:.0} max {}\n",
+        "        title submissions a flip: p50 {:.0} p90 {:.0}; production (first submission queued to the flip's) ms: p50 {:.2} p90 {:.2} ({} flips unknown); most batches of one Vulkan submission: p50 {:.0} max {}\n",
         quant(&mut ns, 0.5),
         quant(&mut ns, 0.9),
         quant(&mut tp, 0.5),
         quant(&mut tp, 0.9),
+        tp_unknown,
         quant(&mut grp, 0.5),
         flips.iter().map(|x| x.sub_grp).max().unwrap_or(0)
     ));

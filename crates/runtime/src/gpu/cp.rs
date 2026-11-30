@@ -318,9 +318,7 @@ pub struct Cp {
     /// submission, buffer, address; the worker keeps the submissions such a
     /// stretch runs through).
     pub sub_index: u64,
-    /// `tune ingest`: the flight recorder's number of the unheld split run in progress (0: none),
-    /// and the open stretch of serial commands (commands, start tick, title submission).
-    cen_run: u64,
+    /// `tune ingest`: the open stretch of serial commands (commands, start tick, title submission).
     cen_ser: (u32, u64, u64),
     rewind_sub: Option<(u64, usize, u64)>,
     /// Stage preparations made ahead for the commands after a label wait
@@ -726,6 +724,19 @@ struct ParRun {
     /// A run across events (`par::Run::ev`): the writes of the chunk that stopped last, before
     /// its stop (its part's writes with what this command processor records of it next).
     ev_prefix: Option<super::ranges::Ranges>,
+    /// `tune ingest`: its census row, closed when the run goes (`CenRow`'s drop).
+    cen: Option<CenRow>,
+}
+
+/// A run's census row (`flightrec::run_planned`) and the run (for its helpers' recording):
+/// closed when its `ParRun` is dropped, on every path a run ends (collected, cancelled, held
+/// collect, its past stretch settled or dropped, a gated run cancelled).
+struct CenRow(u64, Arc<super::par::Run>);
+
+impl Drop for CenRow {
+    fn drop(&mut self) {
+        super::flightrec::run_done(self.0, self.1.cen_wk.load(Ordering::Relaxed));
+    }
 }
 
 /// The run to be planned at a stop "next run" once its stretch settled (`tune pipe_runs`): where
@@ -2772,7 +2783,6 @@ impl Cp {
             pred: None,
             submitted_at: None,
             sub_index: 0,
-            cen_run: 0,
             cen_ser: (0, 0, 0),
             rewind_sub: None,
             more_follows: None,
@@ -4690,14 +4700,15 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        let n_starts = starts.len();
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None });
-        // (`tune ingest`: the census of runs; unheld runs only.)
+        // (`tune ingest`: a census row for every graphics run, 0 unheld, 2 held, 3 gated.)
         self.cen_ser_flush();
-        if self.main_gfx && !held_run && gating == 0 && super::tune::ingest() != 0 && super::flightrec::on() {
-            self.cen_run_done();
-            self.cen_run = super::flightrec::run_planned(self.sub_index, n as u32, n_starts as u32);
-        }
+        let cen = if self.main_gfx && super::tune::ingest() != 0 && super::flightrec::on() {
+            let kind = if held_run { 2 } else if gating != 0 { 3 } else { 0 };
+            Some(CenRow(super::flightrec::run_planned(kind, self.sub_index, n as u32, starts.len() as u32), run.clone()))
+        } else {
+            None
+        };
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen });
         if ph {
             super::flightrec::count(super::flightrec::C_SPLIT);
         }
@@ -4770,11 +4781,7 @@ impl Cp {
                 if super::runcensus::on() {
                     run.census_end();
                 }
-                let gated = pr.gated;
                 self.par = None;
-                if !gated {
-                    self.cen_run_done();
-                }
             }
             Some(pr) => {
                 pr.waited_ns += waited;
@@ -5461,9 +5468,6 @@ impl Cp {
             super::flightrec::phase(super::flightrec::PH_COLLECT);
         }
         let past = self.past.take().unwrap();
-        if !past.pr.held && !past.pr.gated {
-            self.cen_run_done();
-        }
         let held = self.held.take();
         let (why, at) = held.as_ref().and_then(|h| h.stop).unwrap_or(("stopped", past.pr.end));
         // A pipelined next run planned in the stretch (`tune pipe_runs`, `ParRun::gated`): none
@@ -5663,14 +5667,6 @@ impl Cp {
         }
     }
 
-    /// The unheld split run the census follows ended (`tune ingest`).
-    fn cen_run_done(&mut self) {
-        if self.cen_run != 0 {
-            super::flightrec::run_done(self.cen_run);
-            self.cen_run = 0;
-        }
-    }
-
     /// The open stretch of serial commands ended (`tune ingest`).
     fn cen_ser_flush(&mut self) {
         if self.cen_ser.0 != 0 {
@@ -5685,9 +5681,6 @@ impl Cp {
     /// chunk or the rest of a stopped one); their chunks are executed here.
     fn par_cancel(&mut self) {
         let Some(pr) = self.par.take() else { return };
-        if !pr.held && !pr.gated {
-            self.cen_run_done();
-        }
         if let Some(e) = self.exec.as_mut() {
             e.ev_acc_set(false);
         }

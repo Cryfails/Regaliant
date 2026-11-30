@@ -121,9 +121,17 @@ pub fn begin() -> u64 {
 #[inline]
 pub fn end(t0: u64, cat: u8) {
     if t0 != 0 {
-        span(cat, t0, now());
+        let t = now();
+        span(cat, t0, t);
+        if cat == W_LABEL {
+            LAST_LABEL.store(t, R);
+        }
     }
 }
+
+/// When the graphics command processor's last label wait ended (`tune ingest`: data a run needed
+/// may have been there only then).
+static LAST_LABEL: AtomicU64 = AtomicU64::new(0);
 
 fn span(cat: u8, t0: u64, t1: u64) {
     let c = (cat as usize).min(NW - 1);
@@ -337,10 +345,16 @@ const S_SAF: usize = 3;
 const S_STEP: usize = 4;
 const S_STEP_DT: usize = 5;
 const S_GW: usize = 6;
-const S_W: usize = S_GW + NG;
+/// Its size in dwords, the submissions queued ahead of it, and the workers' recording total
+/// (`WK_REC`) when it was queued (`tune ingest`).
+const S_DW: usize = S_GW + NG;
+const S_BEHIND: usize = S_DW + 1;
+const S_WK: usize = S_DW + 2;
+const S_W: usize = S_DW + 3;
 
-/// Graphics title submission `index` was queued (the title's thread, after a throttle wait).
-pub fn guest_submit(index: u64) {
+/// Graphics title submission `index` of `dwords` dwords was queued (the title's thread, after a
+/// throttle wait), `behind` submissions waiting before it.
+pub fn guest_submit(index: u64, dwords: u64, behind: u64) {
     let r = rings();
     let s = &r.subs;
     s.at(index, S_T).store(now(), R);
@@ -351,6 +365,9 @@ pub fn guest_submit(index: u64) {
     for k in 0..NG {
         s.at(index, S_GW + k).store(GW[k].load(R), R);
     }
+    s.at(index, S_DW).store(dwords, R);
+    s.at(index, S_BEHIND).store(behind, R);
+    s.at(index, S_WK).store(WK_REC.load(R), R);
     s.at(index, S_IDX).store(index, Ordering::Release);
 }
 
@@ -359,6 +376,99 @@ pub fn sub_taken(index: u64) {
     let s = &rings().subs;
     if s.at(index, S_IDX).load(Ordering::Acquire) == index {
         s.at(index, S_TAKEN).store(now(), R);
+    }
+}
+
+// ---- Census of runs and serial stretches (`tune ingest`) -----------------------------------
+
+// Runs ring: one row per split run (kind 0) or serial stretch (kind 1) of the graphics command
+// processor. Flip `R_FLIP` is the last flip packet it had reached when the row was made: the row
+// belongs to the interval of flip `R_FLIP + 1`.
+const R_SEQ: usize = 0;
+const R_KIND: usize = 1;
+const R_FLIP: usize = 2;
+const R_SUB: usize = 3;
+/// When the run's title submission was queued, when its data was there (that or the last label
+/// wait's end, the later), when the run was planned (a stretch: began), when it ended.
+const R_TQ: usize = 4;
+const R_TREADY: usize = 5;
+const R_TPLAN: usize = 6;
+const R_TEND: usize = 7;
+/// The workers' recording total (`WK_REC`) when the submission was queued, at the plan, at the end.
+const R_WK_Q: usize = 8;
+const R_WK_PLAN: usize = 9;
+const R_WK_END: usize = 10;
+const R_CMDS: usize = 11;
+const R_CHUNKS: usize = 12;
+const R_W: usize = 13;
+const RUNS: usize = 1 << 14;
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+/// The longest wait for a title submission since the last flip packet: its ticks, how many
+/// submissions after the flip's one it began, and when after the last flip packet.
+static TW_LEN: AtomicU64 = AtomicU64::new(0);
+static TW_IDX: AtomicU64 = AtomicU64::new(0);
+static TW_AT: AtomicU64 = AtomicU64::new(0);
+/// The most batches one submission to Vulkan held since the last flip packet.
+static SUB_GRP: AtomicU64 = AtomicU64::new(0);
+
+/// A field of graphics title submission `sub`'s record (0: gone from the ring).
+fn sub_field(sub: u64, f: usize) -> u64 {
+    let s = &rings().subs;
+    if s.at(sub, S_IDX).load(Ordering::Acquire) == sub { s.at(sub, f).load(R) } else { 0 }
+}
+
+fn run_row(seq: u64, kind: u64, sub: u64, cmds: u32, chunks: u32, t_plan: u64, t_end: u64) {
+    let q = &rings().runs;
+    let tq = sub_field(sub, S_T);
+    let wk = WK_REC.load(R);
+    q.at(seq, R_KIND).store(kind, R);
+    q.at(seq, R_FLIP).store(CUR_FLIP.load(R), R);
+    q.at(seq, R_SUB).store(sub, R);
+    q.at(seq, R_TQ).store(tq, R);
+    q.at(seq, R_TREADY).store(tq.max(LAST_LABEL.load(R)), R);
+    q.at(seq, R_TPLAN).store(t_plan, R);
+    q.at(seq, R_TEND).store(t_end, R);
+    q.at(seq, R_WK_Q).store(sub_field(sub, S_WK), R);
+    q.at(seq, R_WK_PLAN).store(wk, R);
+    q.at(seq, R_WK_END).store(wk, R);
+    q.at(seq, R_CMDS).store(cmds as u64, R);
+    q.at(seq, R_CHUNKS).store(chunks as u64, R);
+    q.at(seq, R_SEQ).store(seq, Ordering::Release);
+}
+
+/// The graphics command processor planned a split run of `cmds` commands in `chunks` chunks in
+/// title submission `sub`. Returns its number for `run_done`.
+pub fn run_planned(sub: u64, cmds: u32, chunks: u32) -> u64 {
+    let seq = RUN_SEQ.fetch_add(1, R) + 1;
+    run_row(seq, 0, sub, cmds, chunks, now(), 0);
+    seq
+}
+
+/// Run `seq` ended (collected, cancelled or settled).
+pub fn run_done(seq: u64) {
+    let q = &rings().runs;
+    if q.at(seq, R_SEQ).load(Ordering::Acquire) == seq {
+        q.at(seq, R_WK_END).store(WK_REC.load(R), R);
+        q.at(seq, R_TEND).store(now(), R);
+    }
+}
+
+/// A stretch of `cmds` serial commands of title submission `sub`, begun at `t0`, ended.
+pub fn serial_done(sub: u64, cmds: u32, t0: u64) {
+    let seq = RUN_SEQ.fetch_add(1, R) + 1;
+    run_row(seq, 1, sub, cmds, 0, t0, now());
+}
+
+/// The graphics command processor waited from `t0` until now (before title submission `index`)
+/// with no title submission to take: the longest of these since the last flip packet is kept.
+pub fn starved_for(t0: u64, index: u64) {
+    let len = now().saturating_sub(t0);
+    if len > TW_LEN.load(R) {
+        let f = &rings().flips;
+        let n = CUR_FLIP.load(R);
+        TW_LEN.store(len, R);
+        TW_IDX.store(index.saturating_sub(f.at(n, F_CP_SUB).load(R)), R);
+        TW_AT.store(t0.saturating_sub(f.at(n, F_CP_T).load(R)), R);
     }
 }
 
@@ -473,6 +583,9 @@ pub fn submitted(seqs: &[u64], t0: u64) {
     for &s in seqs {
         batch_set(s, B_SUB, t);
     }
+    if super::tune::ingest() != 0 {
+        SUB_GRP.fetch_max(seqs.len() as u64, R);
+    }
 }
 
 /// GPU clock against the recorder's: (GPU ticks, counter, ns per tick, counter at calibration).
@@ -538,7 +651,11 @@ const F_MOVED: usize = F_L + 6;
 /// The graphics command processor's phases so far (`tune cp_phases`): busy ticks, then counts.
 const F_PH: usize = F_L + 7;
 const F_PC: usize = F_PH + NPH;
-const F_W: usize = F_PC + NPC_COUNTS;
+/// The longest wait for a title submission since the last flip packet (`starved_for`: ticks,
+/// submissions after the flip's, ticks after the flip packet), and the most batches of one
+/// submission to Vulkan (`tune ingest`).
+const F_CEN: usize = F_PC + NPC_COUNTS;
+const F_W: usize = F_CEN + 4;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -575,6 +692,10 @@ pub fn cp_flip(n: u64, sub: u64) {
     for k in 0..NPC_COUNTS {
         f.at(n, F_PC + k).store(PH_COUNT[k].load(R), R);
     }
+    f.at(n, F_CEN).store(TW_LEN.swap(0, R), R);
+    f.at(n, F_CEN + 1).store(TW_IDX.swap(0, R), R);
+    f.at(n, F_CEN + 2).store(TW_AT.swap(0, R), R);
+    f.at(n, F_CEN + 3).store(SUB_GRP.swap(0, R), R);
     let s = &r.subs;
     let have = s.at(sub, S_IDX).load(Ordering::Acquire) == sub;
     let g = |i: usize| if have { s.at(sub, i).load(R) } else { 0 };
@@ -655,11 +776,12 @@ struct Rings {
     batches: Ring,
     spans: Ring,
     subs: Ring,
+    runs: Ring,
 }
 
 fn rings() -> &'static Rings {
     static RINGS: OnceLock<Rings> = OnceLock::new();
-    RINGS.get_or_init(|| Rings { flips: Ring::new(FLIPS, F_W), batches: Ring::new(BATCHES, B_W), spans: Ring::new(SPANS, 4), subs: Ring::new(SUBS, S_W) })
+    RINGS.get_or_init(|| Rings { flips: Ring::new(FLIPS, F_W), batches: Ring::new(BATCHES, B_W), spans: Ring::new(SPANS, 4), subs: Ring::new(SUBS, S_W), runs: Ring::new(RUNS, R_W) })
 }
 
 /// A new window from the next flip (`profile reset`, `flightrec reset`).
@@ -795,6 +917,19 @@ struct Flip {
     /// cp_phases`; zeros when off).
     ph: [u64; NPH],
     pc: [u64; NPC_COUNTS],
+    /// `tune ingest`: submissions the flip's frame took, queue time of the flip's submission less
+    /// that of the frame's first (ticks), the longest wait for a title submission (ticks, how many
+    /// submissions after the flip's, ticks after the previous flip packet), the most batches of
+    /// one submission to Vulkan, GPU busy ticks in the interval by batch kind (graphics main,
+    /// worker, other) and submitted to an idle GPU but not started.
+    n_subs: u64,
+    title_prod: i64,
+    tw_len: u64,
+    tw_idx: u64,
+    tw_at: u64,
+    sub_grp: u64,
+    gpu_k: [u64; 3],
+    gpu_unstarted: u64,
 }
 
 fn load(r: &Rings, n: u64, f: usize) -> u64 {
@@ -803,7 +938,43 @@ fn load(r: &Rings, n: u64, f: usize) -> u64 {
 
 /// Union of GPU busy intervals (sorted, merged).
 fn gpu_union(b: &Batches) -> Vec<(u64, u64)> {
-    let mut v: Vec<(u64, u64)> = b.v.iter().flatten().filter(|x| x.gend > x.gbeg && x.gbeg != 0).map(|x| (x.gbeg, x.gend)).collect();
+    gpu_union_by(b, |_| true)
+}
+
+/// `gpu_union` of the batches `keep` takes.
+fn gpu_union_by(b: &Batches, keep: impl Fn(&Batch) -> bool) -> Vec<(u64, u64)> {
+    merge(b.v.iter().flatten().filter(|x| x.gend > x.gbeg && x.gbeg != 0 && keep(x)).map(|x| (x.gbeg, x.gend)).collect())
+}
+
+/// Time batches spent submitted but not started while the GPU was idle (`gu`: the GPU's busy
+/// union), merged.
+fn gpu_unstarted(b: &Batches, gu: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = Vec::new();
+    for x in b.v.iter().flatten() {
+        if x.sub == 0 || x.gbeg <= x.sub {
+            continue;
+        }
+        let mut c = x.sub;
+        for &(a, e) in &gu[gu.partition_point(|g| g.1 <= c)..] {
+            if a >= x.gbeg {
+                break;
+            }
+            if a > c {
+                v.push((c, a));
+            }
+            c = c.max(e);
+            if c >= x.gbeg {
+                break;
+            }
+        }
+        if c < x.gbeg {
+            v.push((c, x.gbeg));
+        }
+    }
+    merge(v)
+}
+
+fn merge(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     v.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
     for (a, e) in v {
@@ -995,6 +1166,10 @@ pub fn report(at_flip: u64) -> String {
     let bt = load_batches(r);
     let spans = load_spans(r);
     let gu = gpu_union(&bt);
+    // (`tune ingest`: the GPU's busy time by batch kind, and batches waiting to start on an idle GPU.)
+    let cen = super::tune::ingest() != 0;
+    let gk: [Vec<(u64, u64)>; 3] = if cen { [0u8, 1, 2].map(|k| gpu_union_by(&bt, |x| x.kind == k)) } else { Default::default() };
+    let gun = if cen { gpu_unstarted(&bt, &gu) } else { Vec::new() };
     let tsc = super::threadcpu::tsc_hz();
     let mut flips: Vec<Flip> = Vec::new();
     for n in from..=last {
@@ -1067,6 +1242,14 @@ pub fn report(at_flip: u64) -> String {
             g_waits,
             ph,
             pc,
+            n_subs: if cen { dl(F_CP_SUB) } else { 0 },
+            title_prod: if cen && cp_ok { title_prod(r, n) } else { 0 },
+            tw_len: if cen && cp_ok { load(r, n, F_CEN) } else { 0 },
+            tw_idx: if cen && cp_ok { load(r, n, F_CEN + 1) } else { 0 },
+            tw_at: if cen && cp_ok { load(r, n, F_CEN + 2) } else { 0 },
+            sub_grp: if cen && cp_ok { load(r, n, F_CEN + 3) } else { 0 },
+            gpu_k: if cen { [busy_in(&gk[0], f, p), busy_in(&gk[1], f, p), busy_in(&gk[2], f, p)] } else { [0; 3] },
+            gpu_unstarted: if cen { busy_in(&gun, f, p) } else { 0 },
         });
     }
     if flips.len() < 8 {
@@ -1077,6 +1260,8 @@ pub fn report(at_flip: u64) -> String {
     let median = iv[iv.len() / 2];
     let slow_cut = median + ticks(std::time::Duration::from_micros(1500));
     let csv = write_csv(&flips, at_flip, slow_cut);
+    let rows = if cen { run_rows(r, &flips) } else { Vec::new() };
+    let runs_csv = if cen { Some(write_runs_csv(&rows, at_flip)) } else { None };
     let (slow, normal): (Vec<&Flip>, Vec<&Flip>) = flips.iter().partition(|x| x.interval > slow_cut);
     let mut s = format!(
         "    flight recorder (`DS_FLIGHTREC`): flips {}-{} ({} with full records), interval median {:.2} ms, slow (> median + 1.5 ms): {} flips ({:.1}%), mean {:.2} ms against {:.2} ms for the other {}{}\n",
@@ -1145,6 +1330,9 @@ pub fn report(at_flip: u64) -> String {
         }
     }
     s.push_str(&phases_part(&slow, &normal));
+    if let Some(c) = runs_csv {
+        s.push_str(&census_part(&flips, &rows, c));
+    }
     s.push_str(&longest_line(&slow));
     let mut worst: Vec<&Flip> = flips.iter().collect();
     worst.sort_by(|a, b| b.interval.cmp(&a.interval));
@@ -1167,6 +1355,183 @@ pub fn report(at_flip: u64) -> String {
             msi(x.title_ahead)
         ));
     }
+    s
+}
+
+/// Flip `n`'s submission's queue time less that of its frame's first submission (ticks; 0: not
+/// known).
+fn title_prod(r: &Rings, n: u64) -> i64 {
+    let (sub, prev) = (load(r, n, F_CP_SUB), load(r, n - 1, F_CP_SUB));
+    let q = |i: u64| if r.subs.at(i, S_IDX).load(Ordering::Acquire) == i { r.subs.at(i, S_T).load(R) } else { 0 };
+    if prev == 0 || sub <= prev { 0 } else { d(q(sub), q(prev + 1)) }
+}
+
+/// One run or serial stretch of the census with its derived numbers (ms).
+struct RunRow {
+    seq: u64,
+    kind: u64,
+    flip: u64,
+    sub: u64,
+    sub_in_frame: u64,
+    /// Plan (a stretch: its start) less when its data was there, and less when its submission was
+    /// queued.
+    lead_ms: f64,
+    lead_q_ms: f64,
+    span_ms: f64,
+    wk_ms: f64,
+    idle_ms: f64,
+    cmds: u64,
+    chunks: u64,
+    flip_ms: f64,
+}
+
+/// The census rows of the runs and stretches in the window's flips' intervals.
+fn run_rows(r: &Rings, flips: &[Flip]) -> Vec<RunRow> {
+    let n = RUN_SEQ.load(R);
+    let q = &r.runs;
+    let workers = super::par::workers() as f64;
+    let mut v = Vec::new();
+    for s in n.saturating_sub(RUNS as u64 - 64).max(1)..=n {
+        if q.at(s, R_SEQ).load(Ordering::Acquire) != s {
+            continue;
+        }
+        let g = |f: usize| q.at(s, f).load(R);
+        let (kind, tq, tready, tplan, tend) = (g(R_KIND), g(R_TQ), g(R_TREADY), g(R_TPLAN), g(R_TEND));
+        let flip = g(R_FLIP) + 1;
+        let Ok(i) = flips.binary_search_by_key(&flip, |x| x.n) else { continue };
+        if tend == 0 || tplan == 0 || tend < tplan {
+            continue;
+        }
+        let lead = if tready == 0 { 0 } else { tplan.saturating_sub(tready) };
+        // (The workers' recording since the submission was queued, as far as the lead: the stretch's
+        // total was taken at its end, a run's at its plan.)
+        let at = if kind == 0 { tplan } else { tend };
+        let (wk_q, wk_plan) = (g(R_WK_Q), g(R_WK_PLAN));
+        let wk_in_lead = if tq != 0 && at > tq && wk_q != 0 { wk_plan.saturating_sub(wk_q) as f64 * lead as f64 / (at - tq) as f64 } else { 0.0 };
+        let prev = if flip > 1 && load(r, flip - 1, F_CP_NUM) == flip - 1 { load(r, flip - 1, F_CP_SUB) } else { 0 };
+        v.push(RunRow {
+            seq: s,
+            kind,
+            flip,
+            sub: g(R_SUB),
+            sub_in_frame: if prev == 0 { 0 } else { g(R_SUB).saturating_sub(prev) },
+            lead_ms: ms(lead),
+            lead_q_ms: if tq == 0 { 0.0 } else { msi(tplan as i64 - tq as i64) },
+            span_ms: ms(tend - tplan),
+            wk_ms: ms(g(R_WK_END).saturating_sub(g(R_WK_PLAN))),
+            idle_ms: (ms(lead) * workers - wk_in_lead * 1e3 / freq()).max(0.0),
+            cmds: g(R_CMDS),
+            chunks: g(R_CHUNKS),
+            flip_ms: ms(flips[i].interval),
+        });
+    }
+    v.sort_by_key(|x| x.seq);
+    v
+}
+
+fn write_runs_csv(rows: &[RunRow], at: u64) -> Result<String, String> {
+    use std::fmt::Write;
+    let dir = crate::run_dir().ok_or("no run directory")?;
+    let path = dir.join(format!("flightrec-runs-{at}.csv"));
+    let mut out = String::with_capacity(rows.len() * 80 + 100);
+    out.push_str("seq,kind,flip,sub,sub_in_frame,lead_ms,lead_q_ms,span_ms,wk_ms,idle_ms,cmds,chunks,flip_ms\n");
+    for x in rows {
+        let _ = writeln!(out, "{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.3}", x.seq, x.kind, x.flip, x.sub, x.sub_in_frame, x.lead_ms, x.lead_q_ms, x.span_ms, x.wk_ms, x.idle_ms, x.cmds, x.chunks, x.flip_ms);
+    }
+    std::fs::write(&path, out).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+/// The value at quantile `q` of `v` (sorted here).
+fn quant(v: &mut [f64], q: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// The report's "ingest census" (`tune ingest`): how early the runs' data was there and how idle
+/// the workers were, by the flips' time; serial stretches by length; the title's production and
+/// waits; GPU time by queue kind.
+fn census_part(flips: &[Flip], rows: &[RunRow], csv: Result<String, String>) -> String {
+    const BINS: [(&str, f64); 5] = [("< 17", 17.0), ("17-19", 19.0), ("19-22", 22.0), ("22-27", 27.0), (">= 27", f64::MAX)];
+    let bin = |t: f64| BINS.iter().position(|b| t < b.1).unwrap_or(BINS.len() - 1);
+    let mut s = format!("      ingest census (`tune ingest` {}; {} runs and stretches in the window's flips; rows: {}):\n", super::tune::ingest(), rows.len(), csv.unwrap_or_else(|e| format!("CSV not written ({e})")));
+    s.push_str("        flip time (ms) | flips | runs, run cmds a flip | lead ms p10 p50 p90 | lead scaled p50 | f | f_scaled\n");
+    for (b, (name, _)) in BINS.iter().enumerate() {
+        let nf = flips.iter().filter(|x| bin(ms(x.interval)) == b).count();
+        let runs: Vec<&RunRow> = rows.iter().filter(|x| x.kind == 0 && bin(x.flip_ms) == b).collect();
+        if nf == 0 {
+            continue;
+        }
+        let mut lead: Vec<f64> = runs.iter().map(|x| x.lead_ms).collect();
+        let mut scaled: Vec<f64> = runs.iter().map(|x| x.lead_ms * 16.7 / x.flip_ms.max(0.1)).collect();
+        let wk: f64 = runs.iter().map(|x| x.wk_ms).sum();
+        let f = runs.iter().map(|x| x.wk_ms.min(x.idle_ms)).sum::<f64>() / wk.max(1e-9);
+        let fs = runs.iter().map(|x| x.wk_ms.min(x.idle_ms * 16.7 / x.flip_ms.max(0.1))).sum::<f64>() / wk.max(1e-9);
+        s.push_str(&format!(
+            "        {:<14} | {:5} | {:5.1}, {:7.0} | {:5.2} {:5.2} {:5.2} | {:5.2} | {:.3} | {:.3}\n",
+            name,
+            nf,
+            runs.len() as f64 / nf as f64,
+            runs.iter().map(|x| x.cmds).sum::<u64>() as f64 / nf as f64,
+            quant(&mut lead, 0.1),
+            quant(&mut lead, 0.5),
+            quant(&mut lead, 0.9),
+            quant(&mut scaled, 0.5),
+            f,
+            fs
+        ));
+    }
+    s.push_str("        serial stretches by commands | count | commands | ms | ms with lead >= 2 ms\n");
+    for (name, lo, hi) in [("1-7", 1u64, 7u64), ("8-31", 8, 31), ("32-63", 32, 63), ("64+", 64, u64::MAX)] {
+        let v: Vec<&RunRow> = rows.iter().filter(|x| x.kind == 1 && x.cmds >= lo && x.cmds <= hi).collect();
+        s.push_str(&format!(
+            "        {:<28} | {:6} | {:8} | {:8.1} | {:8.1}\n",
+            name,
+            v.len(),
+            v.iter().map(|x| x.cmds).sum::<u64>(),
+            v.iter().map(|x| x.span_ms).sum::<f64>(),
+            v.iter().filter(|x| x.lead_ms >= 2.0).map(|x| x.span_ms).sum::<f64>()
+        ));
+    }
+    let mut ns: Vec<f64> = flips.iter().map(|x| x.n_subs as f64).collect();
+    let mut tp: Vec<f64> = flips.iter().map(|x| msi(x.title_prod)).collect();
+    let mut grp: Vec<f64> = flips.iter().map(|x| x.sub_grp as f64).collect();
+    s.push_str(&format!(
+        "        title submissions a flip: p50 {:.0} p90 {:.0}; production (first submission queued to the flip's) ms: p50 {:.2} p90 {:.2}; most batches of one Vulkan submission: p50 {:.0} max {}\n",
+        quant(&mut ns, 0.5),
+        quant(&mut ns, 0.9),
+        quant(&mut tp, 0.5),
+        quant(&mut tp, 0.9),
+        quant(&mut grp, 0.5),
+        flips.iter().map(|x| x.sub_grp).max().unwrap_or(0)
+    ));
+    let mut hist = [0usize; 6];
+    for x in flips {
+        hist[if x.tw_len == 0 { 0 } else { (x.tw_idx as usize).min(4) + 1 }] += 1;
+    }
+    let waited = flips.iter().filter(|x| x.tw_len > 0).count();
+    s.push_str(&format!(
+        "        longest wait for a title submission in a flip: none {}; began at submission +0 {}, +1 {}, +2 {}, +3 {}, +4 or more {} (flips); mean length {:.2} ms, mean start {:.2} ms into the flip\n",
+        hist[0],
+        hist[1],
+        hist[2],
+        hist[3],
+        hist[4],
+        hist[5],
+        flips.iter().map(|x| ms(x.tw_len)).sum::<f64>() / flips.len().max(1) as f64,
+        flips.iter().filter(|x| x.tw_len > 0).map(|x| ms(x.tw_at)).sum::<f64>() / waited.max(1) as f64
+    ));
+    let m = |g: &dyn Fn(&Flip) -> u64| flips.iter().map(|x| ms(g(x))).sum::<f64>() / flips.len().max(1) as f64;
+    s.push_str(&format!(
+        "        GPU busy ms a flip by queue kind: graphics main {:.2}, graphics workers {:.2}, other {:.2}; submitted to an idle GPU and not started {:.2}\n",
+        m(&|x| x.gpu_k[0]),
+        m(&|x| x.gpu_k[1]),
+        m(&|x| x.gpu_k[2]),
+        m(&|x| x.gpu_unstarted)
+    ));
     s
 }
 
@@ -1283,6 +1648,10 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     for n in SER_WHY_SHORT {
         let _ = write!(out, ",{n}");
     }
+    let cen = super::tune::ingest() != 0;
+    if cen {
+        out.push_str(",n_subs,title_prod,tw_idx,tw_at,sub_grp,gpu_gfx,gpu_par,gpu_other,gpu_unstarted");
+    }
     out.push('\n');
     for x in flips {
         let _ = write!(out, "{},{:.3},{:.3},{}", x.n, ms(x.p - t0), ms(x.interval), (x.interval > slow_cut) as u8);
@@ -1321,6 +1690,9 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         }
         for c in x.pc {
             let _ = write!(out, ",{c}");
+        }
+        if cen {
+            let _ = write!(out, ",{},{:.3},{},{:.3},{},{:.3},{:.3},{:.3},{:.3}", x.n_subs, msi(x.title_prod), x.tw_idx, ms(x.tw_at), x.sub_grp, ms(x.gpu_k[0]), ms(x.gpu_k[1]), ms(x.gpu_k[2]), ms(x.gpu_unstarted));
         }
         out.push('\n');
     }

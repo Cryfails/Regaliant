@@ -6969,7 +6969,10 @@ struct XStats {
     t_kinds: [Duration; 16],
     /// `take_owners`: the takes by the engine allocator owning their pages: looks, looks that
     /// found pages written, pages copied.
-    take_by_owner: HashMap<(u8, u8), [u64; 3]>,
+    take_by_owner: HashMap<(u8, u8), [u64; 5]>,
+    /// `DS_NATIVE_TAKE_OWNERS=1`: each page's last copy as a blind take would make it (the look
+    /// clock then): the pages a take copying what its commands read, with no look, would copy.
+    blind_clock: HashMap<u64, u64>,
     /// Submissions ended since the last flip (`take_owners`: where in its frame a take falls).
     subs_in_frame: u64,
     /// The ops' time by queue: the first 8 queues met, in the order met (`run_op`), for whether
@@ -8079,17 +8082,20 @@ impl Run {
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21));
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
-                let mut by: HashMap<u8, [[u64; 3]; 4]> = HashMap::new();
+                let mut by: HashMap<u8, [[u64; 5]; 4]> = HashMap::new();
                 for ((o, b), c) in self.stats.take_by_owner.drain() {
-                    let e = by.entry(o).or_insert([[0; 3]; 4]);
-                    for k in 0..3 {
+                    let e = by.entry(o).or_insert([[0; 5]; 4]);
+                    for k in 0..5 {
                         e[b as usize][k] += c[k];
                     }
                 }
-                let mut v: Vec<(u8, [[u64; 3]; 4])> = by.into_iter().collect();
-                v.sort_by_key(|(_, e)| std::cmp::Reverse(e.iter().map(|x| x[2]).sum::<u64>()));
-                let parts: Vec<String> = v.iter().take(8).map(|(o, e)| format!("{}: {}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), (0..4).map(|b| format!("{:.0}/{:.0}/{:.0}", e[b][0] as f64 / fl, e[b][1] as f64 / fl, e[b][2] as f64 / fl)).collect::<Vec<_>>().join(" | "))).collect();
-                crate::info!("native exec: the takes by allocator, a flip over the last {} flips, by the submission's place in its frame (first | 2nd-4th | 5th-11th | later: looks, of them finding writes, pages copied): {}", fl as u64, parts.join("; "));
+                let mut v: Vec<(u8, [[u64; 5]; 4])> = by.into_iter().collect();
+                v.sort_by_key(|(_, e)| std::cmp::Reverse(e.iter().map(|x| x[3]).sum::<u64>()));
+                let parts: Vec<String> = v.iter().take(10).map(|(o, e)| format!("{}: {}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), (0..4).map(|b| format!("{:.0}/{:.0}/{:.0}/{:.0}/{:.0}", e[b][0] as f64 / fl, e[b][1] as f64 / fl, e[b][2] as f64 / fl, e[b][3] as f64 / fl, e[b][4] as f64 / fl)).collect::<Vec<_>>().join(" | "))).collect();
+                crate::info!("native exec: the takes by allocator, a flip over the last {} flips, by the submission's place in its frame (first | 2nd-4th | 5th-11th | later: looks, of them finding writes, pages copied, pages the takes' ranges read, pages a take with no look would copy): {}", fl as u64, parts.join("; "));
+                if self.stats.blind_clock.len() > 4_000_000 {
+                    self.stats.blind_clock.clear();
+                }
             }
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
@@ -8392,6 +8398,29 @@ impl Run {
         // (A window's last look counts when it came after the walk listed this command and after
         // the last passed wait, `LOOK_CLOCK`.)
         let req = at.max(self.look_floor);
+        // (`DS_NATIVE_TAKE_OWNERS=1`: the pages the ranges read, and those a take with no look
+        // would copy: each page once after `req`, by its allocator.)
+        if take_owners() {
+            let b = frame_bucket(self.stats.subs_in_frame);
+            let now = LOOK_CLOCK.load(Ordering::SeqCst);
+            for &(p0, p1) in &ranges {
+                if p1 <= p0 {
+                    continue;
+                }
+                let o = crate::engine::owner(p0 << 12);
+                let mut blind = 0u64;
+                for p in p0..p1.min(p0 + 65536) {
+                    let c = self.stats.blind_clock.entry(p).or_insert(0);
+                    if *c < req {
+                        blind += 1;
+                        *c = now;
+                    }
+                }
+                let e = self.stats.take_by_owner.entry((o, b)).or_insert([0; 5]);
+                e[3] += p1 - p0;
+                e[4] += blind;
+            }
+        }
         let words = ((rdna::kernels::MARK_SPAN_BYTES >> 12) / 64) as usize;
         if self.known.len() != words {
             self.known = vec![0u64; words];
@@ -8446,7 +8475,7 @@ impl Run {
             if super::ww::dirty(w0, w1, &mut w) {
                 if take_owners() {
                     let b = frame_bucket(self.stats.subs_in_frame);
-                    let e = self.stats.take_by_owner.entry((crate::engine::owner(w0 << 12), b)).or_insert([0; 3]);
+                    let e = self.stats.take_by_owner.entry((crate::engine::owner(w0 << 12), b)).or_insert([0; 5]);
                     e[0] += 1;
                     e[1] += (!w.is_empty()) as u64;
                 }
@@ -8518,7 +8547,7 @@ impl Run {
         if take_owners() {
             for &p in &pages {
                 let b = frame_bucket(self.stats.subs_in_frame);
-                self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 3])[2] += 1;
+                self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 5])[2] += 1;
             }
         }
         for &p in &pages {

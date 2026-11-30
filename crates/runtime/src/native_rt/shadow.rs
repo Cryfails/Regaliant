@@ -369,6 +369,9 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     st.frame.prep_ns += t.elapsed().as_nanos() as u64;
     st.frame.new_progs += 1;
     st.progs.insert((addr, kind, user_sgprs), made);
+    if prewalk_mode() != 0 {
+        PRE_PROGS.write().get_or_insert_with(HashMap::new).insert((addr, kind, user_sgprs), made);
+    }
     made
 }
 
@@ -750,6 +753,10 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
 
 fn flip(st: &mut State) {
     st.flips += 1;
+    if prewalk_mode() != 0 && st.flips % 100 == 0 {
+        let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6);
+    }
     if reuse_mode() == 2 && st.flips % 100 == 0 {
         let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);
         crate::info!("native shadow: reuse check at walk flip {}: {} records compared with what reuse would have given, {} differed in load words only (read again as their commands run), {} elsewhere", st.flips, r(2), r(3), r(4));
@@ -829,6 +836,294 @@ fn walk_thread() -> bool {
 /// Submissions the title may be ahead of the walk's thread (~1.5 heavy frames).
 const WALK_QUEUE: usize = 64;
 
+/// `DS_NATIVE_PREWALK` (alone mode, the walk on its own thread): a second, light walk of each
+/// submission as the title hands it over, working out only the ranges its commands write as the
+/// walk notes them for the title's reads of GPU results (`exec::wb_filter`, the CP's writes). Such
+/// a read then waits for the walk only when a submission not yet walked writes what it reads, or
+/// has writes the pre-walk could not work out (`prewalk_clear`). In a heavy frame the title waited
+/// ~30-40 ms for the walk of large graphics submissions it had just handed over, none of which
+/// wrote what it read (run -022547). `0`: off, every such read waits for the walk (as before
+/// 2026-11-30). `check`: on, and every range the walk notes looked up in the pre-walk's
+/// (`prewalk_verify`), the misses counted and the first ones logged.
+fn prewalk_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !walk_thread() {
+            return 0;
+        }
+        match std::env::var("DS_NATIVE_PREWALK").ok().as_deref() {
+            Some("0") => 0,
+            Some("check") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// A submission as the pre-walk found it: the ranges its commands write ([start, end), sorted and
+/// merged), and whether some command's writes could not be worked out (a program the walk had not
+/// met yet).
+struct PreSub {
+    ranges: Vec<(u64, u64)>,
+    unknown: bool,
+}
+
+/// The pre-walk's submissions the walk has not finished, by their number in the walk's order.
+static PRE_SUBS: Mutex<std::collections::BTreeMap<u64, PreSub>> = Mutex::new(std::collections::BTreeMap::new());
+/// Submissions pre-walked.
+static PREWALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRE_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+/// A made program, as the walk's cache holds it (None: none could be made).
+type Made = Option<(&'static Prog, &'static Writer<'static>)>;
+/// The walk's programs by (address, stage kind, user dwords) for the pre-walk.
+static PRE_PROGS: parking_lot::RwLock<Option<HashMap<(u64, u8, u16), Made>>> = parking_lot::RwLock::new(None);
+/// The hand-over's order: the walk and the pre-walk number the submissions alike.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
+/// The title's reads of GPU results that went on without waiting for the walk, those that waited
+/// for it, the walk's written ranges the pre-walk had not found (`check`), those of submissions not
+/// yet pre-walked when walked, and the pre-walk's time (ns).
+pub(crate) static PRE_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[derive(Default)]
+struct PreState {
+    queues: HashMap<u32, (Regs, DrawState)>,
+    ctx_stacks: HashMap<u32, Vec<Vec<u32>>>,
+    seq: u64,
+}
+
+fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>) {
+    use std::sync::atomic::Ordering;
+    let mut ps = PreState::default();
+    while let Ok((q, b)) = rx.recv() {
+        let t = super::exec::Tick::now();
+        let mut sub = PreSub { ranges: Vec::new(), unknown: false };
+        for &(addr, dwords) in &b {
+            pre_walk(&mut ps, q, addr, dwords, 0, &mut sub);
+        }
+        let v = &mut sub.ranges;
+        v.sort_unstable();
+        if !v.is_empty() {
+            let mut j = 0;
+            for i in 1..v.len() {
+                if v[i].0 <= v[j].1 {
+                    v[j].1 = v[j].1.max(v[i].1);
+                } else {
+                    j += 1;
+                    v[j] = v[i];
+                }
+            }
+            v.truncate(j + 1);
+        }
+        let seq = ps.seq;
+        ps.seq += 1;
+        {
+            let mut g = PRE_SUBS.lock();
+            let walked = WALKED.load(Ordering::Acquire);
+            while g.first_key_value().is_some_and(|(&k, _)| k < walked) {
+                g.pop_first();
+            }
+            g.insert(seq, sub);
+        }
+        PREWALKED.store(seq + 1, Ordering::Release);
+        PRE_STATS[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// `walk`'s register state and command buffers without its records and ops: each command's written
+/// ranges into `sub`.
+fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, sub: &mut PreSub) {
+    let (mut addr, mut dwords) = (addr, dwords);
+    let (mut regs, mut ds) = ps.queues.remove(&queue).unwrap_or_default();
+    let mut chains = 0u32;
+    loop {
+        if depth > 4 || addr == 0 || dwords == 0 || !crate::gpu::cp::guest_readable(addr, 4 * dwords as u64) {
+            break;
+        }
+        let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+        let mut next: Option<(u64, u32)> = None;
+        for p in Walk::new(words) {
+            let Ok(p) = p else { break };
+            let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
+            match cmd {
+                Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) => pre_stage(&regs, 0, sub),
+                Some(Command::Draw { .. } | Command::DrawIndirect { .. }) => {
+                    pre_stage(&regs, 2, sub);
+                    pre_stage(&regs, 1, sub);
+                }
+                Some(Command::Call { addr: a, dwords: n, chain: true }) => {
+                    next = Some((a, n));
+                    break;
+                }
+                Some(Command::Call { addr: a, dwords: n, chain: false }) => {
+                    ps.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                    pre_walk(ps, queue, a, n, depth + 1, sub);
+                    let (r, d) = ps.queues.remove(&queue).unwrap_or_default();
+                    regs = r;
+                    ds = d;
+                }
+                Some(Command::ClearState) => clear_context(&mut regs),
+                Some(Command::Private { op: 12, args }) => {
+                    let stack = ps.ctx_stacks.entry(queue).or_default();
+                    match args.first().copied() {
+                        Some(0) => clear_context(&mut regs),
+                        Some(1) => stack.push(regs.ctx.clone()),
+                        Some(2) => {
+                            if let Some(c) = stack.pop() {
+                                regs.ctx = c;
+                            }
+                        }
+                        Some(3) => {
+                            stack.push(regs.ctx.clone());
+                            clear_context(&mut regs);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Command::Effect { op, payload }) => pre_effect(op, &payload, sub),
+                _ => {}
+            }
+        }
+        match next {
+            Some((a, n)) if chains < 65536 => {
+                chains += 1;
+                addr = a;
+                dwords = n;
+            }
+            _ => break,
+        }
+    }
+    ps.queues.insert(queue, (regs, ds));
+}
+
+/// A stage's written buffer ranges, as the walk notes them (`record`, then the executor's front's
+/// `exec::wb_filter`).
+fn pre_stage(regs: &Regs, kind: u8, sub: &mut PreSub) {
+    let (pgm, rsrc2_reg, user_reg, user_max) = stage_regs(kind);
+    let lo = regs.get(Space::Sh, pgm) as u64;
+    let hi = regs.get(Space::Sh, pgm + 1) as u64;
+    let addr = (lo | ((hi & 0xFF) << 32)) << 8;
+    let rsrc2 = regs.get(Space::Sh, rsrc2_reg);
+    let nuser = user_count(kind, rsrc2);
+    let found = PRE_PROGS.read().as_ref().and_then(|m| m.get(&(addr, kind, nuser)).copied());
+    let Some(made) = found else {
+        sub.unknown = true;
+        return;
+    };
+    let Some((prog, w)) = made else { return };
+    if !prog.plan.resources.iter().any(|r| r.written) {
+        return;
+    }
+    let user: Vec<u32> = (0..(nuser as usize).min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+    let wr: Vec<(u64, u64)> = w.buffer_ranges(&user, addr, &mut Guest).into_iter().filter(|&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
+    for (a, n) in super::exec::wb_filter(&wr) {
+        sub.ranges.push((a, a + n));
+    }
+}
+
+/// The CP's writes the walk notes for the title's reads (`exec::Front::effect`: RELEASE_MEM's and
+/// WRITE_DATA's data, DMA_DATA's destination, the last whatever its other fields).
+fn pre_effect(opc: u32, p: &[u32], sub: &mut PreSub) {
+    let w = |k: usize| p.get(k).copied().unwrap_or(0);
+    let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+    match opc {
+        pm4::op::RELEASE_MEM => {
+            let a = a64(w(2) & !3, w(3));
+            match (w(1) >> 29) & 7 {
+                1 => sub.ranges.push((a, a + 4)),
+                2 => sub.ranges.push((a, a + 8)),
+                _ => {}
+            }
+        }
+        pm4::op::WRITE_DATA => {
+            let c = w(0);
+            if matches!((c >> 8) & 0xF, 1 | 2 | 5) && p.len() > 3 {
+                let a = a64(w(1), w(2));
+                let n = if (c >> 16) & 1 != 0 { 1 } else { p.len() as u64 - 3 };
+                sub.ranges.push((a, a + 4 * n));
+            }
+        }
+        pm4::op::DMA_DATA => {
+            let bytes = (w(5) & 0x03FF_FFFF) as u64;
+            let dst = a64(w(3), w(4));
+            if bytes != 0 {
+                sub.ranges.push((dst, dst.saturating_add(bytes)));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether any of the sorted, merged ranges `v` overlaps [a, b).
+fn overlaps_sorted(v: &[(u64, u64)], a: u64, b: u64) -> bool {
+    let i = v.partition_point(|r| r.1 <= a);
+    i < v.len() && v[i].0 < b
+}
+
+/// Whether the title's read of `ranges` ((address, bytes)) may go on without waiting for the walk:
+/// every submission handed over so far pre-walked (waited for, at most `limit`), and none the walk
+/// has not finished writes them or has writes the pre-walk could not work out. None when the
+/// pre-walk is off.
+pub fn prewalk_clear(ranges: &[(u64, u64)], limit: std::time::Duration) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    if prewalk_mode() == 0 {
+        return None;
+    }
+    let target = ENQUEUED.load(Ordering::Acquire);
+    let t = Instant::now();
+    while PREWALKED.load(Ordering::Acquire) < target {
+        if t.elapsed() > limit || crate::gpu::shutting_down() {
+            PRE_STATS[1].fetch_add(1, Ordering::Relaxed);
+            return Some(false);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(20));
+    }
+    // (The walk may have passed the target since: later submissions handed over meanwhile.)
+    let walked = WALKED.load(Ordering::Acquire).min(target);
+    let clear = {
+        let g = PRE_SUBS.lock();
+        g.range(walked..target).all(|(_, s)| !s.unknown && ranges.iter().all(|&(a, n)| n == 0 || !overlaps_sorted(&s.ranges, a, a.saturating_add(n))))
+    };
+    PRE_STATS[if clear { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    Some(clear)
+}
+
+/// `DS_NATIVE_PREWALK=check`: the ranges the walk notes for the submission it is walking, each
+/// looked up in the pre-walk's (`exec::note_writers`).
+pub fn prewalk_verify(ranges: &[(u64, u64)], queue: u32) {
+    use std::sync::atomic::Ordering;
+    if prewalk_mode() != 2 || ranges.is_empty() {
+        return;
+    }
+    let seq = WALKED.load(Ordering::Acquire);
+    // (The pre-walk may still be on this submission: waited for, so that every range is checked.)
+    let t = Instant::now();
+    while PREWALKED.load(Ordering::Acquire) <= seq && t.elapsed() < std::time::Duration::from_millis(200) {
+        std::thread::sleep(std::time::Duration::from_micros(20));
+    }
+    let g = PRE_SUBS.lock();
+    let Some(s) = g.get(&seq) else {
+        PRE_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if s.unknown {
+        return;
+    }
+    for &(a, n) in ranges {
+        if n == 0 {
+            continue;
+        }
+        let b = a.saturating_add(n);
+        let i = s.ranges.partition_point(|r| r.1 <= a);
+        if i < s.ranges.len() && s.ranges[i].0 <= a && b <= s.ranges[i].1 {
+            continue;
+        }
+        let k = PRE_STATS[2].fetch_add(1, Ordering::Relaxed);
+        if k < 12 {
+            let near: Vec<String> = s.ranges.iter().skip(i.saturating_sub(2)).take(4).map(|r| format!("[{:#x}, {:#x})", r.0, r.1)).collect();
+            crate::warn!("native shadow: the pre-walk did not find a range the walk notes written: [{a:#x}, {b:#x}) of queue {queue:#x}, submission {seq}; its ranges near it: {}", near.join(" "));
+        }
+    }
+}
+
 static WALK_TX: OnceLock<std::sync::mpsc::SyncSender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
 /// The walk's thread's id (the guest profiler's `DS_PROFILE_EXEC=1`).
 pub static WALK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -884,9 +1179,21 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             crate::info!("native shadow: alone mode: submissions walked on a thread of their own (at most {WALK_QUEUE} ahead)");
             tx
         });
+        // (The pre-walk gets each submission first, in the same order as the walk.)
+        let order = SUBMIT_ORDER.lock();
         let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if prewalk_mode() != 0 {
+            let ptx = PRE_TX.get_or_init(|| {
+                let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>)>();
+                std::thread::Builder::new().name("native-prewalk".into()).spawn(move || prewalk_thread(prx)).expect("the native pre-walk's thread");
+                crate::info!("native shadow: alone mode: each submission pre-walked for its written ranges (DS_NATIVE_PREWALK)");
+                ptx
+            });
+            let _ = ptx.send((queue, buffers.to_vec()));
+        }
         let t = Instant::now();
         let _ = tx.send((queue, buffers.to_vec()));
+        drop(order);
         let blocked = t.elapsed();
         SEND_BLOCKED_NS.fetch_add(blocked.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // (The timeline's flips: the title's side, its hand-over and the walk's backlog then.)

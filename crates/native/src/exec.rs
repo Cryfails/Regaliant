@@ -1060,6 +1060,11 @@ impl Exec {
         }
     }
 
+    /// Whether a command buffer is being recorded.
+    pub fn recording(&self) -> bool {
+        self.cb.is_some()
+    }
+
     /// Submits the command buffer being recorded (the mirror's claimed pages
     /// bound first).
     pub fn flush(&mut self) -> Result<(), String> {

@@ -171,6 +171,45 @@ impl Regs {
     }
 }
 
+/// A packet's payload words as a command keeps them: up to `WORDS_INLINE` in place (nearly every
+/// effect and indirect draw), more on the heap. A copy on the heap a packet was ~3% of the walk in
+/// heavy views (run -020852).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Words {
+    Inline(u8, [u32; WORDS_INLINE]),
+    Heap(Vec<u32>),
+}
+
+pub const WORDS_INLINE: usize = 15;
+
+impl Words {
+    pub fn new(s: &[u32]) -> Words {
+        if s.len() <= WORDS_INLINE {
+            let mut w = [0u32; WORDS_INLINE];
+            w[..s.len()].copy_from_slice(s);
+            Words::Inline(s.len() as u8, w)
+        } else {
+            Words::Heap(s.to_vec())
+        }
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Words::Inline(n, w) => &w[..*n as usize],
+            Words::Heap(v) => v,
+        }
+    }
+}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// What a packet asks of the executor (register writes are applied by the
 /// walk itself).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +223,7 @@ pub enum Command {
     /// for indexed draws from INDEX_BASE (DRAW_INDEX_OFFSET_2's offset added).
     Draw { kind: u32, count: u32, offset: u32, initiator: u32 },
     /// An indirect draw from the indirect base (`offset`), `count` draws for multi forms.
-    DrawIndirect { kind: u32, offset: u32, count: u32, stride: u32, payload: Vec<u32> },
+    DrawIndirect { kind: u32, offset: u32, count: u32, stride: u32, payload: Words },
     /// A call of another command buffer; `chain`: a jump (INDIRECT_BUFFER's
     /// chain bit, 20 of its control word): the CP runs nothing after it in
     /// this buffer, as main's `Flow::Chain`.
@@ -192,9 +231,9 @@ pub enum Command {
     /// Synchronization and CP effects, as their payload: the executor's to
     /// perform in order (WAIT_REG_MEM, RELEASE_MEM, ACQUIRE_MEM, EVENT_WRITE,
     /// WRITE_DATA, COPY_DATA, DMA_DATA, COND_EXEC, COND_WRITE, ...).
-    Effect { op: u32, payload: Vec<u32> },
+    Effect { op: u32, payload: Words },
     /// A private NOP: the port's driver operation and its arguments.
-    Private { op: u32, args: Vec<u32> },
+    Private { op: u32, args: Words },
     /// CLEAR_STATE: the context registers back to their clear-state values
     /// (the walker's to apply: the values are the driver's).
     ClearState,
@@ -264,8 +303,16 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
             };
             let a = arg(0)? as u64 | ((arg(1)? as u64 & 0xFFFF) << 32);
             let n = arg(2)? as usize;
-            let mut pairs = vec![0u32; 2 * n];
-            if n > 0 && !read(a, &mut pairs) {
+            // (On the stack up to 64 pairs: a list on the heap a packet was ~1% of the walk.)
+            let mut stack = [0u32; 128];
+            let mut heap = Vec::new();
+            let pairs: &mut [u32] = if 2 * n <= stack.len() {
+                &mut stack[..2 * n]
+            } else {
+                heap.resize(2 * n, 0);
+                &mut heap
+            };
+            if n > 0 && !read(a, pairs) {
                 return Err(format!("{:#x} at {}: register pairs at {a:#x} ({n}) not readable", p.op, p.at));
             }
             for k in 0..n {
@@ -316,14 +363,14 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
             Some(Command::Draw { kind: p.op, count: arg(3)?, offset: 0, initiator: arg(4)? })
         }
         op::DRAW_INDEX_OFFSET_2 => Some(Command::Draw { kind: p.op, count: arg(2)?, offset: arg(1)?, initiator: arg(3)? }),
-        op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => Some(Command::DrawIndirect { kind: p.op, offset: arg(0)?, count: 1, stride: 0, payload: w.to_vec() }),
-        op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => Some(Command::DrawIndirect { kind: p.op, offset: arg(0)?, count: w.get(3).copied().unwrap_or(1), stride: w.get(6).copied().unwrap_or(0), payload: w.to_vec() }),
+        op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => Some(Command::DrawIndirect { kind: p.op, offset: arg(0)?, count: 1, stride: 0, payload: Words::new(w) }),
+        op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => Some(Command::DrawIndirect { kind: p.op, offset: arg(0)?, count: w.get(3).copied().unwrap_or(1), stride: w.get(6).copied().unwrap_or(0), payload: Words::new(w) }),
         op::INDIRECT_BUFFER => Some(Command::Call { addr: (arg(0)? & !3) as u64 | ((arg(1)? as u64 & 0xFFFF) << 32), dwords: arg(2)? & 0xF_FFFF, chain: arg(2)? & (1 << 20) != 0 }),
         op::NOP => match (w.first(), w.get(1)) {
-            (Some(&DS_MAGIC), Some(&pop)) => Some(Command::Private { op: pop, args: w[2..].to_vec() }),
+            (Some(&DS_MAGIC), Some(&pop)) => Some(Command::Private { op: pop, args: Words::new(&w[2..]) }),
             _ => None,
         },
-        op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::RELEASE_MEM | op::ACQUIRE_MEM | op::EVENT_WRITE | op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::COND_EXEC | op::COND_WRITE | op::PFP_SYNC_ME | op::REWIND | op::SET_PREDICATION | op::LOAD_SH_REG | op::LOAD_CONTEXT_REG | op::SET_SH_REG_OFFSET => Some(Command::Effect { op: p.op, payload: w.to_vec() }),
+        op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::RELEASE_MEM | op::ACQUIRE_MEM | op::EVENT_WRITE | op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::COND_EXEC | op::COND_WRITE | op::PFP_SYNC_ME | op::REWIND | op::SET_PREDICATION | op::LOAD_SH_REG | op::LOAD_CONTEXT_REG | op::SET_SH_REG_OFFSET => Some(Command::Effect { op: p.op, payload: Words::new(w) }),
         op::CLEAR_STATE => Some(Command::ClearState),
         op::CONTEXT_CONTROL | op::DRAW_INDEX_MULTI_AUTO => None,
         o => return Err(format!("opcode {o:#x} at {} is not handled", p.at)),

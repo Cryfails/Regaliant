@@ -1471,6 +1471,17 @@ fn chunk_us() -> u64 {
 /// a run of neighbouring windows due (at most `LOOK_RUN_MAX` of them).
 /// `DS_NATIVE_TAKE_OWNERS=1` (diagnosis): the takes counted by the engine allocator owning their
 /// pages (looks, looks finding writes, pages copied), reported with the executor's work.
+/// Where in its frame a submission falls for `take_owners`: the first, the 2nd-4th, the 5th-11th,
+/// later.
+fn frame_bucket(subs: u64) -> u8 {
+    match subs {
+        0 => 0,
+        1..=3 => 1,
+        4..=10 => 2,
+        _ => 3,
+    }
+}
+
 fn take_owners() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_OWNERS").ok().as_deref() == Some("1"))
@@ -5075,7 +5086,7 @@ impl Front {
         self.exact || (continuous() && (alone() || self.flips >= check_from()) && !self.paused)
     }
 
-    pub(super) fn dispatch(&mut self, regs: &::native::pm4::Regs, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32, srcs: ::native::record::Sources) {
+    pub(super) fn dispatch(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, user: &[u32], code: u64, rec: &[u32], out: &::native::record::Outcome, groups: Groups, initiator: u32, srcs: ::native::record::Sources) {
         if !self.active() {
             return;
         }
@@ -5310,8 +5321,6 @@ impl Front {
         let t_u = Tick::now();
         self.upload(ups);
         self.stats.ns_upload += t_u.elapsed().as_nanos() as u64;
-        let local = [0x207, 0x208, 0x209].map(|r| (regs.get(::native::pm4::Space::Sh, r) & 0xFFFF).max(1));
-        let rsrc2 = regs.get(::native::pm4::Space::Sh, 0x213);
         let wranges: Vec<(u64, u64)> = ranges.iter().filter(|&&(r, _, _)| prog.plan.resources.get(r).is_some_and(|x| x.written)).map(|&(_, b, n)| (b, n)).collect();
         let wranges_note = wranges.clone();
         let t_o = Tick::now();
@@ -5477,6 +5486,17 @@ impl Front {
     /// The draw's end: for the executor when the first slice takes it, else
     /// left out (its writes and targets taint what reads them).
     pub fn draw_end(&mut self, regs: &::native::pm4::Regs, ds: &::native::pm4::DrawState, cmd: &::native::pm4::Command) {
+        self.draw_end_inner(Some((regs, ds, cmd)), None);
+    }
+
+    /// The draw's end with its plan made ahead by the records' pre-walk (`shadow::walk_list`): no
+    /// registers here (the diagnoses that read them are left out).
+    pub fn draw_end_planned(&mut self, planned: Result<super::draws::Plan, &'static str>) {
+        self.draw_end_inner(None, Some(planned));
+    }
+
+    fn draw_end_inner(&mut self, from: Option<(&::native::pm4::Regs, &::native::pm4::DrawState, &::native::pm4::Command)>, planned: Option<Result<super::draws::Plan, &'static str>>) {
+        let regs = from.map(|f| f.0);
         let mut stages = std::mem::take(&mut self.stages);
         if !self.active() {
             return;
@@ -5489,7 +5509,11 @@ impl Front {
             Err("stages not recorded whole")
         } else {
             let writes = stages.iter().any(|s| s.prog.writes);
-            super::draws::plan(regs, ds, cmd, ps.map(|i| stages[i].prog.mrt), writes)
+            match (planned, from) {
+                (Some(p), _) => p,
+                (None, Some((regs, ds, cmd))) => super::draws::plan(regs, ds, cmd, ps.map(|i| stages[i].prog.mrt), writes),
+                (None, None) => Err("no plan and no registers"),
+            }
         };
         let plan = match plan {
             Ok(p) if trace_target().0 != 0 && p.colors.iter().any(|c| c.is_some_and(|c| c.key.base == trace_target().0)) => {
@@ -5535,7 +5559,7 @@ impl Front {
                     let st: Vec<String> = stages.iter().filter(|s| !s.ok).map(|s| format!("{} {:016x}: {}", ["cs", "ps", "vs"][(s.kind).min(2) as usize], s.prog.hash, s.why)).collect();
                     crate::info!("native exec: a draw left out, its stages not recorded whole: {}", st.join("; "));
                 }
-                if self.exact && traced_depth_bound(regs) {
+                if self.exact && regs.is_some_and(traced_depth_bound) {
                     let vsh = vs.map_or(0, |i| stages[i].prog.hash);
                     let psh = ps.map_or(0, |i| stages[i].prog.hash);
                     crate::info!("native exec: trace depth: draw left out ({why}): vs {vsh:016x} ps {psh:016x}");
@@ -5545,7 +5569,7 @@ impl Front {
                 // against the pixel stage's exports.)
                 if why == "no targets and no memory writes" && SKIP_LOGS.load(Ordering::Relaxed) < log_skips() {
                     SKIP_LOGS.fetch_add(1, Ordering::Relaxed);
-                    let r = |byte: u32| regs.get(::native::pm4::Space::Context, (byte - 0x28000) / 4);
+                    let r = |byte: u32| regs.map_or(0, |rg| rg.get(::native::pm4::Space::Context, (byte - 0x28000) / 4));
                     let exports = ps.map(|i| super::draws::mrt_mask(&stages[i].prog.insts));
                     let exp_insts = ps.map_or(0, |i| stages[i].prog.insts.iter().filter(|x| x.enc == rdna::Enc::Exp).count());
                     crate::info!(
@@ -5581,7 +5605,9 @@ impl Front {
                         self.taint_base(b, origin);
                     }
                 }
-                self.draw_targets(regs, origin);
+                if let Some(rg) = regs {
+                    self.draw_targets(rg, origin);
+                }
                 self.skipped_draw();
                 return;
             }
@@ -5589,7 +5615,7 @@ impl Front {
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
             *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
-            if traced_depth_bound(regs) {
+            if regs.is_some_and(traced_depth_bound) {
                 crate::info!("native exec: trace depth: draw left out (indirect arguments from left-out work): vs {:016x}", vs.map_or(0, |i| stages[i].prog.hash));
             }
             // (Its arguments' own origin: what left them tainted.)
@@ -5606,7 +5632,9 @@ impl Front {
                     self.taint_base(b, origin);
                 }
             }
-            self.draw_targets(regs, origin);
+            if let Some(rg) = regs {
+                    self.draw_targets(rg, origin);
+                }
             self.skipped_draw();
             return;
         }
@@ -5640,7 +5668,7 @@ impl Front {
         // (`DS_NATIVE_EXEC_TRACE_DEPTH`: an indirect draw's arguments and counts, and the programs
         // that wrote their pages in the frame so far; the arguments' first record as the walk sees
         // them.)
-        if self.exact && traced_depth_bound(regs) && !plan.reads.is_empty() && self.stats.arg_traces < 40 {
+        if self.exact && regs.is_some_and(traced_depth_bound) && !plan.reads.is_empty() && self.stats.arg_traces < 40 {
             self.stats.arg_traces += 1;
             let vsh = stages[vs.unwrap()].prog.hash;
             let mut parts: Vec<String> = Vec::new();
@@ -5654,7 +5682,7 @@ impl Front {
         }
         let mut xdump: Option<(u64, Vec<(String, u64, u64)>)> = None;
         let mut is_target = false;
-        if self.exact && traced_depth_bound(regs) {
+        if self.exact && regs.is_some_and(traced_depth_bound) {
             self.stats.depth_walked += 1;
             let t = BISECT_TARGET.load(Ordering::Relaxed);
             is_target = depth_bisect_on() && t != 0 && t == self.stats.depth_walked && !self.target_dumped;
@@ -5663,7 +5691,7 @@ impl Front {
             && self.stats.depth_walked >= trace_depth_from()
             && (trace_depth_vs().is_empty() || vs.is_some_and(|i| trace_depth_vs().contains(&stages[i].prog.hash)))
             && (!trace_depth_indirect() || !plan.reads.is_empty());
-        if self.exact && traced_depth_bound(regs) && (eligible || is_target) {
+        if self.exact && regs.is_some_and(traced_depth_bound) && (eligible || is_target) {
             if is_target {
                 self.target_dumped = true;
                 crate::info!("native exec: depth bisect: the found draw, number {} of the checked frame's into the traced depth, traced", self.stats.depth_walked);
@@ -5860,7 +5888,7 @@ impl Front {
                     self.taint_base(d.key.base, (false, draw_prog));
                 }
             }
-            let r = |byte: u32| regs.get(::native::pm4::Space::Context, (byte - 0x28000) / 4);
+            let r = |byte: u32| regs.map_or(0, |rg| rg.get(::native::pm4::Space::Context, (byte - 0x28000) / 4));
             if plan.dynamic.s_test && (r(0x28430) | r(0x28434)) & 0x00FF_0000 != 0 {
                 let stencil_base = ((r(0x2804C) as u64) << 8) | ((r(0x2806C) as u64 & 0xFF) << 40);
                 self.taint_base(stencil_base, (false, draw_prog));
@@ -6933,7 +6961,9 @@ struct XStats {
     t_kinds: [Duration; 16],
     /// `take_owners`: the takes by the engine allocator owning their pages: looks, looks that
     /// found pages written, pages copied.
-    take_by_owner: HashMap<u8, [u64; 3]>,
+    take_by_owner: HashMap<(u8, u8), [u64; 3]>,
+    /// Submissions ended since the last flip (`take_owners`: where in its frame a take falls).
+    subs_in_frame: u64,
     /// The ops' time by queue: the first 8 queues met, in the order met (`run_op`), for whether
     /// the queues' recording could go on threads of their own.
     t_queues: [Duration; 8],
@@ -8041,10 +8071,17 @@ impl Run {
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21));
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
-                let mut v: Vec<(u8, [u64; 3])> = self.stats.take_by_owner.drain().collect();
-                v.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(b.1[0].cmp(&a.1[0])));
-                let parts: Vec<String> = v.iter().take(12).map(|(o, c)| format!("{} {:.0}/{:.0}/{:.0}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), c[0] as f64 / fl, c[1] as f64 / fl, c[2] as f64 / fl)).collect();
-                crate::info!("native exec: the takes by allocator, a flip over the last {} flips (looks, of them finding writes, pages copied): {}", fl as u64, parts.join("; "));
+                let mut by: HashMap<u8, [[u64; 3]; 4]> = HashMap::new();
+                for ((o, b), c) in self.stats.take_by_owner.drain() {
+                    let e = by.entry(o).or_insert([[0; 3]; 4]);
+                    for k in 0..3 {
+                        e[b as usize][k] += c[k];
+                    }
+                }
+                let mut v: Vec<(u8, [[u64; 3]; 4])> = by.into_iter().collect();
+                v.sort_by_key(|(_, e)| std::cmp::Reverse(e.iter().map(|x| x[2]).sum::<u64>()));
+                let parts: Vec<String> = v.iter().take(8).map(|(o, e)| format!("{}: {}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), (0..4).map(|b| format!("{:.0}/{:.0}/{:.0}", e[b][0] as f64 / fl, e[b][1] as f64 / fl, e[b][2] as f64 / fl)).collect::<Vec<_>>().join(" | "))).collect();
+                crate::info!("native exec: the takes by allocator, a flip over the last {} flips, by the submission's place in its frame (first | 2nd-4th | 5th-11th | later: looks, of them finding writes, pages copied): {}", fl as u64, parts.join("; "));
             }
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
@@ -8400,7 +8437,8 @@ impl Run {
             let mut w = Vec::new();
             if super::ww::dirty(w0, w1, &mut w) {
                 if take_owners() {
-                    let e = self.stats.take_by_owner.entry(crate::engine::owner(w0 << 12)).or_insert([0; 3]);
+                    let b = frame_bucket(self.stats.subs_in_frame);
+                    let e = self.stats.take_by_owner.entry((crate::engine::owner(w0 << 12), b)).or_insert([0; 3]);
                     e[0] += 1;
                     e[1] += (!w.is_empty()) as u64;
                 }
@@ -8471,7 +8509,8 @@ impl Run {
         pages.dedup();
         if take_owners() {
             for &p in &pages {
-                self.stats.take_by_owner.entry(crate::engine::owner(p << 12)).or_insert([0; 3])[2] += 1;
+                let b = frame_bucket(self.stats.subs_in_frame);
+                self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 3])[2] += 1;
             }
         }
         for &p in &pages {
@@ -8996,6 +9035,7 @@ impl Run {
                 Ok(())
             }
             Op::Flip(buffer, tag) => {
+                self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 // (Why batches of writing draws were not joined, every 600 flips: `gfx::JOIN_WHY`.)
                 if self.flips % 600 == 0 {
@@ -9268,6 +9308,7 @@ impl Run {
                 Ok(())
             }
             Op::End => {
+                self.stats.subs_in_frame += 1;
                 if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                     let queued: usize = self.queues.values().map(|v| v.len()).sum();
                     crate::info!("native exec: timeline: queue {q:#x} submission recorded ({queued} ops queued, executor flip {})", self.flips);

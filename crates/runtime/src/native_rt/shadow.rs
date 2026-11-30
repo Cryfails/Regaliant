@@ -433,6 +433,70 @@ fn pre_records() -> u8 {
     })
 }
 
+/// A dispatch's group size (COMPUTE_NUM_THREAD_X/Y/Z) from the registers.
+fn dispatch_local(regs: &Regs) -> [u32; 3] {
+    [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1))
+}
+
+/// `DS_NATIVE_WALK_LIST=0`: the walk decodes every submission itself, takes the records the
+/// pre-walk wrote command by command and makes each draw's plan, as before 2026-11-30 night.
+/// Otherwise the records' pre-walk hands the walk each submission as a list of decoded commands
+/// (`PreCmd`: stages with their records, dispatches' sizes, draws' plans, effects, flips), and the
+/// walk runs the executor's front over it with no registers, no second decode and no lookups
+/// (`walk_list`). In steady play the walk is the frame's critical path (the title waits for each
+/// frame's GPU work): ~40 ms a flip at Sec01, of which the decode, the records' hand-over and the
+/// plans were ~a quarter, the pre-walk's thread ~38% busy (NATIVE-FINDINGS.md 2026-11-30 ~21:10).
+fn walk_list_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WALK_LIST").ok().as_deref() != Some("0") && walk_thread() && prewalk_mode() == 1 && prewalk_split() && pre_records() == 1)
+}
+
+/// A stage the records' pre-walk decoded for the walk's list (`walk_list`).
+enum PreStage {
+    /// Its record written: the program, its writer, its address and the record.
+    Done { kind: u8, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, rec: std::sync::Arc<PreRec> },
+    /// A program the walk has not made yet, or a record the pre-walk could not write: the walk
+    /// makes and writes it, `record`'s way.
+    Raw { kind: u8, addr: u64, nuser: u16, user: Vec<u32> },
+    /// A program made before that failed.
+    Missing { kind: u8, addr: u64 },
+}
+
+/// A command the records' pre-walk decoded, in its submission's order (`walk_list`).
+enum PreCmd {
+    Dispatch { stage: PreStage, groups: ::native::exec::Groups, initiator: u32, local: [u32; 3], rsrc2: u32 },
+    Draw { stages: Vec<PreStage>, planned: Result<super::draws::Plan, &'static str> },
+    /// A draw with a stage the walk makes: the registers its plan needs.
+    DrawRaw { stages: Vec<PreStage>, regs: Box<Regs>, ds: DrawState, cmd: Command },
+    Effect { op: u32, payload: pm4::Words },
+    Cond(Option<u64>),
+    Flip { args: pm4::Words, at: u64 },
+    Lod(pm4::Words),
+}
+
+/// The records' pre-walk's commands for the walk, in chunks as it decodes them: (submission, the
+/// chunk, the submission's last). In the walk's order, so the walk reads them as they come; whole
+/// submissions made the walk wait for each before it began it (-204135: the walk ~4-5 ms a flip
+/// slower though its commands took less).
+static PRE_CHUNKS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>)> = OnceLock::new();
+/// The commands a chunk holds before it is handed over.
+const PRE_CHUNK: usize = 32;
+/// The walk's waits for a chunk: count and nanoseconds.
+static LIST_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>) {
+    PRE_CHUNKS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (parking_lot::Mutex::new(tx), parking_lot::Mutex::new(rx))
+    })
+}
+
+/// The pre-walk's commands so far handed to the walk (`last`: the submission's end).
+fn pre_send(ps: &mut PreState, last: bool) {
+    let chunk = std::mem::take(&mut ps.list);
+    let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
+}
+
 /// A record the pre-walk wrote: its program, user words, words, sources, outcome and image owners.
 struct PreRec {
     addr: u64,
@@ -741,8 +805,8 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 }
             }
             match (kind, &r, cmd) {
-                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
-                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
+                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
+                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
                 (0, _, _) => f.no_program(addr, || match &r { Err(e) => format!("its record not written: {e:?}"), Ok(_) => "not a dispatch command".to_string() }),
                 _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
             }
@@ -1037,6 +1101,170 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
     st.queues.insert(queue, (regs, ds));
 }
 
+/// The walk over a submission's list from the records' pre-walk (`walk_list_on`): the executor's
+/// front gets each command as `walk` and `record` give it, from what the pre-walk decoded.
+fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
+    let t0 = Instant::now();
+    let mut in_records = 0u64;
+    for cmd in list {
+        match cmd {
+            PreCmd::Dispatch { stage, groups, initiator, local, rsrc2 } => {
+                st.frame.commands += 1;
+                st.frame.dispatches += 1;
+                let t = super::exec::Tick::now();
+                list_stage(st, stage, Some((groups, initiator, local, rsrc2)));
+                let ns = t.elapsed().as_nanos() as u64;
+                in_records += ns;
+                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+                if let Some(f) = st.exec.as_mut() {
+                    f.stream();
+                }
+            }
+            PreCmd::Draw { stages, planned } => {
+                st.frame.commands += 1;
+                st.frame.draws += 1;
+                if let Some(f) = st.exec.as_mut() {
+                    f.draw_begin();
+                }
+                let t = super::exec::Tick::now();
+                for s in stages {
+                    list_stage(st, s, None);
+                }
+                let ns = t.elapsed().as_nanos() as u64;
+                in_records += ns;
+                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+                if let Some(f) = st.exec.as_mut() {
+                    f.draw_end_planned(planned);
+                    f.stream();
+                }
+            }
+            PreCmd::DrawRaw { stages, regs, ds, cmd } => {
+                st.frame.commands += 1;
+                st.frame.draws += 1;
+                if let Some(f) = st.exec.as_mut() {
+                    f.draw_begin();
+                }
+                let t = super::exec::Tick::now();
+                for s in stages {
+                    list_stage(st, s, None);
+                }
+                let ns = t.elapsed().as_nanos() as u64;
+                in_records += ns;
+                st.frame.record_ns.push(ns.min(u32::MAX as u64) as u32);
+                if let Some(f) = st.exec.as_mut() {
+                    f.draw_end(&regs, &ds, &cmd);
+                    f.stream();
+                }
+            }
+            PreCmd::Effect { op, payload } => {
+                if let Some(f) = st.exec.as_mut() {
+                    f.effect(op, &payload);
+                }
+            }
+            PreCmd::Cond(a) => {
+                if let Some(f) = st.exec.as_mut() {
+                    f.cond(a);
+                }
+            }
+            PreCmd::Flip { args, at } => {
+                // (As `walk` makes it: handle, display buffer index and argument.)
+                let buffer = args.get(1).and_then(|&i| crate::hle::libs::videoout::display_buffer(i as i32)).map(|(b, _)| b.addr);
+                let tag = super::compare::walked_flip(at);
+                let fa = (args.len() >= 5).then(|| (args[0] as i32, args[1] as i32, (args[3] as u64 | (args[4] as u64) << 32) as i64));
+                if let Some(f) = st.exec.as_mut() {
+                    f.flip(buffer, tag, fa);
+                }
+                flip(st);
+            }
+            PreCmd::Lod(args) => {
+                if let Some(f) = st.exec.as_mut() {
+                    f.lod_stats(&args);
+                }
+            }
+        }
+    }
+    st.frame.walk_ns += (t0.elapsed().as_nanos() as u64).saturating_sub(in_records);
+}
+
+/// A stage from the walk's list to the executor's front (`record`'s hand-over); a dispatch's
+/// groups, initiator, group size and RSRC2 with `disp`.
+fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Groups, u32, [u32; 3], u32)>) {
+    use std::sync::atomic::Ordering;
+    let views = |f: &mut super::exec::Front| {
+        if VIEWS_NEW.swap(false, Ordering::AcqRel) {
+            let (nv, nsm) = {
+                let mut g = reg();
+                (std::mem::take(&mut g.new_views), std::mem::take(&mut g.new_samplers))
+            };
+            if !nv.is_empty() || !nsm.is_empty() {
+                f.views(nv, nsm);
+            }
+        }
+    };
+    let add = |st: &mut State, o: &Outcome| {
+        let f = &mut st.frame.out;
+        f.read += o.read;
+        f.unread += o.unread;
+        f.unresolved += o.unresolved;
+        f.unplaced += o.unplaced;
+    };
+    match stage {
+        PreStage::Done { kind, prog, w, addr, rec } => {
+            PRE_REC_STATS[0].fetch_add(1, Ordering::Relaxed);
+            add(st, &rec.outcome);
+            if let Some(f) = st.exec.as_mut() {
+                f.image_owners(&rec.owners);
+                views(f);
+                match disp {
+                    Some((groups, initiator, local, rsrc2)) => f.dispatch(local, rsrc2, prog, w, &rec.user, addr, &rec.rec, &rec.outcome, groups, initiator, rec.srcs.clone()),
+                    None => f.stage(kind, prog, w, &rec.user, addr, &rec.rec, Some(&rec.outcome), None, rec.srcs.clone()),
+                }
+            }
+        }
+        PreStage::Raw { kind, addr, nuser, user } => {
+            PRE_REC_STATS[1].fetch_add(1, Ordering::Relaxed);
+            let Some((prog, w)) = program(st, kind, addr, nuser) else {
+                st.frame.failed_stages += 1;
+                if disp.is_some() {
+                    if let Some(f) = st.exec.as_mut() {
+                        f.no_program(addr, || "no program at its address".to_string());
+                    }
+                }
+                return;
+            };
+            let n = w.dwords();
+            let mut buf = vec![0u32; n];
+            let mut srcs = ::native::record::Sources::default();
+            let (r, owners) = {
+                let mut g = reg();
+                g.cmd_owners.clear();
+                let r = w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+                (r, g.cmd_owners.clone())
+            };
+            if let Ok(o) = &r {
+                add(st, o);
+            }
+            if let Some(f) = st.exec.as_mut() {
+                f.image_owners(&owners);
+                views(f);
+                match (disp, &r) {
+                    (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, &user, addr, &buf, o, groups, initiator, srcs),
+                    (Some(_), Err(e)) => f.no_program(addr, || format!("its record not written: {e:?}")),
+                    (None, _) => f.stage(kind, prog, w, &user, addr, &buf, r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
+                }
+            }
+        }
+        PreStage::Missing { kind: _, addr } => {
+            st.frame.failed_stages += 1;
+            if disp.is_some() {
+                if let Some(f) = st.exec.as_mut() {
+                    f.no_program(addr, || "no program at its address".to_string());
+                }
+            }
+        }
+    }
+}
+
 /// `DS_NATIVE_STREAM_REUSE=1` (diagnosis): how much of each flip's command stream is the flip
 /// before's, chunk by chunk (`State::chunks_now`): what reusing unchanged streams could skip.
 fn stream_reuse() -> bool {
@@ -1216,6 +1444,9 @@ struct PreState {
     /// of GPU results wait for those, `prewalk_clear`), the records written ahead, or both.
     ranges: bool,
     records: bool,
+    /// The records' thread with `walk_list_on`: this submission's decoded commands for the walk.
+    list_on: bool,
+    list: Vec<PreCmd>,
 }
 
 /// `DS_NATIVE_PREWALK_SPLIT=0`: one pre-walk thread finds a submission's written ranges and writes
@@ -1231,7 +1462,10 @@ fn prewalk_split() -> bool {
 fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges: bool, records: bool) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
-    let mut ps = PreState { ranges, records, ..Default::default() };
+    let mut ps = PreState { ranges, records, list_on: records && walk_list_on(), ..Default::default() };
+    if ps.list_on {
+        crate::info!("native shadow: alone mode: the records' pre-walk hands the walk each submission's decoded commands (DS_NATIVE_WALK_LIST)");
+    }
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
         let mut sub = PreSub { ranges: Vec::new(), unknown: false };
@@ -1264,6 +1498,9 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
                 }
             }
             v.truncate(j + 1);
+        }
+        if ps.list_on {
+            pre_send(&mut ps, true);
         }
         let seq = ps.seq;
         ps.seq += 1;
@@ -1301,23 +1538,74 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
         }
         let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
         let mut next: Option<(u64, u32)> = None;
+        // (The walk's list: the dword a COND_EXEC's packets end before, as `walk` keeps it.)
+        let mut cond_end: Option<usize> = None;
         for p in Walk::new(words) {
             let Ok(p) = p else { break };
+            if ps.list_on && cond_end.is_some_and(|e| p.at >= e) {
+                cond_end = None;
+                ps.list.push(PreCmd::Cond(None));
+            }
             let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
             match cmd {
-                Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) => {
+                Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
                     let idx = ps.cmd_idx;
                     ps.cmd_idx += 1;
-                    pre_stage(ps, &regs, 0, sub, idx);
+                    if ps.list_on {
+                        let stage = pre_stage_list(ps, &regs, 0);
+                        let (groups, initiator) = match c {
+                            Command::Dispatch { groups, initiator } => (::native::exec::Groups::Direct(groups), initiator),
+                            Command::DispatchIndirect { addr, initiator } => (::native::exec::Groups::Indirect(addr), initiator),
+                            _ => unreachable!(),
+                        };
+                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local: dispatch_local(&regs), rsrc2: regs.get(Space::Sh, 0x213) });
+                        if ps.list.len() >= PRE_CHUNK {
+                            pre_send(ps, false);
+                        }
+                    } else {
+                        pre_stage(ps, &regs, 0, sub, idx);
+                    }
                     pre_done(ps, idx);
                 }
-                Some(Command::Draw { .. } | Command::DrawIndirect { .. }) => {
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
                     let idx = ps.cmd_idx;
                     ps.cmd_idx += 1;
-                    pre_stage(ps, &regs, 2, sub, idx);
-                    pre_stage(ps, &regs, 1, sub, idx);
+                    if ps.list_on {
+                        let stages = vec![pre_stage_list(ps, &regs, 2), pre_stage_list(ps, &regs, 1)];
+                        if stages.iter().any(|s| matches!(s, PreStage::Raw { .. })) {
+                            let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone() });
+                            ps.list.push(PreCmd::DrawRaw { stages, regs: copy, ds, cmd: c });
+                        } else {
+                            // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
+                            // whether a stage writes memory.)
+                            let ps_mrt = stages.iter().find_map(|s| match s {
+                                PreStage::Done { kind: 1, prog, .. } => Some(prog.mrt),
+                                _ => None,
+                            });
+                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } if prog.writes));
+                            let planned = if super::draws::on() { super::draws::plan(&regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
+                            ps.list.push(PreCmd::Draw { stages, planned });
+                        if ps.list.len() >= PRE_CHUNK {
+                            pre_send(ps, false);
+                        }
+                        }
+                    } else {
+                        pre_stage(ps, &regs, 2, sub, idx);
+                        pre_stage(ps, &regs, 1, sub, idx);
+                    }
                     pre_done(ps, idx);
                 }
+                Some(Command::Effect { op, payload }) if ps.list_on => {
+                    if op == pm4::op::COND_EXEC && payload.len() >= 4 {
+                        let a = payload[0] as u64 | ((payload[1] as u64) << 32);
+                        cond_end = Some(p.at + 1 + payload.len() + (payload[3] & 0x3FFF) as usize);
+                        ps.list.push(PreCmd::Cond(Some(a)));
+                    } else {
+                        ps.list.push(PreCmd::Effect { op, payload });
+                    }
+                }
+                Some(Command::Private { op: 1, args }) if ps.list_on => ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64 }),
+                Some(Command::Private { op: 10, args }) if ps.list_on && super::exec::alone() => ps.list.push(PreCmd::Lod(args)),
                 Some(Command::Call { addr: a, dwords: n, chain: true }) => {
                     next = Some((a, n));
                     break;
@@ -1351,6 +1639,9 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                 _ => {}
             }
         }
+        if ps.list_on && cond_end.is_some() {
+            ps.list.push(PreCmd::Cond(None));
+        }
         match next {
             Some((a, n)) if chains < 65536 => {
                 chains += 1;
@@ -1377,29 +1668,53 @@ fn pre_record(ps: &mut PreState, w: &'static Writer<'static>, kind: u8, addr: u6
     if CUR_SEQ.load(std::sync::atomic::Ordering::Acquire) > ps.seq {
         return;
     }
+    if let Some(rec) = pre_record_rec(ps, w, kind, addr, user) {
+        PRE_RECS.lock().insert((ps.seq, idx, kind), rec);
+    }
+}
+
+/// A stage's record written by the pre-walk (the last one of its kind again when its program and
+/// user words are the same); None when the writer failed (the walk writes it and meets the error).
+fn pre_record_rec(ps: &mut PreState, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32]) -> Option<std::sync::Arc<PreRec>> {
     let n = w.dwords();
     let k = (kind as usize).min(3);
-    let rec = match ps.last[k].as_ref().filter(|l| l.addr == addr && l.user == user && l.rec.len() == n) {
-        Some(l) => l.clone(),
-        None => {
-            let mut buf = vec![0u32; n];
-            let mut srcs = ::native::record::Sources::default();
-            let (r, owners) = {
-                let mut g = reg();
-                g.cmd_owners.clear();
-                let r = w.write_ex(user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
-                (r, g.cmd_owners.clone())
-            };
-            let Ok(outcome) = r else {
-                ps.last[k] = None;
-                return;
-            };
-            let p = std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf, srcs, outcome, owners });
-            ps.last[k] = Some(p.clone());
-            p
-        }
+    if let Some(l) = ps.last[k].as_ref().filter(|l| l.addr == addr && l.user == user && l.rec.len() == n) {
+        return Some(l.clone());
+    }
+    let mut buf = vec![0u32; n];
+    let mut srcs = ::native::record::Sources::default();
+    let (r, owners) = {
+        let mut g = reg();
+        g.cmd_owners.clear();
+        let r = w.write_ex(user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+        (r, g.cmd_owners.clone())
     };
-    PRE_RECS.lock().insert((ps.seq, idx, kind), rec);
+    let Ok(outcome) = r else {
+        ps.last[k] = None;
+        return None;
+    };
+    let p = std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf, srcs, outcome, owners });
+    ps.last[k] = Some(p.clone());
+    Some(p)
+}
+
+/// A stage of the command at hand for the walk's list (`walk_list_on`).
+fn pre_stage_list(ps: &mut PreState, regs: &Regs, kind: u8) -> PreStage {
+    let (pgm, rsrc2_reg, user_reg, user_max) = stage_regs(kind);
+    let lo = regs.get(Space::Sh, pgm) as u64;
+    let hi = regs.get(Space::Sh, pgm + 1) as u64;
+    let addr = (lo | ((hi & 0xFF) << 32)) << 8;
+    let nuser = user_count(kind, regs.get(Space::Sh, rsrc2_reg));
+    let user: Vec<u32> = (0..(nuser as usize).min(user_max).min(32)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+    let found = PRE_PROGS.read().as_ref().and_then(|m| m.get(&(addr, kind, nuser)).copied());
+    match found {
+        None => PreStage::Raw { kind, addr, nuser, user },
+        Some(None) => PreStage::Missing { kind, addr },
+        Some(Some((prog, w))) => match pre_record_rec(ps, w, kind, addr, &user) {
+            Some(rec) => PreStage::Done { kind, prog, w, addr, rec },
+            None => PreStage::Raw { kind, addr, nuser, user },
+        },
+    }
 }
 
 /// A stage's written buffer ranges, as the walk notes them (`record`, then the executor's front's
@@ -1688,8 +2003,32 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
         l.valid = false;
     }
     st.cmd_idx = 0;
-    for &(addr, dwords) in buffers {
-        walk(st, queue, addr, dwords, 0);
+    if walk_list_on() {
+        let seq = CUR_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        let rx = pre_chunks().1.lock();
+        loop {
+            let t = Instant::now();
+            let Ok((s, chunk, last)) = rx.recv() else { break };
+            let waited = t.elapsed();
+            if waited > std::time::Duration::from_micros(20) {
+                LIST_WAITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                LIST_WAITS[1].fetch_add(waited.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            if s != seq {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::error!("native shadow: the pre-walk's commands of submission {s} met the walk at submission {seq}");
+                }
+            }
+            walk_list(st, queue, chunk);
+            if last {
+                break;
+            }
+        }
+    } else {
+        for &(addr, dwords) in buffers {
+            walk(st, queue, addr, dwords, 0);
+        }
     }
     if let Some(f) = st.exec.as_mut() {
         f.end();

@@ -7271,7 +7271,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2}, of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -7292,6 +7292,7 @@ impl Run {
                 SNAP_PAGES_COPIED.load(Ordering::Relaxed),
                 SNAP_PAGES_SAME.load(Ordering::Relaxed),
                 self.img.stats.refresh_us as f64 / 1e3,
+                self.img.stats.retex_skipped,
                 ms(cur.idle, p.idle),
                 ms(cur.blocked, p.blocked),
                 cur.wait_ns.saturating_sub(p.wait_ns) as f64 / 1e6 / fl,

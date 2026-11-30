@@ -64,6 +64,9 @@ pub struct IStats {
     pub refill_us: u64,
     /// The checks for them (`refresh_changed`), refills included.
     pub refresh_us: u64,
+    /// Flips whose textures were not handed to the refresh's thread, it being still on the last
+    /// ones (`retex_thread`).
+    pub retex_skipped: u64,
     pub sync_failed: u64,
     pub dummies: u64,
     /// Sampled views made again over a depth surface made after them.
@@ -212,6 +215,38 @@ fn same_class(a: vk::Format, b: vk::Format) -> bool {
         (None, None) => texel_size(a) != 0 && texel_size(a) == texel_size(b),
         _ => false,
     }
+}
+
+/// Alone mode: the textures asked of main's cache at each flip (`Reg::refresh_inner`) on a thread
+/// of its own, main's cache hashing their parts and uploading those the title wrote: on the
+/// executor's thread that was ~2.5-4 ms of each heavy flip (`refresh_us`, run -064532), with the
+/// executor the frame's pace since the walk's records are written ahead. What main changes reaches
+/// the executor at its next flip as before; its read-backs of main's textures wait for the
+/// refresh's batch (`MAIN_TEX`).
+/// `DS_NATIVE_ALONE_RETEX_THREAD=0`: on the executor's thread, as before 2026-11-30.
+fn retex_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX_THREAD").ok().as_deref() != Some("0"))
+}
+
+/// The refresh's thread's hand-over: a flip's textures and main's frame then (`retex_thread`).
+static RETEX_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<(Vec<[u32; 8]>, u64)>> = std::sync::OnceLock::new();
+
+/// Main's textures' state kept in order between the refresh's thread and the executor's
+/// read-backs of main's textures (`read_main_unlocked`: its source looked up, then copied, outside
+/// main's lock): each holds this throughout.
+static MAIN_TEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Main's cache asked for each texture of `list` (its view made again where the title wrote its
+/// texels), its uploads then waited for.
+fn retex_ask(list: &[[u32; 8]], frame: u64) {
+    let _order = MAIN_TEX.lock();
+    crate::gpu::images::with(|im| {
+        for raw in list {
+            let _ = im.view_as(&Tsharp::decode(raw), false, frame, None);
+        }
+    });
+    crate::gpu::images::flush_uploads_wait();
 }
 
 /// `DS_NATIVE_ALONE_RETEX=0` (diagnosis): alone mode's textures asked of main's cache at their
@@ -1769,12 +1804,28 @@ impl Reg {
             self.retex_turn = self.retex_turn.wrapping_add(1);
             let phase = self.retex_turn % every;
             let list: Vec<[u32; 8]> = self.alone_ts.values().enumerate().filter(|(i, _)| i % every == phase).map(|(_, r)| *r).collect();
-            crate::gpu::images::with(|im| {
-                for raw in &list {
-                    let _ = im.view_as(&Tsharp::decode(raw), false, frame, None);
+            if retex_thread() {
+                let tx = RETEX_TX.get_or_init(|| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<[u32; 8]>, u64)>(1);
+                    std::thread::Builder::new()
+                        .name("native-retex".into())
+                        .spawn(move || {
+                            while let Ok((list, frame)) = rx.recv() {
+                                retex_ask(&list, frame);
+                            }
+                        })
+                        .expect("the native texture refresh's thread");
+                    crate::info!("native exec: alone mode: textures asked of main's cache on a thread of their own");
+                    tx
+                });
+                // (Its thread still on the last ones: this quarter again at the next flip.)
+                if let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send((list, frame)) {
+                    self.retex_turn = self.retex_turn.wrapping_sub(1);
+                    self.stats.retex_skipped += 1;
                 }
-            });
-            crate::gpu::images::flush_uploads_wait();
+            } else {
+                retex_ask(&list, frame);
+            }
         }
         // (Only the images at the bases main changed since the last flip, and those whose refill
         // failed: every image's sequence read under main's lock at each flip was ~120 ms a flip
@@ -2112,6 +2163,7 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
     struct Reader(vk::CommandBuffer, vk::Fence);
     unsafe impl Send for Reader {}
     static READER: Mutex<Option<Reader>> = Mutex::new(None);
+    let _order = MAIN_TEX.lock();
     let src = crate::gpu::images::with(|im| im.level_source(key, level, layer, count))?;
     let c = crate::gpu::vk::ctx();
     let mut g = READER.lock();

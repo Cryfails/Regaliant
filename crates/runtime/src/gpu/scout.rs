@@ -364,6 +364,10 @@ impl Scout {
         drop(dead);
         BROKEN.store(true, Ordering::Relaxed);
         WANT.store(0, Ordering::Relaxed);
+        // (A publish not taken before the switch went to 0: seen, so `park` sleeps, not spins.)
+        self.seen_seq = PUB_SEQ.load(Ordering::Acquire);
+        let old = PUB.lock().take();
+        drop(old);
     }
 
     fn drain(&mut self) {

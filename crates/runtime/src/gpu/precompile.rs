@@ -150,11 +150,6 @@ const DIFF: usize = 5;
 const DIFF_NAMES: [&str; 10] = ["wave64", "thread-group size", "RSRC2", "user data", "resource count", "a buffer", "an image's dimension", "an image's class", "an image's depth view", "another field"];
 const LATER: usize = 15;
 const LEARNT: usize = 16;
-
-/// Compute specs learned so far: the self-play's per-step yield (`prepplay`).
-pub fn learned_count() -> u64 {
-    STATS[LEARNT].load(Ordering::Relaxed)
-}
 const LOADED: usize = 17;
 /// Programs' code loaded, kept this session, pipelines queued early.
 const CODES_LOADED: usize = 18;
@@ -682,7 +677,9 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
         crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
     }
     CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
-    if super::tune::precompile() >= 2 {
+    // (Not in the native line's alone mode: main's pipelines are never used there, and its workers'
+    // translations, ~140 ms each, took CPU from the native renderer's threads.)
+    if super::tune::precompile() >= 2 && !crate::native_rt::exec::alone() {
         // (A program in a loaded module's image first: its guess is made at once, `run`; the
         // title creates ~6,600 objects at its start, looked at in ~4 s.)
         if in_module(addr) {
@@ -699,7 +696,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64) {
-    if super::tune::precompile() >= 2 {
+    if super::tune::precompile() >= 2 && !crate::native_rt::exec::alone() {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();
         ensure_workers();

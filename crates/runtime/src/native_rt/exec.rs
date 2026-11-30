@@ -2557,7 +2557,8 @@ impl std::ops::Sub for Tick {
 
 fn memory_line(phys: u64, commit: u64) -> String {
     let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
-    format!("{}; {main}", memory_line_own(phys, commit))
+    let win = crate::hostload::ours_vram().map_or("?".to_string(), |b| (b >> 20).to_string());
+    format!("{}; {main}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit))
 }
 
 fn memory_line_own(phys: u64, commit: u64) -> String {

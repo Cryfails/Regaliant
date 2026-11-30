@@ -3122,6 +3122,11 @@ impl Pages {
         self.0.is_empty()
     }
 
+    /// The number of pages in the set.
+    fn len(&self) -> u64 {
+        self.0.iter().map(|(a, b)| b - a).sum()
+    }
+
     /// Adds pages [a, b).
     fn add(&mut self, mut a: u64, mut b: u64) {
         if a >= b {
@@ -3653,6 +3658,9 @@ struct FStats {
     fast_clears: u64,
     /// Draws whose stages were not recorded whole, reported (`draw_end`).
     whole_reports: u64,
+    /// Every frame drawn: the left-out programs logged once each, by (program or vertex
+    /// program, pixel program or a kind, why), at most 96.
+    left_out_logged: HashSet<(u64, u64, &'static str)>,
     /// Draws whose vertex stage's chains `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
     chain_traces: u64,
     /// Draws into the traced depth surface walked in the checked frame
@@ -5084,6 +5092,23 @@ impl Front {
         self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
             *self.stats.skipped.entry(why).or_insert(0) += 1;
+            // (Every frame drawn: each left-out program's first time, with why: the roots of what
+            // the picture lacks and of the taint.)
+            if continuous() && self.stats.left_out_logged.len() < 96 && self.stats.left_out_logged.insert((prog.hash, 0, why)) {
+                let detail = match why {
+                    "buffers outside the span" => {
+                        let outside: Vec<String> = ranges.iter().filter(|&&(_, b, n)| !in_span(b, n.max(1))).map(|(r, b, n)| format!("r{r} {b:#x}+{n:#x}")).collect();
+                        format!("the ranges outside {SPAN_BASE:#x}..{SPAN_END:#x}: {}", outside.join(", "))
+                    }
+                    "unresolved words" | "unread words" => format!("{} unresolved, {} unread", out.unresolved, out.unread),
+                    "plan errors" => format!("{:?}", prog.plan.errors.iter().take(3).collect::<Vec<_>>()),
+                    _ => match groups {
+                        Groups::Indirect(a) => format!("its arguments at {a:#x}"),
+                        Groups::Direct(g) => format!("groups {g:?}"),
+                    },
+                };
+                crate::info!("native exec: left out at walk flip {}: dispatch {:016x} ({why}): {detail}", self.flips, prog.hash);
+            }
             if why == "images, samplers or tables" {
                 *self.image_census.entry(self.cmd_owners.clone()).or_insert(0) += 1;
             }
@@ -5131,6 +5156,19 @@ impl Front {
             self.note_taint(prog.hash, origin);
             for b in img_stored {
                 self.taint_base(b, (false, prog.hash));
+            }
+            // (Every frame drawn: the pages it writes hold what this program computed, not what
+            // left-out work left there, so work taking its indirect arguments from them runs. The
+            // taint passed on through work that ran kept ~560 dispatches and ~1,000 draws a frame
+            // left out for good after a few left-out draws at the attacks (the probe relight and
+            // the reflections among them): the dark pictures after attacks and deaths, run -171519.)
+            if continuous() && !self.rule.tainted.is_empty() {
+                for &(r, base, size) in &ranges {
+                    if prog.plan.resources.get(r).is_some_and(|x| x.written) && in_span(base, size) {
+                        let p = page_span(base, size);
+                        self.rule.tainted.remove(*p.start(), *p.end() + 1);
+                    }
+                }
             }
         } else if continuous() && (!self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty()) {
             // (Every frame drawn: what work run clean writes is the console's again. With no sync
@@ -5472,6 +5510,14 @@ impl Front {
             Ok(p) => p,
             Err(why) => {
                 *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                // (Every frame drawn: each left-out draw's first time, with why, as for dispatches.)
+                if continuous() && !matches!(why, "no targets and no memory writes" | "rasterization killed") {
+                    let (vh, ph) = (vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash));
+                    if self.stats.left_out_logged.len() < 96 && self.stats.left_out_logged.insert((vh, ph, why)) {
+                        let st: Vec<String> = stages.iter().filter(|s| !s.ok).map(|s| format!("{} {:016x}: {}", ["cs", "ps", "vs"][(s.kind).min(2) as usize], s.prog.hash, s.why)).collect();
+                        crate::info!("native exec: left out at walk flip {}: draw vs {vh:016x} ps {ph:016x} ({why}): {}", self.flips, if st.is_empty() { "-".to_string() } else { st.join("; ") });
+                    }
+                }
                 if why == "stages not recorded whole" && self.exact && self.stats.whole_reports < 8 {
                     self.stats.whole_reports += 1;
                     let st: Vec<String> = stages.iter().filter(|s| !s.ok).map(|s| format!("{} {:016x}: {}", ["cs", "ps", "vs"][(s.kind).min(2) as usize], s.prog.hash, s.why)).collect();
@@ -5531,6 +5577,12 @@ impl Front {
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
             *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
+            if continuous() {
+                let (vh, ph) = (vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash));
+                if self.stats.left_out_logged.len() < 96 && self.stats.left_out_logged.insert((vh, ph, "indirect arguments from left-out work")) {
+                    crate::info!("native exec: left out at walk flip {}: draw vs {vh:016x} ps {ph:016x} (indirect arguments from left-out work): its arguments {:x?}", self.flips, plan.reads);
+                }
+            }
             if traced_depth_bound(regs) {
                 crate::info!("native exec: trace depth: draw left out (indirect arguments from left-out work): vs {:016x}", vs.map_or(0, |i| stages[i].prog.hash));
             }
@@ -5731,10 +5783,12 @@ impl Front {
                     ins.push((base, size.min(16 << 20)));
                     ins_unreadable += self.last_unreadable;
                 }
-                if write && tainted && in_span(base, size) {
+                // (Every frame drawn: what a draw that runs writes is its own work's, tainted inputs
+                // or not, as for dispatches: only left-out work's writes leave pages tainted.)
+                if write && tainted && !continuous() && in_span(base, size) {
                     let r = page_span(base, size);
                     self.taint_range(*r.start(), *r.end() + 1, (false, draw_prog));
-                } else if write && !tainted && continuous() && in_span(base, size) && !self.rule.tainted.is_empty() {
+                } else if write && continuous() && in_span(base, size) && !self.rule.tainted.is_empty() {
                     let r = page_span(base, size);
                     self.rule.tainted.remove(*r.start(), *r.end() + 1);
                 }
@@ -5964,8 +6018,11 @@ impl Front {
         (read, stored)
     }
 
-    pub fn no_program(&mut self) {
+    pub fn no_program(&mut self, addr: u64, why: impl FnOnce() -> String) {
         *self.stats.skipped.entry("no program").or_insert(0) += 1;
+        if continuous() && self.stats.left_out_logged.len() < 96 && self.stats.left_out_logged.insert((addr, 2, "no program")) {
+            crate::info!("native exec: left out at walk flip {}: a dispatch of the program at {addr:#x} (no program): {}", self.flips, why());
+        }
     }
 
     /// A label or CP data write: performed in the mirror, its values the
@@ -6343,7 +6400,8 @@ impl Front {
             // (Every frame drawn, every 600 flips: what the walk leaves out, and the taint's roots.)
             if continuous() && self.flips % 600 == 0 {
                 let sk: Vec<String> = self.stats.skipped.iter().map(|(k, n)| format!("{k} {n}")).collect();
-                crate::info!("native exec: the walk at flip {}: left out so far: {}; tainted programs by their root: {}", self.flips, if sk.is_empty() { "nothing".to_string() } else { sk.join(", ") }, self.taint_report());
+                let ds: Vec<String> = self.stats.draw_skips.iter().map(|(k, n)| format!("{k} {n}")).collect();
+                crate::info!("native exec: the walk at flip {}: left out so far: {}; the draws by why: {}; tainted pages {}, images {}; tainted programs by their root: {}", self.flips, if sk.is_empty() { "nothing".to_string() } else { sk.join(", ") }, if ds.is_empty() { "none".to_string() } else { ds.join(", ") }, self.rule.tainted.len(), self.rule.tainted_bases.len(), self.taint_report());
             }
             // (The title's side of the flip: its walk's time since the last flip, by part.)
             if FLIPLOG_ON.load(Ordering::Relaxed) {

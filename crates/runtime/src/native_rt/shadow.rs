@@ -523,7 +523,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             st.frame.failed_stages += 1;
             if kind == 0 {
                 if let Some(f) = st.exec.as_mut() {
-                    f.no_program();
+                    f.no_program(addr, || "no program at its address".to_string());
                 }
             }
             continue;
@@ -657,7 +657,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             match (kind, &r, cmd) {
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(regs, prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
-                (0, _, _) => f.no_program(),
+                (0, _, _) => f.no_program(addr, || match &r { Err(e) => format!("its record not written: {e:?}"), Ok(_) => "not a dispatch command".to_string() }),
                 _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok(), srcs),
             }
         }

@@ -801,6 +801,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_fliplog();
                         Ok(())
                     }
+                    // (`native gpuprofile`: the executor's next flip but one timed on the GPU, command
+                    // by command, `DS_NATIVE_EXEC_GPU_PROFILE`.)
+                    (Some("gpuprofile"), _) => {
+                        native_rt::exec::request_gpu_profile();
+                        Ok(())
+                    }
                     // (`native dumpframe`: the next frame's images the executor wrote, dumped.)
                     (Some("dumpframe"), _) => {
                         native_rt::exec::request_frame_dump();

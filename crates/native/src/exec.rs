@@ -189,7 +189,36 @@ pub struct Pipe {
     pub marked: bool,
     /// The marked module's blocks when it was too big (0 otherwise).
     pub heavy: usize,
+    /// Made in the translator's batched compute mode (`Spec::batched`): its direct dispatches of
+    /// one row join a run (`CsRun`), any other gets `BATCH_SINGLE` with its record's offset.
+    pub batched: bool,
 }
+
+/// Consecutive direct dispatches of one row of a program made batched (`Pipe::batched`) kept for
+/// one dispatch (`Exec::crun`): each workgroup's table entry (its command's record offset in
+/// dwords, its x within that command) in the record ring, the copies of their records' loads, and
+/// recorded as one dispatch of all their workgroups (`record_run`). Main's front end merges such
+/// runs the same way; one-group dispatches by the thousand a heavy flip (two programs 1,300 times
+/// each) ran one after another on the GPU, ~10 us each, ~30 ms a flip (run -235325).
+pub(crate) struct CsRun {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+    /// The table's byte offset in the ring, its workgroups so far.
+    table: u64,
+    groups: u32,
+    copies: Vec<vk::BufferCopy>,
+    /// The guest ranges its dispatches write (`Exec::disp_writes`).
+    writes: Vec<(u64, u64)>,
+    /// The last dispatch's checkpoint marker and program (`checkpoint`).
+    marker: Option<u64>,
+    hash: u64,
+}
+
+/// A run's workgroups at most (its table, `BATCH_ENTRY_DWORDS` each, allocated whole).
+const RUN_GROUPS: u32 = 1024;
+/// A dispatch joins a run with at most this many workgroups (main's `BATCH_SMALL`).
+pub const RUN_SMALL: u32 = 64;
 
 /// How a dispatch gets its groups.
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +263,15 @@ pub struct Stats {
     pub ring_loads: u64,
     /// Images cleared (`clear_image`).
     pub clears: u64,
+    /// The GPU's time from each command buffer's start to its end, summed (`Exec::tq`), and the
+    /// command buffers timed.
+    pub gpu_busy_ns: u64,
+    pub gpu_timed: u64,
+    /// Dispatches joined into runs (`CsRun`), the runs recorded, and runs begun anew for a
+    /// dispatch whose record's words an earlier dispatch of the open run writes.
+    pub run_dispatches: u64,
+    pub runs: u64,
+    pub run_breaks: u64,
     /// Alone mode's write-backs (`wb_copy_many`): ranges copied and their bytes, waits for older
     /// copies to be released (and their time), and copies left out after a wait's 5 s limit.
     pub wb_copies: u64,
@@ -251,7 +289,36 @@ pub struct Stats {
 struct InFlight {
     value: u64,
     cb: vk::CommandBuffer,
+    /// Its GPU timestamps' pair (`Exec::tq`).
+    slot: Option<u32>,
 }
+
+/// The GPU timestamps' pairs (a command buffer's start and end each, `Exec::tq`).
+const TQ_PAIRS: u32 = 4096;
+
+/// A one-flip GPU profile (`gprof_begin`, `gmark`, `gprof_take`): a timestamp after every command
+/// recorded, each with its kind and program; the time from one to the next is the later's.
+pub struct GProf {
+    pool: vk::QueryPool,
+    period: f64,
+    /// (kind, program hash, groups of a direct dispatch (0: indirect or not one)).
+    marks: Vec<(u8, u64, u32)>,
+    /// The pool is reset in the command buffer being recorded (`gprof_begin`).
+    reset: bool,
+}
+
+/// The profile's timestamps at most.
+pub const GPROF_QUERIES: u32 = 65536;
+/// The profile's kinds of command (`GProf::marks`).
+pub const GK_DISPATCH: u8 = 0;
+pub const GK_DRAW: u8 = 1;
+pub const GK_GUARD: u8 = 2;
+pub const GK_COPY: u8 = 3;
+pub const GK_BARRIER: u8 = 4;
+pub const GK_GATHER: u8 = 5;
+pub const GK_UPLOAD: u8 = 6;
+pub const GK_START: u8 = 7;
+pub const GK_NAMES: [&str; 8] = ["dispatches", "draws", "guard passes", "records' copies", "barriers", "write-back gathers", "uploads and imports' copies", "command buffers' starts (the idle before them)"];
 
 /// The graphics state a command buffer holds, as `draw` last set it (`Exec::gfx_state`): what a
 /// draw would set to the same values is left as it is. Reset for each command buffer begun.
@@ -311,6 +378,9 @@ pub struct Exec {
     /// A full barrier after every dispatch (else only where `order` asks
     /// for one: the title's own synchronization points).
     pub serial: bool,
+    /// A full barrier after every dispatch only (diagnosis, `DS_NATIVE_EXEC_BARRIERS=dispatches`:
+    /// whether the GPU overlaps consecutive dispatches at all).
+    pub serial_dispatches: bool,
     /// The guest word the next dispatch or draw is conditional on (the CP's
     /// COND_EXEC: discarded when it holds zero), set by the caller.
     pub when: Option<u64>,
@@ -361,6 +431,26 @@ pub struct Exec {
     /// The probes' slots (`PROBE_SLOTS` of `PROBE_BYTES`) and those free.
     probes: Buffer,
     probe_free: Vec<usize>,
+    /// GPU timestamps at each command buffer's start and end (`Stats::gpu_busy_ns`): the query
+    /// pool and the timestamp period in ns, the next pair, the current command buffer's pair.
+    tq: Option<(vk::QueryPool, f64)>,
+    tq_next: u32,
+    cb_slot: Option<u32>,
+    /// The latest end timestamp counted (`Stats::gpu_busy_ns`: the spans' union).
+    tq_covered: u64,
+    /// A one-flip GPU profile under way (`gprof_begin`).
+    gprof: Option<GProf>,
+    /// The last direct dispatch's groups (the GPU profile's marks).
+    last_groups: u32,
+    /// The compute pipeline and set the command buffer holds (its serial, the pipeline, the set):
+    /// consecutive dispatches of a program bind them once.
+    cbind: Option<(u64, vk::Pipeline, vk::DescriptorSet)>,
+    /// The open run of dispatches (`CsRun`): recorded, as the open batch of draws is, when anything
+    /// else is (`end_pass`).
+    crun: Option<CsRun>,
+    /// The next dispatch's written guest ranges (set by the caller): a dispatch whose record loads
+    /// words from a range an earlier dispatch of the open run writes begins a new run.
+    pub disp_writes: Vec<(u64, u64)>,
 }
 
 impl Exec {
@@ -382,7 +472,11 @@ impl Exec {
         let pool = vkr(unsafe { gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect() })
+        // (The GPU's own time a command buffer: the title's frame waits for the GPU's results of the
+        // work it just submitted, twice a heavy flip, run -233536.)
+        let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
+        let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -436,7 +530,7 @@ impl Exec {
             }
         };
         match self.gpu.compute_pipeline(&out.spirv, layout) {
-            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, marked, heavy, modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
+            Ok((pipeline, _)) => Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, marked, heavy, batched: spec.batched, modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }) }),
             Err(e) => {
                 unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
                 destroy(&self.gpu);
@@ -530,6 +624,19 @@ impl Exec {
                 break;
             }
             let f = self.in_flight.pop_front().unwrap();
+            if let (Some(slot), Some((pool, period))) = (f.slot, self.tq) {
+                let mut t = [0u64; 2];
+                // (The union of the command buffers' spans: they overlap on the GPU, their sum was
+                // more than the time between flips.)
+                if unsafe { self.gpu.device.get_query_pool_results(pool, 2 * slot, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok() && t[1] >= t[0] {
+                    let from = t[0].max(self.tq_covered);
+                    if t[1] > from {
+                        self.stats.gpu_busy_ns += ((t[1] - from) as f64 * period) as u64;
+                    }
+                    self.tq_covered = self.tq_covered.max(t[1]);
+                    self.stats.gpu_timed += 1;
+                }
+            }
             vkr(unsafe { self.gpu.device.reset_command_buffer(f.cb, vk::CommandBufferResetFlags::empty()) }, "reset")?;
             self.free.push(f.cb);
         }
@@ -706,9 +813,11 @@ impl Exec {
             let d = &self.gpu.device;
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set, heap], &[]);
+            self.cbind = None;
             d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, &pcb);
             d.cmd_dispatch_indirect(cb, marks, list);
         }
+        self.gmark(cb, GK_GATHER, 0);
         self.need_full();
         let cb = self.cb()?;
         unsafe {
@@ -757,6 +866,87 @@ impl Exec {
         if let Some(b) = self.batch.take() {
             self.record_batch(cb, b);
         }
+        if let Some(r) = self.crun.take() {
+            self.record_run(cb, r);
+        }
+    }
+
+    /// Records a run of dispatches (`CsRun`): its records' copies and a barrier, then one dispatch
+    /// of all its workgroups reading the table.
+    fn record_run(&mut self, cb: vk::CommandBuffer, r: CsRun) {
+        // (Its records' copies after the work before it (a run may follow one whose dispatches
+        // write their words), then a barrier before its dispatch.)
+        if !r.copies.is_empty() {
+            self.full_barrier(cb);
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &r.copies) };
+            self.full_barrier(cb);
+            self.stats.full_barriers += 2;
+        }
+        let d = &self.gpu.device;
+        unsafe {
+            if self.cbind != Some((self.cb_serial, r.pipeline, r.set)) {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, r.pipeline);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, r.layout, 0, &[r.set, self.gpu.heap_set], &[]);
+                self.cbind = Some((self.cb_serial, r.pipeline, r.set));
+            }
+            d.cmd_push_constants(cb, r.layout, vk::ShaderStageFlags::ALL, 0, &((r.table / 4) as u32).to_le_bytes());
+            d.cmd_dispatch(cb, r.groups, 1, 1);
+        }
+        self.last_groups = r.groups;
+        self.stats.runs += 1;
+        if let (Some(mk), Some(ck)) = (r.marker, self.gpu.ckpt.as_ref()) {
+            unsafe { ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void) };
+        }
+        if r.hash != 0 {
+            self.gmark(cb, GK_DISPATCH, r.hash);
+        }
+    }
+
+    /// A direct dispatch of one row of a batched program (`Pipe::batched`) joined into the open run,
+    /// or a new run begun: its record into the ring, its table entries, its records' copies.
+    fn dispatch_run(&mut self, pipe: &Pipe, rec: &[u32], gx: u32) -> Result<(), String> {
+        let at = self.ring_alloc(4 * rec.len() as u64)?;
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        let mut copies: Vec<vk::BufferCopy> = Vec::new();
+        let mut sources: Vec<(u64, u64)> = Vec::new();
+        for &(d, a, n) in &self.rec_loads[0] {
+            if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
+                copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
+                sources.push((a, 4 * n as u64));
+            }
+        }
+        self.rec_loads[0].clear();
+        // (Another program, a barrier due, no command buffer, a full table, or its record's words
+        // in a range an earlier dispatch of the run writes (its copy goes before the run's dispatch,
+        // where those words are not yet written): the open batch or run recorded, the barrier
+        // after it, and a new run.)
+        let loads_written = |r: &CsRun| sources.iter().any(|&(a, n)| r.writes.iter().any(|&(b, m)| a < b + m && b < a + n));
+        let join = self.cb.is_some() && !self.dirty && self.batch.is_none() && self.crun.as_ref().is_some_and(|r| r.pipeline == pipe.pipeline && r.set == pipe.set && r.groups + gx <= RUN_GROUPS && !loads_written(r));
+        if self.crun.is_some() && !sources.is_empty() && self.crun.as_ref().is_some_and(|r| loads_written(r)) {
+            self.stats.run_breaks += 1;
+        }
+        if !join {
+            self.cb_in(false)?;
+            let table = self.ring_alloc(4 * (rdna::translate::BATCH_ENTRY_DWORDS * RUN_GROUPS) as u64)?;
+            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set: pipe.set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0 });
+        }
+        let item = (at / 4) as u32;
+        let r = self.crun.as_mut().unwrap();
+        unsafe {
+            let t = self.ring.ptr.add(r.table as usize) as *mut u32;
+            for k in 0..gx {
+                let e = t.add((rdna::translate::BATCH_ENTRY_DWORDS * (r.groups + k)) as usize);
+                e.write(item);
+                e.add(1).write(k);
+            }
+        }
+        r.groups += gx;
+        r.writes.extend(self.disp_writes.drain(..));
+        self.stats.ring_loads += copies.iter().map(|c| c.size / 4).sum::<u64>();
+        r.copies.extend(copies);
+        self.stats.dispatches += 1;
+        self.stats.run_dispatches += 1;
+        Ok(())
     }
 
     /// `cb`; `keep_pass`: a draw that may continue the open rendering instance (ended all the
@@ -776,6 +966,7 @@ impl Exec {
                 }
                 self.dirty = false;
                 self.dirty_light = false;
+                self.gmark(cb, GK_BARRIER, 0);
             }
             return Ok(cb);
         }
@@ -785,7 +976,21 @@ impl Exec {
             None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
         };
         vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        if let Some((pool, _)) = self.tq {
+            let slot = self.tq_next;
+            self.tq_next = (self.tq_next + 1) % TQ_PAIRS;
+            unsafe {
+                self.gpu.device.cmd_reset_query_pool(cb, pool, 2 * slot, 2);
+                self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 2 * slot);
+            }
+            self.cb_slot = Some(slot);
+        }
         self.cb_serial += 1;
+        if let Some(g) = self.gprof.as_mut().filter(|g| !g.reset) {
+            unsafe { self.gpu.device.cmd_reset_query_pool(cb, g.pool, 0, GPROF_QUERIES) };
+            g.reset = true;
+        }
+        self.gmark(cb, GK_START, 0);
         self.full_barrier(cb);
         self.stats.full_barriers += 1;
         self.dirty = false;
@@ -798,15 +1003,30 @@ impl Exec {
     /// its marker the program's place in a ring of the last 65,536.
     pub fn checkpoint(&mut self, hash: u64, draw: bool) {
         const RING: usize = 65536;
+        // (The GPU profile's mark: a dispatch's now, a kept draw's or a run's after it is recorded.)
+        if self.gprof.is_some() {
+            if let Some(d) = self.batch.as_mut().and_then(|b| b.draws.last_mut()).filter(|_| draw) {
+                d.hash = hash;
+            } else if let Some(r) = self.crun.as_mut().filter(|_| !draw) {
+                r.hash = hash;
+            } else if let Some(cb) = self.cb {
+                self.gmark(cb, if draw { GK_DRAW } else { GK_DISPATCH }, hash);
+            }
+        }
         let (Some(c), Some(cb)) = (&self.gpu.ckpt, self.cb) else { return };
         if self.marks.len() < RING {
             self.marks.resize(RING, (0, false));
         }
         self.marks[self.marked as usize % RING] = (hash, draw);
         self.marked += 1;
-        // (A draw kept in the open batch: its marker recorded after it, `record_batch`.)
+        // (A draw kept in the open batch: its marker recorded after it, `record_batch`; a dispatch in
+        // the open run: after the run, `record_run`.)
         if let Some(d) = self.batch.as_mut().and_then(|b| b.draws.last_mut()).filter(|_| draw) {
             d.marker = Some(self.marked);
+            return;
+        }
+        if let Some(r) = self.crun.as_mut().filter(|_| !draw) {
+            r.marker = Some(self.marked);
             return;
         }
         unsafe { c.cmd_set_checkpoint(cb, self.marked as usize as *const std::ffi::c_void) };
@@ -849,6 +1069,10 @@ impl Exec {
         let Some(cb) = self.cb.take() else { return Ok(()) };
         let t0 = Instant::now();
         self.dirty = false;
+        let slot = self.cb_slot.take();
+        if let (Some(s), Some((pool, _))) = (slot, self.tq) {
+            unsafe { self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * s + 1) };
+        }
         vkr(unsafe { self.gpu.device.end_command_buffer(cb) }, "end")?;
         // (The claimed pages' bind signals the timeline; the work waits for it on the GPU,
         // the thread does not: a waited bind drained the GPU, ~16 ms each in gameplay.)
@@ -875,7 +1099,7 @@ impl Exec {
         }
         let si = [si0.push_next(&mut ts)];
         vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
-        self.in_flight.push_back(InFlight { value: self.value, cb });
+        self.in_flight.push_back(InFlight { value: self.value, cb, slot });
         for (img, views) in self.retire_pending.drain(..) {
             self.retire_queue.push_back((self.value, img, views));
         }
@@ -887,6 +1111,50 @@ impl Exec {
         self.stats.submits += 1;
         self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
+    }
+
+    /// A timestamp after the commands recorded so far in `cb`, of `kind` and program `hash`, when a
+    /// GPU profile is under way (`gprof_begin`).
+    pub(crate) fn gmark(&mut self, cb: vk::CommandBuffer, kind: u8, hash: u64) {
+        let Some(g) = self.gprof.as_mut() else { return };
+        if !g.reset || g.marks.len() >= GPROF_QUERIES as usize {
+            return;
+        }
+        unsafe { self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, g.pool, g.marks.len() as u32) };
+        let groups = if kind == GK_DISPATCH { std::mem::take(&mut self.last_groups) } else { 0 };
+        g.marks.push((kind, hash, groups));
+    }
+
+    /// Begins a GPU profile (`DS_NATIVE_EXEC_GPU_PROFILE`): from the next command buffer, a
+    /// timestamp after every command.
+    pub fn gprof_begin(&mut self) -> Result<(), String> {
+        if self.gprof.is_some() {
+            return Ok(());
+        }
+        let period = unsafe { self.gpu.instance.get_physical_device_properties(self.gpu.pdev) }.limits.timestamp_period as f64;
+        let pool = vkr(unsafe { self.gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(GPROF_QUERIES), None) }, "the GPU profile's queries")?;
+        // (The work so far submitted first: the pool is reset at the next command buffer's start.)
+        self.flush()?;
+        self.gprof = Some(GProf { pool, period, marks: Vec::new(), reset: false });
+        Ok(())
+    }
+
+    /// Ends the GPU profile: waits for its work, reads its timestamps and gives back each mark with
+    /// the time from the one before it: (kind, program hash, groups, ns), in order.
+    pub fn gprof_take(&mut self) -> Result<Vec<(u8, u64, u32, u64)>, String> {
+        let Some(g) = self.gprof.take() else { return Ok(Vec::new()) };
+        let r = (|| {
+            self.wait_idle()?;
+            let n = g.marks.len();
+            if n < 2 {
+                return Ok(Vec::new());
+            }
+            let mut t = vec![0u64; n];
+            vkr(unsafe { self.gpu.device.get_query_pool_results(g.pool, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }, "the GPU profile's timestamps")?;
+            Ok((1..n).map(|i| (g.marks[i].0, g.marks[i].1, g.marks[i].2, (t[i].saturating_sub(t[i - 1]) as f64 * g.period) as u64)).collect())
+        })();
+        unsafe { self.gpu.device.destroy_query_pool(g.pool, None) };
+        r
     }
 
     /// Submits what is recorded and waits for all of it.
@@ -1003,6 +1271,7 @@ impl Exec {
             }
             unsafe { self.gpu.device.cmd_copy_buffer(cb, src, self.mirror.buffer, &regions) };
         }
+        self.gmark(cb, GK_UPLOAD, 0);
         self.need_light();
         Ok(())
     }
@@ -1014,6 +1283,7 @@ impl Exec {
         }
         let cb = self.cb()?;
         unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, regions) };
+        self.gmark(cb, GK_UPLOAD, 0);
         regions.clear();
         // (The uploads are to disjoint pages: one barrier after them all, a light one: what
         // comes next waits for the copies only, `need_light`.)
@@ -1068,6 +1338,9 @@ impl Exec {
             if g.contains(&0) {
                 return Ok(());
             }
+            if pipe.batched && g[1] == 1 && g[2] == 1 && g[0] <= RUN_SMALL && self.when.is_none() && !self.serial && !self.serial_dispatches {
+                return self.dispatch_run(pipe, rec, g[0]);
+            }
         }
         let at = self.ring_alloc(4 * rec.len() as u64)?;
         unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
@@ -1096,11 +1369,21 @@ impl Exec {
         let d = &self.gpu.device;
         let off = (at / 4) as u32;
         unsafe {
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set, self.gpu.heap_set], &[]);
-            d.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &off.to_le_bytes());
+            // (Bound once for consecutive dispatches of a program, `cbind`.)
+            let same = self.cbind == Some((self.cb_serial, pipe.pipeline, pipe.set));
+            if !same {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set, self.gpu.heap_set], &[]);
+                self.cbind = Some((self.cb_serial, pipe.pipeline, pipe.set));
+            }
+            // (A batched program's dispatch of its own: its record's offset flagged as one.)
+            let pcw = if pipe.batched { rdna::translate::BATCH_SINGLE | off } else { off };
+            d.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &pcw.to_le_bytes());
             match groups {
-                Groups::Direct(g) => d.cmd_dispatch(cb, g[0], g[1], g[2]),
+                Groups::Direct(g) => {
+                    d.cmd_dispatch(cb, g[0], g[1], g[2]);
+                    self.last_groups = g[0].saturating_mul(g[1]).saturating_mul(g[2]);
+                }
                 Groups::Indirect(a) => {
                     let (buf, off) = guarded.unwrap_or((self.mirror.buffer, a - self.mirror.base));
                     d.cmd_dispatch_indirect(cb, buf, off);
@@ -1110,7 +1393,7 @@ impl Exec {
         }
         self.end_when(cb, begun);
         // (Dispatches overlap as on the console unless the title orders them: `order`.)
-        if self.serial {
+        if self.serial || self.serial_dispatches {
             self.need_full();
         }
         self.stats.dispatches += 1;
@@ -1258,6 +1541,9 @@ impl Drop for Exec {
             let _ = d.device_wait_idle();
             d.destroy_semaphore(self.timeline, None);
             d.destroy_command_pool(self.pool, None);
+            if let Some((pool, _)) = self.tq.take() {
+                d.destroy_query_pool(pool, None);
+            }
         }
         self.drop_guard();
         self.drop_share();

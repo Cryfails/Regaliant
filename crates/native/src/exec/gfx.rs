@@ -148,6 +148,8 @@ pub(super) struct BatchDraw {
     call: Call,
     /// Its checkpoint's marker (`Exec::checkpoint`), set after it is kept.
     pub(super) marker: Option<u64>,
+    /// Its program for the GPU profile (`Exec::gmark`), set after it is kept.
+    pub(super) hash: u64,
 }
 
 /// Draws with the same targets kept for one rendering instance (`Exec::batch`): the copies of
@@ -475,7 +477,7 @@ impl Exec {
         let b = self.batch.as_mut().unwrap();
         b.copies.extend(copies);
         b.guards.extend(guard);
-        b.draws.push(BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None });
+        b.draws.push(BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None, hash: 0 });
         b.writes |= self.draw_writes;
         if matches!(args, DrawArgs::Indirect { .. }) {
             self.stats.indirect += 1;
@@ -527,7 +529,7 @@ impl Exec {
         let probe = self.stencil_probe && stencil.is_some();
         unsafe { self.gpu.device.cmd_begin_rendering(cb, &ri) };
         self.stats.passes += 1;
-        let dr = BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None };
+        let dr = BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None, hash: 0 };
         self.record_draw(cb, &dr, probe);
         unsafe { self.gpu.device.cmd_end_rendering(cb) };
         self.end_when(cb, begun);
@@ -546,13 +548,16 @@ impl Exec {
     pub(super) fn record_batch(&mut self, cb: vk::CommandBuffer, b: Batch) {
         if !b.copies.is_empty() {
             unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &b.copies) };
+            self.gmark(cb, super::GK_COPY, 0);
         }
         if !b.guards.is_empty() {
             self.record_guards(cb, &b.guards);
+            self.gmark(cb, super::GK_GUARD, 0);
         }
         if !b.copies.is_empty() || !b.guards.is_empty() {
             self.full_barrier(cb);
             self.stats.full_barriers += 1;
+            self.gmark(cb, super::GK_BARRIER, 0);
         }
         let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
         let colors: Vec<vk::RenderingAttachmentInfo> = b.colors[..b.key.n].iter().map(|c| c.map_or(vk::RenderingAttachmentInfo::default(), att)).collect();
@@ -689,6 +694,9 @@ impl Exec {
             if let (Some(mk), Some(ck)) = (dr.marker, self.gpu.ckpt.as_ref()) {
                 ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void);
             }
+        }
+        if dr.hash != 0 {
+            self.gmark(cb, super::GK_DRAW, dr.hash);
         }
     }
 }

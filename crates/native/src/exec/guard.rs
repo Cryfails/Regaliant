@@ -238,6 +238,7 @@ impl Exec {
         let (buf, off, job) = self.guard_alloc(src, n, stride, words, limit, counter)?;
         let cb = self.cb()?;
         self.record_guards(cb, &[job]);
+        self.gmark(cb, super::GK_GUARD, 0);
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ)];
         unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
         Ok((buf, off))
@@ -274,7 +275,8 @@ impl Exec {
     }
 
     /// Records guard passes (`guard_alloc`'s jobs), without the barrier after them (the caller's).
-    pub(crate) fn record_guards(&self, cb: vk::CommandBuffer, jobs: &[GuardJob]) {
+    pub(crate) fn record_guards(&mut self, cb: vk::CommandBuffer, jobs: &[GuardJob]) {
+        self.cbind = None;
         let Some(g) = self.guard.as_ref() else { return };
         let d = &self.gpu.device;
         unsafe {

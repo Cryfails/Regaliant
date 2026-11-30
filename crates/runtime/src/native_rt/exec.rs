@@ -1042,6 +1042,38 @@ fn guard_read() -> bool {
 /// each (400 at most): their records' address, count, stride, count word and indices, the
 /// rendering instance's targets, and whether the draw writes memory: how the guard passes could
 /// be joined.
+/// `DS_NATIVE_EXEC_GPU_PROFILE=<executor flip>` (diagnosis): that flip's work timed on the GPU,
+/// a timestamp after every command (`Exec::gprof_begin`), reported by kind and program.
+/// Small direct dispatches of a program in a row before it is made batched (main's `BATCH_STREAK`).
+const STREAK_BATCH: u32 = 4;
+
+/// `DS_NATIVE_EXEC_RUNS=0`: no dispatch joins a run (`Exec::dispatch`), as before 2026-11-30.
+fn runs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_RUNS").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_EXEC_RUNS_ONLY=<hash>+<hash>` / `DS_NATIVE_EXEC_RUNS_SKIP=<hash>+<hash>` (diagnosis):
+/// only those programs' dispatches join runs, or all but those.
+fn runs_for(hash: u64) -> bool {
+    static L: OnceLock<(Vec<u64>, Vec<u64>)> = OnceLock::new();
+    let (only, skip) = L.get_or_init(|| {
+        let parse = |v: &str| std::env::var(v).unwrap_or_default().split(['+', ',']).filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect::<Vec<u64>>();
+        (parse("DS_NATIVE_EXEC_RUNS_ONLY"), parse("DS_NATIVE_EXEC_RUNS_SKIP"))
+    });
+    (only.is_empty() || only.contains(&hash)) && !skip.contains(&hash)
+}
+
+fn gpu_profile_flip() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_GPU_PROFILE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if n != 0 {
+        n
+    } else {
+        GPROF_AT.load(Ordering::Relaxed)
+    }
+}
+
 fn indirect_log_flip() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_INDIRECT_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
@@ -1385,19 +1417,17 @@ fn mirror_loads() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MIRROR_LOADS").ok().as_deref() != Some("0"))
 }
 
-/// `exec_takes`: the pages a look of the write watch covers, as a shift (`DS_NATIVE_ALONE_LOOK_MIB`,
-/// a power of two, default 4). Looks of 64 MiB were a third as many and the takes cost three
-/// times as much (~100 ms a heavy flip, run -222243): a look resets and hands over every page the
-/// CPU wrote in its span, read by this stretch or not.
+/// `exec_takes`: the pages a look of the write watch covers, as a shift (`DS_NATIVE_ALONE_LOOK_KIB`,
+/// a power of two, 64 at least, default 1024). Looks of 64 MiB were a third as many and the takes
+/// cost three times as much (~100 ms a heavy flip, run -222243): a look resets and hands over every
+/// page the CPU wrote in its span, read by this stretch or not. 1 MiB against 4 (the default
+/// until 2026-11-30): ~9,400 looks a heavy flip instead of ~4,300, the takes ~27.5 ms instead of
+/// ~31 (runs -233536, -232510).
 fn look_shift() -> u32 {
     static V: OnceLock<u32> = OnceLock::new();
     *V.get_or_init(|| {
-        // (`DS_NATIVE_ALONE_LOOK_KIB`: the span in KiB instead, 64 at least, a power of two.)
-        if let Some(kib) = std::env::var("DS_NATIVE_ALONE_LOOK_KIB").ok().and_then(|v| v.parse::<u64>().ok()) {
-            return (kib.max(64).next_power_of_two() / 4).trailing_zeros();
-        }
-        let mib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        (mib.max(4).next_power_of_two() * 256).trailing_zeros()
+        let kib: u64 = std::env::var("DS_NATIVE_ALONE_LOOK_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        (kib.max(64).next_power_of_two() / 4).trailing_zeros()
     })
 }
 
@@ -1736,7 +1766,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         }
                     }
                     let n = GUEST_MADE.fetch_add(1, Ordering::Relaxed);
-                    if n < 30 {
+                    if n < 30 || super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                         let what: Vec<String> = acts.iter().map(|a| match a {
                             GuestDone::Write(addr, d) => format!("write {addr:#x} {d:x?}"),
                             GuestDone::Clock(addr) => format!("timestamp {addr:#x}"),
@@ -1853,9 +1883,10 @@ struct TimeRep {
     light_barriers: u64,
     draw_parts: [Duration; 4],
     /// Rendering instances begun, indirect commands, those through the guard pass, looks of the
-    /// write watch, takes, and the title's reads of GPU results that waited and their microseconds,
-    /// so far.
-    counts: [u64; 7],
+    /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
+    /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
+    /// runs, so far.
+    counts: [u64; 11],
 }
 
 /// The flips among `ops`.
@@ -2109,6 +2140,16 @@ static FLIPLOG_REQ: AtomicBool = AtomicBool::new(false);
 pub fn request_fliplog() {
     FLIPLOG_REQ.store(true, Ordering::Relaxed);
 }
+
+/// `native gpuprofile` (control): a GPU profile of the executor's next flip but one
+/// (`gpu_profile_flip`).
+pub fn request_gpu_profile() {
+    GPROF_REQ.store(true, Ordering::Relaxed);
+}
+
+static GPROF_REQ: AtomicBool = AtomicBool::new(false);
+/// The flip `native gpuprofile` asked for (0: none).
+static GPROF_AT: AtomicU64 = AtomicU64::new(0);
 
 /// `native dumpframe` (control): the next frame's images dumped (`Reg::frame_dump_tick`).
 static FRAME_DUMP_REQ: AtomicBool = AtomicBool::new(false);
@@ -3194,6 +3235,11 @@ pub struct Front {
 }
 
 impl Front {
+    /// The title's flips walked so far (`shadow::submit`'s timeline).
+    pub(super) fn title_flips(&self) -> u64 {
+        self.flips
+    }
+
     pub fn new() -> Front {
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new()
@@ -6093,7 +6139,13 @@ struct Run {
     /// Addresses whose waits a forced pass let through once: guest memory
     /// may satisfy them too from then on.
     guest_too: HashSet<u64>,
-    pipes: crate::gpu::fx::Map<(usize, bool, [u32; 3], u32, u64), Option<Pipe>>,
+    pipes: crate::gpu::fx::Map<(usize, bool, [u32; 3], u32, u64, bool), Option<Pipe>>,
+    /// Programs seen in streaks of small direct dispatches (`STREAK_BATCH`), by their pipelines'
+    /// key: their small dispatches go through a batched pipeline and join runs (`Exec::dispatch`).
+    batchable: crate::gpu::fx::Set<(usize, bool, [u32; 3], u32, u64)>,
+    /// The last small direct dispatch's pipeline key and how many in a row (other ops but takes
+    /// end a streak).
+    streak: ((usize, bool, [u32; 3], u32, u64), u32),
     /// Its images, views and samplers (`native_rt::images`).
     img: super::images::Reg,
     /// Graphics pipelines by their key's hash.
@@ -6439,6 +6491,11 @@ impl Run {
             }
         }
         self.blocked.insert(q, Instant::now());
+        if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
+            if let Some(&Op::Wait { addr, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
+                crate::info!("native exec: timeline: queue {q:#x} waits at {addr:#x} (executor flip {})", self.flips);
+            }
+        }
     }
 
     /// `DS_NATIVE_PRESENT=1`: the executor's picture of the display buffer at `a`, flipped now,
@@ -6895,7 +6952,7 @@ impl Run {
     fn report_time(&mut self) {
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -6959,7 +7016,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes; the title's reads of GPU results waited {:.1} times for {:.1} ms", fl as u64, per(0), per(1), per(2), per(3), per(4), per(5), per(6) / 1e3);
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes; the title's reads of GPU results waited {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes)", fl as u64, per(0), per(1), per(2), per(3), per(4), per(5), per(6) / 1e3, per(7) / 1e6, per(8), per(9), per(10));
             if shares_textures() {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
@@ -7575,6 +7632,10 @@ impl Run {
             self.snap_apply(q, &mut o);
             self.stats.t_snap_apply += ts.elapsed();
         }
+        // (A streak of a program's small dispatches ends at any other op but takes, `streak`.)
+        if !matches!(o, Op::Take(..) | Op::Dispatch(_)) {
+            self.streak.1 = 0;
+        }
         let tk = Tick::now();
         let before = (self.stats.pipes + self.stats.gfx_pipes, self.img.stats.now_fills + self.img.stats.refills, self.ex.stats.binds, self.ex.stats.wait_ns, self.stats.t_frame_wait);
         let r = match o {
@@ -7680,9 +7741,12 @@ impl Run {
                 self.ex.copy(src, dst, bytes)
             }
             // (A passed wait: what follows comes after its producer's work.)
-            Op::Wait { .. } => {
+            Op::Wait { addr, .. } => {
                 self.ex.order();
                 self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
+                    crate::info!("native exec: timeline: queue {q:#x} passed its wait at {addr:#x}");
+                }
                 Ok(())
             }
             Op::Barrier => {
@@ -7717,6 +7781,19 @@ impl Run {
             }
             Op::Flip(buffer, tag) => {
                 self.flips += 1;
+                // (`DS_NATIVE_EXEC_GPU_PROFILE=<executor flip>`: that flip's work timed command by
+                // command on the GPU.)
+                if GPROF_REQ.swap(false, Ordering::Relaxed) {
+                    GPROF_AT.store(self.flips + 2, Ordering::Relaxed);
+                }
+                let gp = gpu_profile_flip();
+                if gp != 0 && self.flips + 1 == gp {
+                    if let Err(e) = self.ex.gprof_begin() {
+                        crate::warn!("native exec: the GPU profile not begun: {e}");
+                    }
+                } else if gp != 0 && self.flips == gp {
+                    self.gpu_profile_report();
+                }
                 // (Every frame drawn: at most `FRAMES_IN_FLIGHT` frames of its work queued on its
                 // GPU. Without a bound, its thread ran ahead of its GPU, which shares the GPU with
                 // main's renderer: each picture done later than the one before, the window up to
@@ -7940,6 +8017,10 @@ impl Run {
                 Ok(())
             }
             Op::End => {
+                if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
+                    let queued: usize = self.queues.values().map(|v| v.len()).sum();
+                    crate::info!("native exec: timeline: queue {q:#x} submission recorded ({queued} ops queued, executor flip {})", self.flips);
+                }
                 if look_every_end() {
                     self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
                 }
@@ -8406,9 +8487,27 @@ impl Run {
         // (The classes its images' views have, the T#s' own: the module typed by them, a
         // pipeline per signature.)
         let classes = self.image_classes(&d.prog.layout, &d.rec);
-        let key = (d.prog as *const Prog as usize, d.wave64, d.local, d.rsrc2, class_key(&classes));
+        let pkey = (d.prog as *const Prog as usize, d.wave64, d.local, d.rsrc2, class_key(&classes));
+        // (Small direct dispatches of a program seen `STREAK_BATCH` times in a row: its batched
+        // pipeline, their runs one dispatch each, `Exec::dispatch`; `DS_NATIVE_EXEC_RUNS=0`: none.)
+        let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
+        if small && runs_on() {
+            if self.streak.0 == pkey {
+                self.streak.1 += 1;
+            } else {
+                self.streak = (pkey, 1);
+            }
+            if self.streak.1 >= STREAK_BATCH && self.batchable.insert(pkey) && self.batchable.len() <= 80 {
+                crate::info!("native exec: program {:016x} (group {:?}) made batched at flip {}: its small dispatches join runs", d.prog.hash, d.local, self.flips);
+            }
+        } else {
+            self.streak.1 = 0;
+        }
+        let batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
+        let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
         if !self.pipes.contains_key(&key) {
             let mut spec = d.prog.spec.clone();
+            spec.batched = batched;
             spec.cs_local_size = d.local;
             spec.cs_rsrc2 = d.rsrc2;
             apply_classes(&mut spec, &classes);
@@ -8524,7 +8623,11 @@ impl Run {
         }
         self.ex.when = d.cond;
         self.ex.rec_loads[0] = d.own_loads.clone();
+        // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
+        // new run, `Exec::disp_writes`.)
+        self.ex.disp_writes = d.wb.clone();
         let r = self.ex.dispatch(pipe, &rec, d.groups);
+        self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         if !d.prog.layout.handles.is_empty() {
             self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
@@ -8859,6 +8962,45 @@ impl Run {
         self.stats.draws += 1;
         self.stats.t_draws += t0.elapsed();
         Ok(())
+    }
+
+    /// The GPU profile's report (`gpu_profile_flip`): its time by kind of command and the programs
+    /// that took the most.
+    fn gpu_profile_report(&mut self) {
+        let v = match self.ex.gprof_take() {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("native exec: the GPU profile not read: {e}");
+                return;
+            }
+        };
+        let total: u64 = v.iter().map(|x| x.3).sum();
+        let mut kinds = [(0u64, 0u64); 8];
+        let mut progs: HashMap<(u8, u64), (u64, u64)> = HashMap::new();
+        for &(k, h, _, ns) in &v {
+            if let Some(e) = kinds.get_mut(k as usize) {
+                e.0 += ns;
+                e.1 += 1;
+            }
+            if h != 0 {
+                let e = progs.entry((k, h)).or_default();
+                e.0 += ns;
+                e.1 += 1;
+            }
+        }
+        // (Every mark in order, to the run folder: kind, program, groups, ns since the mark before.)
+        if let Some(dir) = crate::run_dir() {
+            let mut t = String::from("kind\tprogram\tgroups\tns\n");
+            for &(k, h, g, ns) in &v {
+                t.push_str(&format!("{}\t{h:016x}\t{g}\t{ns}\n", ::native::exec::GK_NAMES[k as usize].split(' ').next().unwrap_or("?")));
+            }
+            let _ = std::fs::write(dir.join(format!("gpu-profile-{}.tsv", self.flips)), t);
+        }
+        let ks: Vec<String> = kinds.iter().enumerate().filter(|(_, e)| e.1 > 0).map(|(i, e)| format!("{} {:.2} ms ({})", ::native::exec::GK_NAMES[i], e.0 as f64 / 1e6, e.1)).collect();
+        let mut top: Vec<((u8, u64), (u64, u64))> = progs.into_iter().collect();
+        top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let ps: Vec<String> = top.iter().take(40).map(|((k, h), (ns, n))| format!("{} {h:016x} {:.2} ms ({n})", if *k == ::native::exec::GK_DRAW { "draw" } else { "dispatch" }, *ns as f64 / 1e6)).collect();
+        crate::info!("native exec: GPU profile of executor flip {}: {:.1} ms from its first command buffer's start to its last command ({} marks): {}; the programs that took the most: {}", self.flips, total as f64 / 1e6, v.len(), ks.join(", "), ps.join(", "));
     }
 
     fn blocked_at(&self) -> String {
@@ -9428,6 +9570,7 @@ fn run(rx: Receiver<Msg>) {
     };
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
+    ex.serial_dispatches = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("dispatches");
     ex.light_uploads = std::env::var("DS_NATIVE_EXEC_LIGHT_UPLOADS").ok().as_deref() != Some("0");
     // (Every frame drawn: main logs the bases whose texels it changes, for the refills.)
     if continuous() {
@@ -9462,7 +9605,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

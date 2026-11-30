@@ -677,14 +677,37 @@ pub static SUBMIT_LOCK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub static SUBMIT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `gpu::submit`'s hook: the native front end's walk of one submission.
+/// `DS_NATIVE_SUBMIT_TIMELINE=<title flip>` (diagnosis): that flip's submissions and the next
+/// two's, a line each: when it came (ms since the first one logged, and since the last one ended),
+/// its walk's time, its queue, dwords and thread: the title's frame told into walking and the rest.
+/// The timeline's flips are being walked (`timeline_flip`): the executor and its guest thread log
+/// their steps too.
+pub(crate) static TIMELINE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn timeline_flip() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_TIMELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     let t_in = std::time::Instant::now();
     let mut g = STATE.lock();
     SUBMIT_LOCK_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let flip = g.as_ref().and_then(|s| s.exec.as_ref()).map_or(0, |f| f.title_flips());
     submit_locked(&mut g, queue, buffers);
     drop(g);
     SUBMIT_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     SUBMIT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tf = timeline_flip();
+    TIMELINE_ON.store(tf != 0 && flip >= tf && flip < tf + 3, std::sync::atomic::Ordering::Relaxed);
+    if tf != 0 && flip >= tf && flip < tf + 3 {
+        static T0: parking_lot::Mutex<Option<(std::time::Instant, std::time::Instant)>> = parking_lot::Mutex::new(None);
+        let mut t = T0.lock();
+        let (first, last_end) = *t.get_or_insert((t_in, t_in));
+        let dwords: u64 = buffers.iter().map(|b| b.1 as u64).sum();
+        crate::info!("native shadow: submit timeline: flip {flip}: at {:.2} ms ({:.2} after the last one ended), walked {:.2} ms; queue {queue:#x}, {} buffers, {dwords} dwords; thread {}", (t_in - first).as_secs_f64() * 1e3, t_in.saturating_duration_since(last_end).as_secs_f64() * 1e3, t_in.elapsed().as_secs_f64() * 1e3, buffers.len(), crate::log::thread_name());
+        t.as_mut().unwrap().1 = std::time::Instant::now();
+    }
 }
 
 fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {

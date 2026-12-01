@@ -11700,6 +11700,16 @@ pub(super) trait WalkSink {
     fn after(&mut self, pkt: &WalkPkt, w: &mut WalkState, reads: Vec<(u64, u32)>);
 }
 
+/// What the planner made of a direct dispatch (`Cp::core2_eval_copy`).
+pub(super) enum CopyEval {
+    /// Not the copy kernel.
+    Not,
+    Made { dst: u64, words: Vec<u32>, inputs: Vec<(u64, u64)> },
+    /// A copy that left no version: `busy` an input is still written by GPU work (else its
+    /// shape); the destination range when known.
+    Refused { busy: bool, dst: Option<(u64, u64)> },
+}
+
 /// Where a walk of a buffer ended.
 pub(super) enum WalkEnd {
     End,
@@ -12059,6 +12069,40 @@ impl Cp {
             super::core2::ind::count(super::core2::ind::I_CARD);
         }
         Some(format!("drawn on the card ({n} records)"))
+    }
+
+    /// Core2's planner at a direct dispatch: when the program is the copy kernel, the words the
+    /// copy will leave (draft 5.1). `memo`: which (program address, shader registrations) are
+    /// the copy kernel. `overlay` patches words read through the planner's earlier versions;
+    /// `busy`: GPU work or a CP write still writes a range.
+    pub(super) fn core2_eval_copy(w: &WalkState, groups: [u32; 3], memo: &mut HashMap<(u64, u64), bool>, overlay: &dyn Fn(u64, &mut [u32]), busy: &dyn Fn(&[(u64, u64)]) -> bool) -> CopyEval {
+        let sh = &w.st.regs.sh;
+        let g = |i: usize| sh.get(i).copied().unwrap_or(0);
+        let addr = ((g(0x20C) as u64) | ((g(0x20D) as u64 & 0xFF) << 32)) << 8;
+        if addr == 0 {
+            return CopyEval::Not;
+        }
+        let key = (addr, crate::hle::libs::agc::shader_registrations());
+        if memo.get(&key) == Some(&false) {
+            return CopyEval::Not;
+        }
+        let regs = ScanRegs { sh, ctx: &w.st.regs.ctx };
+        let Ok(p) = super::shaders::prepare_compute(&regs, true) else {
+            memo.insert(key, false);
+            return CopyEval::Not;
+        };
+        if !memo.contains_key(&key) {
+            let c = super::forward::is_copy_kernel(&p);
+            memo.insert(key, c);
+            if !c {
+                return CopyEval::Not;
+            }
+        }
+        let local = [g(0x207) & 0xFFFF, g(0x208) & 0xFFFF, g(0x209) & 0xFFFF];
+        match super::forward::compute_ov(&p, groups, local, busy, false, Some(overlay)) {
+            Ok((dst, words, inputs)) => CopyEval::Made { dst, words, inputs: super::forward::inputs_ranges(&inputs).to_vec() },
+            Err((busy, dst)) => CopyEval::Refused { busy, dst },
+        }
     }
 
     pub(super) fn core2_readable(a: u64, bytes: u64) -> bool {

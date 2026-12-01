@@ -23072,6 +23072,12 @@ impl Exec {
         pre
     }
 
+    /// Whether GPU work or a deferred CP write still writes any of `r` (core2's planner, which
+    /// reads a copy's inputs ahead: such a copy makes no version).
+    pub(crate) fn ranges_busy(r: &[(u64, u64)]) -> bool {
+        INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some()
+    }
+
     /// `flipw`: the program class of a dispatch (0 other, 1 copy kernel or `cs_memset32`, 2 cull).
     pub(crate) fn flipw_prog(addr: u64) -> u8 {
         if addr == 0x10_0888_1200 {

@@ -14,6 +14,7 @@
 
 use super::piece::*;
 use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
+use super::copy::{self, K_EVAL, K_MADE, K_NS, K_REF_BUSY, K_REF_SHAPE, K_REF_THROUGH_REF, K_REF_THROUGH_UNSURE, K_THROUGH};
 use super::recorder::RecOut;
 use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
@@ -276,6 +277,17 @@ pub fn horizon_causes() -> String {
     format!("; horizons by cause: {}", g.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
 }
 
+/// A copy version the planner holds for later copies to read through, or a refused one.
+struct Live {
+    id: u64,
+    /// Destination: address and bytes.
+    dst: (u64, u64),
+    /// None: refused (no words).
+    words: Option<Arc<Vec<u32>>>,
+    /// Other GPU work came after it in the stream: it may no longer hold.
+    unsure: bool,
+}
+
 /// An open piece: packets from `from` on.
 struct Open {
     from: u64,
@@ -287,6 +299,8 @@ struct Open {
     sync: bool,
     /// It holds a packet that orders the GPU's work (`Cp::core2_is_barrier`).
     barrier: bool,
+    /// The copy versions made at its dispatches, in stream order.
+    versions: Vec<Arc<Version>>,
 }
 
 /// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
@@ -330,6 +344,11 @@ struct Planner {
     frame: u64,
     /// Stalled at the cap (counted once per stall).
     stalled: bool,
+    /// Which (program address, shader registrations) are the copy kernel.
+    memo: std::collections::HashMap<(u64, u64), bool>,
+    /// Copy versions held for read-through (draft 5.5), oldest first.
+    live: Vec<Live>,
+    next_vid: u64,
 }
 
 static PL: Mutex<Option<Box<Planner>>> = Mutex::new(None);
@@ -345,6 +364,7 @@ pub fn cycle() -> bool {
             pl.gn = g.gn;
             pl.halted = false;
             pl.own.clear();
+            pl.live.clear();
             pl.stalled = false;
             match g.start.take() {
                 Some((w, next)) => {
@@ -425,6 +445,9 @@ impl Planner {
             piece_size: 64,
             frame: 0,
             stalled: false,
+            memo: std::collections::HashMap::new(),
+            live: Vec::new(),
+            next_vid: 1,
         }
     }
 
@@ -531,7 +554,7 @@ impl Planner {
             let mut ws = w.clone();
             ws.labels.clear();
             ws.flip = None;
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false });
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, versions: Vec::new() });
         }
     }
 
@@ -580,7 +603,7 @@ impl Planner {
             want: self.want,
             frame: self.frame,
             tune_gen: 0,
-            versions: VersionSet::default(),
+            versions: VersionSet { list: o.versions },
             waits: o.waits,
             kind,
             cost: o.cmds,
@@ -595,13 +618,95 @@ impl Planner {
         })
     }
 
+    /// A direct dispatch of the walk: when it is the copy kernel, its version (draft 5.1 to 5.5).
+    /// Not a copy: other GPU work, which makes the versions held unsure.
+    fn eval_copy(&mut self, w: &WalkState, at: u64, groups: [u32; 3]) {
+        use std::cell::{Cell, RefCell};
+        let t = Instant::now();
+        let (hit_ref, hit_unsure, through) = (Cell::new(false), Cell::new(false), RefCell::new(Vec::<u64>::new()));
+        let r = {
+            let live = &self.live;
+            // (Words read from a version of ours, not from guest memory: the copy it reads from
+            // has not run yet on the card.)
+            let overlay = |addr: u64, out: &mut [u32]| {
+                let end = addr + 4 * out.len() as u64;
+                for l in live.iter() {
+                    let (b, len) = l.dst;
+                    if b >= end || addr >= b + len {
+                        continue;
+                    }
+                    let Some(words) = &l.words else {
+                        hit_ref.set(true);
+                        continue;
+                    };
+                    if l.unsure {
+                        hit_unsure.set(true);
+                    }
+                    through.borrow_mut().push(l.id);
+                    for (k, o) in out.iter_mut().enumerate() {
+                        let a = addr + 4 * k as u64;
+                        if a >= b && a < b + 4 * words.len() as u64 {
+                            *o = words[((a - b) / 4) as usize];
+                        }
+                    }
+                }
+            };
+            Cp::core2_eval_copy(w, groups, &mut self.memo, &overlay, &|r| super::super::exec::Exec::ranges_busy(r))
+        };
+        let dst_of = |d: u64, bytes: u64| (d, bytes);
+        match r {
+            cp::CopyEval::Not => {
+                for l in self.live.iter_mut() {
+                    l.unsure = true;
+                }
+            }
+            cp::CopyEval::Made { dst, words, inputs } => {
+                copy::count(K_EVAL);
+                let bytes = 4 * words.len() as u64;
+                self.live.retain(|l| !(l.dst.0 < dst + bytes && dst < l.dst.0 + l.dst.1));
+                let id = self.next_vid;
+                self.next_vid += 1;
+                if hit_ref.get() || hit_unsure.get() {
+                    copy::count(if hit_ref.get() { K_REF_THROUGH_REF } else { K_REF_THROUGH_UNSURE });
+                    self.live.push(Live { id, dst: dst_of(dst, bytes), words: None, unsure: false });
+                } else {
+                    let through = through.into_inner();
+                    if !through.is_empty() {
+                        copy::count(K_THROUGH);
+                    }
+                    copy::count(K_MADE);
+                    let words = Arc::new(words);
+                    let v = Arc::new(Version { id, pos: at, dst: dst_of(dst, bytes), words: words.clone(), inputs, through });
+                    self.live.push(Live { id, dst: v.dst, words: Some(words), unsure: false });
+                    if let Some(o) = self.open.as_mut() {
+                        o.versions.push(v);
+                    }
+                }
+            }
+            cp::CopyEval::Refused { busy, dst } => {
+                copy::count(K_EVAL);
+                copy::count(if busy { K_REF_BUSY } else { K_REF_SHAPE });
+                if let Some((d, bytes)) = dst {
+                    self.live.retain(|l| !(l.dst.0 < d + bytes && d < l.dst.0 + l.dst.1));
+                    let id = self.next_vid;
+                    self.next_vid += 1;
+                    self.live.push(Live { id, dst: (d, bytes), words: None, unsure: false });
+                }
+            }
+        }
+        if self.live.len() > 64 {
+            self.live.remove(0);
+        }
+        copy::add(K_NS, t.elapsed().as_nanos() as u64);
+    }
+
     /// A marker piece: a top-level buffer or the submission ended.
     fn emit_marker(&mut self, w: &WalkState, end: PieceEnd) {
         let at = self.levels.first().map_or(0, |l| l.end);
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, versions: Vec::new() };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -617,7 +722,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, versions: Vec::new() };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.out.push(p);
     }
@@ -695,6 +800,14 @@ impl WalkSink for Planner {
         let bar = Cp::core2_is_barrier(opc, n, p);
         let cmd = cp::is_command(opc) || matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         self.open_for(at, w, bar, cmd);
+        if opc == op::DISPATCH_DIRECT {
+            self.eval_copy(w, at, [p(0), p(1), p(2)]);
+        } else if cmd {
+            // (Other GPU work: a version may no longer hold what it was.)
+            for l in self.live.iter_mut() {
+                l.unsure = true;
+            }
+        }
         match opc {
             op::RELEASE_MEM => {
                 if Cp::core2_timestamp(opc, p) {

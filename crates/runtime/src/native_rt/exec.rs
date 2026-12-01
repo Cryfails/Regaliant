@@ -11086,7 +11086,26 @@ impl Run {
                         } else {
                             String::new()
                         };
-                        format!(" {nan} NaN dwords{cmp}")
+                        // (Which NaN words: the commonest values and the first offsets, a fill
+                        // pattern told from computed NaN or leftover data.)
+                        let mut seen: HashMap<u32, usize> = HashMap::new();
+                        let mut at: Vec<String> = Vec::new();
+                        for (i, &x) in mine.iter().enumerate() {
+                            if x & 0x7F80_0000 == 0x7F80_0000 && x & 0x7F_FFFF != 0 {
+                                *seen.entry(x).or_insert(0) += 1;
+                                if at.len() < 4 {
+                                    at.push(format!("+{:#x}", 4 * i));
+                                }
+                            }
+                        }
+                        let mut top: Vec<(u32, usize)> = seen.into_iter().collect();
+                        top.sort_by(|a, b| b.1.cmp(&a.1));
+                        let which = if nan == 0 {
+                            String::new()
+                        } else {
+                            format!(" ({} at {}; {} values, the commonest {})", nan, at.join(" "), top.len(), top.iter().take(3).map(|(v, n)| format!("{v:#x} x{n}")).collect::<Vec<_>>().join(", "))
+                        };
+                        format!(" {nan} NaN dwords{which}{cmp}")
                     } else {
                         String::new()
                     };

@@ -1,0 +1,301 @@
+//! Planner versions at the commit (S3b-2, draft 1g points 3 and 4).
+//!
+//! The planner evaluates each direct dispatch of the copy kernel and makes a `Version`. A recorder
+//! serves its stage reads from them (`forward::view_begin`), with no card and no wait. The committer
+//! keeps this table, by version id: a version is confirmed at its own piece's commit and dated with
+//! the sequence of the batch that holds its dispatch; a piece that was served from versions is
+//! checked against it at its own commit.
+//!
+//! A version is confirmed when:
+//! - its memory inputs (its control block and source, less the words it read through other
+//!   versions) were not written by any batch pushed, or CP effect or CPU write of the committer,
+//!   from its `p0` on, nor by an earlier packet of its own piece (`wlog`);
+//! - each version it read through is confirmed and no write ended it between its dispatch and the
+//!   copy that read it;
+//! - when the committer ran its piece, the committer's own executor made the same words
+//!   (`Committer::verify_versions`).
+//!
+//! A served read (a version, the ranges, the latest reader packet) passes when its version is
+//! confirmed and no write ended it between its dispatch and the reader: inside the version's piece
+//! after its packet (the piece's position write log), in any batch pushed after the version's batch
+//! (the write history, any queue), and in the reader's own piece (hidden by the recorder's own
+//! writes, `forward::written`; the log is looked at as well).
+
+use super::copy::{self, K_CONF, K_CONF_RUN, K_PUBLISHED, K_READS_CHECKED, K_VR, VR_DIFFER, VR_INPUTS, VR_INPUTS_PIECE, VR_NO_DATE, VR_NO_EXEC, VR_THROUGH_ENDED, VR_THROUGH_REF, VR_UNPLANNED};
+use super::piece::{Piece, Version};
+use super::sets::{Rerecord, VRead};
+use super::super::exec;
+use super::super::forward;
+use super::super::ranges::Ranges;
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+/// A piece's position write log: (packet, address, bytes), in the order the writes were noted.
+pub type WLog = Vec<(u64, u64, u64)>;
+
+/// (packet, sequence) of the copy-kernel dispatches whose batch was pushed: filled by the pushers
+/// (`exec`), emptied by the committer (`VersionTable::absorb`).
+static DATED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The batch `seq` holds copy-kernel dispatches at packets `pos`, and was pushed.
+pub(crate) fn dated(pos: &[u64], seq: u64) {
+    let mut g = DATED.lock();
+    if g.len() > 16384 {
+        g.clear();
+    }
+    g.extend(pos.iter().map(|&p| (p, seq)));
+}
+
+fn take_dated() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *DATED.lock())
+}
+
+/// What the committer's own executor made of a version's dispatch (`Committer::verify_versions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Match {
+    Agree,
+    Differ,
+    NoExec,
+}
+
+enum VState {
+    /// Passed its checks; its batch is not pushed yet (or not found yet).
+    Pending { pos: u64, log: Arc<WLog>, run: bool },
+    /// Confirmed: the sequence of the batch holding its dispatch, its packet, its piece's log.
+    Conf { seq: u64, pos: u64, log: Arc<WLog> },
+    Refused,
+}
+
+/// A version's state as `check_reads` reads it.
+enum Look {
+    Conf(u64, u64, Arc<WLog>),
+    Pending,
+    Bad,
+}
+
+/// The committer's table of versions, by id.
+#[derive(Default)]
+pub struct VersionTable {
+    map: HashMap<u64, VState>,
+    order: VecDeque<u64>,
+    /// Versions in `Pending` (stale ids are skipped: the state is looked at).
+    pending: Vec<u64>,
+}
+
+/// Most versions kept; past it the oldest go (a reader of one is re-recorded: VersionRefused).
+const TABLE_MAX: usize = 16384;
+
+fn one(a: u64, n: u64) -> Ranges {
+    let mut r = Ranges::new();
+    r.insert(a, n);
+    r
+}
+
+impl VersionTable {
+    fn put(&mut self, vid: u64, st: VState) {
+        if self.map.insert(vid, st).is_none() {
+            self.order.push_back(vid);
+        }
+        if self.order.len() > TABLE_MAX {
+            while self.order.len() > TABLE_MAX / 2 {
+                if let Some(k) = self.order.pop_front() {
+                    self.map.remove(&k);
+                }
+            }
+            let map = &self.map;
+            self.pending.retain(|v| map.contains_key(v));
+        }
+    }
+
+    fn set_pending(&mut self, vid: u64, pos: u64, log: Arc<WLog>, run: bool) {
+        self.put(vid, VState::Pending { pos, log, run });
+        self.pending.push(vid);
+    }
+
+    fn refuse(&mut self, vid: u64, why: usize) {
+        self.put(vid, VState::Refused);
+        copy::count(K_VR + why);
+    }
+
+    fn look(&self, vid: u64) -> Look {
+        match self.map.get(&vid) {
+            Some(VState::Conf { seq, pos, log }) => Look::Conf(*seq, *pos, log.clone()),
+            Some(VState::Pending { .. }) => Look::Pending,
+            _ => Look::Bad,
+        }
+    }
+
+    /// Dates the versions whose batches were pushed since the last call: a version in `Pending`
+    /// whose packet a pusher dated becomes confirmed with that batch's sequence. Pushes that match
+    /// no version (copies the planner made none of) are dropped.
+    pub(super) fn absorb(&mut self) {
+        for (pos, seq) in take_dated() {
+            let map = &self.map;
+            let Some(i) = self.pending.iter().rposition(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if *p == pos)) else { continue };
+            let vid = self.pending.remove(i);
+            if let Some(VState::Pending { pos, log, run }) = self.map.remove(&vid) {
+                copy::count(K_CONF);
+                if run {
+                    copy::count(K_CONF_RUN);
+                }
+                self.map.insert(vid, VState::Conf { seq, pos, log });
+            }
+        }
+        if self.pending.len() > 4096 {
+            // (Never dated: their batches were not found.)
+            let n = self.pending.len() - 2048;
+            let old: Vec<u64> = self.pending.drain(..n).collect();
+            for vid in old {
+                if matches!(self.map.get(&vid), Some(VState::Pending { .. })) {
+                    self.refuse(vid, VR_NO_DATE);
+                }
+            }
+        }
+    }
+
+    /// The position write log of the versions `ids` is now `log` (a piece the committer ran the rest
+    /// of: the recorder's writes, then its own).
+    pub(super) fn set_log(&mut self, p: &Piece, upto: u64, log: &Arc<WLog>) {
+        for v in p.versions.list.iter().filter(|v| v.pos < upto) {
+            match self.map.get_mut(&v.id) {
+                Some(VState::Pending { log: l, .. }) | Some(VState::Conf { log: l, .. }) => *l = log.clone(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Why `v` cannot be confirmed from its inputs (None: it can): the first inputs check, from its
+    /// own `p0` on and in its own piece.
+    fn why_not_inputs(&self, v: &Version, wlog: &WLog) -> Option<usize> {
+        if v.p0 == 0 {
+            return Some(VR_UNPLANNED);
+        }
+        let mut inp = Ranges::new();
+        for &(a, n) in &v.inputs {
+            inp.insert(a, n);
+        }
+        for t in &v.through {
+            inp.remove(t.lo, t.hi - t.lo);
+        }
+        if !inp.is_empty() {
+            if exec::hist_hit(&inp, v.p0).is_some() {
+                return Some(VR_INPUTS);
+            }
+            if wlog.iter().any(|&(pos, a, n)| pos < v.pos && inp.overlaps(a, n)) {
+                return Some(VR_INPUTS_PIECE);
+            }
+        }
+        None
+    }
+
+    /// Why a version a recorder recorded cannot be confirmed (None: it can).
+    fn why_not(&self, p: &Piece, v: &Version, wlog: &WLog) -> Option<usize> {
+        if let Some(r) = self.why_not_inputs(v, wlog) {
+            return Some(r);
+        }
+        for t in &v.through {
+            let r = one(t.lo, t.hi - t.lo);
+            if let Some(tv) = p.versions.list.iter().find(|x| x.id == t.vid) {
+                // (Made earlier in this piece: confirmed above, if it could be.)
+                if !matches!(self.map.get(&tv.id), Some(VState::Pending { .. }) | Some(VState::Conf { .. })) {
+                    return Some(VR_THROUGH_REF);
+                }
+                if wlog.iter().any(|&(pos, a, n)| pos > tv.pos && pos < t.pkt && r.overlaps(a, n)) {
+                    return Some(VR_THROUGH_ENDED);
+                }
+            } else {
+                match self.look(t.vid) {
+                    Look::Conf(seq, pos, log) => {
+                        if log.iter().any(|&(p2, a, n)| p2 > pos && r.overlaps(a, n)) || exec::hist_ended(&[(&r, seq)]).is_some() {
+                            return Some(VR_THROUGH_ENDED);
+                        }
+                    }
+                    _ => return Some(VR_THROUGH_REF),
+                }
+            }
+        }
+        None
+    }
+
+    /// Confirms the versions a recorder recorded, those of `p` at packets before `upto` (the
+    /// committer runs the rest): each that passes is pending until its batch is dated.
+    pub(super) fn confirm_recorded(&mut self, p: &Piece, upto: u64, wlog: &Arc<WLog>) {
+        for v in p.versions.list.iter().filter(|v| v.pos < upto) {
+            match self.why_not(p, v, wlog) {
+                None => self.set_pending(v.id, v.pos, wlog.clone(), false),
+                Some(r) => self.refuse(v.id, r),
+            }
+        }
+    }
+
+    /// Enters the versions of `p` at packets from `from` on, which the committer ran: `m` is what
+    /// its executor made of each, in order (`Committer::verify_versions`); `log` its run's writes.
+    pub(super) fn add_run(&mut self, p: &Piece, from: u64, m: &[Match], log: &Arc<WLog>) {
+        for (k, v) in p.versions.list.iter().filter(|v| v.pos >= from).enumerate() {
+            let why = match m.get(k).copied().unwrap_or(Match::NoExec) {
+                Match::Differ => Some(VR_DIFFER),
+                Match::NoExec => Some(VR_NO_EXEC),
+                Match::Agree => self.why_not_inputs(v, log),
+            };
+            match why {
+                None => self.set_pending(v.id, v.pos, log.clone(), true),
+                Some(r) => self.refuse(v.id, r),
+            }
+        }
+    }
+
+    /// Check 4f for a recorder's result: the first reason to re-record it (None: every version it
+    /// was served passes). The versions the piece made were confirmed first (`confirm_recorded`).
+    pub(super) fn check_reads(&mut self, p: &Piece, vreads: &[VRead], wlog: &WLog) -> Option<Rerecord> {
+        copy::add(K_READS_CHECKED, vreads.len() as u64);
+        let mut hist: Vec<(&Ranges, u64)> = Vec::new();
+        for r in vreads {
+            if r.own {
+                let Some(v) = p.versions.list.iter().find(|v| v.id == r.vid) else { return Some(Rerecord::VersionRefused) };
+                if !matches!(self.look(r.vid), Look::Pending | Look::Conf(..)) {
+                    return Some(Rerecord::VersionRefused);
+                }
+                // (The recorder hid the version at its own writes: this is the same, in the log.)
+                if wlog.iter().any(|&(pos, a, n)| pos > v.pos && pos < r.pkt && r.ranges.overlaps(a, n)) {
+                    return Some(Rerecord::VersionEnded);
+                }
+                continue;
+            }
+            match self.look(r.vid) {
+                Look::Conf(seq, pos, log) => {
+                    if log.iter().any(|&(p2, a, n)| p2 > pos && r.ranges.overlaps(a, n)) {
+                        return Some(Rerecord::VersionEnded);
+                    }
+                    hist.push((&r.ranges, seq));
+                }
+                Look::Pending => {
+                    // (Pushed, and no batch was found for its dispatch.)
+                    self.refuse(r.vid, VR_NO_DATE);
+                    return Some(Rerecord::VersionRefused);
+                }
+                Look::Bad => return Some(Rerecord::VersionRefused),
+            }
+        }
+        if exec::hist_ended(&hist).is_some() {
+            return Some(Rerecord::VersionEnded);
+        }
+        None
+    }
+
+    /// The confirmed versions of `p` a recorder recorded (packets before `upto`) become global
+    /// entries, dated with their batches, unless a write of the piece after them ended them: its
+    /// own executor made none of them, and the committer's later reads are served from the table.
+    pub(super) fn publish(&mut self, p: &Piece, upto: u64, wlog: &WLog) {
+        for v in p.versions.list.iter().filter(|v| v.pos < upto) {
+            let Some(VState::Conf { seq, .. }) = self.map.get(&v.id) else { continue };
+            let seq = *seq;
+            let dst = one(v.dst.0, v.dst.1);
+            if wlog.iter().any(|&(pos, a, n)| pos > v.pos && dst.overlaps(a, n)) {
+                continue;
+            }
+            forward::add_version(v, seq);
+            copy::count(K_PUBLISHED);
+        }
+    }
+}

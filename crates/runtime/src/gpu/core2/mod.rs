@@ -71,6 +71,13 @@ pub(super) fn set_ahead(on: bool) {
 /// (`sets::Rerecord`).
 static RERECORDS: [AtomicU64; sets::RERECORDS] = [const { AtomicU64::new(0) }; sets::RERECORDS];
 
+/// CardData re-records whose hit lay only over words served from versions (should read about 0).
+static CD_SERVED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn count_cd_served() {
+    CD_SERVED.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(super) fn rerecord(r: sets::Rerecord) {
     RERECORDS[r as usize].fetch_add(1, Ordering::Relaxed);
 }
@@ -150,6 +157,7 @@ pub fn reset() {
     super::cp::WALK_PASSES[1].store(0, Ordering::Relaxed);
     super::cp::LABEL_READS[0].store(0, Ordering::Relaxed);
     super::cp::LABEL_READS[1].store(0, Ordering::Relaxed);
+    CD_SERVED.store(0, Ordering::Relaxed);
     super::exec::full_wait_reset();
     for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
         x.store(0, Ordering::Relaxed);
@@ -241,7 +249,7 @@ fn rerecord_report(flips: f64) -> String {
         .collect();
     let d: Vec<u64> = HIT_DIST.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     format!(
-        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}; CardData hits a flip whose overlap lies in a copy destination: writer copy, own queue {:.2}, other writers {:.2}",
+        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}; CardData hits a flip whose overlap lies in a copy destination: writer copy, own queue {:.2}, other writers {:.2}; CardData hits only over served words {:.2}",
         rr.join(", "),
         hits.join(", "),
         per(d[0]),
@@ -249,7 +257,8 @@ fn rerecord_report(flips: f64) -> String {
         per(d[2]),
         per(d[3]),
         per(HIT_COPY[1].load(Ordering::Relaxed)),
-        per(HIT_COPY[0].load(Ordering::Relaxed))
+        per(HIT_COPY[0].load(Ordering::Relaxed)),
+        per(CD_SERVED.load(Ordering::Relaxed))
     )
 }
 

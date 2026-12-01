@@ -9697,7 +9697,7 @@ impl Cp {
                 }
                 // (A recorder: a single indirect draw the card path refused is given back here, before
                 // the CPU path reads its record or sets a register.)
-                if self.core2_rec && card_single.is_none() && card_drawn.is_none() && matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) && super::tune::core2_ind() != 0 {
+                if self.core2_rec && card_single.is_none() && multi.is_none() && matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) && super::tune::core2_ind() != 0 {
                     self.ind_refused();
                     return Flow::Next;
                 }

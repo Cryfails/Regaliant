@@ -8764,7 +8764,13 @@ impl Cp {
         if let Some(r) = self.ind_card_multi(indexed, p) {
             return r;
         }
-        if self.core2 && super::tune::core2_ind() != 0 {
+        // (A recorder never reads the records on the CPU: the walk planned this draw as read on the
+        // card, so a refusal gives the piece back before any register is set or record read.)
+        if self.core2_rec && super::tune::core2_ind() != 0 {
+            self.ind_refused();
+            return "given back (the card path refused)".into();
+        }
+        if (self.core2 || self.core2_rec) && super::tune::core2_ind() != 0 {
             super::core2::ind::count(super::core2::ind::I_CPU_READS);
         }
         let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
@@ -9690,6 +9696,12 @@ impl Cp {
                 if card_drawn.is_some() {
                     multi = card_drawn;
                 }
+                // (A recorder: a single indirect draw the card path refused is given back here, before
+                // the CPU path reads its record or sets a register.)
+                if self.core2_rec && card_single.is_none() && card_drawn.is_none() && matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) && super::tune::core2_ind() != 0 {
+                    self.ind_refused();
+                    return Flow::Next;
+                }
                 let args = match opcode {
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if multi.is_some() => None,
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
@@ -9710,7 +9722,7 @@ impl Cp {
                             IDRAW_GROUP.with(|g| g.set(if !self.main_gfx { 2 } else if self.past_wait.is_some() { 1 } else { 0 }));
                             Instant::now()
                         });
-                        if self.core2 && super::tune::core2_ind() != 0 {
+                        if (self.core2 || self.core2_rec) && super::tune::core2_ind() != 0 {
                             super::core2::ind::count(super::core2::ind::I_CPU_READS);
                         }
                         self.sync_reads_ind(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })], IAS_SINGLE);
@@ -12201,7 +12213,9 @@ impl Cp {
     fn ind_card_check(&self, indexed: bool, vtx_loc: u32, inst_loc: u32, rec: u64, bytes: u64) -> Result<u32, usize> {
         use super::core2::ind::{S_8BIT, S_DIAG, S_INDEX0, S_SGPR, S_SPAN, S_UNSUPPORTED};
         const GS_USER_DATA: u32 = 0x8C;
-        if !self.core2 || super::tune::core2_ind() == 0 {
+        // (A recorder takes the card path under the rule the committer does: the walk plans these
+        // draws as read on the card, so a recorder's register state must agree.)
+        if !(self.core2 || self.core2_rec) || super::tune::core2_ind() == 0 {
             return Err(usize::MAX);
         }
         let inside = |a: u64, n: u64| a >= super::resident::MIRROR_BASE && a.saturating_add(n) <= super::resident::MIRROR_END;
@@ -12229,6 +12243,13 @@ impl Cp {
             return Err(S_UNSUPPORTED);
         }
         Ok(sz)
+    }
+
+    /// A recorder's indirect draw the card path refused (any reason): the piece is given back at it.
+    fn ind_refused(&mut self) {
+        if let Some(e) = self.exec.as_mut() {
+            e.stop_held("indirect draw the card path refused");
+        }
     }
 
     /// Counts an IndCpu give-back (the draw is read on the CPU as before).
@@ -12296,7 +12317,7 @@ impl Cp {
         let stride = if p(7) != 0 { p(7) as u64 } else { rec };
         let first = self.draw_indirect_base + p(0) as u64;
         let bytes = (count.clamp(1, 1 << 16) as u64 - 1) * stride + rec;
-        let r = if !self.core2 || super::tune::core2_ind() == 0 {
+        let r = if !(self.core2 || self.core2_rec) || super::tune::core2_ind() == 0 {
             Err(usize::MAX)
         } else if from_mem && id {
             Err(super::core2::ind::S_COUNTMEM)

@@ -1870,6 +1870,9 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
 
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
+    if crate::jobidle::classify() {
+        crate::jobidle::lbl_cpu(addr, value);
+    }
     if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
         let mut g = LABEL_WRITES.lock();
         let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
@@ -3026,6 +3029,12 @@ impl Cp {
     fn past_goes_on(&self) -> bool {
         let more = || self.more_follows.as_ref().is_some_and(|f| f());
         self.depth == 1 && (self.past.as_ref().is_some_and(|p| p.across && (self.next_in_submission || (super::tune::past_subs() && more()))) || (self.past_wait.is_some() && (self.next_in_submission || more())))
+    }
+
+    /// The last batch the main executor queued (0: no executor yet), for the
+    /// starve classifier (`jobidle`).
+    pub fn last_batch_seq(&self) -> u64 {
+        self.exec.as_ref().map_or(0, |e| e.last_pushed_seq())
     }
 
     /// Whether what this command processor records now may be recorded

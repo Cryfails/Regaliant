@@ -651,6 +651,18 @@ pub fn gpu_batch(seq: u64, start: u64, end: u64) {
     let conv = |x: u64| (q0 + (x.wrapping_sub(g0) as i64 as f64 * p * freq() / 1e9) as i64).max(1) as u64;
     batch_set(seq, B_GBEG, conv(start));
     batch_set(seq, B_GEND, conv(end));
+    if crate::jobidle::classify() {
+        crate::jobidle::seq_stamp_at(seq, crate::jobidle::SQ_GPU_END, ticks_to_us(conv(end)));
+    }
+}
+
+/// A recorder tick as `process_time_us`, from a pair of both clocks taken
+/// once (0 before the first call has one).
+fn ticks_to_us(t: u64) -> u64 {
+    static PAIR: OnceLock<(u64, u64)> = OnceLock::new();
+    let (t0, us0) = *PAIR.get_or_init(|| (now(), crate::hle::kernel::time::process_time_us()));
+    let d = (t as i64 - t0 as i64) as f64 * 1e6 / freq();
+    ((us0 as i64 + d as i64).max(1)) as u64
 }
 
 // ---- Flips --------------------------------------------------------------------------------

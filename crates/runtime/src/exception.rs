@@ -79,7 +79,8 @@ pub fn frame_label(addr: u64) -> String {
     let sym = host_symbol(addr);
     let (b, e) = host_image();
     let label = if addr >= b && addr < e {
-        sym.split("+0x").next().unwrap_or(&sym).to_string()
+        // No symbols: keep the 64-byte bucket so mode 2 can be resolved offline.
+        if sym.starts_with("dsport+0x") { format!("dsport+{:#x}", (addr - b) & !0x3F) } else { sym.split("+0x").next().unwrap_or(&sym).to_string() }
     } else {
         let module = host_module(addr);
         // Symbols of stripped modules are their nearest export, often far away.

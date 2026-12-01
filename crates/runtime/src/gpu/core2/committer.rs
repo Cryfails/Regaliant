@@ -350,6 +350,11 @@ impl Committer {
                 giveback(out.why);
                 po_add(PO_GIVEBACK, tg);
             }
+            // (Lane fclr, `tune core2_l2n` 1, counting only: the first fast clear resolve of the committer
+            // after this counts whether it finds the clear.)
+            if super::super::tune::core2_l2n() != 0 && out.why.starts_with("fast clear (the current frame's") {
+                exec::note_clear_resume();
+            }
             let ran = self.run_piece(cp, p, p.from, nbufs, false);
             if serve && !p.versions.list.is_empty() {
                 {
@@ -476,6 +481,9 @@ impl Committer {
                     let tg = tsc();
                     giveback(out.why);
                     po_add(PO_GIVEBACK, tg);
+                }
+                if super::super::tune::core2_l2n() != 0 && out.why.starts_with("fast clear (the current frame's") {
+                    exec::note_clear_resume();
                 }
                 let ran = self.run_piece(cp, p, at, nbufs, false);
                 if serve && !p.versions.list.is_empty() {
@@ -667,6 +675,15 @@ impl Committer {
                         return Some(Rerecord::UploadOtherQueue);
                     }
                 }
+            }
+        }
+        // (Lane fclr, `tune core2_l2n` 1, counting only: a block copy or depth copy is pending for the images
+        // of a piece that passed every check. Nothing here checks it; `MISSED_COPY`.)
+        if super::super::tune::core2_l2n() != 0 && !reads.image_keys.is_empty() {
+            let depth = super::super::tune::depth_views();
+            let keys = &reads.image_keys;
+            if super::super::images::with(|im| !im.block_copies(keys).is_empty() || (depth && !im.depth_copies(keys).is_empty())) {
+                exec::fclr_add(exec::FC_MISSED_COPY, 1);
             }
         }
         None

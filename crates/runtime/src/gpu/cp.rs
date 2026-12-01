@@ -855,6 +855,8 @@ struct PipeNext {
     want: bool,
     census: Option<(Arc<super::ranges::Ranges>, Arc<HashMap<super::images::ImageKey, u8>>)>,
     prior: Option<(Arc<super::ranges::Ranges>, Arc<HashSet<super::images::ImageKey>>)>,
+    /// `tune pipe_cp`'s census: the indirect arguments of the run, counted once at the settle.
+    args: Vec<(u64, u64)>,
 }
 
 /// `tune run_events`: the main command processor's record of part `part` of the run `pr` ends (its
@@ -5455,7 +5457,8 @@ impl Cp {
         // (The scout's plans are not counted as the command processor's.)
         let stats = gfx && !self.scout;
         let by_weight = main_part(n, m, w, chunk_min, 0);
-        let main_n = main_part(n, m, w, chunk_min, cap);
+        // (`tune pipe_cp` 1: no own part where the run can go past at once, `pipe_cp_why`.)
+        let main_n = if super::tune::pipe_cp() != 0 && self.pipe_cp_why(held_run).is_none() { 0 } else { main_part(n, m, w, chunk_min, cap) };
         if stats {
             MAIN_SHARE[0].fetch_add(1, Ordering::Relaxed);
             MAIN_SHARE[1].fetch_add(by_weight as u64, Ordering::Relaxed);
@@ -5793,6 +5796,73 @@ impl Cp {
         None
     }
 
+    /// `tune pipe_cp` 1: why a graphics run keeps its own part (None: none, it goes past at its first
+    /// collect, `past_ok`, with its end state walked at any `run_cross`). Not the scout's plan, not a
+    /// held run or one planned for a gated stretch, `past_runs` on, nothing waiting on a label.
+    fn pipe_cp_why(&self, held_run: bool) -> Option<&'static str> {
+        if !self.main_gfx || self.compute {
+            Some("not the graphics CP")
+        } else if self.scout {
+            Some("scout")
+        } else if super::tune::ingest_scout() != 0 {
+            Some("ingest_scout")
+        } else if held_run {
+            Some("held run")
+        } else if self.gating != 0 {
+            Some("gated")
+        } else if !super::tune::past_runs() {
+            Some("past_runs off")
+        } else if self.past_wait.is_some() {
+            Some("past wait")
+        } else if super::capture::capturing() {
+            Some("capturing")
+        } else {
+            None
+        }
+    }
+
+    /// `tune pipe_cp`'s census: every refusal of `pipe_not` that holds, counted (no behaviour).
+    fn pipe_not_census(&self) {
+        let Some(p) = self.pre_plan.as_deref() else { return };
+        let n = |w: &'static str| super::par::note_pipe_all(w);
+        if !self.main_gfx || self.compute {
+            n("not the graphics CP");
+        }
+        if !p.scan.args.is_empty() {
+            n("indirect arguments");
+        }
+        if !p.scan.passed.is_empty() {
+            n("label waits held");
+        }
+        if !p.scan.own_waits.is_empty() || !p.scan.cp_writes.is_empty() {
+            n("CP writes or own waits");
+        }
+        if p.scan.x3.iter().any(|&k| k > 0) {
+            n("level 3 markers");
+        }
+        if p.scan.ev.iter().any(|&k| k > 0) {
+            n("events crossed");
+        }
+        if super::images::any_pending() {
+            n("image notes pending");
+        }
+        if super::homes::any_watched() {
+            n("homes watched");
+        }
+        if self.held.as_ref().is_none_or(|h| h.stop.is_some()) || self.past_wait.is_some() {
+            n("stretch stopped");
+        }
+        if self.exec.as_ref().is_none_or(|e| e.stopped) {
+            n("executor stopped");
+        }
+        if super::capture::capturing() {
+            n("capturing");
+        }
+        if p.chunks.main_n == 0 {
+            n("no own part (pipe_cp)");
+        }
+    }
+
     /// Why the run planned ahead at a stop "next run" (`plan_ahead`) is not pipelined (`tune
     /// pipe_runs`; None: it may be). What `par_plan` does for a run only once the run before it
     /// was collected must be empty: indirect arguments read (`sync_reads`), label waits it holds,
@@ -5825,6 +5895,9 @@ impl Cp {
             "executor stopped"
         } else if super::capture::capturing() {
             "capturing"
+        } else if p.chunks.main_n == 0 {
+            // (`tune pipe_cp` 1: it has no own part, the stretch goes past it at once; not gated.)
+            "no own part (pipe_cp)"
         } else {
             return None;
         })
@@ -6084,6 +6157,19 @@ impl Cp {
             }
         };
         let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, expect } = pc;
+        if super::tune::pipe_cp() != 0 && self.main_gfx && !self.compute {
+            let c = &super::par::PIPE_CP;
+            c[0].fetch_add(1, Ordering::Relaxed);
+            if main_n == 0 {
+                c[1].fetch_add(1, Ordering::Relaxed);
+            } else {
+                match self.pipe_cp_why(held_run) {
+                    Some("held run") => c[4].fetch_add(1, Ordering::Relaxed),
+                    Some("scout" | "ingest_scout") => c[5].fetch_add(1, Ordering::Relaxed),
+                    _ => c[6].fetch_add(1, Ordering::Relaxed),
+                };
+            }
+        }
         lap.mark(4);
         // (`tune chunk_steal`: the graphics queue's runs, not held, gated or across events, go to
         // every worker: those without a chunk wait in the run as idle recorders, `par::Splitter`.)
@@ -6320,8 +6406,29 @@ impl Cp {
                 return at;
             }
         }
+        // (`tune pipe_cp` 1: a run with no own part is at its first collect at once.)
+        let no_own = super::tune::pipe_cp() != 0 && self.par.as_ref().is_some_and(|p| p.next == 0 && p.firsts.first() == Some(&0));
         if self.past_ok() {
+            if no_own {
+                super::par::PIPE_CP[2].fetch_add(1, Ordering::Relaxed);
+            }
             return self.past_start();
+        }
+        if no_own {
+            super::par::PIPE_CP[3].fetch_add(1, Ordering::Relaxed);
+            super::par::note_pipe_cp_not(if !super::tune::past_runs() {
+                "collect: past_runs off"
+            } else if self.held.is_some() {
+                "collect: held"
+            } else if self.exec.is_none() {
+                "collect: no executor"
+            } else if super::capture::capturing() {
+                "collect: capturing"
+            } else if self.par.as_ref().is_some_and(|p| p.end_state.is_none()) {
+                "collect: no end state"
+            } else {
+                "collect: other"
+            });
         }
         let (run, i, to, last) = {
             let pr = self.par.as_mut().unwrap();
@@ -7171,6 +7278,17 @@ impl Cp {
         super::par::PAST[4].fetch_add(past.began.elapsed().saturating_sub(t.elapsed()).as_nanos() as u64, Ordering::Relaxed);
         super::par::PAST[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let e = self.exec.as_mut().unwrap();
+        // (`tune pipe_cp`'s census: the indirect arguments of the run planned at this stop, what wrote them.)
+        if let Some(pn) = self.pipe_next.as_deref_mut().filter(|p| !p.args.is_empty() && p.from == at) {
+            let args = std::mem::take(&mut pn.args);
+            super::par::note_pipe_args(if writes.overlaps_any(&args) {
+                0
+            } else if e.held_writes_now().overlaps_any(&args) {
+                1
+            } else {
+                2
+            });
+        }
         let dropped = if stopped.is_some() {
             Some("a chunk stopped")
         } else if !end_state.as_ref().is_some_and(|s| chunk_states_equal(s, &past.end_state, &past.end_unknown)) {
@@ -8915,9 +9033,14 @@ impl Cp {
                 // while the run before it may still record (`pipe_not`: when nothing it needs
                 // waits for that run's collect); 2 the census of it, planned after the settle.
                 let mode = super::tune::pipe_runs();
+                let pcp = super::tune::pipe_cp() != 0;
+                if pcp {
+                    self.pipe_not_census();
+                }
                 if mode != 0 {
                     super::par::PIPE[0].fetch_add(1, Ordering::Relaxed);
                     let not = self.pipe_not();
+                    let args_cen = if pcp { self.pre_plan.as_deref().map(|p| p.scan.args.clone()).unwrap_or_default() } else { Vec::new() };
                     let prev = self.past.as_ref().map_or(0, |p| p.pr.run.id);
                     match not {
                         None if matches!(mode, 1 | 3) => {
@@ -8934,7 +9057,7 @@ impl Cp {
                         None => {}
                     }
                     if self.par.is_none() {
-                        self.pipe_next = Some(Box::new(PipeNext { from: cur, buf: self.cur_buf, sub: self.sub_index, prev, want: mode == 2 && not.is_none(), census: None, prior: None }));
+                        self.pipe_next = Some(Box::new(PipeNext { from: cur, buf: self.cur_buf, sub: self.sub_index, prev, want: mode == 2 && not.is_none(), census: None, prior: None, args: args_cen }));
                     }
                 }
                 // The next parallel run: planned once this one is collected. (Pipelined: the
@@ -8964,6 +9087,11 @@ impl Cp {
                         }
                         None => break,
                     }
+                }
+                // (`tune pipe_cp` 1: no own part, the run's first chunk starts at this command: it is
+                // collected at the top of the loop, where the stretch goes past the run, not run here.)
+                if self.par.as_ref().is_some_and(|p| p.next == 0 && p.starts[0] == cur) {
+                    continue;
                 }
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);

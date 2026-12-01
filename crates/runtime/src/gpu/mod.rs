@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 268] = [
+    static ALL: [Tunable; 269] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -306,6 +306,7 @@ pub mod tune {
     Tunable { name: "rc3_mask", env: "DS_RC3_MASK", default: 7, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_label", env: "DS_RC3_LABEL", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_rdexact", env: "DS_RC3_RDEXACT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pipe_cp", env: "DS_PIPE_CP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2265,6 +2266,16 @@ pub mod tune {
     #[inline]
     pub fn rc3_rdexact() -> u64 {
         get(267)
+    }
+
+    /// `pipe_cp` (test switch): the graphics command processor's own part of a run. 0 as before. 1: none, where the
+    /// run can go past (`past_runs`, its end state walked, not held, not the scout, not capturing): its first chunk
+    /// starts at the run's first command on a helper and the command processor goes past the run at once, at any
+    /// `run_cross`. A run that cannot go past keeps its own part. Counts the refusals of a pipelined next run
+    /// (every reason) while not 0. Live: read at each plan.
+    #[inline]
+    pub fn pipe_cp() -> u64 {
+        get(268)
     }
 
     /// `forward_compute` is not 0.

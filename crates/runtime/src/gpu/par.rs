@@ -1247,6 +1247,76 @@ static PIPE_GAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ns, their commands] (the census's tracking cost).
 static PIPE_REC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// `tune pipe_cp`'s counters: [runs planned, no own part, gone past at once, waited at collect 0,
+/// kept own part: held, scout, other].
+pub static PIPE_CP: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// `tune pipe_cp`: runs that could not go past, by why.
+static PIPE_CP_NOT: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+/// `tune pipe_cp`'s census: every `pipe_not` test that held at a stop "next run", by why.
+static PIPE_ALL: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+/// `tune pipe_cp`'s census of indirect arguments at the settle: [met by the run before, by the stretch, clear].
+static PIPE_ARGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn bump_why(l: &Mutex<Vec<(&'static str, u64)>>, why: &'static str) {
+    let mut g = l.lock();
+    match g.iter_mut().find(|e| e.0 == why) {
+        Some(e) => e.1 += 1,
+        None => g.push((why, 1)),
+    }
+}
+
+/// A run that could not go past at once (`tune pipe_cp`).
+pub fn note_pipe_cp_not(why: &'static str) {
+    bump_why(&PIPE_CP_NOT, why);
+}
+
+/// A refusal that held at a stop "next run" (`tune pipe_cp`'s census).
+pub fn note_pipe_all(why: &'static str) {
+    bump_why(&PIPE_ALL, why);
+}
+
+/// Indirect arguments of the run planned at a stop, at the settle (`tune pipe_cp`): 0 met by the run
+/// before, 1 by the stretch, 2 clear.
+pub fn note_pipe_args(k: usize) {
+    PIPE_ARGS[k].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The census's suffix on the pipelined next runs' part ("" while it counted nothing).
+fn pipe_cp_census() -> String {
+    let mut all = PIPE_ALL.lock().clone();
+    let a = |i: usize| PIPE_ARGS[i].load(Ordering::Relaxed);
+    if all.is_empty() && a(0) + a(1) + a(2) == 0 {
+        return String::new();
+    }
+    all.sort_by(|x, y| y.1.cmp(&x.1));
+    let all: Vec<String> = all.iter().map(|(w, n)| format!("{w} {n}")).collect();
+    format!(" | not, every reason: {} | args at the settle: met by the run before {} by the stretch {} clear {}", if all.is_empty() { "none".to_string() } else { all.join(", ") }, a(0), a(1), a(2))
+}
+
+/// The suffix of the "recording past runs" line for `tune pipe_cp` ("" while it counted no run).
+fn pipe_cp_line() -> String {
+    let c = |i: usize| PIPE_CP[i].load(Ordering::Relaxed);
+    if c(0) == 0 {
+        return String::new();
+    }
+    let mut not = PIPE_CP_NOT.lock().clone();
+    not.sort_by(|a, b| b.1.cmp(&a.1));
+    let not: Vec<String> = not.iter().map(|(w, n)| format!("{w} {n}")).collect();
+    format!(
+        "; pipe_cp {}: runs {}, no own part {}, gone past at once {}, waited at collect 0 {}, kept own part {} (held {} scout {} other {}), not past by reason: {}",
+        super::tune::pipe_cp(),
+        c(0),
+        c(1),
+        c(2),
+        c(3),
+        c(4) + c(5) + c(6),
+        c(4),
+        c(5),
+        c(6),
+        if not.is_empty() { not.join(", ") } else { "none".to_string() }
+    )
+}
+
 /// A stop "next run" not pipelined (`why`).
 pub fn note_pipe_not(why: &'static str) {
     let mut g = PIPE_NOT.lock();
@@ -1258,6 +1328,10 @@ pub fn note_pipe_not(why: &'static str) {
 
 /// The runs' status line's part for pipelined next runs ("" while `tune pipe_runs` saw no stop).
 pub fn pipe_part() -> String {
+    pipe_part_runs() + &pipe_cp_census()
+}
+
+fn pipe_part_runs() -> String {
     let p = |i: usize| PIPE[i].load(Ordering::Relaxed);
     if p(0) == 0 {
         return String::new();
@@ -2292,7 +2366,7 @@ pub fn status() -> String {
         };
         let p = |i: usize| PAST[i].load(Ordering::Relaxed);
         format!(
-            "    recording past runs: {} runs gone past, {} committed, {} dropped ({}), {} commands recorded past them ({:.1} each), {:.0} us from going past to the stop, then {:.0} us waited for the chunks; stops: {}\n",
+            "    recording past runs: {} runs gone past, {} committed, {} dropped ({}), {} commands recorded past them ({:.1} each), {:.0} us from going past to the stop, then {:.0} us waited for the chunks; stops: {}{}\n",
             p(0),
             p(1),
             p(2),
@@ -2301,7 +2375,8 @@ pub fn status() -> String {
             p(3) as f64 / p(0).max(1) as f64,
             p(4) as f64 / 1e3 / p(0).max(1) as f64,
             p(5) as f64 / 1e3 / p(0).max(1) as f64,
-            list(&PAST_STOPS)
+            list(&PAST_STOPS),
+            pipe_cp_line()
         )
     } else {
         String::new()

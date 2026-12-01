@@ -582,16 +582,22 @@ pub(crate) fn fclr_report(flips: f64) -> Option<String> {
     }
     let per = |i: usize| c[i] as f64 / flips;
     let found = if c[FC_RESUMES] == 0 { "n/a".to_string() } else { format!("{:.0}%", c[FC_FOUND] as f64 * 100.0 / c[FC_RESUMES] as f64) };
-    let cc = format!(
-        "ClearChanged by test a flip: entry gone {:.2}, changed with known value {:.2}, changed with unknown value {:.2}, overwrite {:.2}, words {:.2}",
-        c[FC_CC_GONE] as f64 / flips,
-        c[FC_CC_KNOWN] as f64 / flips,
-        c[FC_CC_UNKNOWN] as f64 / flips,
-        c[FC_CC_OVERWRITE] as f64 / flips,
-        c[FC_CC_WORDS] as f64 / flips
-    );
+    // (Lane FCC: printed only while `tune core2_l2n` is 1 or its counters are not all 0, so the line is as
+    // before with core2_l2n 0 even when the adoption counters print it.)
+    let cc = if super::tune::core2_l2n() == 0 && c[FC_CC_GONE..=FC_CC_WORDS].iter().all(|&n| n == 0) {
+        String::new()
+    } else {
+        format!(
+            "; ClearChanged by test a flip: entry gone {:.2}, changed with known value {:.2}, changed with unknown value {:.2}, overwrite {:.2}, words {:.2}",
+            c[FC_CC_GONE] as f64 / flips,
+            c[FC_CC_KNOWN] as f64 / flips,
+            c[FC_CC_UNKNOWN] as f64 / flips,
+            c[FC_CC_OVERWRITE] as f64 / flips,
+            c[FC_CC_WORDS] as f64 / flips
+        )
+    };
     Some(format!(
-        "fast clear counters (tune core2_l2n {}, core2_aclr {}, core2_aclm {}): committer resumes after a current-frame clear give-back a flip {:.2}, clear found at the first resolve after {:.2} ({found} of resumes); missed copies at commit a flip {:.2}; runs of resolve_own_held_clears on recorders a flip {:.2}; recorder held resolves checked against the word rule a flip {:.2}, words differ {:.2}; clears adopted a flip: at resolve {:.2}, at claim {:.2}; pieces whose adopted clears were taken at commit a flip {:.2}; stops with adoption on a flip {:.2}; {cc}",
+        "fast clear counters (tune core2_l2n {}, core2_aclr {}, core2_aclm {}): committer resumes after a current-frame clear give-back a flip {:.2}, clear found at the first resolve after {:.2} ({found} of resumes); missed copies at commit a flip {:.2}; runs of resolve_own_held_clears on recorders a flip {:.2}; recorder held resolves checked against the word rule a flip {:.2}, words differ {:.2}; clears adopted a flip: at resolve {:.2}, at claim {:.2}; pieces whose adopted clears were taken at commit a flip {:.2}; stops with adoption on a flip {:.2}{cc}",
         super::tune::core2_l2n(),
         super::tune::core2_aclr(),
         super::tune::core2_aclm(),

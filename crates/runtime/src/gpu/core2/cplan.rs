@@ -188,6 +188,15 @@ const FC_INPUTS: usize = 2;
 const FC_PRUNED: usize = 3;
 const FC_ENDED: usize = 4;
 const FC_CHECKED: usize = 5;
+/// The destinations of every version the compute plans made (merged): a CardData hit over one of them
+/// has a compute copy as its writer (`core2::hit`).
+static DSTS: Mutex<Ranges> = Mutex::new(Ranges::new());
+
+/// Whether [a, a + n) lies in the destination of a copy a compute plan made a version of.
+pub(super) fn is_dst(a: u64, n: u64) -> bool {
+    DSTS.lock().overlaps(a, n)
+}
+
 /// The oldest `p0` of the versions the plans keep: the write history is kept back to it
 /// (`planner::history_floor`).
 static MIN_P0: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -891,6 +900,7 @@ impl Walker<'_> {
                         c.add(Q_THROUGH);
                     }
                     c.add(Q_MADE);
+                    DSTS.lock().insert(dst, bytes);
                     let words = Arc::new(words);
                     let v = Arc::new(CVersion {
                         queue: self.qid,

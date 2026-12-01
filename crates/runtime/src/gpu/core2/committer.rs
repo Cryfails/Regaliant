@@ -416,7 +416,7 @@ impl Committer {
             return Some(Rerecord::VersionRefused);
         }
         if let Some(h) = exec::hist_hit(&reads.cpu, s0) {
-            super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len));
+            super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len), super::cplan::is_dst(h.at, h.len));
             // (Counting only: a hit that is gone once every range served from a version is taken out
             // of the CPU reads was a served word still in the read set.)
             if !reads.versions.is_empty() {

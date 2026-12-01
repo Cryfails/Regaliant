@@ -106,6 +106,9 @@ pub struct Ctx {
     /// submitted, after all earlier work of the main queue.
     pub g_progress: vk::Semaphore,
     g_count: AtomicU64,
+    /// The latest `g_count` value of a main queue submission that signals no batch (page table updates,
+    /// uploads, prologues, one-shots; `tune xq_exact`).
+    g_aux: AtomicU64,
     /// The distinct queue families buffers are used by (the main queue's,
     /// the copy queue's, the compute queue's).
     pub families: Vec<u32>,
@@ -1149,6 +1152,7 @@ fn init_inner() -> Result<(), String> {
             compute,
             g_progress,
             g_count: AtomicU64::new(0),
+            g_aux: AtomicU64::new(0),
             entry,
             instance,
             pdev,
@@ -2388,6 +2392,9 @@ impl Ctx {
         let v = self.g_count.fetch_add(1, Ordering::AcqRel) + 1;
         // (`tune xq_gwait` and `gate_inst`: this value's kind and batch.)
         crate::ginst::progress_signaled(v, seq);
+        if seq == 0 {
+            self.g_aux.fetch_max(v, Ordering::AcqRel);
+        }
         Some(vk::SemaphoreSubmitInfo::default().semaphore(self.g_progress).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS))
     }
 
@@ -2395,6 +2402,12 @@ impl Ctx {
     /// on the compute family's queue waits for it).
     pub fn g_progress_value(&self) -> u64 {
         self.g_count.load(Ordering::Acquire)
+    }
+
+    /// The progress value of the latest main queue submission that signalled no batch (`tune xq_exact`;
+    /// its signal covers every earlier submission to the queue). 0: none yet.
+    pub fn g_aux_value(&self) -> u64 {
+        self.g_aux.load(Ordering::Acquire)
     }
 
     /// Submits batches to the main queue in one call, in order: each its

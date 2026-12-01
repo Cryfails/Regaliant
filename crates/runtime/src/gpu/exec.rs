@@ -5775,6 +5775,7 @@ fn finish_main(cmd: vk::CommandBuffer, bq: vk::QueryPool, has_pre: bool) {
             }
         }
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        bar_count(BS_FINISH, 1);
         super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, true);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, false);
@@ -5822,7 +5823,7 @@ fn g_progress_wait(c: &super::vk::Ctx, waits: &mut Vec<(vk::Semaphore, u64, vk::
 /// there after all the main queue's work so far. Called in sequence order
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
-fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
+fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64, xg: Option<&XgSpec>) -> Result<(), String> {
     let c = ctx();
     // Guest page table updates queued before this batch, ahead of it (after
     // the compute family's queue's batches, which read the old entries),
@@ -5851,7 +5852,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
         // (Its prologue on the compute queue too, `pre_on_c`: after every earlier batch there,
         // whose writes its uploads would otherwise wait for on the main queue.)
         if pre_on_c {
-            g_progress_wait(c, &mut waits, seq, 0, all);
+            xg_wait(c, &mut waits, seq, 0, all, xg);
             let cmds: Vec<vk::CommandBuffer> = pre.into_iter().chain([cmd]).collect();
             c.submit_timeline_on(false, true, &cmds, &waits, &[(cq.batches, seq)], vk::Fence::null())?;
             XQ_SUBMITTED.store(seq, Ordering::Release);
@@ -5870,7 +5871,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
             r?;
             own = crate::ginst::prog_val(2);
         }
-        g_progress_wait(c, &mut waits, seq, own, all);
+        xg_wait(c, &mut waits, seq, own, all, xg);
         // (Its timeline signal is what the completion thread waits for.)
         c.submit_timeline_on(false, true, &[cmd], &waits, &[(cq.batches, seq)], vk::Fence::null())?;
         XQ_SUBMITTED.store(seq, Ordering::Release);
@@ -5928,6 +5929,8 @@ pub(super) struct SubmitSpec {
     /// program, classes, last upload) and their bytes. Empty unless 3, 4 or 5.
     snap: Vec<(u64, u64, u16, u64)>,
     snap_bytes: Vec<u8>,
+    /// `tune xq_exact`: a compute-queue batch's wait for the main queue (`xg_queued`; None at 0, and for main batches).
+    xg: Option<XgSpec>,
 }
 
 /// Batches submitted in one vkQueueSubmit2 with others (`tune
@@ -6380,7 +6383,7 @@ fn fw_check(group: &[(u64, SubmitSpec)], k: usize, x: u64, y: u64, cuts: &[usize
 /// in its place). The group's prologue buffer returned (None: none).
 fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::CommandBuffer, cross_pre: Option<bool>) -> Option<vk::CommandBuffer> {
     let light = true;
-    use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
+    use super::vk::defer::{Cut, SEAM_LEAD, SEAM_PE, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     use ash::vk::Handle;
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     let host = lists.iter().position(|l| l.pre_raw() != 0);
@@ -6394,11 +6397,11 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
         for (j, &k) in pres.iter().enumerate() {
             let mut cuts: Vec<Cut> = Vec::with_capacity(2);
             if j + 1 < pres.len() && marks[j][SEAM_TAIL] && marks[j + 1][SEAM_LEAD] {
-                cuts.push(Cut { kind: SEAM_TAIL, light: false });
+                cuts.push(Cut::seam(SEAM_TAIL, false));
                 SEAMS[7].fetch_add(1, Ordering::Relaxed);
             }
             if j > 0 && marks[j - 1][SEAM_TAIL] && marks[j][SEAM_LEAD] {
-                cuts.push(Cut { kind: SEAM_LEAD, light: false });
+                cuts.push(Cut::seam(SEAM_LEAD, false));
             }
             if j == 0 {
                 lists[k].play_part(1, None, SKIP_END, &cuts);
@@ -6457,27 +6460,45 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
         };
         SEAM_APART[why].fetch_add(1, Ordering::Relaxed);
     }
+    // (`tune seam_resume`, decided before any other rule on the seam: a seam that passes every check carries one
+    // render pass across, `carry`; else after a kept pass-end barrier the next part's attachment-only barrier is
+    // dropped, `drop_light`. Mode 3 decides and counts, the replay stays as 0's.)
+    let mode = super::tune::seam_resume();
+    let apply = matches!(mode, 1 | 2 | 4);
+    let (mut carry, mut carry_at, mut drop_light) = (vec![false; n], vec![0u32; n], vec![false; n]);
+    if mode != 0 {
+        decide_carries(&lists, &seam, &mut carry, &mut carry_at, &mut drop_light);
+    }
     for (k, l) in lists.iter_mut().enumerate() {
-        let mut cuts: Vec<Cut> = Vec::with_capacity(3);
+        let mut cuts: Vec<Cut> = Vec::with_capacity(5);
         if cut_wb[k] {
-            cuts.push(Cut { kind: SEAM_WB, light: false });
+            cuts.push(Cut::seam(SEAM_WB, false));
             SEAMS[3].fetch_add(1, Ordering::Relaxed);
         }
         if seams[k].has[SEAM_TAIL] && (seam[k] || (seams[k].pure_run != 0 && !seams[k].has[SEAM_WB])) {
-            cuts.push(Cut { kind: SEAM_TAIL, light: false });
+            cuts.push(Cut::seam(SEAM_TAIL, false));
+        }
+        if apply && carry[k] {
+            cuts.push(Cut::seam(SEAM_PE, false));
         }
         if k > 0 && seam[k - 1] {
-            cuts.push(Cut { kind: SEAM_LEAD, light });
+            if apply && carry[k - 1] {
+                // (The pass goes on: neither the leading barrier nor the BeginRendering.)
+                cuts.push(Cut::seam(SEAM_LEAD, false));
+                cuts.push(Cut::one(carry_at[k - 1]));
+            } else {
+                cuts.push(Cut::seam(SEAM_LEAD, light && !(apply && drop_light[k - 1])));
+            }
             SEAMS[2].fetch_add(1, Ordering::Relaxed);
         }
         if k == 0 && cross {
-            cuts.push(Cut { kind: SEAM_LEAD, light });
+            cuts.push(Cut::seam(SEAM_LEAD, light));
             SEAMS[5].fetch_add(1, Ordering::Relaxed);
         }
         // (The group's first batch after its hoisted prologues: the last
         // one's trailing barrier already holds all earlier work before it.)
         if k == 0 && host.is_some() && seams[0].has[SEAM_LEAD] {
-            cuts.push(Cut { kind: SEAM_LEAD, light: false });
+            cuts.push(Cut::seam(SEAM_LEAD, false));
             SEAMS[8].fetch_add(1, Ordering::Relaxed);
         }
         if k == 0 {
@@ -6488,6 +6509,156 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
     }
     end_fused(first_cmd);
     pre_cb
+}
+
+/// `tune seam_resume`'s decisions for a fused group's seams (`seam[k]`: after batch k, in the group, between pure parts
+/// of one run): `carry[k]` the seam carries one render pass across (`carry_at[k]`: the BeginRendering op of batch k + 1
+/// that is not replayed), `drop_light[k]` batch k + 1's attachment-only barrier is not replayed (the pass-end
+/// barrier of batch k stays and orders the attachment writes). A seam is counted once, by why a carry was not made, in
+/// the order: no pass open at batch k's close, batch k + 1 opens with none, a command between that may not sit inside a
+/// pass, attachment slots not noted, other attachments, a feedback hazard of the slot masks.
+fn decide_carries(lists: &[super::vk::defer::Lists], seam: &[bool], carry: &mut [bool], carry_at: &mut [u32], drop_light: &mut [bool]) {
+    use super::vk::defer::{Edge, Lists};
+    // (The masks [written, sampled] of the pass open at the close of the batch before, when it carried into this one,
+    // and that batch's leading edge.)
+    let mut chain: Option<[u16; 2]> = None;
+    let mut lead_k = Edge::Absent;
+    for k in 0..lists.len().saturating_sub(1) {
+        if !seam[k] {
+            chain = None;
+            continue;
+        }
+        SEAMRES[SR_INGROUP].fetch_add(1, Ordering::Relaxed);
+        let (tail, lead) = (lists[k].tail_pass(), lists[k + 1].lead_pass());
+        // (The merged pass's masks so far: the carried chain's, joined with this batch's when it is one pass.)
+        let close = lists[k].close_masks();
+        let run = match (chain, lead_k, tail) {
+            (Some(c), Edge::At(b0), Edge::At(b1)) if b0 == b1 => close.map(|m| [c[0] | m[0], c[1] | m[1]]),
+            _ => close,
+        };
+        chain = None;
+        lead_k = lead;
+        let why = match (tail, lead) {
+            (Edge::Absent, _) => SR_NOPASS,
+            (_, Edge::Absent) => SR_NOOPEN,
+            (Edge::Blocked, _) | (_, Edge::Blocked) => SR_OPBETWEEN,
+            (Edge::NoMasks, _) | (_, Edge::NoMasks) => SR_SLOTS,
+            (Edge::At(a), Edge::At(b)) => {
+                if !Lists::same_pass(&lists[k], a, &lists[k + 1], b) {
+                    SR_TARGETS
+                } else {
+                    match (run, lists[k + 1].first_masks()) {
+                        (Some(r), Some(m)) if r[0] & m[1] != 0 || r[1] & m[0] != 0 => SR_MASKS,
+                        (Some(r), Some(_)) => {
+                            carry[k] = true;
+                            carry_at[k] = b;
+                            chain = Some(r);
+                            SR_CARRIED
+                        }
+                        _ => SR_SLOTS,
+                    }
+                }
+            }
+        };
+        SEAMRES[why].fetch_add(1, Ordering::Relaxed);
+        if why != SR_CARRIED && why != SR_NOPASS && lists[k].pe_barrier() {
+            drop_light[k] = true;
+            SEAMRES[SR_LIGHT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `seamres` status line's counters (`tune seam_resume`; always on, relaxed): see `SR_*`.
+pub(super) static SEAMRES: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+// (In-group seams, carried, then why not: no pass open at the close, the next part opens with none, a command between,
+// other attachments, a feedback hazard in the masks, masks not noted; light barriers dropped; then the census of
+// consecutive parts of one run in different submissions, by why they were not one fused group: the batch pushed after
+// the earlier one's drain was taken, the drain's cap, the other lane, the first batch alone, a spec not plain, fuse
+// refused, a fuse_war cut, none of these.)
+const SR_INGROUP: usize = 0;
+const SR_CARRIED: usize = 1;
+const SR_NOPASS: usize = 2;
+const SR_NOOPEN: usize = 3;
+const SR_TARGETS: usize = 4;
+const SR_OPBETWEEN: usize = 5;
+const SR_MASKS: usize = 6;
+const SR_SLOTS: usize = 7;
+const SR_LIGHT: usize = 8;
+const SR_XSUB: usize = 9;
+const SR_DRAIN: usize = 10;
+const SR_LANE: usize = 11;
+const SR_ALONE: usize = 12;
+const SR_NOTPLAIN: usize = 13;
+const SR_REFUSED: usize = 14;
+const SR_FUSEWAR: usize = 15;
+const SR_LATE: usize = 16;
+const SR_OTHER: usize = 17;
+// (Mode 4: runs handed over as one group and the chunk lists in them; in-run seams still late (the census's `late`);
+// ns from a closed list's push to the end of the submission that took it, summed, and the lists counted.)
+const SR_GRUNS: usize = 18;
+const SR_GLISTS: usize = 19;
+const SR_STILL: usize = 20;
+const SR_CTS_NS: usize = 21;
+const SR_CTS_N: usize = 22;
+/// The longest push-to-submit delay since the last status (ns; taken at the status).
+static SR_CTS_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// A submission thread's drain of the queue, for the census of run seams across submissions (`xs_note`).
+struct Drain {
+    lane: usize,
+    ticket: u64,
+    take: std::time::Instant,
+    /// Each job's sequence and the instant it was queued.
+    pushed: Vec<(u64, std::time::Instant)>,
+}
+
+/// Why a step of a group starts where it does (`xs_note`): `Same` it does not (inside a fused part), `Alone` the batch before
+/// went alone, `NotPlain` a spec that is not plain ended the group before, `Refused` the group was not fused, `FuseWar`
+/// a `fuse_war` cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XsBound {
+    Same,
+    Alone,
+    NotPlain,
+    Refused,
+    FuseWar,
+}
+
+/// The last main-queue batch noted by `xs_note`: its run, drain ticket and lane, the instant its drain was taken.
+static XS_LAST: Mutex<(u64, u64, usize, Option<std::time::Instant>)> = Mutex::new((0, 0, 0, None));
+
+/// `tune seam_resume` 2 and 3: the census of a main-queue batch handed over in sequence order (`plan_lane`), by the
+/// boundary before it (`XsBound`): when it is the first of its step and the batch before it is one of its run (as
+/// `SEAM_ORDER[1]`), the seam lies across submissions, and it is counted by the first reason that applies: it was queued
+/// after the drain of the batch before was taken (`late`: no decision of the submitter could have joined them); else
+/// by the drain when they are in different ones (the other lane's: `lane`; else the drain's cap: `drain`); in one
+/// drain by the step boundary: the first batch alone, a spec not plain, fuse refused, a `fuse_war` cut; else `other`.
+fn xs_note(dr: &Drain, seq: u64, s: &super::vk::defer::Seams, b: XsBound) {
+    let mut g = XS_LAST.lock();
+    if s.run != 0 && s.run == g.0 && b != XsBound::Same {
+        SEAMRES[SR_XSUB].fetch_add(1, Ordering::Relaxed);
+        let why = if g.1 != dr.ticket {
+            match (g.3, dr.pushed.iter().find(|p| p.0 == seq)) {
+                (Some(t), Some(p)) if p.1 > t => {
+                    SEAMRES[SR_STILL].fetch_add(1, Ordering::Relaxed);
+                    SR_LATE
+                }
+                (Some(_), Some(_)) if lanes_on() && g.2 != dr.lane => SR_LANE,
+                (Some(_), Some(_)) => SR_DRAIN,
+                _ => SR_OTHER,
+            }
+        } else {
+            match b {
+                XsBound::Alone => SR_ALONE,
+                XsBound::NotPlain => SR_NOTPLAIN,
+                XsBound::Refused => SR_REFUSED,
+                XsBound::FuseWar => SR_FUSEWAR,
+                XsBound::Same => SR_OTHER,
+            }
+        };
+        SEAMRES[why].fetch_add(1, Ordering::Relaxed);
+    }
+    *g = (s.run, dr.ticket, dr.lane, Some(dr.take));
 }
 
 /// Seamless chunks' census (`Exec::submit_for`): run parts recorded into
@@ -6541,11 +6712,11 @@ fn main_cuts(l: &super::vk::defer::Lists, has_pre: bool) -> Vec<super::vk::defer
     let s = l.seams();
     let mut cuts: Vec<Cut> = Vec::new();
     if s.pure_run != 0 && !s.has[SEAM_WB] && s.has[SEAM_TAIL] {
-        cuts.push(Cut { kind: SEAM_TAIL, light: false });
+        cuts.push(Cut::seam(SEAM_TAIL, false));
         SEAMS[6].fetch_add(1, Ordering::Relaxed);
     }
     if !has_pre && cross_seam(&s) {
-        cuts.push(Cut { kind: SEAM_LEAD, light: true });
+        cuts.push(Cut::seam(SEAM_LEAD, true));
         SEAMS[5].fetch_add(1, Ordering::Relaxed);
     }
     note_run_order(&[s]);
@@ -6615,7 +6786,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.xg.as_ref()) {
                 fail(e, &s.name);
             }
             if !s.on_c {
@@ -6631,7 +6802,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, specs[i].1.pre.is_some());
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.xg.as_ref()) {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
@@ -6717,9 +6888,144 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
     }
 }
 
+/// Full barriers by recording site (`barsite` status line; always on, relaxed): [total, then by `BS_*` + 1].
+pub(super) static BARSITE: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static BARSITE_PREV: Mutex<([u64; 18], u64)> = Mutex::new(([0; 18], 0));
+pub(super) const BS_OTHER: u8 = 0;
+pub(super) const BS_CLOSE: u8 = 1;
+pub(super) const BS_SWITCH: u8 = 2;
+pub(super) const BS_TSYNC: u8 = 3;
+pub(super) const BS_D2D: u8 = 4;
+pub(super) const BS_ARGWAR: u8 = 5;
+pub(super) const BS_CPW: u8 = 6;
+pub(super) const BS_OPEN: u8 = 7;
+pub(super) const BS_PRO_LEAD: u8 = 8;
+pub(super) const BS_PRO_TAIL: u8 = 9;
+pub(super) const BS_EOP: u8 = 10;
+pub(super) const BS_IMGCACHE: u8 = 11;
+pub(super) const BS_WB: u8 = 12;
+pub(super) const BS_FINISH: u8 = 13;
+pub(super) const BS_OWNWAIT: u8 = 14;
+thread_local! {
+    /// The site of the next full barrier this thread records (`bar_site`; read and reset by `global_barrier`).
+    static BAR_SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The next full barrier this thread records is at site `s` (`BS_*`).
+#[inline]
+pub(super) fn bar_site(s: u8) {
+    BAR_SITE.with(|c| c.set(s));
+}
+
+/// `n` full barriers recorded at site `s`.
+#[inline]
+pub(super) fn bar_count(s: u8, n: u64) {
+    BARSITE[0].fetch_add(n, Ordering::Relaxed);
+    BARSITE[1 + s as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The `barsite` status line, per flip since the last status; always printed.
+fn barsite_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = BARSITE_PREV.lock();
+    let mut now = [0u64; 18];
+    for i in 0..17 {
+        now[i] = BARSITE[i].load(Ordering::Relaxed);
+    }
+    now[17] = super::vk::defer::B2B.load(Ordering::Relaxed);
+    let d: [u64; 18] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    let s = |k: u8| d[1 + k as usize] as f64 / f;
+    format!(
+        "    barsite flips {flips} | total {:.1} | b2b {:.1} | close {:.1} switch {:.1} tsync {:.1} d2d {:.1} argwar {:.1} cpw {:.1} open {:.1} pro_lead {:.1} pro_tail {:.1} eop {:.1} imgcache {:.1} wb {:.1} finish {:.1} ownwait {:.1} other {:.1}
+",
+        d[0] as f64 / f,
+        d[17] as f64 / f,
+        s(BS_CLOSE),
+        s(BS_SWITCH),
+        s(BS_TSYNC),
+        s(BS_D2D),
+        s(BS_ARGWAR),
+        s(BS_CPW),
+        s(BS_OPEN),
+        s(BS_PRO_LEAD),
+        s(BS_PRO_TAIL),
+        s(BS_EOP),
+        s(BS_IMGCACHE),
+        s(BS_WB),
+        s(BS_FINISH),
+        s(BS_OWNWAIT),
+        s(BS_OTHER)
+    )
+}
+
+static SEAMRES_PREV: Mutex<([u64; 23], u64)> = Mutex::new(([0; 23], 0));
+
+/// The `seamres` status line (`tune seam_resume`), counts over the window since the last status (the reader divides by
+/// the flips); always printed: in-group seams and how they were carried or why not, light barriers dropped, and the
+/// census of run seams across submissions (see `SR_*`, `xs_note`).
+fn seamres_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = SEAMRES_PREV.lock();
+    let now: [u64; 23] = std::array::from_fn(|i| SEAMRES[i].load(Ordering::Relaxed));
+    let d: [u64; 23] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let cts_max = SR_CTS_MAX.swap(0, Ordering::Relaxed);
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    format!(
+        "    seamres flips {flips} | mode {} | ingroup {} carried {} | broken nopass {} noopen {} targets {} opbetween {} masks {} slots {} | light dropped {} | xsub {} drain {} lane {} alone {} notplain {} refused {} fusewar {} late {} other {} | grouped runs {} lists {} | still late {} | close to submit us mean {} max {}\n",
+        super::tune::seam_resume(),
+        d[SR_INGROUP],
+        d[SR_CARRIED],
+        d[SR_NOPASS],
+        d[SR_NOOPEN],
+        d[SR_TARGETS],
+        d[SR_OPBETWEEN],
+        d[SR_MASKS],
+        d[SR_SLOTS],
+        d[SR_LIGHT],
+        d[SR_XSUB],
+        d[SR_DRAIN],
+        d[SR_LANE],
+        d[SR_ALONE],
+        d[SR_NOTPLAIN],
+        d[SR_REFUSED],
+        d[SR_FUSEWAR],
+        d[SR_LATE],
+        d[SR_OTHER],
+        d[SR_GRUNS],
+        d[SR_GLISTS],
+        d[SR_STILL],
+        d[SR_CTS_NS] / 1000 / d[SR_CTS_N].max(1),
+        cts_max / 1000
+    )
+}
+
+static VKSUBMIT_PREV: Mutex<([u64; 3], u64)> = Mutex::new(([0; 3], 0));
+
+/// The `vksubmit` status line, per flip since the last status; always printed: vkQueueSubmit2 calls on the
+/// main and compute queues (`vk::VK_SUBMITS`), and the batches pushed (`NEXT_SEQ`'s steps).
+fn vksubmit_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = VKSUBMIT_PREV.lock();
+    let now = [super::vk::VK_SUBMITS[0].load(Ordering::Relaxed), super::vk::VK_SUBMITS[1].load(Ordering::Relaxed), NEXT_SEQ.load(Ordering::Relaxed)];
+    let d: [u64; 3] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    format!("    vksubmit flips {flips} | main {:.1} | compute {:.1} | batches {:.1}
+", d[0] as f64 / f, d[1] as f64 / f, d[2] as f64 / f)
+}
+
 #[track_caller]
 fn global_barrier(cmd: vk::CommandBuffer) {
+    bar_count(BAR_SITE.with(|c| c.replace(0)), 1);
     note_vk(VK_BARRIERS);
+    if super::tune::pass_lazy() != 0 {
+        PASS_LAZY[4].fetch_add(1, Ordering::Relaxed);
+    }
     if profiling() {
         let l = std::panic::Location::caller();
         *BARRIER_SITES.lock().get_or_insert_with(HashMap::new).entry((l.file(), l.line())).or_default() += 1;
@@ -8849,22 +9155,6 @@ fn ops_line(ops: &[u64; OPS]) -> String {
     }
 }
 
-static VKSUBMIT_PREV: Mutex<([u64; 3], u64)> = Mutex::new(([0; 3], 0));
-
-/// The `vksubmit` status line, per flip since the last status; always printed: vkQueueSubmit2 calls on the
-/// main and compute queues (`vk::VK_SUBMITS`), and the batches pushed (`NEXT_SEQ`'s steps).
-fn vksubmit_line() -> String {
-    let frames = super::FRAMES.load(Ordering::Relaxed);
-    let mut g = VKSUBMIT_PREV.lock();
-    let now = [super::vk::VK_SUBMITS[0].load(Ordering::Relaxed), super::vk::VK_SUBMITS[1].load(Ordering::Relaxed), NEXT_SEQ.load(Ordering::Relaxed)];
-    let d: [u64; 3] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
-    let flips = frames.saturating_sub(g.1);
-    *g = (now, frames);
-    let f = flips.max(1) as f64;
-    format!("    vksubmit flips {flips} | main {:.1} | compute {:.1} | batches {:.1}
-", d[0] as f64 / f, d[1] as f64 / f, d[2] as f64 / f)
-}
-
 /// Batches in submission order (sequence numbers increase).
 static BATCHES: Mutex<std::collections::VecDeque<Batch>> = Mutex::new(std::collections::VecDeque::new());
 static BATCHES_CV: parking_lot::Condvar = parking_lot::Condvar::new();
@@ -9196,6 +9486,15 @@ impl RangeLog {
         drop(g);
         self.bump_regions(&mask);
         self.notes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// `note_ranges` of a list (`tune xq_exact`).
+    fn note_slice(&self, seq: u64, r: &[(u64, u64)]) {
+        let mut w = super::ranges::Ranges::new();
+        for &(a, n) in r {
+            w.insert(a, n);
+        }
+        self.note_ranges(seq, &w);
     }
 
     /// Whether a check made while `notes` read `t` may be kept by a memo keyed on it: no note
@@ -9535,13 +9834,30 @@ pub(super) struct XqBatch<'a> {
     images: bool,
     /// Its prologue runs on the compute family's queue (`Slot::pre_on_c`).
     pre_on_c: bool,
+    /// `tune xq_exact`: what its recording found (`Exec::xg`), its front end 2 read pages (`Exec::fe2_reads`, [lo, hi)),
+    /// and the main batch a committed stretch's first batch follows (`commit_after`; 0: none).
+    xg: &'a XgRec,
+    mreads: &'a [(u64, u64)],
+    commit: u64,
+}
+
+/// What `push_batch` gets from `xq_queued`: the compute batch to wait for, and `tune xq_exact`'s answer.
+pub(super) struct XqOut {
+    xwait: u64,
+    xg: Option<XgSpec>,
 }
 
 /// `XqBatch` for batch `seq` (see there): the compute batch a main-queue
 /// batch waits for, or the one a compute batch's prologue (on the main
 /// queue) waits for (0: none). A main-queue batch's dependency is marked in
 /// the timeline (`after #<seq> (xq ...)`, read by `tools/schedmodel.py`).
-fn xq_queued(seq: u64, x: XqBatch, name: &str) -> u64 {
+fn xq_queued(seq: u64, x: XqBatch, name: &str) -> XqOut {
+    let xwait = xq_queued_dep(seq, &x, name);
+    let mode = super::tune::xq_exact();
+    XqOut { xwait, xg: if mode != 0 { xg_queued(seq, &x, name, mode) } else { None } }
+}
+
+fn xq_queued_dep(seq: u64, x: &XqBatch, name: &str) -> u64 {
     let slot = &XQ_SEQ[(seq as usize) & (XQ_SEQ.len() - 1)];
     let ups: Vec<(u64, u64)> = x.ups.iter().map(|&(a, b)| (a, b - a)).collect();
     let done = done_seq();
@@ -9619,6 +9935,401 @@ fn xq_queued(seq: u64, x: XqBatch, name: &str) -> u64 {
         super::timeline::end(name, t, || format!("after #{dep} (xq {why:#x})"));
     }
     dep
+}
+
+// ---- `tune xq_exact` (RPERF stage G2): a compute-queue batch's wait for the main queue by what it needs ----
+
+/// What unfinished main-queue batches write (shader writes, uploads into the mirror, image ranges): noted when they
+/// are queued, only with `tune xq_exact` not 0.
+static XG_WRITES: RangeLog = RangeLog::new(&XG_WRITES_SPAN);
+static XG_WRITES_SPAN: SpanMarks = SpanMarks::new();
+/// What unfinished main-queue batches read (front end 2 read-only pages, indirect arguments, draw indices, images).
+static XG_READS: RangeLog = RangeLog::new(&XG_READS_SPAN);
+static XG_READS_SPAN: SpanMarks = SpanMarks::new();
+/// Per compute queue (its id), the latest of its batches that went to the main queue (image-cache work).
+static XG_OWN_MAIN: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// The latest main batch whose reads or writes were not recorded completely (a list over its cap, a read of no known size).
+static XG_LOSS: AtomicU64 = AtomicU64::new(0);
+/// The latest main batch holding a compute executor's image-cache work (fast clears, block and depth copies: their
+/// destinations are not known here).
+static XG_IMGC: AtomicU64 = AtomicU64::new(0);
+
+/// Entries a batch's lists hold (reads, images, indirect arguments); past it the batch is `unk`.
+const XG_CAP: usize = 4096;
+const XG_IMG_CAP: usize = 1024;
+const XG_IND_CAP: usize = 256;
+/// Ranges the late check (`tune xq_exact` 2) looks up at a compute batch's submit.
+const XG_CHECK_CAP: usize = 256;
+const XG_UNK_CAP: u8 = 1;
+const XG_UNK_UNBOUNDED: u8 = 2;
+const XG_UNK_IMAGE: u8 = 4;
+
+/// What a batch's recording found for `tune xq_exact` (`Exec::xg`, `Closed::xg`).
+#[derive(Default)]
+pub(super) struct XgRec {
+    /// The latest main batch a label wait it passed was promised by (`xq_need`).
+    dep: u64,
+    /// [address, bytes) ranges it reads (compute executors: the CP reads, `sync_for`; any: draw indices), adjacent ones merged.
+    reads: Vec<(u64, u64)>,
+    /// Indirect arguments the GPU reads.
+    ind: Vec<(u64, u64)>,
+    /// Image ranges (render targets, textures, storage images; read or written, not told apart).
+    imgs: Vec<(u64, u64)>,
+    /// `XG_UNK_*`.
+    unk: u8,
+}
+
+impl XgRec {
+    fn clear(&mut self) {
+        self.dep = 0;
+        self.reads.clear();
+        self.ind.clear();
+        self.imgs.clear();
+        self.unk = 0;
+    }
+}
+
+/// Adds [a, a + n) to a batch's list: false when it is full (the range is left out).
+fn xg_push(v: &mut Vec<(u64, u64)>, a: u64, n: u64, cap: usize) -> bool {
+    let e = a.saturating_add(n);
+    for &(x, m) in v.iter().rev().take(8) {
+        if x <= a && e <= x.saturating_add(m) {
+            return true;
+        }
+    }
+    if let Some(l) = v.last_mut() {
+        if l.0 <= a && a <= l.0.saturating_add(l.1) {
+            l.1 = l.1.max(e - l.0);
+            return true;
+        }
+    }
+    if v.len() >= cap {
+        return false;
+    }
+    v.push((a, n));
+    true
+}
+
+/// The guest bytes a render target covers, over-estimated (tiling padding, mips): `tune xq_exact`'s image ranges.
+fn xg_target_bytes(width: u32, height: u32, layers: u32, levels: u32, format: vk::Format) -> u64 {
+    let b = (width as u64 * height as u64 * layers.max(1) as u64 * super::images::texel_bytes(format).max(1) as u64).saturating_mul(if levels > 1 { 3 } else { 2 });
+    b.saturating_add(64 << 10).min(1 << 30)
+}
+
+impl Exec {
+    /// `tune xq_exact`: ranges the batch being recorded reads.
+    #[inline]
+    fn xg_note_reads(&mut self, reads: &[(u64, u64)]) {
+        for &(a, n) in reads {
+            if n == 0 {
+                self.xg.unk |= XG_UNK_UNBOUNDED;
+            } else if !xg_push(&mut self.xg.reads, a, n, XG_CAP) {
+                self.xg.unk |= XG_UNK_CAP;
+            }
+        }
+    }
+
+    /// `tune xq_exact`: image ranges the batch being recorded touches.
+    fn xg_note_image(&mut self, a: u64, n: u64) {
+        if n != 0 && !xg_push(&mut self.xg.imgs, a, n, XG_IMG_CAP) {
+            self.xg.unk |= XG_UNK_IMAGE;
+        }
+    }
+
+    /// `tune xq_exact`: the textures of a draw or dispatch (`texture_ranges_into`).
+    fn xg_note_textures(&mut self, t: &[((u64, u64), super::desc::Tsharp)]) {
+        for x in t {
+            self.xg_note_image(x.0.0, x.0.1);
+        }
+    }
+
+    /// `tune xq_exact`: the indirect arguments the GPU reads.
+    fn xg_note_indirect(&mut self, a: u64, n: u64) {
+        if !xg_push(&mut self.xg.ind, a, n, XG_IND_CAP) {
+            self.xg.unk |= XG_UNK_CAP;
+        }
+    }
+
+    /// `tune xq_exact`: a rendering instance's attachments (`begin_rendering`).
+    pub(super) fn xg_note_targets(&mut self, colors: &[Option<super::images::Target>], depth: Option<&super::images::Target>) {
+        for t in colors.iter().flatten().chain(depth) {
+            let k = &t.key;
+            self.xg_note_image(k.base, xg_target_bytes(k.width, k.height, k.layers, k.levels, k.format));
+        }
+    }
+
+    /// `tune xq_exact`: a depth surface's stencil plane.
+    pub(super) fn xg_note_stencil(&mut self, s: &super::images::Surface) {
+        if s.stencil_base != 0 {
+            self.xg_note_image(s.stencil_base, xg_target_bytes(s.width, s.height, s.layers, s.levels, s.format));
+        }
+    }
+}
+
+/// A compute-queue batch's wait for the main queue under `tune xq_exact` (made when it is queued, under the batch lock).
+pub(super) struct XgSpec {
+    /// The latest main batch it depends on, before the clamp (0: none).
+    vmain: u64,
+    /// Something is not known: it waits as today (`g_progress_wait`).
+    unknown: bool,
+    /// `tune xq_exact` 2: the ranges to look up again at the submit (the late check), and the executor's name.
+    check: Vec<(u64, u64)>,
+    name: String,
+}
+
+/// `XG_STATS` indices.
+const XGS_CB: usize = 0;
+const XGS_EXACT: usize = 1;
+const XGS_FB: usize = 2;
+const XGS_FB_CAP: usize = 3;
+const XGS_FB_UNB: usize = 4;
+const XGS_FB_IMG: usize = 5;
+/// V_main's source counts (`XGSRC_*` + this).
+const XGS_SRC: usize = 6;
+const XGSRC_PROMISE: usize = 0;
+const XGSRC_OWN: usize = 1;
+const XGSRC_COMMIT: usize = 2;
+const XGSRC_RAW: usize = 3;
+const XGSRC_WAW: usize = 4;
+const XGSRC_WAR: usize = 5;
+const XGSRC_IMG: usize = 6;
+const XGSRC_IND: usize = 7;
+const XGSRC_PRO: usize = 8;
+const XGSRC_LOSS: usize = 9;
+const XGSRC_NONE: usize = 10;
+const XGSRC_N: usize = 11;
+const XGS_CLAMP: usize = XGS_SRC + XGSRC_N;
+const XGS_RAISED: usize = XGS_CLAMP + 1;
+const XGS_NARROW_SUM: usize = XGS_CLAMP + 2;
+const XGS_NARROW_N: usize = XGS_CLAMP + 3;
+const XGS_AUX_SUM: usize = XGS_CLAMP + 4;
+const XGS_AUX_N: usize = XGS_CLAMP + 5;
+const XGS_LATE_MISS: usize = XGS_CLAMP + 6;
+const XGS_NS_SUM: usize = XGS_CLAMP + 7;
+const XGS_NS_N: usize = XGS_CLAMP + 8;
+const XGS_N: usize = XGS_CLAMP + 9;
+static XG_STATS: [AtomicU64; XGS_N] = [const { AtomicU64::new(0) }; XGS_N];
+static XG_PREV: Mutex<([u64; XGS_N], u64)> = Mutex::new(([0; XGS_N], 0));
+/// Late misses logged so far (the first 20 are).
+static XG_LATE_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// `xq_queued` under `tune xq_exact` 1 or 2, for batch `seq`: a main-queue batch's writes, uploads, reads and images
+/// are noted (every lower sequence was noted before); a compute-queue batch's wait is worked out.
+fn xg_queued(seq: u64, x: &XqBatch, name: &str, mode: u64) -> Option<XgSpec> {
+    let t0 = std::time::Instant::now();
+    let g = x.xg;
+    let ups = || x.ups.iter().map(|&(a, b)| (a, b.saturating_sub(a))).collect::<Vec<(u64, u64)>>();
+    let mreads = || x.mreads.iter().map(|&(lo, hi)| (lo, hi.saturating_sub(lo))).collect::<Vec<(u64, u64)>>();
+    if !x.on_c {
+        // A main-queue batch (a compute executor's image-cache work too).
+        let loss = g.unk != 0 || x.mreads.len() > XG_CAP;
+        XG_WRITES.note_ranges(seq, x.writes);
+        if !x.ups.is_empty() {
+            XG_WRITES.note_slice(seq, &ups());
+        }
+        if !g.imgs.is_empty() {
+            XG_WRITES.note_slice(seq, &g.imgs);
+            XG_READS.note_slice(seq, &g.imgs);
+        }
+        if !g.reads.is_empty() {
+            XG_READS.note_slice(seq, &g.reads);
+        }
+        if !g.ind.is_empty() {
+            XG_READS.note_slice(seq, &g.ind);
+        }
+        if !x.mreads.is_empty() && x.mreads.len() <= XG_CAP {
+            XG_READS.note_slice(seq, &mreads());
+        }
+        if x.compute {
+            XG_OWN_MAIN[(x.acb & 0xFF) as usize].fetch_max(seq, Ordering::AcqRel);
+            if x.images {
+                XG_IMGC.fetch_max(seq, Ordering::AcqRel);
+            }
+        }
+        if loss {
+            XG_LOSS.fetch_max(seq, Ordering::AcqRel);
+        }
+        XG_STATS[XGS_NS_SUM].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        XG_STATS[XGS_NS_N].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if !x.compute {
+        return None;
+    }
+    // A batch on the compute family's queue.
+    XG_STATS[XGS_CB].fetch_add(1, Ordering::Relaxed);
+    let done = done_seq();
+    let mut unk = g.unk;
+    if x.mreads.len() > XG_CAP {
+        unk |= XG_UNK_CAP;
+    }
+    let writes: Vec<(u64, u64)> = x.writes.iter().take(XG_CAP + 1).collect();
+    if writes.len() > XG_CAP {
+        unk |= XG_UNK_CAP;
+    }
+    let (mut v, mut src) = (0u64, XGSRC_NONE);
+    let mut up = |c: u64, s: usize| {
+        if c > v && c > done {
+            v = c;
+            src = s;
+        }
+    };
+    up(g.dep, XGSRC_PROMISE);
+    up(x.commit, XGSRC_COMMIT);
+    up(XG_OWN_MAIN[(x.acb & 0xFF) as usize].load(Ordering::Acquire), XGSRC_OWN);
+    let mr = mreads();
+    for r in [&g.reads[..], &mr[..]] {
+        if let Some(s) = XG_WRITES.latest(r) {
+            up(s, XGSRC_RAW);
+        }
+    }
+    if let Some(s) = XG_WRITES.latest(&writes) {
+        up(s, XGSRC_WAW);
+    }
+    if let Some(s) = XG_READS.latest(&writes) {
+        up(s, XGSRC_WAR);
+    }
+    if !g.imgs.is_empty() {
+        if let Some(s) = XG_WRITES.latest(&g.imgs) {
+            up(s, XGSRC_IMG);
+        }
+        if let Some(s) = XG_READS.latest(&g.imgs) {
+            up(s, XGSRC_IMG);
+        }
+        up(XG_IMGC.load(Ordering::Acquire), XGSRC_IMG);
+    }
+    if !g.ind.is_empty() {
+        if let Some(s) = XG_WRITES.latest(&g.ind) {
+            up(s, XGSRC_IND);
+        }
+    }
+    if x.pre_on_c && !x.ups.is_empty() {
+        let u = ups();
+        if let Some(s) = XG_WRITES.latest(&u) {
+            up(s, XGSRC_PRO);
+        }
+        if let Some(s) = XG_READS.latest(&u) {
+            up(s, XGSRC_PRO);
+        }
+    }
+    up(XG_LOSS.load(Ordering::Acquire), XGSRC_LOSS);
+    if unk != 0 {
+        XG_STATS[XGS_FB].fetch_add(1, Ordering::Relaxed);
+        let k = if unk & XG_UNK_CAP != 0 {
+            XGS_FB_CAP
+        } else if unk & XG_UNK_UNBOUNDED != 0 {
+            XGS_FB_UNB
+        } else {
+            XGS_FB_IMG
+        };
+        XG_STATS[k].fetch_add(1, Ordering::Relaxed);
+    } else {
+        XG_STATS[XGS_EXACT].fetch_add(1, Ordering::Relaxed);
+        XG_STATS[XGS_SRC + src].fetch_add(1, Ordering::Relaxed);
+    }
+    let check: Vec<(u64, u64)> = if mode == 2 { g.reads.iter().chain(mr.iter()).chain(writes.iter()).take(XG_CHECK_CAP).copied().collect() } else { Vec::new() };
+    XG_STATS[XGS_NS_SUM].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    XG_STATS[XGS_NS_N].fetch_add(1, Ordering::Relaxed);
+    Some(XgSpec { vmain: v, unknown: unk != 0, check, name: if mode == 2 { name.to_string() } else { String::new() } })
+}
+
+/// A compute-queue batch's wait for the main queue's progress at its submit: `g_progress_wait` (today's, `tune
+/// xq_gwait`) unless `tune xq_exact` has an answer for it. 1: the main batches it depends on (`batches` at V_main,
+/// clamped to what was submitted, raised to what completed) and the latest main submission that signals no batch
+/// (`g_progress` at V_aux: page table updates, uploads, prologues); anything unknown waits as today. 2: today's wait,
+/// the exact one counted and the late check made.
+fn xg_wait(c: &super::vk::Ctx, waits: &mut Vec<(vk::Semaphore, u64, vk::PipelineStageFlags2)>, seq: u64, own: u64, all: vk::PipelineStageFlags2, xg: Option<&XgSpec>) {
+    let mode = super::tune::xq_exact();
+    let Some(x) = xg.filter(|_| mode != 0) else {
+        g_progress_wait(c, waits, seq, own, all);
+        return;
+    };
+    let now = c.g_progress_value();
+    let mut vm = x.vmain;
+    if !x.unknown {
+        let last = LAST_MAIN_SUBMITTED.load(Ordering::Relaxed);
+        if vm > last {
+            XG_STATS[XGS_CLAMP].fetch_add(1, Ordering::Relaxed);
+            vm = last;
+        }
+        let bv = c.batch_value();
+        if vm < bv {
+            if vm == 0 {
+                XG_STATS[XGS_RAISED].fetch_add(1, Ordering::Relaxed);
+            }
+            vm = bv;
+        }
+        let vaux = c.g_aux_value().max(own).min(now);
+        XG_STATS[XGS_NARROW_SUM].fetch_add(seq.saturating_sub(vm), Ordering::Relaxed);
+        XG_STATS[XGS_NARROW_N].fetch_add(1, Ordering::Relaxed);
+        XG_STATS[XGS_AUX_SUM].fetch_add(now.saturating_sub(vaux), Ordering::Relaxed);
+        XG_STATS[XGS_AUX_N].fetch_add(1, Ordering::Relaxed);
+        if mode == 1 {
+            crate::ginst::pv_note(seq, vaux);
+            if vm > 0 {
+                waits.push((c.batches, vm, all));
+            }
+            if vaux > 0 {
+                waits.push((c.g_progress, vaux, all));
+            }
+            return;
+        }
+        // (Mode 2: ranges it reads or writes that a main batch between V_main and it wrote, found now: a miss.)
+        for &(a, n) in &x.check {
+            if let Some(w) = INFLIGHT.latest(&[(a, n)]) {
+                if w > vm && w < seq && !xq_compute_batch(w) {
+                    XG_STATS[XGS_LATE_MISS].fetch_add(1, Ordering::Relaxed);
+                    if XG_LATE_LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::warn!("xq exact: late miss: {} batch #{seq} waits for main batch #{vm} but {a:#x}+{n:#x} is written by main batch #{w} (done through {})", x.name, done_seq());
+                    }
+                }
+            }
+        }
+    }
+    g_progress_wait(c, waits, seq, own, all);
+}
+
+/// The `xq exact:` status line, per flip since the last status; empty while `tune xq_exact` is 0.
+fn xq_exact_line() -> String {
+    let mode = super::tune::xq_exact();
+    if mode == 0 {
+        return String::new();
+    }
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = XG_PREV.lock();
+    let now: [u64; XGS_N] = std::array::from_fn(|i| XG_STATS[i].load(Ordering::Relaxed));
+    let d: [u64; XGS_N] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    let avg = |s: usize, n: usize| d[s] as f64 / d[n].max(1) as f64;
+    let src = |k: usize| d[XGS_SRC + k] as f64 / f;
+    format!(
+        "    xq exact flips {flips} | mode {mode} | cbatches {:.1} | exact {:.1} | fallback {:.1} (cap {:.1}; unbounded {:.1}; image {:.1}) | narrower by seq {:.1} | clamp {:.2} | late misses {} | xg ns {:.0} | aux narrower {:.1} | raised only {:.2} | V_main from promise {:.1} own {:.1} commit {:.1} raw {:.1} waw {:.1} war {:.1} image {:.1} indirect {:.1} prologue {:.1} loss {:.1} none {:.1}\n",
+        d[XGS_CB] as f64 / f,
+        d[XGS_EXACT] as f64 / f,
+        d[XGS_FB] as f64 / f,
+        d[XGS_FB_CAP] as f64 / f,
+        d[XGS_FB_UNB] as f64 / f,
+        d[XGS_FB_IMG] as f64 / f,
+        avg(XGS_NARROW_SUM, XGS_NARROW_N),
+        d[XGS_CLAMP] as f64 / f,
+        d[XGS_LATE_MISS],
+        avg(XGS_NS_SUM, XGS_NS_N),
+        avg(XGS_AUX_SUM, XGS_AUX_N),
+        d[XGS_RAISED] as f64 / f,
+        src(XGSRC_PROMISE),
+        src(XGSRC_OWN),
+        src(XGSRC_COMMIT),
+        src(XGSRC_RAW),
+        src(XGSRC_WAW),
+        src(XGSRC_WAR),
+        src(XGSRC_IMG),
+        src(XGSRC_IND),
+        src(XGSRC_PRO),
+        src(XGSRC_LOSS),
+        src(XGSRC_NONE)
+    )
 }
 
 /// `DS_XQ_TRACE=<n>` (diagnosis): the first n compute prologues that wait for
@@ -10708,15 +11419,37 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     if let Some(r) = &reset {
         r.state.store(seq, Ordering::Release);
     }
-    let xwait = xq.map_or(0, |x| xq_queued(seq, x, name));
+    let (xwait, xg) = match xq.map(|x| xq_queued(seq, x, name)) {
+        Some(o) => (o.xwait, o.xg),
+        None => (0, None),
+    };
     let submit = move |seq| {
         submit(seq).map(|mut s| {
             s.xwait = xwait;
+            s.xg = xg;
             s
         })
     };
     // The submission thread submits in sequence order; inline only while
     // nothing is queued for it (the order holds when the switch changes).
+    // (`tune seam_resume` 2: while a closed list is being pushed (`HeldPush`), its batches wait in `HELD`, and so does
+    // any batch another thread pushes meanwhile, to keep the sequence order; the list's end hands them over under one
+    // lock and one wake.)
+    let mut submit = Some(submit);
+    let hold_mine = HOLDING.with(|h| h.get());
+    if hold_mine || HOLD_ON.load(Ordering::Acquire) {
+        let mut h = HELD.lock();
+        if hold_mine && h.is_none() {
+            *h = Some(Vec::new());
+            HOLD_ON.store(true, Ordering::Release);
+        }
+        if let Some(v) = h.as_mut() {
+            if let Some(s) = submit.take() {
+                v.push((seq, Box::new(s), std::time::Instant::now()));
+            }
+        }
+    }
+    if let Some(submit) = submit {
     let mut sq = SUBMIT_Q.lock();
     if super::tune::submit_thread() || !sq.is_empty() || lanes_on() {
         sq.push_back((seq, Box::new(submit), std::time::Instant::now()));
@@ -10734,6 +11467,7 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         if super::flightrec::on() {
             super::flightrec::submitted(&[seq], 0);
         }
+    }
     }
     if fence != vk::Fence::null() {
         let k = on_c as usize;
@@ -10759,6 +11493,114 @@ thread_local! {
 type SubmitJob = Box<dyn FnOnce(u64) -> Option<SubmitSpec> + Send>;
 static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, SubmitJob, std::time::Instant)>> = Mutex::new(std::collections::VecDeque::new());
 static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+/// Batches waiting for the end of a closed list's push (`tune seam_resume` 2, `HeldPush`), in sequence order; `HOLD_ON`
+/// while there are any (the push of another thread then joins them).
+static HELD: Mutex<Option<Vec<(u64, SubmitJob, std::time::Instant)>>> = Mutex::new(None);
+static HOLD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// This thread is pushing a closed list under `HeldPush`.
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A closed list's push under one hold (`tune seam_resume` 2): the batches go to `HELD` as `push_batch` takes
+/// their sequences, and to the submission queue together, under one lock and one wake, when this ends: the submission
+/// thread cannot take the first of them alone and leave the next to a drain of its own. Nothing is waited for meanwhile
+/// (the list is closed); a batch another thread pushes in between joins them (the queue holds sequence order).
+struct HeldPush;
+
+impl HeldPush {
+    fn begin(batches: usize) -> Option<HeldPush> {
+        if batches < 2 || !matches!(super::tune::seam_resume(), 2 | 4) || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
+            return None;
+        }
+        HOLDING.with(|h| h.set(true));
+        Some(HeldPush)
+    }
+}
+
+impl Drop for HeldPush {
+    fn drop(&mut self) {
+        HOLDING.with(|h| h.set(false));
+        held_flush();
+    }
+}
+
+/// The batches in `HELD` go to the submission queue together, under one lock and one wake (a no-op when none wait).
+fn held_flush() {
+    if !HOLD_ON.load(Ordering::Acquire) {
+        return;
+    }
+    let mut h = HELD.lock();
+    if let Some(v) = h.take() {
+        CHUNK_KEPT.store(0, Ordering::Relaxed);
+        // (Mode 4: two or more chunk lists of a run in one hand-over are one grouped run.)
+        let n = HELD_LISTS.swap(0, Ordering::Relaxed);
+        if n >= 2 {
+            SEAMRES[SR_GRUNS].fetch_add(1, Ordering::Relaxed);
+            SEAMRES[SR_GLISTS].fetch_add(n, Ordering::Relaxed);
+        }
+        let mut sq = SUBMIT_Q.lock();
+        sq.extend(v);
+        drop(sq);
+        HOLD_ON.store(false, Ordering::Release);
+        drop(h);
+        SUBMIT_CV.notify_one();
+    }
+}
+
+/// Chunk lists of a run in `HELD` (`tune seam_resume` 4, `ChunkHold`), since the last hand-over.
+static HELD_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// `tune seam_resume` 4: a worker's chunk commit (`par::commit`) pushes the chunk's closed list into `HELD`; unlike
+/// `HeldPush` the hold does not end with the push. When the next chunk of the run is already closed (recorded and
+/// waiting for its turn: `Run::waiting`) the batches stay in `HELD` for that chunk's commit, whose push joins them,
+/// and the group is handed over at the end of the last such commit (`chunk_hold_end`); else they are handed over at
+/// once. Nothing waits for a chunk that is still recording. This guard only ends the thread's own pushing.
+pub(super) struct ChunkHold;
+
+impl ChunkHold {
+    /// None unless mode 4 is on, a submission thread takes the jobs, and no push of this thread is held already.
+    pub(super) fn begin() -> Option<ChunkHold> {
+        if super::tune::seam_resume() != 4 || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
+            return None;
+        }
+        HOLDING.with(|h| h.set(true));
+        Some(ChunkHold)
+    }
+
+    /// The thread's commit pushed the chunk's list (`pushed`: it had batches): counted for the group it joins; handed
+    /// over now unless `keep` is the run's id (the next chunk of that run is closed and its commit follows: it takes
+    /// the group on, or hands it over at its exit, `chunk_hold_end`).
+    pub(super) fn end(self, pushed: bool, keep: Option<u64>) {
+        drop(self);
+        if pushed {
+            HELD_LISTS.fetch_add(1, Ordering::Relaxed);
+        }
+        match keep {
+            Some(run) => CHUNK_KEPT.store(run, Ordering::Relaxed),
+            None => held_flush(),
+        }
+    }
+}
+
+impl Drop for ChunkHold {
+    fn drop(&mut self) {
+        HOLDING.with(|h| h.set(false));
+    }
+}
+
+/// The run whose chunk commit left a group in `HELD` for the next chunk's commit (0: none).
+static CHUNK_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The exit of a commit of chunk of run `run` that did not keep the group for a next one (`par::commit`, whatever its
+/// path: a chunk that was cancelled, failed or dropped pushed nothing): hands over what the chunk before it left in
+/// `HELD`. A no-op when that was not this run's (its keeper hands everything over) or when nothing was left.
+pub(super) fn chunk_hold_end(run: u64) {
+    if CHUNK_KEPT.load(Ordering::Relaxed) == run {
+        held_flush();
+    }
+}
+
 /// Highest batch sequence submitted to Vulkan (the completion thread waits
 /// for a fence only once its batch was submitted).
 static SUBMITTED: Mutex<u64> = Mutex::new(0);
@@ -10834,6 +11676,10 @@ fn submitter_thread(lane: usize) {
         let closed: Vec<std::time::Instant> = jobs.iter().map(|j| j.2).collect();
         let cls_seqs: Vec<u64> = if crate::jobidle::classify() { jobs.iter().map(|j| j.0).collect() } else { Vec::new() };
         let lanes = lanes_on();
+        // (`tune seam_resume` 2 and 3: the census of run seams across submissions: this drain's lane, ticket, the instant
+        // it was taken and when its jobs were queued.)
+        let census = matches!(super::tune::seam_resume(), 2..=4);
+        let drain = Drain { lane, ticket, take: std::time::Instant::now(), pushed: if census { jobs.iter().map(|j| (j.0, j.2)).collect() } else { Vec::new() } };
         if lanes {
             GATE_PLAN.wait(ticket);
         }
@@ -10841,16 +11687,21 @@ fn submitter_thread(lane: usize) {
         let mut specs = Vec::with_capacity(jobs.len());
         let mut last = 0;
         let first = jobs[0].0;
-        for (seq, job, _) in jobs {
+        // (`tune seam_resume` 2 to 4: the push instants of the jobs that are parts of a run, for the push-to-submit delay.)
+        let mut parts: Vec<std::time::Instant> = Vec::new();
+        for (seq, job, at) in jobs {
             last = seq;
             if let Some(s) = job(seq) {
+                if census && s.lists.as_ref().is_some_and(|l| l.seams().run != 0) {
+                    parts.push(at);
+                }
                 specs.push((seq, s));
             }
         }
         if lanes {
             // Replay on this lane while the other lane replays its group; the
             // submissions stay in sequence order (a ticket per group).
-            let mut steps = plan_lane(&mut specs, ticket);
+            let mut steps = plan_lane(&mut specs, ticket, census.then_some(&drain));
             GATE_PLAN.done();
             // (`submit_fuse` 2's batch alone on an idle queue: planned only when every
             // earlier group was submitted, so this lane's turn has come; it and the steps
@@ -10891,6 +11742,12 @@ fn submitter_thread(lane: usize) {
         for c in &closed {
             LANE_PATH[0].fetch_add(now.duration_since(*c).as_nanos() as u64, Ordering::Relaxed);
         }
+        for c in &parts {
+            let ns = now.duration_since(*c).as_nanos() as u64;
+            SEAMRES[SR_CTS_NS].fetch_add(ns, Ordering::Relaxed);
+            SEAMRES[SR_CTS_N].fetch_add(1, Ordering::Relaxed);
+            SR_CTS_MAX.fetch_max(ns, Ordering::Relaxed);
+        }
         LANE_PATH[1].fetch_add(closed.len() as u64, Ordering::Relaxed);
         if lanes {
             GATE_SUBMIT.done();
@@ -10910,7 +11767,7 @@ enum Step {
 
 /// `submit_specs`' decisions for a group, in sequence order (the cuts' run state, the idle check):
 /// what is replayed and how, and how it is submitted. The replay itself comes after (`replay_lane`).
-fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
+fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64, census: Option<&Drain>) -> Vec<Step> {
     let mut steps = Vec::new();
     if specs.is_empty() || DEVICE_LOST.load(Ordering::Relaxed) {
         return steps;
@@ -10920,6 +11777,8 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
     let mut i = 0;
     // (A main-queue step planned earlier in this group: not submitted yet, so the queue is not idle.)
     let mut main_ahead = false;
+    // (The census, `xs_note`: why the next step starts where it does.)
+    let mut xs_next = XsBound::NotPlain;
     while i < specs.len() {
         if DEVICE_LOST.load(Ordering::Relaxed) {
             break;
@@ -10935,9 +11794,15 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
             let has_pre = specs[i].1.pre.is_some() || specs[i].1.xpre.is_some();
             let lists = specs[i].1.lists.take();
             let cuts = match &lists {
-                Some(l) if !on_c => main_cuts(l, has_pre),
+                Some(l) if !on_c => {
+                    if let Some(dr) = census {
+                        xs_note(dr, specs[i].0, &l.seams(), xs_next);
+                    }
+                    main_cuts(l, has_pre)
+                }
                 _ => Vec::new(),
             };
+            xs_next = XsBound::NotPlain;
             steps.push(Step::One { i, lists, cuts, alone: false });
             main_ahead |= !on_c;
             i = j;
@@ -10947,7 +11812,11 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
         if super::tune::submit_fuse_mode() == 2 && !main_ahead && *GATE_SUBMIT.next.lock() == ticket && ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
             let has_pre = specs[i].1.pre.is_some();
             let lists = specs[i].1.lists.take();
+            if let (Some(dr), Some(l)) = (census, &lists) {
+                xs_note(dr, specs[i].0, &l.seams(), xs_next);
+            }
             let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
+            xs_next = XsBound::Alone;
             steps.push(Step::One { i, lists, cuts, alone: true });
             main_ahead = true;
             i += 1;
@@ -10968,18 +11837,28 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
                 if b - a == 1 {
                     let has_pre = specs[a].1.pre.is_some();
                     let lists = specs[a].1.lists.take();
+                    if let (Some(dr), Some(l)) = (census, &lists) {
+                        xs_note(dr, specs[a].0, &l.seams(), xs_next);
+                    }
                     let mc = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
                     steps.push(Step::One { i: a, lists, cuts: mc, alone: false });
                     FUSE_WAR2[3].fetch_add(1, Ordering::Relaxed);
                 } else {
                     let lists: Vec<super::vk::defer::Lists> = (a..b).map(|k| specs[k].1.lists.take().expect("lists")).collect();
                     let seams: Vec<super::vk::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
+                    if let Some(dr) = census {
+                        for (t, s) in seams.iter().enumerate() {
+                            xs_note(dr, specs[a + t].0, s, if t == 0 { xs_next } else { XsBound::Same });
+                        }
+                    }
                     let cross = lists.iter().all(|l| l.pre_raw() == 0) && cross_seam(&seams[0]);
                     note_run_order(&seams);
                     steps.push(Step::Fuse { i: a, j: b, lists, cross, pre_cb: None });
                 }
+                xs_next = XsBound::FuseWar;
                 a = b;
             }
+            xs_next = XsBound::NotPlain;
             i = j;
             continue;
         }
@@ -10987,10 +11866,14 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
         for k in i..j {
             let has_pre = specs[k].1.pre.is_some();
             let lists = specs[k].1.lists.take();
+            if let (Some(dr), Some(l)) = (census, &lists) {
+                xs_note(dr, specs[k].0, &l.seams(), if k == i { xs_next } else { XsBound::Refused });
+            }
             let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
             ls.push((lists, cuts));
         }
         steps.push(Step::Many { i, j, lists: ls });
+        xs_next = XsBound::NotPlain;
         i = j;
     }
     steps
@@ -11046,7 +11929,7 @@ fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
         match st {
             Step::One { i, alone, .. } => {
                 let (seq, s) = &specs[i];
-                if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+                if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.xg.as_ref()) {
                     fail(e, &s.name);
                 }
                 if alone {
@@ -15137,6 +16020,8 @@ pub struct Exec {
     xq_why: u32,
     xq_img: bool,
     xq_main_once: bool,
+    /// `tune xq_exact`: what the batch being recorded depends on and reads (`XgRec`).
+    xg: XgRec,
     /// A compute queue's command processor records into it (profile
     /// classes).
     compute_cp: bool,
@@ -16391,6 +17276,8 @@ struct Closed {
     /// `xq_why`, `xq_img`), and whether it runs on the compute family's
     /// queue (`Exec::batch_c`).
     xq: (u64, u32, bool),
+    /// `Exec::xg` of the batch.
+    xg: XgRec,
     on_c: bool,
     /// Its prologue on the compute family's queue (`Slot::pre_on_c`): its
     /// uploads are valid for other batches once it completed.
@@ -16508,7 +17395,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         }
         let pre_on_c = b.pre_on_c && pre.is_some();
         let (xdep, xwhy) = (b.xq.0, b.xq.1);
-        let xq = xq_tracking().then_some(XqBatch { compute: p.xq_c, on_c, acb: acb_id(&p.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
+        let xq = xq_tracking().then_some(XqBatch { compute: p.xq_c, on_c, acb: acb_id(&p.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c, xg: &b.xg, mreads: &b.fe2_reads, commit: 0 });
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let mut acts: Vec<Action> = Vec::new();
         // (A prologue on the compute queue: its uploads count once it completed.)
@@ -16524,7 +17411,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
-            Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes, xg: None })
         });
         let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
         if !b.watch_tags.is_empty() {
@@ -16966,6 +17853,7 @@ impl Exec {
                 xq_why: 0,
                 xq_img: false,
                 xq_main_once: false,
+                xg: XgRec::default(),
                 family,
                 xfamily,
                 slots,
@@ -17650,7 +18538,7 @@ impl Exec {
             if mark {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_LEAD, true);
             }
-            self.barrier();
+            self.barrier_at(BS_OPEN);
             if mark {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_LEAD, false);
             }
@@ -17771,7 +18659,38 @@ impl Exec {
             RC3_N[k + 1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             st.restart();
         }
-        self.end_rendering();
+        // (`tune pass_lazy` 1: an open pass ends without its barrier when a later one covers it: the
+        // write-back's first barrier (ALL_COMMANDS source), else the next main-queue batch's opening
+        // barrier. Not for a batch of a parallel run (`fe2_run`): the seam cuts of pure run parts
+        // (`main_cuts`, `seamless_replay`) could remove that opening barrier or the write-back, so those
+        // keep their barrier: every cut needs a run part before it, and a batch outside a run is none.)
+        let mut lazy = false;
+        if self.rendering.is_some() && super::tune::pass_lazy() == 1 {
+            if !self.batch_c && self.fe2_run.0 == 0 && !seg_stamps() && super::tune::skip_barriers() & (1 | 64 | 128) == 0 {
+                lazy = true;
+            } else {
+                PASS_LAZY[2].fetch_add(1, Ordering::Relaxed);
+                if self.fe2_run.0 != 0 {
+                    PASS_LAZY[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        PASS_END_CAUSE.with(|c| c.set(1));
+        // (`tune seam_resume`: the close's pass end and its barrier marked for a part of a run; recorded in every
+        // mode, a switch read at the replay.)
+        let pe_mark = !lazy && self.batch_lists && self.fe2_run.0 != 0;
+        if pe_mark {
+            super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_PE, true);
+        }
+        if lazy {
+            self.end_rendering_lazy();
+        } else {
+            self.end_rendering();
+        }
+        if pe_mark {
+            super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_PE, false);
+        }
+        PASS_END_CAUSE.with(|c| c.set(0));
         st.mark(1);
         st.mark(2);
         // Front end 2: what the batch's work wrote into the mirror goes to
@@ -17796,6 +18715,7 @@ impl Exec {
             }
         }
         self.wb_unheld = 0;
+        let mut wb_rec = false;
         if self.fe2_marked {
             SCATTER_SITES[1].fetch_add(1, Ordering::Relaxed);
             if self.pending_promises.is_empty() && self.actions.is_empty() {
@@ -17804,9 +18724,20 @@ impl Exec {
             if self.batch_lists {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, true);
             }
-            self.fe2_scatter_at(1);
+            wb_rec = self.fe2_scatter_at(1);
             if self.batch_lists {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, false);
+            }
+        }
+        if lazy {
+            if wb_rec {
+                PASS_LAZY[0].fetch_add(1, Ordering::Relaxed);
+            } else if self.unimported.is_empty() && self.mm_cp.is_empty() && self.owned.is_empty() {
+                PASS_LAZY[1].fetch_add(1, Ordering::Relaxed);
+            } else {
+                // (Copies follow that may read what the pass wrote: the barrier stays, before them.)
+                self.barrier_at(BS_CLOSE);
+                PASS_LAZY[2].fetch_add(1, Ordering::Relaxed);
             }
         }
         // Written ranges whose import failed: their pages and mask words copied out after the
@@ -17933,7 +18864,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), xg: std::mem::take(&mut self.xg), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -18012,7 +18943,7 @@ impl Exec {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
         }
-        let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
+        let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c, xg: &self.xg, mreads: &self.fe2_reads, commit: 0 });
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (self.fe2_up.clone(), self.fe2_reads.clone(), self.batch_shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
@@ -18026,7 +18957,7 @@ impl Exec {
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes, xg: None })
         });
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
@@ -18048,6 +18979,7 @@ impl Exec {
             self.last_gpu_write_seq = seq;
         }
         (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
+        self.xg.clear();
         self.slots[i].seq = seq;
         self.open_gen.store(u64::MAX, Ordering::SeqCst);
         if !self.fe2_up.is_empty() {
@@ -18554,7 +19486,7 @@ impl Exec {
         // follow a middle barrier of its own.)
         let mark = self.batch_lists && !seg_stamps() && self.pre_after.is_empty();
         if !self.pre_after.is_empty() {
-            global_barrier(pre);
+            { bar_site(BS_PRO_TAIL); global_barrier(pre); }
             record_copies(pre, &mut self.pre_after);
         }
         if !self.dt_pending.is_empty() {
@@ -18564,6 +19496,7 @@ impl Exec {
             if mark {
                 super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, true);
             }
+            bar_site(BS_PRO_TAIL);
             global_barrier(pre);
             if mark {
                 super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, false);
@@ -19683,7 +20616,7 @@ impl Exec {
                     use super::resident::PAGE;
                     let stamp = self.pm_gen_for(ep, want, map_gen);
                     self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
-                    if super::tune::fuse_war() != 0 {
+                    if super::tune::fuse_war() != 0 || super::tune::xq_exact() != 0 {
                         self.fw_note_read(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE));
                     }
                     self.place_kind = 2;
@@ -19704,7 +20637,7 @@ impl Exec {
                             let stamp = self.pm_gen_for(ep, want, map_gen);
                             self.page_memo_note(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE), false, stamp, gens);
                         }
-                        if super::tune::fuse_war() != 0 {
+                        if super::tune::fuse_war() != 0 || super::tune::xq_exact() != 0 {
                             use super::resident::PAGE;
                             self.fw_note_read(base & !(PAGE - 1), (base + result.2).next_multiple_of(PAGE));
                         }
@@ -20015,7 +20948,7 @@ impl Exec {
             if wb_empty_census() && !super::fe2::c4_all_held(lo, hi) {
                 self.wb_unheld |= 1u64 << crate::engine::owner(lo).min(63);
             }
-        } else if super::tune::fuse_war() != 0 {
+        } else if super::tune::fuse_war() != 0 || super::tune::xq_exact() != 0 {
             // (`tune fuse_war` 1: the pages this binding reads, for the census of fused groups.)
             self.fw_note_read(lo, hi);
         }
@@ -20698,7 +21631,7 @@ impl Exec {
         // time went to the commands before it.)
         let seg = seg_stamps();
         if seg {
-            self.barrier();
+            self.barrier_at(BS_WB);
         }
         // (`seg_stamps`: its counters before and after it, named by the
         // segment's end mark.)
@@ -20732,7 +21665,7 @@ impl Exec {
                 self.wb_count_copy(rec);
             }
             self.seg_wb = rec;
-            self.barrier();
+            self.barrier_at(BS_WB);
         }
         self.fe2_marked = false;
         self.wb_unheld = 0;
@@ -20891,7 +21824,7 @@ impl Exec {
         let pipe = gather_pipe()?;
         let c = ctx();
         let cmd = self.cmd();
-        global_barrier(cmd);
+        { bar_site(BS_WB); global_barrier(cmd); }
         unsafe { c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline) };
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
@@ -21789,7 +22722,7 @@ impl Exec {
                     }
                 }
             };
-            self.barrier();
+            self.barrier_at(BS_IMGCACHE);
             FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
             self.ops[OP_FAST_CLEARS] += 1;
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -21883,7 +22816,7 @@ impl Exec {
             return;
         }
         self.begin();
-        self.end_rendering_then_barrier();
+        self.end_rendering_then_barrier_at(BS_IMGCACHE);
         let c = ctx();
         let cmd = self.cmd();
         for b in &copies {
@@ -21929,7 +22862,7 @@ impl Exec {
                 );
             }
         }
-        self.barrier();
+        self.barrier_at(BS_IMGCACHE);
     }
 
     /// Copies depth planes that GPU work stored through a color view into the
@@ -21961,7 +22894,7 @@ impl Exec {
             return;
         };
         self.begin();
-        self.end_rendering_then_barrier();
+        self.end_rendering_then_barrier_at(BS_IMGCACHE);
         let c = ctx();
         let cmd = self.cmd();
         let transfer = vk::MemoryBarrier::default()
@@ -22009,7 +22942,7 @@ impl Exec {
                 );
             }
         }
-        self.barrier();
+        self.barrier_at(BS_IMGCACHE);
     }
 
     /// Submits recorded work and waits for all of this queue's GPU work and
@@ -22350,7 +23283,7 @@ impl Exec {
             // between dispatches and the draws after them.
             let skip = super::tune::skip_barriers();
             if (self.barrier_wanted && skip & 16 == 0) || (!self.barrier_wanted && skip & 32 == 0) {
-                self.barrier();
+                self.barrier_at(if self.barrier_wanted { BS_TSYNC } else { BS_D2D });
             }
             // (An event's barrier recorded before the command, unmarked: `note_sync_seam`.)
             if self.barrier_wanted {
@@ -22390,6 +23323,10 @@ impl Exec {
     /// batch (on the main queue it waits for it; a batch on the compute
     /// family's queue follows it there anyway).
     fn xq_need(&mut self, seq: u64, why: usize) {
+        // (`tune xq_exact`: a main batch's promise, which a compute-queue batch of this queue then follows.)
+        if super::tune::xq_exact() != 0 && !xq_compute_batch(seq) {
+            self.xg.dep = self.xg.dep.max(seq);
+        }
         if seq <= done_seq() || !xq_compute_batch(seq) {
             return;
         }
@@ -22575,6 +23512,9 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        if super::tune::xq_exact() != 0 && (self.xq_c || why == SYNC_DRAW_INDICES) {
+            self.xg_note_reads(reads);
+        }
         if super::tune::title_waits() != 0 {
             super::titlemap::sample_check(reads);
         }
@@ -22770,7 +23710,7 @@ impl Exec {
                 if mark {
                     super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_LEAD, true);
                 }
-                global_barrier(pre);
+                { bar_site(BS_PRO_LEAD); global_barrier(pre); }
                 if mark {
                     super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_LEAD, false);
                 }
@@ -23872,6 +24812,7 @@ impl Exec {
                 // (Right after front end 2's write-back none: its last
                 // barrier holds all later work, its first all earlier work.)
                 if super::tune::skip_barriers() & 256 == 0 && !after_scatter {
+                    bar_count(BS_EOP, 1);
                     ctx().device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
@@ -23903,7 +24844,7 @@ impl Exec {
             if after_scatter && !seg_stamps() {
                 EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
             } else if before {
-                self.barrier();
+                self.barrier_at(BS_CPW);
             } else {
                 CPW_LAZY[0].fetch_add(1, Ordering::Relaxed);
             }
@@ -23918,7 +24859,7 @@ impl Exec {
                 self.slot_rep_gen += 1;
                 CPW_LAZY[1].fetch_add(1, Ordering::Relaxed);
             } else {
-                self.barrier();
+                self.barrier_at(BS_CPW);
                 self.barrier_wanted = false;
                 self.dispatched = false;
             }
@@ -23971,7 +24912,7 @@ impl Exec {
     /// (and everything before it), as the wait makes it on the console.
     pub fn order_after_open_writes(&mut self) {
         if std::mem::take(&mut self.eop_unordered) {
-            self.end_rendering_then_barrier();
+            self.end_rendering_then_barrier_at(BS_OWNWAIT);
             EOP_LIGHT[2].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -24397,6 +25338,14 @@ impl Exec {
         for k in 0..6 {
             self.pool_use[k] += need[k];
         }
+    }
+
+    /// `barrier`, counted at site `site` (`BS_*`, the `barsite` line).
+    #[track_caller]
+    #[inline]
+    pub(super) fn barrier_at(&mut self, site: u8) {
+        bar_site(site);
+        self.barrier();
     }
 
     /// A full barrier in the batch being recorded (see `global_barrier`).
@@ -25588,6 +26537,8 @@ impl Exec {
     /// last one's sequence.
     fn submit_closed_list(&mut self, list: Vec<Closed>) -> Option<u64> {
         let mut last = None;
+        // (`tune seam_resume` 2: the list reaches the submission queue as one, `HeldPush`.)
+        let hold = HeldPush::begin(list.len());
         for b in list {
             if super::shutting_down() {
                 // Never submitted: free for reuse (begin resets a command
@@ -25634,13 +26585,15 @@ impl Exec {
             let pre_on_c = b.pre_on_c && pre.is_some();
             // (A committed stretch's first batch: after its label's writer, `commit_after`.)
             let after = COMMIT_AFTER.with(|c| c.replace(0));
+            // (`tune xq_exact`: a main batch's too.)
+            let xg_commit = if after > 0 && super::tune::xq_exact() != 0 && !xq_compute_batch(after) { after } else { 0 };
             let (xdep, xwhy) = if after > b.xq.0 && after > done_seq() && xq_compute_batch(after) {
                 COMMITS_AFTER.fetch_add(1, Ordering::Relaxed);
                 (after, b.xq.1 | 1 << XR_PROMISE)
             } else {
                 (b.xq.0, b.xq.1)
             };
-            let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
+            let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c, xg: &b.xg, mreads: &b.fe2_reads, commit: xg_commit });
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
             // (Its write-backs without an import: stored first, `fe2::store_fallback`.)
@@ -25662,7 +26615,7 @@ impl Exec {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes, xg: None })
             });
             let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             if !b.watch_tags.is_empty() {
@@ -25734,6 +26687,7 @@ impl Exec {
                 super::runcensus::note_commit_split(b4, pu, t.elapsed().as_nanos() as u64);
             }
         }
+        drop(hold);
         // (A worker's: its next chunks find none of these open; not while batches of its are
         // parked, `tune turn_commit`: they belong to those.)
         if self.par_worker && !self.held && self.parked == 0 {
@@ -27747,6 +28701,9 @@ impl Exec {
         }
         lap.mark(17);
         GPU_INDIRECT.fetch_add(1, Ordering::Relaxed);
+        if super::tune::xq_exact() != 0 {
+            self.xg_note_indirect(args, 12);
+        }
         if xq_tracking() {
             if let Some(s) = XC_WRITES.latest(&r) {
                 self.xq_need(s, XR_INDIRECT);
@@ -28180,6 +29137,9 @@ impl Exec {
         let mut textures = std::mem::take(&mut self.tex_scratch);
         textures.clear();
         texture_ranges_into(&p, &mut textures);
+        if super::tune::xq_exact() != 0 {
+            self.xg_note_textures(&textures);
+        }
         self.sync_textures(&textures, SYNC_CS_TEXTURES);
         self.tex_scratch = textures;
         if self.stopped {
@@ -28484,7 +29444,9 @@ impl Exec {
             self.write_set(set, std::slice::from_ref(&bound));
         }
         lap.mark(10);
+        PASS_END_CAUSE.with(|c| c.set(3));
         self.end_rendering();
+        PASS_END_CAUSE.with(|c| c.set(0));
         // (`tune gpu_stage_words`: data loads another queue's batch writes, copied into the SGPR
         // data on the GPU after it, `sw_copy`.)
         let sw_used = !self.sw_hits.is_empty();
@@ -28516,7 +29478,7 @@ impl Exec {
                 TITLE_BARRIERS[class][self.dispatch_hazard(&bound, indirect)].fetch_add(1, Ordering::Relaxed);
             }
             if super::tune::skip_barriers() & 16 == 0 {
-                self.barrier();
+                self.barrier_at(BS_TSYNC);
             }
             self.barrier_wanted = false;
             self.dispatched = false;
@@ -28531,7 +29493,7 @@ impl Exec {
         // dispatch rewrites: the draws read them first.
         if self.args_read && bound.writes.iter().any(|&(b, n)| super::homes::watched_overlaps(b, n)) {
             ARGS_WAR_BARRIERS.fetch_add(1, Ordering::Relaxed);
-            self.barrier();
+            self.barrier_at(BS_ARGWAR);
         }
         if super::tune::race_checks() {
             self.note_unordered(std::slice::from_ref(&bound), &[p.addr], false);
@@ -29200,6 +30162,61 @@ fn clear_pass_line() -> String {
     )
 }
 
+/// `tune pass_lazy` counters: close barriers dropped under the write-back / the next opening, closes
+/// with an open pass that kept the barrier, of those the ones kept by the seam guard (a run part),
+/// global barriers recorded (while the switch is not 0).
+static PASS_LAZY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static PASS_LAZY_PREV: Mutex<([u64; 5], u64)> = Mutex::new(([0; 5], 0));
+
+/// The `passlazy` status line, per flip since the last status; empty while the switch is 0.
+fn pass_lazy_line() -> String {
+    if super::tune::pass_lazy() == 0 {
+        return String::new();
+    }
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = PASS_LAZY_PREV.lock();
+    let now: [u64; 5] = std::array::from_fn(|i| PASS_LAZY[i].load(Ordering::Relaxed));
+    let d: [u64; 5] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    format!(
+        "    passlazy flips {flips} | dropped wb {:.2} open {:.2} | kept {:.2} | cuts refused {:.2} | barriers {:.1}
+",
+        d[0] as f64 / f,
+        d[1] as f64 / f,
+        d[2] as f64 / f,
+        d[3] as f64 / f,
+        d[4] as f64 / f
+    )
+}
+
+/// Render passes: [begun, ended at a batch's close, at a target switch, before a dispatch, other].
+pub(super) static PASSES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static PASSES_PREV: Mutex<([u64; 5], u64)> = Mutex::new(([0; 5], 0));
+thread_local! {
+    /// Why the pass being ended ends: 0 other, 1 close, 2 target switch, 3 before a dispatch.
+    pub(super) static PASS_END_CAUSE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_pass_end() {
+    let k = PASS_END_CAUSE.with(|c| c.get()) as usize;
+    PASSES[if k == 0 { 4 } else { k }].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `passes` status line, per flip since the last status; always printed.
+fn passes_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = PASSES_PREV.lock();
+    let now: [u64; 5] = std::array::from_fn(|i| PASSES[i].load(Ordering::Relaxed));
+    let d: [u64; 5] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    format!("    passes flips {flips} | begun {:.2} | ends close {:.2} switch {:.2} dispatch {:.2} other {:.2}
+", d[0] as f64 / f, d[1] as f64 / f, d[2] as f64 / f, d[3] as f64 / f, d[4] as f64 / f)
+}
+
 /// One status line for hang reports.
 pub fn status() -> String {
     format!(
@@ -29284,9 +30301,14 @@ pub fn status() -> String {
         + &async_line()
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
+        + &pass_lazy_line()
+        + &passes_line()
+        + &barsite_line()
         + &vksubmit_line()
+        + &seamres_line()
         + &super::cp::indargs_line()
         + &xq_line()
+        + &xq_exact_line()
         + &foreign_gpu_line()
         + &gpu_words_line()
         + &overlap::status_line() // P3

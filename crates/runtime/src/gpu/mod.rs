@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 270] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -305,6 +305,9 @@ pub mod tune {
     Tunable { name: "run_guard", env: "DS_RUN_GUARD", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_mask", env: "DS_RC3_MASK", default: 7, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_label", env: "DS_RC3_LABEL", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pass_lazy", env: "DS_PASS_LAZY", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "xq_exact", env: "DS_XQ_EXACT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "seam_resume", env: "DS_SEAM_RESUME", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2253,6 +2256,54 @@ pub mod tune {
     #[inline]
     pub fn rc3_label() -> u64 {
         get(266)
+    }
+
+    /// `pass_lazy` (live): 1 a batch's close ends its open render pass without the pass-end full barrier
+    /// when a later barrier covers it (the close's write-back, or the next batch's opening barrier);
+    /// mid-batch pass ends unchanged. 0 as before.
+    #[inline]
+    pub fn pass_lazy() -> u64 {
+        get(267)
+    }
+
+    /// `xq_exact` (test switch, may draw wrong pictures): a compute-queue batch's wait for the main queue
+    /// names the main batches it depends on (what they write that it reads or writes, what they read that it
+    /// writes, its promises, its own queue's last main batch) and the main queue's non-batch submissions
+    /// (page table, uploads) instead of everything submitted so far; anything unknown waits as before. 0 as
+    /// before; 1 exact waits; 2 today's waits, the exact value counted and checked late. Live.
+    #[inline]
+    pub fn xq_exact() -> u64 {
+        get(268)
+    }
+
+    /// `seam_resume` (test switch, may draw wrong pictures): at a seam between two consecutive pure parts of one
+    /// parallel run in a fused group, when the earlier part's close pass and the later part's first pass have the
+    /// same attachments and neither samples what the other writes (feedback masks), the pass goes on across the
+    /// seam: the earlier part's EndRendering with its full barrier, the later part's leading barrier and its
+    /// BeginRendering are not replayed. After a kept pass-end barrier the later part's attachment-only barrier is
+    /// dropped as well. 0 as before (the marks are recorded, nothing is cut); 1 the carry; 2 the carry, closed
+    /// lists pushed to the submission queue under one hold (one wake), and the census of run seams across
+    /// submissions by why they were not one fused group; 3 check mode: decided and counted as 1 (and the census as
+    /// 2), replay unchanged; 4 mode 2 plus run grouping: a split run's closed chunk lists reach the submission queue as
+    /// one group, so the run's seams fall inside one fused group and carry (a chunk's commit leaves its list in the
+    /// hold of `push_batch` for the next chunk's commit when that chunk is closed already and waits for its turn, and
+    /// the last such commit hands the group over; nothing waits for a chunk that is still recording; sequence order
+    /// and every dependency as before), with the census, and the status line's `grouped runs` (groups of two or more
+    /// chunk lists and the lists in them), `still late` (the census's `late` bucket) and `close to submit` (us from a
+    /// run part's push to the end of its submission, mean and max; modes 2 to 4). `seamres` status line. Live.
+    ///
+    /// Census (modes 2 to 4, counts in the `seamres` line): a seam between consecutive main-queue batches of one run
+    /// whose second batch starts a submission step is counted once, by the first reason that applies, in this order:
+    /// `late` (the second batch was queued after the first's drain was taken: no decision could have joined them);
+    /// else, in different drains, `lane` (taken by the other submission lane) or `drain` (the same lane: the cap
+    /// `submit_coalesce` ended the drain); else, in one drain, by where the step starts: `alone` (the first batch went
+    /// alone, `submit_fuse` 2), `notplain` (a spec that is not plain ended the group), `refused` (a plain group not
+    /// fused: `plan_lane`'s conditions), `fusewar` (a `fuse_war` cut); else `other`. Seams inside one fused part are not
+    /// counted (`ingroup` is theirs: carried, or broken by nopass, noopen, targets, opbetween, masks, slots, in that
+    /// order of testing nopass, noopen, opbetween, slots, targets, masks).
+    #[inline]
+    pub fn seam_resume() -> u64 {
+        get(269)
     }
 
     /// `forward_compute` is not 0.

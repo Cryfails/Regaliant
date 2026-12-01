@@ -373,6 +373,36 @@ pub(super) struct Rendering {
     pub sampled: Vec<vk::Image>,
     pub ds_written: [bool; 2],
     pub ds_sampled: [bool; 2],
+    /// Attachment images (color or depth) a draw stored to through a storage binding (`seam_resume`'s masks).
+    pub stored: Vec<vk::Image>,
+}
+
+impl Rendering {
+    /// The attachment slots its draws wrote and sampled, for `tune seam_resume`: colors 0-7 by slot (every slot
+    /// holding the same image alike), the depth attachment's depth and stencil aspects as bits 8 and 9; a storage
+    /// store counts as both.
+    fn slot_masks(&self) -> (u16, u16) {
+        let (mut w, mut s) = (0u16, 0u16);
+        for t in self.colors.iter().flatten() {
+            let a = t.image;
+            let st = self.stored.contains(&a);
+            let (wr, sa) = (st || self.written.contains(&a), st || self.sampled.contains(&a));
+            for (j, u) in self.colors.iter().enumerate() {
+                if u.as_ref().is_some_and(|u| u.image == a) {
+                    w |= (wr as u16) << j;
+                    s |= (sa as u16) << j;
+                }
+            }
+        }
+        if let Some(d) = &self.depth {
+            let st = self.stored.contains(&d.image);
+            for k in 0..2 {
+                w |= ((st || self.ds_written[k]) as u16) << (8 + k);
+                s |= ((st || self.ds_sampled[k]) as u16) << (8 + k);
+            }
+        }
+        (w, s)
+    }
 }
 
 /// Arguments of one draw packet.
@@ -2255,11 +2285,18 @@ impl Exec {
     /// visible to later commands.
     #[track_caller]
     pub(super) fn end_rendering(&mut self) {
-        if self.rendering.take().is_some() {
+        if let Some(r) = self.rendering.take() {
             self.pair_ring_n = 0;
+            self.note_pass_masks(&r);
             unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
             self.ops[super::OP_PASS_ENDS] += 1;
+            super::note_pass_end();
             if super::super::tune::skip_barriers() & 1 == 0 {
+                match super::PASS_END_CAUSE.with(|c| c.get()) {
+                    1 => super::bar_site(super::BS_CLOSE),
+                    2 => super::bar_site(super::BS_SWITCH),
+                    _ => {}
+                }
                 self.barrier();
             }
             self.barrier_wanted = false;
@@ -2275,10 +2312,37 @@ impl Exec {
     pub(super) fn end_rendering_before_barrier(&mut self) {
         if !super::super::tune::merge_barriers() {
             self.end_rendering();
-        } else if self.rendering.take().is_some() {
+        } else if let Some(r) = self.rendering.take() {
+            self.note_pass_masks(&r);
             unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
             self.ops[super::OP_PASS_ENDS] += 1;
+            super::note_pass_end();
             MERGED_PASS_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `tune pass_lazy` 1, a batch's close: ends the rendering instance without the pass-end barrier
+    /// (the caller makes sure a later barrier covers the attachment writes).
+    #[track_caller]
+    pub(super) fn end_rendering_lazy(&mut self) {
+        if let Some(r) = self.rendering.take() {
+            self.pair_ring_n = 0;
+            self.note_pass_masks(&r);
+            unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
+            self.ops[super::OP_PASS_ENDS] += 1;
+            super::note_pass_end();
+            self.barrier_wanted = false;
+            self.dispatched = false;
+        }
+    }
+
+    /// The ending rendering instance's attachment slots written and sampled go to the batch's list (`tune
+    /// seam_resume`'s carry decision; one mask pair per pass, a few loads).
+    #[inline]
+    fn note_pass_masks(&self, r: &Rendering) {
+        if self.batch_lists {
+            let (w, s) = r.slot_masks();
+            super::super::vk::defer::pass_ended(self.cmd(), w, s);
         }
     }
 
@@ -2287,6 +2351,14 @@ impl Exec {
     pub(super) fn end_rendering_then_barrier(&mut self) {
         self.end_rendering_before_barrier();
         self.barrier();
+    }
+
+    /// `end_rendering_then_barrier`, its barrier counted at site `site` (`BS_*`).
+    #[track_caller]
+    pub(super) fn end_rendering_then_barrier_at(&mut self, site: u8) {
+        super::bar_site(site);
+        self.end_rendering_before_barrier();
+        self.barrier_at(site);
     }
 
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
@@ -2313,8 +2385,12 @@ impl Exec {
             }
         }
         super::note_vk(super::VK_RENDER_PASSES);
+        super::PASSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if super::super::tune::xq_exact() != 0 {
+            self.xg_note_targets(&colors, depth.as_ref());
+        }
         unsafe { ctx().device.cmd_begin_rendering(self.cmd(), &ri) };
-        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
+        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2], stored: Vec::new() });
     }
 
     /// The last full draw's results when this draw can take them over (a
@@ -3028,6 +3104,9 @@ impl Exec {
             if let Some(p) = &ps {
                 super::texture_ranges_into(p, &mut textures);
             }
+            if super::super::tune::xq_exact() != 0 {
+                self.xg_note_textures(&textures);
+            }
             let waited = self.sync_textures(&textures, SYNC_DRAW_TEXTURES);
             self.tex_scratch = textures;
             if waited && expect.is_some() {
@@ -3195,6 +3274,9 @@ impl Exec {
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap())?) } else { None };
+                if depth.is_some() && super::super::tune::xq_exact() != 0 {
+                    self.xg_note_stencil(dsurf.as_ref().unwrap());
+                }
                 if draw_traces() {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
@@ -3584,9 +3666,10 @@ impl Exec {
             let hit = self.cpw_hazard(bounds.iter().flat_map(|b| b.reads.iter().chain(b.writes.iter())).chain(index.iter()));
             if hit {
                 if self.rendering.is_some() {
+                    super::bar_site(super::BS_CPW);
                     self.end_rendering();
                 } else {
-                    self.barrier();
+                    self.barrier_at(super::BS_CPW);
                 }
             }
         }
@@ -3673,11 +3756,13 @@ impl Exec {
                 }
             }
             if !same || feedback {
+                super::PASS_END_CAUSE.with(|c| c.set(2));
                 if feedback {
                     self.end_rendering();
                 } else {
                     self.end_rendering();
                 }
+                super::PASS_END_CAUSE.with(|c| c.set(0));
                 self.barrier_if_wanted(true);
                 // Menu & HUD Size: the interface layer's scaled copy before the composite.
                 if let Some(job) = self.ui_job.take() {
@@ -3703,8 +3788,14 @@ impl Exec {
                     if sampled_now(a) && !r.sampled.contains(&a) {
                         r.sampled.push(a);
                     }
+                    if stored_now(a) && !r.stored.contains(&a) {
+                        r.stored.push(a);
+                    }
                 }
                 if let Some(a) = r.depth.as_ref().map(|t| t.image) {
+                    if stored_now(a) && !r.stored.contains(&a) {
+                        r.stored.push(a);
+                    }
                     let now = ds_sampled_now(a);
                     for k in 0..2 {
                         r.ds_written[k] |= ds_writes[k];

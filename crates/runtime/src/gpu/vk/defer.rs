@@ -114,6 +114,18 @@ enum Op {
     External(u32),
 }
 
+/// A rendering instance that ended in a list: its BeginRendering's op, the op its EndRendering takes, and the
+/// attachment slots its draws wrote and sampled (colors 0-7, depth bit 8, stencil bit 9; a storage store counts
+/// as both).
+#[derive(Clone, Copy, Default)]
+struct PassNote {
+    begin: u32,
+    end: u32,
+    w: u16,
+    s: u16,
+    known: bool,
+}
+
 /// Host code run with the real command buffer at replay (`external`).
 pub type ExternalFn = Box<dyn FnOnce(vk::CommandBuffer) + Send>;
 
@@ -127,9 +139,16 @@ pub struct List {
     /// Host code recorded as commands (`Op::External`), taken at replay.
     externals: Vec<Option<ExternalFn>>,
     /// Seamless chunks (`seam_mark`): the ops [begin, end) of the batch
-    /// close's write-back (SEAM_WB), its leading full barrier (SEAM_LEAD) and
-    /// its host barrier (SEAM_TAIL).
-    seams: [(u32, u32); 3],
+    /// close's write-back (SEAM_WB), its leading full barrier (SEAM_LEAD), its
+    /// host barrier (SEAM_TAIL) and the close's pass end with its barrier
+    /// (SEAM_PE).
+    seams: [(u32, u32); 4],
+    /// The op index + 1 of the last BeginRendering recorded (0: none).
+    begun: u32,
+    /// Rendering instances that ended in the list (`pass_ended`), the first of them and the last.
+    npass: u32,
+    pass_first: PassNote,
+    pass_close: PassNote,
     /// The parallel run the batch is a pure part of (`set_part`; 0: not one).
     pure_run: u64,
     /// The parallel run the batch is a part of, pure or not (0: none).
@@ -358,7 +377,11 @@ fn recycle(mut l: Box<List>) {
     l.ops.clear();
     l.arena.clear();
     l.externals.clear();
-    l.seams = [(0, 0); 3];
+    l.seams = [(0, 0); 4];
+    l.begun = 0;
+    l.npass = 0;
+    l.pass_first = PassNote::default();
+    l.pass_close = PassNote::default();
     l.pure_run = 0;
     l.run = 0;
     let mut f = FREE.lock();
@@ -472,6 +495,7 @@ impl Lists {
 pub const SEAM_WB: usize = 0;
 pub const SEAM_LEAD: usize = 1;
 pub const SEAM_TAIL: usize = 2;
+pub const SEAM_PE: usize = 3;
 
 /// The ops of `cb`'s batch's part `kind` begin (`begin`) or end here in its
 /// command list (its commands' or its prologue's; nothing when this thread
@@ -486,6 +510,22 @@ pub fn seam_mark(cb: vk::CommandBuffer, kind: usize, begin: bool) {
             } else {
                 list.seams[kind].1 = n;
             }
+        }
+    });
+}
+
+/// A rendering instance of `cb`'s batch ends here, before its EndRendering is recorded (`Exec::end_rendering`):
+/// the attachment slots its draws wrote (`w`) and sampled (`s`; `PassNote`).
+pub fn pass_ended(cb: vk::CommandBuffer, w: u16, s: u16) {
+    let Some(i) = claimed(cb) else { return };
+    LISTS.with(|l| {
+        if let Some(list) = l.borrow_mut()[i].as_mut() {
+            let n = PassNote { begin: list.begun.wrapping_sub(1), end: list.ops.len() as u32, w, s, known: list.begun != 0 };
+            if list.npass == 0 {
+                list.pass_first = n;
+            }
+            list.pass_close = n;
+            list.npass += 1;
         }
     });
 }
@@ -505,20 +545,204 @@ pub fn set_part(run: u64, pure: bool) {
 /// barrier and host barrier were marked, and the run it is a pure part of.
 #[derive(Clone, Copy, Default)]
 pub struct Seams {
-    pub has: [bool; 3],
+    pub has: [bool; 4],
     pub pure_run: u64,
     pub run: u64,
 }
 
 /// A cut of a list's ops at replay: the ops' range of a part (`SEAM_*`), and
-/// whether an attachment-only barrier (by region) stands in for them.
+/// whether an attachment-only barrier (by region) stands in for them; or one
+/// op (`Cut::one`: a BeginRendering the pass carried over a seam makes
+/// needless).
 #[derive(Clone, Copy)]
 pub struct Cut {
     pub kind: usize,
     pub light: bool,
+    pub op: u32,
+}
+
+impl Cut {
+    /// The marked part `kind`.
+    pub const fn seam(kind: usize, light: bool) -> Cut {
+        Cut { kind, light, op: NONE }
+    }
+
+    /// The op `op` alone.
+    pub const fn one(op: u32) -> Cut {
+        Cut { kind: 0, light: false, op }
+    }
+}
+
+/// What a batch's list holds at one end of a seam (`Lists::tail_pass`, `Lists::lead_pass`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    /// No render pass there (no pass open at the close; no BeginRendering at all).
+    Absent,
+    /// A command between that may not sit inside a render pass instance.
+    Blocked,
+    /// The pass's attachment slots were not noted.
+    NoMasks,
+    /// The pass's BeginRendering: its op.
+    At(u32),
+}
+
+/// Whether op `k` is in the marked range `r`.
+#[inline]
+fn within(r: (u32, u32), k: u32) -> bool {
+    k >= r.0 && k < r.1
+}
+
+/// The attachment infos at `s` in `l`'s arena.
+unsafe fn attachments(l: &List, s: Span) -> &[vk::RenderingAttachmentInfo<'static>] {
+    if s.n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(l.arena.as_ptr().add(s.at as usize).cast(), s.n as usize) } }
+}
+
+/// Whether `op` may be recorded inside a render pass instance and outside one alike (nothing in it ends or begins
+/// a pass, copies, dispatches, resets a query or synchronizes: what may sit between the pass of one part and the
+/// pass of the next once the pass carries over their seam).
+fn pass_neutral(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Begin(_)
+            | Op::BindPipeline(..)
+            | Op::Viewports(..)
+            | Op::Scissors(..)
+            | Op::LineWidth(_)
+            | Op::DepthBias(..)
+            | Op::DepthBounds(..)
+            | Op::BlendConstants(_)
+            | Op::StencilCompareMask(..)
+            | Op::StencilWriteMask(..)
+            | Op::StencilReference(..)
+            | Op::BindSets(..)
+            | Op::BindIndexBuffer(..)
+            | Op::BindVertexBuffers(..)
+            | Op::WriteTimestamp(..)
+            | Op::PushConstants(..)
+            | Op::CullMode(_)
+            | Op::FrontFace(_)
+            | Op::Topology(_)
+            | Op::DepthTestEnable(_)
+            | Op::DepthWriteEnable(_)
+            | Op::DepthCompareOp(_)
+            | Op::DepthBoundsTestEnable(_)
+            | Op::StencilTestEnable(_)
+            | Op::StencilOp(..)
+            | Op::RasterizerDiscardEnable(_)
+            | Op::DepthBiasEnable(_)
+            | Op::PrimitiveRestartEnable(_)
+            | Op::PushDescriptors(..)
+            | Op::Checkpoint(_)
+    )
 }
 
 impl Lists {
+    /// The batch's main list.
+    fn main(&self) -> Option<&List> {
+        self.0[0].1.as_deref()
+    }
+
+    /// Seam resume: the render pass open at the batch's close (its BeginRendering's op) when nothing but
+    /// the write-back and host barrier (marked), timestamps and the end of the list follows its pass end
+    /// (`SEAM_PE`).
+    pub fn tail_pass(&self) -> Edge {
+        let Some(l) = self.main() else { return Edge::Absent };
+        let pe = l.seams[SEAM_PE];
+        if pe.1 <= pe.0 {
+            return Edge::Absent;
+        }
+        if !matches!(l.ops.get(pe.0 as usize), Some(Op::EndRendering)) {
+            return Edge::Blocked;
+        }
+        for k in pe.1 as usize..l.ops.len() {
+            let kk = k as u32;
+            if within(l.seams[SEAM_WB], kk) || within(l.seams[SEAM_TAIL], kk) {
+                continue;
+            }
+            if !matches!(l.ops[k], Op::WriteTimestamp(..) | Op::End | Op::Checkpoint(_)) {
+                return Edge::Blocked;
+            }
+        }
+        let c = l.pass_close;
+        if l.npass == 0 || !c.known || c.end != pe.0 { Edge::NoMasks } else { Edge::At(c.begin) }
+    }
+
+    /// Seam resume: the batch's first BeginRendering (its op) when only the leading barrier (marked) and commands
+    /// `pass_neutral` come before it.
+    pub fn lead_pass(&self) -> Edge {
+        let Some(l) = self.main() else { return Edge::Absent };
+        if l.begun == 0 {
+            return Edge::Absent;
+        }
+        let lead = l.seams[SEAM_LEAD];
+        for (k, op) in l.ops.iter().enumerate() {
+            let kk = k as u32;
+            if within(lead, kk) {
+                continue;
+            }
+            if matches!(op, Op::BeginRendering(..)) {
+                let f = l.pass_first;
+                return if l.npass == 0 || !f.known || f.begin != kk { Edge::NoMasks } else { Edge::At(kk) };
+            }
+            if !pass_neutral(op) {
+                return Edge::Blocked;
+            }
+        }
+        Edge::Absent
+    }
+
+    /// The attachment slots [written, sampled] of the batch's first render pass, and of its last (the one open at the close).
+    pub fn first_masks(&self) -> Option<[u16; 2]> {
+        self.main().filter(|l| l.npass > 0 && l.pass_first.known).map(|l| [l.pass_first.w, l.pass_first.s])
+    }
+
+    pub fn close_masks(&self) -> Option<[u16; 2]> {
+        self.main().filter(|l| l.npass > 0 && l.pass_close.known).map(|l| [l.pass_close.w, l.pass_close.s])
+    }
+
+    /// Whether the batch's close pass-end range holds a barrier (`tune skip_barriers` 1 leaves it out).
+    pub fn pe_barrier(&self) -> bool {
+        self.main().is_some_and(|l| {
+            let pe = l.seams[SEAM_PE];
+            (pe.0..pe.1).any(|k| matches!(l.ops.get(k as usize), Some(Op::Barrier(..))))
+        })
+    }
+
+    /// Whether batch `a`'s BeginRendering at op `ai` and `b`'s at `bi` begin the same instance: the same flags, area,
+    /// layers, view mask, and the same attachments, loaded and stored (a clear or a store of another kind never).
+    pub fn same_pass(a: &Lists, ai: u32, b: &Lists, bi: u32) -> bool {
+        let (Some(la), Some(lb)) = (a.main(), b.main()) else { return false };
+        let (Some(&Op::BeginRendering(fa, aa, ya, ma, ca, da, sa)), Some(&Op::BeginRendering(fb, ab, yb, mb, cb, db, sb))) = (la.ops.get(ai as usize), lb.ops.get(bi as usize)) else {
+            return false;
+        };
+        if !fa.is_empty() || fa != fb || aa != ab || ya != yb || ma != mb || ca.n != cb.n || (da == NONE) != (db == NONE) || (sa == NONE) != (sb == NONE) || (sa == da) != (sb == db) {
+            return false;
+        }
+        let same = |x: &vk::RenderingAttachmentInfo<'static>, y: &vk::RenderingAttachmentInfo<'static>| {
+            x.image_view == y.image_view
+                && x.image_layout == y.image_layout
+                && x.resolve_mode == y.resolve_mode
+                && x.resolve_image_view == y.resolve_image_view
+                && x.resolve_image_layout == y.resolve_image_layout
+                && x.load_op == vk::AttachmentLoadOp::LOAD
+                && y.load_op == vk::AttachmentLoadOp::LOAD
+                && x.store_op == vk::AttachmentStoreOp::STORE
+                && y.store_op == vk::AttachmentStoreOp::STORE
+        };
+        unsafe {
+            let (xs, ys) = (attachments(la, ca), attachments(lb, cb));
+            if !xs.iter().zip(ys).all(|(x, y)| same(x, y)) {
+                return false;
+            }
+            for (p, q) in [(da, db), (sa, sb)] {
+                if p != NONE && !same(&attachments(la, Span { at: p, n: 1 })[0], &attachments(lb, Span { at: q, n: 1 })[0]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The batch's prologue buffer when its list holds commands (0: none).
     pub fn pre_raw(&self) -> u64 {
         if self.0[1].1.as_ref().is_some_and(|l| !l.ops.is_empty()) { self.0[1].0 } else { 0 }
@@ -527,7 +751,7 @@ impl Lists {
     /// The batch's prologue's marked barriers (`seam_mark`: SEAM_LEAD its
     /// leading one, SEAM_TAIL its trailing one).
     pub fn pre_seams(&self) -> [bool; 3] {
-        self.0[1].1.as_ref().map_or([false; 3], |l| l.seams.map(|s| s.1 > s.0))
+        self.0[1].1.as_ref().map_or([false; 3], |l| [0, 1, 2].map(|k| l.seams[k].1 > l.seams[k].0))
     }
 
     /// The batch's seams (`seam_mark`, `set_pure`).
@@ -544,14 +768,18 @@ impl Lists {
         let t = std::time::Instant::now();
         if *raw != 0 && !l.ops.is_empty() {
             let cb = into.unwrap_or(vk::CommandBuffer::from_raw(*raw));
-            let mut ranges: [(u32, u32, bool); 3] = [(0, 0, false); 3];
-            for (k, c) in cuts.iter().enumerate().take(3) {
-                let s = l.seams[c.kind];
-                ranges[k] = (s.0, s.1, c.light);
+            let mut ranges: [(u32, u32, bool); 6] = [(0, 0, false); 6];
+            for (k, c) in cuts.iter().enumerate().take(6) {
+                ranges[k] = if c.op != NONE {
+                    (c.op, c.op + 1, false)
+                } else {
+                    let s = l.seams[c.kind];
+                    (s.0, s.1, c.light)
+                };
             }
             STATS[S_OPS].fetch_add(l.ops.len() as u64, Ordering::Relaxed);
             STATS[S_WORDS].fetch_add(l.arena.len() as u64, Ordering::Relaxed);
-            unsafe { play_list_cut(cb, &mut l, skip, &ranges[..cuts.len().min(3)]) };
+            unsafe { play_list_cut(cb, &mut l, skip, &ranges[..cuts.len().min(6)]) };
         }
         if which == 0 {
             STATS[S_BATCHES].fetch_add(1, Ordering::Relaxed);
@@ -1025,6 +1253,9 @@ unsafe extern "system" fn clear_attachments(cb: vk::CommandBuffer, n: u32, att: 
 #[allow(clippy::too_many_arguments)]
 /// Barriers merged into the barrier before them (`pipeline_barrier`).
 pub static MERGED_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Full barriers (all commands to all commands, one global memory barrier) recorded right after another barrier
+/// in the same list, nothing between (`barsite` status line's b2b; counted before the merge below).
+pub static B2B: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 unsafe extern "system" fn pipeline_barrier(
     cb: vk::CommandBuffer,
@@ -1039,6 +1270,9 @@ unsafe extern "system" fn pipeline_barrier(
     ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
     if !record(cb, |l| {
+        if mn == 1 && bn == 0 && inn == 0 && src == vk::PipelineStageFlags::ALL_COMMANDS && dst == vk::PipelineStageFlags::ALL_COMMANDS && matches!(l.ops.last(), Some(Op::Barrier(..))) {
+            B2B.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Right after another barrier (nothing recorded between), both of
         // global memory barriers only and the same dependency flags: one
         // barrier with both scopes, as strong as the two (+0.3-1.2% at 1-1's
@@ -1121,6 +1355,7 @@ unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, ri: *const vk::
         for at in [depth, stencil].into_iter().filter(|&a| a != NONE) {
             l.items::<vk::RenderingAttachmentInfo<'static>>(Span { at, n: 1 })[0].p_next = null();
         }
+        l.begun = l.ops.len() as u32 + 1;
         l.ops.push(Op::BeginRendering(r.flags, r.render_area, r.layer_count, r.view_mask, colors, depth, stencil));
     }) {
         direct(cb);

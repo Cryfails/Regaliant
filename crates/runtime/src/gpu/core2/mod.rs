@@ -105,6 +105,36 @@ pub(super) fn rerecord(r: sets::Rerecord) {
     RERECORDS[r as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// S5 (uploads in recorders), counters: upload runs and pages recorded by recorders; duplicate pages
+/// (valid already when their batch is pushed); pieces whose uploads lie over a GPU write pushed since
+/// the claim (counting only); pages staged by a recorder (must stay 0); pieces whose first batch the
+/// committer ordered after an other-queue writer (`tune core2_up` 2).
+pub(super) const UP_RUNS: usize = 0;
+pub(super) const UP_PAGES: usize = 1;
+pub(super) const UP_DUP: usize = 2;
+pub(super) const UP_OVER_GPU: usize = 3;
+pub(super) const UP_STAGED: usize = 4;
+pub(super) const UP_ORDERS: usize = 5;
+static UP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn up_add(i: usize, n: u64) {
+    UP[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The upload counters of the `core2` line.
+fn up_report(flips: f64) -> String {
+    let per = |i: usize| UP[i].load(Ordering::Relaxed) as f64 / flips;
+    format!(
+        "uploads in recorders (tune core2_up {}): upload runs and pages recorded by recorders a flip {:.1} and {:.1}; duplicate upload pages a flip {:.1}; uploads over GPU writes pushed since the claim a flip {:.2}; pages staged by recorders a flip {:.2}",
+        super::tune::core2_up(),
+        per(UP_RUNS),
+        per(UP_PAGES),
+        per(UP_DUP),
+        per(UP_OVER_GPU),
+        per(UP_STAGED)
+    )
+}
+
 /// Commit read hits (check 4g) by writer: a recorded piece, the committer's own batch, another
 /// queue, a CP effect, a CPU write of the committer. Counts and the bytes of the write ranges.
 static HIT_N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -187,6 +217,9 @@ pub fn reset() {
     super::cp::LABEL_READS[1].store(0, Ordering::Relaxed);
     CD_SERVED.store(0, Ordering::Relaxed);
     super::exec::full_wait_reset();
+    for x in UP.iter() {
+        x.store(0, Ordering::Relaxed);
+    }
     for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
         x.store(0, Ordering::Relaxed);
     }
@@ -316,6 +349,7 @@ pub fn report() -> String {
     let claims = if claims.is_empty() { claims } else { format!("; {claims}") };
     let lift = planner::lift_report(flips);
     let claims = if lift.is_empty() { claims } else { format!("{claims}; {lift}") };
+    let claims = format!("{claims}; {}", up_report(flips));
     let rec = format!(
         "{idle}recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}; {}{}",
         super::tune::core2_rec(),

@@ -265,6 +265,20 @@ impl Committer {
             add(C_CM_CMDS, p.cost as u64);
             return;
         }
+        // (S5, counting only: the uploads of the piece lie over a write through a write log, a batch
+        // pushed, since the claim.)
+        {
+            let ups = packed.uploads();
+            if !ups.is_empty() {
+                let mut r = super::super::ranges::Ranges::new();
+                for &(_, a, e) in &ups {
+                    r.insert(a, e - a);
+                }
+                if exec::hist_gpu_hit(&r, s0) {
+                    super::up_add(super::UP_OVER_GPU, 1);
+                }
+            }
+        }
         // The ordering the passed waits left on the committer's executor moves onto the first batch
         // pushed (a barrier piece that recorded no command left no open batch to carry it), and, while
         // the latest CP effect with a write is not done, that batch waits for it on the GPU (the cpu_fx

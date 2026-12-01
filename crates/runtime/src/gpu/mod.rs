@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 280] = [
+    static ALL: [Tunable; 281] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -319,6 +319,7 @@ pub mod tune {
     Tunable { name: "core2_lift", env: "DS_CORE2_LIFT", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_serve", env: "DS_CORE2_SERVE", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -416,6 +417,18 @@ pub mod tune {
     #[inline]
     pub fn core2_cplan() -> u64 {
         get(279)
+    }
+
+    /// Core2 (S5): uploads in recorders. 0 (default): a recorder gives a piece back at its first front
+    /// end 2 upload ("upload (S5)"); 1: a recorder records the card-side copy from an import window
+    /// (a page with no import window gives back "no import window"), and the committer re-records a
+    /// piece whose uploaded pages front end 4 holds now or that an unfinished writer on the other
+    /// device queue writes; 2: as 1, but the other-queue hit orders the piece's first batch after that
+    /// writer instead. Read once per piece in the recorder, once per result in the committer. Needs
+    /// `core2` 1. Env `DS_CORE2_UP`.
+    #[inline]
+    pub fn core2_up() -> u64 {
+        get(280)
     }
 
     /// Label promises (`Cp::wait`).

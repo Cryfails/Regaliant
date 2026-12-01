@@ -9581,12 +9581,22 @@ struct HistEntry {
 
 static CORE2_HIST: Mutex<std::collections::VecDeque<HistEntry>> = Mutex::new(std::collections::VecDeque::new());
 
+// Where an entry sits (C3b, `tune core2_hist`): entry number k ever pushed (from 0) sits at position k
+// less the entries taken off the front. These move only under the `CORE2_HIST` lock: pushed (a push),
+// popped (`hist_prune_front`), and the epoch (a prune by `retain` and a clear, after which numbers and
+// positions no longer match). A walk start from before an epoch change is not used.
+static HIST_PUSHED: AtomicU64 = AtomicU64::new(0);
+static HIST_POPPED: AtomicU64 = AtomicU64::new(0);
+static HIST_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 fn hist_push(seq: u64, gpu: bool, ranges: super::ranges::Ranges) {
     if ranges.is_empty() {
         return;
     }
     let who = HIST_WHO.with(|c| c.get());
-    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq, who, gpu, oq: HIST_OQ.with(|c| c.get()), ranges });
+    let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    g.push_back(HistEntry { seq, who, gpu, oq: HIST_OQ.with(|c| c.get()), ranges });
+    HIST_PUSHED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A write the committer performs on the CPU at once (a CP write with nothing to follow, a label):
@@ -9597,7 +9607,9 @@ pub(super) fn hist_note_cpu(name: &str, a: u64, n: u64) {
     }
     let mut r = super::ranges::Ranges::new();
     r.insert(a, n);
-    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, oq: hist_other_queue(name), ranges: r });
+    let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    g.push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, oq: hist_other_queue(name), ranges: r });
+    HIST_PUSHED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Entries older than `floor` go (the oldest `s0` a recorder still holds, `planner::history_floor`).
@@ -9605,6 +9617,8 @@ pub(super) fn hist_prune(floor: u64) {
     let len = {
         let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
         g.retain(|e| e.seq >= floor);
+        // (Entries went from anywhere: positions no longer follow the numbers.)
+        HIST_EPOCH.fetch_add(1, Ordering::Relaxed);
         g.len() as u64
     };
     HIST_MARK.fetch_max(floor, Ordering::AcqRel);
@@ -9621,9 +9635,12 @@ pub(super) fn hist_prune(floor: u64) {
 pub(super) fn hist_prune_front(floor: u64) {
     let len = {
         let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+        let mut popped = 0u64;
         while g.front().is_some_and(|e| e.seq < floor) {
             g.pop_front();
+            popped += 1;
         }
+        HIST_POPPED.fetch_add(popped, Ordering::Relaxed);
         g.len() as u64
     };
     HIST_MARK.fetch_max(floor, Ordering::AcqRel);
@@ -9643,7 +9660,7 @@ pub(super) fn hist_stat_report() -> String {
 }
 
 pub(super) fn hist_stat_reset() {
-    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()) {
+    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()).chain(C3B.iter()) {
         x.store(0, Ordering::Relaxed);
     }
 }
@@ -9658,11 +9675,16 @@ pub(super) fn hist_mark() -> u64 {
 
 /// The history empties (core2 stops or recorders are off).
 pub(super) fn hist_clear() {
-    CORE2_HIST.lock().clear();
+    {
+        let mut g = CORE2_HIST.lock();
+        g.clear();
+        HIST_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     HIST_MARK.fetch_max(next_seq(), Ordering::AcqRel);
 }
 
 /// What a history entry found: who, its sequence, and the bytes of its range that overlapped.
+#[derive(Clone, Copy)]
 pub(super) struct HistHit {
     pub who: Who,
     pub seq: u64,
@@ -9683,36 +9705,196 @@ fn hist_find(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool) ->
 
 /// `hist_find` with the entry's queue bit too (`HistEntry::oq`) in what `kind` sees.
 fn hist_find_q(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool, bool) -> bool) -> Option<HistHit> {
-    if reads.is_empty() {
-        return None;
-    }
-    let v: Vec<(u64, u64)> = reads.iter().collect();
-    let since = s0.saturating_sub(1);
-    let marked = INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since);
-    let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
-    // (Y.4, counting: the entries the walk went through.)
+    hist_find_from(reads, s0, None, kind)
+}
+
+/// The first entry of `g` from position `from` on that lies at or after `s0`, that `kind` accepts and that
+/// overlaps `reads` (`marked`: a write log's entries count too), and the entries the walk went through.
+fn hist_scan(g: &std::collections::VecDeque<HistEntry>, from: usize, reads: &super::ranges::Ranges, s0: u64, marked: bool, kind: &impl Fn(Who, bool, bool) -> bool) -> (Option<HistHit>, u64) {
     let mut walked = 0u64;
-    let mut found = None;
-    'walk: for e in g.iter() {
+    for e in g.range(from..) {
         walked += 1;
         if e.seq >= s0 && kind(e.who, e.gpu, e.oq) && (marked || !e.gpu) {
             for (a, n) in e.ranges.iter() {
                 if reads.overlaps(a, n) {
                     let (at, len) = reads.intersect(a, n).first().copied().unwrap_or((a, n));
-                    found = Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len });
-                    break 'walk;
+                    return (Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len }), walked);
                 }
             }
         }
     }
+    (None, walked)
+}
+
+/// Whether a write log has a mark at or after `s0` less one over `reads` (`hist_find`'s first filter).
+fn hist_marked(reads: &super::ranges::Ranges, s0: u64) -> bool {
+    let v: Vec<(u64, u64)> = reads.iter().collect();
+    let since = s0.saturating_sub(1);
+    INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since)
+}
+
+/// `hist_find_q` that starts at `start` when it is still good (C3b): the walk looks only at entries pushed
+/// after the recorder's walk of the same ranges ended. None: from the front, as always.
+fn hist_find_from(reads: &super::ranges::Ranges, s0: u64, start: Option<HistStart>, kind: impl Fn(Who, bool, bool) -> bool) -> Option<HistHit> {
+    if reads.is_empty() {
+        return None;
+    }
+    let marked = hist_marked(reads, s0);
+    let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    let from = match start {
+        Some(s) if s.epoch == HIST_EPOCH.load(Ordering::Relaxed) => Some((s.count.saturating_sub(HIST_POPPED.load(Ordering::Relaxed)) as usize).min(g.len())),
+        _ => None,
+    };
+    // (Y.4, counting: the entries the walk went through.)
+    let (found, walked) = hist_scan(&g, from.unwrap_or(0), reads, s0, marked, &kind);
     drop(g);
     HIST_WALKS[0].fetch_add(1, Ordering::Relaxed);
     HIST_WALKS[1].fetch_add(walked, Ordering::Relaxed);
+    if from.is_some() {
+        c3b_add(B_START_WALKS, 1);
+        c3b_add(B_START_ENTRIES, walked);
+    }
     found
 }
 
 /// History walks of `hist_find` and the entries they went through (Y.4).
 static HIST_WALKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Where a committer walk may start (C3b): the entries ever pushed when a recorder's walk of the same
+/// ranges ended, and the epoch of the history then.
+#[derive(Clone, Copy)]
+pub(super) struct HistStart {
+    pub epoch: u64,
+    pub count: u64,
+}
+
+/// A recorder's run of checks 4g and 4h over its read set (C3b), done under one hold of the history lock.
+pub(super) struct PreCheck {
+    /// Where the committer's walk may start.
+    pub start: HistStart,
+    /// Check 4g: the first write after the claim over a CPU read.
+    pub hit: Option<HistHit>,
+    /// Check 4h: a CP effect or a CPU write over a placed range. Only when `effect_done`.
+    pub effect: bool,
+    /// Check 4h was run (not after a 4g hit, which ends the piece first).
+    pub effect_done: bool,
+}
+
+/// C3b counters (all in `c3b_report`): recorder pre-checks, entries they walked, waits for the history
+/// lock (count, ns), their hits by check; committer use of a pre-check (used, ignored), level 2
+/// comparisons and disagreements by check; committer walks that used a start, and the entries they walked.
+const B_PRE: usize = 0;
+const B_PRE_WALKED: usize = 1;
+const B_LOCK_WAITS: usize = 2;
+const B_LOCK_NS: usize = 3;
+const B_HIT_G: usize = 4;
+const B_HIT_H: usize = 5;
+pub(super) const B_USED: usize = 6;
+pub(super) const B_IGNORED: usize = 7;
+pub(super) const B_CMP: usize = 8;
+pub(super) const B_DIS_G: usize = 9;
+pub(super) const B_DIS_H: usize = 10;
+const B_START_WALKS: usize = 11;
+const B_START_ENTRIES: usize = 12;
+const B_N: usize = 13;
+static C3B: [AtomicU64; B_N] = [const { AtomicU64::new(0) }; B_N];
+
+pub(super) fn c3b_add(i: usize, v: u64) {
+    C3B[i].fetch_add(v, Ordering::Relaxed);
+}
+
+/// Checks 4g and 4h of a recorder's piece (C3b), one hold of the history lock. The walks are the
+/// committer's own (`hist_find_q`'s test, from the front); the count of entries pushed so far is read at
+/// the end of them, with the lock held. Not counted in `HIST_WALKS`: those are the committer's.
+pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Ranges, s0: u64) -> PreCheck {
+    let marked_c = !cpu.is_empty() && hist_marked(cpu, s0);
+    let marked_p = !placed.is_empty() && hist_marked(placed, s0);
+    let g = match CORE2_HIST.try_lock() {
+        Some(g) => g,
+        None => {
+            let t = std::time::Instant::now();
+            let g = CORE2_HIST.lock();
+            c3b_add(B_LOCK_WAITS, 1);
+            c3b_add(B_LOCK_NS, t.elapsed().as_nanos() as u64);
+            g
+        }
+    };
+    let mut walked = 0u64;
+    let hit = if cpu.is_empty() {
+        None
+    } else {
+        let (h, w) = hist_scan(&g, 0, cpu, s0, marked_c, &|_: Who, _: bool, _: bool| true);
+        walked += w;
+        h
+    };
+    let (effect, effect_done) = if hit.is_some() {
+        (false, false)
+    } else if placed.is_empty() {
+        (false, true)
+    } else {
+        let (h, w) = hist_scan(&g, 0, placed, s0, marked_p, &|who: Who, gpu: bool, _: bool| who == Who::CpEffect || !gpu);
+        walked += w;
+        (h.is_some(), true)
+    };
+    // (The walks are done: what had been pushed by now was seen by them.)
+    let start = HistStart { epoch: HIST_EPOCH.load(Ordering::Relaxed), count: HIST_PUSHED.load(Ordering::Relaxed) };
+    drop(g);
+    c3b_add(B_PRE, 1);
+    c3b_add(B_PRE_WALKED, walked);
+    if hit.is_some() {
+        c3b_add(B_HIT_G, 1);
+    } else if effect {
+        c3b_add(B_HIT_H, 1);
+    }
+    PreCheck { start, hit, effect, effect_done }
+}
+
+/// A recorder's pre-check still holds a start the history keeps (no `retain` prune or clear since).
+pub(super) fn hist_pre_valid(p: &PreCheck) -> bool {
+    p.start.epoch == HIST_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Check 4g from a start (C3b).
+pub(super) fn hist_hit_from(reads: &super::ranges::Ranges, s0: u64, start: HistStart) -> Option<HistHit> {
+    hist_find_from(reads, s0, Some(start), |_, _, _| true)
+}
+
+/// Check 4h from a start (C3b).
+pub(super) fn hist_effect_hit_from(placed: &super::ranges::Ranges, s0: u64, start: HistStart) -> bool {
+    hist_find_from(placed, s0, Some(start), |w, gpu, _| w == Who::CpEffect || !gpu).is_some()
+}
+
+/// "C3b ..." (`core2` line): empty while `tune core2_hist` is 0 and nothing was counted.
+pub(super) fn c3b_report(flips: f64) -> String {
+    let c = |i: usize| C3B[i].load(Ordering::Relaxed);
+    if super::tune::core2_hist() == 0 && (0..B_N).all(|i| c(i) == 0) {
+        return String::new();
+    }
+    let per = |i: usize| c(i) as f64 / flips;
+    let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
+    let (w, e) = (HIST_WALKS[0].load(Ordering::Relaxed), HIST_WALKS[1].load(Ordering::Relaxed));
+    let (sw, se) = (c(B_START_WALKS), c(B_START_ENTRIES));
+    format!(
+        "write history checks in recorders (tune core2_hist {}, core2_prune {}): recorder pre-checks a flip {:.1} (hits 4g {:.2}, 4h {:.2}), entries walked per pre-check {:.1}, history lock waits by recorders a flip {:.2} ({:.3} ms a flip); committer used the pre-check a flip {:.1}, ignored it {:.2}; committer walks a flip {:.1}, of them from a start {:.1}, entries walked per committer walk from a start {:.1}, from the front {:.1}; level 2: compared a flip {:.1}, disagreements a flip 4g {:.2}, 4h {:.2}",
+        super::tune::core2_hist(),
+        super::tune::core2_prune(),
+        per(B_PRE),
+        per(B_HIT_G),
+        per(B_HIT_H),
+        mean(c(B_PRE_WALKED), c(B_PRE)),
+        per(B_LOCK_WAITS),
+        c(B_LOCK_NS) as f64 / 1e6 / flips,
+        per(B_USED),
+        per(B_IGNORED),
+        w as f64 / flips,
+        sw as f64 / flips,
+        mean(se, sw),
+        mean(e.saturating_sub(se), w.saturating_sub(sw)),
+        per(B_CMP),
+        per(B_DIS_G),
+        per(B_DIS_H)
+    )
+}
 
 /// "history entries walked per hist_find X (mean), walks a flip X" (`core2` line).
 pub(super) fn hist_walk_report(flips: f64) -> String {

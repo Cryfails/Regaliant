@@ -528,6 +528,10 @@ pub fn report() -> String {
     extra.push_str(&format!("; {}", planner::fuse_report(flips)));
     extra.push_str(&format!("; {}", committer::check_report(flips, hz)));
     extra.push_str(&format!("; {}", super::exec::hist_walk_report(flips)));
+    let c3b = super::exec::c3b_report(flips);
+    if !c3b.is_empty() {
+        extra.push_str(&format!("; {c3b}"));
+    }
     extra.push_str(&format!("; {}", copy::aged_report(flips)));
     for line in [planner::pcount_report(flips), committer::pcount_report(flips, hz)] {
         if !line.is_empty() {

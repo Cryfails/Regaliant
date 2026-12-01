@@ -453,7 +453,7 @@ impl Committer {
         }
         let trc = tsc();
         let mut up_dep = 0u64;
-        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed, &mut up_dep);
+        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed, &mut up_dep, out.pre.as_ref());
         ph_add(PH_RESULT, trc);
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
@@ -644,7 +644,7 @@ impl Committer {
     /// piece's uploaded ranges only (`Packed::uploads`, `tune core2_up` read once here): a page front end
     /// 4 holds now, and an unfinished writer on the other device queue (level 1 re-records; at level 2
     /// `up_dep` is raised to its batch, the caller orders the first batch after it).
-    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64) -> Option<Rerecord> {
+    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64, pre: Option<&exec::PreCheck>) -> Option<Rerecord> {
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
         }
@@ -694,7 +694,37 @@ impl Committer {
         } else if !reads.versions.is_empty() {
             return Some(Rerecord::VersionRefused);
         }
-        if let Some(h) = exec::hist_hit(&reads.cpu, s0) {
+        // (`tune core2_hist` (C3b): a recorder ran 4g and 4h over this read set when it was done, and saw the
+        // history to a count. What it saw is not walked again: only the entries pushed after it. The check
+        // stands only while the history loses entries from its front (`tune core2_prune` above 0) and has
+        // not been pruned by `retain` or cleared since. Level 2 walks both ways, the old verdict stands, and
+        // the pieces they disagree on are counted.)
+        let lvl = super::super::tune::core2_hist();
+        let pre = match pre {
+            Some(c) if lvl != 0 && super::super::tune::core2_prune() != 0 && exec::hist_pre_valid(c) => {
+                exec::c3b_add(exec::B_USED, 1);
+                Some(c)
+            }
+            Some(_) => {
+                exec::c3b_add(exec::B_IGNORED, 1);
+                None
+            }
+            None => None,
+        };
+        let found_g = match pre {
+            Some(c) if lvl < 2 => c.hit.or_else(|| exec::hist_hit_from(&reads.cpu, s0, c.start)),
+            Some(c) => {
+                let old = exec::hist_hit(&reads.cpu, s0);
+                let new = c.hit.or_else(|| exec::hist_hit_from(&reads.cpu, s0, c.start));
+                exec::c3b_add(exec::B_CMP, 1);
+                if old.is_some() != new.is_some() {
+                    exec::c3b_add(exec::B_DIS_G, 1);
+                }
+                old
+            }
+            None => exec::hist_hit(&reads.cpu, s0),
+        };
+        if let Some(h) = found_g {
             super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len), super::cplan::is_dst(h.at, h.len));
             // (Counting only: a hit that is gone once every range served from a version is taken out
             // of the CPU reads was a served word still in the read set.)
@@ -714,7 +744,20 @@ impl Committer {
             }
             return Some(Rerecord::CardData);
         }
-        if exec::hist_effect_hit(&reads.placed, s0) {
+        let found_h = match pre {
+            Some(c) if c.effect_done && lvl < 2 => c.effect || exec::hist_effect_hit_from(&reads.placed, s0, c.start),
+            Some(c) if c.effect_done => {
+                let old = exec::hist_effect_hit(&reads.placed, s0);
+                let new = c.effect || exec::hist_effect_hit_from(&reads.placed, s0, c.start);
+                exec::c3b_add(exec::B_CMP, 1);
+                if old != new {
+                    exec::c3b_add(exec::B_DIS_H, 1);
+                }
+                old
+            }
+            _ => exec::hist_effect_hit(&reads.placed, s0),
+        };
+        if found_h {
             Self::effect_hit_count(&reads.placed, s0, packed);
             if super::super::tune::core2_x3n() == 1 {
                 super::rr3::efx_split(reads, s0);

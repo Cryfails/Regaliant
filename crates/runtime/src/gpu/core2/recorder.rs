@@ -41,12 +41,15 @@ pub struct RecOut {
     pub fwd: Option<ChunkView>,
     /// What the committer applies after pushing its batches.
     pub actions: Actions,
+    /// Checks 4g and 4h run by the recorder at the end of its piece (`tune core2_hist`), with where the
+    /// committer's walk may start.
+    pub(super) pre: Option<super::super::exec::PreCheck>,
 }
 
 impl RecOut {
     /// A result with nothing recorded.
     fn nothing(from: u64, why: &'static str) -> RecOut {
-        RecOut { stopped: Some(from), state: None, packed: None, why, cmds: 0, reads: ReadSet::default(), writes: WriteSet::default(), fwd: None, actions: Actions::default() }
+        RecOut { stopped: Some(from), state: None, packed: None, why, cmds: 0, reads: ReadSet::default(), writes: WriteSet::default(), fwd: None, actions: Actions::default(), pre: None }
     }
 }
 
@@ -88,12 +91,23 @@ fn thread_main(i: usize, name: &str) {
         let (gn, piece) = (claim.gn, claim.piece.clone());
         let t = Instant::now();
         let fr = super::super::flightrec::rec_start();
-        let out = record(&mut cp, &piece, claim.view, claim.foreign);
+        let mut out = record(&mut cp, &piece, claim.view, claim.foreign);
+        precheck(&mut out, claim.s0);
         super::super::flightrec::rec_done(fr);
         let ns = t.elapsed().as_nanos() as u64;
         add(C_REC_NS, ns);
         planner::complete(gn, piece.id, Box::new(out), ns);
     }
+}
+
+/// `tune core2_hist` 1 and 2 (C3b): the recorder runs checks 4g and 4h over the read set it just made, as the
+/// committer would, and keeps where its walk ended. Only while `tune core2_prune` is above 0 (the history then
+/// loses entries from its front only, so the count is a position), and only for a piece with a result.
+fn precheck(out: &mut RecOut, s0: u64) {
+    if super::super::tune::core2_hist() == 0 || super::super::tune::core2_prune() == 0 || !super::recording_ahead() || out.state.is_none() || out.packed.is_none() {
+        return;
+    }
+    out.pre = Some(super::super::exec::hist_pre(&out.reads.cpu, &out.reads.placed, s0));
 }
 
 /// Records the packets of `p` into batches of this recorder's executor.
@@ -198,7 +212,7 @@ fn record_in(cp: &mut Cp, p: &Piece) -> RecOut {
     match cp.worker_pack() {
         Some(packed) => {
             let writes = WriteSet { gpu: packed.writes(), wlog: Vec::new() };
-            RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default() }
+            RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default(), pre: None }
         }
         None => {
             cp.worker_discard();

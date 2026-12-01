@@ -262,7 +262,7 @@ pub fn claim_report(flips: f64) -> String {
     if claimed == 0 && n.iter().all(|&x| x == 0) {
         return String::new();
     }
-    let by: Vec<String> = CS_NAMES.iter().zip(n.iter()).filter(|(_, &v)| v != 0).map(|(k, &v)| format!("{k} {:.1}", v as f64 / flips)).collect();
+    let by: Vec<String> = CS_NAMES.iter().zip(n.iter()).filter(|(_, v)| **v != 0).map(|(k, v)| format!("{k} {:.1}", *v as f64 / flips)).collect();
     format!(
         "claims: pieces claimed a flip {:.1}; recorder scans that found nothing a flip {:.1}, by the term that stopped the first Planned piece: {}",
         claimed as f64 / flips,

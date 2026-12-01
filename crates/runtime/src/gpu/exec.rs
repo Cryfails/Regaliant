@@ -29247,8 +29247,20 @@ impl Exec {
         let t_bind = since(t0);
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
-        let writes_here = std::mem::take(&mut bound.writes);
-        let sized_here = std::mem::take(&mut bound.sized_writes);
+        let mut writes_here = std::mem::take(&mut bound.writes);
+        let mut sized_here = std::mem::take(&mut bound.sized_writes);
+        // Core2 (draft 1e): the copy kernel in its standard shape writes only the words its groups
+        // cover, not the whole destination binding: the noted range is that bound (every queue; an
+        // indirect copy and other shapes keep the binding's range).
+        if indirect.is_none() && super::tune::core2() != 0 && super::forward::is_copy_hash(p.code_hash) {
+            if let Some((dst, bytes)) = super::forward::copy_write_bound(&p, groups, local) {
+                for w in writes_here.iter_mut().chain(sized_here.iter_mut()) {
+                    if w.0 == dst && w.1 > bytes {
+                        w.1 = bytes;
+                    }
+                }
+            }
+        }
         let fill = verify::fill_value(&p);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes

@@ -1376,6 +1376,19 @@ pub fn compute_ov(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn
     Ok((dst.base, words, Inputs { src: src.base, stride: src.stride as u64, src_words, cb: cb.base, count: n, modulus: m }))
 }
 
+/// The bytes a dispatch of the copy kernel `p` writes at most, from its packet and its descriptor,
+/// with no memory read (core2, draft 1e): in the standard shape (local [64,1,1], groups y and z 1,
+/// a destination of stride 4 without a thread offset) `min(groups[0] * 64, dst.num_records)` words
+/// from `dst.base`; (destination base, bytes). None: another shape, the binding's range stands.
+pub fn copy_write_bound(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Option<(u64, u64)> {
+    let r = roles(p)?;
+    let Some(Resolved::Buffer(dst)) = p.found.resources.get(r.dst) else { return None };
+    if local != [64, 1, 1] || groups[1] != 1 || groups[2] != 1 || dst.stride != 4 || dst.add_tid {
+        return None;
+    }
+    Some((dst.base, (groups[0] as u64 * 64).min(dst.num_records as u64) * 4))
+}
+
 /// The guest ranges a copy read (its control block, its source).
 pub fn inputs_ranges(f: &Inputs) -> [(u64, u64); 2] {
     input_ranges(f)

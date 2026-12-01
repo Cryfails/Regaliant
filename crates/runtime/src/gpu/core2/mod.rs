@@ -140,6 +140,8 @@ pub fn reset() {
     super::cp::WALK_UNMAPPED.store(0, Ordering::Relaxed);
     super::cp::WALK_PASSES[0].store(0, Ordering::Relaxed);
     super::cp::WALK_PASSES[1].store(0, Ordering::Relaxed);
+    super::cp::LABEL_READS[0].store(0, Ordering::Relaxed);
+    super::cp::LABEL_READS[1].store(0, Ordering::Relaxed);
     for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()) {
         x.store(0, Ordering::Relaxed);
     }
@@ -281,7 +283,7 @@ pub fn report() -> String {
         claims
     );
     format!(
-        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); walk re-reads on unmapped memory a flip {:.2}; walk re-read passes a flip: from the table {:.1}, by the system query {:.1}; waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
+        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); walk re-reads on unmapped memory a flip {:.2}; walk re-read passes a flip: from the table {:.1}, by the system query {:.1}; label reads a flip: from the table {:.1}, by the system query {:.1}; waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
         if enabled() { "on" } else { "off" },
         flips,
         per(c(C_PIECES)),
@@ -304,6 +306,8 @@ pub fn report() -> String {
         per(super::cp::WALK_UNMAPPED.load(Ordering::Relaxed)),
         per(super::cp::WALK_PASSES[0].load(Ordering::Relaxed)),
         per(super::cp::WALK_PASSES[1].load(Ordering::Relaxed)),
+        per(super::cp::LABEL_READS[0].load(Ordering::Relaxed)),
+        per(super::cp::LABEL_READS[1].load(Ordering::Relaxed)),
         wait(0),
         wait(1),
         wait(2),

@@ -91,10 +91,11 @@ static HIT_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// 4 to 7, 8 and more.
 static HIT_DIST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Commit read hits whose overlap lies in a copy destination, by writer: other queues, CP effects and
-/// CPU writes (0); the graphics queue's own, a recorded piece or the committer (1).
-static HIT_COPY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// CPU writes (0); the graphics queue's own, a recorded piece or the committer (1); another queue's
+/// batch over the destination of a copy a compute queue's plan made a version of (2, S3b-4).
+static HIT_COPY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64, copy_dst: bool) {
+pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64, copy_dst: bool, compute_dst: bool) {
     use super::exec::Who;
     let k = match who {
         Who::Piece(w) => {
@@ -115,7 +116,11 @@ pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64, copy_dst: bool
     };
     HIT_N[k].fetch_add(1, Ordering::Relaxed);
     HIT_BYTES[k].fetch_add(bytes, Ordering::Relaxed);
-    if copy_dst {
+    if compute_dst && matches!(who, Who::Other) {
+        // (The bytes lie in the destination of a copy a compute queue's plan made a version of, and
+        // another queue's batch wrote them: the writer is that compute copy. Counting only.)
+        HIT_COPY[2].fetch_add(1, Ordering::Relaxed);
+    } else if copy_dst {
         // (The bytes lie in the destination of a copy the planner made a version of: the writer is the
         // copy kernel. Its own queue: a recorded piece or the committer.)
         HIT_COPY[matches!(who, Who::Piece(_) | Who::Committer) as usize].fetch_add(1, Ordering::Relaxed);
@@ -251,7 +256,7 @@ fn rerecord_report(flips: f64) -> String {
         .collect();
     let d: Vec<u64> = HIT_DIST.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     format!(
-        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}; CardData hits a flip whose overlap lies in a copy destination: writer copy, own queue {:.2}, other writers {:.2}; CardData hits only over served words {:.2}",
+        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}; CardData hits a flip whose overlap lies in a copy destination: writer copy, own queue {:.2}, compute copy {:.2}, other writers {:.2}; CardData hits only over served words {:.2}",
         rr.join(", "),
         hits.join(", "),
         per(d[0]),
@@ -259,6 +264,7 @@ fn rerecord_report(flips: f64) -> String {
         per(d[2]),
         per(d[3]),
         per(HIT_COPY[1].load(Ordering::Relaxed)),
+        per(HIT_COPY[2].load(Ordering::Relaxed)),
         per(HIT_COPY[0].load(Ordering::Relaxed)),
         per(CD_SERVED.load(Ordering::Relaxed))
     )

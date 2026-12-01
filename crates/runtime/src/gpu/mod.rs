@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 256] = [
+    static ALL: [Tunable; 257] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -294,6 +294,7 @@ pub mod tune {
     Tunable { name: "pcopy_hoist", env: "DS_PCOPY_HOIST", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "skip_fwd_copy", env: "DS_SKIP_FWD_COPY", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "skip_ensure", env: "DS_SKIP_ENSURE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "turn_commit", env: "DS_TURN_COMMIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2117,6 +2118,14 @@ pub mod tune {
     #[inline]
     pub fn skip_ensure() -> u64 {
         get(255)
+    }
+
+    /// `turn_commit`: 0 as before; 1 one committer (rule C step 1: a worker that recorded a chunk parks
+    /// it and goes on, whoever holds the turn pushes the parked chunks in order); 2 also the order check.
+    /// Read once per run (live from the next run).
+    #[inline]
+    pub fn turn_commit() -> u64 {
+        get(256)
     }
 
     /// `forward_compute` is not 0.

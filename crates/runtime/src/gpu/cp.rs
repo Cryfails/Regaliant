@@ -8216,7 +8216,7 @@ impl Cp {
                 f();
                 if let Some((a, n)) = write {
                     cpw_note(&self.name, a, n, self.cur_packet, self.cur_opcode);
-                    super::exec::hist_note_cpu(a, n);
+                    super::exec::hist_note_cpu(&self.name, a, n);
                 }
                 None
             }
@@ -10169,7 +10169,7 @@ impl Cp {
                     for (i, v) in gpu_vals.iter().enumerate() {
                         unsafe { wr32(a + 4 * i as u64, *v) };
                     }
-                    super::exec::hist_note_cpu(a, len);
+                    super::exec::hist_note_cpu(&self.name, a, len);
                     super::fe2::invalidate(a, len);
                     note_write(&name, a, vals[0] as u64 | (vals.get(1).copied().unwrap_or(0) as u64) << 32, at);
                     RC_LBL[3].fetch_add(1, Ordering::Relaxed);
@@ -10467,7 +10467,7 @@ impl Cp {
                 for (i, v) in vals.iter().enumerate() {
                     unsafe { wr32(a + 4 * i as u64, *v) };
                 }
-                super::exec::hist_note_cpu(a, len);
+                super::exec::hist_note_cpu(&self.name, a, len);
                 super::fe2::invalidate(a, len);
                 note_write(&name, a, data, at);
                 RC_LBL[3].fetch_add(1, Ordering::Relaxed);

@@ -9448,6 +9448,9 @@ pub(super) enum Who {
 
 thread_local! {
     static HIST_WHO: std::cell::Cell<Who> = const { std::cell::Cell::new(Who::Other) };
+    /// Core2 X4H: this thread's CP effects run on another queue than the graphics queue's (set by
+    /// `cp_effect_scope`); read by `hist_push`.
+    static HIST_OQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// This thread's pushes are noted as made by `w` from now on; the previous value.
@@ -9456,16 +9459,30 @@ pub(super) fn hist_who(w: Who) -> Who {
 }
 
 /// Sets this thread's `Who` until it drops.
-pub(super) struct WhoGuard(Who);
+pub(super) struct WhoGuard(Who, bool);
 
 impl Drop for WhoGuard {
     fn drop(&mut self) {
         hist_who(self.0);
+        HIST_OQ.with(|c| c.set(self.1));
     }
 }
 
 pub(super) fn who_scope(w: Who) -> WhoGuard {
-    WhoGuard(hist_who(w))
+    WhoGuard(hist_who(w), HIST_OQ.with(|c| c.get()))
+}
+
+/// Core2 X4H: whether an executor of this name is not the graphics queue's (the committer's).
+fn hist_other_queue(name: &str) -> bool {
+    name != "gpu-gfx"
+}
+
+/// `who_scope(Who::CpEffect)` for the executor `name`: the entries it makes also say whether they
+/// were made on another queue than the committer's.
+pub(super) fn cp_effect_scope(name: &str) -> WhoGuard {
+    let g = who_scope(Who::CpEffect);
+    HIST_OQ.with(|c| c.set(hist_other_queue(name)));
+    g
 }
 
 struct HistEntry {
@@ -9473,6 +9490,8 @@ struct HistEntry {
     who: Who,
     /// Noted by a write log (`INFLIGHT`, `CP_WRITES`: its pages are marked there); else a CPU write.
     gpu: bool,
+    /// Made on another queue than the graphics queue's (a compute queue's CP effect or CPU write).
+    oq: bool,
     ranges: super::ranges::Ranges,
 }
 
@@ -9483,18 +9502,18 @@ fn hist_push(seq: u64, gpu: bool, ranges: super::ranges::Ranges) {
         return;
     }
     let who = HIST_WHO.with(|c| c.get());
-    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq, who, gpu, ranges });
+    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq, who, gpu, oq: HIST_OQ.with(|c| c.get()), ranges });
 }
 
 /// A write the committer performs on the CPU at once (a CP write with nothing to follow, a label):
 /// noted with the next batch sequence. Not noted unless recorders record ahead.
-pub(super) fn hist_note_cpu(a: u64, n: u64) {
+pub(super) fn hist_note_cpu(name: &str, a: u64, n: u64) {
     if !super::core2::recording_ahead() || n == 0 {
         return;
     }
     let mut r = super::ranges::Ranges::new();
     r.insert(a, n);
-    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, ranges: r });
+    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, oq: hist_other_queue(name), ranges: r });
 }
 
 /// Entries older than `floor` go (the oldest `s0` a recorder still holds, `planner::history_floor`).
@@ -22761,7 +22780,7 @@ impl Exec {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             self.submit_for("effect");
             if let Some(w) = write {
-                let _who = who_scope(Who::CpEffect);
+                let _who = cp_effect_scope(&self.name);
                 journal_note_one(w, &self.name);
                 if !ordered {
                     f7_fx_note(self.last_seq, w);
@@ -22796,7 +22815,7 @@ impl Exec {
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
             if let Some(w) = write {
-                let _who = who_scope(Who::CpEffect);
+                let _who = cp_effect_scope(&self.name);
                 journal_note_one(w, &self.name);
                 if !ordered {
                     f7_fx_note(seq, w);
@@ -22827,7 +22846,7 @@ impl Exec {
         } else {
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
-                hist_note_cpu(w.0, w.1);
+                hist_note_cpu(&self.name, w.0, w.1);
             }
             f();
             None
@@ -22930,7 +22949,7 @@ impl Exec {
             return None;
         }
         let note_all = |s: &mut Self, seq: u64| {
-            let _who = who_scope(Who::CpEffect);
+            let _who = cp_effect_scope(&s.name);
             for &(a, n, ordered) in writes {
                 let w = (a, n);
                 journal_note_one(w, &s.name);
@@ -22977,7 +22996,7 @@ impl Exec {
         } else {
             for w in writes {
                 journal_note_one((w.0, w.1), &self.name);
-                hist_note_cpu(w.0, w.1);
+                hist_note_cpu(&self.name, w.0, w.1);
             }
             f();
             None

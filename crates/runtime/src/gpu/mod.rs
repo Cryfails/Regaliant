@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 283] = [
+    static ALL: [Tunable; 284] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -322,6 +322,7 @@ pub mod tune {
     Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_vage", env: "DS_CORE2_VAGE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_wake", env: "DS_CORE2_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_prune", env: "DS_CORE2_PRUNE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -453,6 +454,16 @@ pub mod tune {
     #[inline]
     pub fn core2_wake() -> u64 {
         get(282)
+    }
+
+    /// Core2 (Y.6): how the committer prunes the write history. 0 (default): before every piece, every
+    /// entry below the floor goes (a pass over the whole history). N above 0: only every N pieces and at
+    /// the end of each submission, and by popping the front while it lies below the floor (an entry
+    /// pushed out of order stays a little longer: every walk skips entries below its own start). Read
+    /// at every piece. Needs `core2` 1. Env `DS_CORE2_PRUNE`.
+    #[inline]
+    pub fn core2_prune() -> u64 {
+        get(283)
     }
 
     /// Label promises (`Cp::wait`).

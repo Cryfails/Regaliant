@@ -134,11 +134,22 @@ impl Committer {
         let nbufs = bufs.len();
         let mut pos = Pos::Start;
         self.after_hard = false;
+        // (`tune core2_prune` N above 0: the pieces since the last prune.)
+        let mut since_prune = 0u64;
         loop {
             if super::recording_ahead() {
                 // (Entries before the oldest claim a recorder still holds are no longer needed.)
                 let tp = tsc();
-                exec::hist_prune(planner::history_floor(exec::next_seq()));
+                let every = super::super::tune::core2_prune();
+                if every == 0 {
+                    exec::hist_prune(planner::history_floor(exec::next_seq()));
+                } else {
+                    since_prune += 1;
+                    if since_prune >= every {
+                        since_prune = 0;
+                        exec::hist_prune_front(planner::history_floor(exec::next_seq()));
+                    }
+                }
                 po_add(PO_PRUNE, tp);
             }
             let tt = tsc();
@@ -220,6 +231,12 @@ impl Committer {
             if stop {
                 break;
             }
+        }
+        if super::recording_ahead() && super::super::tune::core2_prune() != 0 {
+            // (`tune core2_prune`: the end of the submission.)
+            let tp = tsc();
+            exec::hist_prune_front(planner::history_floor(exec::next_seq()));
+            po_add(PO_PRUNE, tp);
         }
         exec::hist_who(prev_who);
         add(C_CM_NS, t0.elapsed().as_nanos() as u64);

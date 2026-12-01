@@ -526,6 +526,7 @@ pub fn report() -> String {
     extra.push_str(&format!("; {}", planner::floor_report()));
     extra.push_str(&format!("; {}", planner::wake_report(flips, hz)));
     extra.push_str(&format!("; {}", planner::fuse_report(flips)));
+    extra.push_str(&format!("; {}", planner::order_report(flips)));
     extra.push_str(&format!("; {}", committer::check_report(flips, hz)));
     extra.push_str(&format!("; {}", super::exec::hist_walk_report(flips)));
     let c3b = super::exec::c3b_report(flips);

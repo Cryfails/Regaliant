@@ -621,7 +621,9 @@ const CS_END: usize = 12;
 const CS_COST: usize = 13;
 const CS_UNKNOWN: usize = 14;
 const CS_BARRIER: usize = 15;
-const CS_NAMES: [&str; 16] = [
+/// A claimable piece lay inside the lead (`tune core2_lead`) and nothing else was open.
+const CS_LEAD: usize = 16;
+const CS_NAMES: [&str; 17] = [
     "no pieces",
     "not Planned",
     "blocking piece ahead: wait W3",
@@ -638,14 +640,37 @@ const CS_NAMES: [&str; 16] = [
     "cost 0",
     "unknown registers",
     "barrier piece (the committer's)",
+    "claimable piece inside the lead (core2_lead)",
 ];
 
 use std::sync::atomic::AtomicU64;
 
 /// Scans that found nothing, by the term that stopped them (`CS_*`).
-static CLAIM_NONE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static CLAIM_NONE: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 /// Pieces recorders claimed.
 static CLAIMED: AtomicU64 = AtomicU64::new(0);
+// Z.3 counters (C6): the entries between the committer's front and the piece, summed over the claims
+// (the front is 0); scans that passed a claimable piece inside the lead; flushes of the planner and the
+// pieces they published. Each is one relaxed add, at a claim or a flush (about a thousand a flip).
+static CLAIM_DIST: AtomicU64 = AtomicU64::new(0);
+static LEAD_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+static FLUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// "claim order (...)" for the `core2` line: how far from the committer's front claims are, and the planner's flushes.
+pub fn order_report(flips: f64) -> String {
+    let c = |x: &AtomicU64| x.load(Ordering::Relaxed);
+    let claimed = c(&CLAIMED);
+    format!(
+        "claim order (tune core2_lead {}, core2_flush {}): distance from the committer's front at claim (mean) {:.1}; scans that passed a claimable piece inside the lead a flip {:.1}; planner flushes a flip {:.1} (pieces published by them a flip {:.1})",
+        super::super::tune::core2_lead(),
+        super::super::tune::core2_flush(),
+        if claimed == 0 { 0.0 } else { c(&CLAIM_DIST) as f64 / claimed as f64 },
+        c(&LEAD_SKIPS) as f64 / flips,
+        c(&FLUSHES) as f64 / flips,
+        c(&FLUSHED) as f64 / flips
+    )
+}
 
 // Lift and wait counters (`LC_*`).
 /// Holds lifted by a scan: by memory, by a promise; holds the committer reached unlifted; ms from a
@@ -887,6 +912,9 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             let gn = g.gn;
             let wake_lvl = super::super::tune::core2_wake();
             let lift_on = super::super::tune::core2_lift() != 0;
+            // (`tune core2_lead` N: the pieces fewer than N entries from the committer's front are left to it.)
+            let lead = super::super::tune::core2_lead() as usize;
+            let mut lead_skipped = false;
             let pgen = cp::core2_promise_gen();
             let mut found = None;
             let mut stopped_at: Option<usize> = None;
@@ -944,6 +972,10 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 }
                 let open = if wake_lvl >= 1 { matches!(e.st, St::Planned) && e.shape } else { claimable_ok(e) };
                 if open {
+                    if i < lead {
+                        lead_skipped = true;
+                        continue;
+                    }
                     found = Some(i);
                     break;
                 }
@@ -964,12 +996,16 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 e.st = St::Recording;
                 e.s0 = s0;
                 CLAIMED.fetch_add(1, Ordering::Relaxed);
+                CLAIM_DIST.fetch_add(i as u64, Ordering::Relaxed);
                 if behind {
                     lc(LC_BEHIND_LIFTED);
                 }
                 return Some(Claim { gn, piece: e.piece.clone(), s0, view, foreign: e.foreign.clone() });
             }
-            let term = stopped_at.unwrap_or_else(|| claim_stop(&g.pieces));
+            if lead_skipped {
+                LEAD_SKIPS.fetch_add(1, Ordering::Relaxed);
+            }
+            let term = stopped_at.unwrap_or_else(|| if lead_skipped { CS_LEAD } else { claim_stop(&g.pieces) });
             CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);
             EMPTY_BY[woke as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -1228,6 +1264,9 @@ pub fn reset() {
     }
     CLAIMED.store(0, Ordering::Relaxed);
     SH_ACQ.store(0, Ordering::Relaxed);
+    for c in [&CLAIM_DIST, &LEAD_SKIPS, &FLUSHES, &FLUSHED] {
+        c.store(0, Ordering::Relaxed);
+    }
     for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {
         c.store(0, Ordering::Relaxed);
     }
@@ -1748,12 +1787,48 @@ impl Planner {
         }
     }
 
+    /// A piece is cut: it waits in `out` for the submission's end, or, with `tune core2_flush` N above 0, goes to
+    /// `SH` with the others cut since the last flush once N are waiting.
+    fn push_out(&mut self, p: Arc<Piece>) {
+        self.out.push(p);
+        let every = super::super::tune::core2_flush() as usize;
+        if every != 0 && self.out.len() >= every {
+            self.flush();
+        }
+    }
+
+    /// `tune core2_flush`: the pieces cut so far in this submission are published, in order, as the end of the
+    /// submission would publish them; the first flush sets `planned`. The committer and the recorders are woken.
+    /// When the generation moved they are dropped, as the end of the submission drops them.
+    fn flush(&mut self) {
+        let n = self.out.len() as u64;
+        let published = {
+            let mut g = SH.lock();
+            if g.gn == self.gn {
+                let before = g.pieces.len();
+                g.pieces.extend(self.out.drain(..).map(new_entry));
+                UNLIFTED.fetch_add(g.pieces.iter().skip(before).filter(|e| e.block && !e.hard_block).count() as u64, Ordering::Relaxed);
+                g.planned = g.planned.max(self.sub);
+                super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
+                true
+            } else {
+                self.out.clear();
+                false
+            }
+        };
+        if published {
+            FLUSHES.fetch_add(1, Ordering::Relaxed);
+            FLUSHED.fetch_add(n, Ordering::Relaxed);
+            wake_all(WK_CYCLE);
+        }
+    }
+
     /// The open piece ends at `to` (exclusive).
     fn close_open(&mut self, to: u64) {
         if let Some(o) = self.open.take() {
             if to > o.from {
                 let p = self.piece(o, to, PieceKind::Record, PieceEnd::None);
-                self.out.push(p);
+                self.push_out(p);
             }
         }
     }
@@ -2044,7 +2119,7 @@ impl Planner {
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
-        self.out.push(p);
+        self.push_out(p);
     }
 
     /// The committer runs the rest of the submission from `at`; nothing more is planned until it
@@ -2058,7 +2133,7 @@ impl Planner {
         ws.flip = None;
         let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()) };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
-        self.out.push(p);
+        self.push_out(p);
     }
 
     fn horizon(&mut self, pkt: &WalkPkt, w: &WalkState, why: &'static str) -> Step {

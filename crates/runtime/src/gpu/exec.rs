@@ -9499,8 +9499,32 @@ pub(super) fn hist_note_cpu(a: u64, n: u64) {
 
 /// Entries older than `floor` go (the oldest `s0` a recorder still holds, `planner::history_floor`).
 pub(super) fn hist_prune(floor: u64) {
-    super::flightrec::lock_c2(&CORE2_HIST).retain(|e| e.seq >= floor);
+    let len = {
+        let mut g = super::flightrec::lock_c2(&CORE2_HIST);
+        g.retain(|e| e.seq >= floor);
+        g.len() as u64
+    };
     HIST_MARK.fetch_max(floor, Ordering::AcqRel);
+    // (Counters: what the history holds after each prune, in entries and in sequence numbers.)
+    HIST_STAT[0].fetch_add(len, Ordering::Relaxed);
+    HIST_STAT[1].fetch_add(next_seq().saturating_sub(floor), Ordering::Relaxed);
+    HIST_STAT[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Entries kept, sequence span kept (`next_seq - floor`), both summed over the prunes, and the number of prunes.
+static HIST_STAT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// "write history: mean entries X.X, mean seq span X.X (per prune)" (`core2` line).
+pub(super) fn hist_stat_report() -> String {
+    let (a, b, n) = (HIST_STAT[0].load(Ordering::Relaxed), HIST_STAT[1].load(Ordering::Relaxed), HIST_STAT[2].load(Ordering::Relaxed));
+    let m = |x: u64| if n == 0 { 0.0 } else { x as f64 / n as f64 };
+    format!("write history: mean entries {:.1}, mean seq span {:.1} (per prune)", m(a), m(b))
+}
+
+pub(super) fn hist_stat_reset() {
+    for x in HIST_STAT.iter() {
+        x.store(0, Ordering::Relaxed);
+    }
 }
 
 /// The newest `floor` the history was pruned to (or emptied at): entries before it may be gone.

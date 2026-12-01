@@ -485,7 +485,7 @@ impl Exec {
             }
         };
         // (Its records' loads copied from the mirror before the batch's rendering instance.)
-        let mut copies = if super::trims_on() { std::mem::take(&mut self.draw_copies) } else { Vec::new() };
+        let mut copies = std::mem::take(&mut self.draw_copies);
         copies.clear();
         for (k, at) in [(0usize, at_v), (1, at_p)] {
             if k == 1 && ps_rec.is_none() {
@@ -531,7 +531,7 @@ impl Exec {
             self.cb_in(false)?;
             let mut colors = [None; 8];
             colors[..ncol].copy_from_slice(&t.colors[..ncol]);
-            let (copies0, guards0, draws0) = if super::trims_on() { self.batch_spare.pop().unwrap_or_default() } else { Default::default() };
+            let (copies0, guards0, draws0) = self.batch_spare.pop().unwrap_or_default();
             self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: copies0, guards: guards0, draws: draws0, writes: false, jok: true, rspan: None, wspan: None });
         }
         self.stats.ring_loads += copies.iter().map(|r| r.size / 4).sum::<u64>();
@@ -631,7 +631,7 @@ impl Exec {
             self.cbind = None;
         }
         // (Its vectors kept for the next batches, emptied.)
-        if super::trims_on() && self.batch_spare.len() < 4 {
+        if self.batch_spare.len() < 4 {
             let Batch { mut copies, mut guards, mut draws, .. } = b;
             copies.clear();
             guards.clear();

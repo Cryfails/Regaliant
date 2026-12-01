@@ -350,14 +350,6 @@ pub(crate) struct IItem {
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
-/// `DS_NATIVE_TRIMS=0`: the executor's per-op trims of 2026-12-01 off (records' loads and written
-/// ranges cloned for each op, a batch's vectors and a draw's copies made anew, SipHash for the
-/// pipeline keys), for comparing runs.
-pub fn trims_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_TRIMS").ok().as_deref() != Some("0"))
-}
-
 /// Switches an A/B test sets while the game runs (`native set <name> 0|1`): 0 off, 1 on, 2 not yet
 /// read from the environment.
 pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
@@ -483,14 +475,15 @@ enum Seg {
 
 /// Batches of draws recorded on a thread of their own (`Exec::end_pass`), each into a command buffer
 /// of its own submitted in order between the executor's: their Vulkan recording was ~16% of the
-/// executor's thread standing at Sec01's start (run -223424). Off by default
-/// (`DS_NATIVE_EXEC_REC_WORKER=1` or `native set recworker 1` on): +1.6% standing at Sec01's start
-/// (run -232018), but the picture after it was switched off missed geometry, not understood
-/// (NATIVE-TRIED.md).
+/// executor's thread standing at Sec01's start (run -223424). On by default since 2026-12-01 ~03:45
+/// (`DS_NATIVE_EXEC_REC_WORKER=0` or `native set recworker 0` off): with arming on, the executor
+/// -1.2 ms a flip standing at Sec01's start and +2.5% flips (run -023512). Its earlier missing
+/// geometry after it was switched off (run -232018) was not seen again once the takes put the CP's
+/// labels back (`pending_labels`).
 pub static AB_REC_WORKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn rec_worker_on() -> bool {
-    ab(&AB_REC_WORKER, || std::env::var("DS_NATIVE_EXEC_REC_WORKER").ok().as_deref() == Some("1"))
+    ab(&AB_REC_WORKER, || std::env::var("DS_NATIVE_EXEC_REC_WORKER").ok().as_deref() != Some("0"))
 }
 
 enum RecMsg {

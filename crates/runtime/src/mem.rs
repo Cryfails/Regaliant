@@ -2727,6 +2727,26 @@ struct UnmapNote {
 /// fault reports read it while the memory map's lock may be held).
 static UNMAPS: Mutex<std::collections::VecDeque<UnmapNote>> = Mutex::new(std::collections::VecDeque::new());
 const UNMAP_NOTES: usize = 8192;
+/// The notes' clock (`UnmapNote::ms` counts from it).
+static UNMAP_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Whether a noted unmap or protection removal touched guest [lo, hi) within the last `ms`
+/// milliseconds (true while the notes are being written): the native executor's imports wait
+/// beside fresh unmaps (`native_rt::imports`).
+pub fn unmapped_lately(lo: u64, hi: u64, ms: u64) -> bool {
+    let Some(t0) = UNMAP_T0.get() else { return false };
+    let now = t0.elapsed().as_millis() as u64;
+    let Some(g) = UNMAPS.try_lock() else { return true };
+    for n in g.iter().rev() {
+        if now.saturating_sub(n.ms) > ms {
+            break;
+        }
+        if n.start < hi && lo < n.end {
+            return true;
+        }
+    }
+    false
+}
 
 /// `DS_UNMAP_FRAMES=0` (boot): unmap notes without the unmapping thread's
 /// guest frames.
@@ -2739,9 +2759,8 @@ fn unmap_frames() -> bool {
 /// (`unmaps_covering`): the title's level changes free memory that jobs
 /// still read in a share of loads (FINDINGS.md 2026-10-19).
 fn note_unmap(st: &MemState, op: &'static str, start: u64, end: u64) {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = std::time::Instant::now();
-    let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let ms = UNMAP_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let n = UnmapNote {
         start,
         end,

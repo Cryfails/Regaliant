@@ -19,6 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// guest memory at the gate, much of it never used, and took ~1 GB more of the PC's free memory
 /// than the same run without imports: the memory guard stopped it, run -175843.)
 const WINDOW: u64 = 4 << 20;
+/// An import is not made within `SETTLE_MS` of a title's unmap just past either of its ends (within
+/// `SETTLE_PAD`): the device was lost three times by a GPU write into the last page of a 512 KiB
+/// import made ~10 ms after the title unmapped the memory just past it at a teleport, the write the
+/// first through the new import (runs -211308, -211559, -003339; NATIVE-FINDINGS.md). (Over the
+/// window too and for 2 s, ~166,000 imports were put off by the Doran arrival and the transitions
+/// were ~7-10% slower, run -004259.)
+const SETTLE_MS: u64 = 500;
+const SETTLE_PAD: u64 = 64 << 10;
+
 /// Live imports at most: the driver's memory allocations are ~4,096 in all on Windows, and the
 /// executor's images and buffers take their share.
 const MAX_LIVE: usize = 2500;
@@ -187,6 +196,8 @@ pub struct Imports {
     /// Windows whose imports failed, and how often (tried at most three times).
     failed: HashMap<u64, u32>,
     pub made: u64,
+    /// Imports put off beside a fresh unmap of the title's (`SETTLE_MS`).
+    pub settles: u64,
     pub made_bytes: u64,
     pub dropped: u64,
     pub fails: u64,
@@ -199,7 +210,7 @@ impl Imports {
     /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
     pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
         ON.store(true, Ordering::Relaxed);
-        Imports { base, span, table: table as *mut u64, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
+        Imports { base, span, table: table as *mut u64, settles: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
     }
 
     pub fn live(&self) -> usize {
@@ -371,6 +382,12 @@ impl Imports {
             for (g0, g1) in gaps {
                 let (g0, g1) = (g0.next_multiple_of(align), g1 & !(align - 1));
                 if g1 <= g0 {
+                    continue;
+                }
+                // (Not beside a fresh unmap of the title's: put off until it settles, its window asked
+                // for again by the gather's records meanwhile, `SETTLE_MS`.)
+                if crate::mem::unmapped_lately(g1, g1.saturating_add(SETTLE_PAD), SETTLE_MS) || crate::mem::unmapped_lately(g0.saturating_sub(SETTLE_PAD), g0, SETTLE_MS) {
+                    self.settles += 1;
                     continue;
                 }
                 // (No protection over pages the driver pins: as main's imports.)

@@ -30061,6 +30061,16 @@ impl Exec {
             let phases = if profiling() { format!(" (prepare {} ms, pipeline {} ms, bindings {} ms)", t_prep.as_millis(), (t_pipe - t_prep).as_millis(), (t_bind - t_pipe).as_millis()) } else { String::new() };
             crate::info!("gpu[{}]: dispatch of cs {:#x} took {} ms{phases}", self.name, p.addr, total.as_millis());
         }
+        // cplan: the differ source (S3b-4, draft 1k): a compute queue's direct dispatch that `core2::cplan`
+        // cplan: made a version of is evaluated here with this executor's own busy rule and compared
+        // cplan: with the version (agree, differ, none made by the executor). It adds no entry.
+        if indirect.is_none() && super::core2::cplan::here() { // cplan:
+            if let Some((v, qc)) = super::core2::cplan::version_here() { // cplan:
+                let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some(); // cplan:
+                let got = super::forward::compute_ov(&p, groups, local, busy, false, None).ok().map(|(b, w, _)| (b, w)); // cplan:
+                super::core2::cplan::note_exec(&v, &qc, got); // cplan:
+            } // cplan:
+        } // cplan:
         // The write lists go back for the next binding (their capacity).
         bound.writes = writes_here;
         bound.sized_writes = sized_here;

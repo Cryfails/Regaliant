@@ -186,6 +186,16 @@ fn copies_over(a: u64, n: u64) -> String {
     if v.is_empty() { "none in the ring".into() } else { v.join("; ") }
 }
 
+/// Whether a copy kernel dispatch of a queue other than the graphics queue's wrote into [a, a+n)
+/// within the last `flips` flips (`RECENT_COPIES`, every queue, 512 entries): a read of such words
+/// waits for a compute queue's copy, which only the graphics CP's own copies are forwarded over
+/// (`tune title_waits` census).
+pub fn recent_copy_over(a: u64, n: u64, flips: u64) -> bool {
+    let now = super::FRAMES.load(Ordering::Relaxed);
+    let g = RECENT_COPIES.lock();
+    g.iter().rev().take_while(|c| now.saturating_sub(c.3) <= flips).any(|c| !c.0.starts_with("gpu-gfx") && c.1 < a + n && a < c.1 + c.2)
+}
+
 /// Recognition per program code hash (Some: the copy kernel).
 static PROGRAMS: Mutex<Option<HashMap<u64, Option<Roles>>>> = Mutex::new(None);
 /// (program hash, destination) pairs whose forwarded words once differed
@@ -214,7 +224,7 @@ thread_local! {
 pub fn describe(a: u64, n: u64) -> String {
     let here = match HERE.with(|h| h.get()) {
         1 => "true",
-        2 if !super::tune::forward_compute_on() => "compute off",
+        2 if !(super::tune::forward_compute_on() || super::tune::title_waits() >= 2) => "compute off",
         2 if SUSPEND.with(|s| s.get()) => "compute suspended",
         2 => "compute on",
         _ => "false",
@@ -333,7 +343,8 @@ pub fn foreign_here() -> bool {
 /// A compute thread's stage begins: the switch is read once for it.
 pub fn stage_begin() {
     if foreign_here() {
-        LATCH.with(|l| l.set(super::tune::forward_compute_on()));
+        // (`tune title_waits` 2 and 3: the class is taken whatever `forward_compute` says.)
+        LATCH.with(|l| l.set(super::tune::forward_compute_on() || super::tune::title_waits() >= 2));
         SUSPEND.with(|s| s.set(false));
         COVER.with(|c| c.set(false));
     }

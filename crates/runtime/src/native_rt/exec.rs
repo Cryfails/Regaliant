@@ -2171,11 +2171,12 @@ const LANDED_SHIFT: u64 = 4;
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
-/// `DS_NATIVE_TSHARP_SKIP=1`: a T# whose pages no take copied after its submission's hand-over is
-/// not read again at its command (`Run::redo_tsharps`). Off until measured in the game.
+/// A T# whose pages no take copied after its submission's hand-over is not read again at its
+/// command (`Run::redo_tsharps`; 81% of them in a short test, run -082130, the shots right).
+/// `DS_NATIVE_TSHARP_SKIP=0`: every one read again, as before 2026-12-01.
 fn tsharp_skip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_SKIP").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_SKIP").ok().as_deref() != Some("0"))
 }
 
 fn load_filter() -> bool {

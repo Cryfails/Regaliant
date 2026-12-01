@@ -2081,6 +2081,13 @@ fn take_check() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// `DS_NATIVE_ALONE_TAKE_CHECK_FROM=<flip>`: the take checks begin at that executor flip (their
+/// detailed lines are 80 at most: the boot's would use them up).
+fn take_check_from() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// Whether [base, base + size) lies in the map window (where pages are marked and imported).
 fn in_window(base: u64, size: u64) -> bool {
     base >= MARKS_BASE && base.saturating_add(size) <= MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES
@@ -8743,7 +8750,7 @@ impl Run {
         // (`DS_NATIVE_ALONE_TAKE_CHECK`: the pages to compare after the copies, each with whether it
         // had been copied before, the look marked it, and the write watch marks it now.)
         let mut check: Vec<(u64, bool, bool, bool)> = Vec::new();
-        if take_check() > 0 && self.stats.takes % take_check() == 0 && self.stats.take_checks < 4000 {
+        if take_check() > 0 && self.flips >= take_check_from() && self.stats.takes % take_check() == 0 && self.stats.take_checks < 4000 {
             'c: for &(p0, p1) in &ranges {
                 if p0 < base || p1 > base + 64 * words as u64 || p1 <= p0 {
                     continue;
@@ -9321,7 +9328,7 @@ impl Run {
                 if self.stats.check_differ <= 80 {
                     let first = m.iter().zip(&guest).position(|(x, y)| x != y).unwrap_or(0);
                     let imported = self.imports.as_ref().is_some_and(|im| im.covering(a, PAGE).is_some());
-                    crate::info!("native exec: take check: page {a:#x} differs in {differ} bytes (first at +{first:#x}: mirror {:02x?}, guest {:02x?}); copied before {known}, marked by the look {looked}, marked at the take {at_take}, marked now {now}, imported {imported}; take {}, executor flip {}", &m[first..(first + 8).min(PAGE as usize)], &guest[first..(first + 8).min(PAGE as usize)], self.stats.takes, self.flips);
+                    crate::info!("native exec: take check: page {a:#x} differs in {differ} bytes (first at +{first:#x}: mirror {:02x?}, guest {:02x?}); copied before {known}, marked by the look {looked}, marked at the take {at_take}, marked now {now}, imported {imported}, owner {} (window armed by us {}); take {}, executor flip {}", &m[first..(first + 8).min(PAGE as usize)], &guest[first..(first + 8).min(PAGE as usize)], crate::engine::names().get(&crate::engine::owner(a)).cloned().unwrap_or_else(|| format!("{}", crate::engine::owner(a))), self.win_is_armed(a >> 12 >> look_shift()), self.stats.takes, self.flips);
                 }
             }
             i = j;

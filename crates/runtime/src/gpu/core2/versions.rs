@@ -457,6 +457,10 @@ impl VersionTable {
         let count = super::oth::on();
         let tp = if count { super::tsc() } else { 0 };
         let (mut add_cyc, mut published) = (0u64, 0u64);
+        // (Lane OTH, `tune core2_oth` 3, read once for the call: the versions are collected and entered in one
+        // lock of the table, in the same order.)
+        let batch = super::oth::level() >= 3;
+        let mut list: Vec<(&Version, u64)> = Vec::new();
         for v in p.versions.list.iter().filter(|v| v.pos < upto) {
             let Some(VState::Conf { seq, .. }) = self.map.get(&v.id) else { continue };
             let seq = *seq;
@@ -464,7 +468,10 @@ impl VersionTable {
             if wlog.iter().any(|&(pos, a, n)| pos > v.pos && dst.overlaps(a, n)) {
                 continue;
             }
-            if count {
+            if batch {
+                list.push((&**v, seq));
+                published += 1;
+            } else if count {
                 let ta = super::tsc();
                 forward::add_version(v, seq);
                 add_cyc += super::tsc().wrapping_sub(ta);
@@ -473,6 +480,11 @@ impl VersionTable {
                 forward::add_version(v, seq);
             }
             copy::count(K_PUBLISHED);
+        }
+        if !list.is_empty() {
+            let ta = super::tsc();
+            forward::add_versions(&list);
+            add_cyc += super::tsc().wrapping_sub(ta);
         }
         if count {
             super::oth::note_publish(published, super::tsc().wrapping_sub(tp), add_cyc);

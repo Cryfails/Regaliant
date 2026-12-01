@@ -243,7 +243,10 @@ impl VersionTable {
             self.pending.retain(|v| matches!(map.get(v), Some(VState::Pending { .. })));
             self.gone = 0;
         }
-        if self.pending.len() > 4096 {
+        // (Bit 8: only live ids count, so matched ids left in the list never push a Pending
+        // version into the trim.)
+        let left = if idx { self.gone.min(self.pending.len()) } else { 0 };
+        if self.pending.len() - left > 4096 {
             // (Never dated: their batches were not found.)
             let n = self.pending.len() - 2048;
             let old: Vec<u64> = self.pending.drain(..n).collect();

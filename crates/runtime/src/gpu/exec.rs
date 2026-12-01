@@ -8849,6 +8849,22 @@ fn ops_line(ops: &[u64; OPS]) -> String {
     }
 }
 
+static VKSUBMIT_PREV: Mutex<([u64; 3], u64)> = Mutex::new(([0; 3], 0));
+
+/// The `vksubmit` status line, per flip since the last status; always printed: vkQueueSubmit2 calls on the
+/// main and compute queues (`vk::VK_SUBMITS`), and the batches pushed (`NEXT_SEQ`'s steps).
+fn vksubmit_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = VKSUBMIT_PREV.lock();
+    let now = [super::vk::VK_SUBMITS[0].load(Ordering::Relaxed), super::vk::VK_SUBMITS[1].load(Ordering::Relaxed), NEXT_SEQ.load(Ordering::Relaxed)];
+    let d: [u64; 3] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    format!("    vksubmit flips {flips} | main {:.1} | compute {:.1} | batches {:.1}
+", d[0] as f64 / f, d[1] as f64 / f, d[2] as f64 / f)
+}
+
 /// Batches in submission order (sequence numbers increase).
 static BATCHES: Mutex<std::collections::VecDeque<Batch>> = Mutex::new(std::collections::VecDeque::new());
 static BATCHES_CV: parking_lot::Condvar = parking_lot::Condvar::new();
@@ -28792,6 +28808,7 @@ pub fn status() -> String {
         + &async_line()
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
+        + &vksubmit_line()
         + &xq_line()
         + &foreign_gpu_line()
         + &gpu_words_line()

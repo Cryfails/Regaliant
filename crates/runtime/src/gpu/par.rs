@@ -187,6 +187,9 @@ pub struct Run {
     /// The CP writes the run holds (`Cp::compute_pass`): packet address,
     /// guest address, bytes.
     pub cp_writes: std::sync::Arc<[(u64, u64, u64)]>,
+    /// `tune run_cross` 3: the graphics run holds CP writes, release labels and label waits met
+    /// by a write earlier in it (`Cp::gfx_pass`); the waits' packets, ascending. None: it holds none.
+    pub x3_own: Option<std::sync::Arc<[u64]>>,
     /// The graphics queue's handshake census: the run's segment
     /// (`gpu::hscensus`; 0: not counted).
     pub hs_seg: u64,
@@ -545,6 +548,7 @@ impl Run {
             id: RUN_IDS.fetch_add(1, Ordering::Relaxed),
             passed_waits: std::sync::Arc::from(Vec::new()),
             cp_writes: std::sync::Arc::from(Vec::new()),
+            x3_own: None,
             hs_seg: 0,
             held: false,
             part_base: 0,
@@ -1027,6 +1031,10 @@ impl Run {
                         continue;
                     }
                     logged = true;
+                    // (`tune run_cross` 3: a run across level 3's markers that hangs turns it off.)
+                    if self.x3_own.is_some() {
+                        super::cp::x3_trip();
+                    }
                     crate::warn!(
                         "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}{}",
                         self.chunks.len(),
@@ -1531,6 +1539,7 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         cp.set_chunk_state(&state);
         cp.set_hs_seg(run.hs_seg);
         cp.chunk_waits = run.passed_waits.clone();
+        cp.x3_own = run.x3_own.clone();
         cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { part_of(run, i, 0) });
@@ -1954,6 +1963,8 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     cp.set_chunk_state(&state);
     cp.set_hs_seg(run.hs_seg);
     cp.chunk_waits = run.passed_waits.clone();
+    // (A run across level 3's markers is not split into shares: `Cp::par_plan`.)
+    cp.x3_own = None;
     cp.set_run_writes(run.cp_writes.iter().filter(|x| x.0 < from).map(|x| (x.1, x.2)).collect());
     cp.fe2_set_view(run.fe2_view);
     cp.fe2_set_run(run.id, part_of(run, i, b));

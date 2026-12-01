@@ -391,6 +391,13 @@ pub struct Cp {
     /// A parallel worker: the label waits its run holds (`par::Run::
     /// passed_waits`).
     pub chunk_waits: std::sync::Arc<[u64]>,
+    /// A parallel worker (`tune run_cross` 3): the run holds graphics CP writes, release labels
+    /// and label waits met by a write earlier in the run; the waits' packets (ascending, the
+    /// `own_waits`). None: an ordinary run (`par::Run::x3_own`).
+    pub x3_own: Option<std::sync::Arc<[u64]>>,
+    /// The main graphics CP (`tune run_cross`, counters only): the label it wrote last by
+    /// WRITE_DATA or RELEASE_MEM (address, `last_seq_now` after it) until its wait or another label.
+    self_lbl: Option<(u64, u64)>,
     /// The stretch `handshake_census` scanned last: its buffer's end and
     /// its end.
     hs_until: (u64, u64),
@@ -850,6 +857,10 @@ struct PlanScan {
     /// What `tune run_cross` let it cross: [ACQUIRE_MEM, PS partial flush, VS partial flush,
     /// context push or pop, DISPATCH_INDIRECT after a crossed event] (counted once it is split).
     xc: [u32; 5],
+    /// What `tune run_cross` 3 let it cross: [WRITE_DATA to memory, RELEASE_MEM label write,
+    /// RELEASE_MEM without a write, label waits met by a write earlier in the run] (counted once
+    /// it is split).
+    x3: [u32; 4],
     /// `dumpflip`/cutback: the `why` that ended the scan when the run was cut back to a pended event (0: not).
     cut: usize,
 }
@@ -1397,6 +1408,11 @@ const RUN_PASS_TS: u8 = 1;
 const RUN_PASS_WAIT: u8 = 2;
 const COMPUTE_PASS_WRITE: u8 = 3;
 const RUN_PASS_WAIT_OWN: u8 = 4;
+/// `Cp::gfx_pass` (`tune run_cross` 3): a RELEASE_MEM label write, a RELEASE_MEM without data or
+/// interrupt, a label wait a write earlier in the run does not meet (it ends the run).
+const GFX_PASS_LABEL: u8 = 5;
+const GFX_PASS_NONE: u8 = 6;
+const GFX_PASS_END: u8 = 7;
 /// Runs' held packets (`Cp::run_pass`, `Cp::compute_pass`): CP writes
 /// workers performed, label waits passed by split runs (their effect
 /// applied when planned), timestamps and label waits workers recorded in
@@ -1478,8 +1494,30 @@ fn cross_level() -> u64 {
 /// before].
 static RC_CROSSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static RC_DROPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `tune run_cross` 3's counters: [label waits passed by order on the serial path, label waits met by
+/// a write earlier in a split run, serial self-waits with a batch closed since the write, submits
+/// at a self-wait or between the write and its wait, WRITE_DATA crossed, RELEASE_MEM crossed,
+/// hang watchdog trips].
+static RC_X3: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The hang watchdog tripped (`x3_trip`): level 3's crossing is off for the rest of the session.
+static X3_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A parallel run across level 3's markers waited more than 3 s for a chunk (`par::Run::collect`):
+/// planning takes level 2's path from now on.
+pub fn x3_trip() {
+    if !X3_TRIPPED.swap(true, Ordering::Relaxed) {
+        RC_X3[6].fetch_add(1, Ordering::Relaxed);
+        crate::warn!("gpu: `tune run_cross` 3: a run across CP writes, release labels and own label waits waited > 3 s for a chunk; its crossing is off for this session");
+    }
+}
+
+#[inline]
+fn x3_tripped() -> bool {
+    X3_TRIPPED.load(Ordering::Relaxed)
+}
+
 /// The totals at the last status line, and the frame count then.
-static RC_SNAP: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static RC_SNAP: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 /// Counts a chunk dropped at its turn by its reason.
 fn rc_drop(why: &str) {
@@ -1507,6 +1545,7 @@ pub fn runcross_line() -> String {
         .chain(RC_DROPS.iter())
         .map(ld)
         .chain([ld(&super::par::CANCELLED), ld(&PLAN_CHECK[1]), super::FRAMES.load(Ordering::Relaxed)])
+        .chain(RC_X3[..6].iter().map(ld))
         .collect();
     let d: Vec<u64> = now.iter().zip(RC_SNAP.iter()).map(|(&n, s)| n.saturating_sub(s.swap(n, Ordering::Relaxed))).collect();
     let flips = d[10];
@@ -1524,7 +1563,7 @@ pub fn runcross_line() -> String {
     let cut_top: Vec<String> = cut.iter().take(4).map(|&(w, c)| format!("{w:#x} {:.2}", c as f64 / f)).collect();
     let check = if super::tune::plan_check() { format!(" | plancheck mismatches {:.2}", r(9)) } else { String::new() };
     format!(
-        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({})
+        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({}) | selfwait folded {:.2} | closed at selfwait {:.2} | submits at selfwait {:.2} | cpw crossed {:.2} | release crossed {:.2} | watchdog {}
 ",
         r(0),
         r(1),
@@ -1535,7 +1574,13 @@ pub fn runcross_line() -> String {
         drops.join("; "),
         r(8),
         cut_n as f64 / f,
-        cut_top.join("; ")
+        cut_top.join("; "),
+        r(11) + r(12),
+        r(13),
+        r(14),
+        r(15),
+        r(16),
+        ld(&RC_X3[6])
     )
 }
 
@@ -3325,6 +3370,8 @@ impl Cp {
             chunk_slow: (0, 0, 0),
             chunk_cmds: 0,
             chunk_waits: std::sync::Arc::from(Vec::new()),
+            x3_own: None,
+            self_lbl: None,
             hs_until: (0, 0),
             run_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
@@ -3621,6 +3668,8 @@ impl Cp {
         let mut cur = from;
         let mut commands = 0u64;
         let mut last = unsafe { core::arch::x86_64::_rdtsc() };
+        // (`tune run_cross` 3: a run holding CP writes, release labels and own label waits.)
+        let x3 = self.x3_own.is_some() && !self.compute;
         loop {
             if cur >= to {
                 // (`tune chunk_steal`: the next share of its split when no idle recorder took it.)
@@ -3649,7 +3698,7 @@ impl Cp {
             }
             let n = count as u64 + 1;
             let next = cur + 4 * (n + 1);
-            let kept = if self.compute { matches!(opcode, op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) } else { matches!(opcode, op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) };
+            let kept = if self.compute { matches!(opcode, op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) } else { matches!(opcode, op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) || (x3 && opcode == op::WRITE_DATA) };
             // (Multi-draws: in a run only where it holds them, `run_multi`.)
             let multi = matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && !self.compute;
             // (A graphics run's events it goes across, `tune run_events`: `packet` asks for
@@ -3675,6 +3724,12 @@ impl Cp {
                     super::par::COMMANDS.fetch_add(commands, Ordering::Relaxed);
                     self.drop_ahead();
                     return Some(cur);
+                }
+                // (Its CPU reads from here on are checked against the run's earlier parts' writes.)
+                if x3 {
+                    if let Some(e) = self.exec.as_mut() {
+                        e.ev_crossed();
+                    }
                 }
                 cur = next;
                 continue;
@@ -3845,6 +3900,11 @@ impl Cp {
     fn chunk_pass(&mut self, opcode: u32, at: u64, p: &dyn Fn(u64) -> u32) -> bool {
         if opcode == op::RELEASE_MEM {
             let c = p(1);
+            if self.x3_own.is_some() {
+                if let Some(ok) = self.chunk_release(c, p) {
+                    return ok;
+                }
+            }
             if (c >> 29) & 7 != 3 || !matches!((c >> 24) & 7, 0 | 3) {
                 return false;
             }
@@ -3859,12 +3919,62 @@ impl Cp {
             return false;
         }
         let (a, wide) = (addr64(p(1), p(2)), opcode == op::WAIT_REG_MEM64);
+        // (`tune run_cross` 3: a wait a write earlier in the run meets passes by order: later work
+        // follows the write, in this batch (`order_after_open_writes`) or after the batches before
+        // it on the queue (a barrier at the next command). Memory is not read: the write may
+        // be unsubmitted.)
+        if self.x3_own.as_deref().is_some_and(|o| o.binary_search(&at).is_ok()) {
+            if let Some(e) = self.exec.as_mut() {
+                if e.open_promise(a).is_some() {
+                    e.order_after_open_writes();
+                } else {
+                    e.note_sync();
+                }
+            }
+            RUN_PASSED[3].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
         if let Some(e) = self.exec.as_mut() {
             e.xq_label(a, wide, v);
         }
         RUN_PASSED[3].fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// `tune run_cross` 3: a worker performs the RELEASE_MEM its run holds (`gfx_pass`): a label
+    /// write by the GPU in its batch as `release_mem` does it, or nothing (no data, no
+    /// interrupt). None: not one of these (a timestamp: `chunk_pass`'s own); Some(false): the
+    /// chunk stops there.
+    fn chunk_release(&mut self, c: u32, p: &dyn Fn(u64) -> u32) -> Option<bool> {
+        let (data_sel, int_sel) = ((c >> 29) & 7, (c >> 24) & 7);
+        if !matches!(int_sel, 0 | 3) || !matches!(data_sel, 0..=2) {
+            return None;
+        }
+        let Some(e) = self.exec.as_mut() else { return Some(false) };
+        e.note_sync();
+        if data_sel != 0 {
+            let a = addr64(p(2) & !3, p(3));
+            if !valid(a, 8) {
+                return Some(false);
+            }
+            let data = addr64(p(4), p(5));
+            let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
+            if !e.gpu_cp_write(a, &vals, Some(label), true) {
+                return Some(false);
+            }
+            super::replay::note_cp_write(a, 4 * vals.len() as u64);
+            let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
+            let mut g = LAST_WRITE.lock();
+            let m = g.get_or_insert_with(Default::default);
+            if m.len() > 1 << 16 {
+                m.clear();
+            }
+            m.insert(a & !7, (queue, label.0, self.cur_packet, a));
+            RUN_PASSED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        self.fence_pending = false;
+        Some(true)
     }
 
     /// A worker's chunk: its run's segment in the graphics queue's
@@ -3954,6 +4064,62 @@ impl Cp {
                 self.before_fetch(a, 8);
                 let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
                 compare(func, v & mask, reference & mask).then_some(RUN_PASS_WAIT)
+            }
+            _ => None,
+        }
+    }
+
+    /// The graphics queue's packets a run holds at `tune run_cross` 3 (planning; the main CP's
+    /// `plan_scan`, after the events and before `run_pass`): `COMPUTE_PASS_WRITE` a WRITE_DATA to
+    /// memory of 1-16 dwords, `GFX_PASS_LABEL` a RELEASE_MEM that writes a label (data 1 or 2)
+    /// without an interrupt, `GFX_PASS_NONE` one that writes nothing (data 0, no interrupt) (a
+    /// worker performs them on the GPU in its batch, `chunk_write_data`, `chunk_release`),
+    /// `RUN_PASS_WAIT_OWN` a label wait the last CP write earlier in the run to its address meets
+    /// (`writes`: label, value, bytes, an unknown value as 0 bytes; `cpw`: the run's CP writes),
+    /// `GFX_PASS_END` a label wait that write does not meet (or a write overlaps in part: the run
+    /// ends there, the CP waits as before). None: not for this arm (the timestamps and the waits no
+    /// earlier write of the run touches: `run_pass`).
+    fn gfx_pass(&self, opc: u32, n: u64, p: &dyn Fn(u64) -> u32, writes: &[(u64, u64, u8)], cpw: &[(u64, u64, u64)]) -> Option<u8> {
+        if self.compute || !self.main_gfx {
+            return None;
+        }
+        match opc {
+            op::WRITE_DATA => {
+                let c = p(0);
+                let (dst, count) = ((c >> 8) & 0xF, n.saturating_sub(3));
+                let a = addr64(p(1), p(2));
+                (matches!(dst, 1 | 2 | 5) && (1..=16).contains(&count) && a % 4 == 0 && valid(a, 4 * count)).then_some(COMPUTE_PASS_WRITE)
+            }
+            op::RELEASE_MEM => {
+                let c = p(1);
+                let (data_sel, int_sel) = ((c >> 29) & 7, (c >> 24) & 7);
+                if !matches!(int_sel, 0 | 3) {
+                    return None;
+                }
+                match data_sel {
+                    0 => Some(GFX_PASS_NONE),
+                    1 | 2 => valid(addr64(p(2) & !3, p(3)), 8).then_some(GFX_PASS_LABEL),
+                    _ => None,
+                }
+            }
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
+                let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
+                if (c >> 4) & 3 != 1 || !valid(a, 8) {
+                    return None;
+                }
+                let len = if wide { 8 } else { 4 };
+                // The last CP write of the run that touches the label decides.
+                let Some(&(_, wa, _)) = cpw.iter().rev().find(|w| a < w.1 + w.2 && w.1 < a + len) else { return None };
+                if wa != a {
+                    return Some(GFX_PASS_END);
+                }
+                let Some(&(_, v, bytes)) = writes.iter().rev().find(|w| w.0 == a) else { return Some(GFX_PASS_END) };
+                if bytes == 0 || (wide && bytes < 8) {
+                    return Some(GFX_PASS_END);
+                }
+                let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+                let v = if wide { v } else { v & 0xFFFF_FFFF };
+                Some(if compare(c & 7, v & mask, reference & mask) { RUN_PASS_WAIT_OWN } else { GFX_PASS_END })
             }
             _ => None,
         }
@@ -4217,6 +4383,24 @@ impl Cp {
     /// order check).
     pub fn last_seq_now(&self) -> u64 {
         self.exec.as_ref().map_or(0, |e| e.last_seq_now())
+    }
+
+    /// `tune run_cross` counters on (the main graphics CP, not in a held stretch): its label
+    /// writes and their waits are followed (`self_lbl`).
+    #[inline]
+    fn self_lbl_on(&self) -> bool {
+        self.main_gfx && !self.compute && self.held.is_none() && super::tune::run_cross() != 0
+    }
+
+    /// This command processor wrote label `a` (WRITE_DATA, RELEASE_MEM); `s0`: `last_seq_now`
+    /// before the write. A batch closed or submitted by the write itself counts as a submit at
+    /// a self-wait.
+    fn self_lbl_note(&mut self, a: u64, s0: u64) {
+        let now = self.last_seq_now();
+        if now != s0 {
+            RC_X3[3].fetch_add(1, Ordering::Relaxed);
+        }
+        self.self_lbl = Some((a, now));
     }
 
     /// A chunk `part` (chunk index + 1) of a run begins on this worker from `from`: with `reg`, the
@@ -4510,6 +4694,12 @@ impl Cp {
         // context pushes and pops (2; `depth`: the stack's, so a pop of none ends the run).)
         let xl = if cross { super::tune::run_cross() } else { 0 };
         let xctx = xl >= 2 && super::tune::ingest_scout() == 0;
+        // (`tune run_cross` 3: WRITE_DATA to memory after a pended marker, RELEASE_MEM label writes
+        // and label waits met by a write earlier in the run cross too, as pended markers: the run
+        // goes across them when a command follows. `pend_x3`, `x3c`: what they were, by kind.)
+        let x3 = xl >= 3 && super::fe2::on() && super::tune::ingest_scout() == 0 && self.held.is_none() && !x3_tripped();
+        let mut pend_x3 = [0u32; 3];
+        let mut x3c = [0u32; 4];
         let mut xc = [0u32; 5];
         let mut depth = self.ctx_stack.len() as i64;
         let mut ev = [0u32; RUN_EVENT_KINDS];
@@ -4573,6 +4763,9 @@ impl Cp {
                             xc[1] += k[2];
                             xc[2] += k[1];
                         }
+                    }
+                    for (a, b) in x3c.iter_mut().zip(std::mem::take(&mut pend_x3)) {
+                        *a += b;
                     }
                     first_ev = first_ev.min(e_at);
                     crossed = true;
@@ -4648,6 +4841,43 @@ impl Cp {
                 pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[k] += 1;
             } else if xl >= 1 && opc == op::ACQUIRE_MEM && super::fe2::on() {
                 pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[RUN_KIND_ACQ] += 1;
+            } else if let Some(k) = if x3 { self.gfx_pass(opc, n, &p, &cwrites, &cp_writes) } else { None } {
+                match k {
+                    // (A write that follows no pended marker, a wait the run's write does not meet: today's end.)
+                    GFX_PASS_END => {
+                        why = opc as usize;
+                        break c;
+                    }
+                    COMPUTE_PASS_WRITE if pend.is_none() => {
+                        why = opc as usize;
+                        break c;
+                    }
+                    COMPUTE_PASS_WRITE => {
+                        let (c0, a) = (p(0), addr64(p(1), p(2)));
+                        let (no_incr, count) = ((c0 >> 16) & 1 != 0, n - 3);
+                        match (count, no_incr) {
+                            (1, _) => cwrites.push((a, p(3) as u64, 4)),
+                            (2, false) => cwrites.push((a, p(3) as u64 | (p(4) as u64) << 32, 8)),
+                            _ => cwrites.push((a, 0, 0)),
+                        }
+                        cp_writes.push((at, a, if no_incr { 4 } else { 4 * count }));
+                        pend_x3[0] += 1;
+                    }
+                    GFX_PASS_LABEL => {
+                        let (a, data) = (addr64(p(2) & !3, p(3)), addr64(p(4), p(5)));
+                        if (p(1) >> 29) & 7 == 1 {
+                            cwrites.push((a, data & 0xFFFF_FFFF, 4));
+                            cp_writes.push((at, a, 4));
+                        } else {
+                            cwrites.push((a, data, 8));
+                            cp_writes.push((at, a, 8));
+                        }
+                        pend_x3[1] += 1;
+                    }
+                    GFX_PASS_NONE => pend_x3[2] += 1,
+                    _ => own_waits.push(at),
+                }
+                pend.get_or_insert((at, [0; RUN_EVENT_KINDS]));
             } else if let Some(k) = self.scan_pass(opc, &p) {
                 if k == RUN_PASS_WAIT {
                     passed.push((at, addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64));
@@ -4689,17 +4919,20 @@ impl Cp {
                     self.scout_trim.extend(passed.iter().filter(|w| w.0 >= at));
                 }
                 passed.retain(|w| w.0 < at);
+                own_waits.retain(|&w| w < at);
+                cp_writes.retain(|w| w.0 < at);
                 at
             }
             None => run_end,
         };
+        x3c[3] = own_waits.len() as u32;
         if crossed && seg < seg_min {
             serial += seg;
         }
         if ends.len() >= 64 {
             SCAN_HINT.with(|h| h.set((ends.len().min(4096), args.len().min(4096))));
         }
-        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc, cut }
+        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc, x3: x3c, cut }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
@@ -5078,6 +5311,9 @@ impl Cp {
             "label waits held"
         } else if !p.scan.own_waits.is_empty() || !p.scan.cp_writes.is_empty() {
             "CP writes or own waits"
+        } else if p.scan.x3.iter().any(|&k| k > 0) {
+            // (`tune run_cross` 3: release labels and writes held in its chunks.)
+            "level 3 markers"
         } else if p.scan.ev.iter().any(|&k| k > 0) {
             // (`tune run_events`: a gated run's chunks are not checked against its earlier parts'
             // GPU writes, `par::RunWrites`; it is planned after the settle, across them, instead.)
@@ -5143,7 +5379,8 @@ impl Cp {
             None if super::tune::ingest_scout() != 0 && self.main_gfx && !self.compute => self.scout_scan(f, from, end, held_run, &mut cen),
             None => (self.plan_scan(f, from, end), None),
         };
-        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc, cut } = scan;
+        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc, x3, cut } = scan;
+        let x3_any = x3.iter().any(|&k| k > 0);
         let n = ends.len();
         let dumping = self.main_gfx && !self.compute && DUMP_STATE.load(Ordering::Relaxed) == 2;
         if cut != 0 && self.main_gfx && !self.compute && !self.scout {
@@ -5344,7 +5581,7 @@ impl Cp {
         lap.mark(4);
         // (`tune chunk_steal`: the graphics queue's runs, not held, gated or across events, go to
         // every worker: those without a chunk wait in the run as idle recorders, `par::Splitter`.)
-        let steal = if self.main_gfx && !self.compute && !held_run && gating == 0 && ev_n == 0 { super::tune::chunk_steal() } else { 0 };
+        let steal = if self.main_gfx && !self.compute && !held_run && gating == 0 && ev_n == 0 && !x3_any { super::tune::chunk_steal() } else { 0 };
         let give = if steal != 0 { k } else { k.min(starts.len()) };
         let mut workers = Vec::new();
         for i in 0..give {
@@ -5394,6 +5631,13 @@ impl Cp {
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
         run.passed_waits = std::sync::Arc::from(approved);
+        // (`tune run_cross` 3: its workers perform the run's CP writes and release labels, and pass
+        // the waits the run's writes meet by order.)
+        if x3_any {
+            let mut own = own_waits;
+            own.sort_unstable();
+            run.x3_own = Some(std::sync::Arc::from(own));
+        }
         run.cp_writes = std::sync::Arc::from(cp_writes);
         if held_run {
             if let (Some(e), Some(w)) = (self.exec.as_ref(), self.past_wait.as_deref_mut()) {
@@ -5450,7 +5694,7 @@ impl Cp {
         run.fe2_view = self.fe2_view.as_ref().map_or(super::fe2::NO_VIEW, |c| c.load(Ordering::Acquire));
         // (`tune run_events`: across events its parts' GPU writes are noted for the later chunks'
         // CPU reads, `par::RunWrites`; this command processor's from its own part on.)
-        if ev_n > 0 && !held_run {
+        if (ev_n > 0 || x3_any) && !held_run {
             run.ev = Some(Arc::new(super::par::RunWrites::new(starts.len() + 1, first_ev)));
         }
         if let Some(e) = self.exec.as_mut() {
@@ -5487,6 +5731,11 @@ impl Cp {
             if k > 0 {
                 c.fetch_add(k as u64, Ordering::Relaxed);
             }
+        }
+        if x3_any {
+            RC_X3[1].fetch_add(x3[3] as u64, Ordering::Relaxed);
+            RC_X3[4].fetch_add(x3[0] as u64, Ordering::Relaxed);
+            RC_X3[5].fetch_add((x3[1] + x3[2]) as u64, Ordering::Relaxed);
         }
         let buf = self.cur_buf;
         if dumping {
@@ -8369,6 +8618,9 @@ impl Cp {
                 if ph != 0 {
                     super::flightrec::phase(super::flightrec::PH_SUBMIT);
                 }
+                if self.self_lbl.is_some() {
+                    RC_X3[3].fetch_add(1, Ordering::Relaxed);
+                }
                 self.submit_gpu("label");
                 acb_op_end(1, ta);
             }
@@ -8912,7 +9164,12 @@ impl Cp {
                 };
                 // Without address increment only the last value stays.
                 let gpu_vals = if no_incr { vec![*vals.last().unwrap()] } else { vals.clone() };
+                let track = label.is_some() && self.self_lbl_on();
+                let s0 = if track { self.last_seq_now() } else { 0 };
                 if self.gpu_cp_write(a, &gpu_vals, label, false) {
+                    if track {
+                        self.self_lbl_note(a, s0);
+                    }
                     return;
                 }
                 let seq = self.effect(
@@ -8930,6 +9187,9 @@ impl Cp {
                 );
                 if let (Some(s), Some((v, bytes))) = (seq, label) {
                     promise(s, a, v, bytes, true, self.fe2_promise_view());
+                }
+                if track {
+                    self.self_lbl_note(a, s0);
                 }
             }
             0 => {
@@ -9154,9 +9414,14 @@ impl Cp {
             return;
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
+        let track = matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) && self.self_lbl_on();
+        let s0 = if track { self.last_seq_now() } else { 0 };
         if matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) {
             let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
             if self.gpu_cp_write(a, &vals, Some(label), true) {
+                if track {
+                    self.self_lbl_note(a, s0);
+                }
                 return;
             }
         }
@@ -9201,6 +9466,9 @@ impl Cp {
                 _ => {}
             }
         }
+        if track {
+            self.self_lbl_note(a, s0);
+        }
     }
 
     /// Polls `addr` until the comparison holds (WAIT_REG_MEM).
@@ -9223,6 +9491,13 @@ impl Cp {
             crate::error!("gpu[{}]: WAIT_REG_MEM on {a:#x} outside guest memory", self.name);
             return Flow::Next;
         }
+        // (`tune run_cross` counters: a wait for the label this command processor wrote last; a
+        // batch closed or submitted since the write counts as closed.)
+        let sw = if self.self_lbl.is_some_and(|s| s.0 == a) { self.self_lbl.take() } else { None };
+        let sw_clean = sw.is_some_and(|(_, s)| self.last_seq_now() == s);
+        if sw.is_some() && !sw_clean {
+            RC_X3[2].fetch_add(1, Ordering::Relaxed);
+        }
         // The label is read from guest memory: as for command buffers
         // (`before_fetch`), no home for reads goes over it, and GPU-written
         // parts of one already there are written back first.
@@ -9235,6 +9510,9 @@ impl Cp {
         let v0 = read();
         if compare(func, v0 & mask, reference & mask) {
             self.last_wait_kind = b'I';
+            if sw_clean {
+                RC_X3[0].fetch_add(1, Ordering::Relaxed);
+            }
             label_event(&self.name, b'I', a, v0, reference, at);
             if let Some(e) = self.exec.as_mut() {
                 e.xq_label(a, wide, v0);
@@ -9273,6 +9551,9 @@ impl Cp {
             let v = if wide { v } else { v & 0xFFFF_FFFF };
             if !(wide && bytes < 8) && compare(func, v & mask, reference & mask) {
                 OPEN_PROMISED.fetch_add(1, Ordering::Relaxed);
+                if sw_clean {
+                    RC_X3[0].fetch_add(1, Ordering::Relaxed);
+                }
                 // Later work follows that write (end-of-pipe writes do not
                 // order it by themselves: light end-of-pipe writes, `Exec::gpu_cp_write`).
                 if let Some(e) = self.exec.as_mut() {
@@ -9339,6 +9620,9 @@ impl Cp {
             note_why(&PAST_WAIT_NOT, why);
         }
         label_event(&self.name, b'S', a, v0, reference, at);
+        if sw.is_some() {
+            RC_X3[3].fetch_add(1, Ordering::Relaxed);
+        }
         // Let recorded work and deferred effects progress while polling; a
         // queue holding this label in an unsubmitted batch submits it.
         self.submit_gpu("wait");

@@ -15300,6 +15300,10 @@ pub struct Exec {
     /// Core2 (`tune core2_ind`): a card-side indirect draw of this batch reads records on pages
     /// the GPU writes: the batch is not pure (its leading full barrier stays).
     card_impure: bool,
+    /// Core2: a recorder's executor (`gpu::core2::recorder`): it gives back instead of waiting.
+    rec2: bool,
+    /// Core2: the seamless part id of the piece being recorded (0: none).
+    core2_part: u64,
     /// Core2 mode 2: the host readback ring of sampled records (buffer, mapped address) and the
     /// samples taken.
     ind_ring: Option<(vk::Buffer, usize)>,
@@ -17371,6 +17375,8 @@ impl Exec {
                 batch_c: false,
                 since_barrier: Some(Vec::new()),
                 card_impure: false,
+                rec2: false,
+                core2_part: 0,
                 ind_ring: None,
                 ind_n: 0,
                 since_reads: Some(Vec::new()),
@@ -17990,7 +17996,9 @@ impl Exec {
         // nothing in it that its neighbours' order or its own completion
         // matters to is pure: the fused replay may run it back to back with
         // the run's next part.
-        if self.batch_lists && self.fe2_run.0 != 0 {
+        let impure_card = std::mem::take(&mut self.card_impure);
+        let part_id = if self.fe2_run.0 != 0 { self.fe2_run.0 } else { self.core2_part };
+        if self.batch_lists && part_id != 0 {
             let o = &self.ops;
             // (What keeps it from being pure, by `SEAM_BLOCK`'s index.)
             let block = [
@@ -18009,7 +18017,7 @@ impl Exec {
                 self.held || self.past || seg_stamps(),
             ];
             let mut pure = !block.iter().any(|&b| b);
-            if std::mem::take(&mut self.card_impure) && pure {
+            if impure_card && pure {
                 pure = false;
                 super::core2::ind::count(super::core2::ind::I_CUTS_LOST);
             }
@@ -18022,7 +18030,7 @@ impl Exec {
             if pure {
                 SEAM_BLOCK[14].fetch_add(1, Ordering::Relaxed);
             }
-            super::vk::defer::set_part(self.fe2_run.0, pure);
+            super::vk::defer::set_part(part_id, pure);
         }
         // Mirror mode: pages deferred CP writes changed are copied into the
         // mirror again (those writes were waited for above), and the dwords
@@ -22834,12 +22842,22 @@ impl Exec {
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         let w = self.sync_for_inner(reads, why);
         if super::flipw::on() {
-            super::flipw::sync_read(reads, why, w);
+            let this: &Exec = self;
+            super::flipw::sync_read(reads, why, w, &|r| this.flipw_unfinished(r));
         }
         w
     }
 
     fn sync_for_inner(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        if self.rec2 {
+            // (Core2: a recorder never waits for the card or its own batch; it gives back, by
+            // the kind of read, `flipw`'s kinds.)
+            const WAIT_WHY: [&str; 6] = ["read wait: CP read", "read wait: dispatch stage", "read wait: dispatch texture", "read wait: draw stage", "read wait: draw texture", "read wait: draw indices"];
+            if self.would_wait(reads) {
+                self.stop(WAIT_WHY[why.min(5)]);
+                return true;
+            }
+        }
         if super::tune::title_waits() != 0 {
             super::titlemap::sample_check(reads);
         }
@@ -23050,6 +23068,13 @@ impl Exec {
             self.pre_open = true;
         }
         pre
+    }
+
+    /// `flipw`: whether GPU work writing `reads` is not complete on the card: this executor's own
+    /// open or closed batches, or an in-flight batch of any queue after the last completed one
+    /// (as `would_wait` tests it).
+    pub(crate) fn flipw_unfinished(&self, reads: &[(u64, u64)]) -> bool {
+        self.overlaps_pending_ro(reads) || INFLIGHT.latest(reads).is_some_and(|s| s > done_seq())
     }
 
     /// Whether `sync_for_reads` would wait.
@@ -25104,6 +25129,15 @@ impl Exec {
 
 
     /// Makes this a deferred executor (`gpu::par` workers).
+    pub fn set_rec2(&mut self, on: bool) {
+        self.rec2 = on;
+    }
+
+    /// The seamless part id of the next piece's batches (core2; 0: none).
+    pub fn set_core2_part(&mut self, part: u64) {
+        self.core2_part = if part == 0 { 0 } else { (1 << 48) | part };
+    }
+
     pub fn set_deferred(&mut self) {
         self.deferred = true;
     }

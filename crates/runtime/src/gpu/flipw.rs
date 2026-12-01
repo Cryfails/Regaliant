@@ -52,8 +52,10 @@ struct Writes {
 }
 
 static W: Mutex<Option<Writes>> = Mutex::new(None);
-/// Per kind: reads, hits that waited, hits that passed, hits covered by forwarded copies.
-static C: [[AtomicU64; 4]; NK] = [const { [const { AtomicU64::new(0) }; 4] }; NK];
+/// Per kind: reads, hits that waited, hits that passed, hits covered by forwarded copies, hits that
+/// passed with the writer not complete on the card at the read (order only), and with it complete
+/// (timing: a recorder that ran ahead would meet the writer unfinished).
+static C: [[AtomicU64; 6]; NK] = [const { [const { AtomicU64::new(0) }; 6] }; NK];
 /// Flips, writes noted, writes dropped (flip full).
 static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -98,7 +100,7 @@ pub fn wrote(a: u64, n: u64) {
 }
 
 /// A read of `n` bytes at `a`. `waited`: the read waited for GPU work.
-pub fn read(kind: usize, a: u64, n: u64, waited: bool) {
+pub fn read(kind: usize, a: u64, n: u64, waited: bool, unfinished: Option<&dyn Fn(&[(u64, u64)]) -> bool>) {
     if !on() || n == 0 {
         return;
     }
@@ -118,13 +120,19 @@ pub fn read(kind: usize, a: u64, n: u64, waited: bool) {
     if super::forward::uncovered(&[(a, n)]).is_some_and(|v| v.is_empty()) {
         C[k][3].fetch_add(1, Ordering::Relaxed);
     }
+    // (A pass: was the writer's batch complete on the card at the read?)
+    if !waited {
+        if let Some(f) = unfinished {
+            C[k][if f(&[(a, n)]) { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if super::cp::DUMP_STATE.load(Ordering::Relaxed) == 2 && LOGGED.fetch_add(1, Ordering::Relaxed) < MAX_LOG {
         crate::info!("flipw {} read {a:#x}+{n} at {:#x}", NAMES[k], PACKET.with(|c| c.get()));
     }
 }
 
 /// `Exec::sync_for`'s reads, counted after it returns (`why` as `SYNC_*`).
-pub fn sync_read(reads: &[(u64, u64)], why: usize, waited: bool) {
+pub fn sync_read(reads: &[(u64, u64)], why: usize, waited: bool, unfinished: &dyn Fn(&[(u64, u64)]) -> bool) {
     if !on() {
         return;
     }
@@ -136,7 +144,7 @@ pub fn sync_read(reads: &[(u64, u64)], why: usize, waited: bool) {
         }
     }
     for &(a, n) in reads {
-        read(kind, a, n, waited);
+        read(kind, a, n, waited, Some(unfinished));
     }
 }
 
@@ -161,7 +169,7 @@ pub fn report() -> String {
     let mut s = format!("    flipw flips {flips} |");
     for (i, name) in NAMES.iter().enumerate() {
         let v: Vec<f64> = C[i].iter().map(|c| c.load(Ordering::Relaxed) as f64 / f).collect();
-        s.push_str(&format!(" {name} reads {:.1} hit-waited {:.1} hit-passed {:.1} covered {:.1}", v[0], v[1], v[2], v[3]));
+        s.push_str(&format!(" {name} reads {:.1} hit-waited {:.1} hit-passed {:.1} (writer not complete {:.1}, complete {:.1}) covered {:.1}", v[0], v[1], v[2], v[4], v[5], v[3]));
     }
     s.push_str(&format!(" | writes noted {:.1} dropped {:.1} (a flip)\n", N[1].load(Ordering::Relaxed) as f64 / f, N[2].load(Ordering::Relaxed) as f64 / f));
     s

@@ -14,6 +14,7 @@
 
 use super::piece::*;
 use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
+use super::recorder::RecOut;
 use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::{Condvar, Mutex};
@@ -28,7 +29,10 @@ struct Shared {
     /// Bumped at every start, restart and leave: older pieces are void.
     gn: u64,
     active: bool,
-    pieces: VecDeque<Arc<Piece>>,
+    /// The pieces planned and not yet committed, in order.
+    pieces: VecDeque<Entry>,
+    /// The newest submission the planner began planning in this generation.
+    planned: u64,
     /// Submissions fed by the title's submit path or offered by the committer, by number.
     inbox: BTreeMap<u64, Vec<(u64, u32)>>,
     /// The newest submission the committer has taken (numbers below it that are not in the
@@ -38,7 +42,35 @@ struct Shared {
     start: Option<(WalkState, u64)>,
 }
 
-static SH: Mutex<Shared> = Mutex::new(Shared { gn: 0, active: false, pieces: VecDeque::new(), inbox: BTreeMap::new(), popped: 0, start: None });
+/// A planned piece and who has it.
+struct Entry {
+    piece: Arc<Piece>,
+    st: St,
+}
+
+enum St {
+    /// Nobody has it.
+    Planned,
+    /// A recorder is recording it.
+    Recording,
+    /// A recorder is done (or gave it back).
+    Done(Box<RecOut>),
+    /// The committer has it (it stays in the queue until `finish`).
+    Committing,
+}
+
+/// Drops what a cleared piece holds (a recorder's batches are given back to their slots).
+fn drop_entries(list: VecDeque<Entry>) {
+    for e in list {
+        if let St::Done(out) = e.st {
+            if let Some(p) = out.packed {
+                super::super::exec::drop_packed(p);
+            }
+        }
+    }
+}
+
+static SH: Mutex<Shared> = Mutex::new(Shared { gn: 0, active: false, pieces: VecDeque::new(), planned: 0, inbox: BTreeMap::new(), popped: 0, start: None });
 static CV: Condvar = Condvar::new();
 /// Why horizons were made, and how often.
 static CAUSES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
@@ -76,7 +108,8 @@ pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
         let mut g = SH.lock();
         g.gn += 1;
         g.active = true;
-        g.pieces.clear();
+        drop_entries(std::mem::take(&mut g.pieces));
+        g.planned = 0;
         g.inbox.insert(index, bufs.to_vec());
         g.popped = index;
         g.start = Some((state, index));
@@ -93,7 +126,7 @@ pub fn leave() {
         let mut g = SH.lock();
         g.gn += 1;
         g.active = false;
-        g.pieces.clear();
+        drop_entries(std::mem::take(&mut g.pieces));
         g.inbox.clear();
         g.start = None;
     }
@@ -102,14 +135,16 @@ pub fn leave() {
 
 /// What `take` found.
 pub enum Take {
-    Got(Arc<Piece>),
+    /// The next piece, and what a recorder made of it (None: the committer records it).
+    Got(Arc<Piece>, Option<Box<RecOut>>),
     /// The planner was started again or stopped.
     Lost,
     /// No piece for a long time.
     Timeout,
 }
 
-/// The next piece of generation `gn`; waits for it (the time is added to `wait_ns`).
+/// The next piece of generation `gn`; waits for it (the time is added to `wait_ns`). The
+/// committer calls `finish` when it is done with it.
 pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
     let t0 = Instant::now();
     let mut g = SH.lock();
@@ -118,11 +153,27 @@ pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
             *wait_ns += t0.elapsed().as_nanos() as u64;
             return Take::Lost;
         }
-        if let Some(p) = g.pieces.pop_front() {
-            drop(g);
-            *wait_ns += t0.elapsed().as_nanos() as u64;
-            wake();
-            return Take::Got(p);
+        if let Some(e) = g.pieces.front_mut() {
+            match std::mem::replace(&mut e.st, St::Committing) {
+                St::Planned => {
+                    let p = e.piece.clone();
+                    drop(g);
+                    *wait_ns += t0.elapsed().as_nanos() as u64;
+                    return Take::Got(p, None);
+                }
+                St::Done(out) => {
+                    let p = e.piece.clone();
+                    drop(g);
+                    *wait_ns += t0.elapsed().as_nanos() as u64;
+                    return Take::Got(p, Some(out));
+                }
+                St::Recording => e.st = St::Recording,
+                St::Committing => {
+                    // (A piece not finished: a bug; the committer falls back.)
+                    *wait_ns += t0.elapsed().as_nanos() as u64;
+                    return Take::Lost;
+                }
+            }
         }
         if t0.elapsed() > Duration::from_secs(3) {
             *wait_ns += t0.elapsed().as_nanos() as u64;
@@ -131,6 +182,84 @@ pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
         wake();
         CV.wait_for(&mut g, Duration::from_millis(1));
     }
+}
+
+/// The committer is done with the piece `take` gave it.
+pub fn finish(gn: u64) {
+    {
+        let mut g = SH.lock();
+        if g.gn != gn {
+            return;
+        }
+        g.pieces.pop_front();
+    }
+    CV.notify_all();
+    wake();
+}
+
+/// Whether a recorder may take the entry at `i`, and whether it blocks the ones after it.
+fn claimable(e: &Entry) -> (bool, bool) {
+    let p = &e.piece;
+    let blocks = p.barrier || p.kind == PieceKind::Horizon;
+    let ok = matches!(e.st, St::Planned) && !blocks && p.kind == PieceKind::Record && p.end == PieceEnd::None && p.cost > 0 && p.start.walk.unknown.is_empty();
+    (ok, blocks)
+}
+
+/// A recorder waits for a piece it may record: one that no barrier piece before it in the queue
+/// orders it after (the GPU orders work only at the title's synchronization packets, so a piece
+/// before the first of them cannot be read by an earlier uncommitted one). Returns the
+/// generation and the piece; None after `give_up` returned true.
+pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>)> {
+    let mut g = SH.lock();
+    loop {
+        if give_up() {
+            return None;
+        }
+        if g.active && super::super::tune::core2_rec() != 0 {
+            let gn = g.gn;
+            let mut found = None;
+            for (i, e) in g.pieces.iter().enumerate() {
+                let (ok, blocks) = claimable(e);
+                if ok {
+                    found = Some(i);
+                    break;
+                }
+                if blocks {
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                let e = &mut g.pieces[i];
+                e.st = St::Recording;
+                return Some((gn, e.piece.clone()));
+            }
+        }
+        CV.wait_for(&mut g, Duration::from_millis(2));
+    }
+}
+
+/// A recorder is done with piece `id` of generation `gn`.
+pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
+    let mut g = SH.lock();
+    if g.gn == gn {
+        if let Some(e) = g.pieces.iter_mut().find(|e| e.piece.id == id) {
+            e.st = St::Done(out);
+            drop(g);
+            CV.notify_all();
+            return;
+        }
+    }
+    drop(g);
+    // (Cleared meanwhile: its batches go back to their slots.)
+    if let Some(p) = out.packed {
+        super::super::exec::drop_packed(p);
+    }
+}
+
+/// Whether the planner has begun planning submission `index` in generation `gn`.
+pub fn planned(gn: u64, index: u64) -> bool {
+    let g = SH.lock();
+    g.gn == gn && g.planned >= index
 }
 
 /// `profile reset`.
@@ -156,6 +285,8 @@ struct Open {
     reads: Vec<WalkRead>,
     /// A title synchronization (event, acquire, wait, flip) lies in it.
     sync: bool,
+    /// It holds a packet that orders the GPU's work (`Cp::core2_is_barrier`).
+    barrier: bool,
 }
 
 /// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
@@ -259,7 +390,8 @@ pub fn cycle() -> bool {
     {
         let mut g = SH.lock();
         if g.gn == pl.gn {
-            g.pieces.extend(pl.out.drain(..));
+            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { piece, st: St::Planned }));
+            g.planned = g.planned.max(sub);
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {
             pl.out.clear();
@@ -378,12 +510,28 @@ impl Planner {
         }
     }
 
+    /// Opens the piece packet `at` goes into: a piece is either barrier packets (and the state
+    /// between them) or commands (and state): the other kind of packet ends it.
+    fn open_for(&mut self, at: u64, w: &WalkState, bar: bool, cmd: bool) {
+        if let Some(o) = &self.open {
+            if (bar && !o.barrier) || (cmd && o.barrier) {
+                self.close_open(at);
+            }
+        }
+        self.ensure_open(at, w);
+        if let Some(o) = self.open.as_mut() {
+            if bar {
+                o.barrier = true;
+            }
+        }
+    }
+
     fn ensure_open(&mut self, at: u64, w: &WalkState) {
         if self.open.is_none() {
             let mut ws = w.clone();
             ws.labels.clear();
             ws.flip = None;
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false });
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false });
         }
     }
 
@@ -438,6 +586,7 @@ impl Planner {
             cost: o.cmds,
             walk_reads: o.reads,
             part,
+            barrier: o.barrier,
             end,
             hash: Cp::core2_hash_range(o.from, dwords),
             chk: std::mem::take(&mut self.pending_chk),
@@ -452,7 +601,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -468,7 +617,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.out.push(p);
     }
@@ -488,7 +637,7 @@ impl WalkSink for Planner {
                 pop::FLIP => {
                     // A flip is a piece of its own.
                     self.close_open(at);
-                    self.ensure_open(at, w);
+                    self.open_for(at, w, true, false);
                     if let Some(o) = self.open.as_mut() {
                         o.sync = true;
                     }
@@ -499,7 +648,7 @@ impl WalkSink for Planner {
                 pop::BRANCH => return self.horizon(pkt, w, "BRANCH"),
                 pop::CONTEXT_STATE if n >= 3 && p(2) == 2 && w.stack.is_empty() => {
                     // (A pop without a push: nothing to restore.)
-                    self.ensure_open(at, w);
+                    self.open_for(at, w, false, false);
                     return Step::Done;
                 }
                 _ => {}
@@ -525,7 +674,7 @@ impl WalkSink for Planner {
             op::REWIND => return self.horizon(pkt, w, "REWIND"),
             op::COPY_DATA if (p(0) >> 8) & 0xF == 0 => return self.horizon(pkt, w, "COPY_DATA to a register"),
             op::WRITE_DATA if (p(0) >> 8) & 0xF == 0 => {
-                self.ensure_open(at, w);
+                self.open_for(at, w, true, false);
                 Cp::core2_walk_write_regs(w, n, p);
                 return Step::Done;
             }
@@ -543,7 +692,9 @@ impl WalkSink for Planner {
                 return self.horizon(pkt, w, "indirect draw SGPRs");
             }
         }
-        self.ensure_open(at, w);
+        let bar = Cp::core2_is_barrier(opc, n, p);
+        let cmd = cp::is_command(opc) || matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
+        self.open_for(at, w, bar, cmd);
         match opc {
             op::RELEASE_MEM => {
                 if Cp::core2_timestamp(opc, p) {

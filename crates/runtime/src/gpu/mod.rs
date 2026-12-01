@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 275] = [
+    static ALL: [Tunable; 277] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -314,6 +314,8 @@ pub mod tune {
     Tunable { name: "core2_piece", env: "DS_CORE2_PIECE", default: 64, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_cap", env: "DS_CORE2_CAP", default: 48, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_ind", env: "DS_CORE2_IND", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_rec", env: "DS_CORE2_REC", default: 8, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -371,6 +373,21 @@ pub mod tune {
     #[inline]
     pub fn core2_ind() -> u64 {
         get(274)
+    }
+
+    /// Core2 recorders (threads that record pieces ahead of the committer; 0: none, the
+    /// committer records every piece). Default 8. Read when the pool starts and at each claim.
+    #[inline]
+    pub fn core2_rec() -> u64 {
+        get(275)
+    }
+
+    /// Core2 recorders and commands: 0 (default) a recorder gives back at its first draw or
+    /// dispatch (until copy versions and uploads in recorders, S4 and S5, are in); 1 lets it
+    /// record them (test only: the picture may be wrong).
+    #[inline]
+    pub fn core2_rec_cmds() -> u64 {
+        get(276)
     }
 
     /// Label promises (`Cp::wait`).

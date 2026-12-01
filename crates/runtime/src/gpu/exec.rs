@@ -9541,7 +9541,7 @@ pub(super) fn hist_stat_report() -> String {
 }
 
 pub(super) fn hist_stat_reset() {
-    for x in HIST_STAT.iter() {
+    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()) {
         x.store(0, Ordering::Relaxed);
     }
 }
@@ -9588,15 +9588,34 @@ fn hist_find_q(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool, 
     let since = s0.saturating_sub(1);
     let marked = INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since);
     let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
-    for e in g.iter().filter(|e| e.seq >= s0 && kind(e.who, e.gpu, e.oq) && (marked || !e.gpu)) {
-        for (a, n) in e.ranges.iter() {
-            if reads.overlaps(a, n) {
-                let (at, len) = reads.intersect(a, n).first().copied().unwrap_or((a, n));
-                return Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len });
+    // (Y.4, counting: the entries the walk went through.)
+    let mut walked = 0u64;
+    let mut found = None;
+    'walk: for e in g.iter() {
+        walked += 1;
+        if e.seq >= s0 && kind(e.who, e.gpu, e.oq) && (marked || !e.gpu) {
+            for (a, n) in e.ranges.iter() {
+                if reads.overlaps(a, n) {
+                    let (at, len) = reads.intersect(a, n).first().copied().unwrap_or((a, n));
+                    found = Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len });
+                    break 'walk;
+                }
             }
         }
     }
-    None
+    drop(g);
+    HIST_WALKS[0].fetch_add(1, Ordering::Relaxed);
+    HIST_WALKS[1].fetch_add(walked, Ordering::Relaxed);
+    found
+}
+
+/// History walks of `hist_find` and the entries they went through (Y.4).
+static HIST_WALKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// "history entries walked per hist_find X (mean), walks a flip X" (`core2` line).
+pub(super) fn hist_walk_report(flips: f64) -> String {
+    let (n, e) = (HIST_WALKS[0].load(Ordering::Relaxed), HIST_WALKS[1].load(Ordering::Relaxed));
+    format!("history entries walked per hist_find {:.1} (mean), walks a flip {:.1}", if n == 0 { 0.0 } else { e as f64 / n as f64 }, n as f64 / flips)
 }
 
 /// Check 4f (draft 1g point 4), the history half: of `reads` (the ranges a piece was served from one
@@ -18304,6 +18323,11 @@ impl Exec {
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
     /// Submits the recorded batch; `why` (profiling): what ended it.
+    /// Whether `submit_for` would do nothing: no open batch, no late placement, no open label (Y.4).
+    pub(super) fn core2_open_empty(&self) -> bool {
+        !self.recording && self.late.is_empty() && !self.label_open
+    }
+
     pub fn submit_for(&mut self, why: &'static str) {
         // (Late placement: the bindings it left are placed first, into this batch's prologue.)
         if !self.late.is_empty() {

@@ -24,6 +24,37 @@ use std::time::Instant;
 /// State differences logged.
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 
+// Y.4 counters: the state check by part (hash, chain, walk reads, state diff; TSC cycles), and the
+// `core2_submit` calls with those that found the committer's open batch empty.
+static SC_CYCLES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static SUBMIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMIT_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sc_add(i: usize, t0: u64) {
+    SC_CYCLES[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+}
+
+/// `profile reset`.
+pub fn reset() {
+    for c in SC_CYCLES.iter().chain([&SUBMIT_CALLS, &SUBMIT_EMPTY]) {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The Y.4 counters of the committer for the `core2` line. `hz`: TSC cycles a second.
+pub fn check_report(flips: f64, hz: f64) -> String {
+    let ms = |i: usize| SC_CYCLES[i].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
+    format!(
+        "state check ms a flip: hash {:.2}, chain {:.2}, walk_reads {:.2}, diff {:.2}; core2_submit calls a flip {:.1}, with an empty open batch {:.1}",
+        ms(0),
+        ms(1),
+        ms(2),
+        ms(3),
+        SUBMIT_CALLS.load(Ordering::Relaxed) as f64 / flips,
+        SUBMIT_EMPTY.load(Ordering::Relaxed) as f64 / flips
+    )
+}
+
 /// Where the submission stands, for a fallback.
 enum Pos {
     Start,
@@ -90,10 +121,12 @@ impl Committer {
         // the committer's.)
         super::set_ahead(super::super::tune::core2_rec() != 0);
         let prev_who = exec::hist_who(Who::Committer);
+        let mut restarted = false;
         if self.restart {
             // (From the command processor's own state at this submission's start.)
             self.gn = planner::start(cp.walk_start(), index, bufs);
             self.restart = false;
+            restarted = true;
             count(C_RESTARTS);
         } else {
             planner::offer(index, bufs);
@@ -109,7 +142,8 @@ impl Committer {
                 po_add(PO_PRUNE, tp);
             }
             let tt = tsc();
-            let taken = planner::take(self.gn, &mut wait_ns);
+            let taken = planner::take(self.gn, index, restarted, &mut wait_ns);
+            restarted = false;
             ph_add(PH_TAKE, tt);
             let (p, out, s0) = match taken {
                 Take::Got(p, out, s0) => (p, out, s0),
@@ -291,6 +325,10 @@ impl Committer {
         // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
         // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
         let tsu = tsc();
+        SUBMIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        if cp.core2_open_empty() {
+            SUBMIT_EMPTY.fetch_add(1, Ordering::Relaxed);
+        }
         cp.core2_submit();
         po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
@@ -591,22 +629,34 @@ impl Committer {
 
     /// The checks of a piece before it is committed. True: a miss was found (counted).
     fn check(&mut self, cp: &Cp, p: &Piece) -> bool {
-        if Cp::core2_hash_range(p.from, ((p.to - p.from) / 4) as u32) != p.hash {
+        let t = tsc();
+        let bad = Cp::core2_hash_range(p.from, ((p.to - p.from) / 4) as u32) != p.hash;
+        sc_add(0, t);
+        if bad {
             count(C_MISS_HASH);
             return true;
         }
-        if p.chk.iter().any(|&(a, dw, h)| Cp::core2_hash_range(a, dw) != h) {
+        let t = tsc();
+        let bad = p.chk.iter().any(|&(a, dw, h)| Cp::core2_hash_range(a, dw) != h);
+        sc_add(1, t);
+        if bad {
             count(C_MISS_CHAIN);
             return true;
         }
         if !p.walk_reads.is_empty() {
+            let t = tsc();
             let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
-            if Cp::core2_reads_differ(&reads).is_some() {
+            let bad = Cp::core2_reads_differ(&reads).is_some();
+            sc_add(2, t);
+            if bad {
                 count(C_MISS_READS);
                 return true;
             }
         }
-        if let Some((diffs, fields)) = cp.core2_state_diff(&p.start.walk) {
+        let t = tsc();
+        let diff = cp.core2_state_diff(&p.start.walk);
+        sc_add(3, t);
+        if let Some((diffs, fields)) = diff {
             count(C_MISS_STATE);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!(

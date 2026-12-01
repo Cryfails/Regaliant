@@ -862,7 +862,8 @@ impl Committer {
         }
         rc.to(RC_SHADOW);
         // (Counting, `core2_x3n` 1 and `core2_x3p` 1: the old wide set tested on a piece with no hit.)
-        if super::super::tune::core2_x3n() == 1 && super::super::tune::core2_x3p() == 1 {
+        // (Lane RCK, `tune core2_rck` 2 and up: not made. It only counts and decides nothing.)
+        if super::super::tune::core2_x3n() == 1 && super::super::tune::core2_x3p() == 1 && super::super::tune::core2_rck() < 2 {
             super::rr3::efx_shadow(reads, s0);
         }
         rc.to(RC_UPLOADS);

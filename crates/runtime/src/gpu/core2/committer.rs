@@ -251,7 +251,7 @@ impl Committer {
             self.vt.absorb();
         }
         let trc = tsc();
-        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve);
+        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed);
         ph_add(PH_RESULT, trc);
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
@@ -406,8 +406,10 @@ impl Committer {
     /// The checks of draft 1c step 4 on a recorder's result that this slice has (4a tune
     /// generation, 4b mapping generation, 4e image lookups and pending image work, 4f versions, 4g CPU
     /// reads, 4h placed ranges); the first that fails. 4c and 4d come with S3b-3. `upto`: the recorder
-    /// recorded the packets before it; `wlog` its position write log.
-    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool) -> Option<Rerecord> {
+    /// recorded the packets before it; `wlog` its position write log. S5, after 4h, the checks of the
+    /// piece's uploaded ranges only (`Packed::uploads`, `tune core2_up` read once here): a page front end
+    /// 4 holds now, and an unfinished writer on the other device queue (both re-record).
+    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed) -> Option<Rerecord> {
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
         }
@@ -465,6 +467,18 @@ impl Committer {
         }
         if exec::hist_effect_hit(&reads.placed, s0) {
             return Some(Rerecord::EffectOverlap);
+        }
+        let level = super::super::tune::core2_up();
+        if level != 0 {
+            let ups = packed.uploads();
+            if ups.iter().any(|&(_, a, e)| super::super::fe2::c4_any_held(a, e)) {
+                return Some(Rerecord::UploadHeld);
+            }
+            for &(on_c, a, e) in &ups {
+                if exec::upload_other_queue(on_c, a, e).is_some() {
+                    return Some(Rerecord::UploadOtherQueue);
+                }
+            }
         }
         None
     }

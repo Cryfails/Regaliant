@@ -52,12 +52,18 @@ pub enum Rerecord {
     CardData,
     /// A CP effect or a CPU write of the committer after the claim overlaps a placed range.
     EffectOverlap,
+    /// A page the piece uploads is held by front end 4 now (S5): the copy would put stale words over
+    /// the mirror's newer ones.
+    UploadHeld,
+    /// A page the piece uploads is written by an unfinished batch of the other device queue (S5,
+    /// `tune core2_up` 1; at 2 the first batch is ordered after that batch instead).
+    UploadOtherQueue,
 }
 
-pub const RERECORDS: usize = 8;
+pub const RERECORDS: usize = 10;
 
 impl Rerecord {
-    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap];
+    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap, Rerecord::UploadHeld, Rerecord::UploadOtherQueue];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -69,6 +75,8 @@ impl Rerecord {
             Rerecord::VersionEnded => "VersionEnded",
             Rerecord::CardData => "CardData",
             Rerecord::EffectOverlap => "EffectOverlap",
+            Rerecord::UploadHeld => "UploadHeld",
+            Rerecord::UploadOtherQueue => "UploadOtherQueue",
         }
     }
 }

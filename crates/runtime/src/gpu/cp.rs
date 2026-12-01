@@ -11799,6 +11799,8 @@ pub(super) enum Lift {
 /// Walk re-reads (the planner's words read again by the committer and the scout's check) that found
 /// their page unmapped: counted as differing.
 pub static WALK_UNMAPPED: AtomicU64 = AtomicU64::new(0);
+/// Walk re-read passes by how the pages were checked: [from the mapping table, by the system query].
+pub static WALK_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 impl Cp {
     /// A recorder's command processor: its executor takes the recorder mode.
@@ -12277,14 +12279,41 @@ impl Cp {
         Self::walk_reads_first_differ(reads)
     }
 
-    /// The first (address, value) pair whose word differs now. One shared readers lock covers the
-    /// whole pass, and each pair is read only if its page is readable now (`mem::os_readable`): the
-    /// title may unmap a command buffer after the walk read the word, `mem::GUEST_READERS`. An
-    /// unreadable pair differs (counted, `WALK_UNMAPPED`); it never reads as 0.
+    /// The first (address, value) pair whose word differs now. The title may unmap a command
+    /// buffer after the walk read the word, so the words are read under `mem::GUEST_READERS`, as the
+    /// bulk readers do: each pair's mapping is found in the mapping table first (before the lock,
+    /// which must not be held while the table's lock is taken: decommits hold it while they wait for
+    /// the readers), and the table's view is trusted while no mapping or protection change touched
+    /// those mappings since the generation read before it (`mem::table_view_held`). When one did,
+    /// the pass asks the system about each pair under the lock instead. An unreadable pair differs
+    /// (counted, `WALK_UNMAPPED`); it never reads as 0.
     fn walk_reads_first_differ(reads: &[(u64, u32)]) -> Option<u64> {
+        if reads.is_empty() {
+            return None;
+        }
+        let g0 = crate::mem::MAP_GEN.load(Ordering::SeqCst);
+        // (The mappings found; a pair inside one needs no lookup. A pair over a mapping's end is
+        // left to the system query.)
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut table_ok = true;
+        for &(a, _) in reads {
+            if spans.iter().any(|&(s, e)| s <= a && a + 4 <= e) {
+                continue;
+            }
+            match crate::mem::mapped_span(a) {
+                Some((s, e)) if s <= a && a + 4 <= e => spans.push((s, e)),
+                Some(_) => table_ok = false,
+                None => {
+                    WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                    return Some(a);
+                }
+            }
+        }
         let _readers = crate::mem::GUEST_READERS.read_recursive();
+        let by_table = table_ok && (crate::mem::table_view_held(g0) || spans.iter().all(|&(s, e)| crate::mem::table_view_held_for(g0, s, e)));
+        WALK_PASSES[usize::from(!by_table)].fetch_add(1, Ordering::Relaxed);
         for &(a, v) in reads {
-            if !crate::mem::os_readable(a, 4) {
+            if !by_table && !crate::mem::os_readable(a, 4) {
                 WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
                 return Some(a);
             }

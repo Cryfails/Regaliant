@@ -186,6 +186,10 @@ pub struct Piece {
     /// The live versions with words at the piece's start, by destination (S3b-2; empty with `tune
     /// core2_serve` 0). Shared between the pieces that start with the same live list.
     pub start_versions: Arc<[Arc<Version>]>,
+    /// The compute queues' versions known when the piece was planned (S3b-4, `core2::cplan`): the
+    /// plan's answers at the waits before it, less those a later copy overlaps. Empty with `tune
+    /// core2_cplan` 0. The claim adds those a lifted hold's waits find (`Claim::foreign`).
+    pub foreign: Arc<[Arc<super::cplan::CVersion>]>,
     /// The oldest `p0` among `start_versions` and `versions` (`u64::MAX`: none): the write history
     /// is kept back to it while the piece is queued.
     pub min_p0: u64,

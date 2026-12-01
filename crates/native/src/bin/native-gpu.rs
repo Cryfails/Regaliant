@@ -16,6 +16,10 @@
 //!   directly and indirectly, against the interpreter.
 //! - `mirror-test`: N1's sparse mirror, written and read back at scattered
 //!   pages.
+//! - `queue-overlap [groups]`: whether two Vulkan queues run compute work beside each other on
+//!   this device (NATIVE-DESIGN.md 7m): a spin dispatch of a few workgroups timed alone, two one
+//!   after the other on one queue, and two at once on two queues of the graphics family and on the
+//!   graphics and the compute-only families.
 //! - `image-test`: the executor's images: several formats, levels, layers
 //!   and a 3D image written level by level and read back.
 //! - `mark-time --hash <h> [--limit <s>] [--forms a,b] [<game folder>]`: the compute program
@@ -42,6 +46,7 @@ fn main() {
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),
+        "queue-overlap" => queue_overlap(args.next().and_then(|v| v.parse().ok()).unwrap_or(16)),
         "mark-time" => mark_time(args.collect(), &cwd),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
@@ -153,6 +158,124 @@ fn gfx_compile_time(args: Vec<String>, cwd: &std::path::Path) {
 /// `mirror-test`: a mirror over the GPU span (32 GiB of guest addresses
 /// from 0x10_0000_0000), three scattered 64 KiB patterns uploaded, read back
 /// and compared; the pages and memory it took.
+/// `queue-overlap [groups]`: see the module's notes. Each case's wall time from its submissions to
+/// both fences (the best of three).
+fn queue_overlap(groups: u32) {
+    use ash::vk;
+    let entry = unsafe { ash::Entry::load() }.expect("Vulkan loader");
+    let app = vk::ApplicationInfo::default().application_name(c"regaliant-native-test").api_version(vk::API_VERSION_1_3);
+    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.expect("instance");
+    let pdevs = unsafe { instance.enumerate_physical_devices() }.expect("devices");
+    let pick = pdevs.iter().copied().max_by_key(|&p| (unsafe { instance.get_physical_device_properties(p) }.device_type == vk::PhysicalDeviceType::DISCRETE_GPU) as u32).expect("a Vulkan device");
+    let fams = unsafe { instance.get_physical_device_queue_family_properties(pick) };
+    for (i, f) in fams.iter().enumerate() {
+        println!("queue family {i}: {:?}, {} queues", f.queue_flags, f.queue_count);
+    }
+    let gfam = fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).expect("a graphics family") as u32;
+    let cfam = fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
+    let gcount = fams[gfam as usize].queue_count.min(2);
+    let prio = [1.0f32, 1.0];
+    let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(gfam).queue_priorities(&prio[..gcount as usize])];
+    if let Some(c) = cfam {
+        qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio[..1]));
+    }
+    let device = unsafe { instance.create_device(pick, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo), None) }.expect("device");
+    let qg0 = unsafe { device.get_device_queue(gfam, 0) };
+    let qg1 = (gcount > 1).then(|| unsafe { device.get_device_queue(gfam, 1) });
+    let qc = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
+    // (The output: two regions, one a dispatch; shared by both families.)
+    let bytes = 2 * groups as u64 * rdna::kernels::LATENCY_LOCAL_SIZE as u64 * 4;
+    let fam_list: Vec<u32> = std::iter::once(gfam).chain(cfam).collect();
+    let mut binfo = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+    binfo = if fam_list.len() > 1 { binfo.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fam_list) } else { binfo.sharing_mode(vk::SharingMode::EXCLUSIVE) };
+    let buf = unsafe { device.create_buffer(&binfo, None) }.expect("buffer");
+    let req = unsafe { device.get_buffer_memory_requirements(buf) };
+    let mprops = unsafe { instance.get_physical_device_memory_properties(pick) };
+    let mt = (0..mprops.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && mprops.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).expect("device-local memory");
+    let mem = unsafe { device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }.expect("memory");
+    unsafe { device.bind_buffer_memory(buf, mem, 0) }.expect("bind");
+    let words = rdna::kernels::latency_test(0);
+    let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.expect("module");
+    let binds = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+    let dsl = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None) }.expect("set layout");
+    let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
+    let dsls = [dsl];
+    let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None) }.expect("layout");
+    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let pipe = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None) }.map_err(|e| e.1).expect("pipeline")[0];
+    let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
+    let dpool = unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.expect("descriptor pool");
+    let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&dsls)) }.expect("set")[0];
+    let bi = [vk::DescriptorBufferInfo::default().buffer(buf).offset(0).range(bytes)];
+    unsafe { device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi)], &[]) };
+    let pool_g = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.expect("pool");
+    let pool_c = cfam.map(|c| unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.expect("pool"));
+    let fence = |d: &ash::Device| unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.expect("fence");
+    let (f0, f1) = (fence(&device), fence(&device));
+    // (A command buffer of `n` dispatches of `iters` steps, a barrier between them, writing region `r`.)
+    let record = |pool: vk::CommandPool, n: u32, iters: u32, r: u32| -> vk::CommandBuffer {
+        let cb = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }.expect("command buffer")[0];
+        unsafe {
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            for k in 0..n {
+                if k > 0 {
+                    let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_WRITE)];
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                }
+                let base = (r + k) % 2 * groups * rdna::kernels::LATENCY_LOCAL_SIZE;
+                let pc: Vec<u8> = [iters, base].iter().flat_map(|w| w.to_le_bytes()).collect();
+                device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                device.cmd_dispatch(cb, groups, 1, 1);
+            }
+            device.end_command_buffer(cb).expect("end");
+        }
+        cb
+    };
+    // (Submits each (queue, command buffer) with its fence at once and waits for all: the wall time.)
+    let run = |jobs: &[(vk::Queue, vk::CommandBuffer)]| -> f64 {
+        let fences = [f0, f1];
+        unsafe { device.reset_fences(&fences[..jobs.len()]) }.expect("reset");
+        let t = std::time::Instant::now();
+        for (k, &(q, cb)) in jobs.iter().enumerate() {
+            let cbs = [cb];
+            unsafe { device.queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], fences[k]) }.expect("submit");
+        }
+        unsafe { device.wait_for_fences(&fences[..jobs.len()], true, u64::MAX) }.expect("wait");
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    let best = |f: &dyn Fn() -> f64| -> f64 { (0..3).map(|_| f()).fold(f64::MAX, f64::min) };
+    // (Calibrated: one dispatch ~100 ms.)
+    let mut iters = 1u32 << 18;
+    loop {
+        let cb = record(pool_g, 1, iters, 0);
+        let t = run(&[(qg0, cb)]);
+        unsafe { device.free_command_buffers(pool_g, &[cb]) };
+        if t >= 60.0 || iters >= 1 << 30 {
+            iters = ((iters as f64) * 100.0 / t.max(0.001)).min(u32::MAX as f64) as u32;
+            break;
+        }
+        iters = iters.saturating_mul(4);
+    }
+    let cb_a = record(pool_g, 1, iters, 0);
+    let alone = best(&|| run(&[(qg0, cb_a)]));
+    let cb_seq = record(pool_g, 2, iters, 0);
+    let seq = best(&|| run(&[(qg0, cb_seq)]));
+    println!("{groups} workgroups of {}, {iters} steps: one dispatch {alone:.1} ms; two on one queue, a barrier between, {seq:.1} ms", rdna::kernels::LATENCY_LOCAL_SIZE);
+    let cb_b = record(pool_g, 1, iters, 1);
+    if let Some(q1) = qg1 {
+        let both = best(&|| run(&[(qg0, cb_a), (q1, cb_b)]));
+        println!("two at once on two queues of the graphics family: {both:.1} ms (overlap {:.0}% of one)", (seq - both) / alone * 100.0);
+    }
+    if let (Some(qc), Some(pc)) = (qc, pool_c) {
+        let cb_c = record(pc, 1, iters, 1);
+        let both = best(&|| run(&[(qg0, cb_a), (qc, cb_c)]));
+        println!("two at once on the graphics and the compute-only families: {both:.1} ms (overlap {:.0}% of one)", (seq - both) / alone * 100.0);
+    }
+    unsafe { device.device_wait_idle() }.ok();
+}
+
 fn mirror_test() {
     let gpu = match native::gpu::Gpu::new() {
         Ok(g) => g,

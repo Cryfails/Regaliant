@@ -136,6 +136,9 @@ pub struct Piece {
     /// Seamless part id.
     pub part: u64,
     pub end: PieceEnd,
+    /// It holds a packet that orders the GPU's work or state the planner does not track: only
+    /// the committer records it, and pieces after it wait for it to be committed.
+    pub barrier: bool,
     /// A hash of its command dwords as the planner read them.
     pub hash: u64,
     /// Indirect buffer packets before it: (address, dwords, hash).

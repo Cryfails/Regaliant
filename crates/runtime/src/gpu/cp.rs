@@ -463,6 +463,8 @@ pub struct Cp {
     core2: bool,
     /// Core2: the planner wrote the title's timestamps of the pieces being run.
     core2_ts_planned: bool,
+    /// Core2: a recorder's command processor (`gpu::core2::recorder`).
+    core2_rec: bool,
     /// Scout: the timestamp addresses its scan passed, and where its scan broke.
     scout_ts: Vec<u64>,
     scan_brk: u64,
@@ -3653,6 +3655,7 @@ impl Cp {
             scout,
             core2: false,
             core2_ts_planned: false,
+            core2_rec: false,
             scout_ts: Vec::new(),
             scan_brk: 0,
             scout_trim: Vec::new(),
@@ -4593,7 +4596,10 @@ impl Cp {
             super::drawtrace::note_submission(self.sub_index);
         }
         if self.held.is_none() || self.past.is_some() || self.past_wait.is_some() {
-            super::precache::end_scope(0);
+            // (Core2: the planner ended the epoch when it reached the submission.)
+            if !self.core2 {
+                super::precache::end_scope(0);
+            }
             self.fe2_sync(None);
         }
     }
@@ -9530,6 +9536,14 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
+        // (Core2: a recorder gives a draw or dispatch back before it reads or places anything,
+        // until copy versions and uploads in recorders are in.)
+        if self.core2_rec && super::tune::core2_rec_cmds() == 0 && (is_command(opcode) || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) {
+            if let Some(e) = self.exec.as_mut() {
+                e.stop_held("command needs front end 2 or copy versions (S4, S5)");
+            }
+            return Flow::Next;
+        }
         crate::placement::note(&|| crate::log::thread_name());
         if self.repeat_ok && !self.keeps_repeat(opcode, n, p) {
             self.repeat_ok = false;
@@ -10021,7 +10035,7 @@ impl Cp {
             e.note_held_reads(&[(a, 8 * n as u64)], 5);
         }
         if super::flipw::on() {
-            super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false);
+            super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false, None);
         }
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
@@ -10480,7 +10494,7 @@ impl Cp {
         self.last_wait_func = func;
         let v0 = read();
         if super::flipw::on() {
-            super::flipw::read(super::flipw::K_LABEL, a, if wide { 8 } else { 4 }, false);
+            super::flipw::read(super::flipw::K_LABEL, a, if wide { 8 } else { 4 }, false, None);
         }
         if compare(func, v0 & mask, reference & mask) {
             self.last_wait_kind = b'I';
@@ -11695,6 +11709,57 @@ pub(super) enum WalkEnd {
 }
 
 impl Cp {
+    /// A recorder's command processor: its executor takes the recorder mode.
+    pub(super) fn core2_set_rec(&mut self, on: bool) {
+        self.core2_rec = on;
+        if let Some(e) = self.exec.as_mut() {
+            e.set_rec2(on);
+        }
+    }
+
+    /// A recorder loads the state its piece was planned to start from (draft A1), and the
+    /// seamless part id its batches carry (0: none).
+    pub(super) fn core2_load(&mut self, w: &WalkState, part: u64) {
+        let mut st = w.st.clone();
+        st.stack = Some(w.stack.clone());
+        self.set_chunk_state(&st);
+        if let Some(e) = self.exec.as_mut() {
+            e.set_core2_part(part);
+        }
+    }
+
+    /// The committer took over what a recorder did: the state at its end, and its batches' last
+    /// sequence (this queue's later work follows it).
+    pub(super) fn core2_adopt(&mut self, st: &ChunkState, last: Option<u64>) {
+        self.set_chunk_state(st);
+        if let (Some(seq), Some(e)) = (last, self.exec.as_mut()) {
+            e.depend_on(seq, false);
+        }
+    }
+
+    /// The committer submits its own open batch (a recorder's batches come after it).
+    pub(super) fn core2_submit(&mut self) {
+        self.submit_gpu("core2 piece");
+    }
+
+    /// Whether a packet orders the GPU's work or touches state the planner does not track (the
+    /// recorders never get a piece that holds one): anything but commands, register state,
+    /// plain NOPs and context state operations, and the title's timestamps.
+    pub(super) fn core2_is_barrier(opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        if is_command(opcode) || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) || is_state(opcode) {
+            return false;
+        }
+        match opcode {
+            op::NOP => n >= 2 && p(0) == DS_MAGIC && p(1) != pop::CONTEXT_STATE,
+            op::CLEAR_STATE | op::CONTEXT_CONTROL => false,
+            op::RELEASE_MEM => {
+                let c = p(1);
+                !((c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3))
+            }
+            _ => true,
+        }
+    }
+
     pub fn set_core2(&mut self, on: bool) {
         self.core2 = on;
         if !on {

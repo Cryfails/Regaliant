@@ -12,6 +12,7 @@ pub mod recorder;
 pub mod sets;
 
 use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,7 +41,21 @@ pub(super) const C_CM_NS: usize = 23;
 pub(super) const C_CM_WAIT_NS: usize = 24;
 pub(super) const C_RESTARTS: usize = 25;
 pub(super) const C_DEPTH_MAX: usize = 26;
-const N_COUNTERS: usize = 27;
+pub(super) const C_REC_PIECES: usize = 27;
+pub(super) const C_REC_WHOLE: usize = 28;
+pub(super) const C_REC_PART: usize = 29;
+pub(super) const C_REC_NONE: usize = 30;
+pub(super) const C_REC_CMDS: usize = 31;
+pub(super) const C_REC_NS: usize = 32;
+const N_COUNTERS: usize = 33;
+
+/// Why recorders gave pieces back (in whole or in part), and how often.
+static GIVEBACKS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// A recorder's piece was given back (the reason is the executor's stop).
+pub(super) fn giveback(why: &'static str) {
+    *GIVEBACKS.lock().entry(why).or_default() += 1;
+}
 
 static CNT: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 /// `FRAMES` when the counters started.
@@ -64,6 +79,7 @@ pub fn reset() {
         x.store(0, Ordering::Relaxed);
     }
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+    GIVEBACKS.lock().clear();
     planner::reset();
     ind::reset();
 }
@@ -148,8 +164,26 @@ pub fn report() -> String {
     let cm_cmds = c(C_CM_CMDS);
     let planned = c(C_CMDS).max(1);
     let wait = |i: usize| per(c(C_WAIT + i));
+    let rec_cmds = c(C_REC_CMDS);
+    let mut gb: Vec<(&'static str, u64)> = GIVEBACKS.lock().iter().map(|(k, v)| (*k, *v)).collect();
+    gb.sort_by(|a, b| b.1.cmp(&a.1));
+    let gb: Vec<String> = gb.iter().take(14).map(|(k, v)| format!("{k} {:.2}", per(*v))).collect();
+    let rec = format!(
+        "recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}",
+        super::tune::core2_rec(),
+        per(c(C_REC_PIECES)),
+        per(c(C_REC_WHOLE)),
+        per(c(C_REC_PART)),
+        per(c(C_REC_NONE)),
+        per(rec_cmds),
+        rec_cmds as f64 * 100.0 / planned as f64,
+        per(cm_cmds),
+        cm_cmds as f64 * 100.0 / planned as f64,
+        ms(c(C_REC_NS)),
+        if gb.is_empty() { "none".to_string() } else { gb.join(", ") }
+    );
     format!(
-        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, recorders 0 (S3); walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
+        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
         if enabled() { "on" } else { "off" },
         flips,
         per(c(C_PIECES)),
@@ -161,6 +195,7 @@ pub fn report() -> String {
         c(C_CM_PIECES),
         c(C_PIECES),
         c(C_CM_HORIZON_RUNS),
+        rec,
         per(c(C_MISS_HASH) + c(C_MISS_CHAIN) + c(C_MISS_READS) + c(C_MISS_STATE) + c(C_MISS_ORDER) + c(C_MISS_LOST)),
         c(C_MISS_STATE),
         c(C_MISS_HASH),

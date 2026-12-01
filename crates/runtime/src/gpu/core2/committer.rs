@@ -1,13 +1,18 @@
-//! The committer (on gpu-gfx): it takes the planner's pieces in order and runs every one of
-//! them itself with the full command processor (the recorder pool comes in a later slice). Each
-//! piece is checked first against what the planner walked: its command words, the indirect
-//! buffer packets before it, the words the walk read, and the state it was planned to start
-//! from. A miss makes the committer run the rest of the submission itself (a horizon) and the
-//! planner starts again from its true state.
+//! The committer (on gpu-gfx): it takes the planner's pieces in order. A piece a recorder
+//! recorded is checked and pushed (its batches go to the queue in stream order); the rest the
+//! committer records itself with the full command processor. Each piece is checked first against
+//! what the planner walked: its command words, the indirect buffer packets before it, the words
+//! the walk read, and the state it was planned to start from (the state a recorder's piece left
+//! is adopted, so the next piece's check holds). A miss makes the committer run the rest of the
+//! submission itself (a horizon) and the planner starts again from its true state.
+//!
+//! Where a recorder stopped, the committer pushes what it recorded and records the rest of the
+//! piece itself, from the state the recorder left.
 
 use super::piece::*;
 use super::planner::{self, Take};
-use super::{C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_RESTARTS, add, count};
+use super::recorder::RecOut;
+use super::{C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -42,7 +47,8 @@ impl Committer {
         self.restart = true;
     }
 
-    /// Core2 stops (`tune core2` 0): nothing more is planned.
+    /// Core2 stops (`tune core2` 0): nothing more is planned, what recorders made is given back
+    /// to their slots. Recorders still recording find their piece gone and give theirs back.
     pub fn leave(&mut self) {
         planner::leave();
         self.restart = true;
@@ -56,6 +62,9 @@ impl Committer {
         cp.sub_index = index;
         cp.new_submission();
         super::super::scout::ensure_started();
+        if super::super::tune::core2_rec() != 0 {
+            super::recorder::ensure();
+        }
         if self.restart {
             // (From the command processor's own state at this submission's start.)
             self.gn = planner::start(cp.walk_start(), index, bufs);
@@ -67,48 +76,100 @@ impl Committer {
         let nbufs = bufs.len();
         let mut pos = Pos::Start;
         loop {
-            let p = match planner::take(self.gn, &mut wait_ns) {
-                Take::Got(p) => p,
+            let (p, out) = match planner::take(self.gn, &mut wait_ns) {
+                Take::Got(p, out) => (p, out),
                 Take::Lost | Take::Timeout => {
                     count(C_MISS_LOST);
-                    self.fallback(cp, bufs, &pos);
+                    self.fallback(cp, index, bufs, &pos);
                     break;
                 }
             };
+            let mut stop = false;
             if p.sub != index {
                 count(C_MISS_ORDER);
-                self.fallback(cp, bufs, &pos);
-                break;
-            }
-            match p.end {
-                PieceEnd::Buffer => {
-                    cp.core2_buffer_end(p.top_buf, nbufs);
-                    pos = Pos::Bufs(p.top_buf + 1);
-                    continue;
+                Self::drop_out(out);
+                self.fallback(cp, index, bufs, &pos);
+                stop = true;
+            } else {
+                match p.end {
+                    PieceEnd::Buffer => {
+                        cp.core2_buffer_end(p.top_buf, nbufs);
+                        pos = Pos::Bufs(p.top_buf + 1);
+                    }
+                    PieceEnd::Submission => stop = true,
+                    PieceEnd::None => {
+                        if p.kind == PieceKind::Horizon {
+                            Self::drop_out(out);
+                            self.horizon(cp, bufs, &p.rest, p.top_buf);
+                            stop = true;
+                        } else if self.check(cp, &p) {
+                            Self::drop_out(out);
+                            self.horizon(cp, bufs, &p.rest, p.top_buf);
+                            stop = true;
+                        } else {
+                            self.commit_piece(cp, &p, out, nbufs);
+                            pos = Pos::Mid(p.clone());
+                        }
+                    }
                 }
-                PieceEnd::Submission => break,
-                PieceEnd::None => {}
             }
-            if p.kind == PieceKind::Horizon {
-                self.horizon(cp, bufs, &p.rest, p.top_buf);
+            planner::finish(self.gn);
+            if stop {
                 break;
             }
-            if self.check(cp, &p) {
-                self.horizon(cp, bufs, &p.rest, p.top_buf);
-                break;
-            }
-            // (Its timestamps are written: the planner did.)
-            cp.core2_set_ts_planned(true);
-            cp.core2_run(p.from, ((p.to - p.from) / 4) as u32, p.depth, p.top_buf, nbufs);
-            count(C_CM_PIECES);
-            add(C_CM_CMDS, p.cost as u64);
-            pos = Pos::Mid(p);
         }
         add(C_CM_NS, t0.elapsed().as_nanos() as u64);
         add(C_CM_WAIT_NS, wait_ns);
     }
 
-    /// The checks of a piece before it runs. True: a miss was found (counted).
+    /// A recorder's result nobody will use: its batches go back to their slots.
+    fn drop_out(out: Option<Box<RecOut>>) {
+        if let Some(p) = out.and_then(|o| o.packed) {
+            super::super::exec::drop_packed(p);
+        }
+    }
+
+    /// The piece passed its checks: push what a recorder made of it, and record the rest.
+    fn commit_piece(&mut self, cp: &mut Cp, p: &Piece, out: Option<Box<RecOut>>, nbufs: usize) {
+        let dwords = |from: u64| ((p.to - from) / 4) as u32;
+        // (Its timestamps are written: the planner did.)
+        cp.core2_set_ts_planned(true);
+        let Some(out) = out else {
+            cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            count(C_CM_PIECES);
+            add(C_CM_CMDS, p.cost as u64);
+            return;
+        };
+        let out = *out;
+        count(C_REC_PIECES);
+        let (Some(state), Some(packed)) = (out.state, out.packed) else {
+            // (Nothing was recorded: the whole piece is the committer's.)
+            count(C_REC_NONE);
+            giveback(out.why);
+            cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            count(C_CM_PIECES);
+            add(C_CM_CMDS, p.cost as u64);
+            return;
+        };
+        // The committer's own open batch comes first in the stream; the recorder's batches
+        // follow it, in this order.
+        cp.core2_submit();
+        let (_, last) = super::super::exec::push_packed(packed);
+        cp.core2_adopt(&state, last);
+        add(C_REC_CMDS, out.cmds);
+        match out.stopped {
+            None => count(C_REC_WHOLE),
+            Some(at) => {
+                count(C_REC_PART);
+                giveback(out.why);
+                cp.core2_run(at, dwords(at), p.depth, p.top_buf, nbufs);
+                count(C_CM_PIECES);
+                add(C_CM_CMDS, (p.cost as u64).saturating_sub(out.cmds));
+            }
+        }
+    }
+
+    /// The checks of a piece before it is committed. True: a miss was found (counted).
     fn check(&mut self, cp: &Cp, p: &Piece) -> bool {
         if Cp::core2_hash_range(p.from, ((p.to - p.from) / 4) as u32) != p.hash {
             count(C_MISS_HASH);
@@ -165,7 +226,7 @@ impl Committer {
     }
 
     /// The planner cannot go on with this submission: the committer runs what is left.
-    fn fallback(&mut self, cp: &mut Cp, bufs: &[(u64, u32)], pos: &Pos) {
+    fn fallback(&mut self, cp: &mut Cp, index: u64, bufs: &[(u64, u32)], pos: &Pos) {
         match pos {
             Pos::Mid(p) => self.horizon(cp, bufs, &p.rest_to, p.top_buf),
             Pos::Bufs(n) => {
@@ -175,6 +236,11 @@ impl Committer {
                 self.restart = true;
             }
             Pos::Start => {
+                // (Only the planner ends an epoch at a submission: when it never reached this
+                // one, it is ended here.)
+                if !planner::planned(self.gn, index) {
+                    super::super::precache::end_scope(0);
+                }
                 count(C_CM_HORIZON_RUNS);
                 cp.core2_set_ts_planned(false);
                 self.run_bufs(cp, bufs, 0);

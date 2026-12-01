@@ -115,6 +115,11 @@ struct Check {
     queue: Arc<str>,
     /// Added by a graphics helper queue (gpu-gfx-par*), counted apart (HELPER_CHECKS).
     helper: bool,
+    /// Added on a chunk of a `tune fwd_par` 2 run (counted apart, `fp::*`), the flip it was
+    /// recorded at, and whether the turn step would have refused its entry (`shadow_turn`).
+    fwd: bool,
+    flip: u64,
+    refuse: bool,
 }
 
 static CHECKS: Mutex<Vec<Check>> = Mutex::new(Vec::new());
@@ -244,12 +249,14 @@ pub fn describe(a: u64, n: u64) -> String {
 /// stay its own (`entries`), and the global entries its writes end are only
 /// hidden from it (`hidden`, by id); the stretch's commit publishes both
 /// (`hold_commit`), its drop forgets them (`hold_drop`).
-#[derive(Default)]
 struct Held {
     entries: Vec<Entry>,
     hidden: Vec<u64>,
     /// Bumped at each change (this thread's view is cached by it and GEN).
     version: u64,
+    /// The view's own entries are served to its thread's reads (main's: true). A chunk's view
+    /// under `tune fwd_par` serves none of its own: they wait for the chunk's turn.
+    serve_own: bool,
 }
 
 thread_local! {
@@ -278,7 +285,7 @@ pub fn held() -> bool {
 
 /// A held stretch begins on this thread (the graphics CP past a run).
 pub fn hold_begin() {
-    HELD.with(|h| *h.borrow_mut() = Some(Held::default()));
+    HELD.with(|h| *h.borrow_mut() = Some(Held { entries: Vec::new(), hidden: Vec::new(), version: 0, serve_own: true }));
     held_moved();
 }
 
@@ -318,12 +325,300 @@ fn publish(held: Held) {
 pub fn hold_drop() {
     if let Some(held) = HELD.with(|h| h.borrow_mut().take()) {
         held_moved();
-        HELD_STATS[2].fetch_add(held.entries.len() as u64, Ordering::Relaxed);
+        // (A chunk's view under `tune fwd_par` is counted apart: `chunk_discard`.)
+        if held.serve_own {
+            HELD_STATS[2].fetch_add(held.entries.len() as u64, Ordering::Relaxed);
+        }
     }
 }
 
 /// [copies forwarded in held stretches, published at their commit, dropped].
 pub static HELD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+// ---- `tune fwd_par` ------------------------------------------------------------------------
+// A level-3 split run that crosses events (`par::Run::fwd`): its helpers' chunks forward the
+// copies they record. Mode 1: the chunk's entries stay in a view of its own thread (its own
+// reads are not served them: `Held::serve_own`) and are published at the chunk's ordered turn,
+// before its batches are submitted, once their inputs are checked against what the earlier parts
+// of the run write (`publish_chunk`); the global entries the chunk's writes meet end then. A
+// chunk that does not commit (cancelled, failed, dropped) forgets its view and the table stays
+// as it was (`chunk_discard`). Mode 2: nothing is made or published; the same steps are
+// counted on what would happen (`shadow_add`, `shadow_turn`).
+
+/// Counters' positions in `FP` (cumulative since boot; `LIVE_PEAK`: since the last status print).
+pub mod fp {
+    pub const RUNS: usize = 0;
+    pub const CHUNKS: usize = 1;
+    pub const MADE: usize = 2;
+    pub const PUBLISHED: usize = 3;
+    pub const REF_INPUTS: usize = 4;
+    pub const REF_UNKNOWN: usize = 5;
+    pub const DISC_CANCELLED: usize = 6;
+    pub const DISC_FAILED: usize = 7;
+    pub const DISC_DROPPED: usize = 8;
+    pub const ENDED: usize = 9;
+    pub const STEP_NS: usize = 10;
+    pub const LIVE_PEAK: usize = 11;
+    pub const IN_SCOPE: usize = 12;
+    pub const COMPUTED: usize = 13;
+    pub const REF_BUSY: usize = 14;
+    pub const REF_RUNW: usize = 15;
+    pub const REF_SHAPE: usize = 16;
+    pub const OUTSIDE: usize = 17;
+    pub const MIS_AB: usize = 18;
+    pub const MIS_RW: usize = 19;
+    pub const SPLIT_REFUSE: usize = 20;
+    pub const SPLIT_RECENT: usize = 21;
+    pub const SPLIT_NONE: usize = 22;
+    pub const CHK_DROPPED: usize = 23;
+    pub const MAIN_BY_HELPER: usize = 24;
+    pub const MAIN_BY_OWN: usize = 25;
+}
+
+pub static FP: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+
+/// One more of counter `i` (`fp`).
+#[inline]
+pub fn note(i: usize) {
+    FP[i].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A copy `tune fwd_par` 2 would have made: its inputs, and the check recorded for the same
+/// dispatch (`add_check`, 0: none).
+struct ShadowEntry {
+    base: u64,
+    bytes: u64,
+    from: Inputs,
+    check: u64,
+}
+
+thread_local! {
+    /// The entries this thread's chunk of a `tune fwd_par` 2 run would have made so far.
+    static SHADOW: RefCell<Vec<ShadowEntry>> = const { RefCell::new(Vec::new()) };
+    /// This thread records such a chunk (`written` ends the entries it would have made too).
+    static SHADOW_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A chunk begins on this thread (every chunk of every run; `mode` is its run's `tune fwd_par`): what an earlier
+/// chunk left (a view a missed path forgot) is dropped. Mode 1 begins the chunk's view, mode 2 its count.
+pub fn chunk_begin(mode: u8) {
+    hold_drop();
+    if mode == 0 {
+        return;
+    }
+    SHADOW.with(|s| s.borrow_mut().clear());
+    SHADOW_ON.with(|c| c.set(mode == 2));
+    note(fp::CHUNKS);
+    if mode == 1 {
+        // (The version starts past every version an earlier view of this thread had: the thread's copy of the
+        // entries is keyed by it and `GEN`, and a chunk's hidden entries are its own.)
+        let version = HELD_EPOCH.with(|e| e.get());
+        HELD.with(|h| *h.borrow_mut() = Some(Held { entries: Vec::new(), hidden: Vec::new(), version, serve_own: false }));
+        held_moved();
+    }
+}
+
+/// The chunk does not commit (`why`: 0 cancelled, 1 failed, 2 dropped): its view and what it
+/// would have made are forgotten, counted by path. The global table is not touched.
+pub fn chunk_discard(why: usize) {
+    let held = HELD.with(|h| h.borrow_mut().take()).map_or(0, |x| {
+        held_moved();
+        x.entries.len()
+    });
+    SHADOW_ON.with(|c| c.set(false));
+    let shadow = SHADOW.with(|s| {
+        let mut s = s.borrow_mut();
+        let n = s.len();
+        s.clear();
+        n
+    });
+    FP[fp::DISC_CANCELLED + why].fetch_add((held + shadow) as u64, Ordering::Relaxed);
+}
+
+/// A chunk's view, taken off its thread at its turn (`publish_chunk`).
+pub struct ChunkView(Held);
+
+/// Takes the chunk's view off this thread.
+pub fn chunk_take() -> Option<ChunkView> {
+    HELD.with(|h| h.borrow_mut().take()).map(|x| {
+        held_moved();
+        ChunkView(x)
+    })
+}
+
+/// The guest ranges a copy was computed from: its control block and source.
+fn input_ranges(f: &Inputs) -> [(u64, u64); 2] {
+    [(f.cb, 8), (f.src, (f.src_words.len() as u64).saturating_sub(1) * f.stride + 4)]
+}
+
+/// The chunk's turn (mode 1): each entry of its view is checked (`check` over its inputs: 0
+/// fine, 1 an earlier part or CP write meets them, 2 a part not known: both refuse that entry
+/// only); then, under one write lock, the global entries it hid go, the global entries that meet
+/// the chunk's own GPU writes (`writes`) go, and the validated entries become global.
+pub fn publish_chunk<'a>(view: Option<ChunkView>, writes: impl FnOnce() -> std::borrow::Cow<'a, super::ranges::Ranges>, check: impl Fn(&[(u64, u64)]) -> u8) {
+    let t = std::time::Instant::now();
+    let (entries, hidden) = view.map_or((Vec::new(), Vec::new()), |v| (v.0.entries, v.0.hidden));
+    let mut ok = Vec::with_capacity(entries.len());
+    for e in entries {
+        match check(&input_ranges(&e.from)) {
+            0 => ok.push(e),
+            1 => note(fp::REF_INPUTS),
+            _ => note(fp::REF_UNKNOWN),
+        }
+    }
+    if !(ok.is_empty() && hidden.is_empty() && COUNT.load(Ordering::Acquire) == 0) {
+        let w = writes();
+        let meets = |e: &Entry| w.overlaps(e.base, 4 * e.words.len() as u64);
+        // (Nothing to publish or hide: the global entries looked at under the read lock first.)
+        if !ok.is_empty() || !hidden.is_empty() || ENTRIES.read().iter().any(meets) {
+            let mut g = ENTRIES.write();
+            g.retain(|e| !hidden.contains(&e.id));
+            let (mut ended, mut main) = (0u64, 0u64);
+            g.retain(|e| {
+                let hit = meets(e);
+                if hit {
+                    ended += 1;
+                    main += (&*e.queue == "gpu-gfx") as u64;
+                }
+                !hit
+            });
+            for e in ok {
+                let end = e.base + 4 * e.words.len() as u64;
+                g.retain(|x| !(x.base < end && e.base < x.base + 4 * x.words.len() as u64));
+                if g.len() >= MAX_ENTRIES {
+                    g.remove(0);
+                }
+                g.push(e);
+                note(fp::PUBLISHED);
+            }
+            FP[fp::ENDED].fetch_add(ended, Ordering::Relaxed);
+            FP[fp::MAIN_BY_HELPER].fetch_add(main, Ordering::Relaxed);
+            FP[fp::LIVE_PEAK].fetch_max(g.len() as u64, Ordering::Relaxed);
+            COUNT.store(g.len(), Ordering::Release);
+            note_span(&g);
+            GEN.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    FP[fp::STEP_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Mode 2: a copy the chunk would have made (counted; `base`, `words`: its destination and
+/// size; `check`: the id of the check recorded for the same dispatch, 0 none).
+pub fn shadow_add(base: u64, words: usize, from: Inputs, check: u64) {
+    note(fp::MADE);
+    SHADOW.with(|s| {
+        let mut s = s.borrow_mut();
+        let bytes = 4 * words as u64;
+        s.retain(|e| !(e.base < base + bytes && base < e.base + e.bytes));
+        if s.len() >= MAX_ENTRIES {
+            s.remove(0);
+        }
+        s.push(ShadowEntry { base, bytes, from, check });
+    });
+}
+
+/// The check recorded for a copy `tune fwd_par` 2 would have refused (inputs written by an
+/// earlier part, a CP write or GPU work in flight): its mismatch is told apart at completion.
+pub fn check_refuse(id: u64) {
+    if id != 0 && CHECK_COUNT.load(Ordering::Acquire) != 0 {
+        if let Some(c) = CHECKS.lock().iter_mut().find(|c| c.id == id) {
+            c.refuse = true;
+        }
+    }
+}
+
+/// Mode 2 at the chunk's turn: `publish_chunk`'s steps, counted and not done.
+pub fn shadow_turn<'a>(writes: impl FnOnce() -> std::borrow::Cow<'a, super::ranges::Ranges>, check: impl Fn(&[(u64, u64)]) -> u8) {
+    SHADOW_ON.with(|c| c.set(false));
+    let v = SHADOW.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if v.is_empty() && COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let mut ok = 0u64;
+    for e in &v {
+        match check(&input_ranges(&e.from)) {
+            0 => ok += 1,
+            r => {
+                note(if r == 1 { fp::REF_INPUTS } else { fp::REF_UNKNOWN });
+                check_refuse(e.check);
+            }
+        }
+    }
+    let w = writes();
+    let g = ENTRIES.read();
+    let (mut ended, mut main) = (0u64, 0u64);
+    for e in g.iter().filter(|e| w.overlaps(e.base, 4 * e.words.len() as u64)) {
+        ended += 1;
+        main += (&*e.queue == "gpu-gfx") as u64;
+    }
+    FP[fp::LIVE_PEAK].fetch_max((g.len() as u64 - ended) + ok, Ordering::Relaxed);
+    drop(g);
+    FP[fp::PUBLISHED].fetch_add(ok, Ordering::Relaxed);
+    FP[fp::ENDED].fetch_add(ended, Ordering::Relaxed);
+    FP[fp::MAIN_BY_HELPER].fetch_add(main, Ordering::Relaxed);
+    FP[fp::STEP_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Whether another recorder's copy over the check's destination was recorded in the check's flip.
+fn recent_other_copy(c: &Check) -> bool {
+    let end = c.base + 4 * c.words.len() as u64;
+    RECENT_COPIES.lock().iter().any(|r| r.3 == c.flip && r.1 < end && c.base < r.1 + r.2 && r.0 != c.queue)
+}
+
+/// The two status lines of `tune fwd_par` (always printed; `live peak` since the last print). The
+/// counters of the readers of a would-publish entry and of the waits on its batch are not kept
+/// (mode 2 would need a table shared by the run's chunks): their slots print 0.
+fn fwd_par_lines() -> String {
+    let f = |i: usize| FP[i].load(Ordering::Relaxed);
+    let peak = FP[fp::LIVE_PEAK].swap(0, Ordering::Relaxed);
+    let discarded = f(fp::DISC_CANCELLED) + f(fp::DISC_FAILED) + f(fp::DISC_DROPPED);
+    format!(
+        "    fwd_par: mode {} runs {} chunks {} made {} published {} refused {} (inputs {} unknown {}) discarded {} (cancelled {} failed {} dropped {}) ended at publish {} step {:.3} ms live peak {}\n\
+         \x20   fwd_par counts: in scope {} computed {} refused at record {} (busy {} run_writes {} shape {}) outside scope {} | readers before turn {} (stopped {} dropped {}) after turn {} | outside waits {} ({:.2} ms) | mismatch committed {} (as before {} rewritten {}) dropped {} (as before {} rewritten {}) | split refuse {} recent {} none {} | checks dropped with chunk {} compared {} | main ended by helper {} by own copy {}\n",
+        super::tune::fwd_par(),
+        f(fp::RUNS),
+        f(fp::CHUNKS),
+        f(fp::MADE),
+        f(fp::PUBLISHED),
+        f(fp::REF_INPUTS) + f(fp::REF_UNKNOWN),
+        f(fp::REF_INPUTS),
+        f(fp::REF_UNKNOWN),
+        discarded,
+        f(fp::DISC_CANCELLED),
+        f(fp::DISC_FAILED),
+        f(fp::DISC_DROPPED),
+        f(fp::ENDED),
+        f(fp::STEP_NS) as f64 / 1e6,
+        peak,
+        f(fp::IN_SCOPE),
+        f(fp::COMPUTED),
+        f(fp::REF_BUSY) + f(fp::REF_RUNW) + f(fp::REF_SHAPE),
+        f(fp::REF_BUSY),
+        f(fp::REF_RUNW),
+        f(fp::REF_SHAPE),
+        f(fp::OUTSIDE),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+        f(fp::MIS_AB) + f(fp::MIS_RW),
+        f(fp::MIS_AB),
+        f(fp::MIS_RW),
+        0,
+        0,
+        0,
+        f(fp::SPLIT_REFUSE),
+        f(fp::SPLIT_RECENT),
+        f(fp::SPLIT_NONE),
+        f(fp::CHK_DROPPED),
+        0,
+        f(fp::MAIN_BY_HELPER),
+        f(fp::MAIN_BY_OWN)
+    )
+}
 
 /// The calling thread records for the graphics queue (its command processor
 /// or one of its parallel workers): its reads may take forwarded words.
@@ -401,7 +696,7 @@ pub fn peek_cover() -> bool {
 /// Whether reads on this thread may take forwarded words now (cheap).
 #[inline]
 pub fn active() -> bool {
-    (COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| !x.entries.is_empty()))) && match HERE.with(|h| h.get()) {
+    (COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| x.serve_own && !x.entries.is_empty()))) && match HERE.with(|h| h.get()) {
         1 => true,
         2 => LATCH.with(|l| l.get()) && !SUSPEND.with(|s| s.get()),
         _ => false,
@@ -442,6 +737,7 @@ fn with_local_span<R>(f: impl FnOnce(&[LocalEntry], (u64, u64)) -> R) -> R {
                 Some(x) => x
                     .entries
                     .iter()
+                    .filter(|_| x.serve_own)
                     .chain(g.iter().filter(|e| !x.hidden.contains(&e.id) && !x.entries.iter().any(|p| p.base < e.base + 4 * e.words.len() as u64 && e.base < p.base + 4 * p.words.len() as u64)))
                     .map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone()))
                     .collect(),
@@ -486,7 +782,8 @@ pub fn view_ranges() -> (u64, u64, u64, usize, [(u64, u64); 8]) {
 fn drop_stale(base: u64) {
     let in_held = HELD.with(|h| {
         let mut h = h.borrow_mut();
-        let Some(x) = h.as_mut() else { return false };
+        // (A chunk's view under `tune fwd_par` serves none of its own entries: a stale word is a global entry's.)
+        let Some(x) = h.as_mut().filter(|x| x.serve_own) else { return false };
         let before = x.entries.len();
         x.entries.retain(|e| e.base != base);
         if x.entries.len() != before {
@@ -607,7 +904,7 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
     // read while it changes can only miss a cover: the reads are then
     // waited for as without forwarding.)
     let (lo, hi) = (SPAN[0].load(Ordering::Acquire), SPAN[1].load(Ordering::Acquire));
-    let held = HELD.with(|h| h.borrow().as_ref().is_some_and(|x| x.entries.iter().any(|e| reads.iter().any(|&(a, n)| e.base < a + n && a < e.base + 4 * e.words.len() as u64))));
+    let held = HELD.with(|h| h.borrow().as_ref().is_some_and(|x| x.serve_own && x.entries.iter().any(|e| reads.iter().any(|&(a, n)| e.base < a + n && a < e.base + 4 * e.words.len() as u64))));
     if !held && !reads.iter().any(|&(a, n)| a < hi && lo < a + n) {
         return None;
     }
@@ -769,6 +1066,11 @@ pub fn written(a: u64, n: u64) {
     if n == 0 {
         return;
     }
+    // (`tune fwd_par` 2: the chunk's entries that would exist end as its own write ends them.)
+    let rec = SHADOW_ON.with(|c| c.get());
+    if rec {
+        SHADOW.with(|s| s.borrow_mut().retain(|e| !(e.base < a + n && a < e.base + e.bytes)));
+    }
     // A held view: its own entries end; global ones are hidden from it.
     let handled = HELD.with(|h| {
         let mut h = h.borrow_mut();
@@ -825,6 +1127,10 @@ pub fn written(a: u64, n: u64) {
                 r.remove(0);
             }
         }
+    }
+    if rec {
+        let main = g.iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64 && &*e.queue == "gpu-gfx").count();
+        FP[fp::MAIN_BY_HELPER].fetch_add(main as u64, Ordering::Relaxed);
     }
     g.retain(|e| !(e.base < a + n && a < e.base + 4 * e.words.len() as u64));
     let ended = before - g.len();
@@ -972,6 +1278,11 @@ unsafe fn read_words(a: u64, out: &mut [u32]) {
 /// block and source can be read now (`busy`: GPU work or a deferred CP write
 /// still writes one of those ranges). (destination base, words).
 pub fn compute(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[(u64, u64)]) -> bool) -> Option<(u64, Vec<u32>, Inputs)> {
+    compute_counted(p, groups, local, busy, true)
+}
+
+/// `compute`, with the refusal counted (`STATS[7]`) or not (`tune fwd_par` 2's own: it changes no count but its own).
+pub fn compute_counted(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[(u64, u64)]) -> bool, count: bool) -> Option<(u64, Vec<u32>, Inputs)> {
     let r = roles(p)?;
     let buf = |i: usize| match p.found.resources.get(i) {
         Some(Resolved::Buffer(v)) => Some(*v),
@@ -982,7 +1293,9 @@ pub fn compute(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[
         return None;
     }
     let refuse = || {
-        STATS[7].fetch_add(1, Ordering::Relaxed);
+        if count {
+            STATS[7].fetch_add(1, Ordering::Relaxed);
+        }
         None
     };
     if local != [64, 1, 1] || groups[1] != 1 || groups[2] != 1 || !plain32(src.format) || !plain32(dst.format) || dst.stride != 4 || src.stride < 4 || src.add_tid || dst.add_tid {
@@ -1116,6 +1429,12 @@ pub fn add(base: u64, words: Vec<u32>, program: u64, hash: u64, from: Inputs, ho
         }
         _ => Arc::from(Vec::new()),
     };
+    if queue == "gpu-gfx" && super::tune::fwd_par() != 0 {
+        // (`tune fwd_par` census: main's entries a later copy of main's ended over part of them.)
+        let part = g.iter().filter(|e| e.base < end && base < e.base + 4 * e.words.len() as u64 && !(e.base == base && e.words.len() as u64 == n) && &*e.queue == "gpu-gfx").count();
+        FP[fp::MAIN_BY_OWN].fetch_add(part as u64, Ordering::Relaxed);
+        FP[fp::LIVE_PEAK].fetch_max(g.len() as u64 + 1, Ordering::Relaxed);
+    }
     g.retain(|e| !(e.base < end && base < e.base + 4 * e.words.len() as u64));
     if g.len() >= MAX_ENTRIES {
         g.remove(0);
@@ -1146,7 +1465,7 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
         }
         v.into()
     };
-    HELD.with(|h| {
+    let own = HELD.with(|h| {
         let mut h = h.borrow_mut();
         let x = h.as_mut().expect("held view");
         let earlier: Arc<[Arc<[u32]>]> = if !super::tune::forward_earlier() {
@@ -1158,6 +1477,8 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
         } else {
             let mut r = RECENT.lock();
             match r.iter().position(|y| y.0 == base && y.1 as u64 == n) {
+                // (A chunk's view copies the shared history: if the chunk is dropped it took none.)
+                Some(i) if !x.serve_own => r[i].2.clone(),
                 Some(i) => r.remove(i).2,
                 None => Arc::from(Vec::new()),
             }
@@ -1172,9 +1493,14 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
         x.entries.push(Entry { id, base, words: words.into(), seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
         x.version += 1;
         held_moved();
+        x.serve_own
     });
     STATS[0].fetch_add(1, Ordering::Relaxed);
-    HELD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    if own {
+        HELD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    } else {
+        FP[fp::MADE].fetch_add(1, Ordering::Relaxed);
+    }
     id
 }
 
@@ -1182,7 +1508,7 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
 /// dispatch on a queue whose copies are not forwarded (`fe2::check_copies`:
 /// a stale source in the mirror shows as words still as before) (`Check`);
 /// its id.
-pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str) -> u64 {
+pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str, fwd: bool) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let n = words.len() as u64;
     let old: Vec<u32> = if super::cp::guest_readable(base, 4 * n) { (0..n).map(|k| unsafe { std::ptr::read_volatile((base + 4 * k) as *const u32) }).collect() } else { Vec::new() };
@@ -1200,7 +1526,7 @@ pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str) ->
     for slot in check_pages(base, 4 * n) {
         slot.fetch_add(1, Ordering::AcqRel);
     }
-    g.push(Check { id, base, words, old, seq: 0, what, queue: queue.into(), helper });
+    g.push(Check { id, base, words, old, seq: 0, what, queue: queue.into(), helper, fwd, flip: super::FRAMES.load(Ordering::Relaxed), refuse: false });
     CHECK_COUNT.store(g.len(), Ordering::Release);
     id
 }
@@ -1234,6 +1560,9 @@ pub fn drop_checks(ids: &[u64]) {
         let keep = !ids.contains(&c.id);
         if !keep {
             check_untrack(c);
+            if c.fwd {
+                FP[fp::CHK_DROPPED].fetch_add(1, Ordering::Relaxed);
+            }
         }
         keep
     });
@@ -1480,6 +1809,19 @@ fn complete_checks(done: u64) {
         CHECK_STATS[2].fetch_add(equal, Ordering::Relaxed);
         CHECK_STATS[3].fetch_add(stale, Ordering::Relaxed);
         CHECK_STATS[4].fetch_add(other, Ordering::Relaxed);
+        if c.fwd && stale + other > 0 {
+            // (A dropped chunk's checks were removed before: only committed ones get here.)
+            FP[fp::MIS_AB].fetch_add(stale, Ordering::Relaxed);
+            FP[fp::MIS_RW].fetch_add(other, Ordering::Relaxed);
+            let class = if c.refuse {
+                fp::SPLIT_REFUSE
+            } else if recent_other_copy(&c) {
+                fp::SPLIT_RECENT
+            } else {
+                fp::SPLIT_NONE
+            };
+            FP[class].fetch_add(stale + other, Ordering::Relaxed);
+        }
         if c.helper {
             HELPER_CHECKS[1].fetch_add(equal, Ordering::Relaxed);
             HELPER_CHECKS[2].fetch_add(stale, Ordering::Relaxed);
@@ -1504,7 +1846,7 @@ pub fn status_line() -> String {
         format!("    compute-queue reads: {} stage syncs forwarded ({} pieces), {} refused (later writer, unsubmitted or CP write), {} prepared again (words moved), {} check mismatches\n", f[0], f[1], f[2], f[3], f[4])
     };
     if s[0] == 0 && s[7] == 0 {
-        return foreign;
+        return foreign + &fwd_par_lines();
     }
     let names: std::collections::HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
     let mut owners: Vec<(u8, u64, u64)> = (0..256usize).map(|i| (i as u8, BY_OWNER[i][0].load(Ordering::Relaxed), BY_OWNER[i][1].load(Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
@@ -1524,6 +1866,7 @@ pub fn status_line() -> String {
         HELD_STATS[2].load(Ordering::Relaxed),
         owners.join(", ")
     ) + &foreign
+        + &fwd_par_lines()
 }
 
 #[cfg(test)]
@@ -1604,6 +1947,151 @@ mod foreign_tests {
         assert_eq!(uncovered_foreign(&[(0x1000, 16)], true, |_, _, _| true), Cover::None);
         // ... and its `uncovered` is as before (the pieces covered, no writer check).
         assert_eq!(uncovered(&[(0x1000, 32)]), Some(Vec::new()));
+        HERE.with(|h| h.set(0));
+        set_entries(&[]);
+    }
+
+    fn inputs_at(src: u64) -> Inputs {
+        Inputs { src, stride: 4, src_words: vec![0; 4], cb: 0x6000, count: 4, modulus: 4 }
+    }
+
+    /// A copy of 4 words of 7 into `base`, recorded on a view, from the source at `src`.
+    fn view_add(id: u64, base: u64, src: u64) {
+        add_held(id, base, vec![7; 4], 1, 1, inputs_at(src), "test", "gpu-gfx-par0", Arc::from(vec![0u32; 4]));
+    }
+
+    fn ids() -> Vec<u64> {
+        ENTRIES.read().iter().map(|e| e.id).collect()
+    }
+
+    fn ranges_of(r: &[(u64, u64)]) -> super::super::ranges::Ranges {
+        let mut w = super::super::ranges::Ranges::new();
+        for &(a, n) in r {
+            w.insert(a, n);
+        }
+        w
+    }
+
+    #[test]
+    fn view_publishes_only_validated_entries() {
+        let _s = SERIAL.lock();
+        set_entries(&[]);
+        RECENT.lock().clear();
+        chunk_begin(1);
+        view_add(101, 0x2000, 0x5000);
+        view_add(102, 0x2100, 0x7000);
+        view_add(103, 0x2200, 0x5100);
+        // (Nothing is global before the turn: the view's own entries are the thread's.)
+        assert!(ids().is_empty());
+        let n = |i: usize| FP[i].load(Ordering::Relaxed);
+        let (inputs, unknown, published) = (n(fp::REF_INPUTS), n(fp::REF_UNKNOWN), n(fp::PUBLISHED));
+        let check = |r: &[(u64, u64)]| if r.iter().any(|&(a, l)| a < 0x7010 && 0x7000 < a + l) { 1 } else if r.iter().any(|&(a, l)| a < 0x5110 && 0x5100 < a + l) { 2 } else { 0 };
+        publish_chunk(chunk_take(), || std::borrow::Cow::Owned(ranges_of(&[])), check);
+        assert_eq!(ids(), vec![101]);
+        assert_eq!((n(fp::REF_INPUTS) - inputs, n(fp::REF_UNKNOWN) - unknown, n(fp::PUBLISHED) - published), (1, 1, 1));
+        assert!(!held());
+        assert_eq!(COUNT.load(Ordering::Acquire), 1);
+        set_entries(&[]);
+    }
+
+    #[test]
+    fn hit_on_an_earlier_part_refuses_one_entry() {
+        let _s = SERIAL.lock();
+        set_entries(&[]);
+        RECENT.lock().clear();
+        // Parts 0 (main's own) and 1 (chunk 0) known; part 2 (chunk 1) not.
+        let ev = super::super::par::RunWrites::new(3, 0);
+        ev.publish(0, ranges_of(&[(0x7000, 0x40)]));
+        ev.publish(1, ranges_of(&[]));
+        let verdict = |i: usize, cpw: &[(u64, u64)], r: &[(u64, u64)]| super::super::par::fwd_inputs_verdict(Some(&ev), i, cpw, r);
+        assert_eq!(verdict(1, &[], &[(0x7000, 16)]), 1);
+        assert_eq!(verdict(1, &[], &[(0x5000, 16)]), 0);
+        // A CP write of the run before the chunk meets them.
+        assert_eq!(verdict(1, &[(0x5008, 4)], &[(0x5000, 16)]), 1);
+        // A part not known counts as a hit; no registry at all, too.
+        assert_eq!(verdict(2, &[], &[(0x5000, 16)]), 2);
+        assert_eq!(super::super::par::fwd_inputs_verdict(None, 0, &[], &[(0x5000, 16)]), 2);
+        // Chunk 0 (turn 1): one entry reads what part 0 writes, the other does not.
+        chunk_begin(1);
+        view_add(111, 0x2000, 0x5000);
+        view_add(112, 0x2100, 0x7000);
+        publish_chunk(chunk_take(), || std::borrow::Cow::Owned(ranges_of(&[])), |r| verdict(1, &[], r));
+        assert_eq!(ids(), vec![111]);
+        set_entries(&[]);
+    }
+
+    #[test]
+    fn end_at_publish_removes_what_the_chunks_writes_meet() {
+        let _s = SERIAL.lock();
+        set_entries(&[(0x1000, 16, 5), (0x4000, 4, 6)]);
+        RECENT.lock().clear();
+        // Another chunk's entry became global after this chunk wrote over it (so it hid nothing).
+        chunk_begin(1);
+        let ended = FP[fp::ENDED].load(Ordering::Relaxed);
+        let g0 = GEN.load(Ordering::Acquire);
+        publish_chunk(chunk_take(), || std::borrow::Cow::Owned(ranges_of(&[(0x1020, 8)])), |_| 0);
+        assert_eq!(ids(), vec![2]);
+        assert_eq!(FP[fp::ENDED].load(Ordering::Relaxed) - ended, 1);
+        assert_ne!(GEN.load(Ordering::Acquire), g0);
+        // A chunk whose writes meet nothing changes nothing (no new generation).
+        chunk_begin(1);
+        let g0 = GEN.load(Ordering::Acquire);
+        publish_chunk(chunk_take(), || std::borrow::Cow::Owned(ranges_of(&[(0x8000, 8)])), |_| 0);
+        assert_eq!(ids(), vec![2]);
+        assert_eq!(GEN.load(Ordering::Acquire), g0);
+        set_entries(&[]);
+    }
+
+    #[test]
+    fn dropped_chunk_leaves_the_table_unchanged() {
+        let _s = SERIAL.lock();
+        set_entries(&[(0x1000, 16, 5)]);
+        // The shared history of an earlier copy into the destination the chunk copies to.
+        let hist: Arc<[Arc<[u32]>]> = Arc::from(vec![Arc::<[u32]>::from(vec![1u32; 4])]);
+        {
+            let mut r = RECENT.lock();
+            r.clear();
+            r.push((0x3000, 4, hist));
+        }
+        let g0 = GEN.load(Ordering::Acquire);
+        chunk_begin(1);
+        // Its write over the global entry hides it from the chunk only.
+        written(0x1000, 8);
+        view_add(121, 0x3000, 0x5000);
+        let dropped = FP[fp::DISC_DROPPED].load(Ordering::Relaxed);
+        chunk_discard(2);
+        assert!(!held());
+        assert_eq!(ids(), vec![1]);
+        assert_eq!(COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(GEN.load(Ordering::Acquire), g0);
+        // The history was copied, not taken.
+        assert_eq!(RECENT.lock().len(), 1);
+        assert_eq!(FP[fp::DISC_DROPPED].load(Ordering::Relaxed) - dropped, 1);
+        set_entries(&[]);
+        RECENT.lock().clear();
+    }
+
+    #[test]
+    fn own_entries_are_hidden_from_a_chunks_thread() {
+        let _s = SERIAL.lock();
+        // (A global entry elsewhere keeps the thread's reads active.)
+        set_entries(&[(0x9000, 4, 5)]);
+        RECENT.lock().clear();
+        enable_here();
+        // Main's held view serves its own entries.
+        hold_begin();
+        view_add(131, 0x2000, 0x5000);
+        assert_eq!(word_or(0x2000, 0), 7);
+        assert_eq!(uncovered(&[(0x2000, 16)]), Some(Vec::new()));
+        hold_drop();
+        // A chunk's view does not: memory as without it.
+        chunk_begin(1);
+        view_add(132, 0x2000, 0x5000);
+        assert_eq!(word_or(0x2000, 0), 0);
+        assert_eq!(uncovered(&[(0x2000, 16)]), None);
+        // ... and the global entries are served still.
+        assert_eq!(word_or(0x9000, 0), 7);
+        chunk_discard(2);
         HERE.with(|h| h.set(0));
         set_entries(&[]);
     }

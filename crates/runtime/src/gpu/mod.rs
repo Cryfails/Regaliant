@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 270] = [
+    static ALL: [Tunable; 271] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -308,6 +308,7 @@ pub mod tune {
     Tunable { name: "rc3_rdexact", env: "DS_RC3_RDEXACT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "pipe_cp", env: "DS_PIPE_CP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rd_name", env: "DS_RD_NAME", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "fwd_par", env: "DS_FWD_PAR", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2287,6 +2288,15 @@ pub mod tune {
     #[inline]
     pub fn rd_name() -> u64 {
         get(269)
+    }
+
+    /// `fwd_par`: a level-3 split run that crosses events (`run_cross` 3, `Run::l3` with `Run::ev`) forwards the copies its
+    /// helpers record. 1: each chunk keeps them in a view of its own thread and publishes them at its ordered turn,
+    /// checked against what the earlier parts write (`forward::publish_chunk`); 2: counts that and changes nothing;
+    /// 0 off. Read once for each run at its plan. Live.
+    #[inline]
+    pub fn fwd_par() -> u8 {
+        get(270).min(2) as u8
     }
 
     /// `forward_compute` is not 0.

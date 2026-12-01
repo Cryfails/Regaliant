@@ -583,6 +583,13 @@ impl Run {
     /// another thread is either seen by the drain here or the raiser's drain finds the entry.
     fn drain(&self, main: bool) {
         let mut g = self.parked.lock();
+        self.drain_locked(&mut g, main);
+    }
+
+    /// `drain` with the parked set's lock already held (`park`, and the old path's post in
+    /// `commit` and `segment_post`): the entry or the post and its drain are one step, so the
+    /// mode 2 watchdog (`lost_commit`) never sees a granted chunk parked between them.
+    fn drain_locked(&self, g: &mut parking_lot::MutexGuard<'_, Vec<Option<Parked>>>, main: bool) {
         loop {
             // (The turn passes chunk c only after chunk c - 1 is posted, or by main's grant of c,
             // which follows its collect of c - 1: so `posted` is the next chunk to push.)
@@ -626,8 +633,7 @@ impl Run {
         }
         COMMIT[1].fetch_add(1, Ordering::Relaxed);
         g[i] = Some(p);
-        drop(g);
-        self.drain(false);
+        self.drain_locked(&mut g, false);
     }
 
     /// Mode 2: one order fault (`FAULT_KINDS`), counted, the first 32 logged.
@@ -1000,8 +1006,11 @@ impl Run {
         // (`tune turn_commit`: the chunks parked that have no turn are dropped; those below the turn
         // are pushed by the thread that gave it, which this waits for.)
         if self.commit_mode != 0 {
+            // (The turn read under the lock: a raiser's drain holds it from its raise to its pushes.)
+            let mut g = self.parked.lock();
             let turn = self.turn.load(Ordering::SeqCst);
-            let gone: Vec<Parked> = self.parked.lock().iter_mut().enumerate().filter(|(i, _)| *i >= turn).filter_map(|(_, x)| x.take()).collect();
+            let gone: Vec<Parked> = g.iter_mut().enumerate().filter(|(i, _)| *i >= turn).filter_map(|(_, x)| x.take()).collect();
+            drop(g);
             for p in gone {
                 super::exec::drop_packed(p.packed);
                 COMMIT[10].fetch_add(1, Ordering::Relaxed);
@@ -1731,6 +1740,8 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         lap4(&mut t);
         return;
     }
+    // (`tune turn_commit`: the post and the drain behind it under the parked set's lock, one step.)
+    let pg = if run.commit_mode != 0 { Some(run.parked.lock()) } else { None };
     if run.commit_mode == 2 {
         run.order_old(i, done.last);
     }
@@ -1741,8 +1752,8 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         run.notify();
     }
     // (`tune turn_commit`: the chunks parked behind it that its end gave their turn.)
-    if run.commit_mode != 0 {
-        run.drain(false);
+    if let Some(mut g) = pg {
+        run.drain_locked(&mut g, false);
     }
     lap4(&mut t);
 }
@@ -1791,6 +1802,8 @@ fn segment_post(run: &Run, i: usize, s: &Steal, last: usize, done: Done, rec: u6
     STEAL[11].fetch_add(1, Ordering::Relaxed);
     super::flightrec::stolen(a.moved);
     let stopped = done.stopped;
+    // (`tune turn_commit`: as in `commit`, the post and its drain one step.)
+    let pg = if run.commit_mode != 0 { Some(run.parked.lock()) } else { None };
     if run.commit_mode == 2 {
         run.order_old(i, a.last);
     }
@@ -1799,8 +1812,8 @@ fn segment_post(run: &Run, i: usize, s: &Steal, last: usize, done: Done, rec: u6
     if !(stopped.is_none() && run.pass_turn(i + 2, false)) {
         run.notify();
     }
-    if run.commit_mode != 0 {
-        run.drain(false);
+    if let Some(mut g) = pg {
+        run.drain_locked(&mut g, false);
     }
     if !final_share {
         run.steal_notify();

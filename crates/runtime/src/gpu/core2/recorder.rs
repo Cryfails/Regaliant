@@ -99,9 +99,13 @@ fn thread_main(i: usize, name: &str) {
 fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVersion>]>) -> RecOut {
     // (Read before anything is recorded: the committer compares them, draft 1c 4a, 4b, 4e.)
     let tune_gen = super::super::tune::generation();
+    // (S5: read once per piece, beside it: a change moves the generation, check 4a re-records a piece
+    // recorded under the old value.)
+    let up = super::super::tune::core2_up();
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let lookup_gen = super::super::images::LOOKUP_GEN.load(Ordering::Acquire);
     cp.core2_load(&p.start.walk, p.part + 1);
+    cp.core2_set_up(up);
     // The view the recorder's front end 2 checks as of: the piece's planned one, raised to the view
     // the committer holds now (the waits it passed took in their writers' views, draft 1i
     // continued) and to what the holds lifted before it raise (promise views, writer views, a new

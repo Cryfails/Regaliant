@@ -235,6 +235,11 @@ pub fn refusal() -> Option<&'static str> {
     if super::tune::rec_up() != 0 {
         return Some("rec_up is not 0");
     }
+    if super::tune::core2_up() != 0 && super::tune::fuse_war() >= 4 {
+        // (A recorded upload's `fuse_war` mark, `FW_UP_PENDING`, is set at record and stays when its batch is
+        // dropped: refused rather than cleared in `drop_packed`.)
+        return Some("fuse_war is 4 or more with core2_up 1 or more");
+    }
     if super::tune::split_every() != 0 {
         return Some("split_every is not 0");
     }

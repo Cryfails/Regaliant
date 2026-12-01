@@ -11922,6 +11922,13 @@ impl Cp {
         }
     }
 
+    /// Core2 S5: `tune core2_up` as the recorder read it for its piece.
+    pub(super) fn core2_set_up(&mut self, up: u64) {
+        if let Some(e) = self.exec.as_mut() {
+            e.set_core2_up(up);
+        }
+    }
+
     /// Core2: what the recorder's piece kept (`Exec::rec2_take`).
     pub(super) fn core2_rec_take(&mut self) -> super::exec::Rec2Kept {
         self.exec.as_mut().map(|e| e.rec2_take()).unwrap_or_default()

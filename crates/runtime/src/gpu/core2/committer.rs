@@ -92,9 +92,10 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
         return String::new();
     }
     let ms = |i: usize| RC_PARTS[i].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
+    let per = |i: usize| k(i) as f64 / flips;
     let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
     format!(
-        "result check ms a flip by part (tune core2_rck {}): gens 4e {:.3}, 4f confirm {:.3}, 4f served {:.3}, 4g {:.3}, 4h {:.3}, shadow {:.3}, uploads {:.3}, rest {:.3}; version input walks a flip {:.1}, entries per walk {:.1}, of them at or after p0 {:.1}; served-read history passes a flip {:.1}, entries per pass {:.1}",
+        "result check ms a flip by part (tune core2_rck {}): gens 4e {:.3}, 4f confirm {:.3}, 4f served {:.3}, 4g {:.3}, 4h {:.3}, shadow {:.3}, uploads {:.3}, rest {:.3}; version input walks a flip {:.1}, entries per walk {:.1}, of them at or after p0 {:.1}; served-read history passes a flip {:.1}, entries per pass {:.1}; recorder version input walks a flip {:.1}, entries per walk {:.1}, versions decided from them a flip {:.1}",
         super::super::tune::core2_rck(),
         ms(RC_GENS),
         ms(RC_CONFIRM),
@@ -108,7 +109,10 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
         mean(k(exec::K_VIN_ENTRIES), k(exec::K_VIN_WALKS)),
         mean(k(exec::K_VIN_AFTER), k(exec::K_VIN_WALKS)),
         k(exec::K_HE_PASSES) as f64 / flips,
-        mean(k(exec::K_HE_ENTRIES), k(exec::K_HE_PASSES))
+        mean(k(exec::K_HE_ENTRIES), k(exec::K_HE_PASSES)),
+        per(exec::K_VIN_PRE),
+        mean(k(exec::K_VIN_PRE_ENTRIES), k(exec::K_VIN_PRE)),
+        per(exec::K_VIN_PRE_USED)
     )
 }
 
@@ -767,7 +771,13 @@ impl Committer {
         if serve {
             rc.to(RC_CONFIRM);
             if !p.versions.list.is_empty() {
-                self.vt.confirm_recorded(p, upto, wlog);
+                // (Lane RCK, `tune core2_rck` 3 and up: the recorder's walks of the version inputs, while the
+                // pre-check holds, as for 4g and 4h below.)
+                let vpre = match pre {
+                    Some(c) if super::super::tune::core2_rck() >= 3 && super::super::tune::core2_hist() != 0 && super::super::tune::core2_prune() != 0 && exec::hist_pre_valid(c) => Some(c),
+                    _ => None,
+                };
+                self.vt.confirm_recorded(p, upto, wlog, vpre);
             }
             rc.to(RC_SERVED);
             if !reads.versions.is_empty() {

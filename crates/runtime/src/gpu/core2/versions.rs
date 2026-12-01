@@ -107,6 +107,33 @@ fn one(a: u64, n: u64) -> Ranges {
     r
 }
 
+/// The ranges a version read from guest memory less those it read through earlier versions (the ranges
+/// `why_not_inputs` walks the history over).
+pub(super) fn version_inputs(v: &Version) -> Ranges {
+    let mut inp = Ranges::new();
+    for &(a, n) in &v.inputs {
+        inp.insert(a, n);
+    }
+    for t in &v.through {
+        inp.remove(t.lo, t.hi - t.lo);
+    }
+    inp
+}
+
+/// The first write at or after `p0` over `inp`, walked from the front of the history. Lane RCK, `tune
+/// core2_rck` 1 and up, counting: the walks, their entries, and those of them at or after `p0`.
+fn front_walk(inp: &Ranges, p0: u64) -> Option<exec::HistHit> {
+    if super::super::tune::core2_rck() >= 1 {
+        let (h, walked, after) = exec::hist_hit_stat(inp, p0);
+        exec::rck_add(exec::K_VIN_WALKS, 1);
+        exec::rck_add(exec::K_VIN_ENTRIES, walked);
+        exec::rck_add(exec::K_VIN_AFTER, after);
+        h
+    } else {
+        exec::hist_hit(inp, p0)
+    }
+}
+
 impl VersionTable {
     fn put(&mut self, vid: u64, st: VState) {
         if self.map.insert(vid, st).is_none() {
@@ -279,27 +306,24 @@ impl VersionTable {
 
     /// Why `v` cannot be confirmed from its inputs (None: it can): the first inputs check, from its
     /// own `p0` on and in its own piece.
-    fn why_not_inputs(&self, v: &Version, wlog: &WLog) -> Option<usize> {
+    ///
+    /// Lane RCK, `tune core2_rck` 3 and up: `pre` is the recorder's pre-check, valid (`result_check` passes it
+    /// only then). A version it walked the inputs of takes the recorder's hit, else the first write of the
+    /// entries pushed after its walk.
+    fn why_not_inputs(&self, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>) -> Option<usize> {
         if v.p0 == 0 {
             return Some(VR_UNPLANNED);
         }
-        let mut inp = Ranges::new();
-        for &(a, n) in &v.inputs {
-            inp.insert(a, n);
-        }
-        for t in &v.through {
-            inp.remove(t.lo, t.hi - t.lo);
-        }
+        let inp = version_inputs(v);
         if !inp.is_empty() {
-            // (Lane RCK, `tune core2_rck` 1 and up, counting: the same walk with its entries counted.)
-            let hit = if super::super::tune::core2_rck() >= 1 {
-                let (h, walked, after) = exec::hist_hit_stat(&inp, v.p0);
-                exec::rck_add(exec::K_VIN_WALKS, 1);
-                exec::rck_add(exec::K_VIN_ENTRIES, walked);
-                exec::rck_add(exec::K_VIN_AFTER, after);
-                h
-            } else {
-                exec::hist_hit(&inp, v.p0)
+            let lvl = super::super::tune::core2_rck();
+            let rec = if lvl >= 3 { pre.and_then(|c| c.vin.iter().find(|e| e.0 == v.id).map(|e| (c, e.1))) } else { None };
+            let hit = match rec {
+                Some((c, h)) => {
+                    exec::rck_add(exec::K_VIN_PRE_USED, 1);
+                    h.or_else(|| exec::hist_hit_from(&inp, v.p0, c.start))
+                }
+                None => front_walk(&inp, v.p0),
             };
             if hit.is_some() {
                 return Some(VR_INPUTS);
@@ -312,8 +336,8 @@ impl VersionTable {
     }
 
     /// Why a version a recorder recorded cannot be confirmed (None: it can).
-    fn why_not(&self, p: &Piece, v: &Version, wlog: &WLog) -> Option<usize> {
-        if let Some(r) = self.why_not_inputs(v, wlog) {
+    fn why_not(&self, p: &Piece, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>) -> Option<usize> {
+        if let Some(r) = self.why_not_inputs(v, wlog, pre) {
             return Some(r);
         }
         for t in &v.through {
@@ -342,9 +366,9 @@ impl VersionTable {
 
     /// Confirms the versions a recorder recorded, those of `p` at packets before `upto` (the
     /// committer runs the rest): each that passes is pending until its batch is dated.
-    pub(super) fn confirm_recorded(&mut self, p: &Piece, upto: u64, wlog: &Arc<WLog>) {
+    pub(super) fn confirm_recorded(&mut self, p: &Piece, upto: u64, wlog: &Arc<WLog>, pre: Option<&exec::PreCheck>) {
         for v in p.versions.list.iter().filter(|v| v.pos < upto) {
-            match self.why_not(p, v, wlog) {
+            match self.why_not(p, v, wlog, pre) {
                 None => self.set_pending(v.id, v.pos, wlog.clone(), false, &v.seq),
                 Some(r) => {
                     v.seq.store(u64::MAX, Ordering::Release);
@@ -361,7 +385,7 @@ impl VersionTable {
             let why = match m.get(k).copied().unwrap_or(Match::NoExec) {
                 Match::Differ => Some(VR_DIFFER),
                 Match::NoExec => Some(VR_NO_EXEC),
-                Match::Agree => self.why_not_inputs(v, log),
+                Match::Agree => self.why_not_inputs(v, log, None),
             };
             match why {
                 None => self.set_pending(v.id, v.pos, log.clone(), true, &v.seq),

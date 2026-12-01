@@ -1043,6 +1043,22 @@ pub(super) enum ScoutStop {
 thread_local! {
     /// The memory words the scout's chunk walk reads (`walk_rd32`; None: not recording).
     static WALK_READS: std::cell::RefCell<Option<Vec<(u64, u32)>>> = const { std::cell::RefCell::new(None) };
+    /// Core2 (`tune core2_ind`): the walk leaves the records of eligible indirect draws unread.
+    static WALK_IND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an indirect draw packet names no SGPR the CPU would have to fill from its record: no
+/// base-vertex location, the start instance in the vertex stage's user data or not named.
+/// (`opcode` one of the four indirect draws; `p` its words.)
+fn ind_eligible(st: &ChunkState, opcode: u32, p: &dyn Fn(u64) -> u32) -> bool {
+    const GS_USER_DATA: u32 = 0x8C;
+    let multi = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
+    let (vtx_loc, mut inst_loc) = if multi { (p(1) & 0xFFFF, p(2) & 0xFFFF) } else { (p(1) & 0xFFFF, p(1) >> 16) };
+    if inst_loc == 0 {
+        let r = ScanRegs { sh: &st.regs.sh, ctx: &st.regs.ctx };
+        inst_loc = crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s);
+    }
+    vtx_loc == 0 && (inst_loc == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc))
 }
 
 /// A word of memory the walk of a command stream reads (indirect draws' arguments, loaded
@@ -5041,6 +5057,10 @@ impl Cp {
                 }
             }
             op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
+                // (Core2, `tune core2_ind`: the card reads the record; no register is set.)
+                if WALK_IND.with(|c| c.get()) && ind_eligible(st, opcode, p) {
+                    return;
+                }
                 // The base vertex and start instance the packet hands to user SGPRs.
                 let a = st.draw_indirect_base + p(0) as u64;
                 let (bytes, k) = if opcode == op::DRAW_INDEX_INDIRECT { (20, 3) } else { (16, 2) };
@@ -5076,6 +5096,13 @@ impl Cp {
                 }
                 let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
                 let id_enable = p(3) & (1 << 31) != 0;
+                if WALK_IND.with(|c| c.get()) && ind_eligible(st, opcode, p) {
+                    // (The card reads the records: only the draw id is known, the last one.)
+                    if id_enable && id_loc != 0 && p(3) & (1 << 30) == 0 && p(4) > 0 {
+                        put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
+                    }
+                    return;
+                }
                 let mut count = p(4);
                 if p(3) & (1 << 30) != 0 {
                     let ca = addr64(p(5), p(6));
@@ -8345,6 +8372,9 @@ impl Cp {
                 op::COPY_DATA if (p(0) >> 8) & 0xF == 0 => return Err("COPY_DATA to a register"),
                 op::COND_EXEC => return Err("COND_EXEC"),
                 op::INDIRECT_BUFFER => return Err("indirect buffer"),
+                op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if WALK_IND.with(|c| c.get()) && ind_eligible(&w.st, opcode, p) => {
+                    Self::apply_state::<REC>(&mut w.st, opcode, n, p);
+                }
                 op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
                     let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
                     let inst_loc = if inst_loc != 0 {
@@ -8533,12 +8563,12 @@ impl Cp {
             }
         }
         let _full = FullLap(laps);
-        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16) });
+        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16), card: None });
         if self.last_draw == super::exec::NEEDS_CPU_ARGS {
             ia(IA_ARGBASE + 2);
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
-            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None });
+            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, card: None });
             return std::mem::take(&mut self.last_draw);
         }
         self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
@@ -8720,9 +8750,9 @@ impl Cp {
                 ia_index(w[0], self.index_count, sz);
             }
             let (args, bv, si) = if indexed {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])
+                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
             } else {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3])
+                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);
@@ -9565,9 +9595,9 @@ impl Cp {
                 let mut multi: Option<std::borrow::Cow<'static, str>> = None;
                 let mut indirect: Option<String> = None;
                 let args = match opcode {
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None }),
+                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
@@ -9602,7 +9632,7 @@ impl Cp {
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
-                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3]))
+                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3]))
                         } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             if w[0] == 0 || w[1] == 0 {
                                 ia(IA_ZERO1 + 1);
@@ -9635,7 +9665,7 @@ impl Cp {
                                     if sz.is_some() {
                                         ia(IA_ARGBASE + 1);
                                     }
-                                    sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4]))
+                                    sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4]))
                                 }
                             }
                         } else {
@@ -11659,6 +11689,7 @@ impl Cp {
     /// The planner's walk of the command buffer at `addr` (`size` dwords) from `from`: each
     /// packet goes to `sink`; the state effects are those of `walk_packet`.
     pub(super) fn core2_walk(w: &mut WalkState, addr: u64, size: u32, from: u64, sink: &mut dyn WalkSink) -> WalkEnd {
+        WALK_IND.with(|c| c.set(super::tune::core2_ind() != 0));
         let end = addr + 4 * size as u64;
         if !guest_readable(addr, 4 * size as u64) {
             return WalkEnd::Bad("command buffer not mapped", from);
@@ -11780,6 +11811,24 @@ impl Cp {
             return true;
         }
         false
+    }
+
+    /// The class of an indirect draw packet for `tune core2_ind`: (kind: 1 single indexed, 2 single
+    /// non-indexed, 3 multi; 0 none), and whether the card can read its record (false: the
+    /// packet names SGPRs the CPU would fill from it, or a multi draw takes its count from memory
+    /// and needs a draw id).
+    pub(super) fn core2_ind_class(w: &WalkState, opcode: u32, p: &dyn Fn(u64) -> u32) -> (u8, bool) {
+        let kind = match opcode {
+            op::DRAW_INDEX_INDIRECT => 1,
+            op::DRAW_INDIRECT => 2,
+            op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => 3,
+            _ => return (0, true),
+        };
+        let mut ok = ind_eligible(&w.st, opcode, p);
+        if kind == 3 && p(3) & (1 << 30) != 0 && p(3) & (1 << 31) != 0 && p(3) & 0xFFFF != 0 {
+            ok = false;
+        }
+        (kind, ok)
     }
 
     pub(super) fn core2_readable(a: u64, bytes: u64) -> bool {

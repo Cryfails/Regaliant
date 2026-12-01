@@ -392,6 +392,20 @@ pub struct DrawArgs {
     /// read, drawn with `first_instance` as Vulkan's first instance (`tune
     /// cpu_args_base`); None: any start instance is in that word's register.
     pub base_inst: Option<u16>,
+    /// Core2 (`tune core2_ind`): the card reads the record; None: the CPU read it.
+    pub card: Option<CardArgs>,
+}
+
+/// An indirect draw whose record the card reads from the mirror (`tune core2_ind`).
+#[derive(Clone, Copy, Debug)]
+pub struct CardArgs {
+    /// Guest address of the first record.
+    pub record: u64,
+    pub indexed: bool,
+    /// Records (1: a single draw).
+    pub count: u32,
+    /// Bytes between records.
+    pub stride: u32,
 }
 
 

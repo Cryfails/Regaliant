@@ -531,6 +531,18 @@ impl WalkSink for Planner {
             }
             _ => {}
         }
+        let (ind_kind, ind_ok) = Cp::core2_ind_class(w, opc, p);
+        if ind_kind != 0 {
+            use super::ind::{I_ELIGIBLE, I_HORIZON, I_PLAN, count as icount};
+            icount(I_PLAN + ind_kind as usize - 1);
+            if ind_ok {
+                icount(I_ELIGIBLE + ind_kind as usize - 1);
+            } else if super::super::tune::core2_ind() != 0 {
+                // The SGPR value is card data: the committer runs this draw itself (4.1).
+                icount(I_HORIZON);
+                return self.horizon(pkt, w, "indirect draw SGPRs");
+            }
+        }
         self.ensure_open(at, w);
         match opc {
             op::RELEASE_MEM => {

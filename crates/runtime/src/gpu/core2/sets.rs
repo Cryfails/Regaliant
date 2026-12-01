@@ -99,6 +99,14 @@ pub struct ReadSet {
     pub metas: Vec<(ImageKey, u64, [u32; 2])>,
     /// The words it was served from planner versions, one entry per version (draft 1g point 2).
     pub versions: Vec<VRead>,
+    /// `tune core2_x3n` (counting): the CPU reads by kind (`rr3::KINDS`) with the sequence at the read
+    /// (address, bytes, kind, sequence), the sequence at the end of the record, the image cache's
+    /// pending generation at its start, and the placed ranges as (start, length). Empty or 0 while
+    /// the tune was 0 at the record.
+    pub cpu_tags: Vec<(u64, u64, u8, u64)>,
+    pub rec_end_seq: u64,
+    pub pend_gen0: u64,
+    pub raw_placed: Vec<(u64, u64)>,
 }
 
 /// What a piece took from one planner version: the version, its piece, the ranges (merged), the

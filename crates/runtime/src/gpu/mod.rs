@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 266] = [
+    static ALL: [Tunable; 267] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -304,6 +304,7 @@ pub mod tune {
     Tunable { name: "run_cross", env: "DS_RUN_CROSS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_guard", env: "DS_RUN_GUARD", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_mask", env: "DS_RC3_MASK", default: 7, value: AtomicU64::new(UNSET) },
+    Tunable { name: "rc3_label", env: "DS_RC3_LABEL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2231,6 +2232,19 @@ pub mod tune {
     #[inline]
     pub fn rc3_mask() -> u64 {
         get(265)
+    }
+
+    /// `rc3_label` (test switch, read only at `run_cross` >= 3, applies only to the label writes level 3
+    /// crosses, WRITE_DATA and RELEASE_MEM): how a split run's crossed label write is done. 0: by the GPU
+    /// in the chunk's batch (a pending own-queue GPU write on the range, its write-back and barriers).
+    /// 1: no GPU write; the chunk keeps (address, value, size) entries, which the main command processor
+    /// attaches at the chunk's turn as CPU writes done when the chunk's batch completes (`Cp::effect`, as
+    /// a serial CP write after a flush). 2: the CPU writes them at the chunk's turn, when its batch is
+    /// submitted (test only: the label may be seen before the GPU work before it completed). A wait for
+    /// the label later in the run stays passed by order. Live: read at each plan.
+    #[inline]
+    pub fn rc3_label() -> u64 {
+        get(266)
     }
 
     /// `forward_compute` is not 0.

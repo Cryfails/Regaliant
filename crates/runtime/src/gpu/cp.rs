@@ -435,6 +435,10 @@ pub struct Cp {
     /// and label waits met by a write earlier in the run; the waits' packets (ascending, the
     /// `own_waits`). None: an ordinary run (`par::Run::x3_own`).
     pub x3_own: Option<std::sync::Arc<[u64]>>,
+    /// A parallel worker (`tune rc3_label`, `par::Run::label`): 1 or 2, the run's crossed label writes
+    /// are kept as entries for the main command processor (`l3_labels`) instead of written on the GPU.
+    l3_label: u8,
+    l3_labels: Vec<super::par::LabelEntry>,
     /// The main graphics CP (`tune run_cross`, counters only): the label it wrote last by
     /// WRITE_DATA or RELEASE_MEM (address, `last_seq_now` after it) until its wait or another label.
     self_lbl: Option<(u64, u64)>,
@@ -1558,6 +1562,10 @@ static RC_DROPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// at a self-wait or between the write and its wait, WRITE_DATA crossed, RELEASE_MEM crossed,
 /// hang watchdog trips].
 static RC_X3: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// `tune rc3_label`'s counters: [crossed label writes handled, written by the GPU in the batch, attached
+/// as completion CPU writes, written by the CPU at the chunk's turn].
+static RC_LBL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static RC_LBL_SNAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The hang watchdog tripped (`x3_trip`): level 3's crossing is off for the rest of the session.
 static X3_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1652,7 +1660,20 @@ pub fn runcross_line() -> String {
     );
     let names = ["ind", "idx", "vtx", "tex", "const", "plan", "other"];
     let reads: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{n} {:.2}/{:.2}", l3[2 * i], l3[2 * i + 1])).collect();
-    let l3reads = format!(" | l3reads {} | rc3 mask {}", reads.join(" "), super::tune::rc3_mask());
+    let lbl: Vec<f64> = RC_LBL.iter().zip(RC_LBL_SNAP.iter()).map(|(c, s)| {
+        let n = c.load(Ordering::Relaxed);
+        n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64 / f
+    }).collect();
+    let l3reads = format!(
+        " | l3reads {} | rc3 mask {} | rc3 label {} entries {:.2} gpu {:.2} after {:.2} early {:.2}",
+        reads.join(" "),
+        super::tune::rc3_mask(),
+        super::tune::rc3_label(),
+        lbl[0],
+        lbl[1],
+        lbl[2],
+        lbl[3]
+    );
     format!(
         "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({}) | selfwait folded {:.2} | closed at selfwait {:.2} | submits at selfwait {:.2} | cpw crossed {:.2} | release crossed {:.2} | watchdog {}{guard}{l3reads}
 ",
@@ -3516,6 +3537,8 @@ impl Cp {
             chunk_cmds: 0,
             chunk_waits: std::sync::Arc::from(Vec::new()),
             x3_own: None,
+            l3_label: 0,
+            l3_labels: Vec::new(),
             self_lbl: None,
             hs_until: (0, 0),
             run_costs: HashMap::new(),
@@ -4069,11 +4092,14 @@ impl Cp {
         // it on the queue (a barrier at the next command). Memory is not read: the write may
         // be unsubmitted.)
         if self.x3_own.as_deref().is_some_and(|o| o.binary_search(&at).is_ok()) {
-            if let Some(e) = self.exec.as_mut() {
-                if e.open_promise(a).is_some() {
-                    e.order_after_open_writes();
-                } else {
-                    e.note_sync();
+            // (`tune rc3_label` 1 and 2: the label is written by the CPU, no GPU write to follow.)
+            if self.l3_label == 0 {
+                if let Some(e) = self.exec.as_mut() {
+                    if e.open_promise(a).is_some() {
+                        e.order_after_open_writes();
+                    } else {
+                        e.note_sync();
+                    }
                 }
             }
             RUN_PASSED[3].fetch_add(1, Ordering::Relaxed);
@@ -4105,9 +4131,18 @@ impl Cp {
             }
             let data = addr64(p(4), p(5));
             let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
+            // (`tune rc3_label` 1 and 2: kept for the main command processor, as `chunk_write_data`.)
+            if self.l3_label != 0 {
+                RC_LBL[0].fetch_add(1, Ordering::Relaxed);
+                self.l3_labels.push(super::par::LabelEntry { a, vals, label: Some(label), eop: true, at: self.cur_packet, name: self.name.clone() });
+                self.fence_pending = false;
+                return Some(true);
+            }
             if !e.gpu_cp_write(a, &vals, Some(label), true) {
                 return Some(false);
             }
+            RC_LBL[0].fetch_add(1, Ordering::Relaxed);
+            RC_LBL[1].fetch_add(1, Ordering::Relaxed);
             super::replay::note_cp_write(a, 4 * vals.len() as u64);
             let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
             let mut g = LAST_WRITE.lock();
@@ -4287,9 +4322,22 @@ impl Cp {
             _ => None,
         };
         let gpu_vals = if no_incr { vec![*vals.last().unwrap()] } else { vals.clone() };
+        // (`tune rc3_label` 1 and 2: a crossed label write is kept for the main command processor,
+        // which does it at this chunk's turn, `Cp::apply_labels`; no GPU write, no write-back, no barrier.)
+        if self.l3_label != 0 && self.x3_own.is_some() {
+            RC_LBL[0].fetch_add(1, Ordering::Relaxed);
+            self.l3_labels.push(super::par::LabelEntry { a, vals: gpu_vals, label, eop: false, at: self.cur_packet, name: self.name.clone() });
+            self.fence_pending = false;
+            RUN_PASSED[0].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let Some(e) = self.exec.as_mut() else { return false };
         if !e.gpu_cp_write(a, &gpu_vals, label, false) {
             return false;
+        }
+        if self.x3_own.is_some() {
+            RC_LBL[0].fetch_add(1, Ordering::Relaxed);
+            RC_LBL[1].fetch_add(1, Ordering::Relaxed);
         }
         super::replay::note_cp_write(a, 4 * gpu_vals.len() as u64);
         self.fence_pending = false;
@@ -4562,6 +4610,75 @@ impl Cp {
     pub fn l3_begin(&mut self, on: bool, reg: Option<Arc<super::par::RunWrites>>, part: usize) {
         if let Some(e) = self.exec.as_mut() {
             e.l3_begin(on.then_some((reg, part)));
+        }
+    }
+
+    /// `tune rc3_label`: a chunk of a run with crossed label writes begins on this worker (`mode` 1 or 2:
+    /// they are kept as entries; 0 as before); entries of an earlier chunk are dropped.
+    pub fn l3_label_begin(&mut self, mode: u8) {
+        self.l3_label = mode;
+        self.l3_labels.clear();
+    }
+
+    /// The label writes the chunk kept (`par::commit` posts them with its result).
+    pub fn take_labels(&mut self) -> Vec<super::par::LabelEntry> {
+        std::mem::take(&mut self.l3_labels)
+    }
+
+    /// `tune rc3_label` for the crossed label write this command processor performs itself, in its own part
+    /// of a run or the tail of a stopped chunk (`par::Run::cp_writes` holds its packet): the mode (0 as
+    /// before); None: not a crossed write.
+    fn l3_label_serial(&self) -> Option<u8> {
+        if !self.main_gfx || self.compute || self.held.is_some() {
+            return None;
+        }
+        match self.par.as_ref() {
+            Some(pr) if pr.run.x3_own.is_some() && pr.run.cp_writes.binary_search_by_key(&self.cur_packet, |w| w.0).is_ok() => Some(pr.run.label),
+            _ => None,
+        }
+    }
+
+    /// `tune rc3_label`: the label writes chunks kept, done now, after the chunk's batches were submitted
+    /// and given their turn (`Run::take_labels`). 1: attached to this queue's batches as CPU writes that
+    /// run when they completed, as a serial CP write after a flush (`effect`; a label is promised to the
+    /// other queues as that does); 2: written now by the CPU (a test: the GPU work before it may not have
+    /// completed).
+    fn apply_labels(&mut self, entries: Vec<super::par::LabelEntry>, mode: u8) {
+        for en in entries {
+            let super::par::LabelEntry { a, vals, label, eop, at, name } = en;
+            let len = 4 * vals.len() as u64;
+            if mode == 2 {
+                super::joins::cp_event();
+                super::replay::note_cp_write(a, len);
+                super::forward::written(a, len);
+                for (i, v) in vals.iter().enumerate() {
+                    unsafe { wr32(a + 4 * i as u64, *v) };
+                }
+                super::fe2::invalidate(a, len);
+                note_write(&name, a, label.map_or(vals[0] as u64, |l| l.0), at);
+                RC_LBL[3].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // (A WRITE_DATA follows the GPU work only after a flush or acquire, which the crossed marker
+            // before it was: `fence_pending`, as the serial path has it then.)
+            if !eop {
+                self.fence_pending = true;
+            }
+            let nm = name.clone();
+            let seq = self.effect(
+                eop,
+                Some((a, len)),
+                Box::new(move || {
+                    for (i, v) in vals.iter().enumerate() {
+                        unsafe { wr32(a + 4 * i as u64, *v) };
+                    }
+                    note_write(&nm, a, label.map_or(vals[0] as u64, |l| l.0), at);
+                }),
+            );
+            if let (Some(s), Some((v, bytes))) = (seq, label) {
+                promise(s, a, v, bytes, true, self.fe2_promise_view());
+            }
+            RC_LBL[2].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -5857,6 +5974,10 @@ impl Cp {
             let mut own = own_waits;
             own.sort_unstable();
             run.x3_own = Some(std::sync::Arc::from(own));
+            // (`tune rc3_label`: how the run's crossed label writes are done; a run with none keeps 0.)
+            if !cp_writes.is_empty() {
+                run.label = super::tune::rc3_label().min(2) as u8;
+            }
         }
         run.cp_writes = std::sync::Arc::from(cp_writes);
         if held_run {
@@ -6136,6 +6257,13 @@ impl Cp {
         // (a label written after the run must wait for them).
         if let (Some(seq), Some(e)) = (done.last, self.exec.as_mut()) {
             e.depend_on(seq, false);
+        }
+        // (`tune rc3_label`: the chunk's label writes, done now it was submitted and given its turn.)
+        if run.label != 0 {
+            let labels = run.take_labels(i);
+            if !labels.is_empty() {
+                self.apply_labels(labels, run.label);
+            }
         }
         self.set_chunk_state(&done.state);
         match done.stopped {
@@ -6815,6 +6943,10 @@ impl Cp {
         let mut stopped: Option<(u64, ChunkState)> = None;
         let mut gated_drop = false;
         let mut ev_drop = false;
+        // (`tune rc3_label`: the label writes of the chunks collected here, done once the stretch's held
+        // work is committed or dropped: the executor takes no CP effect while it is held.)
+        let mut labels: Vec<super::par::LabelEntry> = Vec::new();
+        let label_mode = pr.run.label;
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
@@ -6839,6 +6971,9 @@ impl Cp {
                 }
             }
             writes.extend(&done.writes);
+            if pr.run.label != 0 {
+                labels.extend(pr.run.take_labels(i));
+            }
             if let Some(s) = done.stopped {
                 super::par::note_stop(done.why);
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
@@ -6889,6 +7024,9 @@ impl Cp {
                 pn.census = Some((Arc::new(e.held_writes_now()), Arc::new(e.held_note_keys())));
             }
             e.past_commit();
+            if !labels.is_empty() {
+                self.apply_labels(std::mem::take(&mut labels), label_mode);
+            }
             super::par::PAST[1].fetch_add(1, Ordering::Relaxed);
             // What this run wrote and the images with notes pending now (its chunks', the
             // stretch's just applied): a pipelined run's chunks are checked against them at their
@@ -6917,6 +7055,9 @@ impl Cp {
         }
         self.pipe_next = None;
         e.past_drop();
+        if !labels.is_empty() {
+            self.apply_labels(std::mem::take(&mut labels), label_mode);
+        }
         super::par::PAST[2].fetch_add(1, Ordering::Relaxed);
         // (Execution goes on from the run's end: the next run is planned again.)
         self.pre_plan = None;
@@ -9520,7 +9661,36 @@ impl Cp {
                 let gpu_vals = if no_incr { vec![*vals.last().unwrap()] } else { vals.clone() };
                 let track = label.is_some() && self.self_lbl_on();
                 let s0 = if track { self.last_seq_now() } else { 0 };
-                if self.gpu_cp_write(a, &gpu_vals, label, false) {
+                // (`tune rc3_label`: a crossed label write of this command processor's own part is not done by
+                // the GPU in 1 and 2: 1 the CP write after the flush it follows (`effect`), 2 written now.)
+                let lm = if label.is_some() { self.l3_label_serial() } else { None };
+                if lm.is_some() {
+                    RC_LBL[0].fetch_add(1, Ordering::Relaxed);
+                }
+                if lm == Some(2) {
+                    super::joins::cp_event();
+                    super::replay::note_cp_write(a, len);
+                    super::forward::written(a, len);
+                    for (i, v) in gpu_vals.iter().enumerate() {
+                        unsafe { wr32(a + 4 * i as u64, *v) };
+                    }
+                    super::fe2::invalidate(a, len);
+                    note_write(&name, a, vals[0] as u64 | (vals.get(1).copied().unwrap_or(0) as u64) << 32, at);
+                    RC_LBL[3].fetch_add(1, Ordering::Relaxed);
+                    self.fence_pending = false;
+                    if track {
+                        self.self_lbl_note(a, s0);
+                    }
+                    return;
+                }
+                if lm == Some(1) {
+                    self.fence_pending = true;
+                    RC_LBL[2].fetch_add(1, Ordering::Relaxed);
+                }
+                if matches!(lm, None | Some(0)) && self.gpu_cp_write(a, &gpu_vals, label, false) {
+                    if lm == Some(0) {
+                        RC_LBL[1].fetch_add(1, Ordering::Relaxed);
+                    }
                     if track {
                         self.self_lbl_note(a, s0);
                     }
@@ -9772,7 +9942,35 @@ impl Cp {
         let s0 = if track { self.last_seq_now() } else { 0 };
         if matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) {
             let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
-            if self.gpu_cp_write(a, &vals, Some(label), true) {
+            // (`tune rc3_label`, as at WRITE_DATA: a crossed label write of this command processor's own part.)
+            let lm = self.l3_label_serial();
+            if lm.is_some() {
+                RC_LBL[0].fetch_add(1, Ordering::Relaxed);
+            }
+            if lm == Some(2) {
+                let len = 4 * vals.len() as u64;
+                super::joins::cp_event();
+                super::replay::note_cp_write(a, len);
+                super::forward::written(a, len);
+                for (i, v) in vals.iter().enumerate() {
+                    unsafe { wr32(a + 4 * i as u64, *v) };
+                }
+                super::fe2::invalidate(a, len);
+                note_write(&name, a, data, at);
+                RC_LBL[3].fetch_add(1, Ordering::Relaxed);
+                self.fence_pending = false;
+                if track {
+                    self.self_lbl_note(a, s0);
+                }
+                return;
+            }
+            if lm == Some(1) {
+                RC_LBL[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if matches!(lm, None | Some(0)) && self.gpu_cp_write(a, &vals, Some(label), true) {
+                if lm == Some(0) {
+                    RC_LBL[1].fetch_add(1, Ordering::Relaxed);
+                }
                 if track {
                     self.self_lbl_note(a, s0);
                 }

@@ -3549,6 +3549,9 @@ fn worker(q: &'static Queue, name: &str) {
                 }
                 if !starved_set && q.id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) && tune::ingest() != 0 {
                     STARVED_AT.store(crate::hle::kernel::time::process_time_us().max(1), Ordering::Relaxed);
+                    if crate::jobidle::classify() {
+                        crate::jobidle::note_starve_start(cp.sub_index, cp.last_batch_seq());
+                    }
                     starved_set = true;
                 }
                 if cp.holds_across() {

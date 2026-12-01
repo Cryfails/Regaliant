@@ -8695,6 +8695,9 @@ fn releaser_thread(q: usize) {
             }
         }
         RELEASED[q].store(r.seq, Ordering::Release);
+        if crate::jobidle::classify() {
+            crate::jobidle::seq_stamp(r.seq, crate::jobidle::SQ_FENCE);
+        }
         drop(RELEASED_LOCK.lock());
         RELEASED_CV.notify_all();
     }
@@ -10585,6 +10588,10 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     if super::flightrec::on() {
         super::flightrec::batch_closed(seq, name, on_c);
     }
+    if crate::jobidle::classify() {
+        crate::jobidle::seq_stamp(seq, crate::jobidle::SQ_CLOSE);
+        crate::jobidle::lbl_gpu(seq, &gpu_labels);
+    }
     if let Some(r) = &reset {
         r.state.store(seq, Ordering::Release);
     }
@@ -10608,6 +10615,9 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
             submit_specs(vec![(seq, s)]);
         }
         note_submitted(seq);
+        if crate::jobidle::classify() {
+            crate::jobidle::seq_stamp(seq, crate::jobidle::SQ_SUBMIT);
+        }
         if super::flightrec::on() {
             super::flightrec::submitted(&[seq], 0);
         }
@@ -10709,6 +10719,7 @@ fn submitter_thread(lane: usize) {
         let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
         let fr_seqs: Vec<u64> = if fr != 0 { jobs.iter().map(|j| j.0).collect() } else { Vec::new() };
         let closed: Vec<std::time::Instant> = jobs.iter().map(|j| j.2).collect();
+        let cls_seqs: Vec<u64> = if crate::jobidle::classify() { jobs.iter().map(|j| j.0).collect() } else { Vec::new() };
         let lanes = lanes_on();
         if lanes {
             GATE_PLAN.wait(ticket);
@@ -10754,6 +10765,9 @@ fn submitter_thread(lane: usize) {
             submit_lane(&mut specs, steps);
         } else {
             submit_specs(specs);
+        }
+        for s in &cls_seqs {
+            crate::jobidle::seq_stamp(*s, crate::jobidle::SQ_SUBMIT);
         }
         if fr != 0 {
             super::flightrec::submitted(&fr_seqs, fr);
@@ -11058,6 +11072,9 @@ fn completion_thread() {
             let mut d = DONE.lock();
             *d = b.seq;
             DONE_ATOMIC.store(b.seq, Ordering::SeqCst);
+        }
+        if crate::jobidle::classify() {
+            crate::jobidle::seq_stamp(b.seq, crate::jobidle::SQ_DONE);
         }
         // (`tune foreign_gpu_wait` 2: reads waited for on the GPU after this batch, compared.)
         f7_verify_done(b.seq);
@@ -20134,6 +20151,11 @@ impl Exec {
                 super::FRAMES.load(Ordering::Relaxed)
             );
         }
+    }
+
+    /// The last batch this executor queued (0: none).
+    pub fn last_pushed_seq(&self) -> u64 {
+        self.last_seq
     }
 
     /// A long wait's report (`Cp::poll_until_wake`): the recording batch

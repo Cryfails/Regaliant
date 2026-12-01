@@ -35,6 +35,59 @@ static SUBMIT_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// TSC cycles spent in `core2_submit` calls on an empty open batch (K6, `tune core2_pcount` 1).
 static SUBMIT_EMPTY_CYC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Lane C42 (`tune core2_c42` 1): the committer thread's batch-slot waits (ns, count). Pairs 0 to 3: in
+/// `run_piece` by source (own pieces, unreached, give-back rests, re-records); pair 4: elsewhere (check 0
+/// submit, push, buffer end, horizon, fallback).
+static C42: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+const C42_OWN: usize = 0;
+const C42_UNREACHED: usize = 1;
+const C42_REST: usize = 2;
+const C42_RERECORD: usize = 3;
+const C42_ELSE: usize = 4;
+
+/// The thread's slot wait total now, or zeros while the tune is 0.
+#[inline]
+fn c42_mark() -> (u64, u64) {
+    if super::super::tune::core2_c42() != 0 { exec::c42_slot() } else { (0, 0) }
+}
+
+/// Adds what this thread waited since `m0` to pair `i`.
+#[inline]
+fn c42_add(i: usize, m0: (u64, u64)) {
+    if super::super::tune::core2_c42() == 0 {
+        return;
+    }
+    let (n, k) = exec::c42_slot();
+    if k != m0.1 {
+        C42[2 * i].fetch_add(n.wrapping_sub(m0.0), Ordering::Relaxed);
+        C42[2 * i + 1].fetch_add(k.wrapping_sub(m0.1), Ordering::Relaxed);
+    }
+}
+
+/// The `core2` line part of lane C42. Empty while `core2_c42` is 0 and nothing counted.
+pub fn c42_report(flips: f64) -> String {
+    let c = |i: usize| C42[i].load(Ordering::Relaxed);
+    if super::super::tune::core2_c42() == 0 && (0..10).all(|i| c(i) == 0) {
+        return String::new();
+    }
+    let ms = |p: usize| c(2 * p) as f64 / 1e6 / flips;
+    let run = ms(C42_OWN) + ms(C42_UNREACHED) + ms(C42_REST) + ms(C42_RERECORD);
+    let waits = (0..5).map(|p| c(2 * p + 1)).sum::<u64>() as f64 / flips;
+    let closed = SUBMIT_CALLS.load(Ordering::Relaxed).saturating_sub(SUBMIT_EMPTY.load(Ordering::Relaxed)) as f64 / flips;
+    format!(
+        "committer batch-slot waits ms a flip (tune core2_c42 {}): in run {:.2} (own pieces {:.2}, unreached {:.2}, give-back rests {:.2}, re-records {:.2}), elsewhere {:.2}; waits a flip {:.1}; batches the committer closed a flip {:.1}",
+        super::super::tune::core2_c42(),
+        run,
+        ms(C42_OWN),
+        ms(C42_UNREACHED),
+        ms(C42_REST),
+        ms(C42_RERECORD),
+        ms(C42_ELSE),
+        waits,
+        closed
+    )
+}
+
 fn sc_add(i: usize, t0: u64) {
     SC_CYCLES[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
 }
@@ -122,6 +175,9 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
 /// `profile reset`.
 pub fn reset() {
     for c in SC_CYCLES.iter().chain(RC_PARTS.iter()).chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE, &SUBMIT_EMPTY_CYC]) {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in C42.iter() {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -339,7 +395,9 @@ impl Committer {
                 match p.end {
                     PieceEnd::Buffer => {
                         let tw = tsc();
+                        let c42 = c42_mark();
                         cp.core2_buffer_end(p.top_buf, nbufs);
+                        c42_add(C42_ELSE, c42);
                         po_add(PO_WAITS, tw);
                         let old = std::mem::replace(&mut pos, Pos::Bufs(p.top_buf + 1));
                         Self::drop_pos(old, lvl);
@@ -459,7 +517,7 @@ impl Committer {
     /// executor's entries are compared with the planner's versions and counted (agree, differ), as
     /// before S3b-2. With `tune core2_serve` 1 the run also keeps its position write log and the
     /// comparison, for the version table (`VersionTable::add_run`).
-    fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool) -> Ran {
+    fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool, src: usize) -> Ran {
         // (`tune core2_lean` bit 2: the agree and differ counting is skipped.)
         let stats = stats && super::super::tune::core2_lean() & 2 == 0;
         // (Lane OTH: `tune core2_oth`, read once for the piece. Level 1 and up: the cycles of this call outside
@@ -481,7 +539,9 @@ impl Committer {
             super::super::forward::wlog_begin();
         }
         let tr = tsc();
+        let c42 = c42_mark();
         cp.core2_run(from, ((p.to - from) / 4) as u32, p.depth, p.top_buf, nbufs);
+        c42_add(src, c42);
         ph_add(PH_RUN, tr);
         let run_cyc = if lvl >= 1 { tsc().wrapping_sub(tr) } else { 0 };
         if stats {
@@ -509,7 +569,7 @@ impl Committer {
         cp.core2_set_ts_planned(true);
         po_add(PO_ACTIONS, ts);
         let Some(out) = out else {
-            let ran = self.run_piece(cp, p, p.from, nbufs, true);
+            let ran = self.run_piece(cp, p, p.from, nbufs, true, if planner::claimable_shape(p) { C42_UNREACHED } else { C42_OWN });
             if serve && !p.versions.list.is_empty() {
                 {
                     let ta = tsc();
@@ -546,7 +606,7 @@ impl Committer {
             if super::super::tune::core2_l2n() != 0 && out.why.starts_with("fast clear (the current frame's") {
                 exec::note_clear_resume();
             }
-            let ran = self.run_piece(cp, p, p.from, nbufs, false);
+            let ran = self.run_piece(cp, p, p.from, nbufs, false, C42_REST);
             if serve && !p.versions.list.is_empty() {
                 {
                     let ta = tsc();
@@ -569,7 +629,9 @@ impl Committer {
         }
         // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
         if !(empty && super::super::tune::core2_lean() & 4 != 0) {
+            let c42 = c42_mark();
             cp.core2_submit();
+            c42_add(C42_ELSE, c42);
             if lvl >= 1 && !empty {
                 oth::note_submit(self.cmds_open, tsc().wrapping_sub(tsu));
             }
@@ -599,7 +661,7 @@ impl Committer {
             let tg = tsc();
             super::super::exec::drop_packed(packed);
             po_add(PO_GIVEBACK, tg);
-            let ran = self.run_piece(cp, p, p.from, nbufs, false);
+            let ran = self.run_piece(cp, p, p.from, nbufs, false, C42_RERECORD);
             if serve && !p.versions.list.is_empty() {
                 {
                     let ta = tsc();
@@ -658,7 +720,9 @@ impl Committer {
             // The forward entries its writes ended go, before its batches are queued (`forward::
             // submitted` dates the entries the push adds; a recorder adds none).
             super::super::forward::publish_chunk(out.fwd.take(), || std::borrow::Cow::Borrowed(&out.writes.gpu), |_| 0);
+            let c42 = c42_mark();
             let (_, last) = super::super::exec::push_packed(packed);
+            c42_add(C42_ELSE, c42);
             cp.core2_adopt(&state, last);
         }
         ph_add(PH_PUSH, tpu);
@@ -689,7 +753,7 @@ impl Committer {
                 if super::super::tune::core2_l2n() != 0 && out.why.starts_with("fast clear (the current frame's") {
                     exec::note_clear_resume();
                 }
-                let ran = self.run_piece(cp, p, at, nbufs, false);
+                let ran = self.run_piece(cp, p, at, nbufs, false, C42_REST);
                 if serve && !p.versions.list.is_empty() {
                     // (The log of the whole piece: the recorder's writes, then the committer's.)
                     let mut all: WLog = (*rwlog).clone();
@@ -1170,10 +1234,12 @@ impl Committer {
         count(C_CM_HORIZON_RUNS);
         cp.core2_set_ts_planned(false);
         let nbufs = bufs.len();
+        let c42 = c42_mark();
         for &(addr, dwords, depth) in rest {
             cp.core2_run_rest(addr, dwords, depth, top_buf, nbufs);
         }
         self.run_bufs(cp, bufs, top_buf + 1);
+        c42_add(C42_ELSE, c42);
         self.restart = true;
     }
 
@@ -1192,7 +1258,9 @@ impl Committer {
             Pos::Bufs(n) => {
                 count(C_CM_HORIZON_RUNS);
                 cp.core2_set_ts_planned(false);
+                let c42 = c42_mark();
                 self.run_bufs(cp, bufs, *n);
+                c42_add(C42_ELSE, c42);
                 self.restart = true;
             }
             Pos::Start => {
@@ -1203,7 +1271,9 @@ impl Committer {
                 }
                 count(C_CM_HORIZON_RUNS);
                 cp.core2_set_ts_planned(false);
+                let c42 = c42_mark();
                 self.run_bufs(cp, bufs, 0);
+                c42_add(C42_ELSE, c42);
                 self.restart = true;
             }
         }

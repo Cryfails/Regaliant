@@ -15121,6 +15121,16 @@ impl Laps {
 /// checks that waited (CP reads of GPU-written memory), then of batch-slot
 /// reuse (the slot's previous batch still running).
 pub(super) static WAIT_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+thread_local! {
+    /// Lane C42: (ns, count) of the batch-slot waits `begin_batch_inner` made on this thread, ever.
+    static C42_SLOT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Lane C42: this thread's total batch-slot wait (ns, count) so far.
+pub(crate) fn c42_slot() -> (u64, u64) {
+    C42_SLOT.with(|c| c.get())
+}
 /// The same per queue: name -> [read-check ns, count, slot ns, count].
 static QUEUE_WAITS: Mutex<Option<HashMap<String, [u64; 4]>>> = Mutex::new(None);
 
@@ -18831,6 +18841,11 @@ impl Exec {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("a free batch slot: the GPU behind (batch {})", slot.seq));
                 WAIT_NS[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 WAIT_NS[3].fetch_add(1, Ordering::Relaxed);
+                // (Lane C42: this thread's own total of slot waits, read by the committer; a add on a wait only.)
+                C42_SLOT.with(|c| {
+                    let (n, k) = c.get();
+                    c.set((n + t.elapsed().as_nanos() as u64, k + 1));
+                });
                 if place_census_mode() == 2 {
                     C2_SLOT.with(|c| c.set(true));
                 }

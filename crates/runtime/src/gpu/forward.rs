@@ -224,7 +224,7 @@ thread_local! {
 pub fn describe(a: u64, n: u64) -> String {
     let here = match HERE.with(|h| h.get()) {
         1 => "true",
-        2 if !(super::tune::forward_compute_on() || super::tune::title_waits() >= 2) => "compute off",
+        2 if !(super::tune::forward_compute_on() || matches!(super::tune::title_waits(), 2 | 3)) => "compute off",
         2 if SUSPEND.with(|s| s.get()) => "compute suspended",
         2 => "compute on",
         _ => "false",
@@ -343,8 +343,8 @@ pub fn foreign_here() -> bool {
 /// A compute thread's stage begins: the switch is read once for it.
 pub fn stage_begin() {
     if foreign_here() {
-        // (`tune title_waits` 2 and 3: the class is taken whatever `forward_compute` says.)
-        LATCH.with(|l| l.set(super::tune::forward_compute_on() || super::tune::title_waits() >= 2));
+        // (`tune title_waits` 2 and 3, not 4: the class is taken whatever `forward_compute` says.)
+        LATCH.with(|l| l.set(super::tune::forward_compute_on() || matches!(super::tune::title_waits(), 2 | 3)));
         SUSPEND.with(|s| s.set(false));
         COVER.with(|c| c.set(false));
     }

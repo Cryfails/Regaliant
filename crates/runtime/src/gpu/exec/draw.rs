@@ -2824,6 +2824,14 @@ impl Exec {
                 }
                 super::explain_wait(&self.name, c, &st);
             }
+            if let Some(c) = self.rd_culprit.take() {
+                // (`tune rd_name`: the stage reads of the wait just logged.)
+                let mut st: Vec<&Prepared> = vec![&vs];
+                if let Some(p) = &ps {
+                    st.push(p);
+                }
+                super::explain_wait(&self.name, c, &st);
+            }
             let same = shaders::words_unchanged(&vs) && ps.as_ref().is_none_or(shaders::words_unchanged);
             super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
             // (`tune gpu_stage_words`: a wait for words the CPU interprets.)

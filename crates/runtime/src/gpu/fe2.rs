@@ -6483,6 +6483,7 @@ pub fn status() -> String {
         + &wb_same_line()
         + &wb_probe_line()
         + &super::titlemap::status()
+        + &super::exec::rdname_status()
 }
 
 /// One status line: the mirror's pages by state now (a scan of every

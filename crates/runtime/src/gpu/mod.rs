@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 269] = [
+    static ALL: [Tunable; 270] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -307,6 +307,7 @@ pub mod tune {
     Tunable { name: "rc3_label", env: "DS_RC3_LABEL", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_rdexact", env: "DS_RC3_RDEXACT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "pipe_cp", env: "DS_PIPE_CP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "rd_name", env: "DS_RD_NAME", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2159,7 +2160,8 @@ pub mod tune {
     /// compare, as `forward_compute` 2: the picture is as before, the timing is not); 3 on (written
     /// unbounded pointers into the GPU frame arena are noted with the arena's allocation bound
     /// everywhere, `Exec::tw_narrow`, and the compute queues take forwarded copies whatever
-    /// `forward_compute` says). Live.
+    /// `forward_compute` says); 4 the same narrowing as 3 but the compute queues follow `forward_compute` as at 0
+    /// (no forced forwarded copies; `forward.rs` takes the class only at 2 and 3). Live.
     #[inline]
     pub fn title_waits() -> u64 {
         get(258)
@@ -2276,6 +2278,15 @@ pub mod tune {
     #[inline]
     pub fn pipe_cp() -> u64 {
         get(268)
+    }
+
+    /// `rd_name` (test instrument, no behaviour change): 1 records, for every batch's claimed write ranges, the
+    /// writer's program (or its kind) and how the claimed size was derived (`exec::RdClaim`), and logs the first 40
+    /// draw-site waits over 0.5 ms with them (`rdname wait` lines, `rdname:` status line). 0 off (one load and a
+    /// branch). Live.
+    #[inline]
+    pub fn rd_name() -> u64 {
+        get(269)
     }
 
     /// `forward_compute` is not 0.

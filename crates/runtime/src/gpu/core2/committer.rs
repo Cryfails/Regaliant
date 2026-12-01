@@ -161,8 +161,8 @@ impl Committer {
                             } else if p.block && p.hard_block {
                                 self.after_hard = true;
                             } else if self.after_hard && planner::claimable_shape(&p) {
-                                count(C_BEHIND_HARD);
-                                add(C_BEHIND_HARD_CMDS, p.cost as u64);
+                                count(super::C_BEHIND_HARD);
+                                add(super::C_BEHIND_HARD_CMDS, p.cost as u64);
                             }
                             self.commit_piece(cp, &p, out, s0, nbufs);
                             pos = Pos::Mid(p.clone());
@@ -259,7 +259,7 @@ impl Committer {
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
             // (X4H: no recorder had it; a recorder could have recorded it, or none could.)
-            add(if planner::claimable_shape(p) { C_SRC_UNREACHED } else { C_SRC_OTHER }, p.cost as u64);
+            add(if planner::claimable_shape(p) { super::C_SRC_UNREACHED } else { super::C_SRC_OTHER }, p.cost as u64);
             return;
         };
         let mut out = *out;

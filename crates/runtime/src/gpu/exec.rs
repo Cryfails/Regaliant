@@ -18744,7 +18744,7 @@ impl Exec {
                 match next(&free) {
                     Some(k) => self.cur = k,
                     None => {
-                        let cap = if self.held || self.rec2 { HELD_SLOTS } else { DEFERRED_SLOTS };
+                        let cap = self.rec2_slot_cap();
                         let made = if n < cap {
                             let m = Slot::new(self.family, self.xfamily, self.cfamily).ok();
                             if m.is_none() && self.rec2 && super::tune::core2_nbs() >= 1 {
@@ -26725,6 +26725,18 @@ impl Exec {
     /// Makes this a deferred executor (`gpu::par` workers).
     pub fn set_rec2(&mut self, on: bool) {
         self.rec2 = on;
+    }
+
+    /// The most batch slots this executor makes: a plain deferred worker's, a held or recorder's
+    /// (`tune core2_nbs` 3 and 4: a recorder's 16).
+    fn rec2_slot_cap(&self) -> usize {
+        if self.held {
+            HELD_SLOTS
+        } else if self.rec2 {
+            if super::tune::core2_nbs() >= 3 { MAX_SLOTS } else { HELD_SLOTS }
+        } else {
+            DEFERRED_SLOTS
+        }
     }
 
     /// Core2 S5: `tune core2_up` as the recorder read it for the piece it records now.

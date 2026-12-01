@@ -531,7 +531,14 @@ pub(crate) const FC_ADOPT_TAKEN: usize = 8;
 /// Resolves and claims that stopped although adoption was on (an unknown value, an overwrite pending,
 /// check mode, a clear to read words for, or a shared entry not adopted).
 pub(crate) const FC_ADOPT_STOP: usize = 9;
-static FCLR: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// ClearChanged re-records by the failing test of `take_adopted` (`tune core2_l2n` 1): entry gone, entry
+/// changed with a known value, changed with an unknown value, overwrite pending, words differ.
+pub(crate) const FC_CC_GONE: usize = 10;
+pub(crate) const FC_CC_KNOWN: usize = 11;
+pub(crate) const FC_CC_UNKNOWN: usize = 12;
+pub(crate) const FC_CC_OVERWRITE: usize = 13;
+pub(crate) const FC_CC_WORDS: usize = 14;
+static FCLR: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 pub(crate) fn fclr_add(i: usize, n: u64) {
     FCLR[i].fetch_add(n, Ordering::Relaxed);
@@ -575,8 +582,16 @@ pub(crate) fn fclr_report(flips: f64) -> Option<String> {
     }
     let per = |i: usize| c[i] as f64 / flips;
     let found = if c[FC_RESUMES] == 0 { "n/a".to_string() } else { format!("{:.0}%", c[FC_FOUND] as f64 * 100.0 / c[FC_RESUMES] as f64) };
+    let cc = format!(
+        "ClearChanged by test a flip: entry gone {:.2}, changed with known value {:.2}, changed with unknown value {:.2}, overwrite {:.2}, words {:.2}",
+        c[FC_CC_GONE] as f64 / flips,
+        c[FC_CC_KNOWN] as f64 / flips,
+        c[FC_CC_UNKNOWN] as f64 / flips,
+        c[FC_CC_OVERWRITE] as f64 / flips,
+        c[FC_CC_WORDS] as f64 / flips
+    );
     Some(format!(
-        "fast clear counters (tune core2_l2n {}, core2_aclr {}, core2_aclm {}): committer resumes after a current-frame clear give-back a flip {:.2}, clear found at the first resolve after {:.2} ({found} of resumes); missed copies at commit a flip {:.2}; runs of resolve_own_held_clears on recorders a flip {:.2}; recorder held resolves checked against the word rule a flip {:.2}, words differ {:.2}; clears adopted a flip: at resolve {:.2}, at claim {:.2}; pieces whose adopted clears were taken at commit a flip {:.2}; stops with adoption on a flip {:.2}",
+        "fast clear counters (tune core2_l2n {}, core2_aclr {}, core2_aclm {}): committer resumes after a current-frame clear give-back a flip {:.2}, clear found at the first resolve after {:.2} ({found} of resumes); missed copies at commit a flip {:.2}; runs of resolve_own_held_clears on recorders a flip {:.2}; recorder held resolves checked against the word rule a flip {:.2}, words differ {:.2}; clears adopted a flip: at resolve {:.2}, at claim {:.2}; pieces whose adopted clears were taken at commit a flip {:.2}; stops with adoption on a flip {:.2}; {cc}",
         super::tune::core2_l2n(),
         super::tune::core2_aclr(),
         super::tune::core2_aclm(),

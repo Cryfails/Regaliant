@@ -7306,6 +7306,11 @@ struct Run {
     /// label (the courtyard's floor tiles went missing once the takes ran sooner, NATIVE-FINDINGS.md
     /// 2026-12-01). Delivered entries are dropped as it grows.
     pending_labels: BTreeMap<u64, (u64, u32)>,
+    /// Lanes (NATIVE-DESIGN.md 7m step d): each label dword's last release, by lane and that
+    /// lane's value carrying it; and each 64 KiB window of the mirror the takes copied into, by
+    /// lane and value (`lane_wait`'s order across the lanes).
+    label_rel: crate::gpu::fx::Map<u64, (u8, u64)>,
+    win_copy: crate::gpu::fx::Map<u64, (u8, u64)>,
     /// The pages this flip's gathers wrote back (`gath_union`).
     gath_flip: Pages,
     /// Armed windows (`arm_on`): each take window's flip (+1) when a look last found it written or
@@ -8341,7 +8346,7 @@ impl Run {
                 let all = self.ex.stats.full_barriers.max(1) as f64;
                 crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
                 if self.ex.stats.lane_changes > 0 {
-                    crate::info!("native exec: lanes: {} changes of lane so far", self.ex.stats.lane_changes);
+                    crate::info!("native exec: lanes: {} changes of lane so far, {} waits across them", self.ex.stats.lane_changes, self.ex.stats.lane_waits);
                 }
                 let sites = ::native::exec::barrier_sites();
                 if !sites.is_empty() {
@@ -8672,6 +8677,24 @@ impl Run {
             ranges.truncate(j + 1);
         }
         let base = MARKS_BASE >> 12;
+        // (Lanes: pages the other lane's takes copied into the mirror, read from here: this lane's
+        // work from here after those copies, NATIVE-DESIGN.md 7m step d.)
+        if self.ex.lanes_active() && !self.win_copy.is_empty() {
+            let here = self.ex.cur_lane() as u8;
+            let mut need = 0u64;
+            for &(p0, p1) in &ranges {
+                for w in (p0 >> 4)..=(p1.max(p0 + 1) - 1) >> 4 {
+                    if let Some(&(l, v)) = self.win_copy.get(&w) {
+                        if l != here {
+                            need = need.max(v);
+                        }
+                    }
+                }
+            }
+            if need > 0 {
+                self.ex.lane_wait(1 - self.ex.cur_lane(), need)?;
+            }
+        }
         // (A window's last look counts when it came after the walk listed this command and after
         // the last passed wait, `LOOK_CLOCK`.)
         let req = at.max(self.look_floor);
@@ -8845,6 +8868,17 @@ impl Run {
         }
         pages.sort_unstable();
         pages.dedup();
+        // (Lanes: this take's copies, recorded on this lane now, by window: `win_copy`.)
+        if self.ex.lanes_active() {
+            let (l, v) = (self.ex.cur_lane() as u8, self.ex.lane_next_value(self.ex.cur_lane()));
+            let mut last = u64::MAX;
+            for &p in &pages {
+                if p >> 4 != last {
+                    last = p >> 4;
+                    self.win_copy.insert(last, (l, v));
+                }
+            }
+        }
         if take_owners() {
             for &p in &pages {
                 let b = frame_bucket(self.stats.subs_in_frame);
@@ -9515,6 +9549,15 @@ impl Run {
         let r = match o {
             Op::Take(ranges, at) => self.take_op(ranges, at),
             Op::Upload(mut v) => {
+                // (Lanes: these pages written into the mirror on this lane now, `win_copy`.)
+                if self.ex.lanes_active() {
+                    let (l, nv) = (self.ex.cur_lane() as u8, self.ex.lane_next_value(self.ex.cur_lane()));
+                    for (a, b) in &v {
+                        for w in (a >> 16)..=((a + (b.len() as u64).max(1) - 1) >> 16) {
+                            self.win_copy.insert(w, (l, nv));
+                        }
+                    }
+                }
                 // (`native coherent` with imports: what imported guest memory holds is copied by the
                 // GPU in its order, after a gather where GPU work wrote its pages since the last one;
                 // no drain, no read of it here. The rest as before, its windows asked for.)
@@ -9602,6 +9645,13 @@ impl Run {
                 if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                 }
+                // (Lanes: the label's release by this lane and its next value, `label_rel`.)
+                if self.ex.lanes_active() && !data.is_empty() {
+                    let (l, v) = (self.ex.cur_lane(), self.ex.lane_next_value(self.ex.cur_lane()));
+                    for k in 0..data.len() as u64 {
+                        self.label_rel.insert(addr + 4 * k, (l as u8, v));
+                    }
+                }
                 // (Its labels are the GPU's until they reach guest memory at a later guest point: a
                 // take's copy of their page puts them back, `pending_labels`.)
                 if label_overlay() && alone() && !data.is_empty() {
@@ -9641,6 +9691,17 @@ impl Run {
             // (A passed wait: what follows comes after its producer's work.)
             Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
                 self.ex.gsync(1, addr);
+                // (Lanes: a label the other lane released last: this lane's work from here after
+                // that release, NATIVE-DESIGN.md 7m step d.)
+                if self.ex.lanes_active() {
+                    if let Some(&(l, v)) = self.label_rel.get(&addr) {
+                        if l as usize != self.ex.cur_lane() {
+                            if let Err(e) = self.ex.lane_wait(l as usize, v) {
+                                crate::warn!("native exec: lanes: a wait across them: {e}");
+                            }
+                        }
+                    }
+                }
                 // (Alone mode: what passed a wait on a label the executor's own writes set.)
                 if alone() && self.label_due.contains_key(&addr) {
                     let ok = |v: u64| compare(func, v & mask, reference & mask);
@@ -11923,7 +11984,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

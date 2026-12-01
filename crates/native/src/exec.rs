@@ -359,6 +359,13 @@ pub(crate) struct IItem {
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
+/// `DS_NATIVE_LANES_SERIAL=1`: the lanes' serial first form (every change of lane waits for the
+/// other lane's last submission), for comparing with the waits of the title's order.
+pub fn lanes_serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_SERIAL").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_GUARD_FOLLOW=1`: a run's indirect records laid end to end by the guard pass
 /// (`guard_alloc`'s `follow`). Off by default since 2026-12-01 ~06:25: after it came in, 3 of 6
 /// short tests drew large flat-coloured shapes over the courtyard's walls (runs -045704, -050226,
@@ -471,8 +478,9 @@ pub struct Stats {
     pub fills: u64,
     pub copies: u64,
     pub submits: u64,
-    /// Changes of lane (`Exec::set_lane`).
+    /// Changes of lane (`Exec::set_lane`), and waits across the lanes (`Exec::lane_wait`).
     pub lane_changes: u64,
+    pub lane_waits: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
     pub full_barriers: u64,
     /// Full barriers by what first asked for them since the last (`order_why`): CP writes, fills,
@@ -876,7 +884,16 @@ pub struct Exec {
     l1_timeline: vk::Semaphore,
     l1_value: u64,
     l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>)>,
-    join_wait: Option<(vk::Semaphore, u64)>,
+    /// Each lane's next submission's wait on the other lane's timeline (`lane_wait`, and in the
+    /// serial form every change of lane), and the lane-1 value lane 0's submissions have waited
+    /// for (`flush`'s join).
+    waits: [Option<(vk::Semaphore, u64)>; 2],
+    waited_l1: u64,
+    /// The other lane's value each lane's submitted work has waited for (`lane_wait` passes over
+    /// a wait it covers), and whether each lane's work marked its map since its last gather
+    /// (`gather_lanes` gathers lane 1 only then).
+    waited_sub: [u64; 2],
+    marked_since: [bool; 2],
     /// The last draw's dynamic state's signature (`mdi_census`).
     mdi_last_sig: u64,
 }
@@ -908,7 +925,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), join_wait: None, mdi_last_sig: 0 })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0 })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1100,12 +1117,13 @@ impl Exec {
         self.switch_lane(l)
     }
 
-    /// The lane `l` made current: its pool and free list swapped in, its next submission waiting
-    /// for the old lane's last one.
+    /// The lane `l` made current: its pool and free list swapped in (in the serial form,
+    /// `DS_NATIVE_LANES_SERIAL=1`, its next submission waiting for the old lane's last one;
+    /// otherwise the waits are the title's order's, `lane_wait`).
     fn switch_lane(&mut self, l: usize) -> Result<(), String> {
         let (sem, val) = if self.lane == 0 { (self.timeline, self.value) } else { (self.l1_timeline, self.l1_value) };
-        if val > 0 {
-            self.join_wait = Some((sem, val));
+        if val > 0 && lanes_serial() {
+            self.add_wait(l, sem, val);
         }
         let o = self.lane_other.take().ok_or("no second lane")?;
         let pool = std::mem::replace(&mut self.pool, o.pool);
@@ -1122,13 +1140,78 @@ impl Exec {
         Ok(())
     }
 
-    /// Lane 0's submission of no command buffers that waits for lane 1's last one (`join_wait`), so
+    /// Lane `l`'s next submission waits for `sem` to reach `v` (with what it waited for already).
+    fn add_wait(&mut self, l: usize, sem: vk::Semaphore, v: u64) {
+        let w = &mut self.waits[l];
+        *w = Some(match *w {
+            Some((s, x)) if s == sem => (s, x.max(v)),
+            _ => (sem, v),
+        });
+    }
+
+    /// Whether the second lane exists (`set_lane`).
+    pub fn lanes_active(&self) -> bool {
+        self.lane_other.is_some()
+    }
+
+    /// The lane being recorded.
+    pub fn cur_lane(&self) -> usize {
+        self.lane
+    }
+
+    /// The value lane `l`'s next submission signals: what is recorded on it now lands with it.
+    pub fn lane_next_value(&self, l: usize) -> u64 {
+        if l == 0 {
+            self.value + 1
+        } else {
+            self.l1_value + 1
+        }
+    }
+
+    /// The current lane's work from here waits for lane `other`'s value `v` (NATIVE-DESIGN.md 7m
+    /// step d: a wait of the title's on a label the other lane released, or pages the other lane's
+    /// takes copied): the other lane's work submitted first if `v` is still being recorded there,
+    /// this lane's work so far submitted without the wait.
+    pub fn lane_wait(&mut self, other: usize, v: u64) -> Result<(), String> {
+        if other == self.lane || self.lane_other.is_none() || v == 0 {
+            return Ok(());
+        }
+        let here = self.lane;
+        let sem = if other == 0 { self.timeline } else { self.l1_timeline };
+        // (Covered already: this lane waits that far, or the GPU has passed it.)
+        if self.waited_sub[here] >= v || self.waits[here].is_some_and(|(s, x)| s == sem && x >= v) {
+            return Ok(());
+        }
+        if unsafe { self.gpu.device.get_semaphore_counter_value(sem) }.is_ok_and(|d| d >= v) {
+            return Ok(());
+        }
+        let submitted = if other == 0 { self.value } else { self.l1_value };
+        if v > submitted {
+            self.set_lane(other)?;
+            self.flush_lane()?;
+            self.set_lane(here)?;
+        }
+        if self.lane != here {
+            return Ok(());
+        }
+        // (The work this lane recorded before the wait waits too when it goes in the same
+        // submission: fewer submissions, a little less overlap.)
+        self.add_wait(here, sem, v);
+        self.stats.lane_waits += 1;
+        Ok(())
+    }
+
+    /// Lane 0's submission of no command buffers that waits for lane 1's last one (`waits`), so
     /// lane 0's value covers both lanes' work.
     fn submit_join(&mut self) -> Result<(), String> {
         if self.lane != 0 {
             return Ok(());
         }
-        let Some((s, v)) = self.join_wait.take() else { return Ok(()) };
+        let Some((s, v)) = self.waits[0].take() else { return Ok(()) };
+        if s == self.l1_timeline {
+            self.waited_l1 = self.waited_l1.max(v);
+            self.waited_sub[0] = self.waited_sub[0].max(v);
+        }
         self.value += 1;
         let (ws, wv, ss, sv) = ([s], [v], [self.timeline], [self.value]);
         let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -1451,7 +1534,9 @@ impl Exec {
     /// for the guest thread's acts (`wb_apply`). The caller's `flush` then ends on lane 0.
     pub fn gather_lanes(&mut self, window: u64) -> Result<Vec<(usize, usize, u64)>, String> {
         let mut out = Vec::with_capacity(2);
-        let two = self.lane_other.as_ref().is_some_and(|o| o.wbg.is_some()) || (self.lane == 1 && self.wbg.is_some());
+        let here = self.lane;
+        // (Lane 1 gathered only when its work marked its map since its last gather.)
+        let two = (self.lane_other.as_ref().is_some_and(|o| o.wbg.is_some()) || (self.lane == 1 && self.wbg.is_some())) && self.marked_since[1];
         let lanes: &[usize] = if two { &[1, 0] } else { &[0] };
         for &l in lanes {
             if two {
@@ -1461,8 +1546,12 @@ impl Exec {
                 continue;
             }
             let k = self.wb_gather(window)?;
+            self.marked_since[l] = false;
             let g = self.wbg.as_ref().ok_or("no gather")?;
             out.push((g.ring.ptr as usize, g.heads.ptr as usize, k));
+        }
+        if self.lane != here {
+            self.set_lane(here)?;
         }
         Ok(out)
     }
@@ -1893,12 +1982,23 @@ impl Exec {
     /// Submits the work recorded so far; with lanes, lane 1's first and then lane 0's after it (an
     /// empty submission if lane 0 has none), so that `value` covers everything (`timeline_info`).
     pub fn flush(&mut self) -> Result<(), String> {
-        if self.lane == 1 {
+        let here = self.lane;
+        if here == 1 {
             self.flush_lane()?;
             self.switch_lane(0)?;
         }
+        // (Lane 0's next submission after lane 1's last: lane 0's value covers both, so what is
+        // keyed by it (guest points, retirements) holds for lane 1's work too.)
+        if self.lane_other.is_some() && self.l1_value > self.waited_l1 {
+            self.add_wait(0, self.l1_timeline, self.l1_value);
+        }
         self.flush_lane()?;
-        self.submit_join()
+        self.submit_join()?;
+        // (Back on the lane it was called on: an op that flushes midway goes on there.)
+        if here == 1 {
+            self.switch_lane(1)?;
+        }
+        Ok(())
     }
 
     /// Submits the current lane's work recorded so far.
@@ -1953,8 +2053,12 @@ impl Exec {
             wait_sems.push(self.bind_timeline);
             wait_vals.push(self.bind_value);
         }
-        // (Lanes: the other lane's last submission first, `switch_lane`.)
-        if let Some((s, v)) = self.join_wait.take() {
+        // (Lanes: the other lane's work this lane's waits for, `lane_wait`, `flush`.)
+        if let Some((s, v)) = self.waits[self.lane].take() {
+            if self.lane == 0 && s == self.l1_timeline {
+                self.waited_l1 = self.waited_l1.max(v);
+            }
+            self.waited_sub[self.lane] = self.waited_sub[self.lane].max(v);
             wait_sems.push(s);
             wait_vals.push(v);
         }
@@ -2243,6 +2347,9 @@ impl Exec {
     }
 
     pub fn dispatch(&mut self, pipe: &Pipe, rec: &[u32], groups: Groups) -> Result<(), String> {
+        if pipe.marked {
+            self.marked_since[self.lane] = true;
+        }
         if let Groups::Direct(g) = groups {
             if g.contains(&0) {
                 return Ok(());

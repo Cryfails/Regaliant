@@ -339,7 +339,7 @@ impl Exec {
             return Ok(());
         }
         let at = self.staging_alloc(bytes.len() as u64)?;
-        if bytes.len() as u64 > super::STAGING_BYTES {
+        if bytes.len() as u64 > self.st_size {
             return Err(format!("a level of {} bytes", bytes.len()));
         }
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
@@ -387,7 +387,7 @@ impl Exec {
     /// plane (no image copy joins a colour and a depth format).
     pub fn copy_through(&mut self, src: &NImage, dst: &NImage, layers: u32, texel: u32) -> Result<(), String> {
         let len = Self::level_bytes(src, 0, layers, texel);
-        if len > super::STAGING_BYTES {
+        if len > self.st_size {
             return Err(format!("a copy of {len} bytes"));
         }
         let at = self.staging_alloc(len)?;
@@ -452,7 +452,7 @@ impl Exec {
 
     /// The bytes of a level of `img` once the work recorded so far is done.
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
-        if len > super::STAGING_BYTES {
+        if len > self.st_size {
             return Err(format!("a level of {len} bytes"));
         }
         let at = self.staging_alloc(len)?;
@@ -475,7 +475,7 @@ impl Exec {
         let d = &img.desc;
         let (w, h) = ((d.width >> level).max(1) as u64, (d.height >> level).max(1) as u64);
         let len = w * h;
-        if len > super::STAGING_BYTES {
+        if len > self.st_size {
             return Err(format!("a stencil level of {len} bytes"));
         }
         let at = self.staging_alloc(len)?;

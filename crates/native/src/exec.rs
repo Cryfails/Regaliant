@@ -483,6 +483,16 @@ pub struct Stats {
     pub import_bytes: u64,
 }
 
+/// The lane not being recorded (`Exec::lane_other`): its command pool and free command buffers, and
+/// its regions of the records' and staging rings with their heads and marks (each lane's marks hold
+/// its own timeline's values).
+struct LaneParts {
+    pool: vk::CommandPool,
+    free: Vec<vk::CommandBuffer>,
+    ring: (u64, u64, u64, RingMarks),
+    st: (u64, u64, u64, RingMarks),
+}
+
 struct InFlight {
     value: u64,
     /// The executor's command buffers of the submission (its pool's), and the recording worker's
@@ -811,7 +821,13 @@ pub struct Exec {
     /// and `timeline`, `value` and everything keyed by them stay lane 0's (its submission after
     /// lane 1's work waits for it, so its value covers both).
     lane: usize,
-    lane_other: Option<(vk::CommandPool, Vec<vk::CommandBuffer>)>,
+    lane_other: Option<LaneParts>,
+    /// The current lane's region of the records' ring and of the staging ring (lanes: each its
+    /// half, `set_lane`; otherwise the whole of each).
+    ring_base: u64,
+    ring_size: u64,
+    st_base: u64,
+    st_size: u64,
     l1_timeline: vk::Semaphore,
     l1_value: u64,
     l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>)>,
@@ -845,7 +861,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), join_wait: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), join_wait: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -970,7 +986,7 @@ impl Exec {
         if l == self.lane {
             &mut self.free
         } else {
-            &mut self.lane_other.as_mut().expect("the other lane").1
+            &mut self.lane_other.as_mut().expect("the other lane").free
         }
     }
 
@@ -1003,7 +1019,23 @@ impl Exec {
             let pool = vkr(unsafe { self.gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(cfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "lane 1's command pool")?;
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             self.l1_timeline = vkr(unsafe { self.gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "lane 1's timeline")?;
-            self.lane_other = Some((pool, Vec::new()));
+            // (The rings split: lane 0 keeps their first halves, from a new lap if its head is past
+            // them; lane 1 takes the second halves, with marks of its own timeline, once lane 0's
+            // work that may still read them is done: once a run.)
+            self.flush_lane()?;
+            self.reclaim(true)?;
+            let (rh, sh) = (RING_BYTES / 2, STAGING_BYTES / 2);
+            if self.ring_head > rh {
+                self.ring_marks.wrap();
+                self.ring_head = 0;
+            }
+            if self.st_head > sh {
+                self.st_marks.wrap();
+                self.st_head = 0;
+            }
+            self.ring_size = rh;
+            self.st_size = sh;
+            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), st: (sh, sh, 0, RingMarks::default()) });
         }
         self.flush_lane()?;
         self.switch_lane(l)
@@ -1016,10 +1048,14 @@ impl Exec {
         if val > 0 {
             self.join_wait = Some((sem, val));
         }
-        let (p, f) = self.lane_other.take().ok_or("no second lane")?;
-        let old_pool = std::mem::replace(&mut self.pool, p);
-        let old_free = std::mem::replace(&mut self.free, f);
-        self.lane_other = Some((old_pool, old_free));
+        let o = self.lane_other.take().ok_or("no second lane")?;
+        let pool = std::mem::replace(&mut self.pool, o.pool);
+        let free = std::mem::replace(&mut self.free, o.free);
+        let (rb, rs, rhd, rm) = o.ring;
+        let ring = (std::mem::replace(&mut self.ring_base, rb), std::mem::replace(&mut self.ring_size, rs), std::mem::replace(&mut self.ring_head, rhd), std::mem::replace(&mut self.ring_marks, rm));
+        let (sb, ss, shd, sm) = o.st;
+        let st = (std::mem::replace(&mut self.st_base, sb), std::mem::replace(&mut self.st_size, ss), std::mem::replace(&mut self.st_head, shd), std::mem::replace(&mut self.st_marks, sm));
+        self.lane_other = Some(LaneParts { pool, free, ring, st });
         self.lane = l;
         self.stats.lane_changes += 1;
         Ok(())
@@ -1802,8 +1838,10 @@ impl Exec {
         let si = [si0.push_next(&mut ts)];
         vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         if lane1 {
-            // (Its retirements and rings' marks wait for lane 0's next submission, which waits for
-            // this one.)
+            // (Its rings' regions marked with its own values; its retirements wait for lane 0's next
+            // submission, which waits for this one.)
+            self.st_marks.submitted(self.st_head, val);
+            self.ring_marks.submitted(self.ring_head, val);
             self.l1_in_flight.push_back((val, own));
             self.stats.submits += 1;
             self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
@@ -1892,12 +1930,12 @@ impl Exec {
 
     fn ring_alloc(&mut self, bytes: u64) -> Result<u64, String> {
         let n = bytes.next_multiple_of(256);
-        if n > RING_BYTES {
+        if n > self.ring_size {
             return Err(format!("a record of {bytes} bytes"));
         }
-        if self.ring_head + n > RING_BYTES {
+        if self.ring_head + n > self.ring_size {
             // (The lap's last records submitted, then the next lap from the start.)
-            self.flush()?;
+            self.flush_lane()?;
             self.ring_marks.wrap();
             self.ring_head = 0;
         }
@@ -1907,14 +1945,17 @@ impl Exec {
             self.ring_marks.passed(v);
         }
         self.ring_head = hi;
-        Ok(lo)
+        Ok(self.ring_base + lo)
     }
 
     fn staging_alloc(&mut self, bytes: u64) -> Result<u64, String> {
         let n = bytes.next_multiple_of(256);
-        if self.st_head + n > STAGING_BYTES {
+        if n > self.st_size {
+            return Err(format!("{bytes} bytes through the staging ring"));
+        }
+        if self.st_head + n > self.st_size {
             // (The lap's last uploads submitted, then the next lap from the start.)
-            self.flush()?;
+            self.flush_lane()?;
             self.st_marks.wrap();
             self.st_head = 0;
         }
@@ -1924,16 +1965,18 @@ impl Exec {
             self.st_marks.passed(v);
         }
         self.st_head = hi;
-        Ok(lo)
+        Ok(self.st_base + lo)
     }
 
     /// Waits for timeline value `v` before a ring's bytes are written again (`RingMarks`).
     fn wait_ring(&mut self, v: u64) -> Result<(), String> {
-        if self.done(v) {
+        // (A lane's ring regions hold its own timeline's values.)
+        let tl = if self.lane == 1 { self.l1_timeline } else { self.timeline };
+        if unsafe { self.gpu.device.get_semaphore_counter_value(tl) }.is_ok_and(|d| d >= v) {
             return Ok(());
         }
         let t = Instant::now();
-        let sems = [self.timeline];
+        let sems = [tl];
         let vals = [v];
         vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for a ring's bytes")?;
         self.stats.wait_ns += t.elapsed().as_nanos() as u64;
@@ -1953,7 +1996,7 @@ impl Exec {
                 let n = chunk.len() as u64;
                 self.mirror.claim(&self.gpu, g, n)?;
                 // (The copies so far recorded before the ring wraps: its wait submits them.)
-                if self.st_head + n.next_multiple_of(256) > STAGING_BYTES && !regions.is_empty() {
+                if self.st_head + n.next_multiple_of(256) > self.st_size && !regions.is_empty() {
                     self.record_uploads(&mut regions)?;
                 }
                 let at = self.staging_alloc(n)?;
@@ -2326,8 +2369,8 @@ impl Drop for Exec {
             if self.l1_timeline != vk::Semaphore::null() {
                 d.destroy_semaphore(self.l1_timeline, None);
             }
-            if let Some((pool, _)) = self.lane_other.take() {
-                d.destroy_command_pool(pool, None);
+            if let Some(o) = self.lane_other.take() {
+                d.destroy_command_pool(o.pool, None);
             }
             if let Some((pool, _)) = self.tq.take() {
                 d.destroy_query_pool(pool, None);

@@ -9530,6 +9530,24 @@ pub(super) fn hist_prune(floor: u64) {
     HIST_STAT[2].fetch_add(1, Ordering::Relaxed);
 }
 
+/// `hist_prune` for `tune core2_prune` above 0: the entries below `floor` at the front go, and the pass
+/// stops at the first that lies at or above it. An entry below the floor behind it stays until it is the
+/// front (its pusher took its sequence earlier, and pushed later); every walk skips entries below its
+/// own start, which is not below the floor.
+pub(super) fn hist_prune_front(floor: u64) {
+    let len = {
+        let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+        while g.front().is_some_and(|e| e.seq < floor) {
+            g.pop_front();
+        }
+        g.len() as u64
+    };
+    HIST_MARK.fetch_max(floor, Ordering::AcqRel);
+    HIST_STAT[0].fetch_add(len, Ordering::Relaxed);
+    HIST_STAT[1].fetch_add(next_seq().saturating_sub(floor), Ordering::Relaxed);
+    HIST_STAT[2].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Entries kept, sequence span kept (`next_seq - floor`), both summed over the prunes, and the number of prunes.
 static HIST_STAT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 

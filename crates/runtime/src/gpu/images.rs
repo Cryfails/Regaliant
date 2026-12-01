@@ -6219,9 +6219,21 @@ impl Images {
         self.pending_clears.iter().find(|(k, v)| **k != key && v.0 == meta).map(|(_, v)| v.1.is_some())
     }
 
+    /// Whether a fast clear is pending on metadata `meta` under an image other than `key` that is not among
+    /// `adopted` (lane fclr: the entries a recorder adopted are not elsewhere for its piece).
+    pub fn meta_pending_elsewhere_except(&self, key: ImageKey, meta: u64, adopted: &[(ImageKey, PendingClear)]) -> bool {
+        self.pending_clears.iter().any(|(k, v)| *k != key && v.0 == meta && !adopted.iter().any(|a| a.0 == *k))
+    }
+
     /// The fast clear pending for `k` as it stands (lane fclr: what a recorder adopts).
     pub fn pending_clear_of(&self, k: ImageKey) -> Option<PendingClear> {
         self.pending_clears.get(&k).copied()
+    }
+
+    /// The fast clears pending on metadata `meta` under images other than `key` (lane fclr: what a recorder
+    /// adopts at a target's claim).
+    pub fn pending_on_meta_elsewhere(&self, key: ImageKey, meta: u64) -> Vec<(ImageKey, PendingClear)> {
+        self.pending_clears.iter().filter(|(k, v)| **k != key && v.0 == meta).map(|(k, v)| (*k, *v)).collect()
     }
 
     /// The commit of the fast clears a recorder adopted (lane fclr, `tune core2_aclr`): each must be pending

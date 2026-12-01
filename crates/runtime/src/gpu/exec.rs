@@ -22522,6 +22522,34 @@ impl Exec {
         self.held_clears.insert(k, merged);
     }
 
+    /// Core2 (lane fclr, `tune core2_aclm` 1 with `core2_aclr` 1), in a recorder: a target `key` is bound with
+    /// metadata `meta`. The shared clears pending on `meta` under other images are adopted, and the target's
+    /// own shared clear if there is one, so the local claim after it merges them in the order the committer's
+    /// claim would. Nothing is adopted when one of them has an overwrite pending.
+    fn rec2_adopt_claim(&mut self, key: super::images::ImageKey, meta: u64) {
+        use super::images::{ImageKey, PendingClear};
+        let adopted = &self.rec2_adopted;
+        let found: Vec<(ImageKey, PendingClear)> = super::images::with(|im| {
+            let mut v = im.pending_on_meta_elsewhere(key, meta);
+            v.retain(|e| !adopted.iter().any(|a| a.0 == e.0));
+            if !v.is_empty() && !adopted.iter().any(|a| a.0 == key) {
+                if let Some(e) = im.pending_clear_of(key) {
+                    v.push((key, e));
+                }
+            }
+            let vkeys: Vec<ImageKey> = v.iter().map(|f| f.0).collect();
+            if im.overwrites_pending(&vkeys) { Vec::new() } else { v }
+        });
+        if found.is_empty() {
+            return;
+        }
+        super::images::rec_adopt(found.iter().map(|f| f.0));
+        fclr_add(FC_ADOPT_CLAIM, found.len() as u64);
+        for (k, e) in found {
+            self.rec2_adopt_into(k, e);
+        }
+    }
+
     /// A target bound now with metadata `meta` (a draw's colour or depth target): a fast clear
     /// pending on that metadata under another image is this target's (`Images::claim_meta`). A
     /// held executor moves its own clears among its images; a clear the work before it noted on
@@ -22535,6 +22563,9 @@ impl Exec {
             if self.rec2 {
                 // (The committer's claim and its check for a clear pending elsewhere come with the commit.)
                 self.rec2_metas.push((key, meta, clear));
+                if super::tune::core2_aclr() != 0 && super::tune::core2_aclm() != 0 && super::images::pending_meta_hit(meta) {
+                    self.rec2_adopt_claim(key, meta);
+                }
             }
             if !self.held_clears.is_empty() {
                 let others: Vec<super::images::ImageKey> = self.held_clears.iter().filter(|(k, v)| **k != key && v.0 == meta && v.3 == 0).map(|(k, _)| *k).collect();
@@ -22552,7 +22583,15 @@ impl Exec {
                 self.held_run_metas = Some(metas);
             }
             let run_hit = self.held_run_metas.as_ref().is_some_and(|v| v.iter().any(|&(m, k)| m == meta && k != key));
-            if run_hit || (super::images::pending_meta_hit(meta) && super::images::with(|im| im.meta_pending_elsewhere(key, meta))) {
+            // (Lane fclr, `tune core2_aclm` 1: the shared entries on the metadata the recorder adopted are not
+            // elsewhere for it.)
+            let on = self.rec2 && super::tune::core2_aclr() != 0 && super::tune::core2_aclm() != 0;
+            let except = on && !self.rec2_adopted.is_empty();
+            let adopted = &self.rec2_adopted;
+            if run_hit || (super::images::pending_meta_hit(meta) && super::images::with(|im| if except { im.meta_pending_elsewhere_except(key, meta, adopted) } else { im.meta_pending_elsewhere(key, meta) })) {
+                if on {
+                    fclr_add(FC_ADOPT_STOP, 1);
+                }
                 self.stop("fast clear (another image's, on this target's metadata)");
             }
             return;

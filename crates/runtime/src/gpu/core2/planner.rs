@@ -1384,6 +1384,11 @@ impl WalkSink for Planner {
                 match Cp::core2_classify_wait(opc, &self.own, p) {
                     Some(c) => {
                         count(C_WAIT + c.tag.index());
+                        if c.tag != WaitTag::W1 && super::cplan::wanted() {
+                            // (The compute queues' plans: the versions planned before the label write
+                            // that meets this wait, counted. Nothing is done with them here, S3b-4.)
+                            let _ = super::cplan::versions_before_label(c.addr, c.func, c.reference, c.mask, c.wide);
+                        }
                         if let Some(o) = self.open.as_mut() {
                             o.waits.push(PieceWait { at, addr: c.addr, tag: c.tag, wide: c.wide, func: c.func, mask: c.mask, reference: c.reference });
                         }

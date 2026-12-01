@@ -9385,6 +9385,38 @@ static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();
 /// range is submitted only after that.
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
+/// The crossed label writes among `CP_WRITES` (`tune rc3_label` 1, 3 and 4; noted beside it, never
+/// instead): a batch whose binding hits one may be ordered on the GPU (`Exec::cpw_after`).
+static LBL_WRITES: RangeLog = RangeLog::new(&LBL_WRITES_SPAN);
+static LBL_WRITES_SPAN: SpanMarks = SpanMarks::new();
+
+/// `tune rc3_label`'s counters (the runcross status line, `cp::runcross_line`): entries applied
+/// grouped, chunk turns with entries, batch boundaries label entries made, forced drains and their
+/// ns, deferred waits by reason (label, other) and their ns, label hits ordered on the GPU and
+/// label hits by site group (descriptors, indirect arguments and indices, front end 2 and mirror
+/// placement), GPU waits that fell back to the CPU's, unchecked binding reads (mode 3) and how
+/// they were handled.
+pub(crate) static RC3_N: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+pub(crate) const R3_GROUPED: usize = 0;
+pub(crate) const R3_TURNS: usize = 1;
+pub(crate) const R3_BND: usize = 2;
+pub(crate) const R3_DRAINS: usize = 3;
+pub(crate) const R3_DRAIN_NS: usize = 4;
+pub(crate) const R3_DFR_LBL: usize = 5;
+pub(crate) const R3_DFR_LBL_NS: usize = 6;
+pub(crate) const R3_DFR_OTH: usize = 7;
+pub(crate) const R3_DFR_OTH_NS: usize = 8;
+pub(crate) const R3_GPUWAIT: usize = 9;
+/// Label hits by site group: 10 descriptors, 11 indirect arguments and indices, 12 front end 2.
+pub(crate) const R3_HITS: usize = 10;
+pub(crate) const R3_BIND_HITS: usize = 13;
+pub(crate) const R3_BIND_SYNC: usize = 14;
+pub(crate) const R3_BIND_WAITS: usize = 15;
+pub(crate) const R3_BIND_WAIT_NS: usize = 16;
+pub(crate) const R3_BIND_STOPS: usize = 17;
+pub(crate) const R3_BIND_GPU: usize = 18;
+pub(crate) const R3_BIND_BACK: usize = 19;
+pub(crate) const R3_FALLBACK: usize = 20;
 
 /// Ordered async compute (`tune async_compute`; RENDERER.md "Ordered async
 /// compute"): the compute queues' batches (their executors `gpu-acb*`,
@@ -14718,6 +14750,12 @@ pub struct Exec {
     /// The next submission waits for this sequence (deferred CP writes that
     /// later GPU work may read).
     submit_after: u64,
+    /// The latest sequence `submit_after` took from a crossed label write (`LBL_WRITES`): the wait is
+    /// counted as a label's while it is not below `submit_after`.
+    submit_after_lbl: u64,
+    /// The next `after_gpu` is a crossed label write (`Cp::apply_labels`, the serial label path):
+    /// noted in `LBL_WRITES` too.
+    lbl_flag: bool,
     /// An end-of-pipe label write in the batch that later work is not
     /// ordered after (light end-of-pipe writes, `Exec::gpu_cp_write`): a wait passing on it orders it
     /// (`order_after_open_writes`).
@@ -16644,13 +16682,19 @@ pub(crate) static L3_READS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::n
 
 /// `tune run_guard`'s counters (the runcross status line): [guarded runs, stops by site (6),
 /// notes of the main command processor's own executor, cancels, would-stops, would-cancels].
-pub(crate) static RUN_GUARD_N: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub(crate) static RUN_GUARD_N: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 pub(crate) const RGN_RUNS: usize = 0;
 pub(crate) const RGN_STOPS: usize = 1;
 pub(crate) const RGN_CP_NOTES: usize = 7;
 pub(crate) const RGN_CANCELS: usize = 8;
 pub(crate) const RGN_WOULD_STOP: usize = 9;
 pub(crate) const RGN_WOULD_CANCEL: usize = 10;
+/// `tune run_guard` 3: storage bindings, draws and dispatches that passed the narrow guard, dispatch
+/// overwrite reloads it only counted.
+pub(crate) const RGN_PASS_STORAGE: usize = 11;
+pub(crate) const RGN_PASS_DRAW: usize = 12;
+pub(crate) const RGN_PASS_DISPATCH: usize = 13;
+pub(crate) const RGN_OW_WOULD: usize = 14;
 
 /// The title's TAA program (01.007.000; `gpu::upscale`): resources 1 colour, 2 depth, 4 motion
 /// vectors, 9 output.
@@ -17006,6 +17050,8 @@ impl Exec {
                 last_seq: 0,
                 last_action_seq: 0,
                 submit_after: 0,
+                submit_after_lbl: 0,
+                lbl_flag: false,
                 eop_unordered: false,
                 gpu_writes_open: false,
                 last_gpu_write_seq: 0,
@@ -17719,6 +17765,10 @@ impl Exec {
             wait_done(self.submit_after);
             waited = tw.end(&self.name, || format!("wait: deferred CP writes (#{})", self.submit_after));
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
+            // (`tune rc3_label`'s census: the wait by what it was for.)
+            let k = if self.submit_after_lbl >= self.submit_after { R3_DFR_LBL } else { R3_DFR_OTH };
+            RC3_N[k].fetch_add(1, Ordering::Relaxed);
+            RC3_N[k + 1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             st.restart();
         }
         self.end_rendering();
@@ -19097,7 +19147,7 @@ impl Exec {
             self.fw_class_or(base & !(PAGE - 1), base.saturating_add(size).next_multiple_of(PAGE), c);
         }
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-            self.submit_after = self.submit_after.max(s);
+            self.cpw_after(&[(base, size)], s, 2, false);
         }
         self.fe2_min_want = self.fe2_min_want.min(want);
         if written {
@@ -20141,7 +20191,7 @@ impl Exec {
         // Deferred CP writes into the range not performed yet: the batch is
         // queued after them (its prologue's copies read what they wrote).
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-            self.submit_after = self.submit_after.max(s);
+            self.cpw_after(&[(base, size)], s, 2, false);
         }
         if lp {
             miss_parts(m1.wrapping_sub(m0), m2.wrapping_sub(m1), super::fe2::last_fine(), unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(m2));
@@ -20319,7 +20369,7 @@ impl Exec {
                 // into them still order the batch.
                 if (b - a <= F3_MINE_PAGES * PAGE && (a & !(PAGE - 1)..b).step_by(PAGE as usize).all(|p| self.fe2_mine.contains(&p))) || self.f3_placed.contains(&(a, b, want)) {
                     if let Some(s) = CP_WRITES.latest(&[(a, b - a)]) {
-                        self.submit_after = self.submit_after.max(s);
+                        self.cpw_after(&[(a, b - a)], s, 2, false);
                     }
                     mine += 1;
                     continue;
@@ -20772,7 +20822,7 @@ impl Exec {
         // Deferred CP writes into the range not performed yet: the batch is
         // submitted after them and copies what they changed at its close.
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-            self.submit_after = self.submit_after.max(s);
+            self.cpw_after(&[(base, size)], s, 2, false);
             self.mm_cp.push((lo, hi));
         }
         res::served((hi - lo) / res::PAGE);
@@ -22058,6 +22108,8 @@ impl Exec {
     /// read; `CP_WRITES`). Returns the batch
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
+        // (`tune rc3_label`: a crossed label write, set by `Cp::apply_labels` or the serial label path.)
+        let lbl = std::mem::take(&mut self.lbl_flag);
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
         if let Some(w) = write {
@@ -22095,6 +22147,9 @@ impl Exec {
                 note_track_writes(self.last_seq, std::iter::once(w));
                 if ordered {
                     CP_WRITES.note(self.last_seq, w);
+                    if lbl {
+                        LBL_WRITES.note(self.last_seq, w);
+                    }
                 }
                 self.inflight.insert(self.last_seq, w.0, w.1);
                 self.own_gen += 1;
@@ -22120,6 +22175,9 @@ impl Exec {
                 note_track_writes(seq, std::iter::once(w));
                 if ordered {
                     CP_WRITES.note(seq, w);
+                    if lbl {
+                        LBL_WRITES.note(seq, w);
+                    }
                 }
                 self.inflight.insert(seq, w.0, w.1);
                 self.own_gen += 1;
@@ -22134,6 +22192,125 @@ impl Exec {
             f();
             None
         }
+    }
+
+    /// `Cp::apply_labels_grouped` (`tune rc3_label` 3): the next `after_gpu` is a crossed label write.
+    pub(crate) fn lbl_mark(&mut self, on: bool) {
+        self.lbl_flag = on;
+    }
+
+    /// `after_gpu` for several crossed label writes at once (`tune rc3_label` 3): `f` performs them all
+    /// after this queue's GPU work recorded so far, in one batch boundary (one `submit_for` or one
+    /// action-only batch); `writes`: (address, bytes, ordered) of each, every one noted as `after_gpu`
+    /// notes its single write, in `CP_WRITES` and `LBL_WRITES` when ordered. The batch sequence it
+    /// runs after (None: performed now).
+    pub(crate) fn after_gpu_group(&mut self, f: Action, writes: &[(u64, u64, bool)]) -> Option<u64> {
+        self.lbl_flag = false;
+        for w in writes {
+            super::fe2::c4_cp_target(w.0, w.1);
+        }
+        if self.held {
+            drop(f);
+            self.stop("CP effect");
+            return None;
+        }
+        if super::runprobe::on() && self.name == "gpu-gfx" {
+            super::runprobe::stop("CP effect");
+        }
+        if self.deferred {
+            crate::error!("gpu[{}]: a CP effect in a parallel run (performed now)", self.name);
+            self.stop("CP effect");
+            f();
+            return None;
+        }
+        let note_all = |s: &mut Self, seq: u64| {
+            for &(a, n, ordered) in writes {
+                let w = (a, n);
+                journal_note_one(w, &s.name);
+                if !ordered {
+                    f7_fx_note(seq, w);
+                }
+                INFLIGHT.note(seq, w);
+                if super::tune::title_waits() != 0 {
+                    TW_ALT.note(seq, w);
+                }
+                note_track_writes(seq, std::iter::once(w));
+                if ordered {
+                    CP_WRITES.note(seq, w);
+                    LBL_WRITES.note(seq, w);
+                }
+                s.inflight.insert(seq, w.0, w.1);
+                s.own_gen += 1;
+                s.clean_evict(std::iter::once(w));
+            }
+        };
+        if self.recording {
+            self.actions.push(f);
+            let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            self.submit_for("effect");
+            let seq = self.last_seq;
+            note_all(self, seq);
+            drop(note_gate);
+            Some(seq)
+        } else if self.last_seq > done_seq() {
+            let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
+            self.last_seq = seq;
+            self.last_action_seq = seq;
+            self.cpu_action_seq = seq;
+            note_all(self, seq);
+            drop(note_gate);
+            Some(seq)
+        } else {
+            for w in writes {
+                journal_note_one((w.0, w.1), &self.name);
+            }
+            f();
+            None
+        }
+    }
+
+    /// `tune rc3_label` 4 (the discriminator): everything this queue submitted so far completes before
+    /// the command processor goes on (a deferred wait). Not for a held or deferred executor.
+    pub(crate) fn drain_label(&mut self) {
+        if self.held || self.deferred {
+            return;
+        }
+        self.submit_for("rc3 label drain");
+        if self.last_seq > done_seq() {
+            let tw = super::timeline::wait_start(super::flightrec::W_DEFERRED);
+            let t = std::time::Instant::now();
+            wait_done(self.last_seq);
+            tw.end(&self.name, || format!("wait: rc3 label drain (#{})", self.last_seq));
+            RC3_N[R3_DRAINS].fetch_add(1, Ordering::Relaxed);
+            RC3_N[R3_DRAIN_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// A batch of this executor's reads the range `r` of a deferred CP write that batch `s` performs
+    /// (the latest, `CP_WRITES`): ordered after it. `group`: the site (0 descriptors, 1 indirect
+    /// arguments and indices, 2 front end 2 and mirror placement), `gpu_ok`: the batch binds the
+    /// range in place, so the GPU may wait for it. Default: the batch is submitted only after it
+    /// ran (`submit_after`, a CPU wait). With `tune rc3_label` 3 and `s` a crossed label write
+    /// (`LBL_WRITES`), the main executor's batch waits for it on the GPU instead (`cpu_wait`, as
+    /// `order_after_cpu`: the completion thread signals `cpu_done` once the action ran). The GPU wait
+    /// falls back to the CPU's where the value might never be signalled: a deferred executor, the
+    /// batch not pushed yet, a lost device or shutdown (`R3_FALLBACK`).
+    fn cpw_after(&mut self, r: &[(u64, u64)], s: u64, group: usize, gpu_ok: bool) {
+        let lbl = LBL_WRITES.latest(r) == Some(s);
+        if lbl {
+            RC3_N[R3_HITS + group].fetch_add(1, Ordering::Relaxed);
+            if gpu_ok && super::tune::rc3_label() == 3 {
+                if (self.held || !self.deferred) && s < next_seq() && !DEVICE_LOST.load(Ordering::Relaxed) && !super::shutting_down() {
+                    self.cpu_wait = self.cpu_wait.max(s);
+                    RC3_N[R3_GPUWAIT].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                RC3_N[R3_FALLBACK].fetch_add(1, Ordering::Relaxed);
+            }
+            self.submit_after_lbl = self.submit_after_lbl.max(s);
+        }
+        self.submit_after = self.submit_after.max(s);
     }
 
     /// The recording span's CPU time on this thread for its timeline name
@@ -25259,6 +25436,50 @@ impl Exec {
         }
     }
 
+    /// Whether a CPU read of `reads` overlaps what the run's earlier GPU work writes and nothing acts on it
+    /// (`l3_note_in`'s unchecked hits: the CP writes of the chunks before, the writes of the earlier parts
+    /// known now).
+    #[cold]
+    #[inline(never)]
+    fn l3_unchecked(&self, reads: &[(u64, u64)]) -> bool {
+        let Some(l3) = self.l3.as_deref() else { return false };
+        if !self.run_writes.is_empty() && reads.iter().any(|&(a, n)| self.run_writes.iter().any(|&(w, m)| a < w + m && w < a + n)) {
+            return true;
+        }
+        l3.reg.as_deref().is_some_and(|reg| (0..l3.part).any(|p| reg.part(p).is_some_and(|w| w.overlaps_any(reads))))
+    }
+
+    /// `tune rc3_label` 3, an unchecked binding read hit (`l3_unchecked`): a worker's chunk stops before
+    /// the binding (the main command processor records it after the turn, where its reads wait for what
+    /// was submitted); the main command processor's executor waits for the submitted batch that writes the
+    /// range (no flush or write-back in the middle of a binding). Err: the command stops.
+    fn l3_bind_order(&mut self, base: u64, size: u64) -> Result<(), String> {
+        RC3_N[R3_BIND_HITS].fetch_add(1, Ordering::Relaxed);
+        if self.deferred {
+            RC3_N[R3_BIND_STOPS].fetch_add(1, Ordering::Relaxed);
+            if !self.stopped {
+                RC3_N[R3_BIND_BACK].fetch_add(1, Ordering::Relaxed);
+            }
+            self.stop("l3 binding read");
+            return Err(STOPPED.into());
+        }
+        RC3_N[R3_BIND_SYNC].fetch_add(1, Ordering::Relaxed);
+        match INFLIGHT.latest(&[(base, size)]) {
+            Some(s) if s > done_seq() => {
+                let t = std::time::Instant::now();
+                let fr = super::flightrec::begin();
+                wait_done(s);
+                super::flightrec::end(fr, super::flightrec::W_READ);
+                RC3_N[R3_BIND_WAITS].fetch_add(1, Ordering::Relaxed);
+                RC3_N[R3_BIND_WAIT_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            _ => {
+                RC3_N[R3_BIND_GPU].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     /// `tune run_guard`: a guarded run (`mode` 1 or 2, `par::Run::guard`) begins on this executor,
     /// or ends (0). The main command processor's own executor begins it after the run's start
     /// resolved the clears pending (those are not the run's notes).
@@ -25291,6 +25512,39 @@ impl Exec {
         self.run_guard != 0 && self.guard_note_in(site)
     }
 
+    /// `guard_note` at a storage image binding or a draw's storage writes: with `run_guard` 3 they pass
+    /// (counted; no stop, `run_noted` not set).
+    #[inline(always)]
+    fn guard_site(&mut self, site: usize) -> bool {
+        if self.run_guard == 3 {
+            RUN_GUARD_N[if site == RG_STORAGE { RGN_PASS_STORAGE } else { RGN_PASS_DRAW }].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.guard_note(site)
+    }
+
+    /// `guard_note(RG_DISPATCH)` for a dispatch's writes that may note (`images::may_note`, or a fill).
+    /// With `run_guard` 3 only where the notes reach fast-clear metadata (`Images::notes_for`, `.0`): the
+    /// others pass (counted), and overwrite reloads (`.1`) are counted only (`RGN_OW_WOULD`).
+    #[inline(always)]
+    fn guard_dispatch(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], fill: Option<((u64, u64), u32)>) -> bool {
+        if self.run_guard != 3 {
+            return self.guard_note(RG_DISPATCH);
+        }
+        let (clears, over) = super::images::with(|im| {
+            let n = im.notes_for(writes, sized, fill);
+            (!n.0.is_empty(), !n.1.is_empty())
+        });
+        if clears {
+            return self.guard_note(RG_DISPATCH);
+        }
+        RUN_GUARD_N[RGN_PASS_DISPATCH].fetch_add(1, Ordering::Relaxed);
+        if over {
+            RUN_GUARD_N[RGN_OW_WOULD].fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+
     #[cold]
     #[inline(never)]
     fn guard_note_in(&mut self, site: usize) -> bool {
@@ -25303,7 +25557,7 @@ impl Exec {
             RUN_GUARD_N[RGN_CP_NOTES].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if self.run_guard == 1 {
+        if self.run_guard == 1 || self.run_guard == 3 {
             RUN_GUARD_N[RGN_STOPS + site].fetch_add(1, Ordering::Relaxed);
             self.stop(GUARD_STOP);
             true
@@ -25905,7 +26159,13 @@ impl Exec {
                         if let Some(n) = imm {
                             size = size.min(n.next_multiple_of(16));
                         }
-                        let mut tiny = if (tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        // (`tune rc3_label` 3: a read-only buffer binding over a range the run's earlier GPU work
+                        // writes is ordered after that work before its data is taken: a worker's chunk stops, the
+                        // main command processor waits for the writers in flight.)
+                        if read_only && self.l3.is_some() && matches!(*res_i, Resolved::Buffer(_)) && super::tune::rc3_label() == 3 && self.l3_unchecked(&[(base, size)]) {
+                            self.l3_bind_order(base, size)?;
+                        }
+                        let mut tiny =if (tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
                         if cs && cm == 2 {
                             CONST_SNAPS[if tiny.is_some() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
                         }
@@ -26137,7 +26397,7 @@ impl Exec {
                             info = vk::DescriptorBufferInfo { buffer: mbuf, offset: off, range };
                             bound_size = size;
                             if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-                                self.submit_after = self.submit_after.max(s);
+                                self.cpw_after(&[(base, size)], s, 0, false);
                             }
                         } else if size > 0 {
                             match span {
@@ -26156,7 +26416,7 @@ impl Exec {
                                     // A pending CP write into this buffer is
                                     // performed before the batch is submitted.
                                     if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-                                        self.submit_after = self.submit_after.max(s);
+                                        self.cpw_after(&[(base, size)], s, 0, true);
                                     }
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
@@ -26423,7 +26683,7 @@ impl Exec {
             return Err(STOPPED.into());
         }
         // (`tune run_guard`: the binding marks it written in the image cache, as for a held one.)
-        if self.run_guard != 0 && !self.held && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) && self.guard_note(RG_STORAGE) {
+        if self.run_guard != 0 && !self.held && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) && self.guard_site(RG_STORAGE) {
             return Err(STOPPED.into());
         }
         bound.imgs.clear();
@@ -27279,7 +27539,7 @@ impl Exec {
         if self.run_guard != 0 && !self.held && !j.writes.is_empty() {
             let gens = note_gens();
             let repeat = super::tune::lean_notes() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized;
-            if !repeat && super::images::may_note(&j.writes) && self.guard_note(RG_DISPATCH) {
+            if !repeat && super::images::may_note(&j.writes) && self.guard_dispatch(&j.writes, &j.sized, None) {
                 return false;
             }
         }
@@ -28197,7 +28457,7 @@ impl Exec {
         let repeat = super::tune::lean_notes() && fill.is_none() && !writes_here.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == writes_here && self.last_notes.1 == sized_here;
         // (`tune run_guard`: what the notes below would do, in a guarded run; the command is not
         // recorded yet: its descriptor set and ring data are only reserved.)
-        if self.run_guard != 0 && !self.held && !repeat && (fill.is_some() || super::images::may_note(&writes_here)) && self.guard_note(RG_DISPATCH) {
+        if self.run_guard != 0 && !self.held && !repeat && (fill.is_some() || super::images::may_note(&writes_here)) && self.guard_dispatch(&writes_here, &sized_here, fill) {
             return Err(STOPPED.into());
         }
         // Writes on no page of a GPU-owned image or fast-clear metadata have
@@ -28417,14 +28677,14 @@ impl Exec {
             } => {
                 let (buffer, off, _) = self.mirror_place(a, 12, false).expect("placed");
                 if let Some(s) = CP_WRITES.latest(&[(a, 12)]) {
-                    self.submit_after = self.submit_after.max(s);
+                    self.cpw_after(&[(a, 12)], s, 1, false);
                 }
                 Some((buffer, off))
             }
             Some(a) => {
                 let (buffer, base, _) = span(a, 12).ok_or_else(|| format!("cs {:#x}: indirect arguments {a:#x} are not mapped GPU memory (dispatch skipped)", p.addr))?;
                 if let Some(s) = CP_WRITES.latest(&[(a, 12)]) {
-                    self.submit_after = self.submit_after.max(s);
+                    self.cpw_after(&[(a, 12)], s, 1, true);
                 }
                 Some((buffer, a - base))
             }

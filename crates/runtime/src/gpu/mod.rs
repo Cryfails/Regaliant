@@ -2216,8 +2216,10 @@ pub mod tune {
     /// image binding, draw storage overwrite, meta claim, a clear or overwrite pending at
     /// resolve); the CP's own executor notes as today, and the CP cancels the run before granting
     /// a later chunk once it noted or a chunk stopped for the guard. 2: count only (same
-    /// decisions, nothing stops or cancels). 0 as before. Live: read at each plan; graphics CP
-    /// only.
+    /// decisions, nothing stops or cancels). 3: as 1 with narrower sites: a dispatch stops a helper
+    /// only where its notes reach fast-clear metadata (`Images::notes_for`); storage bindings and
+    /// draw storage overwrites pass (counted), overwrite reloads are counted only. 0 as before.
+    /// Live: read at each plan; graphics CP only.
     #[inline]
     pub fn run_guard() -> u64 {
         get(264)
@@ -2241,7 +2243,13 @@ pub mod tune {
     /// attaches at the chunk's turn as CPU writes done when the chunk's batch completes (`Cp::effect`, as
     /// a serial CP write after a flush). 2: the CPU writes them at the chunk's turn, when its batch is
     /// submitted (test only: the label may be seen before the GPU work before it completed). A wait for
-    /// the label later in the run stays passed by order. Live: read at each plan.
+    /// the label later in the run stays passed by order. 3: the labels of a chunk's turn are attached
+    /// together (one batch boundary, as 1 otherwise); a batch binding a label's word in place waits for
+    /// it on the GPU (`cpu_done`) instead of the CPU on the main executor; a read-only vertex-stage
+    /// buffer binding over what the run's earlier GPU work writes stops a worker's chunk or waits for
+    /// the writer on the main command processor; the main command processor's own label writes are
+    /// the GPU's, as 0. 4 (a test): as 2, and the command processor waits for everything it submitted
+    /// after each label write. Live: read at each plan.
     #[inline]
     pub fn rc3_label() -> u64 {
         get(266)

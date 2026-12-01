@@ -3555,7 +3555,7 @@ impl Exec {
         }
         // (`tune run_guard`: the draw notes its stages' storage writes into the image cache when it
         // ends (below); in a guarded run a helper stops here, nothing recorded yet.)
-        if self.run_guard != 0 && !self.held && bounds.iter().any(|b| !b.sized_writes.is_empty() && crate::gpu::images::may_note(&b.sized_writes)) && self.guard_note(super::RG_DRAW) {
+        if self.run_guard != 0 && !self.held && bounds.iter().any(|b| !b.sized_writes.is_empty() && crate::gpu::images::may_note(&b.sized_writes)) && self.guard_site(super::RG_DRAW) {
             return Err(super::STOPPED.into());
         }
         // (`tune gpu_stage_words`: data loads another queue's batch writes, copied into the
@@ -4037,7 +4037,7 @@ impl Exec {
                             return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
-                            self.submit_after = self.submit_after.max(s);
+                            self.cpw_after(&[(addr, bytes)], s, 1, true);
                         }
                         Some(Some((buffer, addr - start, size)))
                     }
@@ -4070,7 +4070,7 @@ impl Exec {
                     };
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
                     if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
-                        self.submit_after = self.submit_after.max(s);
+                        self.cpw_after(&[(addr, bytes)], s, 1, true);
                     }
                     c.device.cmd_bind_index_buffer(cmd, buffer, addr - start, ty);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
@@ -4678,7 +4678,7 @@ impl Exec {
                             return Ok(None);
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
-                            self.submit_after = self.submit_after.max(s);
+                            self.cpw_after(&[(addr, bytes)], s, 1, true);
                         }
                         (buffer, addr - start)
                     }

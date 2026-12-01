@@ -3760,6 +3760,8 @@ fn worker(q: &'static Queue, name: &str) {
     let mut saved: [Option<cp::ChunkState>; 2] = [None, None];
     // Submissions a stretch past a label wait runs through.
     let mut kept: Vec<Kept> = Vec::new();
+    // Core2's committer (the graphics queue; `tune core2`): None while the old core runs.
+    let mut c2: Option<core2::committer::Committer> = None;
     loop {
         prio::apply();
         let batch = {
@@ -3823,6 +3825,9 @@ fn worker(q: &'static Queue, name: &str) {
                     if let Some(s) = &saved[k] {
                         cp.set_chunk_state(s);
                     }
+                    if let Some(c) = c2.as_mut() {
+                        c.state_jumped();
+                    }
                     if q.id == GFX {
                         // (The scout's chain no longer follows the command processor's state.)
                         scout::state_jumped();
@@ -3857,7 +3862,25 @@ fn worker(q: &'static Queue, name: &str) {
         }
         let snap = (q.id == GFX && snap_range().is_some()).then(|| (SNAP.lock().as_mut().and_then(|m| m.remove(&batch.index)), snap_hash()));
         subsnap::enter(&batch.snap, batch.index);
-        run_submission(&mut cp, &batch, name);
+        // Core2 takes over at a submission boundary, from a quiet old core, and gives back at
+        // one (`tune core2` is read live).
+        if q.id == GFX {
+            let want = core2::enabled();
+            if want && c2.is_none() && !cp.holds_across() && kept.is_empty() {
+                cp.finish();
+                cp.set_core2(true);
+                c2 = Some(core2::committer::Committer::new());
+            } else if !want && c2.is_some() {
+                if let Some(mut c) = c2.take() {
+                    c.leave();
+                }
+                cp.set_core2(false);
+            }
+        }
+        match c2.as_mut() {
+            Some(c) => c.run_submission(&mut cp, batch.index, &batch.bufs, batch.at),
+            None => run_submission(&mut cp, &batch, name),
+        }
         subsnap::leave();
         if let Some((Some(h_sub), h_begin)) = snap {
             let h_end = snap_hash();
@@ -4201,7 +4224,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
     let snap = if queue_id == GFX { subsnap::at_submit() } else { None };
     // (`tune ingest_scout`: the scout gets the submission's buffers once the queue's lock is released.)
-    let scout_bufs = (queue_id == GFX && tune::ingest_scout() != 0).then(|| buffers.clone());
+    let scout_bufs = (queue_id == GFX && (tune::ingest_scout() != 0 || tune::core2() != 0)).then(|| buffers.clone());
     let mut g = q.pending.lock();
     if throttle() {
         let t0 = std::time::Instant::now();
@@ -4525,6 +4548,7 @@ pub fn reset_profile() {
     RUN_AHEAD.lock().clear();
     frameprobe::reset();
     scout::reset();
+    core2::reset();
     runprobe::reset();
     crate::mem::reset_host_calls();
     threadcpu::reset_window();
@@ -4628,6 +4652,7 @@ pub fn profile_report() -> String {
         s.push_str(&frameprobe::report());
     }
     s.push_str(&scout::report());
+    s.push_str(&core2::report());
     if runprobe::on() {
         s.push_str(&runprobe::report());
     }

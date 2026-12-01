@@ -2081,6 +2081,11 @@ fn take_check() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+fn take_cpu_drain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_CPU_DRAIN").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_ALONE_TAKE_CHECK_FROM=<flip>`: the take checks begin at that executor flip (their
 /// detailed lines are 80 at most: the boot's would use them up).
 fn take_check_from() -> u64 {
@@ -8841,7 +8846,9 @@ impl Run {
             self.ex.copy_imports(&copies)?;
         }
         if !cpu.is_empty() {
-            if cpu.iter().any(|&p| self.gpu_dirty.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1)) {
+            // (`DS_NATIVE_TAKE_CPU_DRAIN=1`, diagnosis: every copy from here after a drain while any
+            // gather has not landed: GPU writes outside the commands' known ranges are in no set.)
+            if cpu.iter().any(|&p| self.gpu_dirty.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1)) || (take_cpu_drain() && (!self.gather_pending.is_empty() || !self.dirty_gather.is_empty())) {
                 self.drain_guest();
             }
             let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -9473,6 +9480,7 @@ impl Run {
                 self.dispatch(*d)
             }
             Op::Write { addr, data } => {
+                self.ex.gsync(0, addr);
                 let lw = label_watch();
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
@@ -9518,6 +9526,7 @@ impl Run {
             }
             // (A passed wait: what follows comes after its producer's work.)
             Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
+                self.ex.gsync(1, addr);
                 // (Alone mode: what passed a wait on a label the executor's own writes set.)
                 if alone() && self.label_due.contains_key(&addr) {
                     let ok = |v: u64| compare(func, v & mask, reference & mask);
@@ -10735,10 +10744,10 @@ impl Run {
             self.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
         }
         // (Moved, not cloned: neither is read after this.)
-        self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
+        self.ex.rec_loads[0] = if ::native::exec::trims_on() { std::mem::take(&mut d.own_loads) } else { d.own_loads.clone() };
         // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
         // new run, `Exec::disp_writes`.)
-        self.ex.disp_writes = std::mem::take(&mut d.wb);
+        self.ex.disp_writes = if ::native::exec::trims_on() { std::mem::take(&mut d.wb) } else { d.wb.clone() };
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
@@ -10866,16 +10875,29 @@ impl Run {
         let key = match &self.last_gfx_key {
             Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance => *k,
             _ => {
-                let mut h = KeyHasher::default();
-                vck.hash(&mut h);
-                pck.hash(&mut h);
-                vsp.hash(&mut h);
-                psp.hash(&mut h);
-                p.desc.hash(&mut h);
-                p.ps.hash(&mut h);
-                p.vs_wave64.hash(&mut h);
-                p.base_instance.hash(&mut h);
-                let k = h.finish();
+                let k = if ::native::exec::trims_on() {
+                    let mut h = KeyHasher::default();
+                    vck.hash(&mut h);
+                    pck.hash(&mut h);
+                    vsp.hash(&mut h);
+                    psp.hash(&mut h);
+                    p.desc.hash(&mut h);
+                    p.ps.hash(&mut h);
+                    p.vs_wave64.hash(&mut h);
+                    p.base_instance.hash(&mut h);
+                    h.finish()
+                } else {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    vck.hash(&mut h);
+                    pck.hash(&mut h);
+                    vsp.hash(&mut h);
+                    psp.hash(&mut h);
+                    p.desc.hash(&mut h);
+                    p.ps.hash(&mut h);
+                    p.vs_wave64.hash(&mut h);
+                    p.base_instance.hash(&mut h);
+                    h.finish()
+                };
                 self.last_gfx_key = Some(((vck, pck, vsp, psp, p.desc, p.ps.clone(), p.vs_wave64, p.base_instance), k));
                 k
             }
@@ -11041,7 +11063,7 @@ impl Run {
             self.img.note_frame_op(|| format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}"));
         }
         let own_counts = (d.vs_own_loads.len(), d.ps_own_loads.len());
-        self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
+        self.ex.rec_loads = if ::native::exec::trims_on() { [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)] } else { [d.vs_own_loads.clone(), d.ps_own_loads.clone()] };
         // (`DS_NATIVE_EXEC_STENCIL_PROBE=1` with a traced pixel program: its first draw a checked
         // frame clears a 64x64 corner of its stencil inside the rendering, and the stencil is read
         // after it.)
@@ -11114,6 +11136,7 @@ impl Run {
     /// The GPU profile's report (`gpu_profile_flip`): its time by kind of command and the programs
     /// that took the most.
     fn gpu_profile_report(&mut self) {
+        let syncs = self.ex.gprof_syncs();
         let v = match self.ex.gprof_take() {
             Ok(v) => v,
             Err(e) => {
@@ -11152,6 +11175,12 @@ impl Run {
                 t.push_str(&format!("{}\t{h:016x}\t{g}\t{ns}\t{q:#x}\n", ::native::exec::GK_NAMES[k as usize].split(' ').next().unwrap_or("?")));
             }
             let _ = std::fs::write(dir.join(format!("gpu-profile-{}.tsv", self.flips)), t);
+            // (The title's label releases and waits among them: the marks before each.)
+            let mut t = String::from("marks\tkind\tlabel\tqueue\n");
+            for &(at, k, a, q) in &syncs {
+                t.push_str(&format!("{at}\t{}\t{a:#x}\t{q:#x}\n", if k == 0 { "release" } else { "wait" }));
+            }
+            let _ = std::fs::write(dir.join(format!("gpu-syncs-{}.tsv", self.flips)), t);
         }
         let ks: Vec<String> = kinds.iter().enumerate().filter(|(_, e)| e.1 > 0).map(|(i, e)| format!("{} {:.2} ms ({})", ::native::exec::GK_NAMES[i], e.0 as f64 / 1e6, e.1)).collect();
         let mut top: Vec<((u8, u64), (u64, u64))> = progs.into_iter().collect();

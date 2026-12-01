@@ -350,6 +350,14 @@ pub(crate) struct IItem {
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
+/// `DS_NATIVE_TRIMS=0`: the executor's per-op trims of 2026-12-01 off (records' loads and written
+/// ranges cloned for each op, a batch's vectors and a draw's copies made anew, SipHash for the
+/// pipeline keys), for comparing runs.
+pub fn trims_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TRIMS").ok().as_deref() != Some("0"))
+}
+
 /// Switches an A/B test sets while the game runs (`native set <name> 0|1`): 0 off, 1 on, 2 not yet
 /// read from the environment.
 pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
@@ -596,6 +604,9 @@ pub struct GProf {
     marks: Vec<(u8, u64, u32, u32)>,
     /// The pool is reset in the command buffer being recorded (`gprof_begin`).
     reset: bool,
+    /// The title's label releases and waits met while it runs (`Exec::gsync`): (the marks before
+    /// it, 0 a release or 1 a wait, the label's address, the title's queue).
+    syncs: Vec<(u32, u8, u64, u32)>,
 }
 
 /// The profile's timestamps at most.
@@ -1666,6 +1677,23 @@ impl Exec {
         g.marks.push((kind, hash, groups, self.gq));
     }
 
+    /// A label release (`kind` 0) or wait (1) of the title's queue `gq` at `addr`, placed among the
+    /// GPU profile's marks while one is under way: the order across the title's queues that the
+    /// marks' times are read with (what of the compute queues' work could run beside the graphics
+    /// ring's, NATIVE-DESIGN.md 7m).
+    pub fn gsync(&mut self, kind: u8, addr: u64) {
+        let gq = self.gq;
+        let Some(g) = self.gprof.as_mut() else { return };
+        if g.reset && g.syncs.len() < GPROF_QUERIES as usize {
+            g.syncs.push((g.marks.len() as u32, kind, addr, gq));
+        }
+    }
+
+    /// The GPU profile's syncs (`gsync`), taken before `gprof_take`.
+    pub fn gprof_syncs(&mut self) -> Vec<(u32, u8, u64, u32)> {
+        self.gprof.as_mut().map_or(Vec::new(), |g| std::mem::take(&mut g.syncs))
+    }
+
     /// Begins a GPU profile (`DS_NATIVE_EXEC_GPU_PROFILE`): from the next command buffer, a
     /// timestamp after every command.
     pub fn gprof_begin(&mut self) -> Result<(), String> {
@@ -1676,7 +1704,7 @@ impl Exec {
         let pool = vkr(unsafe { self.gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(GPROF_QUERIES), None) }, "the GPU profile's queries")?;
         // (The work so far submitted first: the pool is reset at the next command buffer's start.)
         self.flush()?;
-        self.gprof = Some(GProf { pool, period, marks: Vec::new(), reset: false });
+        self.gprof = Some(GProf { pool, period, marks: Vec::new(), reset: false, syncs: Vec::new() });
         Ok(())
     }
 

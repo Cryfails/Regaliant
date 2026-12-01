@@ -199,6 +199,10 @@ pub struct Run {
     /// A split graphics run planned at `tune run_cross` 3: its recording counts the CPU reads of what
     /// its earlier GPU work writes (`Exec::l3_note`).
     pub l3: bool,
+    /// `tune rc3_label` as the run was planned (0 when it holds no crossed label write) and the entries
+    /// its chunks posted at their turns, by chunk (`Cp::apply_labels`).
+    pub label: u8,
+    labels: Mutex<Vec<(usize, Vec<LabelEntry>)>>,
     /// The graphics queue's handshake census: the run's segment
     /// (`gpu::hscensus`; 0: not counted).
     pub hs_seg: u64,
@@ -285,6 +289,18 @@ pub struct Run {
     inst_notify: AtomicU64,
 }
 
+/// A crossed label write a chunk kept instead of writing it on the GPU (`tune rc3_label` 1 and 2): where,
+/// the dwords (those the GPU write would store), the label (value, bytes) if it is one, whether it is a
+/// RELEASE_MEM (follows all GPU work) or a WRITE_DATA, the packet and the queue's name.
+pub struct LabelEntry {
+    pub a: u64,
+    pub vals: Vec<u32>,
+    pub label: Option<(u64, u8)>,
+    pub eop: bool,
+    pub at: u64,
+    pub name: String,
+}
+
 /// A recorded chunk waiting for its push (`tune turn_commit`).
 struct Parked {
     packed: super::exec::Packed,
@@ -293,6 +309,22 @@ struct Parked {
 }
 
 impl Run {
+    /// Chunk `i`'s kept label writes, posted at its turn before its result (`commit`).
+    pub fn post_labels(&self, i: usize, v: Vec<LabelEntry>) {
+        if !v.is_empty() {
+            self.labels.lock().push((i, v));
+        }
+    }
+
+    /// The kept label writes of chunk `i` (taken once: the main command processor, after its collect).
+    pub fn take_labels(&self, i: usize) -> Vec<LabelEntry> {
+        let mut g = self.labels.lock();
+        match g.iter().position(|e| e.0 == i) {
+            Some(k) => g.swap_remove(k).1,
+            None => Vec::new(),
+        }
+    }
+
     /// ns since the run was planned (`tune main_share`'s counters: the main command processor's
     /// own part, from the plan to its first collect).
     pub fn age_ns(&self) -> u64 {
@@ -561,6 +593,8 @@ impl Run {
             guard: 0,
             guard_would: AtomicU64::new(0),
             l3: false,
+            label: 0,
+            labels: Mutex::new(Vec::new()),
             hs_seg: 0,
             held: false,
             part_base: 0,
@@ -1554,6 +1588,7 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         cp.x3_own = run.x3_own.clone();
         cp.run_guard_begin(run.guard);
         cp.l3_begin(run.l3, run.ev.clone(), i + 1);
+        cp.l3_label_begin(run.label);
         cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { part_of(run, i, 0) });
@@ -1843,6 +1878,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
             gated_commit(h);
         }
         let last = submit_timed(&mut cp);
+        if run.label != 0 {
+            run.post_labels(i, cp.take_labels());
+        }
         Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
         if let Some(h) = gated.as_ref() {
@@ -1850,6 +1888,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         }
         let writes = if super::runprobe::on() || super::tune::past_runs() || (run.ev.is_some() && stopped.is_some()) { cp.worker_writes() } else { Default::default() };
         let last = submit_timed(&mut cp);
+        if run.label != 0 {
+            run.post_labels(i, cp.take_labels());
+        }
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
         Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
@@ -1984,6 +2025,7 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     cp.x3_own = None;
     cp.run_guard_begin(run.guard);
     cp.l3_begin(run.l3, None, i + 1);
+    cp.l3_label_begin(0);
     cp.set_run_writes(run.cp_writes.iter().filter(|x| x.0 < from).map(|x| (x.1, x.2)).collect());
     cp.fe2_set_view(run.fe2_view);
     cp.fe2_set_run(run.id, part_of(run, i, b));

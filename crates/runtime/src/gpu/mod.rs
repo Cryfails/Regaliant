@@ -2195,8 +2195,13 @@ pub mod tune {
     /// `run_cross` (test switch): the graphics queue's parallel runs cross more markers, so the CP
     /// records less serially (`cp::cross_level`, `Cp::plan_scan`). 1: ACQUIRE_MEM, with all partial
     /// flushes crossed (as `run_events` 2 at least) and DISPATCH_INDIRECT after a crossed event;
-    /// 2: also the context-state push and pop (a chunk starts with the stack). Indirect draws after
-    /// a crossed event still end a run. 0 as before. Live: read at each plan; graphics CP only.
+    /// 2: also the context-state push and pop (a chunk starts with the stack). 3: also WRITE_DATA
+    /// to memory after a crossed marker and RELEASE_MEM label writes (no interrupt): the workers
+    /// write them on the GPU in their batches, and a label wait a write earlier in the run meets
+    /// passes by order (no run end, no submit). A run that hangs 3 s for a chunk turns level 3 off
+    /// (watchdog). `run_events 3` on top also crosses the cache and metadata events. Indirect
+    /// draws after a crossed event still end a run. 0 as before. Live: read at each plan;
+    /// graphics CP only.
     #[inline]
     pub fn run_cross() -> u64 {
         get(263)

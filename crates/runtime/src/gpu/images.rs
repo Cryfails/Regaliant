@@ -101,6 +101,18 @@ pub fn trace_clears() -> bool {
 /// depth surface whose HTILE is laid out layer by layer (`meta_layer_bytes`); 0: the whole image.
 pub type PendingClear = (u64, Option<u32>, Option<u32>, u128);
 
+/// Which test of `Images::take_adopted` failed (lane fclr): none, the shared entry is gone, it changed
+/// with the fast clear value known or not known, an overwrite is pending, or the metadata words differ.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AdoptFail {
+    None,
+    Gone,
+    ChangedKnown,
+    ChangedUnknown,
+    Overwrite,
+    Words,
+}
+
 /// Two pending clears' layers together (0, the whole image, wins).
 fn union_layers(a: u128, b: u128) -> u128 {
     if a == 0 || b == 0 { 0 } else { a | b }
@@ -6241,15 +6253,23 @@ impl Images {
     /// the cache holds for that metadata. If all hold the entries are taken (the piece's own leftovers are
     /// added by `apply_held`) and this is true; else nothing changes. One lock covers the check and the
     /// removal.
-    pub fn take_adopted(&mut self, adopted: &[(ImageKey, PendingClear)], words: &[(u64, [u32; 2])]) -> bool {
+    pub fn take_adopted(&mut self, adopted: &[(ImageKey, PendingClear)], words: &[(u64, [u32; 2])]) -> AdoptFail {
         for (k, e) in adopted {
-            if self.pending_clears.get(k) != Some(e) || self.map.get(k).is_some_and(|i| i.overwritten) {
-                return false;
+            let cur = self.pending_clears.get(k);
+            if cur != Some(e) {
+                return match cur {
+                    None => AdoptFail::Gone,
+                    Some(c) if c.1.is_some() => AdoptFail::ChangedKnown,
+                    Some(_) => AdoptFail::ChangedUnknown,
+                };
+            }
+            if self.map.get(k).is_some_and(|i| i.overwritten) {
+                return AdoptFail::Overwrite;
             }
         }
         for &(meta, w) in words {
             if self.meta_of.get(&meta).map(|m| m.1) != Some(w) {
-                return false;
+                return AdoptFail::Words;
             }
         }
         for (k, _) in adopted {
@@ -6260,7 +6280,7 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        true
+        AdoptFail::None
     }
 
     /// The metadata image `k` was last bound with (`meta_now`).

@@ -798,7 +798,19 @@ impl Committer {
         // (Lane fclr, `tune core2_aclr` 1, last, so that nothing can fail after it: the fast clears the piece
         // adopted are checked as adopted and taken under one lock; else the piece is recorded again.)
         if !reads.adopted.is_empty() || !reads.words.is_empty() {
-            if !super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words)) {
+            let fail = super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words));
+            if fail != super::super::images::AdoptFail::None {
+                // (`tune core2_l2n` 1, counting only: which test failed.)
+                if super::super::tune::core2_l2n() != 0 {
+                    use super::super::images::AdoptFail as F;
+                    exec::fclr_add(match fail {
+                        F::Gone | F::None => exec::FC_CC_GONE,
+                        F::ChangedKnown => exec::FC_CC_KNOWN,
+                        F::ChangedUnknown => exec::FC_CC_UNKNOWN,
+                        F::Overwrite => exec::FC_CC_OVERWRITE,
+                        F::Words => exec::FC_CC_WORDS,
+                    }, 1);
+                }
                 return Some(Rerecord::ClearChanged);
             }
             exec::fclr_add(exec::FC_ADOPT_TAKEN, 1);

@@ -105,6 +105,20 @@ pub(super) fn note_evicted(a: u64, n: u64) {
     GRAVE_N.store(g.0.len() as u64, Ordering::Relaxed);
 }
 
+/// A newer copy (a version or a refusal) now covers [a, a + n): what left the live list over it is
+/// not wanted any more.
+pub(super) fn forget_evicted(a: u64, n: u64) {
+    if GRAVE_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut g = GRAVE.write();
+    let gone: Vec<u64> = g.0.range(..a + n).rev().take(8).filter(|&(&b, &(e, _))| b < a + n && a < e).map(|(&b, _)| b).collect();
+    for b in gone {
+        g.0.remove(&b);
+    }
+    GRAVE_N.store(g.0.len() as u64, Ordering::Relaxed);
+}
+
 /// A stage sync in a recorder (`reads`: what is left after the served words) wants a version that
 /// left the live list within the last two flips: counted once per sync.
 pub(crate) fn note_wanted(reads: &[(u64, u64)]) {

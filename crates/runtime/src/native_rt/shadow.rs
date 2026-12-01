@@ -285,6 +285,8 @@ impl Registry for IdRegistry {
 /// A program as the native front end keeps it (for the session: leaked).
 pub(super) struct Prog {
     pub(super) hash: u64,
+    /// Its identity across runs (`prog_id`): the pipelines' keys, the preparation's records.
+    pub(super) id: u64,
     pub(super) insts: Vec<rdna::Inst>,
     pub(super) plan: rdna::analysis::Plan,
     pub(super) spec: rdna::translate::Spec,
@@ -583,6 +585,52 @@ fn user_count(kind: u8, rsrc2: u32) -> u16 {
     if kind == 0 { ((rsrc2 >> 1) & 0x1F).min(16) as u16 } else { (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16 }
 }
 
+/// A program's identity across runs: its code's hash, its stage and its user SGPRs (the code's
+/// address is the run's own). Two programs of one identity are made alike (`make_prog`).
+pub(super) fn prog_id(hash: u64, kind: u8, user_sgprs: u16) -> u64 {
+    let mut h = hash;
+    for b in [kind, user_sgprs as u8, (user_sgprs >> 8) as u8, 0xA5] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A program made from its code (`words`, the shader object's code as read): decoded, analysed,
+/// its spec and layout; and the words its instructions cover. The walk's (`program`) and the
+/// preparation's from the code kept on disk (`super::prep`).
+pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Prog, usize), String> {
+    let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
+    let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(words.len());
+    let hash = ::native::shaderlib::hash_words(&words[..end]);
+    let (stage, base) = match kind {
+        0 => (rdna::translate::Stage::Compute, 0),
+        1 => (rdna::translate::Stage::Fragment, 0),
+        _ => (rdna::translate::Stage::Vertex, 8),
+    };
+    let plan = rdna::analysis::analyze(&insts, user_sgprs, base);
+    let mut spec = ::native::compile::native_spec_plain(stage);
+    spec.user_sgprs = user_sgprs;
+    spec.user_base = base;
+    spec.wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
+    spec.resources = ::native::compile::resources_for(&insts, &plan);
+    // (The texture-streaming statistics measured where the program samples,
+    // `compile::lod_stats_on`.)
+    spec.lod_stats = ::native::compile::lod_stats_on() && insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample")));
+    if kind == 0 {
+        // The per-program translation modes main's runtime gives compute programs
+        // (subgroup waves, per-lane, no lockstep by its lists; per-subgroup appends for
+        // the wave-aggregated appends the translator finds), by its own hash.
+        let mh = crate::gpu::shaders::hash_words(&words);
+        crate::gpu::shaders::note_program(&words, &insts, mh);
+        crate::gpu::shaders::apply_modes(&mut spec, mh);
+    }
+    let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
+    let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
+    let id = prog_id(hash, kind, user_sgprs);
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes }, end))
+}
+
 /// The program at `addr` for this stage, decoded and laid out once.
 fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'static Prog, &'static Writer<'static>)> {
     if let Some(p) = st.progs.get(&(addr, kind, user_sgprs)) {
@@ -595,34 +643,11 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
             return Err(format!("code of {size} bytes not readable"));
         }
         let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
-        let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
-        let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(words.len());
-        let hash = ::native::shaderlib::hash_words(&words[..end]);
-        let (stage, base) = match kind {
-            0 => (rdna::translate::Stage::Compute, 0),
-            1 => (rdna::translate::Stage::Fragment, 0),
-            _ => (rdna::translate::Stage::Vertex, 8),
-        };
-        let plan = rdna::analysis::analyze(&insts, user_sgprs, base);
-        let mut spec = ::native::compile::native_spec_plain(stage);
-        spec.user_sgprs = user_sgprs;
-        spec.user_base = base;
-        spec.wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
-        spec.resources = ::native::compile::resources_for(&insts, &plan);
-        // (The texture-streaming statistics measured where the program samples,
-        // `compile::lod_stats_on`.)
-        spec.lod_stats = ::native::compile::lod_stats_on() && insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample")));
-        if kind == 0 {
-            // The per-program translation modes main's runtime gives compute programs
-            // (subgroup waves, per-lane, no lockstep by its lists; per-subgroup appends for
-            // the wave-aggregated appends the translator finds), by its own hash.
-            let mh = crate::gpu::shaders::hash_words(&words);
-            crate::gpu::shaders::note_program(&words, &insts, mh);
-            crate::gpu::shaders::apply_modes(&mut spec, mh);
-        }
-        let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
-        let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
-        let p: &'static Prog = Box::leak(Box::new(Prog { hash, insts, plan, spec, layout, mrt, writes }));
+        let (prog, end) = make_prog(kind, user_sgprs, &words)?;
+        let hash = prog.hash;
+        let p: &'static Prog = Box::leak(Box::new(prog));
+        // (Kept for the preparation of later runs, `super::prep`.)
+        super::prep::note_program(p.id, kind, user_sgprs, &words);
         // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
         // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
         // programs not in the game's shader library have no other record.)

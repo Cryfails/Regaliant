@@ -95,7 +95,7 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
     let per = |i: usize| k(i) as f64 / flips;
     let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
     format!(
-        "result check ms a flip by part (tune core2_rck {}): gens 4e {:.3}, 4f confirm {:.3}, 4f served {:.3}, 4g {:.3}, 4h {:.3}, shadow {:.3}, uploads {:.3}, rest {:.3}; version input walks a flip {:.1}, entries per walk {:.1}, of them at or after p0 {:.1}; served-read history passes a flip {:.1}, entries per pass {:.1}; recorder version input walks a flip {:.1}, entries per walk {:.1}, versions decided from them a flip {:.1}",
+        "result check ms a flip by part (tune core2_rck {}): gens 4e {:.3}, 4f confirm {:.3}, 4f served {:.3}, 4g {:.3}, 4h {:.3}, shadow {:.3}, uploads {:.3}, rest {:.3}; version input walks a flip {:.1}, entries per walk {:.1}, of them at or after p0 {:.1}; served-read history passes a flip {:.1}, entries per pass {:.1}; recorder version input walks a flip {:.1}, entries per walk {:.1}, versions decided from them a flip {:.1}; level 4: compared a flip {:.1}, disagreements a flip {:.2}",
         super::super::tune::core2_rck(),
         ms(RC_GENS),
         ms(RC_CONFIRM),
@@ -112,7 +112,9 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
         mean(k(exec::K_HE_ENTRIES), k(exec::K_HE_PASSES)),
         per(exec::K_VIN_PRE),
         mean(k(exec::K_VIN_PRE_ENTRIES), k(exec::K_VIN_PRE)),
-        per(exec::K_VIN_PRE_USED)
+        per(exec::K_VIN_PRE_USED),
+        per(exec::K_CMP),
+        per(exec::K_DIS)
     )
 }
 

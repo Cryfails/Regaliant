@@ -309,7 +309,7 @@ impl VersionTable {
     ///
     /// Lane RCK, `tune core2_rck` 3 and up: `pre` is the recorder's pre-check, valid (`result_check` passes it
     /// only then). A version it walked the inputs of takes the recorder's hit, else the first write of the
-    /// entries pushed after its walk.
+    /// entries pushed after its walk. Level 4 walks both ways and the walk from the front stands.
     fn why_not_inputs(&self, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>) -> Option<usize> {
         if v.p0 == 0 {
             return Some(VR_UNPLANNED);
@@ -319,9 +319,19 @@ impl VersionTable {
             let lvl = super::super::tune::core2_rck();
             let rec = if lvl >= 3 { pre.and_then(|c| c.vin.iter().find(|e| e.0 == v.id).map(|e| (c, e.1))) } else { None };
             let hit = match rec {
-                Some((c, h)) => {
+                Some((c, h)) if lvl < 4 => {
                     exec::rck_add(exec::K_VIN_PRE_USED, 1);
                     h.or_else(|| exec::hist_hit_from(&inp, v.p0, c.start))
+                }
+                Some((c, h)) => {
+                    exec::rck_add(exec::K_VIN_PRE_USED, 1);
+                    let old = front_walk(&inp, v.p0);
+                    let new = h.or_else(|| exec::hist_hit_from(&inp, v.p0, c.start));
+                    exec::rck_add(exec::K_CMP, 1);
+                    if old.is_some() != new.is_some() {
+                        exec::rck_add(exec::K_DIS, 1);
+                    }
+                    old
                 }
                 None => front_walk(&inp, v.p0),
             };

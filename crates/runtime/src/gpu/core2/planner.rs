@@ -260,6 +260,21 @@ static TW_CYCLES: [std::sync::atomic::AtomicU64; TW_N] = [const { std::sync::ato
 /// The submission the planner is planning (its number plus one; 0: none).
 static PLANNING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Z.1 counter: how often the committer took `SH` (a take, each wake loop of a take, a finish, a floor,
+/// a blocking piece's look, a redo, an offer, a start, a "planned" question). It counts at `tune
+/// core2_fuse` 0 too, so the two levels compare. One relaxed add on a line only the committer writes.
+static SH_ACQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn sh_acq() {
+    SH_ACQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// "committer SH acquisitions a flip X.X (tune core2_fuse N)" (`core2` line).
+pub fn fuse_report(flips: f64) -> String {
+    format!("committer SH acquisitions a flip {:.1} (tune core2_fuse {})", SH_ACQ.load(Ordering::Relaxed) as f64 / flips, super::super::tune::core2_fuse())
+}
+
 /// The wake and take-wait counters of Y.4 for the `core2` line. `hz`: TSC cycles a second.
 pub fn wake_report(flips: f64, hz: f64) -> String {
     let e: Vec<String> = (0..WK_N).map(|k| format!("{} {:.1}", WK_NAMES[k], EMPTY_BY[k].load(Ordering::Relaxed) as f64 / flips)).collect();
@@ -291,6 +306,7 @@ pub fn feed(index: u64, bufs: Vec<(u64, u32)>) {
 pub fn offer(index: u64, bufs: &[(u64, u32)]) {
     {
         let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        sh_acq();
         g.inbox.entry(index).or_insert_with(|| bufs.to_vec());
         g.popped = g.popped.max(index);
     }
@@ -302,6 +318,7 @@ pub fn offer(index: u64, bufs: &[(u64, u32)]) {
 pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
     let gn = {
         let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        sh_acq();
         g.gn += 1;
         g.active = true;
         drop_entries(std::mem::take(&mut g.pieces));
@@ -346,11 +363,113 @@ pub enum Take {
 /// committer calls `finish` when it is done with it. `sub`: the submission it runs; `restarted`: the
 /// planner was started again for it and this is the first take (only to count the waits by cause).
 pub fn take(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64) -> Take {
+    take_with(gn, sub, restarted, wait_ns, None)
+}
+
+/// What the committer is done with when it asks for the next piece (`tune core2_fuse` 1): the piece's id,
+/// the slow wait it passed (0 to 2: a block, 'M', 'K'; None: none) and how its hold was lifted.
+pub struct Done {
+    pub id: u64,
+    pub cause: Option<usize>,
+    pub lifted: u8,
+}
+
+/// `tune core2_fuse` 1: what one `SH` lock does for the committer, in and out. In: the piece done (its
+/// redo, then its pop), `now` (`exec::next_seq()`) when the history floor is wanted. Out: the floor, and,
+/// for a taken blocking piece with waits a label can lift (`lift_info_wanted`), how its hold was lifted and
+/// the claimable pieces behind it still unclaimed.
+pub struct Fused {
+    pub done: Option<Done>,
+    pub now: Option<u64>,
+    pub floor: Option<u64>,
+    pub lifted: u8,
+    pub behind: u64,
+}
+
+/// `take` for `tune core2_fuse` 1: the redo, the pop, the floor and the take of the front in one lock.
+pub fn take_fused(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, fz: &mut Fused) -> Take {
+    take_with(gn, sub, restarted, wait_ns, Some(fz))
+}
+
+fn take_with(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, fz: Option<&mut Fused>) -> Take {
     // (The flight recorder's span of the wait now going on: its column and start; start 0: none.)
     let mut span: (u8, u64) = (0, 0);
-    let r = take_in(gn, sub, restarted, wait_ns, &mut span);
+    let r = take_in(gn, sub, restarted, wait_ns, &mut span, fz);
     flightrec_span(&mut span, u8::MAX);
     r
+}
+
+/// A blocking piece with waits a label can lift (draft 1j, counter a): the committer looks at its holds
+/// (`blocking_reached`).
+pub fn lift_info_wanted(p: &Piece) -> bool {
+    p.block && p.end == PieceEnd::None && p.waits.iter().any(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5))
+}
+
+/// The claimable pieces behind position `at` still unclaimed, up to a horizon or a hard block (the count
+/// `blocking_reached` tallies).
+fn behind_unclaimed(g: &Shared, at: usize) -> u64 {
+    let mut n = 0u64;
+    for e in g.pieces.iter().skip(at + 1) {
+        if e.piece.kind == PieceKind::Horizon || (e.piece.block && e.piece.hard_block) {
+            break;
+        }
+        if matches!(e.st, St::Planned) && !e.piece.barrier && e.piece.kind == PieceKind::Record && e.piece.cost > 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The wake after a pop (`finish`): `recorders` the popped piece may have changed what they find, `left` the
+/// pieces still queued.
+fn finish_wake(recorders: bool, left: usize) {
+    if super::super::tune::core2_wake() == 0 {
+        wake_all(WK_FINISH);
+        wake();
+        return;
+    }
+    if recorders {
+        wake_recorders(WK_FINISH);
+    }
+    // (The planner waits only at the cap.)
+    if left < super::super::tune::core2_cap().max(1) as usize {
+        wake();
+    }
+}
+
+/// `tune core2_fuse` 1, under `SH`: what the committer finished with its last piece, in today's order:
+/// the redo (a slow wait), the pop with its wake, then the history floor. The wakes go out under the lock,
+/// before any wait of the take that follows. Nothing when the generation moved (the take says Lost).
+fn fused_front(g: &mut Shared, gn: u64, f: &mut Fused) {
+    if g.gn != gn {
+        return;
+    }
+    if let Some(d) = f.done.take() {
+        if let Some(cause) = d.cause {
+            let n = redo_in(g, d.id);
+            redo_note(n, cause, d.lifted);
+        }
+        let popped = g.pieces.pop_front();
+        if popped.as_ref().is_some_and(|e| e.block && !e.hard_block && e.lift.src == 0) {
+            unlifted_sub();
+        }
+        let recorders = popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier);
+        drop(popped);
+        finish_wake(recorders, g.pieces.len());
+    }
+    if let Some(now) = f.now {
+        f.floor = Some(floor_of(g, now));
+    }
+}
+
+/// `tune core2_fuse` 1: the committer is done with its last piece and takes no more (a stop): the redo,
+/// the pop and, when `now` is given, the floor, in one lock. The floor.
+pub fn finish_done(gn: u64, done: Done, now: Option<u64>) -> Option<u64> {
+    let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    sh_acq();
+    let mut f = Fused { done: Some(done), now, floor: None, lifted: 0, behind: 0 };
+    fused_front(&mut g, gn, &mut f);
+    f.floor
 }
 
 /// Moves the committer's wait span to column `col` (`u8::MAX`: none): the span going on ends when the
@@ -371,11 +490,15 @@ fn flightrec_span(span: &mut (u8, u64), col: u8) {
     }
 }
 
-fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
+fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8, u64), mut fz: Option<&mut Fused>) -> Take {
     let t0 = Instant::now();
     let tl = super::tsc();
     let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    sh_acq();
     super::pt_add(super::PT_LOCK, tl);
+    if let Some(f) = fz.as_deref_mut() {
+        fused_front(&mut g, gn, f);
+    }
     loop {
         if g.gn != gn || !g.active {
             *wait_ns += t0.elapsed().as_nanos() as u64;
@@ -385,6 +508,9 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
             match std::mem::replace(&mut e.st, St::Committing) {
                 St::Planned => {
                     let p = e.piece.clone();
+                    if let Some(f) = fz.as_deref_mut() {
+                        fused_info(&g, &p, f);
+                    }
                     drop(g);
                     *wait_ns += t0.elapsed().as_nanos() as u64;
                     return Take::Got(p, None, 0);
@@ -392,6 +518,9 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                 St::Done(out) => {
                     let p = e.piece.clone();
                     let s0 = e.s0;
+                    if let Some(f) = fz.as_deref_mut() {
+                        fused_info(&g, &p, f);
+                    }
                     drop(g);
                     *wait_ns += t0.elapsed().as_nanos() as u64;
                     return Take::Got(p, Some(out), s0);
@@ -434,9 +563,19 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
         } else {
             CV_C.wait_for(&mut g, Duration::from_millis(1));
         }
+        sh_acq();
         super::pt_add(if none_queued { super::PT_PLANNER } else { super::PT_RECORDERS }, tw);
         TW_COUNT[cause].fetch_add(1, Ordering::Relaxed);
         TW_CYCLES[cause].fetch_add(super::tsc().wrapping_sub(tw), Ordering::Relaxed);
+    }
+}
+
+/// `tune core2_fuse` 1, under `SH`, for the front piece `p` just taken: what `blocking_reached` reads of the
+/// queue (how its hold lifted, the unclaimed claimable pieces behind it), when the committer will ask.
+fn fused_info(g: &Shared, p: &Piece, f: &mut Fused) {
+    if lift_info_wanted(p) {
+        f.lifted = g.pieces.front().map_or(0, |e| e.lift.src);
+        f.behind = behind_unclaimed(g, 0);
     }
 }
 
@@ -444,6 +583,7 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
 pub fn finish(gn: u64) {
     let (recorders, left) = {
         let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        sh_acq();
         if g.gn != gn {
             return;
         }
@@ -456,18 +596,7 @@ pub fn finish(gn: u64) {
         // piece went, which may have written a label a hold waits on.)
         (popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier), g.pieces.len())
     };
-    if super::super::tune::core2_wake() == 0 {
-        wake_all(WK_FINISH);
-        wake();
-        return;
-    }
-    if recorders {
-        wake_recorders(WK_FINISH);
-    }
-    // (The planner waits only at the cap.)
-    if left < super::super::tune::core2_cap().max(1) as usize {
-        wake();
-    }
+    finish_wake(recorders, left);
 }
 
 /// Whether a recorder may take the entry now (the scan has already passed what is ahead of it).
@@ -853,6 +982,38 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
 /// each wait's state now (met, promised, neither), and, when all could pass, the claimable pieces
 /// behind it still unclaimed. Returns how a scan lifted its hold (0 not, 1 memory, 2 promise).
 pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
+    let (all_ready, all_mem) = blocking_waits(p);
+    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    sh_acq();
+    if g.gn != gn {
+        return 0;
+    }
+    let Some(at) = g.pieces.iter().position(|e| e.piece.id == p.id) else { return 0 };
+    let lifted = g.pieces[at].lift.src;
+    if lifted == 0 && !p.hard_block {
+        lc(LC_LIFT_COMMITTER);
+    }
+    if all_ready {
+        blocking_tally(all_mem, behind_unclaimed(&g, at));
+    }
+    lifted
+}
+
+/// `blocking_reached` for `tune core2_fuse` 1: the queue's side (`lifted`, `behind`) was read under the take's
+/// lock (`fused_info`). Returns how a scan lifted the hold.
+pub fn blocking_reached_fused(p: &Piece, lifted: u8, behind: u64) -> u8 {
+    let (all_ready, all_mem) = blocking_waits(p);
+    if lifted == 0 && !p.hard_block {
+        lc(LC_LIFT_COMMITTER);
+    }
+    if all_ready {
+        blocking_tally(all_mem, behind);
+    }
+    lifted
+}
+
+/// Each W3 to W5 wait of `p` by its state now, counted; whether all could pass, and whether all are met in memory.
+fn blocking_waits(p: &Piece) -> (bool, bool) {
     let (mut all_ready, mut all_mem) = (true, true);
     for w in p.waits.iter().filter(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5)) {
         match Cp::core2_wait_ready(w.addr, w.wide, w.func, w.mask, w.reference) {
@@ -867,30 +1028,14 @@ pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
             }
         }
     }
-    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
-    if g.gn != gn {
-        return 0;
-    }
-    let Some(at) = g.pieces.iter().position(|e| e.piece.id == p.id) else { return 0 };
-    let lifted = g.pieces[at].lift.src;
-    if lifted == 0 && !p.hard_block {
-        lc(LC_LIFT_COMMITTER);
-    }
-    if all_ready {
-        let mut n = 0u64;
-        for e in g.pieces.iter().skip(at + 1) {
-            if e.piece.kind == PieceKind::Horizon || (e.piece.block && e.piece.hard_block) {
-                break;
-            }
-            if matches!(e.st, St::Planned) && !e.piece.barrier && e.piece.kind == PieceKind::Record && e.piece.cost > 0 {
-                n += 1;
-            }
-        }
-        let k = if all_mem { 0 } else { 1 };
-        lc_add(LC_BW_BEHIND + k, n);
-        lc(LC_BW_PIECES + k);
-    }
-    lifted
+    (all_ready, all_mem)
+}
+
+/// The claimable pieces behind a blocking piece whose waits could all pass: `n`, by how they pass.
+fn blocking_tally(all_mem: bool, n: u64) {
+    let k = if all_mem { 0 } else { 1 };
+    lc_add(LC_BW_BEHIND + k, n);
+    lc(LC_BW_PIECES + k);
 }
 
 /// The committer passed a wait that did not pass at once (a block, 'M' or 'K', `cause` 0 to 2) in
@@ -899,31 +1044,44 @@ pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
 /// are dropped and they are claimed again; a recorder still recording one finds its result
 /// dropped when it completes. Returns the entries redone.
 pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
-    let mut n = 0u64;
-    {
+    let n = {
         let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        sh_acq();
         if g.gn != gn {
             return 0;
         }
-        for e in g.pieces.iter_mut().filter(|e| e.piece.id > id) {
-            match std::mem::replace(&mut e.st, St::Planned) {
-                St::Done(out) => {
-                    if let Some(p) = out.packed {
-                        super::super::exec::drop_packed(p);
-                    }
-                    e.s0 = 0;
-                    n += 1;
+        redo_in(&mut g, id)
+    };
+    redo_note(n, cause, lifted);
+    n
+}
+
+/// `redo_after`, under `SH`: the entries after piece `id` are given back (their results dropped); the number.
+fn redo_in(g: &mut Shared, id: u64) -> u64 {
+    let mut n = 0u64;
+    for e in g.pieces.iter_mut().filter(|e| e.piece.id > id) {
+        match std::mem::replace(&mut e.st, St::Planned) {
+            St::Done(out) => {
+                if let Some(p) = out.packed {
+                    super::super::exec::drop_packed(p);
                 }
-                St::Recording => {
-                    e.st = St::Recording;
-                    e.stale = true;
-                    n += 1;
-                }
-                St::Committing => e.st = St::Committing,
-                St::Planned => {}
+                e.s0 = 0;
+                n += 1;
             }
+            St::Recording => {
+                e.st = St::Recording;
+                e.stale = true;
+                n += 1;
+            }
+            St::Committing => e.st = St::Committing,
+            St::Planned => {}
         }
     }
+    n
+}
+
+/// A redo that had an effect (`n` entries): counted by cause and hold, and the recorders woken.
+fn redo_note(n: u64, cause: usize, lifted: u8) {
     if n > 0 {
         let k = 3 * cause.min(2) + lifted.min(2) as usize;
         lc(LC_REDO_EV + k);
@@ -931,20 +1089,36 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
         // (The pieces are claimable again: the recorders; the committer is the caller.)
         wake_recorders(WK_REDO);
     }
-    n
 }
 
 /// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none, and
 /// the oldest `p0` of the versions queued pieces hold: the write history before it is no longer needed.
 pub fn history_floor(now: u64) -> u64 {
     let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
-    let claimed = g.pieces.iter().filter(|e| e.s0 != 0 && matches!(e.st, St::Recording | St::Done(_) | St::Committing)).map(|e| e.s0).min().unwrap_or(now);
+    sh_acq();
+    floor_of(&g, now)
+}
+
+/// `history_floor` under `SH`.
+fn floor_of(g: &Shared, now: u64) -> u64 {
+    // (One pass over the queue for the three terms that read it: the oldest claim, the oldest version a
+    // queued piece may take or make, the oldest compute queue version a queued piece may be served.)
+    let (mut claimed, mut versions, mut foreign) = (now, u64::MAX, u64::MAX);
+    let mut oldest_claim = u64::MAX;
+    for e in g.pieces.iter() {
+        if e.s0 != 0 && e.s0 < oldest_claim && matches!(e.st, St::Recording | St::Done(_) | St::Committing) {
+            oldest_claim = e.s0;
+        }
+        versions = versions.min(e.piece.min_p0);
+        foreign = foreign.min(e.fmin);
+    }
+    if oldest_claim != u64::MAX {
+        claimed = oldest_claim;
+    }
     // (S3b-2: back to the oldest version a queued piece may take or make: its inputs are checked
-    // against the writes since it was planned, and a served read against those since its batch.)
-    let versions = g.pieces.iter().map(|e| e.piece.min_p0).min().unwrap_or(u64::MAX);
-    // (S3b-4: the versions of compute queues the queued pieces may be served, and those the planner
+    // against the writes since it was planned, and a served read against those since its batch.
+    // S3b-4: the versions of compute queues the queued pieces may be served, and those the planner
     // carries to the pieces it cuts next. Not the plans' other versions: a read of one is refused for the history, `check_foreign`.)
-    let foreign = g.pieces.iter().map(|e| e.fmin).min().unwrap_or(u64::MAX);
     let planner_foreign = if super::cplan::wanted() { FOREIGN_MIN_P0.load(Ordering::Relaxed) } else { u64::MAX };
     // (Y.2, counting: which term is the lowest, the first on a tie, and how far behind `now` it is.)
     let terms = [claimed, versions, LIVE_MIN_P0.load(Ordering::Relaxed), foreign, planner_foreign];
@@ -1042,6 +1216,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
 /// Whether the planner has begun planning submission `index` in generation `gn`.
 pub fn planned(gn: u64, index: u64) -> bool {
     let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    sh_acq();
     g.gn == gn && g.planned >= index
 }
 
@@ -1052,6 +1227,7 @@ pub fn reset() {
         c.store(0, Ordering::Relaxed);
     }
     CLAIMED.store(0, Ordering::Relaxed);
+    SH_ACQ.store(0, Ordering::Relaxed);
     for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {
         c.store(0, Ordering::Relaxed);
     }

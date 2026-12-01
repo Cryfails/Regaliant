@@ -150,6 +150,7 @@ pub fn reset() {
     super::cp::WALK_PASSES[1].store(0, Ordering::Relaxed);
     super::cp::LABEL_READS[0].store(0, Ordering::Relaxed);
     super::cp::LABEL_READS[1].store(0, Ordering::Relaxed);
+    super::exec::full_wait_reset();
     for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
         x.store(0, Ordering::Relaxed);
     }
@@ -272,6 +273,7 @@ pub fn report() -> String {
     // and the planner claims no piece after one: the recorders have nothing to do.)
     let idle = if super::tune::core2_rec() != 0 && super::tune::core2_ind() == 0 { "recorders idle: core2_ind 0; " } else { "" };
     let claims = planner::claim_report(flips);
+    let claims = if claims.is_empty() { claims } else { format!("{claims}; {}", super::exec::full_wait_line(flips)) };
     let claims = if claims.is_empty() { claims } else { format!("; {claims}") };
     let lift = planner::lift_report(flips);
     let claims = if lift.is_empty() { claims } else { format!("{claims}; {lift}") };

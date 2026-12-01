@@ -11822,6 +11822,9 @@ pub(super) enum Lift {
 pub static WALK_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 /// Walk re-read passes by how the pages were checked: [from the mapping table, by the system query].
 pub static WALK_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Reads of the core2 planners and committer (`core2_read_words`, `core2_hash_range`) by how the
+/// pages were checked: [from the mapping table, by the system query].
+pub static CORE2_READ_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Label reads of the lift path (`core2_wait_memory`, `core2_classify_wait`) by how the page was
 /// checked: [from the mapping table, by the system query].
 pub static LABEL_READS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -12152,9 +12155,16 @@ impl Cp {
     }
 
     /// The guest words [a, a + 4 n) as they are now (volatile, a word at a time); None when not
-    /// readable.
+    /// readable. The check and the read are one pass under `mem::GUEST_READERS` (`guest_pass`): the
+    /// title may decommit the range between a bare check and the read. None of the callers holds
+    /// the lock; the pass takes it once.
     pub(super) fn core2_read_words(a: u64, n: usize) -> Option<Vec<u32>> {
-        if n == 0 || !guest_readable(a, 4 * n as u64) {
+        if n == 0 {
+            return None;
+        }
+        let len = 4 * n as u64;
+        let pass = guest_pass(&[(a, len)], &CORE2_READ_PASSES).ok()?;
+        if !pass.readable(a, len) {
             return None;
         }
         Some((0..n).map(|i| unsafe { std::ptr::read_volatile((a + 4 * i as u64) as *const u32) }).collect())
@@ -12404,7 +12414,16 @@ impl Cp {
 
     /// A hash of the command dwords in [addr, addr + 4 dwords) as they are now (0: not mapped).
     pub(super) fn core2_hash_range(addr: u64, dwords: u32) -> u64 {
-        if dwords == 0 || !guest_readable(addr, 4 * dwords as u64) {
+        if dwords == 0 {
+            return 0;
+        }
+        // (One pass under `mem::GUEST_READERS`, as `walk_reads_first_differ` reads: the check and
+        // the read must not be apart. No caller holds the lock; the pass takes it once.)
+        let len = 4 * dwords as u64;
+        let Ok(pass) = guest_pass(&[(addr, len)], &CORE2_READ_PASSES) else {
+            return 0;
+        };
+        if !pass.readable(addr, len) {
             return 0;
         }
         hash_dwords(unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) })

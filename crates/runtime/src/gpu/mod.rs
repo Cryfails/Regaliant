@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 298] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -332,6 +332,11 @@ pub mod tune {
     Tunable { name: "core2_aclr", env: "DS_CORE2_ACLR", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_aclm", env: "DS_CORE2_ACLM", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_pcount", env: "DS_CORE2_PCOUNT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_fuse", env: "DS_CORE2_FUSE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_hist", env: "DS_CORE2_HIST", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_lead", env: "DS_CORE2_LEAD", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_flush", env: "DS_CORE2_FLUSH", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_vend", env: "DS_CORE2_VEND", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -554,6 +559,42 @@ pub mod tune {
     #[inline]
     pub fn core2_pcount() -> u64 {
         get(292)
+    }
+
+    /// Core2 (trunk lane Z, od1 C2): one planner lock a piece for finish, redo, floor and take together.
+    /// 0 (default): as before. 1: fused. Needs `core2` 1. Env `DS_CORE2_FUSE`.
+    #[inline]
+    pub fn core2_fuse() -> u64 {
+        get(293)
+    }
+
+    /// Core2 (trunk lane Z, od1 C3b): recorders run the write history checks of their piece, and the
+    /// committer walks only the entries pushed after the recorder's walk. 0 (default): as before. 1: on.
+    /// 2: a check mode, both walks run and disagreements are counted. Needs `core2` 1. Env `DS_CORE2_HIST`.
+    #[inline]
+    pub fn core2_hist() -> u64 {
+        get(294)
+    }
+
+    /// Core2 (trunk lane Z, od1 C6): recorders skip planned pieces fewer than N entries from the
+    /// committer's front. 0 (default): as before. Needs `core2` 1. Env `DS_CORE2_LEAD`.
+    #[inline]
+    pub fn core2_lead() -> u64 {
+        get(295)
+    }
+
+    /// Core2 (trunk lane Z, od1 C6): the planner publishes its pieces every N pieces while it plans a
+    /// submission. 0 (default): only at the submission's end, as before. Needs `core2` 1. Env `DS_CORE2_FLUSH`.
+    #[inline]
+    pub fn core2_flush() -> u64 {
+        get(296)
+    }
+
+    /// Core2 (trunk lane Z): a live version ends when its copy is done on the card and memory holds its
+    /// words. 0 (default): as before. Needs `core2` 1. Env `DS_CORE2_VEND`.
+    #[inline]
+    pub fn core2_vend() -> u64 {
+        get(297)
     }
 
     /// Label promises (`Cp::wait`).

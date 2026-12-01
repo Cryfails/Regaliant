@@ -856,6 +856,52 @@ pub fn add_version(v: &super::core2::piece::Version, seq: u64) -> u64 {
     id
 }
 
+/// Lane OTH (`tune core2_oth` 3): `add_version` for a piece's versions in one go. Each entry is built before
+/// the lock (the words, the earlier lists, the inputs, a shared queue name); then the table is locked once
+/// and takes them in order, each ending the entries `add_version` would end, with the same ids; the entries
+/// that ended are dropped after the lock is released.
+pub fn add_versions(list: &[(&super::core2::piece::Version, u64)]) {
+    static QUEUE: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| "gpu-gfx".into());
+    let mut built: Vec<(Entry, u64)> = Vec::with_capacity(list.len());
+    for &(v, seq) in list {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let words: Arc<[u32]> = Arc::from(v.words.as_slice());
+        let earlier: Arc<[Arc<[u32]>]> = v.earlier.iter().map(|e| Arc::<[u32]>::from(e.as_slice())).collect::<Vec<_>>().into();
+        let base = v.dst.0;
+        let end = base + v.dst.1;
+        built.push((Entry { id, base, words, seq, program: v.program, hash: v.hash, from: (*v.from).clone(), old: v.old.clone(), earlier, how: "a planner version", queue: queue.clone(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) }, end));
+    }
+    let mut ended: Vec<Entry> = Vec::new();
+    let tl = if super::core2::oth::on() { super::core2::tsc() } else { 0 };
+    let mut g = ENTRIES.write();
+    if tl != 0 {
+        super::core2::oth::note_lock(tl);
+    }
+    for (e, end) in built {
+        let base = e.base;
+        let mut i = 0;
+        while i < g.len() {
+            let hit = g[i].base < end && base < g[i].base + 4 * g[i].words.len() as u64;
+            if hit {
+                ended.push(g.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if g.len() >= MAX_ENTRIES {
+            ended.push(g.remove(0));
+        }
+        g.push(e);
+        COUNT.store(g.len(), Ordering::Release);
+        note_span(&g);
+        GEN.fetch_add(1, Ordering::AcqRel);
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    drop(g);
+    drop(ended);
+}
+
 // ---- `tune fwd_par` ------------------------------------------------------------------------
 // A level-3 split run that crosses events (`par::Run::fwd`): its helpers' chunks forward the
 // copies they record. Mode 1: the chunk's entries stay in a view of its own thread (its own

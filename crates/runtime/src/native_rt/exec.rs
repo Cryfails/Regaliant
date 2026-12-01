@@ -2082,6 +2082,9 @@ fn take_check() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// Long flip ops logged (at most 200 a run).
+static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
+
 /// `DS_NATIVE_LANES=1` (with `DS_NATIVE_SHARE_COMPUTE=1`): the executor's lanes (`Exec::set_lane`):
 /// the compute queues' ops on the compute-family queue. Their first form is serial (each change of
 /// lane waits for the other lane's work), to try the second queue's recording and submission.
@@ -9716,6 +9719,9 @@ impl Run {
                 Ok(())
             }
             Op::Flip(buffer, tag) => {
+                // (A flip op's parts timed: one over 50 ms logs them, `FLIP_PARTS`.)
+                let tf0 = Instant::now();
+                let mut tp = [Duration::ZERO; 8];
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 // (An A/B phase ended by a switch change: its flips, the GPU's busy time and the
@@ -9777,6 +9783,7 @@ impl Run {
                         let t = Instant::now();
                         let _ = self.ex.wait_value(v);
                         self.stats.t_frame_wait += t.elapsed();
+                        tp[0] += t.elapsed();
                     }
                 }
                 // (Every frame drawn: the pipelines made saved to the cache's file 120 flips after the
@@ -9786,7 +9793,10 @@ impl Run {
                 // minutes, never 120 flips apart, and a run the memory guard ended lost them all.)
                 static PCACHE_SAVED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
                 let due = continuous() && (self.flips >= self.stats.last_pipe_flip + 120 || PCACHE_SAVED.lock().is_none_or(|t| t.elapsed() >= Duration::from_secs(30)));
-                if due && self.ex.gpu.save_pipeline_cache_async() {
+                let tc = Instant::now();
+                let saved = due && self.ex.gpu.save_pipeline_cache_async();
+                tp[7] += tc.elapsed();
+                if saved {
                     *PCACHE_SAVED.lock() = Some(Instant::now());
                     crate::info!("native exec: the pipeline cache saved at flip {} (on a thread)", self.flips);
                 }
@@ -9941,7 +9951,9 @@ impl Run {
                     let keep = evict_keep().unwrap_or(keep);
                     if self.flips >= self.stats.last_evict + every {
                         self.stats.last_evict = self.flips;
+                        let te = Instant::now();
                         let (n, b) = self.img.evict_unused(&mut self.ex, keep);
+                        tp[1] += te.elapsed();
                         self.stats.evict_rounds += 1;
                         if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
                             crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
@@ -9953,7 +9965,9 @@ impl Run {
                         let (every_m, keep_m) = if MEM_PRESSURE.load(Ordering::Relaxed) { (30, 120) } else { (300, 1800) };
                         if self.flips >= self.stats.last_mirror_trim + every_m {
                             self.stats.last_mirror_trim = self.flips;
+                            let tm = Instant::now();
                             self.mirror_trim(keep_m);
+                            tp[2] += tm.elapsed();
                         }
                     }
                     EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
@@ -9972,13 +9986,19 @@ impl Run {
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
                 if continuous() {
                     doing("a flip: images not yet filled");
+                    let ti = Instant::now();
                     self.img.fill_pending(&mut self.ex);
+                    tp[3] += ti.elapsed();
                     doing("a flip: main's changed images");
+                    let ti = Instant::now();
                     self.img.refresh_changed(&mut self.ex);
+                    tp[4] += ti.elapsed();
                     doing("a flip: blocks the GPU compressed");
+                    let ti = Instant::now();
                     if let Err(e) = self.img.feed_blocks(&mut self.ex) {
                         crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
                     }
+                    tp[5] += ti.elapsed();
                     self.img.frame_dump_tick(&mut self.ex, self.flips);
                     self.cond_log_tick();
                     self.channel_watch_tick();
@@ -10006,9 +10026,18 @@ impl Run {
                 if super::present::on() {
                     if let Some(a) = buffer {
                         doing("a flip: the picture to the window");
+                        let tq = Instant::now();
                         self.present_flip(a, tag);
+                        tp[6] += tq.elapsed();
                         doing("a flip: after the picture");
                     }
+                }
+                let all = tf0.elapsed();
+                if all >= Duration::from_millis(50) && FLIP_PARTS.fetch_add(1, Ordering::Relaxed) < 200 {
+                    const NAMES: [&str; 8] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "main's changed images", "compressed blocks", "the picture", "the pipeline cache's save"];
+                    let named: Vec<String> = NAMES.iter().zip(tp.iter()).filter(|(_, d)| **d >= Duration::from_millis(1)).map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
+                    let rest = all.saturating_sub(tp.iter().sum::<Duration>());
+                    crate::info!("native exec: a long flip at flip {}: {:.1} ms: {} ms; the rest {:.1} ms", self.flips, all.as_secs_f64() * 1e3, named.join(", "), rest.as_secs_f64() * 1e3);
                 }
                 Ok(())
             }

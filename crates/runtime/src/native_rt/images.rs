@@ -115,6 +115,10 @@ pub struct IStats {
 
 #[derive(Default)]
 pub struct Reg {
+    /// `refresh_inner`'s parts this flip (diagnosis: a refresh over 50 ms logs them): the
+    /// textures' asks handed over, main's changes taken, the shared images checked, the sequences
+    /// read under main's lock, the refills.
+    rparts: [std::time::Duration; 5],
     /// (base, program) pairs logged storing an uncompressed view over a block-compressed image.
     bc_over_seen: HashSet<(u64, u64)>,
     /// The texels a strided store reaches (`strided_texels`), by image, swizzle mode, stride and
@@ -2092,8 +2096,16 @@ impl Reg {
 
     pub fn refresh_changed(&mut self, ex: &mut Exec) {
         let t_all = std::time::Instant::now();
+        self.rparts = [std::time::Duration::ZERO; 5];
         self.refresh_inner(ex);
-        self.stats.refresh_us += t_all.elapsed().as_micros() as u64;
+        let all = t_all.elapsed();
+        self.stats.refresh_us += all.as_micros() as u64;
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if all >= std::time::Duration::from_millis(50) && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100 {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            let p = self.rparts;
+            crate::info!("native exec: a long refresh of main's changed images ({:.1} ms): the asks handed over {:.1}, main's changes taken {:.1}, the shared images checked {:.1}, the sequences read under main's lock {:.1}, the refills {:.1}", ms(all), ms(p[0]), ms(p[1]), ms(p[2]), ms(p[3]), ms(p[4]));
+        }
     }
 
     fn refresh_inner(&mut self, ex: &mut Exec) {
@@ -2105,6 +2117,7 @@ impl Reg {
         // (A quarter of them at each flip, in turn (`DS_NATIVE_ALONE_RETEX_EVERY`, default 4): all
         // of them at every flip, main's cache hashing their parts, took ~10% of the executor's time,
         // run -221700. A glyph or a streamed mip reaches the executor up to three flips later.)
+        let tp = std::time::Instant::now();
         if super::exec::alone() && alone_retex() && !self.alone_ts.is_empty() {
             let frame = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2140,11 +2153,16 @@ impl Reg {
         // (Only the images at the bases main changed since the last flip, and those whose refill
         // failed: every image's sequence read under main's lock at each flip was ~120 ms a flip
         // at the gate's load.)
+        self.rparts[0] = tp.elapsed();
+        let tp = std::time::Instant::now();
         let (bases, all) = crate::gpu::images::take_content_changes();
+        self.rparts[1] = tp.elapsed();
+        let tp = std::time::Instant::now();
         if super::exec::shares_textures() {
             self.check_shared(ex, &bases, all);
             self.promote(ex);
         }
+        self.rparts[2] = tp.elapsed();
         if bases.is_empty() && !all && self.refill_retry.is_empty() {
             return;
         }
@@ -2162,7 +2180,10 @@ impl Reg {
             self.stats.retex_skipped += 1;
             return;
         }
+        let tp = std::time::Instant::now();
         let now: Vec<Option<(u64, bool)>> = crate::gpu::images::with(|im| keys.iter().map(|k| im.content_seq_for(k)).collect());
+        self.rparts[3] = tp.elapsed();
+        let tp = std::time::Instant::now();
         for (k, n) in keys.iter().zip(now) {
             let Some((seq, gpu)) = n else { continue };
             if gpu || self.seqs.get(k) == Some(&seq) {
@@ -2187,6 +2208,7 @@ impl Reg {
                 }
             }
         }
+        self.rparts[4] = tp.elapsed();
     }
 
     /// Every frame drawn, at a flip: the new images not yet filled tried again (up to 120

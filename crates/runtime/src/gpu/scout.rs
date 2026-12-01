@@ -706,6 +706,7 @@ pub fn reset() {
         m.store(0, Ordering::Relaxed);
     }
     MARGIN_N.store(0, Ordering::Relaxed);
+    super::cp::WALK_UNMAPPED.store(0, Ordering::Relaxed);
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     BASE_CYCLES.store(CPU_CYCLES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
@@ -726,12 +727,13 @@ pub fn report() -> String {
     let cpu_ms = super::threadcpu::ms(CPU_CYCLES.load(Ordering::Relaxed).saturating_sub(BASE_CYCLES.load(Ordering::Relaxed))) / flips;
     let mut s = String::new();
     s.push_str(&format!(
-        "scout (tune ingest_scout {mode}): plans a flip {:.1} split, {:.1} scan only, {:.1} speculative; scout CPU {:.2} ms a flip, busy {:.2} ms a flip\n",
+        "scout (tune ingest_scout {mode}): plans a flip {:.1} split, {:.1} scan only, {:.1} speculative; scout CPU {:.2} ms a flip, busy {:.2} ms a flip; walk re-reads on unmapped memory a flip {:.2}\n",
         per(c(C_PLAN_SPLIT)),
         per(c(C_PLAN_SCAN)),
         per(c(C_PLAN_SPEC)),
         cpu_ms,
-        ms(NS[NS_BUSY].load(Ordering::Relaxed))
+        ms(NS[NS_BUSY].load(Ordering::Relaxed)),
+        per(super::cp::WALK_UNMAPPED.load(Ordering::Relaxed))
     ));
     s.push_str(&format!(
         "  ready in time: {:.1} eligible split runs a flip, {:.1}% ready; with the CP's lead 0.5 ms or more: {} runs, {:.1}% ready; margin p10 {} us, p50 {} us; not eligible (held) {:.1} a flip\n",

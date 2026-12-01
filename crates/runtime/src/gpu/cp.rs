@@ -11590,7 +11590,7 @@ impl Cp {
             return true;
         }
         let t = Instant::now();
-        let ok = chk.reads.iter().all(|&(a, v)| (if valid(a, 4) { unsafe { rd32(a) } } else { 0 }) == v);
+        let ok = Self::walk_reads_first_differ(&chk.reads).is_none();
         super::scout::cp_ns(super::scout::NS_CHECK, t.elapsed());
         if !ok {
             super::scout::note_rej(super::scout::R_READS, chk.spec);
@@ -11769,6 +11769,10 @@ pub(super) enum WalkEnd {
     Stopped(u64),
     Bad(&'static str, u64),
 }
+
+/// Walk re-reads (the planner's words read again by the committer and the scout's check) that found
+/// their page unmapped: counted as differing.
+pub static WALK_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 
 impl Cp {
     /// A recorder's command processor: its executor takes the recorder mode.
@@ -12183,7 +12187,25 @@ impl Cp {
 
     /// The words the walk read, as they are now: the first that differs.
     pub(super) fn core2_reads_differ(reads: &[(u64, u32)]) -> Option<u64> {
-        reads.iter().find(|&&(a, v)| (if valid(a, 4) { unsafe { rd32(a) } } else { 0 }) != v).map(|r| r.0)
+        Self::walk_reads_first_differ(reads)
+    }
+
+    /// The first (address, value) pair whose word differs now. One shared readers lock covers the
+    /// whole pass, and each pair is read only if its page is readable now (`mem::os_readable`): the
+    /// title may unmap a command buffer after the walk read the word, `mem::GUEST_READERS`. An
+    /// unreadable pair differs (counted, `WALK_UNMAPPED`); it never reads as 0.
+    fn walk_reads_first_differ(reads: &[(u64, u32)]) -> Option<u64> {
+        let _readers = crate::mem::GUEST_READERS.read_recursive();
+        for &(a, v) in reads {
+            if !crate::mem::os_readable(a, 4) {
+                WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                return Some(a);
+            }
+            if unsafe { rd32(a) } != v {
+                return Some(a);
+            }
+        }
+        None
     }
 
     /// The state this command processor is in against the state a piece was planned to start

@@ -298,7 +298,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>, u64)> {
             if let Some(i) = found {
                 // (One less than the next sequence: a batch handed its sequence but not yet noted in
                 // the write logs, as its push goes on, still counts as after the claim.)
-                let s0 = super::super::exec::next_seq().saturating_sub(1);
+                let s0 = super::super::exec::next_seq().saturating_sub(1).max(1);
                 let e = &mut g.pieces[i];
                 e.st = St::Recording;
                 e.s0 = s0;

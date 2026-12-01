@@ -111,7 +111,7 @@ pub struct Piece {
     /// Stream order.
     pub id: u64,
     /// The planner's generation (a restart makes a new one).
-    pub gen: u64,
+    pub gn: u64,
     pub sub: u64,
     /// The command buffer the range is in: address and size in dwords.
     pub buf: (u64, u32),

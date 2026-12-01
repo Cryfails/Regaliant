@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 /// the planner.
 struct Shared {
     /// Bumped at every start, restart and leave: older pieces are void.
-    gen: u64,
+    gn: u64,
     active: bool,
     pieces: VecDeque<Arc<Piece>>,
     /// Submissions fed by the title's submit path or offered by the committer, by number.
@@ -38,7 +38,7 @@ struct Shared {
     start: Option<(WalkState, u64)>,
 }
 
-static SH: Mutex<Shared> = Mutex::new(Shared { gen: 0, active: false, pieces: VecDeque::new(), inbox: BTreeMap::new(), popped: 0, start: None });
+static SH: Mutex<Shared> = Mutex::new(Shared { gn: 0, active: false, pieces: VecDeque::new(), inbox: BTreeMap::new(), popped: 0, start: None });
 static CV: Condvar = Condvar::new();
 /// Why horizons were made, and how often.
 static CAUSES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
@@ -72,26 +72,26 @@ pub fn offer(index: u64, bufs: &[(u64, u32)]) {
 /// The planner starts (or starts again) at submission `index` from `state`: the committer's own
 /// state at that submission's start. Returns the new generation.
 pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
-    let gen = {
+    let gn = {
         let mut g = SH.lock();
-        g.gen += 1;
+        g.gn += 1;
         g.active = true;
         g.pieces.clear();
         g.inbox.insert(index, bufs.to_vec());
         g.popped = index;
         g.start = Some((state, index));
-        g.gen
+        g.gn
     };
     CV.notify_all();
     wake();
-    gen
+    gn
 }
 
 /// The committer leaves core2: nothing more is planned.
 pub fn leave() {
     {
         let mut g = SH.lock();
-        g.gen += 1;
+        g.gn += 1;
         g.active = false;
         g.pieces.clear();
         g.inbox.clear();
@@ -109,12 +109,12 @@ pub enum Take {
     Timeout,
 }
 
-/// The next piece of generation `gen`; waits for it (the time is added to `wait_ns`).
-pub fn take(gen: u64, wait_ns: &mut u64) -> Take {
+/// The next piece of generation `gn`; waits for it (the time is added to `wait_ns`).
+pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
     let t0 = Instant::now();
     let mut g = SH.lock();
     loop {
-        if g.gen != gen || !g.active {
+        if g.gn != gn || !g.active {
             *wait_ns += t0.elapsed().as_nanos() as u64;
             return Take::Lost;
         }
@@ -174,7 +174,7 @@ struct Ib {
 }
 
 struct Planner {
-    gen: u64,
+    gn: u64,
     /// The walk's state; None before the first start and while halted.
     w: Option<WalkState>,
     next_sub: u64,
@@ -210,8 +210,8 @@ pub fn cycle() -> bool {
     let cap = super::super::tune::core2_cap().max(1) as usize;
     let (sub, bufs) = {
         let mut g = SH.lock();
-        if g.gen != pl.gen {
-            pl.gen = g.gen;
+        if g.gn != pl.gn {
+            pl.gn = g.gn;
             pl.halted = false;
             pl.own.clear();
             pl.stalled = false;
@@ -258,7 +258,7 @@ pub fn cycle() -> bool {
     add(C_PLAN_NS, t.elapsed().as_nanos() as u64);
     {
         let mut g = SH.lock();
-        if g.gen == pl.gen {
+        if g.gn == pl.gn {
             g.pieces.extend(pl.out.drain(..));
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {
@@ -272,7 +272,7 @@ pub fn cycle() -> bool {
 impl Planner {
     fn new() -> Planner {
         Planner {
-            gen: 0,
+            gn: 0,
             w: None,
             next_sub: 0,
             halted: false,
@@ -421,7 +421,7 @@ impl Planner {
         }
         Arc::new(Piece {
             id,
-            gen: self.gen,
+            gn: self.gn,
             sub: self.sub,
             buf: self.cur,
             top_buf: self.top_buf,

@@ -27,14 +27,14 @@ enum Pos {
 
 pub struct Committer {
     /// The planner's generation.
-    gen: u64,
+    gn: u64,
     /// The planner needs a start at the next submission.
     restart: bool,
 }
 
 impl Committer {
     pub fn new() -> Committer {
-        Committer { gen: 0, restart: true }
+        Committer { gn: 0, restart: true }
     }
 
     /// The command processor's state was set from a saved one: the planner's chain is wrong.
@@ -58,7 +58,7 @@ impl Committer {
         super::super::scout::ensure_started();
         if self.restart {
             // (From the command processor's own state at this submission's start.)
-            self.gen = planner::start(cp.walk_start(), index, bufs);
+            self.gn = planner::start(cp.walk_start(), index, bufs);
             self.restart = false;
             count(C_RESTARTS);
         } else {
@@ -67,7 +67,7 @@ impl Committer {
         let nbufs = bufs.len();
         let mut pos = Pos::Start;
         loop {
-            let p = match planner::take(self.gen, &mut wait_ns) {
+            let p = match planner::take(self.gn, &mut wait_ns) {
                 Take::Got(p) => p,
                 Take::Lost | Take::Timeout => {
                     count(C_MISS_LOST);

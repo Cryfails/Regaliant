@@ -396,6 +396,9 @@ pub struct DrawArgs {
     pub card: Option<CardArgs>,
 }
 
+/// Card-side indirect draws seen (mode 2 samples every 64th).
+static CARD_SAMPLE: AtomicU64 = AtomicU64::new(0);
+
 /// Where the card reads a card-side indirect draw's record, count word and whole index buffer.
 struct CardPlaced {
     rec: (vk::Buffer, u64),
@@ -2324,6 +2327,27 @@ impl Exec {
         }
     }
 
+    /// Mode 2: the draw's first record is copied into the readback ring (before the draw: nothing
+    /// writes it in between) and checked when the batch completes.
+    fn card_sample(&mut self, c: &CardArgs, p: &CardPlaced) {
+        const RING: u64 = 256;
+        if self.ind_ring.is_none() {
+            if let Ok((b, _, ptr)) = ctx().host_buffer(RING * 20, vk::BufferUsageFlags::TRANSFER_DST) {
+                self.ind_ring = Some((b, ptr as usize));
+            }
+        }
+        let Some((rb, ptr)) = self.ind_ring else { return };
+        let slot = self.ind_n % RING;
+        self.ind_n += 1;
+        self.end_rendering();
+        unsafe {
+            ctx().device.cmd_copy_buffer(self.cmd(), p.rec.0, rb, &[vk::BufferCopy { src_offset: p.rec.1, dst_offset: slot * 20, size: 20 }]);
+        }
+        self.barrier();
+        let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+        self.checks.push(super::super::verify::ind_check(ptr + slot as usize * 20, c.index_count, flip));
+    }
+
     /// Records the card-side indirect draw (the index buffer bound first).
     fn card_emit(&self, cmd: vk::CommandBuffer, c: &CardArgs, p: &CardPlaced, index_size: Option<u32>) {
         let d = &ctx().device;
@@ -3733,6 +3757,9 @@ impl Exec {
                     self.barrier();
                 }
                 super::super::core2::ind::count(super::super::core2::ind::I_BARRIERS);
+            }
+            if super::super::tune::core2_ind() == 2 && c.indexed && CARD_SAMPLE.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+                self.card_sample(c, p);
             }
         }
         let t_bind = since(t0);

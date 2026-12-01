@@ -12182,6 +12182,8 @@ pub(super) struct Rec2Kept {
     pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     pub over: HashSet<super::images::ImageKey>,
     pub metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
+    /// Its storage image bindings, noted for the commit (`images::rec_take_stores`).
+    pub stores: Vec<super::images::StoreNote>,
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -22570,6 +22572,9 @@ impl Exec {
             // The copies must precede every use in program order.
             if super::images::with(|im| !im.block_copies(keys).is_empty()) {
                 self.stop("block copy");
+            } else if super::images::rec_stores_hit(keys, false) {
+                // (A recorder's own store feeds a copy that is not pending in the shared cache yet.)
+                self.stop("storage image (copy after)");
             }
             return;
         }
@@ -22643,6 +22648,9 @@ impl Exec {
             // The copies must precede every use in program order.
             if super::images::with(|im| !im.depth_copies(keys).is_empty()) {
                 self.stop("depth copy");
+            } else if super::images::rec_stores_hit(keys, true) {
+                // (A recorder's own store feeds a copy that is not pending in the shared cache yet.)
+                self.stop("storage image (copy after)");
             }
             return;
         }
@@ -26147,13 +26155,18 @@ impl Exec {
         self.held_run_metas = None;
         self.past_up.clear();
         self.past_want_min = u32::MAX;
+        // (The images it stored are used by it: check 4e covers them.)
+        let stores = super::images::rec_take_stores();
+        let mut keys = std::mem::take(&mut self.held_keys);
+        keys.extend(stores.iter().map(|s| s.key));
         Rec2Kept {
             reads: std::mem::take(&mut self.held_reads),
             placed: std::mem::take(&mut self.past_ranges),
-            keys: std::mem::take(&mut self.held_keys),
+            keys,
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
             metas: std::mem::take(&mut self.rec2_metas),
+            stores,
         }
     }
 
@@ -27835,7 +27848,10 @@ impl Exec {
         }
         // Held batches: a storage image's binding marks it written in the
         // image cache, which the work before them would see.
-        if (self.held || self.rec2) && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) {
+        // (`tune core2_simg` 1: a recorder keeps a store note for each storage binding instead, and
+        // gives back at a first write inside `Images::view_full`.)
+        let stores_noted = self.rec2 && !self.held && super::tune::core2_simg() != 0;
+        if (self.held || self.rec2) && !stores_noted && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) {
             // (`tune core2_l2n`, counting only: a recorder's stop splits by a read-only look at whether
             // a storage binding is a first write, `Images::storage_steady_t`.)
             let first = self.rec2

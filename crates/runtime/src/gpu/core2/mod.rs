@@ -181,6 +181,17 @@ fn efx_report(flips: f64) -> String {
     format!("EffectOverlap hits a flip: inside own uploads {:.2}, outside {:.2}, other queue {:.2}", per(EFX_INSIDE), per(EFX_OUTSIDE), per(EFX_OTHER))
 }
 
+/// The store note counters of the `core2` line (lane simg), empty while `tune core2_simg` is 0 and
+/// nothing was counted: "store notes (tune core2_simg N): noted a flip X.X, applied a flip X.X".
+fn simg_report(flips: f64) -> String {
+    let n = super::images::STORE_CTR[0].load(Ordering::Relaxed);
+    let a = super::images::STORE_CTR[1].load(Ordering::Relaxed);
+    if super::tune::core2_simg() == 0 && n == 0 && a == 0 {
+        return String::new();
+    }
+    format!("store notes (tune core2_simg {}): noted a flip {:.1}, applied a flip {:.1}", super::tune::core2_simg(), n as f64 / flips, a as f64 / flips)
+}
+
 /// The upload counters of the `core2` line.
 fn up_report(flips: f64) -> String {
     let per = |i: usize| UP[i].load(Ordering::Relaxed) as f64 / flips;
@@ -460,6 +471,8 @@ pub fn report() -> String {
     let lift = planner::lift_report(flips);
     let claims = if lift.is_empty() { claims } else { format!("{claims}; {lift}") };
     let claims = format!("{claims}; {}; {}; {}", up_report(flips), efx_report(flips), cmd_source_report(flips));
+    let simg = simg_report(flips);
+    let claims = if simg.is_empty() { claims } else { format!("{claims}; {simg}") };
     let rec = format!(
         "{idle}recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}; {}{}",
         super::tune::core2_rec(),

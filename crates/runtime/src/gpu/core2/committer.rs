@@ -547,13 +547,16 @@ impl Committer {
     /// own fast clears and overwrites noted (`Images::apply_held`), and its LOD bank stores, in
     /// the order a command processor would have made them.
     fn apply_actions(reads: &ReadSet, a: Actions) {
-        if !(a.targets.is_empty() && reads.metas.is_empty() && a.clears.is_empty() && a.over.is_empty()) {
+        if !(a.targets.is_empty() && reads.metas.is_empty() && a.clears.is_empty() && a.over.is_empty() && a.stores.is_empty()) {
             super::super::images::with(|im| {
                 for s in &a.targets {
                     im.bind_note(s);
                 }
                 for &(k, meta, clear) in &reads.metas {
                     im.claim_meta(k, meta, clear);
+                }
+                if !a.stores.is_empty() {
+                    im.apply_stores(&a.stores);
                 }
                 if !a.clears.is_empty() || !a.over.is_empty() {
                     im.apply_held(&a.clears, &a.over);

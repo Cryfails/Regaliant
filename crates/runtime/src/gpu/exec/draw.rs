@@ -3591,7 +3591,11 @@ impl Exec {
                         Some(p) => super::image_hazards(&[&vs, p], &mut used),
                         None => super::image_hazards(&[&vs], &mut used),
                     };
-                let pending = self.held_hit(&used) || pending;
+                // (Lane DCL: a resolving site, for the first-use record.)
+                self.rec2_resolving = true;
+                let rhit = self.held_hit(&used);
+                self.rec2_resolving = false;
+                let pending = rhit || pending;
                 if pending && expect.is_some() {
                     delta_mismatch(2, vs.addr, ps_addr);
                 }

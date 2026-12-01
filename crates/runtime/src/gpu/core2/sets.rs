@@ -134,6 +134,10 @@ pub struct ReadSet {
     /// Lane fclr: the clear words it used for an adopted clear whose metadata it did not bind itself
     /// (metadata address, words); the committer checks the cache holds them still.
     pub words: Vec<(u64, [u32; 2])>,
+    /// Lane DCL: the first-use record: each image whose first use came at a resolving site with nothing of its
+    /// own noted, with the number of metadata claims (`metas`) made before that use. Empty while
+    /// `core2_aclr` is below 2 and `core2_x3i` is 0.
+    pub first: Vec<(ImageKey, u32)>,
     /// Core2 X3S (`tune core2_x3s` 1 or 2 when the piece began): true when `snaps` and `cpu_ns` are
     /// complete. Else a CardData hit over this piece is never tested for a patch.
     pub x3s: bool,

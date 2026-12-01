@@ -7,6 +7,7 @@
 //! stop) or not at all, and the reason is counted.
 
 use super::piece::*;
+use super::cplan;
 use super::planner;
 use super::sets::{Actions, ReadSet, VRead, WriteSet};
 use super::{C_REC_NS, add};
@@ -86,14 +87,14 @@ fn thread_main(i: usize, name: &str) {
         let Some(claim) = planner::claim(&|| false) else { continue };
         let (gn, piece) = (claim.gn, claim.piece.clone());
         let t = Instant::now();
-        let out = record(&mut cp, &piece, claim.view);
+        let out = record(&mut cp, &piece, claim.view, claim.foreign);
         add(C_REC_NS, t.elapsed().as_nanos() as u64);
         planner::complete(gn, piece.id, Box::new(out));
     }
 }
 
 /// Records the packets of `p` into batches of this recorder's executor.
-fn record(cp: &mut Cp, p: &Piece, lifted_view: u64) -> RecOut {
+fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVersion>]>) -> RecOut {
     // (Read before anything is recorded: the committer compares them, draft 1c 4a, 4b, 4e.)
     let tune_gen = super::super::tune::generation();
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -126,7 +127,10 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64) -> RecOut {
     // is not consulted on this thread, whose entries have no check at the commit.)
     let view = serve;
     if view {
-        super::super::forward::view_begin(p.start_versions.clone(), &p.versions.list, Arc::from(Vec::new()));
+        // (S3b-4: the compute queues' versions the claim brought are the view's fourth source, installed
+        // after `hold_begin` and dropped with the view at `view_end`. With `tune core2_cplan` 0 there are none.)
+        let foreign = if super::super::tune::core2_cplan() != 0 { foreign } else { Arc::from(Vec::new()) };
+        super::super::forward::view_begin(p.start_versions.clone(), &p.versions.list, foreign);
     }
     if serve && !p.versions.list.is_empty() {
         super::super::forward::wlog_begin();

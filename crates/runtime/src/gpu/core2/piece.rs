@@ -97,22 +97,47 @@ pub struct PieceStart {
     pub unknown: Vec<UnknownReg>,
 }
 
+/// A word range a version read through an earlier version of the planner: that version, the range
+/// [lo, hi) and the packet of the copy that read it.
+#[derive(Clone, Copy, Debug)]
+pub struct Through {
+    pub vid: u64,
+    pub lo: u64,
+    pub hi: u64,
+    pub pkt: u64,
+}
+
 /// One copy-kernel result: its destination range and the stream position.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Version {
     pub id: u64,
+    /// The piece it was made in (0 until the piece is cut).
+    pub piece: u64,
     /// The dispatch packet's address.
     pub pos: u64,
+    /// `exec::next_seq()` when the planner evaluated it (0: not kept, `tune core2_serve` 0). Every
+    /// batch pushed from this sequence on is later than what the planner read.
+    pub p0: u64,
     /// The destination: address and bytes.
     pub dst: (u64, u64),
     pub words: Arc<Vec<u32>>,
+    /// The destination's words at plan time (the staleness guard: memory holds them until the copy
+    /// runs). Empty when not kept or not readable.
+    pub old: Arc<[u32]>,
+    /// The words of earlier versions over the same destination (oldest first, at most 8): memory
+    /// may hold one of them until this copy runs.
+    pub earlier: Vec<Arc<Vec<u32>>>,
     /// The guest ranges it read (control block, source).
     pub inputs: Vec<(u64, u64)>,
-    /// Versions this one read through.
-    pub through: Vec<u64>,
+    /// The ranges it read through earlier versions of the planner.
+    pub through: Vec<Through>,
+    /// The program's address and code hash, and what it was computed from (kept to publish it).
+    pub program: u64,
+    pub hash: u64,
+    pub from: Arc<super::super::forward::Inputs>,
 }
 
-/// The versions a piece sees.
+/// The versions a piece made.
 #[derive(Clone, Default)]
 pub struct VersionSet {
     pub list: Vec<Arc<Version>>,
@@ -158,6 +183,12 @@ pub struct Piece {
     pub frame: u64,
     pub tune_gen: u64,
     pub versions: VersionSet,
+    /// The live versions with words at the piece's start, by destination (S3b-2; empty with `tune
+    /// core2_serve` 0). Shared between the pieces that start with the same live list.
+    pub start_versions: Arc<[Arc<Version>]>,
+    /// The oldest `p0` among `start_versions` and `versions` (`u64::MAX`: none): the write history
+    /// is kept back to it while the piece is queued.
+    pub min_p0: u64,
     pub waits: Vec<PieceWait>,
     pub kind: PieceKind,
     /// Commands (draws and dispatches) in it.

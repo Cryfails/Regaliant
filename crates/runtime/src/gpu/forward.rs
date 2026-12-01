@@ -335,6 +335,378 @@ pub fn hold_drop() {
 /// [copies forwarded in held stretches, published at their commit, dropped].
 pub static HELD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// ---- Core2: the version view (S3b-2) ---------------------------------------------------------
+// A core2 recorder reads stage words through the planner's versions instead of the global table:
+// the copies the planner evaluated (`core2::planner`), the live ones at its piece's start and the
+// piece's own at packets before the current one. A word is served only while guest memory holds
+// the version's word or the word the destination held before the copy (the staleness guard); the
+// recorder's own writes after a version hide it; the served ranges leave the CPU read set
+// (`uncovered_served`) and are kept per version for the committer, which confirms each version and
+// checks each served read (`core2::committer`, draft 1g). With the view installed the global
+// table is not consulted on this thread: its entries have no check at the commit.
+
+/// What a recorder's piece took from one version: the ranges, the latest reader packet, whether the
+/// version is the piece's own, and its piece.
+pub struct VUsed {
+    pub ranges: super::ranges::Ranges,
+    pub pkt: u64,
+    pub own: bool,
+    pub piece: u64,
+}
+
+struct VView {
+    /// The live versions at the piece's start, by destination (disjoint).
+    start: Arc<[Arc<super::core2::piece::Version>]>,
+    /// The piece's own versions, in stream order.
+    own: Vec<Arc<super::core2::piece::Version>>,
+    /// Versions hidden (a write of the piece after them, or the guard refused them), by id.
+    hidden: HashSet<u64>,
+    /// The packet being recorded.
+    cur: u64,
+    /// The ranges served since the packet began: (version, lo, hi).
+    served: Vec<(u64, u64, u64)>,
+    used: HashMap<u64, VUsed>,
+    /// The span [lo, hi) of every destination.
+    lo: u64,
+    hi: u64,
+    /// Counts, added to `core2::copy` when the view ends: reads served from the piece's own and from
+    /// the start list, reads the guard refused, reads `read_lean` skipped that a version overlapped.
+    n_in: u64,
+    n_start: u64,
+    n_guard: u64,
+    n_skip: u64,
+}
+
+thread_local! {
+    static VIEW: RefCell<Option<VView>> = const { RefCell::new(None) };
+    /// The view is installed on this thread (a plain flag: read by every read and write).
+    static VIEW_ON: Cell<bool> = const { Cell::new(false) };
+    /// `written` has something to do on this thread: a view or a position write log.
+    static HOOK: Cell<bool> = const { Cell::new(false) };
+    /// The packet being recorded or run (core2 command processors, `set_pos`).
+    static POS: Cell<u64> = const { Cell::new(0) };
+    /// Position write log (packet, address, bytes) of the piece being recorded or run.
+    static WLOG: RefCell<Option<Vec<(u64, u64, u64)>>> = const { RefCell::new(None) };
+}
+
+/// The address of the packet this thread's core2 command processor is on (0: none yet).
+#[inline]
+pub fn pos() -> u64 {
+    POS.with(|p| p.get())
+}
+
+/// A core2 command processor is on the packet at `at`: the version view serves versions made at
+/// packets before it, and the position write log notes writes at it.
+#[inline]
+pub fn set_pos(at: u64) {
+    POS.with(|p| p.set(at));
+    if VIEW_ON.with(|v| v.get()) {
+        VIEW.with(|v| {
+            if let Some(x) = v.borrow_mut().as_mut() {
+                x.cur = at;
+                x.served.clear();
+            }
+        });
+    }
+}
+
+/// Starts the version view on this thread for a piece whose live versions at its start are
+/// `start` and which made `own`.
+pub fn view_begin(start: Arc<[Arc<super::core2::piece::Version>]>, own: &[Arc<super::core2::piece::Version>]) {
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for v in start.iter().chain(own.iter()) {
+        lo = lo.min(v.dst.0);
+        hi = hi.max(v.dst.0 + v.dst.1);
+    }
+    VIEW.with(|v| {
+        *v.borrow_mut() = Some(VView { start, own: own.to_vec(), hidden: HashSet::new(), cur: 0, served: Vec::new(), used: HashMap::new(), lo, hi, n_in: 0, n_start: 0, n_guard: 0, n_skip: 0 });
+    });
+    VIEW_ON.with(|v| v.set(true));
+    HOOK.with(|h| h.set(true));
+    // (The reader's lean snapshots of the forward state are keyed by this.)
+    held_moved();
+}
+
+/// Ends the version view: what the piece took, by version.
+pub fn view_end() -> Vec<(u64, VUsed)> {
+    VIEW_ON.with(|v| v.set(false));
+    HOOK.with(|h| h.set(WLOG.with(|w| w.borrow().is_some())));
+    held_moved();
+    let Some(x) = VIEW.with(|v| v.borrow_mut().take()) else { return Vec::new() };
+    use super::core2::copy::{K_MISS_GUARD, K_MISS_SKIP, K_SERVED_IN, K_SERVED_START, add};
+    add(K_SERVED_IN, x.n_in);
+    add(K_SERVED_START, x.n_start);
+    add(K_MISS_GUARD, x.n_guard);
+    add(K_MISS_SKIP, x.n_skip);
+    x.used.into_iter().collect()
+}
+
+/// Whether words were served from a version since the packet began.
+pub fn view_served_any() -> bool {
+    VIEW_ON.with(|v| v.get()) && VIEW.with(|v| v.borrow().as_ref().is_some_and(|x| !x.served.is_empty()))
+}
+
+/// Starts a position write log on this thread.
+pub fn wlog_begin() {
+    WLOG.with(|w| *w.borrow_mut() = Some(Vec::new()));
+    HOOK.with(|h| h.set(true));
+}
+
+/// Ends it: the writes (packet, address, bytes) in the order they were noted.
+pub fn wlog_take() -> Vec<(u64, u64, u64)> {
+    let v = WLOG.with(|w| w.borrow_mut().take()).unwrap_or_default();
+    HOOK.with(|h| h.set(VIEW_ON.with(|x| x.get())));
+    v
+}
+
+/// The versions of the view that overlap [addr, end) and are visible at the current packet (not
+/// hidden; the piece's own only if made at an earlier packet), as `f` takes them: the version and
+/// whether it is the piece's own. Own versions first, newest first.
+fn view_each(x: &VView, addr: u64, end: u64, mut f: impl FnMut(&Arc<super::core2::piece::Version>, bool)) {
+    for v in x.own.iter().rev() {
+        if v.pos < x.cur && v.dst.0 < end && addr < v.dst.0 + v.dst.1 && !x.hidden.contains(&v.id) {
+            f(v, true);
+        }
+    }
+    // (Disjoint and sorted by base: the ends rise with the bases.)
+    let mut j = x.start.partition_point(|v| v.dst.0 < end);
+    while j > 0 {
+        j -= 1;
+        let v = &x.start[j];
+        if v.dst.0 + v.dst.1 <= addr {
+            break;
+        }
+        if !x.hidden.contains(&v.id) {
+            f(v, false);
+        }
+    }
+}
+
+/// Whether memory's word `m` at word `k` of `v` is one it can hold: the copied word, or one it can
+/// hold before the copy runs.
+#[inline]
+fn version_word_ok(v: &super::core2::piece::Version, k: usize, m: u32) -> bool {
+    v.words[k] == m || v.old.get(k) == Some(&m) || v.earlier.iter().any(|e| e.get(k) == Some(&m))
+}
+
+impl VView {
+    /// `v` served [lo, hi) to the reader at the current packet.
+    fn served_range(&mut self, v: &super::core2::piece::Version, own: bool, lo: u64, hi: u64) {
+        match self.served.last_mut() {
+            Some(l) if l.0 == v.id && l.2 == lo => l.2 = hi,
+            _ => self.served.push((v.id, lo, hi)),
+        }
+        let cur = self.cur;
+        let u = self.used.entry(v.id).or_insert_with(|| VUsed { ranges: super::ranges::Ranges::new(), pkt: 0, own, piece: v.piece });
+        u.ranges.insert(lo, hi - lo);
+        u.pkt = u.pkt.max(cur);
+    }
+
+    /// The guard refused `v`: it is hidden for the rest of the piece and what it served leaves the
+    /// served list.
+    fn refuse(&mut self, id: u64) {
+        self.hidden.insert(id);
+        self.served.retain(|s| s.0 != id);
+        self.n_guard += 1;
+    }
+}
+
+/// `overlay` on a thread with the view.
+fn view_overlay(addr: u64, out: &mut [u32]) {
+    let end = addr + 4 * out.len() as u64;
+    VIEW.with(|c| {
+        let mut b = c.borrow_mut();
+        let Some(x) = b.as_mut() else { return };
+        if end <= x.lo || x.hi <= addr {
+            return;
+        }
+        let mut cand: Vec<(Arc<super::core2::piece::Version>, bool)> = Vec::new();
+        view_each(x, addr, end, |v, own| cand.push((v.clone(), own)));
+        let (mut in_piece, mut from_start) = (false, false);
+        for (v, own) in cand {
+            let (b0, len) = v.dst;
+            let (lo, hi) = (addr.max(b0), end.min(b0 + len));
+            if lo >= hi {
+                continue;
+            }
+            let ok = (lo..hi).step_by(4).all(|a| version_word_ok(&v, ((a - b0) / 4) as usize, out[((a - addr) / 4) as usize]));
+            if !ok {
+                x.refuse(v.id);
+                continue;
+            }
+            for a in (lo..hi).step_by(4) {
+                out[((a - addr) / 4) as usize] = v.words[((a - b0) / 4) as usize];
+            }
+            x.served_range(&v, own, lo, hi);
+            if own {
+                in_piece = true;
+            } else {
+                from_start = true;
+            }
+        }
+        x.n_in += in_piece as u64;
+        x.n_start += from_start as u64;
+    });
+}
+
+/// `word_or` on a thread with the view.
+fn view_word(addr: u64, mem: u32) -> u32 {
+    VIEW.with(|c| {
+        let mut b = c.borrow_mut();
+        let Some(x) = b.as_mut() else { return mem };
+        if addr < x.lo || x.hi <= addr {
+            return mem;
+        }
+        let mut cand: Option<(Arc<super::core2::piece::Version>, bool)> = None;
+        view_each(x, addr, addr + 4, |v, own| {
+            if cand.is_none() {
+                cand = Some((v.clone(), own));
+            }
+        });
+        let Some((v, own)) = cand else { return mem };
+        let k = ((addr - v.dst.0) / 4) as usize;
+        if !version_word_ok(&v, k, mem) {
+            x.refuse(v.id);
+            return mem;
+        }
+        x.served_range(&v, own, addr, addr + 4);
+        if own {
+            x.n_in += 1;
+        } else {
+            x.n_start += 1;
+        }
+        v.words[k]
+    })
+}
+
+/// The part of `reads` outside `cover`.
+fn subtract(reads: &[(u64, u64)], mut cover: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    cover.sort_unstable();
+    let mut out = Vec::with_capacity(reads.len());
+    for &(a, n) in reads {
+        let end = a + n;
+        let mut at = a;
+        for &(s, e) in cover.iter().filter(|c| c.0 < end && a < c.1) {
+            if s > at {
+                out.push((at, s - at));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+    }
+    out
+}
+
+/// A recorder's stage reads without the words served from versions since the packet began (what
+/// the read set and the read wait leave). None: nothing was served over them.
+pub fn uncovered_served(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    VIEW.with(|c| {
+        let b = c.borrow();
+        let x = b.as_ref()?;
+        if x.served.is_empty() || !reads.iter().any(|&(a, n)| x.served.iter().any(|s| s.1 < a + n && a < s.2)) {
+            return None;
+        }
+        Some(subtract(reads, x.served.iter().map(|s| (s.1, s.2)).collect()))
+    })
+}
+
+/// `uncovered` on a thread with the view: the reads without the destinations of the versions
+/// visible now (no guard: the answer is a diagnostic's).
+fn view_uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    VIEW.with(|c| {
+        let b = c.borrow();
+        let x = b.as_ref()?;
+        let mut cover = Vec::new();
+        for &(a, n) in reads {
+            if a + n <= x.lo || x.hi <= a {
+                continue;
+            }
+            view_each(x, a, a + n, |v, _| cover.push((v.dst.0.max(a), (v.dst.0 + v.dst.1).min(a + n))));
+        }
+        if cover.is_empty() { None } else { Some(subtract(reads, cover)) }
+    })
+}
+
+/// A read `read_lean` skipped overlapped a version of the view: counted (`K_MISS_SKIP`).
+pub fn view_note_skip(addr: u64, end: u64) {
+    if !VIEW_ON.with(|v| v.get()) {
+        return;
+    }
+    VIEW.with(|c| {
+        let mut b = c.borrow_mut();
+        let Some(x) = b.as_mut() else { return };
+        if end <= x.lo || x.hi <= addr {
+            return;
+        }
+        let mut any = false;
+        view_each(x, addr, end, |_, _| any = true);
+        x.n_skip += any as u64;
+    });
+}
+
+/// A write of the piece over [a, a + n) (`written`): the view's versions it overlaps are hidden
+/// (the piece's own only if made at an earlier packet than the write), and the position write log
+/// notes it.
+fn hook_written(a: u64, n: u64) {
+    if n == 0 {
+        return;
+    }
+    if VIEW_ON.with(|v| v.get()) {
+        VIEW.with(|c| {
+            let mut b = c.borrow_mut();
+            let Some(x) = b.as_mut() else { return };
+            if a + n <= x.lo || x.hi <= a {
+                return;
+            }
+            let mut ids = Vec::new();
+            view_each(x, a, a + n, |v, _| ids.push(v.id));
+            for id in ids {
+                x.hidden.insert(id);
+                x.served.retain(|s| s.0 != id);
+            }
+        });
+    }
+    WLOG.with(|w| {
+        if let Some(l) = w.borrow_mut().as_mut() {
+            l.push((POS.with(|p| p.get()), a, n));
+        }
+    });
+}
+
+/// The words guest memory holds over `n` words from `a` now (empty when not readable).
+pub fn read_guest_words(a: u64, n: usize) -> Arc<[u32]> {
+    if super::cp::guest_readable(a, 4 * n as u64) {
+        let mut v = vec![0u32; n];
+        unsafe { read_words(a, &mut v) };
+        v.into()
+    } else {
+        Arc::from(Vec::new())
+    }
+}
+
+/// A planner version the committer confirmed becomes a global entry, dated with its batch's
+/// sequence (what its own executor would have added had it recorded the dispatch). Its id.
+pub fn add_version(v: &super::core2::piece::Version, seq: u64) -> u64 {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let words: Arc<[u32]> = Arc::from(v.words.as_slice());
+    let earlier: Arc<[Arc<[u32]>]> = v.earlier.iter().map(|e| Arc::<[u32]>::from(e.as_slice())).collect::<Vec<_>>().into();
+    let base = v.dst.0;
+    let end = base + v.dst.1;
+    let mut g = ENTRIES.write();
+    g.retain(|e| !(e.base < end && base < e.base + 4 * e.words.len() as u64));
+    if g.len() >= MAX_ENTRIES {
+        g.remove(0);
+    }
+    g.push(Entry { id, base, words, seq, program: v.program, hash: v.hash, from: (*v.from).clone(), old: v.old.clone(), earlier, how: "a planner version", queue: "gpu-gfx".into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
+    COUNT.store(g.len(), Ordering::Release);
+    note_span(&g);
+    GEN.fetch_add(1, Ordering::AcqRel);
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    id
+}
+
 // ---- `tune fwd_par` ------------------------------------------------------------------------
 // A level-3 split run that crosses events (`par::Run::fwd`): its helpers' chunks forward the
 // copies they record. Mode 1: the chunk's entries stay in a view of its own thread (its own
@@ -696,7 +1068,7 @@ pub fn peek_cover() -> bool {
 /// Whether reads on this thread may take forwarded words now (cheap).
 #[inline]
 pub fn active() -> bool {
-    (COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| x.serve_own && !x.entries.is_empty()))) && match HERE.with(|h| h.get()) {
+    (VIEW_ON.with(|v| v.get()) || COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| x.serve_own && !x.entries.is_empty()))) && match HERE.with(|h| h.get()) {
         1 => true,
         2 => LATCH.with(|l| l.get()) && !SUSPEND.with(|s| s.get()),
         _ => false,
@@ -767,6 +1139,11 @@ pub fn view_ranges() -> (u64, u64, u64, usize, [(u64, u64); 8]) {
     if !active() {
         return (g, 0, u64::MAX, 9, [(0, 0); 8]);
     }
+    // (A recorder with the version view: only the view's span; more than 8 ranges.)
+    if VIEW_ON.with(|v| v.get()) {
+        let (lo, hi) = VIEW.with(|c| c.borrow().as_ref().map_or((0, u64::MAX), |x| (x.lo, x.hi)));
+        return (g, lo, hi, 9, [(0, 0); 8]);
+    }
     // (A change between the two reads makes the next check see another generation.)
     with_local_span(|v, (lo, hi)| {
         let mut r = [(0u64, 0u64); 8];
@@ -817,6 +1194,9 @@ fn drop_stale(base: u64) {
 /// destination's old word (the copy has not run) or that word itself.
 #[inline]
 pub fn word_or(addr: u64, mem: u32) -> u32 {
+    if VIEW_ON.with(|v| v.get()) {
+        return view_word(addr, mem);
+    }
     if !active() {
         return mem;
     }
@@ -851,6 +1231,10 @@ pub fn word_or(addr: u64, mem: u32) -> u32 {
 /// entries cover, entry by entry: all of an entry's words in range, or none
 /// when one of them shows the title rewrote the destination (the entry ends).
 pub fn overlay(addr: u64, out: &mut [u32]) {
+    if VIEW_ON.with(|v| v.get()) {
+        view_overlay(addr, out);
+        return;
+    }
     if !active() {
         return;
     }
@@ -896,6 +1280,9 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
 /// words there, so GPU work writing them need not complete first). None:
 /// nothing covered (use `reads` as they are).
 pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    if VIEW_ON.with(|v| v.get()) {
+        return view_uncovered(reads);
+    }
     // (Compute threads use `uncovered_foreign`, which checks the writers.)
     if !active() || HERE.with(|h| h.get()) != 1 {
         return None;
@@ -1047,6 +1434,9 @@ pub fn note_compare(fwd: &[u32], now: &[u32], moved: bool, program: u64) {
 /// entries it overlaps end.
 #[track_caller]
 pub fn written(a: u64, n: u64) {
+    if HOOK.with(|h| h.get()) {
+        hook_written(a, n);
+    }
     if n != 0 && CHECK_COUNT.load(Ordering::Acquire) != 0 && (n > 1024 << 16 || check_pages(a, n).any(|slot| slot.load(Ordering::Acquire) != 0)) {
         let mut g = CHECKS.lock();
         let before = g.len();

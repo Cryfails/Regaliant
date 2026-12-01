@@ -6,22 +6,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 // Counters, by index.
 /// Planned indirect draws: single indexed, single non-indexed, multi.
-pub(super) const I_PLAN: usize = 0;
+pub(crate) const I_PLAN: usize = 0;
 /// Of them, readable by the card (the packet names no SGPR to fill).
-pub(super) const I_ELIGIBLE: usize = 3;
+pub(crate) const I_ELIGIBLE: usize = 3;
 /// Horizons made at indirect draws that name SGPRs or need a draw id from memory.
-pub(super) const I_HORIZON: usize = 6;
+pub(crate) const I_HORIZON: usize = 6;
 // Filled by I2 to I4.
 pub(crate) const I_CARD: usize = 7;
 pub(crate) const I_CPU_READS: usize = 8;
 pub(crate) const I_INDCPU: usize = 9;
-pub(super) const I_EMPTY: usize = 10;
-pub(super) const I_BARRIERS: usize = 11;
-pub(super) const I_CUTS_LOST: usize = 12;
-pub(super) const I_WHOLE_INDEX: usize = 13;
-pub(super) const I_CHECKED: usize = 14;
-pub(super) const I_PAST_INDEX: usize = 15;
-pub(super) const I_LATCHES: usize = 16;
+pub(crate) const I_EMPTY: usize = 10;
+pub(crate) const I_BARRIERS: usize = 11;
+pub(crate) const I_CUTS_LOST: usize = 12;
+pub(crate) const I_WHOLE_INDEX: usize = 13;
+pub(crate) const I_CHECKED: usize = 14;
+pub(crate) const I_PAST_INDEX: usize = 15;
+pub(crate) const I_LATCHES: usize = 16;
 // IndCpu sub-reasons (draft 4.2): 8-bit indices or none, INDEX_BUFFER_SIZE 0, a record or index
 // buffer outside the mirror span, a diagnostic mode on, SGPRs named, a count from memory that
 // needs a draw id, and the executor cannot (no draw parameters, a program that needs the word).

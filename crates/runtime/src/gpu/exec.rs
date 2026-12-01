@@ -15297,6 +15297,9 @@ pub struct Exec {
     /// `barrier` (None: more than `SINCE_MAX`): an indirect dispatch whose
     /// arguments none of them writes needs no barrier of its own.
     since_barrier: Option<Vec<(u64, u64)>>,
+    /// Core2 (`tune core2_ind`): a card-side indirect draw of this batch reads records on pages
+    /// the GPU writes: the batch is not pure (its leading full barrier stays).
+    card_impure: bool,
     /// Since that barrier: the guest ranges dispatches read (None: more
     /// than SINCE_MAX), the images they sampled and stored to, whether
     /// they used the global data share, whether a rendering instance began
@@ -17363,6 +17366,7 @@ impl Exec {
                 label_open: false,
                 batch_c: false,
                 since_barrier: Some(Vec::new()),
+                card_impure: false,
                 since_reads: Some(Vec::new()),
                 cpw_open: Vec::new(),
                 since_img_r: Vec::new(),
@@ -17998,7 +18002,11 @@ impl Exec {
                 !self.mm_cp.is_empty() || !self.owned.is_empty(),
                 self.held || self.past || seg_stamps(),
             ];
-            let pure = !block.iter().any(|&b| b);
+            let mut pure = !block.iter().any(|&b| b);
+            if std::mem::take(&mut self.card_impure) && pure {
+                pure = false;
+                super::core2::ind::count(super::core2::ind::I_CUTS_LOST);
+            }
             SEAM_BLOCK[13].fetch_add(1, Ordering::Relaxed);
             for (k, &b) in block.iter().enumerate() {
                 if b {

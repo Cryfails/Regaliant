@@ -396,6 +396,15 @@ pub struct DrawArgs {
     pub card: Option<CardArgs>,
 }
 
+/// Where the card reads a card-side indirect draw's record, count word and whole index buffer.
+struct CardPlaced {
+    rec: (vk::Buffer, u64),
+    cnt: Option<(vk::Buffer, u64)>,
+    idx: Option<(vk::Buffer, u64)>,
+    /// Bytes of the records.
+    bytes: u64,
+}
+
 /// An indirect draw whose record the card reads from the mirror (`tune core2_ind`).
 #[derive(Clone, Copy, Debug)]
 pub struct CardArgs {
@@ -408,6 +417,8 @@ pub struct CardArgs {
     pub stride: u32,
     /// A multi draw whose count the card reads at this address (0: the packet's `count`).
     pub count_addr: u64,
+    /// INDEX_BUFFER_SIZE: the whole index buffer is placed and bound (indexed draws).
+    pub index_count: u32,
 }
 
 
@@ -2262,6 +2273,98 @@ impl Exec {
         true
     }
 
+    /// Core2 card path (`tune core2_ind`, draft 3): places the draw's records (and the count word)
+    /// and the whole index buffer through the mirror, orders the batch after the CP writes and
+    /// compute-queue writers that touch them, and notes a record page the GPU writes (the batch
+    /// is then not pure). Err: not mapped.
+    fn card_place(&mut self, c: &CardArgs, index: Option<(u64, u32)>) -> Result<CardPlaced, String> {
+        let rec_size = if c.indexed { 20 } else { 16 };
+        let bytes = (c.count.max(1) as u64 - 1) * c.stride as u64 + rec_size;
+        let Some((rb, ro, _)) = self.fw_place_path(c.record, bytes) else {
+            return Err(format!("indirect draw records {:#x}+{bytes:#x} are not mapped GPU memory (draw skipped)", c.record));
+        };
+        self.card_order(&[(c.record, bytes)]);
+        let cnt = if c.count_addr != 0 {
+            let Some((cb, co, _)) = self.fw_place_path(c.count_addr, 4) else {
+                return Err(format!("indirect draw count {:#x} is not mapped GPU memory (draw skipped)", c.count_addr));
+            };
+            self.card_order(&[(c.count_addr, 4)]);
+            Some((cb, co))
+        } else {
+            None
+        };
+        let idx = match index {
+            Some((addr, size)) => {
+                let ib = c.index_count as u64 * size as u64;
+                let Some((b, o, _)) = self.fw_place_path(addr, ib) else {
+                    return Err(format!("index buffer {addr:#x}+{ib:#x} is not mapped GPU memory (draw skipped)"));
+                };
+                self.card_order(&[(addr, ib)]);
+                super::super::core2::ind::count(super::super::core2::ind::I_WHOLE_INDEX);
+                Some((b, o))
+            }
+            None => None,
+        };
+        if super::super::fe2::gpu_pages(c.record, c.record + bytes) != 0 {
+            self.card_impure = true;
+        }
+        Ok(CardPlaced { rec: (rb, ro), cnt, idx, bytes })
+    }
+
+    /// The batch follows CP writes and compute-queue work that write `r` (as an indirect
+    /// dispatch's arguments do).
+    fn card_order(&mut self, r: &[(u64, u64)]) {
+        if let Some(s) = super::CP_WRITES.latest(r) {
+            self.cpw_after(r, s, 1, false);
+        }
+        if super::xq_tracking() {
+            if let Some(s) = super::XC_WRITES.latest(r) {
+                self.xq_need(s, super::XR_INDIRECT);
+            }
+        }
+    }
+
+    /// Records the card-side indirect draw (the index buffer bound first).
+    fn card_emit(&self, cmd: vk::CommandBuffer, c: &CardArgs, p: &CardPlaced, index_size: Option<u32>) {
+        let d = &ctx().device;
+        unsafe {
+            if let (Some((b, o)), Some(sz)) = (p.idx, index_size) {
+                d.cmd_bind_index_buffer(cmd, b, o, if sz == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
+            }
+            match (c.indexed, p.cnt) {
+                (true, Some((cb, co))) => d.cmd_draw_indexed_indirect_count(cmd, p.rec.0, p.rec.1, cb, co, c.count, c.stride),
+                (true, None) => d.cmd_draw_indexed_indirect(cmd, p.rec.0, p.rec.1, c.count, c.stride),
+                (false, Some((cb, co))) => d.cmd_draw_indirect_count(cmd, p.rec.0, p.rec.1, cb, co, c.count, c.stride),
+                (false, None) => d.cmd_draw_indirect(cmd, p.rec.0, p.rec.1, c.count, c.stride),
+            }
+        }
+    }
+
+    /// `draw_repeat_cpu` for a card-side indirect draw: the same index binding, a new record
+    /// offset. False: recorded in full.
+    pub fn draw_repeat_card(&mut self, c: &CardArgs, index: Option<(u64, u32)>) -> bool {
+        let Some(mut r) = self.repeat.take() else { return false };
+        if DEVICE_LOST.load(Ordering::Relaxed) || !self.recording || self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || self.rendering.is_none() || sync_mode() {
+            return false;
+        }
+        let Ok(p) = self.card_place(c, index) else { return false };
+        if self.written_since_barrier(c.record, p.bytes) || p.idx.is_none_or(|(b, _)| b != r.index_buf) {
+            // (A barrier is due, or another index buffer: the full path.)
+            return false;
+        }
+        let cmd = self.slots[self.cur].cmd;
+        if let (Some((_, o)), Some((_, sz))) = (p.idx, index) {
+            if o != r.index_off {
+                r.index_off = o;
+            }
+            self.card_emit(cmd, c, &p, Some(sz));
+        }
+        super::hot_add(super::Hot::RepeatDraws, 1);
+        super::hot_add(super::Hot::Drawn, 1);
+        self.repeat = Some(r);
+        true
+    }
+
     /// Whether the draw just recorded can be repeated (`draw_repeat`).
     pub fn repeat_ready(&self) -> bool {
         self.repeat.is_some_and(|r| r.uses == self.cmd_uses.get() && r.batch == self.batch_count)
@@ -2625,7 +2728,7 @@ impl Exec {
         // GPU-resolved draws (`gpures`, stage G4): a pair whose per-item
         // chains the shaders resolve runs batched, its draws after a run's
         // first appended with their user data alone (no preparation).
-        let direct = ps_addr != 0 && !rect && self.recording && !dsw!(self, sync_mode, sync_mode());
+        let direct = a.card.is_none() && ps_addr != 0 && !rect && self.recording && !dsw!(self, sync_mode, sync_mode());
         let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && ctx().draw_indirect_count && ctx().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
@@ -3019,7 +3122,7 @@ impl Exec {
         let delta_mode = super::super::tune::buffer_delta();
         let mut sig = std::mem::take(&mut self.delta_sig);
         let mut keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
-        let has_sig = delta_mode != 0 && !batched && gpu_pair.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
+        let has_sig = delta_mode != 0 && !batched && gpu_pair.is_none() && a.card.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
         let mut delta = if has_sig { self.delta_check(delta_at, keys, &sig, a.index.is_some()) } else { None };
         if delta.is_some() && !self.sw_hits.is_empty() {
             // (A buffer-delta draw keeps the rendering instance, which the copies of
@@ -3067,8 +3170,14 @@ impl Exec {
         // read in order on the GPU; others are waited for if GPU work writes
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
+        // (Core2, `tune core2_ind`: the card reads the record; it and the whole index buffer are
+        // placed through the mirror, never given a home.)
+        let card_placed = match (&a.card, a.index) {
+            (Some(c), idx) => Some(self.card_place(c, idx)?),
+            _ => None,
+        };
         let index_home = match a.index {
-            Some((addr, size)) => {
+            Some((addr, size)) if a.card.is_none() => {
                 let bytes = index_bytes(size);
                 let h = self.home_bind(addr, bytes, false, super::HomeUse::Index);
                 if h.is_none() {
@@ -3079,7 +3188,7 @@ impl Exec {
                 }
                 h
             }
-            None => None,
+            _ => None,
         };
         lap.mark(4);
         // A buffer-delta draw takes the last full draw's targets, pipeline
@@ -3487,7 +3596,7 @@ impl Exec {
             }
         }
         // Indices in guest memory that a resident shadow holds newer data for.
-        if let Some((addr, size)) = a.index {
+        if let Some((addr, size)) = a.index.filter(|_| a.card.is_none()) {
             let t = dsw!(self, profiling, profiling()).then(std::time::Instant::now);
             self.flush_resident(Some(&[(addr, index_bytes(size))]))?;
             if let Some(t) = t {
@@ -3612,6 +3721,18 @@ impl Exec {
                 } else {
                     self.barrier();
                 }
+            }
+        }
+        // A card-side indirect draw reads records this batch wrote since its last full barrier
+        // (the culls): a barrier first, ending the rendering instance.
+        if let (Some(c), Some(p)) = (&a.card, &card_placed) {
+            if super::super::tune::skip_barriers() & 2 == 0 && self.written_since_barrier(c.record, p.bytes) {
+                if self.rendering.is_some() {
+                    self.end_rendering();
+                } else {
+                    self.barrier();
+                }
+                super::super::core2::ind::count(super::super::core2::ind::I_BARRIERS);
             }
         }
         let t_bind = since(t0);
@@ -4028,7 +4149,7 @@ impl Exec {
             // (`ix_how` for `tune draw_trace`: 1 a home, 2 a batch-start copy, 3 a snapshot, 0 in place.)
             let mut ix_how = 0u8;
             let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).inspect(|_| ix_how = 1).or_else(|| {
-                a.index.and_then(|(addr, size)| {
+                a.index.filter(|_| a.card.is_none()).and_then(|(addr, size)| {
                     let bytes = a.count as u64 * size as u64;
                     self.pre_copy(addr, bytes).inspect(|_| ix_how = 2).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index()).inspect(|_| ix_how = 3))
                 })
@@ -4038,7 +4159,7 @@ impl Exec {
                 d.ps = ps.as_ref().map_or(0, |p| p.code_hash);
                 d.depth_only = !colors.iter().any(|c| c.is_some());
             }
-            if let (Some(d), Some((addr, size))) = (self.dt.as_mut(), a.index) {
+            if let (Some(d), Some((addr, size))) = (self.dt.as_mut(), a.index.filter(|_| a.card.is_none())) {
                 let bytes = a.count as u64 * size as u64;
                 let r = [(addr, bytes)];
                 let (gw, cw) = (super::INFLIGHT.latest(&r).unwrap_or(0), super::CP_WRITES.latest(&r).unwrap_or(0));
@@ -4076,6 +4197,8 @@ impl Exec {
                 // this draw's bound SGPR data.
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
                 self.draw_run_open(cmd, layout, a, base_vertex, index, sgpr_ring, sgpr_at, appendable, gpu_run)?;
+            } else if let (Some(c), Some(p)) = (&a.card, &card_placed) {
+                self.card_emit(cmd, c, p, a.index.map(|i| i.1));
             } else {
             match a.index {
                 Some((_, size)) if snap.is_some() => {
@@ -4130,6 +4253,10 @@ impl Exec {
         // SGPR data from the run's table by draw index.)
         let repeat = match (&index_home, a.index) {
             _ if batched || redone => None,
+            (None, Some((_, size))) if a.card.is_some() && card_placed.as_ref().is_some_and(|p| p.idx.is_some()) && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
+                let (ib, io) = card_placed.as_ref().and_then(|p| p.idx).unwrap();
+                Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ib, index_off: io })
+            }
             (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
                 Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
             }

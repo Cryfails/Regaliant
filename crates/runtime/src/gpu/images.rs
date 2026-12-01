@@ -8231,6 +8231,25 @@ impl Images {
         !self.refreshing.is_empty() && self.refreshing.keys().any(|k| self.map.get(k).is_some_and(|m| m.image == image))
     }
 
+    /// Whether a storage binding of `key` would change only the write sequence and the image's
+    /// generations (the steady state of `view_full`'s storage block): the image is GPU-written, its base is in `gpu_bases`, it is indexed in `owned`
+    /// (`index_owned` does nothing for an image without a span), and an R32F or R16 image's base is
+    /// in `depth_feeds`. Read-only.
+    fn storage_steady(&self, key: &ImageKey) -> bool {
+        let Some(img) = self.map.get(key) else { return false };
+        img.gpu_written
+            && self.gpu_bases.contains(&key.base)
+            && (img.span == 0 || self.owned.get(&key.base).is_some_and(|v| v.contains(key)))
+            && (!matches!(key.format, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) || self.depth_feeds.contains(&key.base))
+    }
+
+    /// `storage_steady` for the image a storage binding of `t` finds (`view_full` through `image_for`),
+    /// false when it finds none. Read-only (`tune core2_l2n`: the first-write split of the stop).
+    pub fn storage_steady_t(&self, t: &Tsharp) -> bool {
+        let Some(key) = Self::key_of(t) else { return false };
+        self.lookup(&key, true).is_some_and(|(k, _)| self.storage_steady(&k))
+    }
+
     fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<vk::ImageViewType>) -> Result<(vk::ImageView, vk::Image, UseStamp), String> {
         if storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each

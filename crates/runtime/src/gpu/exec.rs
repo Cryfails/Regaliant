@@ -27836,7 +27836,18 @@ impl Exec {
         // Held batches: a storage image's binding marks it written in the
         // image cache, which the work before them would see.
         if (self.held || self.rec2) && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) {
-            self.stop("storage image");
+            // (`tune core2_l2n`, counting only: a recorder's stop splits by a read-only look at whether
+            // a storage binding is a first write, `Images::storage_steady_t`.)
+            let first = self.rec2
+                && !self.held
+                && super::tune::core2_l2n() != 0
+                && super::images::with(|im| {
+                    found.tr.out.bindings.iter().any(|b| match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
+                        (BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) => !im.storage_steady_t(t),
+                        _ => false,
+                    })
+                });
+            self.stop(if first { "storage image (first write)" } else { "storage image" });
             return Err(STOPPED.into());
         }
         // (`tune run_guard`: the binding marks it written in the image cache, as for a held one.)

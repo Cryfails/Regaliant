@@ -313,6 +313,8 @@ pub struct Claim {
     pub piece: Arc<Piece>,
     pub s0: u64,
     pub view: u64,
+    /// The compute queues' versions the piece's readers may be served (S3b-4, `core2::cplan`).
+    pub foreign: Arc<[Arc<super::cplan::CVersion>]>,
 }
 
 /// One more claim where the recorder's view rose above `Piece::want` (draft 1i continued).
@@ -537,7 +539,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 if behind {
                     lc(LC_BEHIND_LIFTED);
                 }
-                return Some(Claim { gn, piece: e.piece.clone(), s0, view });
+                return Some(Claim { gn, piece: e.piece.clone(), s0, view, foreign: Arc::from(Vec::new()) });
             }
             let term = stopped_at.unwrap_or_else(|| claim_stop(&g.pieces));
             CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);

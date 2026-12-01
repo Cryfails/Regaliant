@@ -151,6 +151,54 @@ fn drop_entries(list: VecDeque<Entry>) {
 
 static SH: Mutex<Shared> = Mutex::new(Shared { gn: 0, active: false, pieces: VecDeque::new(), planned: 0, inbox: BTreeMap::new(), popped: 0, start: None });
 static CV: Condvar = Condvar::new();
+
+// What woke recorders (Y.4): each notify site tags its cause before it notifies; a recorder whose scan
+// found nothing counts the cause of the wake it came from (`WK_*`). `WK_TIMEOUT`: its wait ended by
+// time; `WK_OTHER`: the first scan of a claim call, a restart or a leave.
+const WK_FINISH: u8 = 0;
+const WK_COMPLETE: u8 = 1;
+const WK_CYCLE: u8 = 2;
+const WK_REDO: u8 = 3;
+const WK_POKE: u8 = 4;
+const WK_TIMEOUT: u8 = 5;
+const WK_OTHER: u8 = 6;
+const WK_N: usize = 7;
+const WK_NAMES: [&str; WK_N] = ["finish", "complete", "cycle", "redo_after", "poke", "timeout", "other"];
+static WAKE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(WK_OTHER);
+/// Recorder scans that found nothing, by what woke them.
+static EMPTY_BY: [std::sync::atomic::AtomicU64; WK_N] = [const { std::sync::atomic::AtomicU64::new(0) }; WK_N];
+
+/// Wakes everything waiting on `SH`'s condition variable, tagged with its cause.
+fn wake_all(cause: u8) {
+    WAKE_LAST.store(cause, Ordering::Relaxed);
+    CV.notify_all();
+}
+
+// The committer's waits in `take` (Y.4), by cause (`TW_*`): the count of `wait_for` calls and the cycles
+// waited. Planner not started on the submission: `planned` is below it and the planner is not planning
+// it; planning in progress: the planner is planning it; after a restart: the first take after the
+// planner was started again; front Recording: the front piece is being recorded; other: a queue that
+// is empty with the submission planned.
+const TW_NOT_STARTED: usize = 0;
+const TW_PLANNING: usize = 1;
+const TW_RESTART: usize = 2;
+const TW_RECORDING: usize = 3;
+const TW_OTHER: usize = 4;
+const TW_N: usize = 5;
+const TW_NAMES: [&str; TW_N] = ["planner not started on the submission", "planning in progress", "after a restart", "front Recording", "other"];
+static TW_COUNT: [std::sync::atomic::AtomicU64; TW_N] = [const { std::sync::atomic::AtomicU64::new(0) }; TW_N];
+static TW_CYCLES: [std::sync::atomic::AtomicU64; TW_N] = [const { std::sync::atomic::AtomicU64::new(0) }; TW_N];
+/// The submission the planner is planning (its number plus one; 0: none).
+static PLANNING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The wake and take-wait counters of Y.4 for the `core2` line. `hz`: TSC cycles a second.
+pub fn wake_report(flips: f64, hz: f64) -> String {
+    let e: Vec<String> = (0..WK_N).map(|k| format!("{} {:.1}", WK_NAMES[k], EMPTY_BY[k].load(Ordering::Relaxed) as f64 / flips)).collect();
+    let t: Vec<String> = (0..TW_N)
+        .map(|k| format!("{} {:.1} ({:.2} ms)", TW_NAMES[k], TW_COUNT[k].load(Ordering::Relaxed) as f64 / flips, TW_CYCLES[k].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips))
+        .collect();
+    format!("empty recorder scans a flip by what woke them: {}; take waits a flip by cause (count of waits, ms): {}", e.join(", "), t.join(", "))
+}
 /// Why horizons were made, and how often.
 static CAUSES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 
@@ -194,7 +242,7 @@ pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
         g.start = Some((state, index));
         g.gn
     };
-    CV.notify_all();
+    wake_all(WK_OTHER);
     wake();
     gn
 }
@@ -209,7 +257,7 @@ pub fn leave() {
         g.inbox.clear();
         g.start = None;
     }
-    CV.notify_all();
+    wake_all(WK_OTHER);
 }
 
 /// What `take` found.
@@ -224,11 +272,12 @@ pub enum Take {
 }
 
 /// The next piece of generation `gn`; waits for it (the time is added to `wait_ns`). The
-/// committer calls `finish` when it is done with it.
-pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
+/// committer calls `finish` when it is done with it. `sub`: the submission it runs; `restarted`: the
+/// planner was started again for it and this is the first take (only to count the waits by cause).
+pub fn take(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64) -> Take {
     // (The flight recorder's span of the wait now going on: its column and start; start 0: none.)
     let mut span: (u8, u64) = (0, 0);
-    let r = take_in(gn, wait_ns, &mut span);
+    let r = take_in(gn, sub, restarted, wait_ns, &mut span);
     flightrec_span(&mut span, u8::MAX);
     r
 }
@@ -251,7 +300,7 @@ fn flightrec_span(span: &mut (u8, u64), col: u8) {
     }
 }
 
-fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
+fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
     let t0 = Instant::now();
     let tl = super::tsc();
     let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
@@ -299,9 +348,20 @@ fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
         }
         wake();
         // (Counted: the wait for the planner while no piece is queued, else for the recorder of the front piece.)
+        let cause = if !none_queued {
+            TW_RECORDING
+        } else if restarted {
+            TW_RESTART
+        } else if g.planned < sub {
+            if PLANNING.load(Ordering::Relaxed) == sub.wrapping_add(1) { TW_PLANNING } else { TW_NOT_STARTED }
+        } else {
+            TW_OTHER
+        };
         let tw = super::tsc();
         CV.wait_for(&mut g, Duration::from_millis(1));
         super::pt_add(if none_queued { super::PT_PLANNER } else { super::PT_RECORDERS }, tw);
+        TW_COUNT[cause].fetch_add(1, Ordering::Relaxed);
+        TW_CYCLES[cause].fetch_add(super::tsc().wrapping_sub(tw), Ordering::Relaxed);
     }
 }
 
@@ -314,7 +374,7 @@ pub fn finish(gn: u64) {
         }
         g.pieces.pop_front();
     }
-    CV.notify_all();
+    wake_all(WK_FINISH);
     wake();
 }
 
@@ -437,7 +497,7 @@ pub fn note_barrier_wait() {
 
 /// A promise was made: recorders look at the holds again (core2 on).
 pub fn poke() {
-    CV.notify_all();
+    wake_all(WK_POKE);
 }
 
 /// Whether the holds of a blocking entry can lift now (draft 1j): every W3, W4 and W5 wait of its
@@ -587,6 +647,7 @@ pub fn lift_report(flips: f64) -> String {
 /// None after `give_up` returned true.
 pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
     let mut g = SH.lock();
+    let mut woke = WK_OTHER;
     loop {
         if give_up() {
             return None;
@@ -666,8 +727,10 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             }
             let term = stopped_at.unwrap_or_else(|| claim_stop(&g.pieces));
             CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);
+            EMPTY_BY[woke as usize].fetch_add(1, Ordering::Relaxed);
         }
-        CV.wait_for(&mut g, Duration::from_millis(2));
+        let r = CV.wait_for(&mut g, Duration::from_millis(2));
+        woke = if r.timed_out() { WK_TIMEOUT } else { WAKE_LAST.load(Ordering::Relaxed) };
     }
 }
 
@@ -750,7 +813,7 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
         let k = 3 * cause.min(2) + lifted.min(2) as usize;
         lc(LC_REDO_EV + k);
         lc_add(LC_REDO_DROPPED + k, n);
-        CV.notify_all();
+        wake_all(WK_REDO);
     }
     n
 }
@@ -838,12 +901,12 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
                 if let Some(p) = out.packed {
                     super::super::exec::drop_packed(p);
                 }
-                CV.notify_all();
+                wake_all(WK_COMPLETE);
                 return;
             }
             e.st = St::Done(out);
             drop(g);
-            CV.notify_all();
+            wake_all(WK_COMPLETE);
             return;
         }
     }
@@ -867,6 +930,9 @@ pub fn reset() {
         c.store(0, Ordering::Relaxed);
     }
     CLAIMED.store(0, Ordering::Relaxed);
+    for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
     for c in FL_BY.iter().chain([&FL_AGE, &FL_N, &OLDV_AGE, &OLDV_DST, &OLDV_LEN, &OLDV_N, &OLD8_N, &OLD8_HELD, &OLD8_DONE]) {
         c.store(0, Ordering::Relaxed);
     }
@@ -1057,7 +1123,9 @@ pub fn cycle() -> bool {
     };
     pl.next_sub = sub + 1;
     let t = Instant::now();
+    PLANNING.store(sub.wrapping_add(1), Ordering::Relaxed);
     pl.plan_submission(sub, &bufs);
+    PLANNING.store(0, Ordering::Relaxed);
     copy::PLANNED_SUB.store(sub, Ordering::Relaxed);
     add(C_PLAN_NS, t.elapsed().as_nanos() as u64);
     {
@@ -1070,7 +1138,7 @@ pub fn cycle() -> bool {
             pl.out.clear();
         }
     }
-    CV.notify_all();
+    wake_all(WK_CYCLE);
     true
 }
 

@@ -11948,6 +11948,11 @@ impl Cp {
         self.submit_gpu("core2 piece");
     }
 
+    /// Whether `core2_submit` would find nothing to submit: no open batch (Y.4).
+    pub(super) fn core2_open_empty(&self) -> bool {
+        self.exec.as_ref().map_or(true, |e| e.core2_open_empty())
+    }
+
     /// Whether a packet orders the GPU's work or touches state the planner does not track (the
     /// recorders never get a piece that holds one): anything but commands, register state,
     /// plain NOPs and context state operations, and the title's timestamps.

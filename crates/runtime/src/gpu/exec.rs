@@ -15098,6 +15098,9 @@ pub struct Exec {
     /// earlier chunks write (`par::Run::cp_writes`); a CPU read of one stops
     /// the chunk (those batches are not submitted yet).
     pub(super) run_writes: Vec<(u64, u64)>,
+    /// `tune fwd_par` for the chunk this worker records: 1 its copies are forwarded into a view of the chunk's own
+    /// (`forward::chunk_begin`), published at its turn; 2 the same is counted only; 0 not (`Cp::fwd_chunk_begin`).
+    pub(super) fwd_mode: u8,
     /// The graphics queue's handshake census (`gpu::hscensus`): the segment
     /// the commands this executor records belong to (0: not counted).
     pub(super) hs_seg: u64,
@@ -17279,6 +17282,7 @@ impl Exec {
                 out_sub: None,
                 up_consts: None,
                 run_writes: Vec::new(),
+                fwd_mode: 0,
                 hs_seg: 0,
                 effect_writes: Default::default(),
                 batch_lists: false,
@@ -28618,7 +28622,15 @@ impl Exec {
         // program order still: its copies forward as before. As buffer
         // updates, `tune copy_update`, they were level under front end 2 and
         // had corrupted meshes during loads: removed on 2026-11-01.)
-        let forward_here = super::tune::forward_copies() && (!self.deferred || self.past_grow || (self.past && super::forward::held())) && indirect.is_none() && self.name == "gpu-gfx" && !super::resident::mirror_mode();
+        // (`tune fwd_par` 1: a chunk of a run in scope forwards into its view too, not only the main queue's recorder.)
+        let fwd1 = self.fwd_mode == 1 && super::forward::held();
+        let forward_here = super::tune::forward_copies() && (!self.deferred || self.past_grow || (self.past && super::forward::held()) || fwd1) && indirect.is_none() && (self.name == "gpu-gfx" || fwd1) && !super::resident::mirror_mode();
+        // `tune fwd_par`: a copy kernel's dispatch on a chunk of a run in scope (counted), or on a helper's chunk outside any.
+        let fwd_copy = indirect.is_none() && super::forward::is_copy_hash(p.code_hash) && super::tune::forward_copies() && !super::resident::mirror_mode();
+        if fwd_copy && self.fwd_mode == 0 && super::tune::fwd_par() != 0 && self.name.starts_with("gpu-gfx-par") {
+            super::forward::note(super::forward::fp::OUTSIDE);
+        }
+        let fwd_copy = fwd_copy && self.fwd_mode != 0;
         // Diagnosis (`DS_FE2_CHECK_COPIES=1`): a copy kernel's dispatch on a
         // queue whose copies are not forwarded (compute queues, the graphics
         // queue's workers) is checked once its batch completed against the
@@ -29106,7 +29118,7 @@ impl Exec {
         };
         // `tune skip_fwd_copy` (T1b, measurement only): a pattern copy whose words the forward
         // layer computes now is not recorded on the GPU (everything else about the command stays).
-        let pre_fwd = if forward_here && super::tune::skip_fwd_copy() != 0 && super::forward::is_copy_kernel(&p) {
+        let pre_fwd = if forward_here && self.fwd_mode == 0 && super::tune::skip_fwd_copy() != 0 && super::forward::is_copy_kernel(&p) {
             let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
             let c = super::forward::compute(&p, groups, local, busy);
             CEIL_SW[1].fetch_add(1, Ordering::Relaxed);
@@ -29485,11 +29497,13 @@ impl Exec {
         if tag_cs().contains(&p.addr) {
             self.watch_tags.push(format!("cs {:#x} flip {}{}{}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, if indirect.is_some() { " indirect" } else { "" }, if self.held { " held" } else { "" }));
         }
+        let mut chk_id = 0u64;
         if indirect.is_none() {
             let copy = super::forward::note_dispatch(&p, groups, &self.name);
             if let Some((base, words, _)) = copy_check {
-                let id = super::forward::add_check(base, words, "a copy kernel's dispatch", &self.name);
+                let id = super::forward::add_check(base, words, "a copy kernel's dispatch", &self.name, self.fwd_mode == 2);
                 self.forward_ids.push(id);
+                chk_id = id;
             }
             // `watchwrites` (diagnosis): copies into the watched range and reads of it, tagged on
             // this batch (logged with its sequence when it is queued).
@@ -29502,13 +29516,46 @@ impl Exec {
                 }
             }
         }
-        if forward_here {
-            let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
+        // (`tune fwd_par` 1: only a copy kernel's dispatch on a chunk of a run in scope; 2: the same, counted, nothing made.)
+        if (forward_here && (self.fwd_mode != 1 || fwd_copy)) || (self.fwd_mode == 2 && fwd_copy) {
+            // (Why a chunk's copy was refused as busy: 1 GPU work or a CP write not done, 2 a CP write of the run before the chunk.)
+            let why = std::cell::Cell::new(0u8);
+            let busy = |r: &[(u64, u64)]| {
+                let b = self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
+                if !b && self.fwd_mode != 0 && r.iter().any(|&(a, n)| self.run_writes.iter().any(|&(w, m)| a < w + m && w < a + n)) {
+                    why.set(2);
+                    return true;
+                }
+                if b {
+                    why.set(1);
+                }
+                b
+            };
             let computed = match pre_fwd {
                 Some(c) => c,
-                None => super::forward::compute(&p, groups, local, busy),
+                None => super::forward::compute_counted(&p, groups, local, busy, self.fwd_mode != 2),
             };
-            if let Some((base, words, from)) = computed {
+            if fwd_copy {
+                super::forward::note(super::forward::fp::IN_SCOPE);
+                if computed.is_some() {
+                    super::forward::note(super::forward::fp::COMPUTED);
+                } else {
+                    super::forward::note(match why.get() {
+                        1 => super::forward::fp::REF_BUSY,
+                        2 => super::forward::fp::REF_RUNW,
+                        _ => super::forward::fp::REF_SHAPE,
+                    });
+                    // (The check of the same dispatch: its mismatch, if any, is told from a copy of a stale input.)
+                    if self.fwd_mode == 2 && why.get() != 0 {
+                        super::forward::check_refuse(chk_id);
+                    }
+                }
+            }
+            if self.fwd_mode == 2 {
+                if let Some((base, words, from)) = computed {
+                    super::forward::shadow_add(base, words.len(), from, chk_id);
+                }
+            } else if let Some((base, words, from)) = computed {
                 // (Diagnostics: how this dispatch bound the destination.)
                 let how = match bound.shadows.iter().find(|s| s.guest <= base && base < s.guest + s.range) {
                     Some(s) if s.reused => "through a resident shadow",

@@ -199,6 +199,9 @@ pub struct Run {
     /// A split graphics run planned at `tune run_cross` 3: its recording counts the CPU reads of what
     /// its earlier GPU work writes (`Exec::l3_note`).
     pub l3: bool,
+    /// `tune fwd_par` as the run was planned (0 off; 1 or 2 only for a level-3 run that crosses events): its
+    /// helpers' chunks forward the copies they record and publish them at their turns (`commit`).
+    pub fwd: u8,
     /// `tune rc3_label` as the run was planned (0 when it holds no crossed label write) and the entries
     /// its chunks posted at their turns, by chunk (`Cp::apply_labels`).
     pub label: u8,
@@ -593,6 +596,7 @@ impl Run {
             guard: 0,
             guard_would: AtomicU64::new(0),
             l3: false,
+            fwd: 0,
             label: 0,
             labels: Mutex::new(Vec::new()),
             hs_seg: 0,
@@ -1664,6 +1668,8 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         cp.l3_begin(run.l3, run.ev.clone(), i + 1);
         cp.l3_label_begin(run.label);
         cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
+        // (`tune fwd_par`: a chunk of a run in scope records with a view of its own, or counts; else not.)
+        cp.fwd_chunk_begin(run.fwd);
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { part_of(run, i, 0) });
         cp.chunk_start();
@@ -1771,7 +1777,7 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         // events) is packed and parked for the one committer (`Run::drain`), and this worker goes on
         // to its next chunk at once instead of waiting for the turn.)
         let mut pre = pre;
-        if run.commit_mode != 0 && !failed && seg.is_none() && gated.is_none() && run.ev.is_none() {
+        if run.commit_mode != 0 && !failed && seg.is_none() && gated.is_none() && run.ev.is_none() && run.fwd == 0 {
             let p = pre.take().unwrap_or_else(|| make_pre(&mut cp, stopped));
             match cp.worker_pack() {
                 Some(packed) => {
@@ -1932,9 +1938,20 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         if gated.is_some() {
             super::forward::hold_drop();
         }
+        // (`tune fwd_par`: the chunk's view is forgotten on every path that does not commit.)
+        if run.fwd != 0 {
+            super::forward::chunk_discard(if !granted { 0 } else if failed { 1 } else { 2 });
+            cp.fwd_chunk_end();
+        }
     }
     if !granted {
         return;
+    }
+    // (`tune fwd_par`: the chunk's entries are checked and published, and the global entries its writes meet end,
+    // at its turn, before its batches are submitted.)
+    if run.fwd != 0 && !failed && !ev_drop {
+        fwd_turn(run, i, from, &cp, pre.as_ref());
+        cp.fwd_chunk_end();
     }
     // (A gated run never goes across events, `Cp::pipe_not`: never both drops.)
     let dropped = !failed && !ev_drop && gated.as_ref().is_some_and(|h| gate_drop(run, h));
@@ -1992,6 +2009,41 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         run.drain_locked(&mut g, false);
     }
     lap4(&mut t);
+}
+
+/// What chunk `i`'s forwarded copies read when they were recorded (`ranges`) against what could still change it: 1 when
+/// a CP write of the run before the chunk (`cpw`) or an earlier part's GPU writes (parts 0..=i of `ev`) meet them, 2
+/// when no range meets them but a part's writes are not known (counted as a hit), else 0 (`forward::publish_chunk`).
+pub fn fwd_inputs_verdict(ev: Option<&RunWrites>, i: usize, cpw: &[(u64, u64)], ranges: &[(u64, u64)]) -> u8 {
+    if ranges.iter().any(|&(a, n)| cpw.iter().any(|&(w, m)| a < w + m && w < a + n)) {
+        return 1;
+    }
+    let mut unknown = false;
+    for p in 0..=i {
+        match ev.and_then(|e| e.part(p)) {
+            Some(w) if w.overlaps_any(ranges) => return 1,
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    unknown as u8 * 2
+}
+
+/// `tune fwd_par` at chunk `i`'s turn (`from`: its first packet; `pre`: its record, with the writes of its batches when
+/// they were built): mode 1 publishes its view, mode 2 counts the same steps.
+fn fwd_turn(run: &Run, i: usize, from: u64, cp: &Cp, pre: Option<&Pre>) {
+    let cpw: Vec<(u64, u64)> = run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect();
+    let check = |r: &[(u64, u64)]| fwd_inputs_verdict(run.ev.as_deref(), i, &cpw, r);
+    // (The writes `pre` holds when they were built at its record, else the batches' own.)
+    let writes = || match pre.filter(|_| super::runprobe::on() || super::tune::past_runs()) {
+        Some(p) => std::borrow::Cow::Borrowed(&p.writes),
+        None => std::borrow::Cow::Owned(cp.worker_writes()),
+    };
+    if run.fwd == 1 {
+        super::forward::publish_chunk(super::forward::chunk_take(), writes, check);
+    } else {
+        super::forward::shadow_turn(writes, check);
+    }
 }
 
 /// A recording of shares [.., `last`] of chunk `i`'s split `s` committed (`done`: what it
@@ -2101,6 +2153,7 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     cp.l3_begin(run.l3, None, i + 1);
     cp.l3_label_begin(0);
     cp.set_run_writes(run.cp_writes.iter().filter(|x| x.0 < from).map(|x| (x.1, x.2)).collect());
+    cp.fwd_chunk_end();
     cp.fe2_set_view(run.fe2_view);
     cp.fe2_set_run(run.id, part_of(run, i, b));
     cp.chunk_start();

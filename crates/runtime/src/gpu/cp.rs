@@ -4289,6 +4289,23 @@ impl Cp {
         }
     }
 
+    /// A worker's chunk begins (`tune fwd_par`: `mode` is its run's, 0 off, 1 forwards the copies it records into a view
+    /// of its own, 2 counts that): its executor's mode, and its view begun (what an earlier chunk left is dropped).
+    pub fn fwd_chunk_begin(&mut self, mode: u8) {
+        if let Some(e) = self.exec.as_mut() {
+            e.fwd_mode = mode;
+            // (Every chunk's start drops what an earlier chunk of this thread left, mode 0 too.)
+            super::forward::chunk_begin(mode);
+        }
+    }
+
+    /// The worker's chunk is over (its turn or its discard): its executor records as before (`tune fwd_par` 0).
+    pub fn fwd_chunk_end(&mut self) {
+        if let Some(e) = self.exec.as_mut() {
+            e.fwd_mode = 0;
+        }
+    }
+
     /// A compute queue's packet its run holds through a label handshake
     /// (planning; since 2026-11-07 night: queue 0x50's own work 6.7 -> 3.4
     /// ms a flip, the vista +6.5%, Doran +8.6%): `COMPUTE_PASS_WRITE` a WRITE_DATA
@@ -6318,6 +6335,11 @@ impl Cp {
         run.guard = guard;
         // (`tune run_cross` 3: the census of the run's CPU reads, `Exec::l3_note`.)
         run.l3 = self.main_gfx && !self.compute && !held_run && gating == 0 && run.gated == 0 && !run.held && self.past_wait.is_none() && super::tune::run_cross() >= 3;
+        // (`tune fwd_par`: fixed for the run here, so its chunks never mix modes.)
+        run.fwd = if run.l3 && run.ev.is_some() { super::tune::fwd_par() } else { 0 };
+        if run.fwd != 0 {
+            super::forward::note(super::forward::fp::RUNS);
+        }
         let run = Arc::new(run);
         // (Its own part notes as today, and remembers it: the clears pending at its start were
         // applied above.)

@@ -8159,7 +8159,9 @@ impl Cp {
     /// calls, the calls that waited, and the time they waited.
     fn sync_reads_ind(&mut self, reads: &[(u64, u64)], caller: usize) {
         let t = Instant::now();
+        super::flipw::set_kind(super::flipw::K_IND_SINGLE + caller);
         let waited = self.sync_reads(reads);
+        super::flipw::set_kind(usize::MAX);
         ia(IA_SYNC + caller);
         if waited {
             ia(IA_SYNC_WAIT + caller);
@@ -9482,6 +9484,9 @@ impl Cp {
     }
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        if super::flipw::on() {
+            super::flipw::set_packet(at);
+        }
         crate::placement::note(&|| crate::log::thread_name());
         if self.repeat_ok && !self.keeps_repeat(opcode, n, p) {
             self.repeat_ok = false;
@@ -9756,7 +9761,9 @@ impl Cp {
                     gpu_read = gpu;
                     if !gpu {
                         // Arguments may have been written by earlier GPU work.
+                        super::flipw::set_kind(super::flipw::K_DISPATCH_ARGS);
                         self.sync_reads(&[(a, 12)]);
+                        super::flipw::set_kind(usize::MAX);
                         if !valid(a, 12) {
                             crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} outside guest memory (dispatch skipped)", self.name);
                         }
@@ -9955,6 +9962,9 @@ impl Cp {
         }
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(&[(a, 8 * n as u64)], 5);
+        }
+        if super::flipw::on() {
+            super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false);
         }
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
@@ -10407,6 +10417,9 @@ impl Cp {
         self.last_wait_kind = b'-';
         self.last_wait_func = func;
         let v0 = read();
+        if super::flipw::on() {
+            super::flipw::read(super::flipw::K_LABEL, a, if wide { 8 } else { 4 }, false);
+        }
         if compare(func, v0 & mask, reference & mask) {
             self.last_wait_kind = b'I';
             if sw_clean {
@@ -10820,6 +10833,9 @@ impl Cp {
                     }
                     if self.name == "gpu-gfx" && super::runprobe::on() {
                         super::runprobe::flip();
+                    }
+                    if self.name == "gpu-gfx" && super::flipw::on() {
+                        super::flipw::flip();
                     }
                 }
             }

@@ -874,7 +874,9 @@ impl Walker<'_> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         match r {
             CopyEval::Not => return,
-            CopyEval::Made { dst, words, inputs } => {
+            CopyEval::Made { dst, words, from, .. } => {
+                // (The guest ranges the copy read: its control block and source.)
+                let inputs = super::super::forward::inputs_ranges(&from).to_vec();
                 c.add(Q_EVAL);
                 let bytes = 4 * words.len() as u64;
                 let mut earlier = Vec::new();

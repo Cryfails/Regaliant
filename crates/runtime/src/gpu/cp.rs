@@ -850,6 +850,8 @@ struct PlanScan {
     /// What `tune run_cross` let it cross: [ACQUIRE_MEM, PS partial flush, VS partial flush,
     /// context push or pop, DISPATCH_INDIRECT after a crossed event] (counted once it is split).
     xc: [u32; 5],
+    /// `dumpflip`/cutback: the `why` that ended the scan when the run was cut back to a pended event (0: not).
+    cut: usize,
 }
 
 /// A split run's chunks (`Cp::plan_chunks`): the main command processor's command count,
@@ -1512,9 +1514,17 @@ pub fn runcross_line() -> String {
     let r = |i: usize| d[i] as f64 / f;
     let reasons = ["read earlier GPU writes", "split share stopped", "read the run before"];
     let drops: Vec<String> = reasons.iter().enumerate().map(|(i, n)| format!("{n} {:.2}", r(5 + i))).collect();
+    let cut: Vec<(usize, u64)> = {
+        let mut m = RC_CUT.lock();
+        let mut v: Vec<(usize, u64)> = m.take().map(|h| h.into_iter().collect()).unwrap_or_default();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    };
+    let cut_n: u64 = cut.iter().map(|c| c.1).sum();
+    let cut_top: Vec<String> = cut.iter().take(4).map(|&(w, c)| format!("{w:#x} {:.2}", c as f64 / f)).collect();
     let check = if super::tune::plan_check() { format!(" | plancheck mismatches {:.2}", r(9)) } else { String::new() };
     format!(
-        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check}
+        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({})
 ",
         r(0),
         r(1),
@@ -1523,8 +1533,251 @@ pub fn runcross_line() -> String {
         r(4),
         (d[5] + d[6] + d[7]) as f64 / f,
         drops.join("; "),
-        r(8)
+        r(8),
+        cut_n as f64 / f,
+        cut_top.join("; ")
     )
+}
+
+/// Graphics runs cut back to a pended event, by the `why` that ended the scan (`runcross_line`).
+static RC_CUT: parking_lot::Mutex<Option<HashMap<usize, u64>>> = parking_lot::Mutex::new(None);
+
+/// `dumpflip 1` (diagnosis; test only): 0 off, 1 armed (the next flip packet of the main graphics
+/// CP starts recording), 2 recording (the flip packet after it writes the file).
+pub static DUMP_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+struct DumpEntry {
+    /// 1 state, 2 direct draw, 0 not collapsed.
+    kind: u8,
+    sub: u64,
+    buf: usize,
+    tag: String,
+    count: u32,
+    dw: u64,
+    text: String,
+}
+
+struct DumpRec {
+    sub0: u64,
+    flip: u64,
+    entries: Vec<DumpEntry>,
+}
+
+static DUMP: parking_lot::Mutex<Option<DumpRec>> = parking_lot::Mutex::new(None);
+
+/// Arms the dump (`dumpflip 1`).
+pub fn dump_arm() {
+    DUMP_STATE.store(1, Ordering::Relaxed);
+    crate::info!("dumpflip: armed at flip {}", super::FRAMES.load(Ordering::Relaxed));
+}
+
+fn dump_push_line(sub: u64, buf: usize, text: String) {
+    if let Some(r) = DUMP.lock().as_mut() {
+        r.entries.push(DumpEntry { kind: 0, sub, buf, tag: String::new(), count: 1, dw: 0, text });
+    }
+}
+
+/// A flip packet of the main graphics CP: starts or ends the recording.
+fn dump_at_flip(sub: u64) {
+    match DUMP_STATE.load(Ordering::Relaxed) {
+        1 => {
+            *DUMP.lock() = Some(DumpRec { sub0: sub, flip: super::FRAMES.load(Ordering::Relaxed) + 1, entries: Vec::new() });
+            DUMP_STATE.store(2, Ordering::Relaxed);
+        }
+        2 => {
+            DUMP_STATE.store(0, Ordering::Relaxed);
+            let Some(r) = DUMP.lock().take() else { return };
+            let mut out = format!("flip {} main graphics CP packet stream (s=submission within the flip, b=buffer, +offset in bytes)\n", r.flip);
+            for e in &r.entries {
+                let sub = e.sub.wrapping_sub(r.sub0);
+                if e.kind != 0 {
+                    let nm = if e.kind == 1 { "state" } else { "draw" };
+                    out += &format!("s{sub} b{} [{}] {nm} x {} ({} dwords)\n", e.buf, e.tag, e.count, e.dw);
+                } else {
+                    out += &format!("s{sub} b{} {}\n", e.buf, e.text);
+                }
+            }
+            let Some(dir) = crate::run_dir() else {
+                crate::warn!("dumpflip: no run directory");
+                return;
+            };
+            let mut path = dir.join(format!("flipdump-{}.txt", r.flip));
+            let mut i = 2;
+            while path.exists() {
+                path = dir.join(format!("flipdump-{}-{i}.txt", r.flip));
+                i += 1;
+            }
+            match std::fs::write(&path, out) {
+                Ok(()) => crate::info!("dumpflip: wrote {} ({} lines)", path.display(), r.entries.len()),
+                Err(e) => crate::warn!("dumpflip: {}: {e}", path.display()),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name of a plan scan's `why`.
+fn why_name(why: usize) -> String {
+    match why {
+        0x130 => "buffer end or a packet it cannot read".into(),
+        0x131 => "run size limit".into(),
+        0x133 => "odd-bit header".into(),
+        RUN_END_INDIRECT => "indirect command after a crossed event".into(),
+        w if (0x200..0x240).contains(&w) => format!("EVENT_WRITE type {:#x}", w - 0x200),
+        w if (0x100..0x130).contains(&w) => format!("private NOP sub-code {:#x}", w - 0x100),
+        w => op_name(w as u32),
+    }
+}
+
+impl Cp {
+    /// One line (or a collapsed count) of the dump for the packet at `cur`.
+    #[allow(clippy::too_many_arguments)]
+    fn dump_packet(&self, base: u64, cur: u64, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32, tag: &str, chunk: usize) {
+        let off = cur.wrapping_sub(base);
+        let mut tag = tag.to_string();
+        if tag == "split" {
+            tag = format!("split chunk {chunk}");
+        }
+        let state = is_state(opcode);
+        let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
+        let mut g = DUMP.lock();
+        let Some(r) = g.as_mut() else { return };
+        let (sub, buf) = (self.sub_index, self.cur_buf);
+        let kind = if state { 1 } else if draw { 2 } else { 0 };
+        if kind != 0 {
+            if let Some(e) = r.entries.last_mut() {
+                if e.kind == kind && e.sub == sub && e.buf == buf && e.tag == tag {
+                    e.count += 1;
+                    e.dw += n + 1;
+                    return;
+                }
+            }
+            r.entries.push(DumpEntry { kind, sub, buf, tag, count: 1, dw: n + 1, text: String::new() });
+            return;
+        }
+        let key = match opcode {
+            op::EVENT_WRITE => {
+                let t = p(0) & 0x3F;
+                match RUN_EVENT_TYPES.iter().find(|e| e.0 == t) {
+                    Some(e) => format!("event {t:#x} ({})", e.2),
+                    None => format!("event {t:#x}"),
+                }
+            }
+            op::NOP if n >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) => {
+                let nm = match p(1) {
+                    pop::FLIP => "FLIP",
+                    pop::WAIT_SAFE_FOR_RENDERING => "WAIT_SAFE_FOR_RENDERING",
+                    pop::WORKLOADS_ACTIVE => "WORKLOADS_ACTIVE",
+                    pop::WORKLOAD_COMPLETE => "WORKLOAD_COMPLETE",
+                    pop::BRANCH => "BRANCH",
+                    pop::DRAW_INDEX_MULTI_INSTANCED => "DRAW_INDEX_MULTI_INSTANCED",
+                    pop::LOD_STATS => "LOD_STATS",
+                    pop::ACB_RESET => "ACB_RESET",
+                    pop::CONTEXT_STATE => "CONTEXT_STATE",
+                    _ => "",
+                };
+                if p(1) == pop::CONTEXT_STATE && n >= 3 {
+                    let k = match p(2) {
+                        0 => "clear",
+                        1 => "push",
+                        2 => "pop",
+                        3 => "push-keep",
+                        _ => "?",
+                    };
+                    format!("private {:#x} {nm} {k} ({})", p(1), p(2))
+                } else {
+                    format!("private {:#x} {nm}", p(1))
+                }
+            }
+            op::WRITE_DATA => {
+                let c = p(0);
+                let dst = match (c >> 8) & 0xF {
+                    0 => "register".to_string(),
+                    1 => "memory-sync".to_string(),
+                    2 => "L2".to_string(),
+                    3 => "GDS".to_string(),
+                    5 => "memory".to_string(),
+                    6 => "tc-l2".to_string(),
+                    d => format!("sel{d}"),
+                };
+                format!("dst {dst} addr {:#x} dwords {}", addr64(p(1), p(2)), n.saturating_sub(3))
+            }
+            op::RELEASE_MEM => {
+                let c = p(1);
+                let data = match (c >> 29) & 7 {
+                    0 => "none".to_string(),
+                    1 => "32-bit".to_string(),
+                    2 => "64-bit".to_string(),
+                    3 => "timestamp".to_string(),
+                    4 => "perf counter".to_string(),
+                    d => format!("sel{d}"),
+                };
+                let int = (c >> 24) & 7;
+                format!("data {data} addr {:#x} int {int}{}", addr64(p(2) & !3, p(3)), if int == 0 || int == 3 { "" } else { " (interrupt)" })
+            }
+            op::ACQUIRE_MEM => format!("dw0 {:#x} dw1 {:#x} dw2 {:#x} dw3 {:#x}", p(0), p(1), p(2), p(3)),
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
+                let wide = opcode == op::WAIT_REG_MEM64;
+                let (c, a) = (p(0), addr64(p(1), p(2)));
+                let mem = (c >> 4) & 3 == 1;
+                let st = if !mem {
+                    "register".to_string()
+                } else if !valid(a, 8) {
+                    "unreadable".to_string()
+                } else {
+                    let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+                    let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+                    if compare(c & 7, v & mask, reference & mask) { format!("held (passes) value {v:#x}") } else { format!("BLOCKS value {v:#x} ref {reference:#x} mask {mask:#x} func {}", c & 7) }
+                };
+                format!("addr {a:#x} {st}")
+            }
+            op::COPY_DATA => {
+                let c = p(0);
+                format!("src {} dst {} {}", c & 0xF, (c >> 8) & 0xF, if (c >> 16) & 1 != 0 { "64-bit" } else { "32-bit" })
+            }
+            op::DMA_DATA => {
+                let (c1, c6) = (p(0), p(5));
+                format!("src sel {} dst sel {} bytes {}", (c1 >> 29) & 3, (c1 >> 20) & 3, c6 & 0x03FF_FFFF)
+            }
+            op::INDIRECT_BUFFER => format!("target {:#x} size {} dwords", addr64(p(0) & !3, p(1)), p(2) & 0xF_FFFF),
+            op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => "indirect".into(),
+            op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => format!("indirect multi (max {})", p(4)),
+            _ => String::new(),
+        };
+        let text = format!("+{off:#x} {} ({opcode:#04x}) {} dw [{tag}] {key}", op_name(opcode), n + 1);
+        r.entries.push(DumpEntry { kind: 0, sub, buf, tag, count: 1, dw: n + 1, text });
+    }
+
+    /// The packets of a split run, parsed from its buffer (the workers run them, the main CP's
+    /// walk does not see them), tagged by chunk.
+    fn dump_range(&self, f: &Fetched, from: u64, to: u64, starts: &[u64]) {
+        let mut c = from;
+        while c < to && valid(c, 4) {
+            let h = f.rd(c);
+            match h >> 30 {
+                3 => {}
+                2 => {
+                    c += 4;
+                    continue;
+                }
+                _ => return,
+            }
+            let count = (h >> 16) & 0x3FFF;
+            if count == 0x3FFF {
+                c += 4;
+                continue;
+            }
+            let n = count as u64 + 1;
+            if !valid(c, 4 * (n + 1)) {
+                return;
+            }
+            let at = c;
+            let p = |i: u64| f.rd(at + 4 * (1 + i));
+            let chunk = starts.iter().filter(|&&s| s <= c).count();
+            self.dump_packet(f.base, c, (h >> 8) & 0xFF, n, &p, "split", chunk);
+            c += 4 * (n + 1);
+        }
+    }
 }
 
 /// What ended a graphics run in `par::note_run`'s statistics: an indirect command after an event
@@ -4427,8 +4680,10 @@ impl Cp {
         }
         // (`tune run_events`: events after its last command are left to this command processor,
         // with what follows them; so are label waits passed there.)
+        let mut cut = 0usize;
         let run_end = match pend {
             Some((at, _)) => {
+                cut = why;
                 // (The scout: these are re-tested at take too, so the scan ends where its did.)
                 if self.scout {
                     self.scout_trim.extend(passed.iter().filter(|w| w.0 >= at));
@@ -4444,7 +4699,7 @@ impl Cp {
         if ends.len() >= 64 {
             SCAN_HINT.with(|h| h.set((ends.len().min(4096), args.len().min(4096))));
         }
-        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc }
+        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc, cut }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
@@ -4888,8 +5143,15 @@ impl Cp {
             None if super::tune::ingest_scout() != 0 && self.main_gfx && !self.compute => self.scout_scan(f, from, end, held_run, &mut cen),
             None => (self.plan_scan(f, from, end), None),
         };
-        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc } = scan;
+        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc, cut } = scan;
         let n = ends.len();
+        let dumping = self.main_gfx && !self.compute && DUMP_STATE.load(Ordering::Relaxed) == 2;
+        if cut != 0 && self.main_gfx && !self.compute && !self.scout {
+            *RC_CUT.lock().get_or_insert_with(HashMap::new).entry(cut).or_insert(0) += 1;
+        }
+        if dumping {
+            dump_push_line(self.sub_index, self.cur_buf, format!("RUN from {:#x} (+{:#x}) to {:#x}: {n} commands, scan ended by {} ({why:#x}), cut back to a pended event: {}", from, from.wrapping_sub(f.base), run_end, why_name(why), if cut != 0 { "yes" } else { "no" }));
+        }
         super::par::note_run(n, why, self.compute);
         // (`tune run_events`: its events counted once it is split, below.)
         let ev_n: u32 = ev.iter().sum();
@@ -4917,6 +5179,9 @@ impl Cp {
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
             self.par_skip_why = why;
+            if dumping {
+                dump_push_line(self.sub_index, self.cur_buf, format!("RUN serial (commands {n}, chunks {chunks}, min {par_min})"));
+            }
             if ph {
                 super::flightrec::count(super::flightrec::C_LEFT);
             }
@@ -4941,6 +5206,9 @@ impl Cp {
                 self.par_skip_n = n;
                 // (Serial commands by why: not split for its held work, as not planned.)
                 self.par_skip_why = usize::MAX;
+                if dumping {
+                    dump_push_line(self.sub_index, self.cur_buf, "RUN serial (held run skipped)".into());
+                }
                 if ph {
                     super::flightrec::count(super::flightrec::C_LEFT);
                 }
@@ -5221,6 +5489,10 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
+        if dumping {
+            dump_push_line(self.sub_index, buf, format!("RUN split into {} chunks (chunk 0 is the main CP's)", starts.len() + 1));
+            self.dump_range(f, from, run_end, &starts);
+        }
         // (`tune ingest`: a census row for every graphics run, 0 unheld, 2 held, 3 gated.)
         self.cen_ser_flush();
         let cen = if self.main_gfx && super::tune::ingest() != 0 && super::flightrec::on() {
@@ -8035,6 +8307,10 @@ impl Cp {
             }
             // P3 (`tune overlap`): a compute CP's dispatch armed to go past a foreign wait.
             let ov_armed = (dispatch || self.ov_cen.is_some()) && self.ov_pre(opcode, n, &p, f.live);
+            if DUMP_STATE.load(Ordering::Relaxed) == 2 && self.main_gfx && !self.compute {
+                let tag = if self.par_skip.0 == end && cur < self.par_skip.1 { "serial" } else if self.held.is_some() { "held" } else if self.past_wait.is_some() { "pastwait" } else { "walk" };
+                self.dump_packet(f.base, cur, opcode, n, &p, tag, 0);
+            }
             let flow = self.packet(opcode, h, cur, n, &p);
             self.wait_ctx = None;
             self.compile_ctx.set(None);
@@ -9301,6 +9577,9 @@ impl Cp {
     }
 
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+        if operation == pop::FLIP && self.main_gfx && !self.compute && DUMP_STATE.load(Ordering::Relaxed) != 0 {
+            dump_at_flip(self.sub_index);
+        }
         match operation {
             // A replayed frame (`gpu::replay`) is not presented (its work
             // completes here as for a flip).

@@ -1144,6 +1144,17 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("decalwait: off, on or sub".into()),
                 }
             }
+            "dumpflip" => {
+                // `dumpflip 1` (diagnosis): the next whole flip of the main graphics CP's packet
+                // stream to flipdump-<flip>.txt in the run directory (`gpu::cp::dump_arm`).
+                match parts.next().unwrap_or("") {
+                    "1" => {
+                        gpu::cp::dump_arm();
+                        Ok(())
+                    }
+                    _ => Err("usage: dumpflip 1".into()),
+                }
+            }
             "maskwait" => {
                 // `maskwait off|on` (A/B, `cullread`): the title's walks of
                 // its GPU frustum culling masks wait for the GPU's writes.

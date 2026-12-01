@@ -1591,6 +1591,8 @@ static RG_SNAP: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// `exec::RC3_N` at the last status line.
 static RC3_SNAP: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 static L3_SNAP: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// `exec::RD_N` (the `rdcensus` line's counters) at the last status line.
+static RD_SNAP: [AtomicU64; 60] = [const { AtomicU64::new(0) }; 60];
 
 /// Counts a chunk dropped at its turn by its reason.
 fn rc_drop(why: &str) {
@@ -1710,6 +1712,45 @@ pub fn runcross_line() -> String {
         lbl[2],
         lbl[3]
     ) + &rc3;
+    // (`tune run_cross` 3's read-wait census, per flip: waits / ms, waits that found the words unchanged,
+    // waits whose overlapping own writers were all label writes; by caller, for W_READ and W_FOREIGN.)
+    let rdv: Vec<f64> = super::exec::RD_N.iter().zip(RD_SNAP.iter()).map(|(c, s)| {
+        let n = c.load(Ordering::Relaxed);
+        n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64
+    }).collect();
+    let g = |k: usize, i: usize| {
+        let b = (k * 6 + i) * 4;
+        (rdv[b] / f, rdv[b + 1] / 1e6 / f, rdv[b + 2] / f, rdv[b + 3] / f)
+    };
+    let q = |i: usize| (rdv[super::exec::RD_FQ + 2 * i] / f, rdv[super::exec::RD_FQ + 2 * i + 1] / 1e6 / f);
+    let sk = |i: usize| rdv[super::exec::RD_SKIP + i] / f;
+    let (rd, rf) = ((0..6).map(|i| g(0, i)).collect::<Vec<_>>(), (0..6).map(|i| g(1, i)).collect::<Vec<_>>());
+    let (q0, q1, q2) = (q(0), q(1), q(2));
+    let rdline = format!(
+        "    rdcensus flips {} | read draw {:.2}/{:.2}ms unch {:.2} lbl {:.2} | read disp {:.2}/{:.2}ms unch {:.2} lbl {:.2} | read fe2 {:.2}/{:.2}ms unch {:.2} lbl {:.2} | read bind {:.2}/{:.2}ms unch {:.2} lbl {:.2} | read ind {:.2}/{:.2}ms unch {:.2} lbl {:.2} | read other {:.2}/{:.2}ms unch {:.2} lbl {:.2} | foreign draw {:.2}/{:.2}ms unch {:.2} lbl {:.2} | foreign disp {:.2}/{:.2}ms unch {:.2} lbl {:.2} | foreign fe2 {:.2}/{:.2}ms unch {:.2} lbl {:.2} | foreign bind {:.2}/{:.2}ms unch {:.2} lbl {:.2} | foreign ind {:.2}/{:.2}ms unch {:.2} lbl {:.2} | foreign other {:.2}/{:.2}ms unch {:.2} lbl {:.2} | fq gfx {:.2}/{:.2}ms acb {:.2}/{:.2}ms other {:.2}/{:.2}ms | rdexact {} skip draw {:.2} disp {:.2} fe2 {:.2} bind {:.2} ind {:.2} other {:.2} | ownlbl {} after {:.2} fold {:.2} sub {:.2}
+",
+        flips,
+        rd[0].0, rd[0].1, rd[0].2, rd[0].3,
+        rd[1].0, rd[1].1, rd[1].2, rd[1].3,
+        rd[2].0, rd[2].1, rd[2].2, rd[2].3,
+        rd[3].0, rd[3].1, rd[3].2, rd[3].3,
+        rd[4].0, rd[4].1, rd[4].2, rd[4].3,
+        rd[5].0, rd[5].1, rd[5].2, rd[5].3,
+        rf[0].0, rf[0].1, rf[0].2, rf[0].3,
+        rf[1].0, rf[1].1, rf[1].2, rf[1].3,
+        rf[2].0, rf[2].1, rf[2].2, rf[2].3,
+        rf[3].0, rf[3].1, rf[3].2, rf[3].3,
+        rf[4].0, rf[4].1, rf[4].2, rf[4].3,
+        rf[5].0, rf[5].1, rf[5].2, rf[5].3,
+        q0.0, q0.1, q1.0, q1.1, q2.0, q2.1,
+        if super::tune::run_cross() >= 3 { super::tune::rc3_rdexact() } else { 0 },
+        sk(0), sk(1), sk(2), sk(3), sk(4), sk(5),
+        // (`tune rc3_ownlbl` is not built: the own-part labels cannot be applied after completion without a submit.)
+        0,
+        0.0,
+        0.0,
+        0.0
+    );
     format!(
         "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({}) | selfwait folded {:.2} | closed at selfwait {:.2} | submits at selfwait {:.2} | cpw crossed {:.2} | release crossed {:.2} | watchdog {}{guard}{l3reads}
 ",
@@ -1729,7 +1770,7 @@ pub fn runcross_line() -> String {
         r(15),
         r(16),
         ld(&RC_X3[6])
-    )
+    ) + &rdline
 }
 
 /// The `indargs` status line: the counters of `IA` summed over the window since the last status, and the
@@ -7961,7 +8002,11 @@ impl Cp {
             e.l3_note(reads, if ind { super::exec::L3_IND } else { super::exec::L3_OTHER }, true);
         }
         if let Some(e) = self.exec.as_mut() {
-            if e.flush_if_writes(reads) {
+            let ind = matches!(self.cur_opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DISPATCH_INDIRECT);
+            super::exec::rd_cp_ind(ind);
+            let w = e.flush_if_writes(reads);
+            super::exec::rd_cp_ind(false);
+            if w {
                 let k = (self.cur_opcode as usize).min(255);
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
                 return true;

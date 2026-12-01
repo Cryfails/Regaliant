@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 268] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -305,6 +305,7 @@ pub mod tune {
     Tunable { name: "run_guard", env: "DS_RUN_GUARD", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_mask", env: "DS_RC3_MASK", default: 7, value: AtomicU64::new(UNSET) },
     Tunable { name: "rc3_label", env: "DS_RC3_LABEL", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "rc3_rdexact", env: "DS_RC3_RDEXACT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2253,6 +2254,17 @@ pub mod tune {
     #[inline]
     pub fn rc3_label() -> u64 {
         get(266)
+    }
+
+    /// `rc3_rdexact` (test switch, read only at `run_cross` >= 3): the CPU's wait for GPU work writing a read
+    /// (`Exec::sync_for_reads`, W_READ and W_FOREIGN). 1: no wait when every pending own-queue writer
+    /// overlapping the read is a label write (an own GPU label write, `Exec::lbl_union`) and the read's exact
+    /// bytes touch none of the labels' bytes, and no other queue's batch writes the read. 2: count only
+    /// (what 1 would skip). 0 as before. Live. (The census itself, the `rdcensus` status line, counts at
+    /// `run_cross` >= 3 whatever this is.)
+    #[inline]
+    pub fn rc3_rdexact() -> u64 {
+        get(267)
     }
 
     /// `forward_compute` is not 0.

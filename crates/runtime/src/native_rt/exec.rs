@@ -1502,7 +1502,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "loadfilter" => &AB_LOAD_FILTER,
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, recworker, arm)")),
+        "armcpu" => &AB_ARM_CPU,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, recworker, arm, armcpu)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2201,6 +2202,17 @@ fn exact_all() -> bool {
 /// step (a held page is an armed one, FRONTEND4.md).
 pub static AB_ARM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// `native set armcpu 0|1` (A/B; on by default since 2026-12-01 ~04:00, `DS_NATIVE_ARM_CPU_HEAP=0`
+/// off): the CPU-type heap's quiet windows armed too (`Run::arm_flip`'s targets): the executor
+/// -0.8 ms a flip standing at Sec01's start beside the GPU-type allocators' arming and the
+/// recording worker, +0.6% flips (run -024958). Its first A/B (~01:30 that night) lost the
+/// courtyard's floor tiles: the labels' race, found later that night (NATIVE-TRIED.md).
+pub static AB_ARM_CPU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn arm_cpu_on() -> bool {
+    ::native::exec::ab(&AB_ARM_CPU, || std::env::var("DS_NATIVE_ARM_CPU_HEAP").ok().as_deref() != Some("0"))
+}
+
 fn arm_on() -> bool {
     // (On by default since 2026-12-01 ~03:35: the executor -1.2 ms a flip standing at Sec01's start,
     // +1% flips, run -022711. Off for a while that night: beside the trims the courtyard's floor
@@ -2231,6 +2243,14 @@ fn exact_marks(s: &mut rdna::translate::Spec, partitioned: bool) {
     s.write_marks = exact_wb();
     s.touch_test = exact_wb();
     s.marks_part = exact_wb() && partitioned;
+    s.mark_twice = exact_wb() && mark_twice();
+}
+
+/// `DS_NATIVE_MARK_TWICE=1` (timing diagnosis): every marked store sets its dwords' bits twice
+/// (`Spec::mark_twice`), so the marks' share of the GPU's time shows as the difference.
+fn mark_twice() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MARK_TWICE").ok().as_deref() == Some("1"))
 }
 
 /// Set once the written-bit map is made (the executor's start, alone mode).
@@ -7290,6 +7310,8 @@ struct Run {
     arm_targets: [bool; 256],
     arm_rounds: u64,
     arm_was_on: bool,
+    /// `arm_cpu_on` at the last arming round.
+    arm_cpu_was: bool,
     /// Each page of the window the takes copied: the look clock of its last copy (`loads_changed`),
     /// in chunks of `COPY_CHUNK` pages made as copies reach them (a map lookup a load cost more than
     /// the reads it saved, run -224248).
@@ -8303,6 +8325,11 @@ impl Run {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
                 crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
+                let sites = ::native::exec::barrier_sites();
+                if !sites.is_empty() {
+                    let n: u64 = sites.iter().map(|e| e.2).sum();
+                    crate::info!("native exec: full barriers' first askers so far ({n}): {}", sites.iter().take(24).map(|(f, l, c)| format!("{}:{l} {:.1}%", f.rsplit(['/', '\\']).next().unwrap_or(f), 100.0 * *c as f64 / n.max(1) as f64)).collect::<Vec<_>>().join(", "));
+                }
             }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
@@ -9148,6 +9175,15 @@ impl Run {
             }
             crate::info!("native exec: armed windows on");
         }
+        // (The CPU-type heap's arming switched: everything disarmed and the targets made again at
+        // this round, so an A/B's phases each start from the same state.)
+        if arm_cpu_on() != self.arm_cpu_was {
+            self.arm_cpu_was = arm_cpu_on();
+            self.disarm_all();
+            self.win_quiet.iter_mut().for_each(|q| *q = 0);
+            self.win_level.iter_mut().for_each(|l| *l = 0);
+            self.arm_rounds = 0;
+        }
         if self.flips % 16 != 0 {
             return;
         }
@@ -9171,11 +9207,8 @@ impl Run {
         if self.arm_rounds % 8 == 1 {
             self.arm_targets = [false; 256];
             for a in crate::engine::allocators() {
-                // (Not the CPU-type heap: armed too, the courtyard's floor tiles went missing at Sec01's
-                // start in both phases of its A/B, 9.5/255 from a good shot, run -012624; with arming
-                // off the same build drew them, run -013418. NATIVE-TRIED.md. `DS_NATIVE_ARM_CPU_HEAP=1`
-                // arms it, a diagnosis.)
-                let cpu_heap = a.mtype == 1 && a.name.starts_with("HeapAllocator") && std::env::var("DS_NATIVE_ARM_CPU_HEAP").ok().as_deref() == Some("1");
+                // (The CPU-type heap only with `arm_cpu_on`.)
+                let cpu_heap = a.mtype == 1 && a.name.starts_with("HeapAllocator") && arm_cpu_on();
                 if cpu_heap || (a.mtype == 2 && (a.name.starts_with("PageAllocator") || a.name.starts_with("HeapAllocator") || a.name.starts_with("BucketAllocator"))) {
                     self.arm_targets[a.id as usize] = true;
                 }
@@ -11831,7 +11864,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

@@ -350,6 +350,31 @@ pub(crate) struct IItem {
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
+/// `DS_NATIVE_BARRIER_SITES=1` (diagnosis): the full barriers counted by the code that first asked
+/// for each (`Exec::need_full`'s caller, through `order_why`'s), for `barrier_sites`.
+fn barrier_sites_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BARRIER_SITES").ok().as_deref() == Some("1"))
+}
+
+static BARRIER_SITES: std::sync::Mutex<Vec<(&'static str, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_barrier_site(l: &'static std::panic::Location<'static>) {
+    let Ok(mut v) = BARRIER_SITES.lock() else { return };
+    match v.iter_mut().find(|e| e.1 == l.line() && e.0 == l.file()) {
+        Some(e) => e.2 += 1,
+        None => v.push((l.file(), l.line(), 1)),
+    }
+}
+
+/// The full barriers' first askers so far (`DS_NATIVE_BARRIER_SITES=1`): (file, line, count), most
+/// first.
+pub fn barrier_sites() -> Vec<(&'static str, u32, u64)> {
+    let mut v = BARRIER_SITES.lock().map(|g| g.clone()).unwrap_or_default();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v
+}
+
 /// Switches an A/B test sets while the game runs (`native set <name> 0|1`): 0 off, 1 on, 2 not yet
 /// read from the environment.
 pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
@@ -983,7 +1008,11 @@ impl Exec {
     }
 
     /// What is recorded next waits for everything recorded before (a full barrier).
+    #[track_caller]
     fn need_full(&mut self) {
+        if (!self.dirty || self.dirty_light) && barrier_sites_on() {
+            note_barrier_site(std::panic::Location::caller());
+        }
         self.dirty = true;
         self.dirty_light = false;
     }
@@ -2007,6 +2036,7 @@ impl Exec {
 
     /// `order`, counting why (`Stats::barrier_why`) when nothing asked for a full barrier since the
     /// last one.
+    #[track_caller]
     pub fn order_why(&mut self, k: usize) {
         if !self.dirty || self.dirty_light {
             if let Some(c) = self.stats.barrier_why.get_mut(k) {

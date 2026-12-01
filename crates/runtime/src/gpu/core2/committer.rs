@@ -602,7 +602,11 @@ impl Committer {
         }
         // (A target bound on metadata a fast clear is pending on under another image: the claim moves
         // that clear to this target, which the recorder could not see.)
-        if reads.metas.iter().any(|&(k, meta, _)| super::super::images::pending_meta_hit(meta) && super::super::images::with(|im| im.meta_pending_elsewhere(k, meta))) {
+        // (Lane fclr: the entries on the metadata the piece adopted are not elsewhere for it.)
+        if reads.metas.iter().any(|&(k, meta, _)| {
+            super::super::images::pending_meta_hit(meta)
+                && super::super::images::with(|im| if reads.adopted.is_empty() { im.meta_pending_elsewhere(k, meta) } else { im.meta_pending_elsewhere_except(k, meta, &reads.adopted) })
+        }) {
             if super::super::tune::core2_x3n() == 1 {
                 super::rr3::ip_metas(reads);
             }

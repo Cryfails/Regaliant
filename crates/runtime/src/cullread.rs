@@ -93,6 +93,13 @@ static ARRAY_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
 /// out (100 ms).
 static READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Whether [a, a + n) overlaps the array the title reads (false until its first read).
+#[inline]
+pub fn array_overlaps(a: u64, n: u64) -> bool {
+    let x = ARRAY.load(Ordering::Relaxed);
+    x != 0 && a < x + ARRAY_BYTES && x < a + n
+}
+
 /// A batch submitted with its guest writes noted (`exec`): one that writes the array is the
 /// latest a read of it waits for.
 #[inline]
@@ -116,6 +123,7 @@ pub extern "sysv64" fn read_wait(r10: u64) {
         // (Batches submitted from now on are noted; earlier ones are found by their ranges.)
         let seq = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES).unwrap_or(0);
         let _ = ARRAY_SEQ.compare_exchange(u64::MAX, seq, Ordering::AcqRel, Ordering::Acquire);
+        crate::gpu::titlemap::note_title_read(r10, ARRAY_BYTES);
     }
     let Some(seq) = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES) else { return };
     if seq <= crate::gpu::exec::done_now() {
@@ -262,6 +270,12 @@ fn mask_env() {
 }
 
 fn wait_masks(masks: &[(u64, u64)]) {
+    if crate::gpu::tune::title_wb() != 0 {
+        // (The title table's census: ranges the title reads, `titlemap::note_title_read`.)
+        for &(m, n) in masks {
+            crate::gpu::titlemap::note_title_read(m, n);
+        }
+    }
     mask_env();
     if !MASK_WAIT_ON.load(Ordering::Relaxed) {
         return;

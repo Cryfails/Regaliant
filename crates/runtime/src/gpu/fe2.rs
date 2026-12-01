@@ -5106,6 +5106,28 @@ fn hold_quiet() -> u64 {
 /// Pages the census did not hold for want of its own quiet time.
 static HOLD_YOUNG: AtomicU64 = AtomicU64::new(0);
 
+/// Whether page `p` is in front end 4's never-held map: our command processors read it, a CP
+/// write or a CPU action targets it, or it faulted while held (`c4_no_hold`; the title table's
+/// census, `titlemap`).
+pub fn never_held(p: u64) -> bool {
+    if !(MIRROR_BASE..MIRROR_END).contains(&p) {
+        return false;
+    }
+    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    NO_HOLD.get().is_some_and(|m| m[i / 32].load(Ordering::Relaxed) >> (i % 32) & 1 != 0)
+}
+
+/// Word `i` of front end 4's held-page bitmap (bit `b` of word `i`: page `i * 32 + b` of the span;
+/// 0 without the map): the title table's census of how much of the GPU-only pages C4 holds.
+pub fn held_word(i: usize) -> u32 {
+    let Some(m) = HELD_MAP.get() else { return 0 };
+    if i >= HELD_MAP_WORDS {
+        return 0;
+    }
+    // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
+    unsafe { &*(m.words as *const AtomicU32).add(i) }.load(Ordering::Relaxed)
+}
+
 /// Whether page `p` faulted while held before (`hold_once`).
 fn never_hold(p: u64) -> bool {
     if !hold_once() || !(MIRROR_BASE..MIRROR_END).contains(&p) {
@@ -5180,6 +5202,9 @@ fn hold_thread() {
         }
         crate::engine::note_wb_period(by_rec);
         crate::engine::note_wb_sites(&wb_pages);
+        if super::tune::title_wb() != 0 {
+            super::titlemap::note_wb_period(&wb_pages);
+        }
         WB_RECENT_PAGES.store(n, Ordering::Relaxed);
         c4_round();
     }
@@ -5820,6 +5845,12 @@ pub fn scatter_resets() -> bool {
 /// then the last values seen of the six.
 static WB64: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
+/// The write-backs' pages and dwords since boot (`WB64`, sampled every flip): the title table's cut
+/// by the C1 fit takes the growth over its window.
+pub fn wb_totals() -> (u64, u64) {
+    (WB64[0].load(Ordering::Relaxed), WB64[1].load(Ordering::Relaxed))
+}
+
 /// Adds the counters' growth since the last sample (at each flip, from one
 /// thread; the status line reads the sums alone, two samplers could race
 /// on the last values).
@@ -6451,6 +6482,7 @@ pub fn status() -> String {
         + &take_census_line()
         + &wb_same_line()
         + &wb_probe_line()
+        + &super::titlemap::status()
 }
 
 /// One status line: the mirror's pages by state now (a scan of every

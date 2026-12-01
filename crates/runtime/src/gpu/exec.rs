@@ -9349,6 +9349,18 @@ static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
 /// they are queued.
 static XC_WRITES: RangeLog = RangeLog::new(&XC_WRITES_SPAN);
 static XC_WRITES_SPAN: SpanMarks = SpanMarks::new();
+/// `tune title_waits` (RPERF stage 3 step 1): a second `INFLIGHT`, noted beside it from the same
+/// batches. With the switch at 1 or 2 `INFLIGHT` keeps the whole ranges and this log the ranges of
+/// written unbounded arena pointers cut to the arena's allocation bound (`Exec::tw_narrow`); at 3 the
+/// other way round. A foreign read wait that this log would not have made is what the bound saves
+/// (`titlemap`). Untouched, and its marks never written, while the switch is 0.
+static TW_ALT: RangeLog = RangeLog::new(&TW_ALT_SPAN);
+static TW_ALT_SPAN: SpanMarks = SpanMarks::new();
+
+/// The latest unfinished batch `TW_ALT` has writing into `r`.
+pub(super) fn tw_alt_latest(r: &[(u64, u64)]) -> Option<u64> {
+    TW_ALT.latest(r)
+}
 /// Per batch sequence (modulo its size): the sequence, with bit 63 set when
 /// a compute queue's executor queued it (on the compute family's queue
 /// with the switch at 2; with 1, where it would run).
@@ -14557,6 +14569,9 @@ pub struct Exec {
     /// `wb_empty_census`: the owners (a bit per engine allocator id) of the
     /// batch's written ranges not all held when placed.
     wb_unheld: u64,
+    /// `tune title_wb`: the class bits of the batch's written ranges placed since its last write-back
+    /// (`titlemap::note_written`), noted at the write-back (`fe2_scatter_at`).
+    wb_class: u8,
     /// `DS_FE2_CALLERS`: the ranges (base, size, written) this batch placed
     /// and the epoch of the latest (`fe2::note_place_repeat`).
     fe2_memo: std::collections::HashMap<(u64, u64, bool), u32>,
@@ -14628,6 +14643,10 @@ pub struct Exec {
     /// for the self-checks (`verify`, only when enabled).
     pending: super::ranges::Ranges,
     pending_log: Vec<(u64, u64)>,
+    /// `tune title_waits`: the batch's writes as `TW_ALT` takes them (`tw_alt_for`), and the noted
+    /// range of each narrowed binding with its other version (`tw_narrow`).
+    pending_alt: super::ranges::Ranges,
+    tw_map: std::collections::HashMap<(u64, u64), (u64, u64)>,
     /// Actions of the batch being recorded.
     actions: Vec<Action>,
     checks: Vec<verify::Check>,
@@ -16224,6 +16243,8 @@ struct Closed {
     /// `ops_line` of the batch.
     ops: [u64; OPS],
     writes: super::ranges::Ranges,
+    /// `Exec::pending_alt` of the batch (`tune title_waits`: empty while it is 0): what `TW_ALT` notes.
+    tw_alt: super::ranges::Ranges,
     checks: Vec<verify::Check>,
     shaders: Vec<u64>,
     /// `Exec::watch_tags` of the batch.
@@ -16432,6 +16453,10 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         super::precache::submitted(&b.shared, seq);
         super::resident::submitted(&b.res_pages, seq);
         INFLIGHT.note_ranges(seq, &b.writes);
+        if super::tune::title_waits() != 0 {
+            TW_ALT.note_ranges(seq, &b.tw_alt);
+            super::titlemap::note_region_bumps(&b.writes);
+        }
         crate::cullread::note_submitted(seq, &b.writes);
         note_track_writes(seq, b.writes.iter());
         drop(note_gate);
@@ -16824,6 +16849,7 @@ impl Exec {
                 unimported: Vec::new(),
                 fallback: None,
                 wb_unheld: 0,
+                wb_class: 0,
                 fe2_memo: Default::default(),
                 place_memo: Box::new([PlaceMemo::default(); PLACE_MEMO_SLOTS]),
                 place_memo_next: 0,
@@ -16856,6 +16882,8 @@ impl Exec {
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending: Default::default(),
                 pending_log: Vec::new(),
+                pending_alt: Default::default(),
+                tw_map: Default::default(),
                 actions: Vec::new(),
                 checks: Vec::new(),
                 inflight: Default::default(),
@@ -17735,8 +17763,9 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
+            self.tw_map.clear();
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
@@ -17904,6 +17933,12 @@ impl Exec {
         let writes = std::mem::take(&mut self.pending);
         self.pending_log.clear();
         INFLIGHT.note_ranges(seq, &writes);
+        let alt = std::mem::take(&mut self.pending_alt);
+        self.tw_map.clear();
+        if super::tune::title_waits() != 0 {
+            TW_ALT.note_ranges(seq, &alt);
+            super::titlemap::note_region_bumps(&writes);
+        }
         crate::cullread::note_submitted(seq, &writes);
         note_track_writes(seq, writes.iter());
         drop(note_gate);
@@ -17982,6 +18017,9 @@ impl Exec {
         }
         self.pending.clear();
         self.pending_log.clear();
+        self.pending_alt.clear();
+        self.tw_map.clear();
+        self.wb_class = 0;
         self.pending_promises.clear();
         self.shared_pending.clear();
         self.shared_kept.clear();
@@ -18944,6 +18982,9 @@ impl Exec {
         self.fe2_min_want = self.fe2_min_want.min(want);
         if written {
             self.fe2_marked = true;
+            if super::tune::title_wb() != 0 {
+                self.wb_class |= super::titlemap::note_written(base, size, super::images::BINDING_SHADER.with(|s| s.get()));
+            }
             if wb_empty_census() && !super::fe2::c4_all_held(base, base + size) {
                 self.wb_unheld |= 1u64 << crate::engine::owner(base).min(63);
             }
@@ -19246,6 +19287,41 @@ impl Exec {
     #[inline]
     fn c2_kind(&self) -> usize {
         (self.deferred as usize) + 2 * (self.compute_cp as usize)
+    }
+
+    /// `tune title_waits` (stage 3 step 1): the size noted for a written binding. A written unbounded
+    /// pointer into the GPU frame arena is bounded by the arena's allocation table
+    /// (`engine::arena_extent`: the frame allocations made so far from `base`, which the shader's
+    /// stores stay inside: the title allocated them before it submitted the command). 1 and 2 note it
+    /// whole and keep the bound for `TW_ALT`; 3 notes the bound and keeps the whole range for `TW_ALT`.
+    /// Sized bindings, ranges over the cull array and slots in `titlemap::UNB_WRITE_WIDE` keep their
+    /// range. The binding, its placement and its write-back are not changed.
+    fn tw_narrow(&mut self, base: u64, size: u64, sized_by: bool, prog: u64, slot: u32) -> u64 {
+        let tw = super::tune::title_waits();
+        if tw == 0 || sized_by || size == 0 || crate::cullread::array_overlaps(base, size) || !super::titlemap::unb_write_bounded(prog, slot) {
+            return size;
+        }
+        let Some(e) = crate::engine::arena_extent(base, size) else { return size };
+        let nar = e - base;
+        super::titlemap::note_narrowed(self.c2_kind(), size, nar, prog, slot, base);
+        if nar >= size {
+            return size;
+        }
+        if crate::engine::alloc_census_on() {
+            crate::engine::unb_check_note(base, e, prog, slot);
+        }
+        if tw >= 3 {
+            self.tw_map.insert((base, nar), (base, size));
+            nar
+        } else {
+            self.tw_map.insert((base, size), (base, nar));
+            size
+        }
+    }
+
+    /// The `TW_ALT` version of a noted write (itself unless `tw_narrow` mapped it).
+    fn tw_alt_for(&self, a: u64, n: u64) -> (u64, u64) {
+        self.tw_map.get(&(a, n)).copied().unwrap_or((a, n))
     }
 
     /// A read wait's cause (`C2_CAUSES`' numbering) counted, with its ns where it was timed.
@@ -19688,6 +19764,9 @@ impl Exec {
 
     fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
         use super::resident::{MIRROR_BASE, PAGE};
+        if super::tune::title_wb() != 0 {
+            super::titlemap::note_place(base, size, written);
+        }
         // (Parts timed for `DS_FE2_CALLERS`.)
         let tsc = || if super::fe2::callers_on() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let t0 = tsc();
@@ -19757,6 +19836,9 @@ impl Exec {
                 self.unimported.push((lo, hi, crate::mem::repage_seq()));
             }
             self.fe2_marked = true;
+            if super::tune::title_wb() != 0 {
+                self.wb_class |= super::titlemap::note_written(lo, hi - lo, super::images::BINDING_SHADER.with(|s| s.get()));
+            }
             if wb_census() {
                 note_written_binding(base, hi - lo);
             }
@@ -20450,6 +20532,7 @@ impl Exec {
         // (`tune wb_probe_site` prices the graphics queue's places: the
         // graphics command processor's and its workers' batches only; a
         // worker's chunk batch closing is site 3.)
+        let site_arg = site;
         let gfx = !self.batch_c && self.name.starts_with("gpu-gfx");
         let site = match (gfx, site) {
             (false, _) => 0,
@@ -20478,6 +20561,10 @@ impl Exec {
         }
         self.fe2_marked = false;
         self.wb_unheld = 0;
+        if super::tune::title_wb() != 0 {
+            super::titlemap::note_wb(self.wb_class, site_arg);
+        }
+        self.wb_class = 0;
         recorded
     }
 
@@ -21864,6 +21951,9 @@ impl Exec {
                     f7_fx_note(self.last_seq, w);
                 }
                 INFLIGHT.note(self.last_seq, w);
+                if super::tune::title_waits() != 0 {
+                    TW_ALT.note(self.last_seq, w);
+                }
                 note_track_writes(self.last_seq, std::iter::once(w));
                 if ordered {
                     CP_WRITES.note(self.last_seq, w);
@@ -21886,6 +21976,9 @@ impl Exec {
                     f7_fx_note(seq, w);
                 }
                 INFLIGHT.note(seq, w);
+                if super::tune::title_waits() != 0 {
+                    TW_ALT.note(seq, w);
+                }
                 note_track_writes(seq, std::iter::once(w));
                 if ordered {
                     CP_WRITES.note(seq, w);
@@ -22167,6 +22260,9 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        if super::tune::title_waits() != 0 {
+            super::titlemap::sample_check(reads);
+        }
         // (`tune run_events`: a worker's chunk past an event its run goes across may read what an
         // earlier part of the run writes, not submitted yet: checked before the quick answer,
         // which knows only submitted work.)
@@ -22634,12 +22730,20 @@ impl Exec {
             let cpu_wait = !probe && s > done_seq() && ((f7 == 0 && sw == 0) || kept.is_some());
             let ov = cpu_wait && self.ov_take(reads, s, &mut waited);
             if cpu_wait && !ov {
+                // (`tune title_waits`: the words before the wait, and whether the arena bound would have spared it.)
+                let twm = super::tune::title_waits();
+                let snap = (twm != 0).then(|| super::titlemap::snap_words(reads));
+                let skip = twm != 0 && twm < 3 && tw_alt_latest(reads).is_none_or(|a| a <= done_seq());
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
                 let t = std::time::Instant::now();
                 wait_done(s);
                 self.c2_wait(4, t.elapsed().as_nanos() as u64);
+                if let Some(sn) = snap {
+                    let changed = super::titlemap::words_changed(reads, &sn);
+                    super::titlemap::note_read_wait(self.c2_kind(), self.sync_why, self.sync_readers[0], reads, t.elapsed().as_nanos() as u64, skip, changed);
+                }
                 tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));
                 if let Some((k, t)) = kept {
@@ -22652,6 +22756,9 @@ impl Exec {
                     }
                 }
             }
+        } else if super::tune::title_waits() >= 3 && tw_alt_latest(reads).is_some_and(|a| a > done_seq()) {
+            // (A wait the whole ranges would have made and the arena bound spared.)
+            super::titlemap::note_skipped(self.c2_kind(), self.sync_why, self.sync_readers[0]);
         }
         lap(2, &mut t);
         sync_part(6, &mut tp);
@@ -23266,6 +23373,10 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if super::tune::title_waits() != 0 {
+            let (x, m) = self.tw_alt_for(a, n);
+            self.pending_alt.insert(x, m);
+        }
         if self.hs_seg != 0 && super::hscensus::on() {
             super::hscensus::wrote(a, n, self.hs_seg, self.noting);
         }
@@ -25084,6 +25195,10 @@ impl Exec {
             super::precache::submitted(&b.shared, seq);
             super::resident::submitted(&b.res_pages, seq);
             INFLIGHT.note_ranges(seq, &b.writes);
+            if super::tune::title_waits() != 0 {
+                TW_ALT.note_ranges(seq, &b.tw_alt);
+                super::titlemap::note_region_bumps(&b.writes);
+            }
             crate::cullread::note_submitted(seq, &b.writes);
             note_track_writes(seq, b.writes.iter());
             drop(note_gate);
@@ -25734,7 +25849,8 @@ impl Exec {
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
-                                bound.writes.push((base, size));
+                                let noted = self.tw_narrow(base, size, sized_by, p.addr, i as u32);
+                                bound.writes.push((base, noted));
                                 if dsw!(self, write_journal, write_journal_on()) {
                                     let marks = found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks);
                                     journal_write(base, size, &self.name, p.addr, i as u32, if from_mirror.is_some() { "mirrored" } else { "home" }, marks && from_mirror.is_some());
@@ -25785,7 +25901,8 @@ impl Exec {
                                     }
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
-                                        bound.writes.push((base, size));
+                                        let noted = self.tw_narrow(base, size, sized_by, p.addr, i as u32);
+                                        bound.writes.push((base, noted));
                                         if dsw!(self, write_journal, write_journal_on()) {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
                                         }
@@ -26934,6 +27051,10 @@ impl Exec {
             for &(b, n) in &j.writes {
                 super::forward::written(b, n);
                 self.pending.insert(b, n);
+                if super::tune::title_waits() != 0 {
+                    let (x, m) = self.tw_alt_for(b, n);
+                    self.pending_alt.insert(x, m);
+                }
                 self.note_since(b, n);
             }
             hot_add(Hot::NotesSkipped, 1);
@@ -27420,7 +27541,7 @@ impl Exec {
         let covered = super::forward::took_cover();
         if !redo && covered {
             let moved = !shaders::words_unchanged(&p);
-            if moved || super::tune::forward_compute() == 2 {
+            if moved || super::tune::forward_compute() == 2 || super::tune::title_waits() == 2 {
                 fwd_words = Some((p.words.clone(), moved));
                 super::forward::suspend_stage();
                 self.sync_for_stage(&p.reads, SYNC_CS_READS);
@@ -28370,6 +28491,10 @@ impl Exec {
                     self.note_open_write(b, n);
                 }
                 self.pending.insert(b, n);
+                if super::tune::title_waits() != 0 {
+                    let (x, m) = self.tw_alt_for(b, n);
+                    self.pending_alt.insert(x, m);
+                }
                 self.note_since(b, n);
                 if verify::enabled() {
                     self.pending_log.push((b, n));

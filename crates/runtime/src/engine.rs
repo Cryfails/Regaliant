@@ -1194,6 +1194,103 @@ pub fn record_of(base: u64) -> Option<(u64, u64, u8)> {
     Some((s, e, rd64(alloc + 0x30).map_or(0, |v| v as u8)))
 }
 
+/// The end of the GPU arena's frame allocations made so far from `base` on (`tune title_waits`,
+/// stage 3): the chain of MiBs from `base` while a MiB's high-water mark is its whole MiB, up to the
+/// first MiB whose mark is lower, cut at `base + cap`. None when `base` is not in the arena or not
+/// below its MiB's mark (a pointer into memory the title has not allocated: the caller keeps its
+/// range). At most `cap >> 20` + 1 table reads.
+pub fn arena_extent(base: u64, cap: u64) -> Option<u64> {
+    let mut aid = ARENA_ID.load(Ordering::Relaxed);
+    if aid == 0 {
+        aid = arena_owner();
+        if aid == 0 {
+            return None;
+        }
+        ARENA_ID.store(aid, Ordering::Relaxed);
+    }
+    if owner(base) != aid {
+        return None;
+    }
+    let mut m = base >> 20;
+    let h = alloc_entry(m) & 0x1F_FFFF;
+    if (base & 0xF_FFFF) >= h {
+        return None;
+    }
+    let limit = base.saturating_add(cap);
+    loop {
+        let h = alloc_entry(m) & 0x1F_FFFF;
+        let end = (m << 20) + h;
+        if h < 1 << 20 || end >= limit {
+            return Some(end.min(limit));
+        }
+        m += 1;
+        if owner(m << 20) != aid {
+            return Some((m << 20).min(limit));
+        }
+    }
+}
+
+/// `tune title_waits`' check ring: (base, bound end, program, slot, flip) of the written unbounded
+/// arena bindings cut to the arena bound, newest last (4096 kept).
+static UNB_CHECK: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, u64, u32, u32)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// Notes a cut binding for `unb_check_line`'s compare against the census's allocations.
+pub fn unb_check_note(base: u64, end: u64, prog: u64, slot: u32) {
+    let flip = crate::gpu::FRAMES.load(Ordering::Relaxed) as u32;
+    let mut g = UNB_CHECK.lock();
+    if g.len() >= 4096 {
+        g.pop_front();
+    }
+    g.push_back((base, end, prog, slot, flip));
+}
+
+/// The check ring against `DS_ALLOC_CENSUS`'s allocation log (report time only): for each entry the
+/// allocation with start <= base < end and the greatest flip <= the entry's flip; an entry whose
+/// allocation ends past the bound is "bound shorter than its allocation". "" without the census.
+pub fn unb_check_line() -> String {
+    if !alloc_census_on() {
+        return String::new();
+    }
+    let ring: Vec<(u64, u64, u64, u32, u32)> = UNB_CHECK.lock().iter().copied().collect();
+    let g = ALLOC_CENSUS.lock();
+    let Some(c) = g.as_ref() else { return String::new() };
+    let mut allocs: Vec<(u64, u64, u32)> = c.log.iter().map(|a| (a.start, a.end, a.flip)).collect();
+    allocs.sort_by_key(|a| a.0);
+    let (mut compared, mut short) = (0u64, 0u64);
+    let mut first = Vec::new();
+    for &(base, bound, prog, slot, flip) in &ring {
+        // The allocations starting at or below `base`, scanned back a bounded way.
+        let hi = allocs.partition_point(|a| a.0 <= base);
+        let mut best: Option<(u64, u64, u32)> = None;
+        for a in allocs[..hi].iter().rev().take(4096) {
+            if base < a.1 && a.2 <= flip && best.is_none_or(|b| a.2 > b.2) {
+                best = Some(*a);
+            }
+        }
+        let Some((_, aend, _)) = best else { continue };
+        compared += 1;
+        if aend > bound {
+            short += 1;
+            if first.len() < 10 {
+                first.push(format!("{base:#x} bound {bound:#x} allocation end {aend:#x} cs {prog:#x} slot {slot}"));
+            }
+        }
+    }
+    format!(
+        "    title_waits arena bound check (DS_ALLOC_CENSUS): {} cut bindings kept, {} compared, bound shorter than its allocation {}{}
+",
+        ring.len(),
+        compared,
+        short,
+        if first.is_empty() { String::new() } else { format!(" (first: {})", first.join("; ")) }
+    )
+}
+
+/// Clears the check ring (`reset`).
+fn unb_check_reset() {
+    UNB_CHECK.lock().clear();
+}
+
 /// The tag-free hook's counts: the GPU arena's tag frees and their MiBs.
 static ARENA_FREES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -1230,6 +1327,7 @@ pub fn reset() {
     *UP_BY_REC.lock() = None;
     *UP_BY_PROG.lock() = None;
     alloc_census_reset();
+    unb_check_reset();
     heap_census_reset();
     hold_recs_reset();
     rb_census_reset();

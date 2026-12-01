@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 257] = [
+    static ALL: [Tunable; 259] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -295,6 +295,8 @@ pub mod tune {
     Tunable { name: "skip_fwd_copy", env: "DS_SKIP_FWD_COPY", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "skip_ensure", env: "DS_SKIP_ENSURE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "turn_commit", env: "DS_TURN_COMMIT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "title_wb", env: "DS_TITLE_WB", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "title_waits", env: "DS_TITLE_WAITS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1539,9 +1541,12 @@ pub mod tune {
     /// per frame gpu-acb0x38 waited 3.2-5.8 ms, 3.9 on average, for a 16-byte V# at 0x100ed7ff50
     /// that the graphics batch's copy kernel cs 0x1008881200 writes; 180815 of 180830 dispatch read
     /// waits found the words unchanged). 0: off (as before), 1: on, 2: check (forwarded, then the
-    /// wait too and the words compared: `forward::FOREIGN` counts the mismatches). Live. 0 the default: on
-    /// from boot, flips stopped counting at flip 2 (2026-11-28, a compute queue's WAIT_REG_MEM never
-    /// written); live from 0 to 1 in play: 3574 stage syncs forwarded, 0 mismatches, +0.5% flips/s.
+    /// wait too and the words compared: `forward::FOREIGN` counts the mismatches). Live. 1 the
+    /// default since 2026-11-29 (8 boots with it on from boot and GPU checkpoints, no device
+    /// loss); a saved Off in testmenu.txt sets 0 at boot. The one boot that stopped counting
+    /// flips at flip 2 (2026-11-28, async compute from boot) had lost the device in the copy
+    /// kernel on a compute queue with no forwarded word served, before its label waits went
+    /// unanswered. `tune title_waits` 2 checks this class, 3 serves it.
     #[inline]
     pub fn forward_compute() -> u64 {
         get(191)
@@ -2126,6 +2131,28 @@ pub mod tune {
     #[inline]
     pub fn turn_commit() -> u64 {
         get(256)
+    }
+
+    /// `title_wb` (RPERF stage 3 step 0, stage 7): the title table. 0 off (each hook is one relaxed
+    /// load); 1 census (the pools' and programs' classes, written placements, the write-backs' pages
+    /// by class, stage 7 step 2's predicted cut and the coverage in the status line; no behaviour
+    /// change); 2 and 3 are reserved for stage 7's step 2 and count as 1. Live.
+    #[inline]
+    pub fn title_wb() -> u64 {
+        get(257)
+    }
+
+    /// `title_waits` (RPERF stage 3 step 1): the read waits on other queues' GPU work. 0 off (as
+    /// before); 1 census (a second write log with the arena bound for written unbounded pointers,
+    /// every foreign read wait classified and its words compared before and after; no behaviour
+    /// change); 2 check (also the compute queues' stage reads take forwarded copies, then wait and
+    /// compare, as `forward_compute` 2: the picture is as before, the timing is not); 3 on (written
+    /// unbounded pointers into the GPU frame arena are noted with the arena's allocation bound
+    /// everywhere, `Exec::tw_narrow`, and the compute queues take forwarded copies whatever
+    /// `forward_compute` says). Live.
+    #[inline]
+    pub fn title_waits() -> u64 {
+        get(258)
     }
 
     /// `forward_compute` is not 0.
@@ -2856,6 +2883,7 @@ pub mod par;
 pub mod prio;
 pub mod precache;
 pub mod fe2;
+pub mod titlemap;
 pub mod takealloc;
 pub mod zk;
 pub mod kco;
@@ -4316,6 +4344,7 @@ pub fn reset_profile() {
     resident::reset_backing();
     fe2census::reset();
     exec::reset_f3_regions();
+    titlemap::reset();
     flightrec::reset_window();
 }
 

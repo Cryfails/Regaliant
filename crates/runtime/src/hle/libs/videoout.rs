@@ -936,7 +936,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
                 Some(n) if !n.is_empty() => n.clone(),
                 _ => format!("screenshot-{flip}"),
             };
-            crate::native_rt::present::request_shot(dir.join(format!("{stem}-native.png")));
+            crate::native_rt::present::request_shot(dir.join(format!("{stem}-native.png")), half);
         }
     }
     match read() {

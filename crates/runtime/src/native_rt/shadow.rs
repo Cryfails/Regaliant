@@ -585,6 +585,13 @@ fn user_count(kind: u8, rsrc2: u32) -> u16 {
     if kind == 0 { ((rsrc2 >> 1) & 0x1F).min(16) as u16 } else { (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16 }
 }
 
+/// `DS_NATIVE_GPU_LOADS=1`: programs read their data-only scalar loads on the GPU, from the mirror
+/// (`make_prog`; NATIVE-DESIGN.md 8.2).
+pub(super) fn gpu_loads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS").ok().as_deref() == Some("1"))
+}
+
 /// A program's identity across runs: its code's hash, its stage and its user SGPRs (the code's
 /// address is the run's own). Two programs of one identity are made alike (`make_prog`).
 pub(super) fn prog_id(hash: u64, kind: u8, user_sgprs: u16) -> u64 {
@@ -624,6 +631,16 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         let mh = crate::gpu::shaders::hash_words(&words);
         crate::gpu::shaders::note_program(&words, &insts, mh);
         crate::gpu::shaders::apply_modes(&mut spec, mh);
+    }
+    // (`DS_NATIVE_GPU_LOADS=1`: its data-only scalar loads read on the GPU from the mirror, where the
+    // takes put the CPU's words and the GPU's own already are, instead of copied into each
+    // command's record by the walk and read again by the executor, NATIVE-DESIGN.md 8.2.)
+    if gpu_loads_on() {
+        let m = plan.load_data.iter().take(64).enumerate().fold(0u64, |m, (i, &d)| if d { m | 1 << i } else { m });
+        if m != 0 {
+            spec.gpu_loads = m;
+            spec.pt_linear = true;
+        }
     }
     let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));

@@ -1019,6 +1019,13 @@ impl Exec {
             rec[at] = zero as u32;
             rec[at + 1] = (zero >> 32) as u32;
         }
+        // (The mirror's device address at the translator's span base, for the loads a program reads
+        // on the GPU, `Spec::gpu_loads` with `Spec::pt_linear`.)
+        if at + 3 < rec.len() {
+            let m = self.mirror.device_address(rdna::translate::PT_BASE);
+            rec[at + 2] = m as u32;
+            rec[at + 3] = (m >> 32) as u32;
+        }
         for (r, res) in plan.resources.iter().enumerate() {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Global) {
                 continue;

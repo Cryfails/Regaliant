@@ -2171,6 +2171,13 @@ const LANDED_SHIFT: u64 = 4;
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// `DS_NATIVE_TSHARP_SKIP=1`: a T# whose pages no take copied after its submission's hand-over is
+/// not read again at its command (`Run::redo_tsharps`). Off until measured in the game.
+fn tsharp_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_SKIP").ok().as_deref() == Some("1"))
+}
+
 fn load_filter() -> bool {
     ::native::exec::ab(&AB_LOAD_FILTER, || std::env::var("DS_NATIVE_EXEC_LOAD_FILTER").ok().as_deref() == Some("1"))
 }
@@ -4032,6 +4039,8 @@ impl Rule {
 struct FStats {
     /// Writes logged by `DS_NATIVE_EXEC_WATCH_WRITE`.
     watch_writes: u64,
+    /// Loads read on the GPU whose words lay outside the takes' window (`Front::take_gpu_load`).
+    gpu_loads_outside: u64,
     /// Indirect draws whose arguments `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
     arg_traces: u64,
     /// Fast-clear ops after writes that reached metadata (`fast_clears`).
@@ -4907,6 +4916,23 @@ impl Front {
         self.stats.ns_own_cpu += t0.elapsed().as_nanos() as u64;
     }
 
+    /// A load a program reads on the GPU (`Sources::gpu`): its pages taken into the mirror before
+    /// the command. Outside the takes' window the GPU reads zeros for it: counted, the first logged.
+    fn take_gpu_load(&mut self, a: u64, n: u32, ups: &mut Vec<u64>) {
+        if n == 0 {
+            return;
+        }
+        let a = a & !3;
+        if in_window(a, 4 * n as u64) {
+            self.take(a, 4 * n as u64, false, 0, ups);
+        } else {
+            self.stats.gpu_loads_outside += 1;
+            if self.stats.gpu_loads_outside == 1 {
+                crate::warn!("native exec: a load read on the GPU outside the takes' window: {a:#x}+{} dwords (it reads zeros)", n);
+            }
+        }
+    }
+
     /// `merged_takes`: the stretch's take ranges as one take at the stretch's start, stamped now (the
     /// stretch's commands are all walked: the title's writes for them are done).
     fn flush_takes(&mut self) {
@@ -5682,6 +5708,10 @@ impl Front {
                     self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
                 }
             }
+            // (The loads the program reads on the GPU, from the mirror: their pages taken alike.)
+            for &(a, n) in &srcs.gpu {
+                self.take_gpu_load(a, n, &mut ups);
+            }
         }
         self.stats.ns_take += t_t.elapsed().as_nanos() as u64;
         let t_u = Tick::now();
@@ -6231,6 +6261,12 @@ impl Front {
             for &(_, a, n) in vs_loads.iter().chain(&ps_loads) {
                 if n > 0 && in_window(a & !3, 4 * n as u64) {
                     self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                }
+            }
+            // (The loads the programs read on the GPU, from the mirror: their pages taken alike.)
+            for s in [vs, ps].into_iter().flatten() {
+                for &(a, n) in &stages[s].sources().gpu {
+                    self.take_gpu_load(a, n, &mut ups);
                 }
             }
         }
@@ -7407,6 +7443,9 @@ struct XStats {
     /// as the walk read them (a page under the snapshot unchanged since), those changed (made
     /// again), changed to no format the executor knows, and those the local heap had no room for.
     tsharp_checked: u64,
+    /// T#s not read again: no take copied their pages after their submission's hand-over
+    /// (`redo_tsharps`).
+    tsharp_skipped: u64,
     tsharp_bad_walk: u64,
     /// Programs reported with a T# of no known format (`note_null_tsharps`).
     null_reported: HashSet<u64>,
@@ -8063,9 +8102,9 @@ impl Run {
             return;
         }
         // (A shot: this picture read back as well.)
-        if let Some(path) = super::present::take_shot() {
+        if let Some((path, half)) = super::present::take_shot() {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::write_shot(path, width, height, &bgra);
+                super::present::write_shot(path, width, height, &bgra, half);
             }
         }
         // (A slot is free once the window is done with its picture or a newer one: those are
@@ -10260,6 +10299,7 @@ impl Run {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
                         crate::info!("native prep: of {} kept variants started, {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first", self.stats.prep_started, pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready));
                     }
+                    crate::info!("native exec: T#s at their commands so far: {} read again, {} passed over (no take copied their pages after their submission's hand-over, `DS_NATIVE_TSHARP_SKIP`)", self.stats.tsharp_checked, self.stats.tsharp_skipped);
                     let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
                     crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
@@ -10455,14 +10495,42 @@ impl Run {
     /// were zeros or garbage (formats 0, 240, 479, 504), and the gate's fog failed on them in
     /// gameplay (run -170807). A T# changed since the walk gets an index of the executor's own
     /// (`Reg::local_index`), the record that index.
-    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>, walk: &[(u32, u64, u8)]) {
+    /// `h`: the look clock at the command's submission's hand-over (`DrawOp::h`): a T# whose pages
+    /// no take copied after it is as the walk read it (the command's takes run before it and copy
+    /// the pages the CPU wrote, its record's loads' among them), so it is not read again
+    /// (`tsharp_skip`, NATIVE-DESIGN.md 8.4: what each draw uses known by identity, not read again;
+    /// ~34 million T#s read again in a short test, none changed, run -033612).
+    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>, walk: &[(u32, u64, u8)], h: u64) {
         // (Alone mode with the takes: the T#s read again where the walk found them, their pointer
         // chains not walked again: those were ~4% of the executor's thread in heavy views and in
         // ~34 million T#s read again none had changed, run -033612. The title writes T#s after
         // submitting, not the tables' pointers.)
         let nows: Vec<(u32, u8, Option<[u32; 8]>)> = if snap.is_none() && exec_takes() {
             let mut m = SnapMem { snap: None };
-            walk.iter().map(|&(at, a, kind)| (at, kind, m.tsharp(a))).collect()
+            let skip = tsharp_skip();
+            let copied = &self.copied_at;
+            let base = MARKS_BASE >> 12;
+            let after = |a: u64| -> bool {
+                if !in_window(a, 32) {
+                    return true;
+                }
+                (a >> 12..=(a + 31) >> 12).any(|p| {
+                    let i = (p - base) as usize;
+                    copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK]) > h
+                })
+            };
+            let mut skipped = 0u64;
+            let v = walk
+                .iter()
+                .filter(|&&(_, a, _)| {
+                    let keep = !skip || after(a);
+                    skipped += !keep as u64;
+                    keep
+                })
+                .map(|&(at, a, kind)| (at, kind, m.tsharp(a)))
+                .collect();
+            self.stats.tsharp_skipped += skipped;
+            v
         } else {
             let g = SNAPS.lock();
             let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
@@ -10979,7 +11047,7 @@ impl Run {
             }
         }
         if continuous() && !d.prog.layout.handles.is_empty() {
-            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap, &d.images);
+            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap, &d.images, d.h);
             self.note_null_tsharps(d.prog, &d.rec);
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
@@ -11227,12 +11295,12 @@ impl Run {
         if continuous() {
             // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
             if !d.vs.0.layout.handles.is_empty() {
-                self.redo_tsharps(d.vs.1, &d.vs_src, &mut d.vs.2, d.snap, &d.vs_images);
+                self.redo_tsharps(d.vs.1, &d.vs_src, &mut d.vs.2, d.snap, &d.vs_images, d.h);
                 self.note_null_tsharps(d.vs.0, &d.vs.2);
             }
             if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.as_ref()) {
                 if !ps.0.layout.handles.is_empty() {
-                    self.redo_tsharps(ps.1, src, &mut ps.2, d.snap, &d.ps_images);
+                    self.redo_tsharps(ps.1, src, &mut ps.2, d.snap, &d.ps_images, d.h);
                     self.note_null_tsharps(ps.0, &ps.2);
                 }
             }

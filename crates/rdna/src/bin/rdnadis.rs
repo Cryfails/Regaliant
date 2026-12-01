@@ -53,6 +53,29 @@ fn main() {
         }
         return;
     }
+    // --tfe <file>...: per program, its image instructions that ask for the texture's residency
+    // (TFE, the first word's bit 16, or LWE, bit 17): partially resident textures' fallbacks, which
+    // the translation does not give. Files of the native preparation's store (`native-prep/programs`,
+    // a 4-word header) or raw code.
+    if files.first().is_some_and(|f| f == "--tfe") {
+        let (mut progs, mut with) = (0u32, 0u32);
+        for f in &files[1..] {
+            let bytes = std::fs::read(f).expect("read shader");
+            let mut code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            if code.first() == Some(&u32::from_le_bytes(*b"NPR1")) && code.len() >= 4 {
+                code.drain(..4);
+            }
+            let Ok(insts) = rdna::decode_program(&code) else { continue };
+            progs += 1;
+            let hits: Vec<String> = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg && (i.w0 >> 16) & 3 != 0).map(|i| format!("{:#x} {} tfe {} lwe {}", i.pc, i.name().unwrap_or("?"), (i.w0 >> 16) & 1, (i.w0 >> 17) & 1)).collect();
+            if !hits.is_empty() {
+                with += 1;
+                println!("{f}: {}", hits.join("; "));
+            }
+        }
+        println!("{with} of {progs} programs with TFE or LWE image instructions");
+        return;
+    }
     // --masks <file.bin>...: per program, whether it uses LDS and whether a
     // compare mask is read as a value (wave64 / wave32), i.e. whether a
     // single-wave compute dispatch of it runs in wave-mask mode.

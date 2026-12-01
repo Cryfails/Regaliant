@@ -80,8 +80,8 @@ struct Slot {
     /// A shot (`shot <name>` while the pictures come): the next picture shown written there
     /// as PNG, what the window shows from then (headless runs show it on a hidden 64x64
     /// image, `wshot` needs a window). Shared pictures' shots the executor reads back itself
-    /// (`take_shot`).
-    shot: Option<std::path::PathBuf>,
+    /// (`take_shot`). And whether it is saved at half the size (a `burst ... half`).
+    shot: Option<(std::path::PathBuf, bool)>,
 }
 
 static SLOT: Mutex<Slot> = Mutex::new(Slot { newest: None, queued: std::collections::VecDeque::new(), last: None, published: 0, shown: 0, shot: None });
@@ -211,21 +211,39 @@ pub fn consumed() -> u64 {
 
 /// A shot of the next native picture shown, to `path` (beside the translated renderer's of the
 /// same flip, `videoout::maybe_screenshot`).
-pub fn request_shot(path: std::path::PathBuf) {
-    SLOT.lock().shot = Some(path);
+pub fn request_shot(path: std::path::PathBuf, half: bool) {
+    SLOT.lock().shot = Some((path, half));
 }
 
 /// The shared form: a shot asked for, for the executor to read back and write itself.
-pub fn take_shot() -> Option<std::path::PathBuf> {
+pub fn take_shot() -> Option<(std::path::PathBuf, bool)> {
     SLOT.lock().shot.take()
 }
 
-/// Writes a picture read back as BGRA8 to `path` as PNG (on a thread of its own).
-pub fn write_shot(path: std::path::PathBuf, width: u32, height: u32, bgra: &[u8]) {
+/// Writes a picture read back as BGRA8 to `path` as PNG (on a thread of its own), at half the
+/// size (each 2x2 block averaged) when `half`.
+pub fn write_shot(path: std::path::PathBuf, width: u32, height: u32, bgra: &[u8], half: bool) {
     let mut rgba = bgra.to_vec();
     let _ = std::thread::Builder::new().name("native-shot".into()).spawn(move || {
         for c in rgba.chunks_exact_mut(4) {
             c.swap(0, 2);
+        }
+        let (mut width, mut height) = (width, height);
+        if half {
+            let (hw, hh) = (width / 2, height / 2);
+            let mut out = Vec::with_capacity((hw * hh * 4) as usize);
+            for y in 0..hh as usize {
+                let (r0, r1) = (2 * y * width as usize * 4, (2 * y + 1) * width as usize * 4);
+                for x in 0..hw as usize {
+                    for c in 0..4 {
+                        let s = rgba[r0 + 8 * x + c] as u32 + rgba[r0 + 8 * x + 4 + c] as u32 + rgba[r1 + 8 * x + c] as u32 + rgba[r1 + 8 * x + 4 + c] as u32;
+                        out.push(((s + 2) / 4) as u8);
+                    }
+                }
+            }
+            rgba = out;
+            width = hw;
+            height = hh;
         }
         match std::fs::write(&path, crate::gpu::png::encode(width, height, &rgba)) {
             Ok(()) => crate::info!("native present: shot of the native picture: {}", path.display()),
@@ -287,7 +305,7 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
             }
         }
         if s.shot.is_some() && s.published > 0 {
-            let path = s.shot.take().unwrap();
+            let (path, _) = s.shot.take().unwrap();
             crate::info!("native present: no shot {}: the translated renderer's picture is shown (no native picture for {:?})", path.display(), s.last.map(|t| t.elapsed()));
         }
         return None;
@@ -309,8 +327,8 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
     let p = s.newest.take();
     if let Some(p) = p.as_ref() {
         if let Pixels::Host(b) = &p.px {
-            if let Some(path) = s.shot.take() {
-                write_shot(path, p.width, p.height, b);
+            if let Some((path, half)) = s.shot.take() {
+                write_shot(path, p.width, p.height, b, half);
             }
         }
         s.shown += 1;

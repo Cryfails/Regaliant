@@ -451,6 +451,39 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     }
     let am = tr.u64c(!3u64);
     let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
+    if tr.spec.pt_linear {
+        // (A linear mirror, front end 2's and the native renderer's: dword j at the first one's
+        // device address plus 4j, read when the load lies inside the span, else the zero page's
+        // zeros. One range check a load instead of the page table's choice between two pages for
+        // every dword: each such load had ~8 more instructions a dword, the GPU 1-3 ms a flip
+        // busier with the native loads on, run -074235.)
+        let (dev0, ok0) = pt_translate(tr, a, None)?;
+        let ok = if n > 1 {
+            let last = tr.u64c(4 * (n as u64 - 1));
+            let al = e(tr.b.i_add(u64t, None, a, last))?;
+            let end = tr.u64c(super::PT_END);
+            let lt = e(tr.b.u_less_than(b, None, al, end))?;
+            e(tr.b.logical_and(b, None, ok0, lt))?
+        } else {
+            ok0
+        };
+        let z = zero_page(tr)?;
+        let base = e(tr.b.select(u64t, None, ok, dev0, z))?;
+        let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        for j in 0..n {
+            let dev = if j == 0 {
+                base
+            } else {
+                let o = tr.u64c(4 * j as u64);
+                e(tr.b.i_add(u64t, None, base, o))?
+            };
+            let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
+            let (ma, ops) = aligned(4);
+            let v = e(tr.b.load(u, None, p, ma, ops))?;
+            tr.set_sreg(d + j, v)?;
+        }
+        return Ok(());
+    }
     let (dev0, ok0) = pt_translate(tr, a, None)?;
     let (dev1, ok1) = if n > 1 {
         let last = tr.u64c(4 * (n as u64 - 1));

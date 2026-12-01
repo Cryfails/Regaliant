@@ -34,6 +34,8 @@ pub struct Img {
     pub synced: bool,
     /// The title's flip it was last bound at (`Reg::title_flip`; `retex_recent`).
     pub last: u64,
+    /// The title's flip it was made at (`retex_fresh`).
+    pub first: u64,
 }
 
 /// Alone mode: textures re-asked of main's cache at the flips (`refresh_inner`) only while the
@@ -102,6 +104,8 @@ pub struct IStats {
     pub views_recycled: u64,
     /// New images main's cache did not hold yet, cleared to zeros meanwhile (`fill_now`).
     pub unfilled_zeroed: u64,
+    /// Sampled views of T#s with a MIN_LOD clamp (diagnosis, `make_view`).
+    pub min_lod_views: u64,
     /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
     /// those that could not be, those given up for a write of the executor's (`writable`) and
     /// for main's image of them gone or moved, and imports given back.
@@ -293,6 +297,14 @@ fn retex_ask(list: &[[u32; 8]], frame: u64) {
 fn alias_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_ALIAS_LOG").ok().as_deref() == Some("1"))
+}
+
+/// Alone mode: textures asked of main's cache at every flip for this many flips after they were
+/// made, beside the others' turns (`Reg::refresh_inner`): their streamed texels reach the executor
+/// within a flip or two. `DS_NATIVE_RETEX_FRESH=<flips>` (0: in turn only, as before 2026-12-01).
+fn retex_fresh() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_RETEX_FRESH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100))
 }
 
 /// `DS_NATIVE_ALONE_RETEX=0` (diagnosis): alone mode's textures asked of main's cache at their
@@ -826,7 +838,7 @@ impl Reg {
             self.att.retain(|(k, ..), _| k.base != base);
             self.alias.retain(|_, v| v.base != base);
         }
-        self.images.insert(grown, Img { n, synced: false, last: self.title_flip });
+        self.images.insert(grown, Img { n, synced: false, last: self.title_flip, first: self.title_flip });
         self.at_base.entry(base).or_default().push(grown);
         if let Some(at) = share_at {
             self.shared_insert(grown, at);
@@ -911,7 +923,7 @@ impl Reg {
             match self.share(ex, &k, &d, true) {
                 Ok((n, at)) => {
                     self.retire_one(ex, k);
-                    self.images.insert(k, Img { n, synced: true, last: self.title_flip });
+                    self.images.insert(k, Img { n, synced: true, last: self.title_flip, first: self.title_flip });
                     self.at_base.entry(k.base).or_default().push(k);
                     self.shared_insert(k, at);
                     self.unfilled.remove(&k);
@@ -1241,6 +1253,15 @@ impl Reg {
         let comps = vk::ComponentMapping { r: sel(t.dst_sel), g: sel(t.dst_sel >> 3), b: sel(t.dst_sel >> 6), a: sel(t.dst_sel >> 9) };
         let levels_avail = key.levels.max(1);
         let base_level = t.base_level.min(levels_avail - 1);
+        // (Diagnosis, the black patches after loads and teleports: sampled views of T#s that clamp
+        // their mips by MIN_LOD (word 1, 4.8 fixed point), which the views do not apply. The first
+        // ones logged, all counted.)
+        if !storage && t.min_lod > 0 {
+            self.stats.min_lod_views += 1;
+            if self.stats.min_lod_views <= 24 || self.stats.min_lod_views.is_power_of_two() {
+                crate::info!("native exec: view {i} of {:#x} {}x{} {:?} ({} levels, view levels {}..={}): its T# clamps MIN_LOD at {:.2} ({} such views so far)", key.base, key.width, key.height, key.format, levels_avail, base_level, t.last_level, t.min_lod as f32 / 256.0, self.stats.min_lod_views);
+            }
+        }
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         let count = if view.mips { MIP_VIEWS } else { 1 };
         let mut made_views: Vec<vk::ImageView> = Vec::new();
@@ -2142,7 +2163,14 @@ impl Reg {
             let phase = self.retex_turn % every;
             let tf = self.title_flip;
             let images = &self.images;
-            let list: Vec<[u32; 8]> = self.alone_ts.iter().filter(|(k, _)| images.get(k).is_some_and(|i| tf.saturating_sub(i.last) <= RETEX_RECENT)).enumerate().filter(|(i, _)| i % every == phase).map(|(_, (_, r))| *r).collect();
+            // (Textures made in the last `retex_fresh` flips asked at every flip, in turn or not: a
+            // texture first used before the title's streaming wrote its texels, as at the arrival
+            // after a teleport, stayed black in the executor until its turn came and the refresh's
+            // thread got to it, ~0.6 s, while main's renderer, which asks for each texture at each
+            // draw, showed it as the texels came: the near pillars at Doran's arrival, run -080507
+            // against -081026.)
+            let fresh = retex_fresh();
+            let list: Vec<[u32; 8]> = self.alone_ts.iter().filter(|(k, _)| images.get(k).is_some_and(|i| tf.saturating_sub(i.last) <= RETEX_RECENT)).enumerate().filter(|(i, (k, _))| i % every == phase || images.get(k).is_some_and(|img| tf.saturating_sub(img.first) <= fresh)).map(|(_, (_, r))| *r).collect();
             if retex_thread() {
                 let tx = RETEX_TX.get_or_init(|| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<[u32; 8]>, u64)>(1);

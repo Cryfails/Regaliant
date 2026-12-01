@@ -115,6 +115,9 @@ pub struct Sources {
     pub ranges: Vec<(usize, u64, u64)>,
     pub loads: Vec<(u32, u64, u32)>,
     pub images: Vec<(u32, u64, u8)>,
+    /// The loads the program reads on the GPU (`Spec::gpu_loads`): guest address and dwords. Not in
+    /// the record: their pages are the walk's to take into the mirror before the command.
+    pub gpu: Vec<(u64, u32)>,
 }
 
 /// One record's working state: the command's words, memory, the pointer
@@ -313,7 +316,31 @@ impl<'a> Writer<'a> {
     /// (~15% of the walk with the pointer chase, run -005705).
     pub fn sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Sources {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
-        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c) }
+        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c) }
+    }
+
+    /// Whether the program reads load `i` on the GPU (`Spec::gpu_loads`), or the walk's data-only
+    /// rule leaves it there (`gpu_data`).
+    fn gpu_load(&self, i: usize) -> bool {
+        (i < 64 && (self.spec.gpu_loads >> i) & 1 != 0) || (self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false))
+    }
+
+    /// The loads the program reads on the GPU: guest address and dwords (`Sources::gpu`).
+    fn gpu_sources_in(&self, c: &mut Ctx) -> Vec<(u64, u32)> {
+        let mut v = Vec::new();
+        if self.spec.gpu_loads == 0 && !self.gpu_data {
+            return v;
+        }
+        for (i, l) in self.plan.loads.iter().enumerate() {
+            if !self.gpu_load(i) {
+                continue;
+            }
+            let Some(base) = self.ptr(&l.ptr, c) else { continue };
+            if let Some(a) = base.checked_add(l.offset as u64) {
+                v.push((a, l.dwords));
+            }
+        }
+        v
     }
 
     fn buffer_ranges_in(&self, c: &mut Ctx) -> Vec<(usize, u64, u64)> {
@@ -354,7 +381,7 @@ impl<'a> Writer<'a> {
     fn load_sources_in(&self, c: &mut Ctx) -> Vec<(u32, u64, u32)> {
         let mut v = Vec::with_capacity(self.plan.loads.len());
         for (i, l) in self.plan.loads.iter().enumerate() {
-            if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
+            if self.gpu_load(i) {
                 continue;
             }
             let Some(base) = self.ptr(&l.ptr, c) else { continue };
@@ -443,16 +470,21 @@ impl<'a> Writer<'a> {
 
     fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
         if let Some(s) = srcs.as_deref_mut() {
-            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new() };
+            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::new() };
         }
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let c = &mut c;
         out[..self.dwords()].fill(0);
         let n = user.len().min(tl::SGPR_DATA_USER as usize);
         out[..n].copy_from_slice(&user[..n]);
-        // Scalar loads (the CPU path's resolved words).
+        // Scalar loads (the CPU path's resolved words; those read on the GPU only listed).
         for (i, l) in self.plan.loads.iter().enumerate() {
-            if self.gpu_data && self.plan.load_data.get(i).copied().unwrap_or(false) {
+            if self.gpu_load(i) {
+                if let Some(s) = srcs.as_deref_mut() {
+                    if let Some(a) = self.ptr(&l.ptr, c).and_then(|b| b.checked_add(l.offset as u64)) {
+                        s.gpu.push((a, l.dwords));
+                    }
+                }
                 continue;
             }
             let at = self.load_offsets[i] as usize;

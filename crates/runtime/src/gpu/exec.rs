@@ -28567,6 +28567,10 @@ impl Exec {
             self.clean_evict(j.writes.iter().copied());
             for &(b, n) in &j.writes {
                 super::forward::written(b, n);
+                if !self.cplan_pkts.is_empty() {
+                    // (Core2, S3b-4: as `note_write` keeps it.)
+                    self.cplan_log.push((super::core2::cplan::packet(), b, n));
+                }
                 self.pending.insert(b, n);
                 if super::flipw::on() {
                     super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(addr));
@@ -30063,6 +30067,10 @@ impl Exec {
             self.clean_evict(writes_here.iter().copied());
             for &(b, n) in &writes_here {
                 super::forward::written(b, n);
+                if !self.cplan_pkts.is_empty() {
+                    // (Core2, S3b-4: as `note_write` keeps it.)
+                    self.cplan_log.push((super::core2::cplan::packet(), b, n));
+                }
                 if super::tune::race_checks() {
                     self.note_open_write(b, n);
                 }

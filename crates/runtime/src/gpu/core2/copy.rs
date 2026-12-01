@@ -133,7 +133,7 @@ static COVER: [[AtomicU64; 12]; 2] = [const { [const { AtomicU64::new(0) }; 12] 
 
 /// A read of `n` bytes of reader kind `k` (3 draw stage, 1 dispatch stage) met copy writes;
 /// `covered` of its bytes lie in versions; `last` is the latest write it met.
-pub(super) fn note_cover(k: usize, covered: u64, n: u64, last: &(u64, u64, u8, u16, u32, Option<(u64, u64)>), q: u16) {
+pub(crate) fn note_cover(k: usize, covered: u64, n: u64, last: &(u64, u64, u8, u16, u32, Option<(u64, u64)>), q: u16) {
     if !RUNNING.load(Ordering::Relaxed) {
         return;
     }

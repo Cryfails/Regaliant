@@ -38,9 +38,83 @@ fn sc_add(i: usize, t0: u64) {
     SC_CYCLES[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
 }
 
+/// Lane RCK (`tune core2_rck` 1 and up, counting): the result check by part, TSC cycles. Parts: gens and
+/// 4e, 4f confirm, 4f served reads, 4g, 4h, the wide set shadow, S5 uploads, the rest.
+const RC_GENS: usize = 0;
+const RC_CONFIRM: usize = 1;
+const RC_SERVED: usize = 2;
+const RC_4G: usize = 3;
+const RC_4H: usize = 4;
+const RC_SHADOW: usize = 5;
+const RC_UPLOADS: usize = 6;
+const RC_REST: usize = 7;
+static RC_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Times the parts of `result_check`: `to` ends the current part and starts the next; the drop ends the
+/// last one, so every return path adds its last part. Off (one load) while `tune core2_rck` is 0.
+struct RcTimer {
+    on: bool,
+    part: usize,
+    t: u64,
+}
+
+impl RcTimer {
+    #[inline]
+    fn start() -> RcTimer {
+        let on = super::super::tune::core2_rck() >= 1;
+        RcTimer { on, part: RC_GENS, t: if on { tsc() } else { 0 } }
+    }
+
+    #[inline]
+    fn to(&mut self, next: usize) {
+        if self.on {
+            let t = tsc();
+            RC_PARTS[self.part].fetch_add(t.wrapping_sub(self.t), Ordering::Relaxed);
+            self.part = next;
+            self.t = t;
+        }
+    }
+}
+
+impl Drop for RcTimer {
+    fn drop(&mut self) {
+        if self.on {
+            RC_PARTS[self.part].fetch_add(tsc().wrapping_sub(self.t), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lane RCK for the `core2` line: the result check by part and the history walks of check 4f. Empty
+/// while `core2_rck` is 0 and nothing was counted.
+pub fn rck_report(flips: f64, hz: f64) -> String {
+    let k = |i: usize| exec::RCK_N[i].load(Ordering::Relaxed);
+    if super::super::tune::core2_rck() == 0 && RC_PARTS.iter().all(|c| c.load(Ordering::Relaxed) == 0) && (0..exec::K_N).all(|i| k(i) == 0) {
+        return String::new();
+    }
+    let ms = |i: usize| RC_PARTS[i].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
+    let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
+    format!(
+        "result check ms a flip by part (tune core2_rck {}): gens 4e {:.3}, 4f confirm {:.3}, 4f served {:.3}, 4g {:.3}, 4h {:.3}, shadow {:.3}, uploads {:.3}, rest {:.3}; version input walks a flip {:.1}, entries per walk {:.1}, of them at or after p0 {:.1}; served-read history passes a flip {:.1}, entries per pass {:.1}",
+        super::super::tune::core2_rck(),
+        ms(RC_GENS),
+        ms(RC_CONFIRM),
+        ms(RC_SERVED),
+        ms(RC_4G),
+        ms(RC_4H),
+        ms(RC_SHADOW),
+        ms(RC_UPLOADS),
+        ms(RC_REST),
+        k(exec::K_VIN_WALKS) as f64 / flips,
+        mean(k(exec::K_VIN_ENTRIES), k(exec::K_VIN_WALKS)),
+        mean(k(exec::K_VIN_AFTER), k(exec::K_VIN_WALKS)),
+        k(exec::K_HE_PASSES) as f64 / flips,
+        mean(k(exec::K_HE_ENTRIES), k(exec::K_HE_PASSES))
+    )
+}
+
 /// `profile reset`.
 pub fn reset() {
-    for c in SC_CYCLES.iter().chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE, &SUBMIT_EMPTY_CYC]) {
+    for c in SC_CYCLES.iter().chain(RC_PARTS.iter()).chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE, &SUBMIT_EMPTY_CYC]) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -654,6 +728,7 @@ impl Committer {
     /// committer is to record before the piece's batches (deferred clears, `tune core2_aclr` 2, and ImagePending
     /// hits resolved at commit, `tune core2_x3i` 1) are put in `pre_clears`, taken from the cache.
     fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64, pre_clears: &mut Vec<super::super::images::FastClear>, pre: Option<&exec::PreCheck>) -> Option<Rerecord> {
+        let mut rc = RcTimer::start();
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
         }
@@ -690,9 +765,11 @@ impl Committer {
         // Check 4f (draft 1g): the versions the piece made are confirmed first, then each version it
         // was served passes or the piece is re-recorded.
         if serve {
+            rc.to(RC_CONFIRM);
             if !p.versions.list.is_empty() {
                 self.vt.confirm_recorded(p, upto, wlog);
             }
+            rc.to(RC_SERVED);
             if !reads.versions.is_empty() {
                 if let Some(why) = self.vt.check_reads(p, &reads.versions, wlog) {
                     return Some(why);
@@ -713,6 +790,7 @@ impl Committer {
         // stands only while the history loses entries from its front (`tune core2_prune` above 0) and has
         // not been pruned by `retain` or cleared since. Level 2 walks both ways, the old verdict stands, and
         // the pieces they disagree on are counted.)
+        rc.to(RC_4G);
         let lvl = super::super::tune::core2_hist();
         let pre = match pre {
             Some(c) if lvl != 0 && super::super::tune::core2_prune() != 0 && exec::hist_pre_valid(c) => {
@@ -761,6 +839,7 @@ impl Committer {
             }
             return Some(Rerecord::CardData);
         }
+        rc.to(RC_4H);
         let found_h = match pre {
             Some(c) if c.effect_done && lvl < 2 => c.effect || exec::hist_effect_hit_from(&reads.placed, s0, c.start),
             Some(c) if c.effect_done => {
@@ -781,10 +860,12 @@ impl Committer {
             }
             return Some(Rerecord::EffectOverlap);
         }
+        rc.to(RC_SHADOW);
         // (Counting, `core2_x3n` 1 and `core2_x3p` 1: the old wide set tested on a piece with no hit.)
         if super::super::tune::core2_x3n() == 1 && super::super::tune::core2_x3p() == 1 {
             super::rr3::efx_shadow(reads, s0);
         }
+        rc.to(RC_UPLOADS);
         let level = super::super::tune::core2_up();
         if level != 0 {
             let ups = packed.uploads();
@@ -803,6 +884,7 @@ impl Committer {
                 }
             }
         }
+        rc.to(RC_REST);
         // (Lane fclr, `tune core2_l2n` 1, counting only: a block copy or depth copy is pending for the images
         // of a piece that passed every check. Nothing here checks it; `MISSED_COPY`.)
         if super::super::tune::core2_l2n() != 0 && !reads.image_keys.is_empty() {

@@ -22818,6 +22818,14 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        let w = self.sync_for_inner(reads, why);
+        if super::flipw::on() {
+            super::flipw::sync_read(reads, why, w);
+        }
+        w
+    }
+
+    fn sync_for_inner(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if super::tune::title_waits() != 0 {
             super::titlemap::sample_check(reads);
         }
@@ -24014,6 +24022,9 @@ impl Exec {
         }
         if self.hs_seg != 0 && super::hscensus::on() {
             super::hscensus::wrote(a, n, self.hs_seg, self.noting);
+        }
+        if super::flipw::on() {
+            super::flipw::wrote(a, n);
         }
         self.note_since(a, n);
         self.own_gen += 1;

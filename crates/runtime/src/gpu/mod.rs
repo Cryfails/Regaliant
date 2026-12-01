@@ -3046,6 +3046,7 @@ pub mod itemcensus;
 pub mod particles;
 pub mod forward;
 pub mod hscensus;
+pub mod flipw;
 pub mod par;
 pub mod prio;
 pub mod precache;
@@ -4629,6 +4630,9 @@ pub fn profile_report() -> String {
     s.push_str(&scout::report());
     if runprobe::on() {
         s.push_str(&runprobe::report());
+    }
+    if flipw::on() {
+        s.push_str(&flipw::report());
     }
     if flightrec::on() {
         s.push_str(&flightrec::report(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed)));

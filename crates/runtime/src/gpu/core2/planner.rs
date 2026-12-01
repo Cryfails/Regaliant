@@ -1505,6 +1505,10 @@ struct Planner {
     req: Option<Ib>,
     halt: bool,
     piece_size: u32,
+    /// `tune core2_cpw` 2 (lane CPX), read once a submission: small first pieces behind a hold.
+    cpx: bool,
+    /// 0 normal; 2 the next command piece is the first behind a liftable hold; 1 the second.
+    after_hold: u8,
     /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
     pcount: bool,
     sh: [Sh; 2],
@@ -1554,6 +1558,7 @@ pub fn cycle() -> bool {
             pl.live.clear();
             pl.snap_dirty = true;
             pl.foreign.clear();
+            pl.after_hold = 0;
             pl.fdirty = true;
             FOREIGN_MIN_P0.store(u64::MAX, Ordering::Relaxed);
             pl.stalled = false;
@@ -1644,6 +1649,8 @@ impl Planner {
             req: None,
             halt: false,
             piece_size: 64,
+            cpx: false,
+            after_hold: 0,
             pcount: false,
             sh: [Sh::default(); 2],
             frame: 0,
@@ -1671,6 +1678,10 @@ impl Planner {
         self.req = None;
         self.halt = false;
         self.piece_size = super::super::tune::core2_piece().clamp(1, 1 << 16) as u32;
+        self.cpx = super::super::tune::core2_cpw() >= 2;
+        if !self.cpx {
+            self.after_hold = 0;
+        }
         self.pcount = super::super::tune::core2_pcount() != 0;
         self.sh = [Sh::default(); 2];
         // A title submission starts an epoch: the title wrote before it submitted (8.3).
@@ -1919,6 +1930,16 @@ impl Planner {
 
     fn piece(&mut self, o: Open, to: u64, kind: PieceKind, end: PieceEnd) -> Arc<Piece> {
         let dwords = (to.saturating_sub(o.from) / 4) as u32;
+        if self.cpx {
+            // (Lane CPX: the first two command pieces behind a liftable hold are cut small. Barrier
+            // pieces, markers and horizons do not use up the count.)
+            if self.after_hold > 0 && o.cmds > 0 && !o.barrier && kind == PieceKind::Record {
+                self.after_hold -= 1;
+            }
+            if o.block && !o.hard && kind == PieceKind::Record {
+                self.after_hold = 2;
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
         count(C_PIECES);
@@ -2501,13 +2522,19 @@ impl WalkSink for Planner {
             self.own.insert(a, (v, n));
         }
         let piece_size = self.piece_size;
+        let cap = match (self.cpx, self.after_hold) {
+            (true, 2) => piece_size >> 3,
+            (true, 1) => piece_size >> 2,
+            _ => piece_size,
+        }
+        .max(1);
         let mut cut = false;
         if let Some(o) = self.open.as_mut() {
             o.reads.extend(reads.into_iter().map(|(addr, value)| WalkRead { addr, value }));
             if cp::is_command(pkt.opcode) {
                 o.cmds += 1;
             }
-            cut = o.cmds >= piece_size;
+            cut = o.cmds >= cap;
         }
         if cut {
             self.close_open(pkt.next);

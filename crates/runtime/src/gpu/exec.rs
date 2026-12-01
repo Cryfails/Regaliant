@@ -28624,13 +28624,13 @@ impl Exec {
         // queue's workers) is checked once its batch completed against the
         // words its inputs give now: a stale source in the mirror shows as
         // words still as before (forwarding checks only the graphics CP's).
-        if super::fe2::check_copies() && !forward_here && indirect.is_none() {
+        // The check is added after this dispatch's own write notes (below), so they do not end it.
+        let copy_check = if super::fe2::check_copies() && !forward_here && indirect.is_none() {
             let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
-            if let Some((base, words, _)) = super::forward::compute(&p, groups, local, busy) {
-                let id = super::forward::add_check(base, words, "a copy kernel's dispatch", &self.name);
-                self.forward_ids.push(id);
-            }
-        }
+            super::forward::compute(&p, groups, local, busy)
+        } else {
+            None
+        };
         self.grow_sampled_depth(&[&p]);
         // Fast clears, overwrite reloads and block copies of the images, as
         // for draws: the keys from this thread's memos, the cache's lock only
@@ -29487,6 +29487,10 @@ impl Exec {
         }
         if indirect.is_none() {
             let copy = super::forward::note_dispatch(&p, groups, &self.name);
+            if let Some((base, words, _)) = copy_check {
+                let id = super::forward::add_check(base, words, "a copy kernel's dispatch", &self.name);
+                self.forward_ids.push(id);
+            }
             // `watchwrites` (diagnosis): copies into the watched range and reads of it, tagged on
             // this batch (logged with its sequence when it is queued).
             if let Some((lo, hi)) = watch_range() {

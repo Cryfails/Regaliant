@@ -113,6 +113,8 @@ struct Check {
     /// `add_check`) and the recording queue (diagnostics).
     what: &'static str,
     queue: Arc<str>,
+    /// Added by a graphics helper queue (gpu-gfx-par*), counted apart (HELPER_CHECKS).
+    helper: bool,
 }
 
 static CHECKS: Mutex<Vec<Check>> = Mutex::new(Vec::new());
@@ -139,6 +141,8 @@ const MAX_CHECKS: usize = 4096;
 /// batch completed, words still as before (it did not land), words other
 /// than both (rewritten since), checks ended by a later write].
 pub static CHECK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The graphics helpers' checks: [added, words equal, words as before, words rewritten, ended by later writes].
+static HELPER_CHECKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Resource indices of a recognized copy kernel.
 #[derive(Clone, Copy)]
@@ -752,6 +756,9 @@ pub fn written(a: u64, n: u64) {
         g.retain(|c| {
             let keep = !(c.base < a + n && a < c.base + 4 * c.words.len() as u64);
             if !keep {
+                if c.helper {
+                    HELPER_CHECKS[4].fetch_add(1, Ordering::Relaxed);
+                }
                 check_untrack(c);
             }
             keep
@@ -1181,6 +1188,10 @@ pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str) ->
     let old: Vec<u32> = if super::cp::guest_readable(base, 4 * n) { (0..n).map(|k| unsafe { std::ptr::read_volatile((base + 4 * k) as *const u32) }).collect() } else { Vec::new() };
     CHECK_STATS[0].fetch_add(1, Ordering::Relaxed);
     CHECK_STATS[1].fetch_add(n, Ordering::Relaxed);
+    let helper = queue.starts_with("gpu-gfx-par");
+    if helper {
+        HELPER_CHECKS[0].fetch_add(1, Ordering::Relaxed);
+    }
     let mut g = CHECKS.lock();
     if g.len() >= MAX_CHECKS {
         let c = g.remove(0);
@@ -1189,7 +1200,7 @@ pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str) ->
     for slot in check_pages(base, 4 * n) {
         slot.fetch_add(1, Ordering::AcqRel);
     }
-    g.push(Check { id, base, words, old, seq: 0, what, queue: queue.into() });
+    g.push(Check { id, base, words, old, seq: 0, what, queue: queue.into(), helper });
     CHECK_COUNT.store(g.len(), Ordering::Release);
     id
 }
@@ -1469,6 +1480,11 @@ fn complete_checks(done: u64) {
         CHECK_STATS[2].fetch_add(equal, Ordering::Relaxed);
         CHECK_STATS[3].fetch_add(stale, Ordering::Relaxed);
         CHECK_STATS[4].fetch_add(other, Ordering::Relaxed);
+        if c.helper {
+            HELPER_CHECKS[1].fetch_add(equal, Ordering::Relaxed);
+            HELPER_CHECKS[2].fetch_add(stale, Ordering::Relaxed);
+            HELPER_CHECKS[3].fetch_add(other, Ordering::Relaxed);
+        }
         if stale > 0 {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
@@ -1495,12 +1511,14 @@ pub fn status_line() -> String {
     owners.sort_by(|a, b| b.1.cmp(&a.1));
     let owners: Vec<String> = owners.iter().take(6).map(|&(i, n, w)| format!("{} {n} ({w} words)", names.get(&i).cloned().unwrap_or_else(|| format!("owner {i}")))).collect();
     let k: Vec<u64> = CHECK_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let hc: Vec<u64> = HELPER_CHECKS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    forwarded copies: {} made ({} not: inputs still written or odd shapes), {} ended by later writes, {} by the title's rewrites, {} retired after their batch ({} into a video-memory home, not compared); {} words served, {} stage reads with no wait for the copy; after the copies ran {} words equal, {} as before the copy (it did not land; {} copies of a few such words or unchanged inputs kept forwarded, {} words), {} rewritten since; checked after their batches {} ({} words; {} words equal, {} as before, {} rewritten; {} checks ended by later writes); past parallel runs {} (published {}, dropped {}); destinations by engine allocator: {}\n",
+        "    forwarded copies: {} made ({} not: inputs still written or odd shapes), {} ended by later writes, {} by the title's rewrites, {} retired after their batch ({} into a video-memory home, not compared); {} words served, {} stage reads with no wait for the copy; after the copies ran {} words equal, {} as before the copy (it did not land; {} copies of a few such words or unchanged inputs kept forwarded, {} words), {} rewritten since; checked after their batches {} ({} words; {} words equal, {} as before, {} rewritten; {} checks ended by later writes); helper checks {} ({} equal, {} as before, {} rewritten, {} ended); past parallel runs {} (published {}, dropped {}); destinations by engine allocator: {}\n",
         s[0], s[7], s[1], s[8], s[2], s[10], s[3], s[4], s[5], s[6],
         TOLERATED[0].load(Ordering::Relaxed),
         TOLERATED[1].load(Ordering::Relaxed),
         s[9], k[0], k[1], k[2], k[3], k[4], k[5],
+        hc[0], hc[1], hc[2], hc[3], hc[4],
         HELD_STATS[0].load(Ordering::Relaxed),
         HELD_STATS[1].load(Ordering::Relaxed),
         HELD_STATS[2].load(Ordering::Relaxed),

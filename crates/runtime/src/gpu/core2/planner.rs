@@ -1319,6 +1319,29 @@ impl Planner {
             LIVE_MIN_P0.store(u64::MAX, Ordering::Relaxed);
             return (Arc::from(Vec::new()), u64::MAX);
         }
+        let vage = super::super::tune::core2_vage();
+        if vage != 0 {
+            // (Y.3, an instrument: the live versions whose `p0` lags `next_seq` by more than `vage` go, as
+            // an eviction does, and are counted apart. Queued pieces keep their `min_p0`.)
+            let now = super::super::exec::next_seq();
+            let mut gone: Vec<(u64, u64)> = Vec::new();
+            self.live.retain(|l| match &l.ver {
+                Some(v) if v.p0 != 0 && now.saturating_sub(v.p0) > vage => {
+                    gone.push(l.dst);
+                    false
+                }
+                _ => true,
+            });
+            for &(a, n) in &gone {
+                copy::count(K_EVICTED);
+                copy::count(copy::K_AGED);
+                copy::note_evicted(a, n);
+                copy::note_aged(a, n);
+            }
+            if !gone.is_empty() {
+                self.snap_dirty = true;
+            }
+        }
         if self.snap_dirty {
             let mut v: Vec<Arc<Version>> = self.live.iter().filter_map(|l| l.ver.clone()).collect();
             v.sort_by_key(|x| x.dst.0);

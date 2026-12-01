@@ -59,7 +59,11 @@ pub(crate) const K_NONE_MADE: usize = 33;
 /// words served from one that still gave back.
 pub(crate) const K_SERVED_FOREIGN: usize = 34;
 pub(crate) const K_GAVE_BACK_FOREIGN: usize = 35;
-const N: usize = 36;
+/// Live versions the planner aged out (`tune core2_vage`), and stage syncs that wanted a destination
+/// aged out, whenever it left (Y.3).
+pub(crate) const K_AGED: usize = 36;
+pub(crate) const K_WANT_AGED: usize = 37;
+const N: usize = 38;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -115,15 +119,45 @@ pub(super) fn note_evicted(a: u64, n: u64) {
 /// A newer copy (a version or a refusal) now covers [a, a + n): what left the live list over it is
 /// not wanted any more.
 pub(super) fn forget_evicted(a: u64, n: u64) {
-    if GRAVE_N.load(Ordering::Relaxed) == 0 {
-        return;
+    if GRAVE_N.load(Ordering::Relaxed) != 0 {
+        let mut g = GRAVE.write();
+        let gone: Vec<u64> = g.0.range(..a + n).rev().take(8).filter(|&(&b, &(e, _))| b < a + n && a < e).map(|(&b, _)| b).collect();
+        for b in gone {
+            g.0.remove(&b);
+        }
+        GRAVE_N.store(g.0.len() as u64, Ordering::Relaxed);
     }
-    let mut g = GRAVE.write();
-    let gone: Vec<u64> = g.0.range(..a + n).rev().take(8).filter(|&(&b, &(e, _))| b < a + n && a < e).map(|(&b, _)| b).collect();
-    for b in gone {
-        g.0.remove(&b);
+    if AGED_N.load(Ordering::Relaxed) != 0 {
+        let mut g = AGED.write();
+        let gone: Vec<u64> = g.0.range(..a + n).rev().take(8).filter(|&(&b, &e)| b < a + n && a < e).map(|(&b, _)| b).collect();
+        for b in gone {
+            g.0.remove(&b);
+        }
+        AGED_N.store(g.0.len() as u64, Ordering::Relaxed);
     }
-    GRAVE_N.store(g.0.len() as u64, Ordering::Relaxed);
+}
+
+/// Versions the planner aged out (`tune core2_vage`), by destination: base -> end. Bounded; no time
+/// limit (Y.3). A newer copy over a range takes what lay over it out (`forget_evicted`).
+static AGED: parking_lot::RwLock<(std::collections::BTreeMap<u64, u64>, std::collections::VecDeque<u64>)> = parking_lot::RwLock::new((std::collections::BTreeMap::new(), std::collections::VecDeque::new()));
+static AGED_N: AtomicU64 = AtomicU64::new(0);
+
+/// A version over [a, a + n) was aged out of the live list.
+pub(super) fn note_aged(a: u64, n: u64) {
+    let mut g = AGED.write();
+    g.0.insert(a, a + n);
+    g.1.push_back(a);
+    if g.1.len() > 4096 {
+        if let Some(k) = g.1.pop_front() {
+            g.0.remove(&k);
+        }
+    }
+    AGED_N.store(g.0.len() as u64, Ordering::Relaxed);
+}
+
+/// "live versions aged out a flip X; reads that wanted an aged-out version a flip X" (the `core2` line).
+pub fn aged_report(flips: f64) -> String {
+    format!("live versions aged out a flip {:.2} (tune core2_vage {}); reads that wanted an aged-out version a flip {:.2}", c(K_AGED) as f64 / flips, super::super::tune::core2_vage(), c(K_WANT_AGED) as f64 / flips)
 }
 
 /// A stage sync in a recorder (`reads`: what is left after the served words) wants a version that
@@ -140,6 +174,13 @@ pub(crate) fn note_wanted(reads: &[(u64, u64)]) {
     // (A read left after the served words: a version that left the live list over it, else none was
     // made for it.)
     count(if hit { K_WANT_LEFT } else { K_NONE_MADE });
+    // (Y.3, counting: a destination the planner aged out, whenever it left and while no newer copy covers it.)
+    if AGED_N.load(Ordering::Relaxed) != 0 {
+        let g = AGED.read();
+        if reads.iter().any(|&(a, n)| g.0.range(..a + n).rev().take(4).any(|(&b, &e)| b < a + n && a < e)) {
+            count(K_WANT_AGED);
+        }
+    }
 }
 
 /// The destinations of every version the planner made (merged): a CardData hit over one of them

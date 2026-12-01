@@ -50,7 +50,17 @@ pub(super) const C_REC_PART: usize = 29;
 pub(super) const C_REC_NONE: usize = 30;
 pub(super) const C_REC_CMDS: usize = 31;
 pub(super) const C_REC_NS: usize = 32;
-const N_COUNTERS: usize = 33;
+/// X4H: the committer's commands (`C_CM_CMDS`) by where the piece came from: a recorder's give-back (the
+/// whole piece or the rest after a part), a re-record, a piece no recorder reached (a recorder could have
+/// recorded it), and any other piece (no recorder could: unknown registers). Then the unclaimed command
+/// pieces taken after a hard block with no recorded piece between, and their commands.
+pub(super) const C_SRC_GIVEBACK: usize = 33;
+pub(super) const C_SRC_RERECORD: usize = 34;
+pub(super) const C_SRC_UNREACHED: usize = 35;
+pub(super) const C_SRC_OTHER: usize = 36;
+pub(super) const C_BEHIND_HARD: usize = 37;
+pub(super) const C_BEHIND_HARD_CMDS: usize = 38;
+const N_COUNTERS: usize = 39;
 
 /// The committer's cycles by phase (`tsc`, TSC ticks; `PH_*`): taking pieces (with the wait for the
 /// planner and recorders), the state check, the result checks, pushing a result's batches,
@@ -238,6 +248,23 @@ pub(super) fn giveback(why: &'static str) {
     *GIVEBACKS.lock().entry(why).or_default() += 1;
 }
 
+/// The committer's commands after a give-back, by the reason (`giveback`'s keys): the whole piece when
+/// nothing was recorded, the rest after a part.
+static GIVEBACK_CMDS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn giveback_cmds(why: &'static str, cmds: u64) {
+    add(C_SRC_GIVEBACK, cmds);
+    *GIVEBACK_CMDS.lock().entry(why).or_default() += cmds;
+}
+
+/// The committer's commands after a re-record, by reason.
+static RERECORD_CMDS: [AtomicU64; sets::RERECORDS] = [const { AtomicU64::new(0) }; sets::RERECORDS];
+
+pub(super) fn rerecord_cmds(r: sets::Rerecord, cmds: u64) {
+    add(C_SRC_RERECORD, cmds);
+    RERECORD_CMDS[r as usize].fetch_add(cmds, Ordering::Relaxed);
+}
+
 static CNT: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
 /// `FRAMES` when the counters started.
 static BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -261,6 +288,7 @@ pub fn reset() {
     }
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     GIVEBACKS.lock().clear();
+    GIVEBACK_CMDS.lock().clear();
     super::cp::WALK_UNMAPPED.store(0, Ordering::Relaxed);
     super::cp::WALK_PASSES[0].store(0, Ordering::Relaxed);
     super::cp::WALK_PASSES[1].store(0, Ordering::Relaxed);
@@ -273,7 +301,7 @@ pub fn reset() {
     for x in UP.iter().chain(EFX.iter()) {
         x.store(0, Ordering::Relaxed);
     }
-    for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
+    for x in RERECORDS.iter().chain(RERECORD_CMDS.iter()).chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     planner::reset();
@@ -383,6 +411,29 @@ fn rerecord_report(flips: f64) -> String {
     )
 }
 
+/// The committer's commands by source (X4H), a flip, and the unclaimed command pieces behind a hard
+/// block. The sources are added where `C_CM_CMDS` is, so they sum to it.
+fn cmd_source_report(flips: f64) -> String {
+    let per = |n: u64| n as f64 / flips;
+    let mut gb: Vec<(&'static str, u64)> = GIVEBACK_CMDS.lock().iter().map(|(k, v)| (*k, *v)).collect();
+    gb.sort_by(|a, b| b.1.cmp(&a.1));
+    let gb: Vec<String> = gb.iter().take(14).map(|(k, v)| format!("{k} {:.1}", per(*v))).collect();
+    let mut rr: Vec<(&'static str, u64)> = sets::Rerecord::ALL.iter().map(|r| (r.name(), RERECORD_CMDS[*r as usize].load(Ordering::Relaxed))).filter(|x| x.1 != 0).collect();
+    rr.sort_by(|a, b| b.1.cmp(&a.1));
+    let rr: Vec<String> = rr.iter().map(|(k, v)| format!("{k} {:.1}", per(*v))).collect();
+    format!(
+        "committer commands a flip by source: give-back rests {:.0} (by reason: {}), re-records {:.0} (by reason: {}), pieces no recorder reached {:.0}, other {:.0}; unclaimed command pieces behind a hard block a flip {:.1} (commands {:.1})",
+        per(c(C_SRC_GIVEBACK)),
+        if gb.is_empty() { "none".to_string() } else { gb.join(", ") },
+        per(c(C_SRC_RERECORD)),
+        if rr.is_empty() { "none".to_string() } else { rr.join(", ") },
+        per(c(C_SRC_UNREACHED)),
+        per(c(C_SRC_OTHER)),
+        per(c(C_BEHIND_HARD)),
+        per(c(C_BEHIND_HARD_CMDS))
+    )
+}
+
 /// The `core2` line of `profile report` (empty while it never ran).
 pub fn report() -> String {
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(BASE_FRAMES.load(Ordering::Relaxed)).max(1) as f64;
@@ -407,7 +458,7 @@ pub fn report() -> String {
     let claims = if claims.is_empty() { claims } else { format!("; {claims}") };
     let lift = planner::lift_report(flips);
     let claims = if lift.is_empty() { claims } else { format!("{claims}; {lift}") };
-    let claims = format!("{claims}; {}; {}", up_report(flips), efx_report(flips));
+    let claims = format!("{claims}; {}; {}; {}", up_report(flips), efx_report(flips), cmd_source_report(flips));
     let rec = format!(
         "{idle}recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}; {}{}",
         super::tune::core2_rec(),

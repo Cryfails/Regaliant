@@ -40,6 +40,9 @@ pub struct Committer {
     restart: bool,
     /// The planner's versions confirmed at their pieces' commits (S3b-2).
     vt: VersionTable,
+    /// X4H: a hard-block piece was passed and no recorded piece since (counts the unclaimed command pieces
+    /// behind a hard block).
+    after_hard: bool,
 }
 
 /// What the committer made of a piece it ran from some packet on: its position write log and what
@@ -51,7 +54,7 @@ struct Ran {
 
 impl Committer {
     pub fn new() -> Committer {
-        Committer { gn: 0, restart: true, vt: VersionTable::default() }
+        Committer { gn: 0, restart: true, vt: VersionTable::default(), after_hard: false }
     }
 
     /// The command processor's state was set from a saved one: the planner's chain is wrong.
@@ -97,6 +100,7 @@ impl Committer {
         }
         let nbufs = bufs.len();
         let mut pos = Pos::Start;
+        self.after_hard = false;
         loop {
             if super::recording_ahead() {
                 // (Entries before the oldest claim a recorder still holds are no longer needed.)
@@ -151,6 +155,15 @@ impl Committer {
                             self.horizon(cp, bufs, &p.rest, p.top_buf);
                             stop = true;
                         } else {
+                            // (X4H: the unclaimed command pieces taken after a hard block, none recorded since.)
+                            if out.is_some() {
+                                self.after_hard = false;
+                            } else if p.block && p.hard_block {
+                                self.after_hard = true;
+                            } else if self.after_hard && planner::claimable_shape(&p) {
+                                count(C_BEHIND_HARD);
+                                add(C_BEHIND_HARD_CMDS, p.cost as u64);
+                            }
                             self.commit_piece(cp, &p, out, s0, nbufs);
                             pos = Pos::Mid(p.clone());
                             if p.barrier && p.cost == 0 && !p.waits.is_empty() {
@@ -245,6 +258,8 @@ impl Committer {
             }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
+            // (X4H: no recorder had it; a recorder could have recorded it, or none could.)
+            add(if planner::claimable_shape(p) { C_SRC_UNREACHED } else { C_SRC_OTHER }, p.cost as u64);
             return;
         };
         let mut out = *out;
@@ -270,6 +285,7 @@ impl Committer {
             }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
+            super::giveback_cmds(out.why, p.cost as u64);
             return;
         };
         // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
@@ -290,6 +306,7 @@ impl Committer {
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
             super::rerecord(why);
+            super::rerecord_cmds(why, p.cost as u64);
             let tg = tsc();
             super::super::exec::drop_packed(packed);
             po_add(PO_GIVEBACK, tg);
@@ -388,6 +405,7 @@ impl Committer {
                 }
                 count(C_CM_PIECES);
                 add(C_CM_CMDS, (p.cost as u64).saturating_sub(out.cmds));
+                super::giveback_cmds(out.why, (p.cost as u64).saturating_sub(out.cmds));
             }
         }
     }

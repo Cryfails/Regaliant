@@ -320,8 +320,13 @@ pub fn finish(gn: u64) {
 
 /// Whether a recorder may take the entry now (the scan has already passed what is ahead of it).
 fn claimable_ok(e: &Entry) -> bool {
-    let p = &e.piece;
-    matches!(e.st, St::Planned) && !p.barrier && p.kind == PieceKind::Record && p.end == PieceEnd::None && p.cost > 0 && p.start.walk.unknown.is_empty()
+    matches!(e.st, St::Planned) && claimable_shape(&e.piece)
+}
+
+/// The part of `claimable_ok` that is the piece's own: a recorder could record it (a command piece with
+/// no unknown registers), whatever its state or what is ahead of it.
+pub fn claimable_shape(p: &Piece) -> bool {
+    !p.barrier && p.kind == PieceKind::Record && p.end == PieceEnd::None && p.cost > 0 && p.start.walk.unknown.is_empty()
 }
 
 /// Terms that stop a scan that found nothing, for the claim counter: the blocking piece that

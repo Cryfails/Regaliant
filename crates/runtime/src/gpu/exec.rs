@@ -9596,6 +9596,16 @@ pub(super) fn upload_other_queue(on_c: bool, a: u64, b: u64) -> Option<u64> {
     (w_c != on_c).then_some(s)
 }
 
+/// Core2 S5, `tune core2_up` 2: the ordering that puts a recorded batch's uploads after batch `seq`, the
+/// compute family's unfinished writer found by `upload_other_queue` (`Packed::add_deps`). None when the
+/// push would not apply it: no compute queue is tracked, or `seq` is not a compute batch to the tracker.
+pub(super) fn upload_deps(seq: u64) -> Option<Deps> {
+    if !xq_tracking() || !xq_compute_batch(seq) {
+        return None;
+    }
+    Some(Deps { xq: (seq, 1 << XR_UPLOAD, false), cpu_wait: 0 })
+}
+
 /// Core2 S5, counting: a write through a write log (a batch pushed) from sequence `s0` on over `reads`.
 pub(super) fn hist_gpu_hit(reads: &super::ranges::Ranges, s0: u64) -> bool {
     hist_find(reads, s0, |_, gpu| gpu).is_some()

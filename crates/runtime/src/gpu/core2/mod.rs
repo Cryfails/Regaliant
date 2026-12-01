@@ -80,9 +80,9 @@ pub fn refusal() -> Option<&'static str> {
     if super::tune::xwait_skip() {
         return Some("xwait_skip is on");
     }
-    if super::tune::core2_ind() != 0 {
-        // (The packet arms and the executor path come with slices I2 and I3.)
-        return Some("core2_ind 1 and 2 are not supported yet (the card path is not in)");
+    if super::tune::core2_ind() >= 2 {
+        // (Mode 2's checked records come with slice I4.)
+        return Some("core2_ind 2 is not supported yet");
     }
     if super::tune::ingest_scout() != 0 {
         return Some("ingest_scout is not 0 (the planner uses the scout's thread)");

@@ -9601,8 +9601,13 @@ impl Cp {
                 let mut multi: Option<std::borrow::Cow<'static, str>> = None;
                 let mut indirect: Option<String> = None;
                 // (Core2, `tune core2_ind`: the card reads the record; nothing is read here.)
-                let card_single = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { self.ind_card_single(opcode, p) } else { None };
+                let (card_single, card_drawn) = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { self.ind_card_single(opcode, p) } else { (None, None) };
+                let was_card = card_single.is_some();
+                if card_drawn.is_some() {
+                    multi = card_drawn;
+                }
                 let args = match opcode {
+                    op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if multi.is_some() => None,
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
                     op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
@@ -9720,6 +9725,9 @@ impl Cp {
                 match args {
                     Some(a) => {
                         self.draw(a);
+                        if was_card {
+                            self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
+                        }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.
                             if let Some(e) = self.exec.as_mut() {
@@ -11874,7 +11882,7 @@ impl Cp {
         if !(vtx_loc == 0 && (inst_loc == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc))) {
             return Err(S_SGPR);
         }
-        if self.exec_failed || !super::exec::enabled() || !super::vk::try_ctx().is_some_and(|c| c.draw_parameters) || super::shaders::cpu_args_program(super::shaders::ngg_addr(self)) {
+        if self.exec_failed || !super::fe2::on() || !super::exec::enabled() || !super::vk::try_ctx().is_some_and(|c| c.draw_parameters) || super::shaders::cpu_args_program(super::shaders::ngg_addr(self)) {
             return Err(S_UNSUPPORTED);
         }
         Ok(sz)
@@ -11890,7 +11898,7 @@ impl Cp {
 
     /// A single indirect draw (0x24, 0x25) the card reads: its arguments, with no record read.
     /// The count and instances are placeholders (1); the card takes them from the record.
-    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32) -> Option<super::exec::DrawArgs> {
+    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
         let indexed = opcode == op::DRAW_INDEX_INDIRECT;
         let rec = if indexed { 20 } else { 16 };
         let a = self.draw_indirect_base + p(0) as u64;
@@ -11901,19 +11909,32 @@ impl Cp {
         match self.ind_card_check(indexed, vtx_loc, inst_loc, a, rec) {
             Ok(sz) => {
                 super::core2::ind::count(super::core2::ind::I_CARD);
-                Some(super::exec::DrawArgs {
+                let args = super::exec::DrawArgs {
                     count: 1,
                     instances: 1,
                     index: indexed.then_some((self.index_base, sz)),
                     base_vertex: None,
                     first_instance: 0,
                     base_inst: (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16),
-                    card: Some(super::exec::CardArgs { record: a, indexed, count: 1, stride: rec as u32, count_addr: 0 }),
-                })
+                    card: Some(super::exec::CardArgs { record: a, indexed, count: 1, stride: rec as u32, count_addr: 0, index_count: self.index_count }),
+                };
+                // A repeat of the draw before: the same index binding, a new record offset.
+                if std::mem::take(&mut self.repeat_ok) && super::tune::draw_repeat() {
+                    let (card, index) = (args.card, args.index);
+                    if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
+                        if e.draw_repeat_card(&c, index) {
+                            let _ = self.take_ahead();
+                            self.repeat_ok = true;
+                            self.split_if_due();
+                            return (None, Some(std::borrow::Cow::Borrowed("drawn (repeating the draw before)")));
+                        }
+                    }
+                }
+                (Some(args), None)
             }
             Err(r) => {
                 Self::ind_cpu(r);
-                None
+                (None, None)
             }
         }
     }
@@ -11948,7 +11969,7 @@ impl Cp {
                 return None;
             }
         };
-        let (index_base, base_inst) = (self.index_base, (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16));
+        let (index_base, index_count, base_inst) = (self.index_base, self.index_count, (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16));
         let mk = |record: u64, n: u32, count_addr: u64| super::exec::DrawArgs {
             count: 1,
             instances: 1,
@@ -11956,7 +11977,7 @@ impl Cp {
             base_vertex: None,
             first_instance: 0,
             base_inst,
-            card: Some(super::exec::CardArgs { record, indexed, count: n, stride: stride as u32, count_addr }),
+            card: Some(super::exec::CardArgs { record, indexed, count: n, stride: stride as u32, count_addr, index_count }),
         };
         let n = count.min(1 << 16);
         if n == 0 {

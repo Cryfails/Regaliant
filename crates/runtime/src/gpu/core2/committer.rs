@@ -410,6 +410,19 @@ impl Committer {
         }
         if let Some(h) = exec::hist_hit(&reads.cpu, s0) {
             super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len));
+            // (Counting only: a hit that is gone once every range served from a version is taken out
+            // of the CPU reads was a served word still in the read set.)
+            if !reads.versions.is_empty() {
+                let mut left = reads.cpu.clone();
+                for v in &reads.versions {
+                    for (a, n) in v.ranges.iter() {
+                        left.remove(a, n);
+                    }
+                }
+                if exec::hist_hit(&left, s0).is_none() {
+                    super::count_cd_served();
+                }
+            }
             return Some(Rerecord::CardData);
         }
         if exec::hist_effect_hit(&reads.placed, s0) {

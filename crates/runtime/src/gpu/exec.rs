@@ -20804,9 +20804,15 @@ impl Exec {
         let t2 = tsc();
         // (Read on the CPU now: checked when held work settles, as a
         // preparation's reads are; a core2 recorder's: at its commit.)
-        if self.held || self.rec2 {
+        if self.held {
             self.held_reads.extend_from_slice(reads);
             self.note_kinds(2, reads.len());
+        } else if self.rec2 {
+            // (As at `bind_stage`: the words a planner version served are not CPU reads.)
+            match super::forward::uncovered_served(reads) {
+                Some(left) => self.held_reads.extend_from_slice(&left),
+                None => self.held_reads.extend_from_slice(reads),
+            }
         }
         // Within their mappings (unbounded descriptors reach far past them),
         // runs on the same or adjacent pages placed as one.
@@ -26878,9 +26884,16 @@ impl Exec {
                 super::drawtrace::note_stage(d, p.code_hash, &found.reads, &found.words, &p.sgpr_data, kind);
             }
         }
-        if self.held || self.rec2 {
+        if self.held {
             self.held_reads.extend_from_slice(&found.reads);
             self.note_kinds(2, found.reads.len());
+        } else if self.rec2 {
+            // (A core2 recorder keeps what the stage read from memory except the words a planner
+            // version served: those are checked as versions at the commit, 4f, not as CPU reads, 4g.)
+            match super::forward::uncovered_served(&found.reads) {
+                Some(left) => self.held_reads.extend_from_slice(&left),
+                None => self.held_reads.extend_from_slice(&found.reads),
+            }
         }
         super::images::BINDING_SHADER.with(|s| s.set(p.addr));
         super::images::BINDING_C.with(|c| c.set(self.batch_c));

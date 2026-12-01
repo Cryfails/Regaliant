@@ -2171,12 +2171,13 @@ const LANDED_SHIFT: u64 = 4;
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
-/// A T# whose pages no take copied after its submission's hand-over is not read again at its
-/// command (`Run::redo_tsharps`; 81% of them in a short test, run -082130, the shots right).
-/// `DS_NATIVE_TSHARP_SKIP=0`: every one read again, as before 2026-12-01.
+/// `DS_NATIVE_TSHARP_SKIP=1`: a T# whose pages no take copied after its submission's hand-over is
+/// not read again at its command (`Run::redo_tsharps`; 81% of them in a short test, run -082130,
+/// the shots right). Off by default: run -082950, with it and the GPU loads on, drew the whole
+/// scene nearly black from the level load on, its twin -082628 right (NATIVE-FINDINGS.md).
 fn tsharp_skip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_SKIP").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_SKIP").ok().as_deref() == Some("1"))
 }
 
 fn load_filter() -> bool {
@@ -10301,6 +10302,8 @@ impl Run {
                         crate::info!("native prep: of {} kept variants started, {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first", self.stats.prep_started, pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready));
                     }
                     crate::info!("native exec: T#s at their commands so far: {} read again, {} passed over (no take copied their pages after their submission's hand-over, `DS_NATIVE_TSHARP_SKIP`)", self.stats.tsharp_checked, self.stats.tsharp_skipped);
+                    let is = &self.img.stats;
+                    crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
                     let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
                     crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {

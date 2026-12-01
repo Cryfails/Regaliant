@@ -106,6 +106,11 @@ pub struct IStats {
     pub unfilled_zeroed: u64,
     /// Sampled views of T#s with a MIN_LOD clamp (diagnosis, `make_view`).
     pub min_lod_views: u64,
+    /// Alone mode: streamed chunks' texture bases noted (`note_streamed`), the asks they added
+    /// beyond the flip's own and the textures of the executor's at those bases.
+    pub streamed_notes: u64,
+    pub streamed_asks: u64,
+    pub streamed_known: u64,
     /// Every frame drawn, `exec::shares_textures`: images made over main's memory of a texture,
     /// those that could not be, those given up for a write of the executor's (`writable`) and
     /// for main's image of them gone or moved, and imports given back.
@@ -297,6 +302,25 @@ fn retex_ask(list: &[[u32; 8]], frame: u64) {
 fn alias_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_ALIAS_LOG").ok().as_deref() == Some("1"))
+}
+
+/// Alone mode: the bases of textures the title's streaming completed a chunk of since the last flip
+/// (`engine::tex_chunk_hook`, right after its memcpy into the texture's memory): asked of main's
+/// cache at the next flip whatever their turn (`Reg::refresh_inner`; NATIVE-DESIGN.md 8.4, the
+/// textures streamed where the engine streams them). Bounded: past it the oldest are dropped.
+static STREAMED_BASES: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+
+/// A streamed texture chunk of the texture at guest address `base` is complete (the title's thread,
+/// inside its streaming: cheap).
+pub fn note_streamed(base: u64) {
+    if !super::exec::alone() {
+        return;
+    }
+    let mut g = STREAMED_BASES.lock();
+    if g.len() >= 1 << 16 {
+        g.remove(0);
+    }
+    g.push(base);
 }
 
 /// Alone mode: textures asked of main's cache at every flip for this many flips after they were
@@ -2170,7 +2194,21 @@ impl Reg {
             // draw, showed it as the texels came: the near pillars at Doran's arrival, run -080507
             // against -081026.)
             let fresh = retex_fresh();
-            let list: Vec<[u32; 8]> = self.alone_ts.iter().filter(|(k, _)| images.get(k).is_some_and(|i| tf.saturating_sub(i.last) <= RETEX_RECENT)).enumerate().filter(|(i, (k, _))| i % every == phase || images.get(k).is_some_and(|img| tf.saturating_sub(img.first) <= fresh)).map(|(_, (_, r))| *r).collect();
+            // (And the textures the title's streaming completed a chunk of since the last flip, at
+            // once: `note_streamed`.)
+            let streamed: HashSet<u64> = std::mem::take(&mut *STREAMED_BASES.lock()).into_iter().collect();
+            let mut list: Vec<[u32; 8]> = self.alone_ts.iter().filter(|(k, _)| images.get(k).is_some_and(|i| tf.saturating_sub(i.last) <= RETEX_RECENT)).enumerate().filter(|(i, (k, _))| i % every == phase || images.get(k).is_some_and(|img| tf.saturating_sub(img.first) <= fresh)).map(|(_, (_, r))| *r).collect();
+            if !streamed.is_empty() {
+                self.stats.streamed_notes += streamed.len() as u64;
+                let before = list.len();
+                for (k, r) in self.alone_ts.iter() {
+                    if streamed.contains(&k.base) && !list.contains(r) {
+                        list.push(*r);
+                    }
+                }
+                self.stats.streamed_asks += (list.len() - before) as u64;
+                self.stats.streamed_known += self.alone_ts.keys().filter(|k| streamed.contains(&k.base)).count() as u64;
+            }
             if retex_thread() {
                 let tx = RETEX_TX.get_or_init(|| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<[u32; 8]>, u64)>(1);

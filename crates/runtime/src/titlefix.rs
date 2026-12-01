@@ -567,8 +567,8 @@ const FIXES: &[Fix] = &[
         from: (7, 0xe317909174e15e3b),
         change: Change::Hook { at: 0, handler: crate::engine::tex_chunk_hook },
         kind: "engine map (read only)",
-        why: "the port learns when a streamed texture chunk's data is complete (census)",
-        only_with: Some("DS_TEX_STREAM"),
+        why: "the port learns when a streamed texture chunk's data is complete (census; the native renderer's textures asked again at once)",
+        only_with: Some("DS_TEX_STREAM|DS_NATIVE_ALONE"),
     },
     // RAD's sound system: a voice's speaker-gain setter (eboot+0x1e4b340, `cmp edx,8; mov
     // ecx,8`: rdi the voice, rsi a speaker-by-channel gain matrix, edx the speaker count).

@@ -2373,17 +2373,6 @@ static LAST_WRITE: parking_lot::Mutex<Option<std::collections::HashMap<u64, (Str
 /// its command buffer was submitted (`missed_write`).
 static LABEL_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
 const LABEL_WRITES_KEEP: usize = 64;
-/// `DS_LABEL_HIST_ALL=1`: most labels `LABEL_WRITES` holds before the ones no queue waited on go.
-const LABEL_WRITES_LABELS_ALL: usize = 1 << 14;
-
-/// `DS_LABEL_HIST_ALL=1`: the labels nobody waited on are dropped (`try_lock` on `WAITED`: when it
-/// is busy the next write tries again).
-fn label_writes_prune(g: &mut Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>) {
-    let Some(w) = WAITED.try_lock() else { return };
-    if let Some(m) = g.as_mut() {
-        m.retain(|k, _| w.as_ref().is_some_and(|w| w.contains(&(k & !7))));
-    }
-}
 /// Values added to `LABEL_WRITES`, over all labels: a waiting queue checks `counter_passed` again
 /// when it moves. (The history can lag the label's memory: a GPU-performed write reaches it when
 /// its batch completes, a CP write just after memory; a check made between them, keyed by the
@@ -2552,7 +2541,7 @@ fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     if crate::jobidle::classify() {
         crate::jobidle::lbl_cpu(addr, value);
     }
-    if label_hist_all() || WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
+    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
         let mut g = LABEL_WRITES.lock();
         let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
         // A repeated value refreshes its time: counters several queues
@@ -2566,9 +2555,6 @@ fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
                 h.push_back((Instant::now(), value));
                 LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
             }
-        }
-        if label_hist_all() && g.as_ref().is_some_and(|m| m.len() > LABEL_WRITES_LABELS_ALL) {
-            label_writes_prune(&mut g);
         }
     }
     {
@@ -2745,7 +2731,7 @@ fn latch_waits(addr: u64, bytes: u64) {
 /// for 1 at 0x11d37ff7e0, which acb0x20's GPU-side write had set ("recorded
 /// writes none").
 pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
-    if label_hist_all() || WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
+    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
         let mut g = LABEL_WRITES.lock();
         let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
         match h.back_mut() {
@@ -2757,9 +2743,6 @@ pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
                 h.push_back((Instant::now(), value));
                 LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
             }
-        }
-        if label_hist_all() && g.as_ref().is_some_and(|m| m.len() > LABEL_WRITES_LABELS_ALL) {
-            label_writes_prune(&mut g);
         }
     }
     let mut woke: Vec<u64> = Vec::new();

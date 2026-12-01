@@ -97,9 +97,6 @@ struct SubInfo {
     bufs: Vec<(u64, u32)>,
     chk: Vec<(u64, u32, u64)>,
     versions: Vec<Arc<CVersion>>,
-    /// When it was published, and the oldest `p0` of its versions (`u64::MAX`: none).
-    at: Instant,
-    min_p0: u64,
 }
 
 // Per queue counters (`Q_*`).
@@ -201,32 +198,6 @@ static DSTS: Mutex<Ranges> = Mutex::new(Ranges::new());
 /// Whether [a, a + n) lies in the destination of a copy a compute plan made a version of.
 pub(super) fn is_dst(a: u64, n: u64) -> bool {
     super::super::flightrec::lock_c2(&DSTS).overlaps(a, n)
-}
-
-/// How long a version a plan made keeps the write history back to its `p0` without a reader having
-/// taken it: a graphics plan that waits on its label may still pick it up (`versions_before_label`).
-/// Later only the readers' sets hold it (`planner::history_floor`).
-const FRESH: Duration = Duration::from_secs(1);
-
-/// The oldest `p0` among the versions the plans made within `FRESH` (`u64::MAX`: none, and always
-/// when compute queues are not planned now): the write history is kept back to it
-/// (`planner::history_floor`). An idle queue or `tune core2_cplan` 0 holds nothing.
-pub fn min_p0() -> u64 {
-    if !wanted() {
-        return u64::MAX;
-    }
-    let g = SH.lock();
-    let mut m = u64::MAX;
-    for q in g.queues.iter() {
-        // (Newest first: the first one that is not fresh ends the queue's scan.)
-        for s in q.subs.iter().rev() {
-            if s.at.elapsed() >= FRESH {
-                break;
-            }
-            m = m.min(s.min_p0);
-        }
-    }
-    m
 }
 
 /// Check 4f for the words a piece was served from compute queues' versions (draft 1g (i), "Check at
@@ -738,8 +709,7 @@ fn plan_queue(privs: &mut HashMap<u32, Priv>, id: u32) -> bool {
             q.labels.push_back(LabelRec { n, addr, value, bytes, sub: index, vers });
             q.by_addr.entry(addr).or_default().push_back(n);
         }
-        let min_p0 = versions.iter().map(|v| v.p0).min().unwrap_or(u64::MAX);
-        q.subs.push_back(SubInfo { index, start, bufs, chk, versions, at: Instant::now(), min_p0 });
+        q.subs.push_back(SubInfo { index, start, bufs, chk, versions });
         while q.subs.len() > SUBS_MAX {
             let s = q.subs.pop_front().unwrap();
             idx_remove(id, &s.versions);

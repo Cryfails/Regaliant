@@ -753,11 +753,10 @@ pub fn history_floor(now: u64) -> u64 {
     // against the writes since it was planned, and a served read against those since its batch.)
     let versions = g.pieces.iter().map(|e| e.piece.min_p0).min().unwrap_or(u64::MAX);
     // (S3b-4: the versions of compute queues the queued pieces may be served, and those the planner
-    // carries to the pieces it cuts next; the plans' own recent ones, until a reader had its turn.
-    // Not the idle queues' old versions: a read of one is refused for the history, `check_foreign`.)
+    // carries to the pieces it cuts next. Not the plans' other versions: a read of one is refused for the history, `check_foreign`.)
     let foreign = g.pieces.iter().map(|e| e.fmin).min().unwrap_or(u64::MAX);
     let planner_foreign = if super::cplan::wanted() { FOREIGN_MIN_P0.load(Ordering::Relaxed) } else { u64::MAX };
-    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed)).min(foreign).min(planner_foreign).min(super::cplan::min_p0())
+    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed)).min(foreign).min(planner_foreign)
 }
 
 /// A recorder is done with piece `id` of generation `gn`.

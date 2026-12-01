@@ -9576,11 +9576,11 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
-        // (Core2: a recorder gives a draw or dispatch back before it reads or places anything,
-        // until copy versions and uploads in recorders are in.)
+        // (Core2: `tune core2_rec_cmds` 0 is a kill switch: a recorder then gives a draw or
+        // dispatch back before it reads or places anything.)
         if self.core2_rec && super::tune::core2_rec_cmds() == 0 && (is_command(opcode) || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) {
             if let Some(e) = self.exec.as_mut() {
-                e.stop_held("command needs front end 2 or copy versions (S4, S5)");
+                e.stop_held("commands in recorders are off (tune core2_rec_cmds 0)");
             }
             return Flow::Next;
         }

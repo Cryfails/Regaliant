@@ -315,7 +315,7 @@ pub mod tune {
     Tunable { name: "core2_cap", env: "DS_CORE2_CAP", default: 48, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_ind", env: "DS_CORE2_IND", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rec", env: "DS_CORE2_REC", default: 8, value: AtomicU64::new(UNSET) },
-    Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -382,9 +382,8 @@ pub mod tune {
         get(275)
     }
 
-    /// Core2 recorders and commands: 0 (default) a recorder gives back at its first draw or
-    /// dispatch (until copy versions and uploads in recorders, S4 and S5, are in); 1 lets it
-    /// record them (test only: the picture may be wrong).
+    /// Core2 recorders and commands: 1 (default) a recorder records draws and dispatches (S3b-1);
+    /// 0 is a kill switch: a recorder gives back at its first draw or dispatch.
     #[inline]
     pub fn core2_rec_cmds() -> u64 {
         get(276)

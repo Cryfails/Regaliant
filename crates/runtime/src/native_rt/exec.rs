@@ -2081,6 +2081,15 @@ fn take_check() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// `DS_NATIVE_LABEL_OVERLAY=0`: a take's copy of a page from guest memory leaves the CP's labels in
+/// it as guest memory holds them, also those whose GPU write has not reached guest memory yet (as
+/// before 2026-12-01: the copy put a label's old value back over the mirror's, see `Run::
+/// pending_labels`).
+fn label_overlay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LABEL_OVERLAY").ok().as_deref() != Some("0"))
+}
+
 fn take_cpu_drain() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_CPU_DRAIN").ok().as_deref() == Some("1"))
@@ -7141,6 +7150,8 @@ struct XStats {
     disarms: u64,
     arm_brakes: u64,
     arm_late_pages: u64,
+    /// Takes' copies that put pending labels back (`Run::pending_labels`).
+    label_overlays: u64,
     /// Records' loads read again from guest memory, and those passed over (`loads_changed`).
     loads_kept: u64,
     loads_skipped: u64,
@@ -7261,6 +7272,13 @@ struct Run {
     /// thread is past that value (`GUEST_V_DONE`), and from then guest memory decides a wait on it
     /// (`passes`).
     label_due: crate::gpu::fx::Map<u64, u64>,
+    /// Alone mode: the CP's label writes not yet in guest memory, by address: (the value of the
+    /// command buffer that wrote it, the dword). A take copying a page from guest memory (staging or
+    /// an import) puts these back over its copy: the copy put a label's old value back over the
+    /// mirror's GPU-written one until the guest thread wrote it, and work after it then read the old
+    /// label (the courtyard's floor tiles went missing once the takes ran sooner, NATIVE-FINDINGS.md
+    /// 2026-12-01). Delivered entries are dropped as it grows.
+    pending_labels: BTreeMap<u64, (u64, u32)>,
     /// The pages this flip's gathers wrote back (`gath_union`).
     gath_flip: Pages,
     /// Armed windows (`arm_on`): each take window's flip (+1) when a look last found it written or
@@ -8844,6 +8862,23 @@ impl Run {
             }
             self.stats.take_gpu_pages += gpu_pages;
             self.ex.copy_imports(&copies)?;
+            if label_overlay() && !self.pending_labels.is_empty() {
+                let done = GUEST_V_DONE.load(Ordering::Acquire);
+                let mut again: Vec<(u64, u32)> = Vec::new();
+                for &(_, _, a, n) in &copies {
+                    again.extend(self.pending_labels.range(a..a + n).filter(|(_, e)| e.0 > done).map(|(&x, e)| (x, e.1)));
+                }
+                if !again.is_empty() {
+                    // (After the copies, in the GPU's order.)
+                    self.ex.order_why(0);
+                    for (x, v) in again {
+                        if in_span(x, 4) {
+                            self.ex.write(x, &[v])?;
+                        }
+                    }
+                    self.stats.label_overlays += 1;
+                }
+            }
         }
         if !cpu.is_empty() {
             // (`DS_NATIVE_TAKE_CPU_DRAIN=1`, diagnosis: every copy from here after a drain while any
@@ -8861,6 +8896,18 @@ impl Run {
                 }
             }
             self.stats.take_cpu_pages += items.len() as u64;
+            if label_overlay() && !self.pending_labels.is_empty() {
+                let done = GUEST_V_DONE.load(Ordering::Acquire);
+                for (a, v) in items.iter_mut() {
+                    for (&x, e) in self.pending_labels.range(*a..*a + PAGE) {
+                        if e.0 > done {
+                            let o = (x - *a) as usize;
+                            v[o..o + 4].copy_from_slice(&e.1.to_le_bytes());
+                            self.stats.label_overlays += 1;
+                        }
+                    }
+                }
+            }
             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
             self.ex.upload_many(&refs)?;
         }
@@ -9499,6 +9546,17 @@ impl Run {
                 if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                 }
+                // (Its labels are the GPU's until they reach guest memory at a later guest point: a
+                // take's copy of their page puts them back, `pending_labels`.)
+                if label_overlay() && alone() && !data.is_empty() {
+                    if self.pending_labels.len() > 4096 {
+                        let done = GUEST_V_DONE.load(Ordering::Acquire);
+                        self.pending_labels.retain(|_, e| e.0 > done);
+                    }
+                    for (k, v) in data.iter().enumerate() {
+                        self.pending_labels.insert(addr + 4 * k as u64, (due, *v));
+                    }
+                }
                 if in_span(addr, 4 * data.len() as u64) {
                     self.ex.write(addr, &data)
                 } else {
@@ -9629,7 +9687,7 @@ impl Run {
                 self.arm_flip();
                 if self.flips % 600 == 0 && self.stats.arms > 0 {
                     let armed: u32 = self.win_armed.iter().map(|w| w.count_ones()).sum();
-                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages);
+                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
                 }
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();
@@ -11792,7 +11850,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

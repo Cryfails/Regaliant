@@ -11986,6 +11986,19 @@ pub struct HeldChunk {
     pub want_min: u32,
 }
 
+/// What a core2 recorder's piece kept (`Exec::rec2_take`): the guest ranges it read on the CPU, the
+/// ranges it placed, the images its commands used, its own image-cache notes (fast clears
+/// pending, images overwritten) and the metadata claims of its targets.
+#[derive(Default)]
+pub(super) struct Rec2Kept {
+    pub reads: Vec<(u64, u64)>,
+    pub placed: Vec<(u64, u64)>,
+    pub keys: HashSet<super::images::ImageKey>,
+    pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
+    pub over: HashSet<super::images::ImageKey>,
+    pub metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
+}
+
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
 /// and by an image the held work before them notes (`Exec::held_run_keys`): a fast clear of
 /// its own, an image it overwrote.
@@ -15440,6 +15453,9 @@ pub struct Exec {
     card_impure: bool,
     /// Core2: a recorder's executor (`gpu::core2::recorder`): it gives back instead of waiting.
     rec2: bool,
+    /// Core2: the targets it bound with metadata (image, metadata address, clear words), for the
+    /// committer's `Images::claim_meta` and its check for fast clears pending elsewhere.
+    rec2_metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
     /// Core2: the seamless part id of the piece being recorded (0: none).
     core2_part: u64,
     /// Core2 mode 2: the host readback ring of sampled records (buffer, mapped address) and the
@@ -17481,6 +17497,7 @@ impl Exec {
                 held_run_keys: None,
                 gated_chunk: false,
                 held_run_metas: None,
+                rec2_metas: Vec::new(),
                 held_claimed: HashMap::new(),
                 held_base: 0,
                 stopped: false,
@@ -17757,7 +17774,7 @@ impl Exec {
                 match next(&free) {
                     Some(k) => self.cur = k,
                     None => {
-                        let made = if n < if self.held { HELD_SLOTS } else { DEFERRED_SLOTS } { Slot::new(self.family, self.xfamily, self.cfamily).ok() } else { None };
+                        let made = if n < if self.held || self.rec2 { HELD_SLOTS } else { DEFERRED_SLOTS } { Slot::new(self.family, self.xfamily, self.cfamily).ok() } else { None };
                         match made {
                             Some(s) => {
                                 self.slots.push(s);
@@ -19260,8 +19277,9 @@ impl Exec {
     }
 
     fn fe2_place_body(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
-        // (Late placement, `tune late_place`: a read-only binding's placement left for the batch's close.)
-        let lp = super::tune::late_place();
+        // (Late placement, `tune late_place`: a read-only binding's placement left for the batch's close;
+        // off in a core2 recorder.)
+        let lp = if self.rec2 { 0 } else { super::tune::late_place() };
         if lp != 0 {
             if let Some(r) = self.late_hook(base, size, written, lp) {
                 return Some(r);
@@ -20523,7 +20541,10 @@ impl Exec {
         self.fe2_up = up;
         self.fe2_up_floor = 0;
         if let Err(e) = r {
-            self.report_error(&format!("front end 2: {e} (bound as the mirror holds it)"), || format!("{lo:#x}..{hi:#x}"));
+            // (A recorder's refused upload is a give-back, not an error.)
+            if !(self.rec2 && self.stopped) {
+                self.report_error(&format!("front end 2: {e} (bound as the mirror holds it)"), || format!("{lo:#x}..{hi:#x}"));
+            }
         }
         // Deferred CP writes into the range not performed yet: the batch is
         // queued after them (its prologue's copies read what they wrote).
@@ -20849,6 +20870,11 @@ impl Exec {
     /// for this batch only: CPU writes after it are not in it; nor shared with
     /// the run's later parts, `fe2_share`).
     fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
+        // (A core2 recorder uploads nothing: the pages it lacks are the committer's, until S5.)
+        if self.rec2 {
+            self.stop("upload (S5)");
+            return false;
+        }
         if place_census_mode() == 2 || super::runcensus::on() {
             C2_UP.with(|c| c.set(c.get() + (b - a) / PAGE));
         }
@@ -21868,7 +21894,7 @@ impl Exec {
     /// Runs before a draw or dispatch reserves its slot (it flushes).
     pub(crate) fn resolve_fast_clears(&mut self, keys: &[super::images::ImageKey]) {
         // (Diagnosis, `DS_TRACE_CLEARS`: which path resolves; the draw's and the dispatch's set it.)
-        if self.held && !keys.is_empty() {
+        if (self.held || self.rec2) && !keys.is_empty() {
             // Clears of the work before the stretch are not its to take; its
             // own are, once their values are known (else they wait for its
             // own unsubmitted work).
@@ -21944,7 +21970,11 @@ impl Exec {
         if meta == 0 {
             return;
         }
-        if self.held {
+        if self.held || self.rec2 {
+            if self.rec2 {
+                // (The committer's claim and its check for a clear pending elsewhere come with the commit.)
+                self.rec2_metas.push((key, meta, clear));
+            }
             if !self.held_clears.is_empty() {
                 let others: Vec<super::images::ImageKey> = self.held_clears.iter().filter(|(k, v)| **k != key && v.0 == meta && v.3 == 0).map(|(k, _)| *k).collect();
                 for o in others {
@@ -22170,7 +22200,7 @@ impl Exec {
     /// writers have completed. Runs before a draw or dispatch reserves its
     /// slot (it flushes).
     pub(crate) fn resolve_overwrites(&mut self, keys: &[super::images::ImageKey]) {
-        if self.held && keys.iter().any(|k| self.held_over.contains(k)) {
+        if (self.held || self.rec2) && keys.iter().any(|k| self.held_over.contains(k)) {
             self.stop("overwritten image (its own)");
             return;
         }
@@ -22727,6 +22757,12 @@ impl Exec {
     /// falls back to the CPU's where the value might never be signalled: a deferred executor, the
     /// batch not pushed yet, a lost device or shutdown (`R3_FALLBACK`).
     fn cpw_after(&mut self, r: &[(u64, u64)], s: u64, group: usize, gpu_ok: bool) {
+        if self.rec2 {
+            // (A core2 recorder never waits on the CPU: its batch waits on the GPU for the CPU action
+            // of batch `s`, carried to its push as `Closed::cpu_wait`; `submit_after` is never armed.)
+            self.cpu_wait = self.cpu_wait.max(s);
+            return;
+        }
         let lbl = LBL_WRITES.latest(r) == Some(s);
         if lbl {
             RC3_N[R3_HITS + group].fetch_add(1, Ordering::Relaxed);
@@ -24603,7 +24639,7 @@ impl Exec {
     /// other deferred executors submit it only after them, waiting on the
     /// CPU (`submit_after`).
     fn order_after_cpu(&mut self, cpu: u64) {
-        if self.held || !self.deferred {
+        if self.held || self.rec2 || !self.deferred {
             self.cpu_wait = self.cpu_wait.max(cpu);
         } else {
             self.submit_after = self.submit_after.max(cpu);
@@ -25724,27 +25760,26 @@ impl Exec {
         self.held_claimed.clear();
         self.held_extra = super::ranges::Ranges::new();
         self.held_run_metas = None;
+        self.rec2_metas.clear();
         self.past_ranges.clear();
         self.past_want_min = u32::MAX;
         self.past_up.clear();
     }
 
-    /// Core2: what the piece's recording kept (`rec2_begin`), taken. `batches` and `writes` are
-    /// left empty: the pack knows them (`Packed::writes`).
-    pub(super) fn rec2_take(&mut self) -> HeldChunk {
+    /// Core2: what the piece's recording kept (`rec2_begin`), taken.
+    pub(super) fn rec2_take(&mut self) -> Rec2Kept {
         self.held_kinds.clear();
         self.held_claimed.clear();
         self.held_run_metas = None;
-        HeldChunk {
-            batches: 0,
-            writes: super::ranges::Ranges::new(),
+        self.past_up.clear();
+        self.past_want_min = u32::MAX;
+        Rec2Kept {
             reads: std::mem::take(&mut self.held_reads),
+            placed: std::mem::take(&mut self.past_ranges),
             keys: std::mem::take(&mut self.held_keys),
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
-            ranges: std::mem::take(&mut self.past_ranges),
-            up: std::mem::take(&mut self.past_up),
-            want_min: std::mem::replace(&mut self.past_want_min, u32::MAX),
+            metas: std::mem::take(&mut self.rec2_metas),
         }
     }
 
@@ -26010,7 +26045,7 @@ impl Exec {
     /// Notes the images a held executor's command uses; whether one
     /// has a fast clear or an overwrite of its own pending.
     pub(crate) fn held_hit(&mut self, keys: &[super::images::ImageKey]) -> bool {
-        if !self.held {
+        if !(self.held || self.rec2) {
             return false;
         }
         if let Some(&kind) = self.held_run_keys.as_ref().filter(|s| !s.is_empty()).and_then(|s| keys.iter().find_map(|k| s.get(k))) {
@@ -26066,6 +26101,29 @@ impl Exec {
             r.extend(&b.writes);
         }
         r
+    }
+
+    /// A core2 recorder's call into the image cache asked for the piece to be given back
+    /// (`images::take_giveback`): the executor stops and the error is the stop's.
+    pub(super) fn images_err(&mut self, e: String) -> String {
+        match super::images::take_giveback() {
+            Some(why) => {
+                self.stop(why);
+                STOPPED.into()
+            }
+            None => e,
+        }
+    }
+
+    /// The error of a command left out for a pipeline not made yet (`why`), or, in a core2 recorder,
+    /// the stop that gives it back.
+    pub(super) fn left_out(&mut self, why: &'static str) -> String {
+        if self.rec2 {
+            self.stop("pipeline missing (async)");
+            STOPPED.into()
+        } else {
+            why.into()
+        }
     }
 
     /// Stops a deferred executor's chunk (see `deferred`).
@@ -27389,7 +27447,7 @@ impl Exec {
         }
         // Held batches: a storage image's binding marks it written in the
         // image cache, which the work before them would see.
-        if self.held && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) {
+        if (self.held || self.rec2) && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) {
             self.stop("storage image");
             return Err(STOPPED.into());
         }
@@ -27496,6 +27554,12 @@ impl Exec {
             Ok(())
         });
         let refreshed = super::images::finish_refreshes();
+        // (A core2 recorder that met a texture to upload or make: the piece is given back before
+        // anything of this command is recorded.)
+        if let Some(why) = super::images::take_giveback() {
+            self.stop(why);
+            return Err(STOPPED.into());
+        }
         for f in failed {
             self.report(f);
         }
@@ -28988,6 +29052,11 @@ impl Exec {
                 if self.guard_note(RG_FILL) {
                     return Err(STOPPED.into());
                 }
+                // (A core2 recorder leaves a zero fill that clears images to the committer.)
+                if self.rec2 && v == 0 && super::tune::zero_fill_clears() && super::images::with(|im| !im.zero_fill_targets(base, len).is_empty()) {
+                    self.stop("zero fill of GPU-owned images");
+                    return Err(STOPPED.into());
+                }
                 // A zero fill over nothing but GPU-written images it clears
                 // stores nothing into their guest memory (`tune fill_skip`).
                 let skip = v == 0
@@ -29051,7 +29120,7 @@ impl Exec {
                     None
                 };
                 if skip || self.fill_in_place_parts(base, len, v, parts.as_deref())? {
-                    let zeroed = if self.held {
+                    let zeroed = if self.held || self.rec2 {
                         self.held_fill(base, len, v)
                     } else {
                         super::images::with(|im| {
@@ -29096,7 +29165,7 @@ impl Exec {
         let Pipe { pipeline, layout, set_layout, push } = match cached_compute_pipe(&p) {
             Some(_) if paused.is_some() => {
                 GROUP_SKIPS[paused.unwrap_or(0)].fetch_add(1, Ordering::Relaxed);
-                return Err(GROUP_PENDING.into());
+                return Err(self.left_out(GROUP_PENDING));
             }
             Some(x) => {
                 if compile_trace() {
@@ -29128,14 +29197,14 @@ impl Exec {
                         let key = push_key(p.tr.key, push_fits(&[&p]));
                         if compile_in_background_g(&p, Some(g)) && group_key_held(key) {
                             GROUP_SKIPS[g as usize].fetch_add(1, Ordering::Relaxed);
-                            return Err(GROUP_PENDING.into());
+                            return Err(self.left_out(GROUP_PENDING));
                         }
                     }
                 }
                 let mode = super::tune::async_particles();
                 if mode != 0 && super::shaders::program_hash(p.addr).is_ok_and(|h| super::particles::in_background(h, mode == 1)) && compile_in_background(&p) {
                     ASYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
-                    return Err(ASYNC_PENDING.into());
+                    return Err(self.left_out(ASYNC_PENDING));
                 }
                 let r = compute_pipe(&p);
                 if compile_trace() {
@@ -29195,8 +29264,9 @@ impl Exec {
         // Writes on no page of a GPU-owned image or fast-clear metadata have
         // nothing to note there (`images::may_note`). A held executor notes
         // them for itself (the image cache must not see writes that work
-        // not yet recorded comes before).
-        if self.held {
+        // not yet recorded comes before); so does a core2 recorder (the committer applies its
+        // notes after pushing its batches).
+        if self.held || self.rec2 {
             if super::images::may_note(&writes_here) {
                 self.held_note(&writes_here, &sized_here, fill);
             }

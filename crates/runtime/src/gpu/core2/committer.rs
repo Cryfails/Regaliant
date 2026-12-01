@@ -12,7 +12,7 @@
 use super::piece::*;
 use super::planner::{self, Take};
 use super::recorder::RecOut;
-use super::sets::{ReadSet, Rerecord};
+use super::sets::{Actions, ReadSet, Rerecord};
 use super::super::exec::{self, Who};
 use super::{C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
@@ -187,9 +187,13 @@ impl Committer {
         }
         {
             let _who = exec::who_scope(Who::Piece(p.id));
+            // The forward entries its writes ended go, before its batches are queued (`forward::
+            // submitted` dates the entries the push adds; a recorder adds none until S3b-2).
+            super::super::forward::publish_chunk(out.fwd, || std::borrow::Cow::Borrowed(&out.writes.gpu), |_| 0);
             let (_, last) = super::super::exec::push_packed(packed);
             cp.core2_adopt(&state, last);
         }
+        Self::apply_actions(&out.reads, out.actions);
         add(C_REC_CMDS, out.cmds);
         match out.stopped {
             None => count(C_REC_WHOLE),
@@ -233,6 +237,29 @@ impl Committer {
         }
     }
 
+    /// What the committer applies for a recorded piece after pushing its batches (draft 1c step 5):
+    /// the targets it bound through the image cache's slow path, its targets' metadata claims, its
+    /// own fast clears and overwrites noted (`Images::apply_held`), and its LOD bank stores, in
+    /// the order a command processor would have made them.
+    fn apply_actions(reads: &ReadSet, a: Actions) {
+        if !(a.targets.is_empty() && reads.metas.is_empty() && a.clears.is_empty() && a.over.is_empty()) {
+            super::super::images::with(|im| {
+                for s in &a.targets {
+                    im.bind_note(s);
+                }
+                for &(k, meta, clear) in &reads.metas {
+                    im.claim_meta(k, meta, clear);
+                }
+                if !a.clears.is_empty() || !a.over.is_empty() {
+                    im.apply_held(&a.clears, &a.over);
+                }
+            });
+        }
+        if !a.lod.is_empty() {
+            super::super::lodstats::apply_rec(&a.lod);
+        }
+    }
+
     /// The checks of draft 1c step 4 on a recorder's result that this slice has (4a tune
     /// generation, 4b mapping generation, 4e image lookups and pending image work, 4g CPU reads,
     /// 4h placed ranges); the first that fails. 4c, 4d and 4f come with S3b-3 and S3b-2.
@@ -247,6 +274,11 @@ impl Committer {
             return Some(Rerecord::ImageMap);
         }
         if !reads.image_keys.is_empty() && super::super::images::pending_hit(&reads.image_keys) {
+            return Some(Rerecord::ImagePending);
+        }
+        // (A target bound on metadata a fast clear is pending on under another image: the claim moves
+        // that clear to this target, which the recorder could not see.)
+        if reads.metas.iter().any(|&(k, meta, _)| super::super::images::pending_meta_hit(meta) && super::super::images::with(|im| im.meta_pending_elsewhere(k, meta))) {
             return Some(Rerecord::ImagePending);
         }
         if let Some(h) = exec::hist_hit(&reads.cpu, s0) {

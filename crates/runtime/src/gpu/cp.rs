@@ -11789,7 +11789,7 @@ impl Cp {
     }
 
     /// Core2: what the recorder's piece kept (`Exec::rec2_take`).
-    pub(super) fn core2_rec_take(&mut self) -> super::exec::HeldChunk {
+    pub(super) fn core2_rec_take(&mut self) -> super::exec::Rec2Kept {
         self.exec.as_mut().map(|e| e.rec2_take()).unwrap_or_default()
     }
 

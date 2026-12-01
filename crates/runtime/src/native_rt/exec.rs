@@ -8260,6 +8260,10 @@ impl Run {
     }
 
     fn report_time(&mut self) {
+        if self.ex.stats.mdi_draws > 0 {
+            let s = &self.ex.stats;
+            crate::info!("native exec: multi-draw census so far: {} draws, {} could join the one before them (same instance, pipeline, set, state); {} indirect, {} of them of the same shape too, {} with their records end to end", s.mdi_draws, s.mdi_joins, s.mdi_indirect, s.mdi_ind_joins, s.mdi_contig);
+        }
         let st = &self.stats;
         let x = self.ex.stats;
         let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };

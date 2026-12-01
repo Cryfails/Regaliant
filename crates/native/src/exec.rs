@@ -352,6 +352,20 @@ pub(crate) struct IItem {
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
+/// `DS_NATIVE_MDI_CENSUS=1` (diagnosis): `Stats::mdi_draws` and the rest counted.
+pub(crate) fn mdi_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MDI_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// A draw's dynamic state as one number (`mdi_census`; slow, its `Debug` form hashed).
+pub(crate) fn state_sig(s: &gfx::DynState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{s:?}").hash(&mut h);
+    h.finish()
+}
+
 /// `DS_NATIVE_BARRIER_SITES=1` (diagnosis): the full barriers counted by the code that first asked
 /// for each (`Exec::need_full`'s caller, through `order_why`'s), for `barrier_sites`.
 fn barrier_sites_on() -> bool {
@@ -423,6 +437,16 @@ pub struct Stats {
     pub dispatches: u64,
     pub draws: u64,
     pub indirect: u64,
+    /// `DS_NATIVE_MDI_CENSUS=1` (NATIVE-DESIGN.md 8, the third core system's census): draws, those
+    /// that could join the draw before them in one multi-draw (the same rendering instance,
+    /// pipeline, set and dynamic state), indirect draws, those of them of the same shape too (one
+    /// records' buffer and stride, no count, one index type), and of those the ones whose records
+    /// follow the last one's end to end.
+    pub mdi_draws: u64,
+    pub mdi_joins: u64,
+    pub mdi_indirect: u64,
+    pub mdi_ind_joins: u64,
+    pub mdi_contig: u64,
     /// Indirect commands whose records the guard pass copied (`guard_args`).
     pub guarded: u64,
     pub uploads: u64,
@@ -834,6 +858,8 @@ pub struct Exec {
     l1_value: u64,
     l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>)>,
     join_wait: Option<(vk::Semaphore, u64)>,
+    /// The last draw's dynamic state's signature (`mdi_census`).
+    mdi_last_sig: u64,
 }
 
 impl Exec {
@@ -863,7 +889,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), join_wait: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), join_wait: None, mdi_last_sig: 0 })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size

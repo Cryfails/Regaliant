@@ -540,6 +540,27 @@ impl Exec {
         b.copies.extend(copies.drain(..));
         self.draw_copies = copies;
         b.guards.extend(guard);
+        // (`DS_NATIVE_MDI_CENSUS=1`: could it join the draw before it in one multi-draw?)
+        if super::mdi_census() {
+            let sig = super::state_sig(s);
+            let same = b.draws.last().is_some_and(|q| q.pipeline == p.pipeline && q.set == p.set) && sig == self.mdi_last_sig;
+            self.stats.mdi_draws += 1;
+            if same {
+                self.stats.mdi_joins += 1;
+            }
+            if let Call::Indirect { buf, off, stride, count, index, .. } = call {
+                self.stats.mdi_indirect += 1;
+                if let (true, Some(Call::Indirect { buf: pb, off: po, max: pm, stride: ps, count: pc, index: pi })) = (same, b.draws.last().map(|q| q.call)) {
+                    if pb == buf && ps == stride && pc.is_none() && count.is_none() && pi.map(|x| x.1) == index.map(|x| x.1) {
+                        self.stats.mdi_ind_joins += 1;
+                        if off == po + pm as u64 * ps as u64 {
+                            self.stats.mdi_contig += 1;
+                        }
+                    }
+                }
+            }
+            self.mdi_last_sig = sig;
+        }
         b.draws.push(BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None, hash: 0 });
         b.writes |= self.draw_writes;
         if self.draw_writes {

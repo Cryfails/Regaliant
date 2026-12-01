@@ -527,13 +527,14 @@ fn lbl_find(addr: u64) -> [u64; 4] {
 }
 
 /// Per batch: [seq tag, closed, Vulkan submit, GPU end, fence seen, in-order
-/// DONE], all `process_time_us`; seq & 4095. Racy by design.
-static SEQ: [[AtomicU64; 6]; 4096] = [const { [const { AtomicU64::new(0) }; 6] }; 4096];
+/// DONE, GPU start], all `process_time_us`; seq & 4095. Racy by design.
+static SEQ: [[AtomicU64; 7]; 4096] = [const { [const { AtomicU64::new(0) }; 7] }; 4096];
 pub const SQ_CLOSE: usize = 1;
 pub const SQ_SUBMIT: usize = 2;
 pub const SQ_GPU_END: usize = 3;
 pub const SQ_FENCE: usize = 4;
 pub const SQ_DONE: usize = 5;
+pub const SQ_GPU_BEG: usize = 6;
 
 /// Stamps `field` of batch `seq` now.
 pub fn seq_stamp(seq: u64, field: usize) {
@@ -555,7 +556,7 @@ pub fn seq_stamp_at(seq: u64, field: usize, t: u64) {
     }
 }
 
-fn seq_row(seq: u64) -> Option<[u64; 6]> {
+fn seq_row(seq: u64) -> Option<[u64; 7]> {
     if seq == 0 {
         return None;
     }
@@ -563,7 +564,7 @@ fn seq_row(seq: u64) -> Option<[u64; 6]> {
     if e[0].load(Ordering::Acquire) != seq {
         return None;
     }
-    let mut v = [0u64; 6];
+    let mut v = [0u64; 7];
     for (i, x) in v.iter_mut().enumerate() {
         *x = e[i].load(Ordering::Relaxed);
     }
@@ -632,8 +633,8 @@ struct Window {
     recs: u64,
     seq_joined: u64,
     seq_missing: u64,
-    seg: [Vec<i64>; 7],
-    unjoined: [u64; 7],
+    seg: [Vec<i64>; 8],
+    unjoined: [u64; 8],
     slots: [u64; 4],
     ops: [u64; 6],
     seen_by: [u64; 4],
@@ -695,11 +696,12 @@ fn join_one(w: &mut Window, r: &Rec) {
             w.seq_joined += 1;
             push_seg(w, 0, r.at, q[1]);
             push_seg(w, 1, q[1], q[2]);
-            push_seg(w, 2, q[2], q[3]);
-            push_seg(w, 3, q[3], q[4]);
-            push_seg(w, 4, q[4], q[5]);
-            push_seg(w, 5, q[3], r.truth);
-            push_seg(w, 6, q[5], r.truth);
+            push_seg(w, 2, q[2], q[6]);
+            push_seg(w, 3, q[6], q[3]);
+            push_seg(w, 4, q[3], q[4]);
+            push_seg(w, 5, q[4], q[5]);
+            push_seg(w, 6, q[3], r.truth);
+            push_seg(w, 7, q[5], r.truth);
         }
     }
     if r.lbl[0] == 0 {
@@ -866,7 +868,7 @@ fn window_line() -> String {
     top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let tops: Vec<String> = top.iter().take(5).map(|(a, n)| format!("{} x{n}", addr_name(*a))).collect();
     let share = |n: u64| format!("{n} ({:.1}%)", 100.0 * n as f64 / w.recs.max(1) as f64);
-    let segs = ["CP end -> batch closed", "closed -> Vulkan submit", "submit -> GPU end", "GPU end -> fence seen", "fence seen -> in-order DONE", "GPU end -> condition true", "DONE -> condition true"];
+    let segs = ["CP end -> batch closed", "closed -> Vulkan submit", "submit -> GPU start", "GPU start -> GPU end", "GPU end -> fence seen", "fence seen -> in-order DONE", "GPU end -> condition true", "DONE -> condition true"];
     let seg_txt: Vec<String> = segs.iter().enumerate().map(|(i, n)| format!("{n} {} unjoined {}", ms(&w.seg[i]), w.unjoined[i])).collect();
     let mut s = format!(
         "    starve job stamps (window since the last status): {} starves, {} without a stamp, {} never seen true

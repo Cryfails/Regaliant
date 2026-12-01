@@ -253,7 +253,9 @@ fn flightrec_span(span: &mut (u8, u64), col: u8) {
 
 fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
     let t0 = Instant::now();
+    let tl = super::tsc();
     let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    super::pt_add(super::PT_LOCK, tl);
     loop {
         if g.gn != gn || !g.active {
             *wait_ns += t0.elapsed().as_nanos() as u64;
@@ -290,12 +292,16 @@ fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
             *wait_ns += t0.elapsed().as_nanos() as u64;
             return Take::Timeout;
         }
-        if g.pieces.front().is_none() {
+        let none_queued = g.pieces.front().is_none();
+        if none_queued {
             // (A submission not yet planned.)
             flightrec_span(span, flightrec::W_C2PLAN);
         }
         wake();
+        // (Counted: the wait for the planner while no piece is queued, else for the recorder of the front piece.)
+        let tw = super::tsc();
         CV.wait_for(&mut g, Duration::from_millis(1));
+        super::pt_add(if none_queued { super::PT_PLANNER } else { super::PT_RECORDERS }, tw);
     }
 }
 

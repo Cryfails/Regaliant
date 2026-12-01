@@ -262,6 +262,15 @@ pub struct Run {
     ord_next: AtomicUsize,
     ord_floor: AtomicU64,
     first_seq: Box<[AtomicU64]>,
+    /// `tune gate_inst` bit 4 (test instrument): when its wake call was made (TSC, 0: not made
+    /// or not counted), the first and the latest start of a helper on it (TSC; first starts at
+    /// MAX), per chunk the TSC of the wake of its turn wait, and the TSC of the last notify of
+    /// `cv` (`ginst` helper wake latency).
+    inst_give: AtomicU64,
+    inst_first: AtomicU64,
+    inst_late: AtomicU64,
+    inst_turn: Box<[AtomicU64]>,
+    inst_notify: AtomicU64,
 }
 
 /// A recorded chunk waiting for its push (`tune turn_commit`).
@@ -567,6 +576,11 @@ impl Run {
             ord_next: AtomicUsize::new(0),
             ord_floor: AtomicU64::new(0),
             first_seq: (0..if commit_mode == 2 { n } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
+            inst_give: AtomicU64::new(0),
+            inst_first: AtomicU64::new(u64::MAX),
+            inst_late: AtomicU64::new(0),
+            inst_turn: (0..m).map(|_| AtomicU64::new(0)).collect(),
+            inst_notify: AtomicU64::new(0),
         }
     }
 
@@ -808,8 +822,11 @@ impl Run {
             }
             let mut g = self.lock.lock();
             let mut logged = false;
+            self.inst_block();
             while !ready() {
-                if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
+                let timed = self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out();
+                self.inst_woke(timed);
+                if timed && !logged && !ready() {
                     logged = true;
                     crate::warn!("gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}", self.chunks.len(), self.next.load(Ordering::Acquire), self.active.load(Ordering::Acquire), self.cancelled.load(Ordering::Acquire));
                 }
@@ -823,7 +840,30 @@ impl Run {
 
     fn notify(&self) {
         let _g = self.lock.lock();
+        if crate::ginst::on4() {
+            self.inst_notify.store(crate::ginst::tsc().max(1), Ordering::Relaxed);
+        }
         self.cv.notify_all();
+    }
+
+    /// (`tune gate_inst` bit 4.) About to block on `cv` holding `lock`: forgets an older notify.
+    #[inline]
+    fn inst_block(&self) {
+        if crate::ginst::on4() {
+            self.inst_notify.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// (`tune gate_inst` bit 4.) The wait on `cv` returned (`timed`: by its timeout): the time from
+    /// the notify that woke it.
+    #[inline]
+    fn inst_woke(&self, timed: bool) {
+        if crate::ginst::on4() {
+            let t = self.inst_notify.swap(0, Ordering::Relaxed);
+            if !timed {
+                crate::ginst::wake_lat(3, t);
+            }
+        }
     }
 
     /// Waits until `ready` holds (spinning briefly first: the chunks of a run
@@ -842,8 +882,10 @@ impl Run {
         if !ready() {
             TURNQ[1].fetch_add(1, Ordering::Relaxed);
             let mut g = self.lock.lock();
+            self.inst_block();
             while !ready() {
                 self.cv.wait(&mut g);
+                self.inst_woke(false);
                 if !ready() {
                     TURNQ[5].fetch_add(1, Ordering::Relaxed);
                 }
@@ -867,6 +909,9 @@ impl Run {
                 // (The turn first, then the word, then the wake: a waiter tests the turn, then
                 // the kernel compares the word, so no wake is lost.)
                 self.words[j].store(1, Ordering::Release);
+                if crate::ginst::on4() {
+                    self.inst_turn[j].store(crate::ginst::tsc().max(1), Ordering::Relaxed);
+                }
                 unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(self.words[j].as_ptr() as *const core::ffi::c_void) };
             }
         }
@@ -912,7 +957,14 @@ impl Run {
                 0 => {
                     slept = true;
                     let zero = 0u32;
-                    let ok = unsafe { windows_sys::Win32::System::Threading::WaitOnAddress(addr, &zero as *const u32 as *const core::ffi::c_void, 4, 100) };
+                    let ok = crate::thread::wait_on_address(addr, &zero as *const u32 as *const core::ffi::c_void, 4, 100);
+                    // (`tune gate_inst` bit 4: the time from the wake that ended this sleep.)
+                    if crate::ginst::on4() {
+                        let t = self.inst_turn[i].swap(0, Ordering::Relaxed);
+                        if ok != 0 {
+                            crate::ginst::wake_lat(2, t);
+                        }
+                    }
                     if ok == 0 && !ready() {
                         TURNQ[10].fetch_add(1, Ordering::Relaxed);
                     }
@@ -958,10 +1010,13 @@ impl Run {
             }
             let mut g = self.lock.lock();
             let mut logged = false;
+            self.inst_block();
             // (Mode 2: a short wait, to find a granted chunk nobody pushes within 10 ms.)
             let slice = std::time::Duration::from_millis(if self.commit_mode == 2 { 10 } else { 3000 });
             while !ready() {
-                if self.cv.wait_for(&mut g, slice).timed_out() && !logged && !ready() {
+                let timed = self.cv.wait_for(&mut g, slice).timed_out();
+                self.inst_woke(timed);
+                if timed && !logged && !ready() {
                     if self.commit_mode == 2 && self.lost_commit() {
                         self.fault(4, self.posted.load(Ordering::Acquire), 0, 0);
                         // (Recovers it: the drain's wake takes `self.lock`.)
@@ -1287,6 +1342,16 @@ impl Pool {
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(Arc::as_ptr(&self.wake) as *const core::ffi::c_void) };
     }
 
+    /// `wake` for the run just given to the workers (`compute`: the compute queues' pool); with
+    /// `tune gate_inst` bit 4 its wake call is stamped for the workers' start latency.
+    pub fn wake_run(&self, run: &Run, compute: bool) {
+        if crate::ginst::on4() {
+            crate::ginst::give_note(compute as usize);
+            run.inst_give.store(crate::ginst::tsc().max(1), Ordering::Relaxed);
+        }
+        self.wake();
+    }
+
     /// Worker `i` of the command processor `name` (started on first use);
     /// None if it cannot be made.
     pub fn worker(&mut self, i: usize, name: &str, compute: bool) -> Option<Arc<Worker>> {
@@ -1370,23 +1435,46 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
             if woke {
                 IDLE[k][1].fetch_add(1, Ordering::Relaxed);
             }
-            unsafe {
-                windows_sys::Win32::System::Threading::WaitOnAddress(
-                    Arc::as_ptr(&w.wake) as *const core::ffi::c_void,
-                    &seen as *const u64 as *const core::ffi::c_void,
-                    8,
-                    windows_sys::Win32::System::Threading::INFINITE,
-                )
-            };
+            // (`tune par_idle_spin`, test only: an idle helper spins this many us for work before it blocks.)
+            let spin_us = super::tune::par_idle_spin();
+            if spin_us > 0 {
+                crate::ginst::idle_spin_once(spin_us);
+                let t0 = std::time::Instant::now();
+                let limit = std::time::Duration::from_micros(spin_us);
+                let mut found = false;
+                loop {
+                    if w.wake.load(Ordering::Acquire) != seen || w.has_job.load(Ordering::Acquire) {
+                        found = true;
+                        break;
+                    }
+                    for _ in 0..16 {
+                        std::hint::spin_loop();
+                    }
+                    if t0.elapsed() >= limit {
+                        break;
+                    }
+                }
+                crate::ginst::idle_spin_end(found, t0.elapsed().as_micros() as u64);
+                if found {
+                    continue;
+                }
+            }
+            crate::thread::wait_on_address(
+                Arc::as_ptr(&w.wake) as *const core::ffi::c_void,
+                &seen as *const u64 as *const core::ffi::c_void,
+                8,
+                windows_sys::Win32::System::Threading::INFINITE,
+            );
             IDLE[k][0].fetch_add(1, Ordering::Relaxed);
             woke = true;
         };
+        let slept = woke;
         let c0 = if census { super::threadcpu::own_cycles() } else { 0 };
         // (Counted on the run from here: a cancel waits for the workers
         // recording or committing its chunks, not for those given it that
         // are still busy with earlier runs.)
         run.active.fetch_add(1, Ordering::SeqCst);
-        take_chunks(w, &run, name, k, census);
+        take_chunks(w, &run, name, k, census, slept);
         run.leave();
         if census {
             IDLE[k][2].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
@@ -1396,7 +1484,7 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
 
 /// Records, submits and posts chunks of `run` until none is left or the run
 /// is cancelled.
-fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool) {
+fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, slept: bool) {
     let mut first = true;
     let lap = |k: usize, t: &mut std::time::Instant| {
         let now = std::time::Instant::now();
@@ -1427,6 +1515,10 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool) {
         if std::mem::take(&mut first) {
             PHASE_NS[0].fetch_add((t - run.born).as_nanos() as u64, Ordering::Relaxed);
             STARTS.fetch_add(1, Ordering::Relaxed);
+            // (`tune gate_inst` bit 4: this helper's first instruction on the run, from the wake call.)
+            if crate::ginst::on4() {
+                crate::ginst::helper_start(k, run.inst_give.load(Ordering::Relaxed), &run.inst_first, &run.inst_late, slept);
+            }
             if pipe && run.prev != 0 && w.last_run.load(Ordering::Relaxed) == run.prev {
                 // (From its last commit of the run before to its first chunk here.)
                 let gap = pipe_now().saturating_sub(w.last_end.load(Ordering::Relaxed));
@@ -1692,6 +1784,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     let stopped = if ev_drop { Some(from) } else { stopped };
     if run.turn_mode == 2 && run.commit_mode == 0 && granted && !failed && !ev_drop && seg.is_none() && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // The next chunk spins through this commit and takes its turn without a wake-up.
+        if crate::ginst::on4() {
+            run.inst_turn[i + 1].store(crate::ginst::tsc().max(1), Ordering::Relaxed);
+        }
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(run.words[i + 1].as_ptr() as *const core::ffi::c_void) };
         TURNQ[7].fetch_add(1, Ordering::Relaxed);
     }

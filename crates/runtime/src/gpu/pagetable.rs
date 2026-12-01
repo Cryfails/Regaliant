@@ -259,10 +259,14 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         c.device.end_command_buffer(cmd).ok();
     }
-    match &c.compute {
-        Some(q) if cwait > c.batch_value_c() => c.submit_timeline(false, &[cmd], &[(q.batches, cwait, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence)?,
-        _ => c.submit(cmd, &[], &[], fence)?,
-    }
+    // (`tune xq_gwait` 1: the progress value this update's submission signals is kept.)
+    crate::ginst::progress_mark(1);
+    let sub = match &c.compute {
+        Some(q) if cwait > c.batch_value_c() => c.submit_timeline(false, &[cmd], &[(q.batches, cwait, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence),
+        _ => c.submit(cmd, &[], &[], fence),
+    };
+    crate::ginst::progress_mark(0);
+    sub?;
     up.flights.push(Flight { cmd, fence, staging, mem });
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(bytes, Ordering::Relaxed);

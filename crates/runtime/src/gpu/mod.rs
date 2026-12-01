@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 259] = [
+    static ALL: [Tunable; 262] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -297,6 +297,9 @@ pub mod tune {
     Tunable { name: "turn_commit", env: "DS_TURN_COMMIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "title_wb", env: "DS_TITLE_WB", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "title_waits", env: "DS_TITLE_WAITS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "gate_inst", env: "DS_GATE_INST", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "xq_gwait", env: "DS_XQ_GWAIT", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "par_idle_spin", env: "DS_PAR_IDLE_SPIN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2155,6 +2158,30 @@ pub mod tune {
         get(258)
     }
 
+    /// `gate_inst` (test instrument inst3, no behaviour change): bit 1 gate write watch, wait
+    /// blocks, head phase stamps and job wake latency; bit 2 sleep census; bit 4 helper wake
+    /// latency (`parwake`). 0 off (each hook is
+    /// one relaxed load). Live.
+    #[inline]
+    pub fn gate_inst() -> u64 {
+        get(259)
+    }
+
+    /// `xq_gwait` (test switch, may draw wrong pictures): compute batches on the second queue
+    /// skip the wait for the main queue's progress. 0 as before; 1 wait only for the latest
+    /// page-table update and this batch's own main-queue prologue; 2 no wait at all. Live.
+    #[inline]
+    pub fn xq_gwait() -> u64 {
+        get(260)
+    }
+
+    /// `par_idle_spin` (test switch, burns CPU, changes no result): microseconds an idle chunk
+    /// helper spins for work before it blocks. 0 as before. Live.
+    #[inline]
+    pub fn par_idle_spin() -> u64 {
+        get(261)
+    }
+
     /// `forward_compute` is not 0.
     #[inline]
     pub fn forward_compute_on() -> bool {
@@ -3598,6 +3625,8 @@ fn worker(q: &'static Queue, name: &str) {
             // (`STARVED_AT` set for this wait: once, since `fr_idle` stays 0
             // with the flight recorder off.)
             let mut starved_set = false;
+            // (`tune gate_inst` bit 1: the starve's start and its last batch.)
+            let mut starve_rec = (0u64, 0u64);
             let b = loop {
                 if let Some(b) = g.pop_front() {
                     break b;
@@ -3612,6 +3641,9 @@ fn worker(q: &'static Queue, name: &str) {
                         crate::jobidle::note_starve_start(cp.sub_index, cp.last_batch_seq());
                     }
                     starved_set = true;
+                    if crate::ginst::on1() {
+                        starve_rec = (crate::ginst::now_us(), cp.last_batch_seq());
+                    }
                 }
                 if cp.holds_across() {
                     // (Recording past a run or a label wait with no title
@@ -3627,6 +3659,9 @@ fn worker(q: &'static Queue, name: &str) {
             };
             if starved_set {
                 STARVED_AT.store(0, Ordering::Relaxed);
+                if starve_rec.0 != 0 {
+                    crate::ginst::wait_rec(0, starve_rec.0, crate::ginst::now_us(), cp.sub_index, starve_rec.1);
+                }
             }
             timeline::end(name, idle, || "idle: no title submission".into());
             flightrec::end(fr_idle, flightrec::W_STARVED);

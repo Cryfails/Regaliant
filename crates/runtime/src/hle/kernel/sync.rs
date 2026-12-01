@@ -121,6 +121,7 @@ impl GMutex {
         if s.1 == 0 {
             s.0 = 0;
             drop(s);
+            crate::ginst::signal(self as *const _ as u64);
             self.cv.notify_one();
         }
         0
@@ -136,6 +137,7 @@ impl GMutex {
         let n = s.1;
         *s = (0, 0);
         drop(s);
+        crate::ginst::signal(self as *const _ as u64);
         self.cv.notify_one();
         Ok(n)
     }
@@ -289,11 +291,13 @@ impl GCond {
     fn signal(&self) {
         let mut g = self.seq.lock();
         *g = g.wrapping_add(1);
+        crate::ginst::signal(self as *const _ as u64);
         self.cv.notify_one();
     }
     fn broadcast(&self) {
         let mut g = self.seq.lock();
         *g = g.wrapping_add(1);
+        crate::ginst::signal(self as *const _ as u64);
         self.cv.notify_all();
     }
 }
@@ -403,6 +407,7 @@ impl GRwLock {
             return EPERM;
         }
         drop(s);
+        crate::ginst::signal(self as *const _ as u64);
         self.cv.notify_all();
         0
     }
@@ -595,7 +600,7 @@ sysv! {
         *out = s as *const _ as u64;
         0
     }
-    fn sceKernelDeleteSema(h: u64) -> i32 { match sema_from(h) { Some(s) => { s.cv.notify_all(); 0 } None => sce(ESRCH) } }
+    fn sceKernelDeleteSema(h: u64) -> i32 { match sema_from(h) { Some(s) => { crate::ginst::signal(h); s.cv.notify_all(); 0 } None => sce(ESRCH) } }
     fn sceKernelWaitSema(h: u64, need: i32, timeout: *mut u32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         if need < 1 || need > s.max { return sce(EINVAL); }
@@ -635,6 +640,7 @@ sysv! {
         let mut c = s.count.lock();
         if *c + n > s.max { return sce(EINVAL); }
         *c += n;
+        crate::ginst::signal(h);
         s.cv.notify_all();
         0
     }
@@ -642,6 +648,7 @@ sysv! {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         if !waiters.is_null() { *waiters = 0; }
         if count >= 0 { *s.count.lock() = count; }
+        crate::ginst::signal(h);
         s.cv.notify_all();
         0
     }
@@ -657,6 +664,7 @@ sysv! {
     fn sceKernelSetEventFlag(h: u64, bits: u64) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         *e.bits.lock() |= bits;
+        crate::ginst::signal(h);
         e.cv.notify_all();
         0
     }
@@ -701,6 +709,7 @@ sysv! {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         *e.bits.lock() = set;
         if !waiters.is_null() { *waiters = 0; }
+        crate::ginst::signal(h);
         e.cv.notify_all();
         0
     }

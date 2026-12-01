@@ -158,6 +158,17 @@ static JOBS: [[AtomicU64; 6]; JT] = [const { [const { AtomicU64::new(0) }; 6] };
 /// The title's image (base, size), for eboot offsets in the report.
 static IMAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The title's image base (0 before it is known).
+pub fn image_base() -> u64 {
+    IMAGE[0].load(Ordering::Relaxed)
+}
+
+/// The batch seq of the GPU write that made the label at `addr` (0: not a GPU label or unknown).
+pub fn lbl_seq(addr: u64) -> u64 {
+    let l = lbl_find(addr);
+    if l[0] != 0 && l[3] & 0xff == 1 { l[2] } else { 0 }
+}
+
 /// The table entry of `job`, else a free one (its key is not written).
 fn find(job: u64) -> &'static [AtomicU64; 6] {
     let h = ((job >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
@@ -328,6 +339,13 @@ pub extern "sysv64" fn test_hook(regs: *const u64, _: u32) {
     let e = find(job);
     if e[0].load(Ordering::Acquire) != job {
         stamp_seen(job, 2);
+    }
+    // (`tune gate_inst` bit 1: this job was seen at its submit; `ginst::jobwake`.)
+    if ret == RET_SUBMIT && crate::ginst::on1() {
+        let e = find(job);
+        if e[0].load(Ordering::Acquire) == job {
+            e[4].fetch_or(1 << 32, Ordering::Relaxed);
+        }
     }
 }
 
@@ -678,6 +696,7 @@ fn push_seg(w: &mut Window, i: usize, a: u64, b: u64) {
 /// Joins one starve with the per-batch ring: only static rings are read.
 fn join_one(w: &mut Window, r: &Rec) {
     w.recs += 1;
+    crate::ginst::gate_join(r.at, r.truth, r.cond);
     let slot = ((r.e4 >> 16) & 0xff).min(3) as usize;
     w.slots[slot] += 1;
     if slot == 1 || slot == 2 {
@@ -963,6 +982,7 @@ fn ticks_per_us() -> u64 {
 /// This worker found nothing to run: starts its streak, or once the streak
 /// is `job_idle` us old sleeps (or watches).
 fn nothing_found() {
+    crate::ginst::mark_job_worker();
     let budget = crate::gpu::tune::job_idle();
     if budget == 0 || !READY.load(Ordering::Relaxed) {
         return;
@@ -1032,8 +1052,10 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
 
 /// The worker runs a job: its streak ends (a watcher stops watching).
 pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
+    crate::ginst::mark_job_worker();
     if mode() {
-        RUN_AT.with(|c| c.set(crate::hle::kernel::time::process_time_us().max(1)));
+        let run_us = crate::hle::kernel::time::process_time_us().max(1);
+        RUN_AT.with(|c| c.set(run_us));
         // (r15: the job. Its table entry ends here; the thread keeps the stamps.)
         let job = unsafe { *regs.add(15) };
         let e = find(job);
@@ -1045,6 +1067,9 @@ pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
         } else {
             [job, 0, 0, 0, 0, 0]
         };
+        if crate::ginst::on1() {
+            crate::ginst::jobwake(run_us, stamps);
+        }
         RUN_JOB.with(|c| c.set(stamps));
     }
     crate::placement::note(&|| crate::log::thread_name());
@@ -1069,15 +1094,17 @@ pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
 
 /// For the status report.
 pub fn status() -> String {
+    // (`tune gate_inst`: the instrument's lines, empty when off.)
+    let inst = crate::ginst::status_lines();
     if !READY.load(Ordering::Relaxed) {
-        return String::new();
+        return inst;
     }
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     let c: Vec<u64> = CLASS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let classes = if mode() { class_line(&c) + &window_line() + &fires_line() } else { String::new() };
     format!(
-        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}",
+        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}{inst}",
         crate::gpu::tune::job_idle(),
         crate::gpu::tune::job_sleep(),
         crate::gpu::tune::job_watch(),

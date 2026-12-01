@@ -2363,7 +2363,9 @@ impl Ctx {
         let t0 = std::time::Instant::now();
         let q = self.queue.lock();
         let t1 = std::time::Instant::now();
-        ss.extend(self.progress_signal());
+        // (The batch this submission signals, for the flight recorder's progress map.)
+        let sig_seq = signals.iter().find(|s| s.0 == self.batches).map_or(0, |s| s.1);
+        ss.extend(self.progress_signal(sig_seq));
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         drop(q);
@@ -2377,9 +2379,11 @@ impl Ctx {
     /// With the compute family's queue: the main queue's progress signal
     /// for a submission to it, made under its lock (values in submission
     /// order).
-    fn progress_signal(&self) -> Option<vk::SemaphoreSubmitInfo<'static>> {
+    fn progress_signal(&self, seq: u64) -> Option<vk::SemaphoreSubmitInfo<'static>> {
         self.compute.as_ref()?;
         let v = self.g_count.fetch_add(1, Ordering::AcqRel) + 1;
+        // (`tune xq_gwait` and `gate_inst`: this value's kind and batch.)
+        crate::ginst::progress_signaled(v, seq);
         Some(vk::SemaphoreSubmitInfo::default().semaphore(self.g_progress).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS))
     }
 
@@ -2421,7 +2425,7 @@ impl Ctx {
                 // (The progress signal on the last: its scope holds all
                 // earlier submissions.)
                 if k + 1 == batches.len() {
-                    v.extend(self.progress_signal());
+                    v.extend(self.progress_signal(batches[k].2));
                 }
                 v
             })
@@ -2477,7 +2481,7 @@ impl Ctx {
         let ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signal.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
-        ss.extend(self.progress_signal());
+        ss.extend(self.progress_signal(0));
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"))
     }

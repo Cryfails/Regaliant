@@ -5791,6 +5791,27 @@ fn note_copy_waits(own: bool, wait: u64) {
     }
 }
 
+/// A compute-queue batch's wait for the main queue's progress (`tune xq_gwait`): 0 for the value of
+/// its latest submission of any kind (as always); 1 only for the latest page-table update and the
+/// batch's own main-queue prologue (`own`, 0: none); 2 none. The value it would wait for is noted
+/// for the flight recorder (`tune gate_inst` bit 1).
+fn g_progress_wait(c: &super::vk::Ctx, waits: &mut Vec<(vk::Semaphore, u64, vk::PipelineStageFlags2)>, seq: u64, own: u64, all: vk::PipelineStageFlags2) {
+    let now = c.g_progress_value();
+    crate::ginst::pv_note(seq, now);
+    match super::tune::xq_gwait() {
+        0 => waits.push((c.g_progress, now, all)),
+        mode => {
+            crate::ginst::xq_gwait_once(mode);
+            if mode == 1 {
+                let v = crate::ginst::prog_val(1).max(own).min(now);
+                if v > 0 {
+                    waits.push((c.g_progress, v, all));
+                }
+            }
+        }
+    }
+}
+
 /// Submits batch `seq`: its copies on the copy queue (`xpre`; they signal
 /// the copy timeline with `seq`), then its prologue and commands on the main
 /// queue once its own copies there and those it binds that earlier batches
@@ -5830,20 +5851,26 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
         // (Its prologue on the compute queue too, `pre_on_c`: after every earlier batch there,
         // whose writes its uploads would otherwise wait for on the main queue.)
         if pre_on_c {
-            waits.push((c.g_progress, c.g_progress_value(), all));
+            g_progress_wait(c, &mut waits, seq, 0, all);
             let cmds: Vec<vk::CommandBuffer> = pre.into_iter().chain([cmd]).collect();
             c.submit_timeline_on(false, true, &cmds, &waits, &[(cq.batches, seq)], vk::Fence::null())?;
             XQ_SUBMITTED.store(seq, Ordering::Release);
             return Ok(());
         }
+        let mut own = 0;
         if let Some(p) = pre {
             let mut pw = waits.clone();
             if xwait > c.batch_value_c() {
                 pw.push((cq.batches, xwait, all));
             }
-            c.submit_timeline_on(false, false, &[p], &pw, &[], vk::Fence::null())?;
+            // (`tune xq_gwait` 1: the value this prologue's own submission signals.)
+            crate::ginst::progress_mark(2);
+            let r = c.submit_timeline_on(false, false, &[p], &pw, &[], vk::Fence::null());
+            crate::ginst::progress_mark(0);
+            r?;
+            own = crate::ginst::prog_val(2);
         }
-        waits.push((c.g_progress, c.g_progress_value(), all));
+        g_progress_wait(c, &mut waits, seq, own, all);
         // (Its timeline signal is what the completion thread waits for.)
         c.submit_timeline_on(false, true, &[cmd], &waits, &[(cq.batches, seq)], vk::Fence::null())?;
         XQ_SUBMITTED.store(seq, Ordering::Release);

@@ -69,6 +69,7 @@ impl Equeue {
         }
         drop(e);
         if any {
+            crate::ginst::signal(self as *const _ as u64);
             self.cv.notify_all();
         }
         any
@@ -109,6 +110,9 @@ impl Equeue {
                                 n += 1;
                                 x.triggered = false;
                             }
+                        }
+                        if n == 0 {
+                            crate::ginst::note_timeout();
                         }
                         return n;
                     }

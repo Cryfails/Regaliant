@@ -197,18 +197,30 @@ pub(super) fn is_dst(a: u64, n: u64) -> bool {
     super::super::flightrec::lock_c2(&DSTS).overlaps(a, n)
 }
 
-/// The oldest `p0` of the versions the plans keep: the write history is kept back to it
-/// (`planner::history_floor`).
-static MIN_P0: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How long a version a plan made keeps the write history back to its `p0` without a reader having
+/// taken it: a graphics plan that waits on its label may still pick it up (`versions_before_label`).
+/// Later only the readers' sets hold it (`planner::history_floor`).
+const FRESH: Duration = Duration::from_secs(1);
 
-/// The oldest `p0` among the versions the plans keep (`u64::MAX`: none).
+/// The oldest `p0` among the versions the plans made within `FRESH` (`u64::MAX`: none, and always
+/// when compute queues are not planned now): the write history is kept back to it
+/// (`planner::history_floor`). An idle queue or `tune core2_cplan` 0 holds nothing.
 pub fn min_p0() -> u64 {
-    MIN_P0.load(Ordering::Relaxed)
-}
-
-fn refresh_min(g: &Shared) {
-    let m = g.queues.iter().flat_map(|q| q.subs.iter()).flat_map(|s| s.versions.iter()).map(|v| v.p0).min().unwrap_or(u64::MAX);
-    MIN_P0.store(m, Ordering::Relaxed);
+    if !wanted() {
+        return u64::MAX;
+    }
+    let g = SH.lock();
+    let mut m = u64::MAX;
+    for q in g.queues.iter() {
+        // (Newest first: the first one that is not fresh ends the queue's scan.)
+        for s in q.subs.iter().rev() {
+            if s.at.elapsed() >= FRESH {
+                break;
+            }
+            m = m.min(s.min_p0);
+        }
+    }
+    m
 }
 
 /// Check 4f for the words a piece was served from compute queues' versions (draft 1g (i), "Check at
@@ -394,7 +406,6 @@ pub fn reached(queue: u32, index: u64, cp: &Cp) {
                 refuse_from(q, index, if state_bad { BAD_STATE } else { BAD_BUFFER });
                 q.restart = Some((index, st));
                 q.planned_max = index.saturating_sub(1);
-                refresh_min(&g);
             }
             CV.notify_all();
         }
@@ -717,7 +728,8 @@ fn plan_queue(privs: &mut HashMap<u32, Priv>, id: u32) -> bool {
             q.labels.push_back(LabelRec { n, addr, value, bytes, sub: index, vers });
             q.by_addr.entry(addr).or_default().push_back(n);
         }
-        q.subs.push_back(SubInfo { index, start, bufs, chk, versions });
+        let min_p0 = versions.iter().map(|v| v.p0).min().unwrap_or(u64::MAX);
+        q.subs.push_back(SubInfo { index, start, bufs, chk, versions, at: Instant::now(), min_p0 });
         while q.subs.len() > SUBS_MAX {
             let s = q.subs.pop_front().unwrap();
             idx_remove(id, &s.versions);
@@ -740,7 +752,6 @@ fn plan_queue(privs: &mut HashMap<u32, Priv>, id: u32) -> bool {
             pv.w = None;
             q.need_start = true;
         }
-        refresh_min(&g);
     }
     BUSY_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     true

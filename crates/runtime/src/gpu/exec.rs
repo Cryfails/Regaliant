@@ -9811,8 +9811,6 @@ pub(super) fn c3b_add(i: usize, v: u64) {
 /// committer's own (`hist_find_q`'s test, from the front); the count of entries pushed so far is read at
 /// the end of them, with the lock held. Not counted in `HIST_WALKS`: those are the committer's.
 pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Ranges, s0: u64) -> PreCheck {
-    let marked_c = !cpu.is_empty() && hist_marked(cpu, s0);
-    let marked_p = !placed.is_empty() && hist_marked(placed, s0);
     let g = match CORE2_HIST.try_lock() {
         Some(g) => g,
         None => {
@@ -9823,6 +9821,11 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
             g
         }
     };
+    // (The write log marks are read with the lock held: a pusher marks them before it pushes its entry,
+    // so every write log entry this walk sees is marked. Read before the lock, an entry pushed in between
+    // would be passed over here and left out of the committer's walk from the start.)
+    let marked_c = !cpu.is_empty() && hist_marked(cpu, s0);
+    let marked_p = !placed.is_empty() && hist_marked(placed, s0);
     let mut walked = 0u64;
     let hit = if cpu.is_empty() {
         None

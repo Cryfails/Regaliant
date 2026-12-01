@@ -806,13 +806,18 @@ impl Committer {
                 // (`tune core2_l2n` 1, counting only: which test failed.)
                 if super::super::tune::core2_l2n() != 0 {
                     use super::super::images::AdoptFail as F;
-                    exec::fclr_add(match fail {
-                        F::Gone | F::None => exec::FC_CC_GONE,
-                        F::ChangedKnown => exec::FC_CC_KNOWN,
-                        F::ChangedUnknown => exec::FC_CC_UNKNOWN,
-                        F::Overwrite => exec::FC_CC_OVERWRITE,
-                        F::Words => exec::FC_CC_WORDS,
-                    }, 1);
+                    // (Lane DCL: `Claimed` comes only from `Images::take_at_commit`, counted on its own line.)
+                    let which = match fail {
+                        F::Gone | F::None => Some(exec::FC_CC_GONE),
+                        F::ChangedKnown => Some(exec::FC_CC_KNOWN),
+                        F::ChangedUnknown => Some(exec::FC_CC_UNKNOWN),
+                        F::Overwrite => Some(exec::FC_CC_OVERWRITE),
+                        F::Words => Some(exec::FC_CC_WORDS),
+                        F::Claimed => None,
+                    };
+                    if let Some(i) = which {
+                        exec::fclr_add(i, 1);
+                    }
                 }
                 return Some(Rerecord::ClearChanged);
             }

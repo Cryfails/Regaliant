@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 277] = [
+    static ALL: [Tunable; 278] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -316,6 +316,7 @@ pub mod tune {
     Tunable { name: "core2_ind", env: "DS_CORE2_IND", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rec", env: "DS_CORE2_REC", default: 8, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_lift", env: "DS_CORE2_LIFT", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -387,6 +388,14 @@ pub mod tune {
     #[inline]
     pub fn core2_rec_cmds() -> u64 {
         get(276)
+    }
+
+    /// Core2: when a recorder may claim pieces behind a blocking wait. 1 (default): as soon as the
+    /// wait's label is met in memory or promised by a value that meets it (draft 1j); 0: only once
+    /// the committer has passed the wait. Env `DS_CORE2_LIFT`.
+    #[inline]
+    pub fn core2_lift() -> u64 {
+        get(277)
     }
 
     /// Label promises (`Cp::wait`).

@@ -44,12 +44,38 @@ impl WaitTag {
     }
 }
 
-/// A wait with its tag and the packet it sits at.
+/// A wait with its tag and the packet it sits at, and the compare it makes (a hold lifts when
+/// memory or a promise meets it, `cp::core2_wait_ready`).
 #[derive(Clone, Copy, Debug)]
 pub struct PieceWait {
     pub at: u64,
     pub addr: u64,
     pub tag: WaitTag,
+    pub wide: bool,
+    pub func: u32,
+    pub mask: u64,
+    pub reference: u64,
+}
+
+/// What blocks the claim scan in a barrier piece (`Piece::block_kind`). Waits can be lifted
+/// (memory or a promise meets them, draft 1j); the others hold until the committer passes them.
+pub const BK_NONE: u8 = 0;
+pub const BK_W3: u8 = 1;
+pub const BK_W4: u8 = 2;
+pub const BK_W5: u8 = 3;
+/// A wait on a register or on a label that cannot be read.
+pub const BK_REG: u8 = 4;
+pub const BK_FLIP: u8 = 5;
+pub const BK_SAFE: u8 = 6;
+pub const BK_LOD: u8 = 7;
+/// Any other port private op.
+pub const BK_OTHER: u8 = 8;
+pub const BK_HORIZON: u8 = 9;
+pub const BK_NAMES: [&str; 10] = ["none", "wait W3", "wait W4", "wait W5", "wait on a register or an unreadable label", "FLIP", "WAIT_SAFE_FOR_RENDERING", "LOD_STATS", "other private op", "horizon"];
+
+/// Whether a block kind can be lifted by the label meeting its wait.
+pub fn bk_liftable(k: u8) -> bool {
+    matches!(k, BK_W3 | BK_W4 | BK_W5)
 }
 
 /// A register set from an indirect record: its record address and field.
@@ -143,6 +169,14 @@ pub struct Piece {
     /// It holds a packet that orders the GPU's work or state the planner does not track: only
     /// the committer records it, and pieces after it wait for it to be committed.
     pub barrier: bool,
+    /// It holds a packet that stops the claim scan until the committer passes it (draft 1i): a
+    /// wait that is neither W2 nor W1 by value, FLIP, WAIT_SAFE_FOR_RENDERING, LOD_STATS, another
+    /// port private op. Every other barrier piece is passed over (the committer records it).
+    pub block: bool,
+    /// What blocks (`BK_*`; the first hard cause, else the first wait's), and whether some cause
+    /// is not a wait a label can lift.
+    pub block_kind: u8,
+    pub hard_block: bool,
     /// A hash of its command dwords as the planner read them.
     pub hash: u64,
     /// Indirect buffer packets before it: (address, dwords, hash).

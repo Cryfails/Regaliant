@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 306] = [
+    static ALL: [Tunable; 307] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -345,6 +345,7 @@ pub mod tune {
     Tunable { name: "core2_oth", env: "DS_CORE2_OTH", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_nbs", env: "DS_CORE2_NBS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_c42", env: "DS_CORE2_C42", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_rdw", env: "DS_CORE2_RDW", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -670,6 +671,15 @@ pub mod tune {
     #[inline]
     pub fn core2_c42() -> u64 {
         get(305)
+    }
+
+    /// Core2 (lane RDW): read-wait give-backs after `core2_vend` 4. 0 (default): nothing. 1: count only
+    /// (versions ended with an unfinished write over their destination, read-wait give-backs over an
+    /// ended destination). 2: a held or dead version is not ended while an unfinished batch still
+    /// writes its destination. Env `DS_CORE2_RDW`.
+    #[inline]
+    pub fn core2_rdw() -> u64 {
+        get(306)
     }
 
     /// Label promises (`Cp::wait`).

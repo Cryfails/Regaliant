@@ -24399,6 +24399,9 @@ impl Exec {
                         super::core2::copy::count(super::core2::copy::K_GAVE_BACK_FOREIGN);
                     }
                 }
+                if super::tune::core2_rdw() >= 1 {
+                    super::core2::copy::note_wait_ended(reads);
+                }
                 self.stop(WAIT_WHY[why.min(5)]);
                 return true;
             }

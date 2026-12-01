@@ -119,6 +119,15 @@ fn unlifted_sub() {
 }
 
 /// The oldest `p0` of the versions in `v` (`u64::MAX`: none).
+/// `tune core2_rdw` 1 and up: a version ends (reason 0 held, 1 dead, 2 refused); it goes to the grave
+/// of ended ones, and is counted if an unfinished batch still writes its destination.
+fn rdw_note_ended(v: &Version, done: u64, reason: u8) {
+    copy::note_ended(v.dst.0, v.dst.1, v.seq.load(Ordering::Acquire), reason);
+    if super::super::exec::inflight_latest(&[v.dst]).is_some_and(|s| s > done) {
+        copy::count(copy::K_RDW_ENDED_UNF + reason as usize);
+    }
+}
+
 fn foreign_min(v: &[Arc<super::cplan::CVersion>]) -> u64 {
     v.iter().map(|x| x.p0).min().unwrap_or(u64::MAX)
 }
@@ -2036,6 +2045,7 @@ impl Planner {
             }
         }
         let vend = super::super::tune::core2_vend();
+        let rdw = super::super::tune::core2_rdw();
         if vend != 0 {
             // (Z.4: a live version whose copy is done on the card (its batch's sequence is at or below
             // `done_seq`) and whose words guest memory holds ends. Oldest first; the walk stops at the
@@ -2057,6 +2067,9 @@ impl Planner {
                         copy::count(copy::K_VEND_REFUSED);
                         if vend == 4 {
                             // (Level 4: refused at commit, nothing needs it; it ends, counted once.)
+                            if rdw >= 1 {
+                                rdw_note_ended(v, done, 2);
+                            }
                             ended.push(l.id);
                         }
                         continue;
@@ -2075,6 +2088,9 @@ impl Planner {
                         if vend == 3 {
                             l.retry = done + 64;
                         } else {
+                            if rdw >= 1 {
+                                rdw_note_ended(v, done, 0);
+                            }
                             ended.push(l.id);
                         }
                     } else if vend == 4 && !mem.is_empty() && mem.len() == v.words.len() && {
@@ -2085,6 +2101,9 @@ impl Planner {
                         })
                     } {
                         copy::count(copy::K_VEND_DEAD);
+                        if rdw >= 1 {
+                            rdw_note_ended(v, done, 1);
+                        }
                         ended.push(l.id);
                     } else {
                         if vend == 4 && !mem.is_empty() {

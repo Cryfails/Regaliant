@@ -28,7 +28,8 @@ struct Fix {
     kind: &'static str,
     why: &'static str,
     /// Applied only when one of these environment variables (`|`-separated) is set
-    /// (diagnosis); `!NAME`: only when NAME is not set.
+    /// (diagnosis); `!NAME`: only when NAME is not set; `NAME=value`: only when
+    /// NAME has that value.
     only_with: Option<&'static str>,
 }
 
@@ -724,6 +725,77 @@ const FIXES: &[Fix] = &[
         why: "the title steps the game by 1/59.94 s at least and in halves of it, whatever the frames' real spacing",
         only_with: None,
     },
+    // Starve classifier stamps (`jobidle::putback_hook`, installed only with
+    // `DS_PROFILE_GUEST=3`): BPE's take puts back a job whose condition is false
+    // (r13 the job): `or byte [r13+118h],10h`.
+    Fix {
+        name: "starve classifier: job put back",
+        offset: 0x83bda0,
+        from: (8, 0x687b6716302f4858),
+        change: Change::Hook { at: 0, handler: crate::jobidle::putback_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when the job that ends a starved graphics wait was first seen and what it waits for",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The take found every condition of a job true (r13), before the worker
+    // mask test: `mov eax,[rbp-4Ch]; test [r13+128h],eax`.
+    Fix {
+        name: "starve classifier: job condition true",
+        offset: 0x83bd40,
+        from: (10, 0x12b7ba316dcecc2f),
+        change: Change::Hook { at: 0, handler: crate::jobidle::true_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when the job that ends a starved graphics wait was first seen ready",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The second condition test (eboot+0x83a600, rsi the job; called from the submit
+    // 0x83a2db, the release 0x83b18f and the scan callback 0x83d6ef): jobs that pass leave
+    // through 0x83bfce and never reach the hooks above.
+    Fix {
+        name: "starve classifier: second test entry",
+        offset: 0x83a600,
+        from: (7, 0x3694ec4bea73c8c6),
+        change: Change::Hook { at: 0, handler: crate::jobidle::test_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps a job the second condition test sees first",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The scan callback after that test returned true: `mov rax,[rbx]; test [rax+128h],r12d`.
+    Fix {
+        name: "starve classifier: scan path true",
+        offset: 0x83d6f8,
+        from: (10, 0x86439bbc80d91c49),
+        change: Change::Hook { at: 0, handler: crate::jobidle::scan_true_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when a job passed the second test in the scan",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The release path after that test (`mov rax,[rbx+0AA0h]`; job at [rbp-38h]).
+    Fix {
+        name: "starve classifier: release path true",
+        offset: 0x83b1c0,
+        from: (7, 0xbb13d2f965b45737),
+        change: Change::Hook { at: 0, handler: crate::jobidle::release_true_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when a job passed the second test in the release",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
+    // The counter change (eboot+0x83ab40: rdi the system, rsi the counter, rdx the new
+    // value; `push rbp; mov rbp,rsp; push r15`). 4 callers: 0x83b5cf (a job taken, +0x90
+    // raised), 0x83c4c7 (a job ended, +0x98 lowered), 0x83c4e6 (+0xa0) and 0x83686d (the
+    // global counter 0x2ee6ed0 += 10). It clears the waiters that match at system+0xf18
+    // (match 0x83a9b0, clear 0x83aa75) and moves jobs whose conditions are all clear into
+    // their queue's +0x85e0 list (0x83ad60-0x83adcf). About 30k calls a second: the handler
+    // takes no lock and allocates nothing.
+    Fix {
+        name: "starve classifier: counter released",
+        offset: 0x83ab40,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::jobidle::counter_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when a counter change releases the job that ends a starved graphics wait",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
 ];
 
 /// Whether the fix of this name was applied.
@@ -758,6 +830,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::dispmode::init();
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
+    crate::jobidle::set_image(p.base, p.image.len());
     for (i, f) in FIXES.iter().enumerate() {
         // "@name": met while that tune switch is not 0 (its default counts).
         let unmet = |n: &str| match n.strip_prefix('!') {
@@ -765,7 +838,11 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             None => match n.strip_prefix('@') {
                 Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() == 0,
                 Some(_) => true,
-                None => std::env::var_os(n).is_none(),
+                // "NAME=value": met while that variable has that value.
+                None => match n.split_once('=') {
+                    Some((k, v)) => std::env::var(k).ok().as_deref() != Some(v),
+                    None => std::env::var_os(n).is_none(),
+                },
             },
         };
         if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {

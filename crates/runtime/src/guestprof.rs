@@ -22,6 +22,12 @@ static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 /// Starts the sampler if `DS_PROFILE_GUEST=1`.
 pub fn start() {
     let mode = std::env::var("DS_PROFILE_GUEST").ok();
+    if mode.as_deref() == Some("3") {
+        STARVED_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::jobidle::CLASSIFY.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("guest profiler: classifying the thread that ends each starved graphics wait (no sampler thread)");
+        return;
+    }
     if mode.as_deref() == Some("2") {
         STARVED_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
         *STARVED.lock() = Some(Starved::default());

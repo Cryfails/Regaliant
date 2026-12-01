@@ -9418,6 +9418,60 @@ pub(crate) const R3_BIND_GPU: usize = 18;
 pub(crate) const R3_BIND_BACK: usize = 19;
 pub(crate) const R3_FALLBACK: usize = 20;
 
+/// `tune run_cross` 3's read-wait census (the `rdcensus` status line, `cp::runcross_line`): for the
+/// graphics command processor's W_READ waits (kind 0: own batches, `sync_for_reads`, a binding's sync)
+/// and W_FOREIGN waits (kind 1), by caller (`RDC_*`): [waits, ns, waits that found the words unchanged,
+/// waits whose overlapping pending writers were all label writes] at `(kind * 6 + caller) * 4`; the
+/// queue a foreign wait waited on (own graphics, compute, other) [waits, ns] at `RD_FQ`; the waits
+/// `tune rc3_rdexact` skipped (1) or would skip (2) by caller at `RD_SKIP`.
+pub(crate) static RD_N: [AtomicU64; 60] = [const { AtomicU64::new(0) }; 60];
+pub(crate) const RDC_DRAW: usize = 0;
+pub(crate) const RDC_DISP: usize = 1;
+pub(crate) const RDC_FE2: usize = 2;
+pub(crate) const RDC_BIND: usize = 3;
+pub(crate) const RDC_IND: usize = 4;
+pub(crate) const RDC_OTHER: usize = 5;
+pub(crate) const RD_FQ: usize = 48;
+pub(crate) const RD_SKIP: usize = 54;
+thread_local! {
+    /// The command processor's read being synced is an indirect argument (`Cp::sync_reads`).
+    static RD_CP_IND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(super) fn rd_cp_ind(on: bool) {
+    RD_CP_IND.with(|c| c.set(on));
+}
+/// The census counts (`run_cross` >= 3).
+#[inline(always)]
+fn rd_on() -> bool {
+    super::tune::run_cross() >= 3
+}
+/// The words of `reads` as guest memory holds them (None: too much, or not readable).
+fn rd_hash(reads: &[(u64, u64)]) -> Option<u64> {
+    let mut h = 0u64;
+    let mut total = 0u64;
+    for &(a, n) in reads {
+        total += n;
+        if total > 4 << 20 || !super::cp::guest_readable(a, n) {
+            return None;
+        }
+        h = h.rotate_left(7) ^ f7_hash(a, n);
+    }
+    Some(h)
+}
+/// A wait finished: counted with the words before it (`h0`) compared to the words now.
+fn rd_finish(kind: usize, caller: usize, ns: u64, h0: Option<u64>, reads: &[(u64, u64)], lbl: bool) {
+    let unch = h0.is_some() && h0 == rd_hash(reads);
+    rd_note(kind, caller, ns, unch, lbl);
+}
+/// One wait counted: `kind` 0 W_READ, 1 W_FOREIGN; `unch`: the words after it equal those before it.
+fn rd_note(kind: usize, caller: usize, ns: u64, unch: bool, lbl: bool) {
+    let b = (kind * 6 + caller) * 4;
+    RD_N[b].fetch_add(1, Ordering::Relaxed);
+    RD_N[b + 1].fetch_add(ns, Ordering::Relaxed);
+    RD_N[b + 2].fetch_add(unch as u64, Ordering::Relaxed);
+    RD_N[b + 3].fetch_add(lbl as u64, Ordering::Relaxed);
+}
+
 /// Ordered async compute (`tune async_compute`; RENDERER.md "Ordered async
 /// compute"): the compute queues' batches (their executors `gpu-acb*`,
 /// parallel workers too) on the compute family's queue run after all
@@ -14756,6 +14810,10 @@ pub struct Exec {
     /// The next `after_gpu` is a crossed label write (`Cp::apply_labels`, the serial label path):
     /// noted in `LBL_WRITES` too.
     lbl_flag: bool,
+    /// `tune run_cross` 3's census, `tune rc3_rdexact`: the exact bytes of the label writes this executor
+    /// recorded (its GPU label writes, `gpu_cp_write`, and the crossed entries it attached), minus what any
+    /// other write of its noted since.
+    lbl_union: super::ranges::Ranges,
     /// An end-of-pipe label write in the batch that later work is not
     /// ordered after (light end-of-pipe writes, `Exec::gpu_cp_write`): a wait passing on it orders it
     /// (`order_after_open_writes`).
@@ -17052,6 +17110,7 @@ impl Exec {
                 submit_after: 0,
                 submit_after_lbl: 0,
                 lbl_flag: false,
+                lbl_union: Default::default(),
                 eop_unordered: false,
                 gpu_writes_open: false,
                 last_gpu_write_seq: 0,
@@ -22154,6 +22213,9 @@ impl Exec {
                 self.inflight.insert(self.last_seq, w.0, w.1);
                 self.own_gen += 1;
                 self.clean_evict(std::iter::once(w));
+                if rd_on() {
+                    self.lbl_track(w, lbl);
+                }
             }
             drop(note_gate);
             Some(self.last_seq)
@@ -22182,6 +22244,9 @@ impl Exec {
                 self.inflight.insert(seq, w.0, w.1);
                 self.own_gen += 1;
                 self.clean_evict(std::iter::once(w));
+                if rd_on() {
+                    self.lbl_track(w, lbl);
+                }
             }
             drop(note_gate);
             Some(seq)
@@ -22191,6 +22256,72 @@ impl Exec {
             }
             f();
             None
+        }
+    }
+
+    /// `lbl_union`: a write of this executor's noted, a label write (its exact bytes added) or another
+    /// (its bytes dropped from the labels). Bounded: past 4096 ranges the labels are forgotten.
+    fn lbl_track(&mut self, w: (u64, u64), label: bool) {
+        if label {
+            if self.lbl_union.len() > 4096 {
+                self.lbl_union.clear();
+            }
+            self.lbl_union.insert(w.0, w.1);
+        } else if !self.lbl_union.is_empty() {
+            self.lbl_union.remove(w.0, w.1);
+        }
+    }
+
+    /// The census of a read against this executor's own pending writers (the open batch, closed ones
+    /// not submitted, parked chunks', submitted batches not completed): (every part of the read they
+    /// write is a label write's, some part is written; the read's bytes touch a label's bytes).
+    fn rd_classify(&self, reads: &[(u64, u64)]) -> (bool, bool) {
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        for &(a, n) in reads {
+            pieces.extend(self.pending.intersect(a, n));
+            for c in &self.closed {
+                pieces.extend(c.writes.intersect(a, n));
+            }
+            pieces.extend(self.held_extra.intersect(a, n));
+            if self.parked > 0 {
+                pieces.extend(self.parked_writes.intersect(a, n));
+            }
+        }
+        pieces.extend(self.inflight.pieces(reads, done_seq()));
+        let touch = reads.iter().any(|&(a, n)| self.lbl_union.overlaps(a, n));
+        let all = !pieces.is_empty() && pieces.iter().all(|&(a, n)| self.lbl_union.contains(a, n));
+        (all, touch)
+    }
+
+    /// The queue of batch `s`, which a foreign wait waits for: 0 this executor's own, 1 a compute queue's, 2 other.
+    fn rd_fq_kind(&self, reads: &[(u64, u64)], s: u64) -> usize {
+        if self.inflight.latest(reads, done_seq()) == Some(s) {
+            0
+        } else if xq_compute_batch(s) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// A foreign wait of the gpu-stage-words machinery (`sw_*`) counted: batch `s` over `ranges`, `ns` waited,
+    /// the queue `q` (`rd_fq_kind`, taken before the wait), `unch` when the words are known unchanged.
+    fn rd_foreign_other(&self, s: u64, ranges: &[(u64, u64)], q: usize, ns: u64, unch: bool) {
+        if !rd_on() || self.compute_cp || self.deferred {
+            return;
+        }
+        RD_N[RD_FQ + 2 * q].fetch_add(1, Ordering::Relaxed);
+        RD_N[RD_FQ + 2 * q + 1].fetch_add(ns, Ordering::Relaxed);
+        rd_note(1, RDC_OTHER, ns, unch, LBL_WRITES.latest(ranges) == Some(s));
+    }
+
+    /// The caller of the sync being made (`RDC_*`): by the stage or command that asked.
+    fn rd_caller(&self) -> usize {
+        match self.sync_why {
+            SYNC_DRAW_READS => RDC_DRAW,
+            SYNC_CS_READS => RDC_DISP,
+            SYNC_CP if RD_CP_IND.with(|c| c.get()) => RDC_IND,
+            _ => RDC_OTHER,
         }
     }
 
@@ -22242,6 +22373,9 @@ impl Exec {
                 s.inflight.insert(seq, w.0, w.1);
                 s.own_gen += 1;
                 s.clean_evict(std::iter::once(w));
+                if rd_on() {
+                    s.lbl_track(w, true);
+                }
             }
         };
         if self.recording {
@@ -22954,7 +23088,28 @@ impl Exec {
         }
         lap(0, &mut t);
         sync_part(4, &mut tp);
-        if self.overlaps_pending(reads) {
+        // (`tune run_cross` 3's census of the graphics command processor's waits; `tune rc3_rdexact`: no wait
+        // for a read whose pending own writers are all labels', which its exact bytes do not touch.)
+        let rd = rd_on() && !self.compute_cp && !self.deferred;
+        let rd_caller = if rd { self.rd_caller() } else { 0 };
+        let mut rd_cls: Option<(bool, bool)> = None;
+        let mut rd_skip = false;
+        let ovl = self.overlaps_pending(reads);
+        if ovl && rd {
+            let c = self.rd_classify(reads);
+            rd_cls = Some(c);
+            let mode = super::tune::rc3_rdexact();
+            if mode != 0 && c.0 && !c.1 && !self.held {
+                let done = done_seq();
+                let own = self.inflight.latest(reads, done);
+                let any = INFLIGHT.latest(reads).filter(|&s| s > done);
+                if any.is_none() || any == own {
+                    RD_N[RD_SKIP + rd_caller].fetch_add(1, Ordering::Relaxed);
+                    rd_skip = mode == 1;
+                }
+            }
+        }
+        if ovl && !rd_skip {
             waited.get_or_insert_with(std::time::Instant::now);
             // (`read_wait_narrow`: the reads hit only submitted batches of this queue's own.)
             let narrow = if super::tune::read_wait_narrow() != 0 && !self.deferred && !self.past_grow && !self.pending.overlaps_any(reads) && !self.closed_overlap(reads) {
@@ -22968,18 +23123,27 @@ impl Exec {
                 // would be.
                 let done = done_seq();
                 if let Some(s) = self.inflight.latest(reads, done) {
+                    let h0 = if rd { rd_hash(reads) } else { None };
+                    let t = std::time::Instant::now();
                     let fr = super::flightrec::begin();
                     wait_done(s);
                     super::flightrec::end(fr, super::flightrec::W_READ);
+                    if rd {
+                        rd_finish(0, rd_caller, t.elapsed().as_nanos() as u64, h0, reads, rd_cls.is_some_and(|c| c.0));
+                    }
                 }
             } else if let Some(s) = narrow {
                 // Only this queue's own submitted batches write them: waited for that one writer,
                 // the open batch kept (`read_wait_narrow`).
+                let h0 = if rd { rd_hash(reads) } else { None };
                 let t = std::time::Instant::now();
                 let fr = super::flightrec::begin();
                 wait_done(s);
                 super::flightrec::end(fr, super::flightrec::W_READ);
                 let ns = t.elapsed().as_nanos() as u64;
+                if rd {
+                    rd_finish(0, rd_caller, ns, h0, reads, rd_cls.is_some_and(|c| c.0));
+                }
                 NARROW_STATS[0].fetch_add(1, Ordering::Relaxed);
                 NARROW_STATS[1].fetch_add(ns, Ordering::Relaxed);
                 self.c2_wait(2, ns);
@@ -23027,7 +23191,7 @@ impl Exec {
         }
         lap(1, &mut t);
         sync_part(5, &mut tp);
-        if let Some(s) = INFLIGHT.latest(reads) {
+        if let Some(s) = INFLIGHT.latest(reads).filter(|_| !rd_skip) {
             // (`tune foreign_gpu_wait`: a read only GPU work makes waits there, `foreign_on_gpu`;
             // `tune gpu_stage_words`: data loads copied into SGPR data on the GPU; the others
             // below, timed by reason.)
@@ -23061,10 +23225,18 @@ impl Exec {
                 let skip = twm != 0 && twm < 3 && tw_alt_latest(reads).is_none_or(|a| a < s && a <= done_seq());
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
+                let rd_q = if rd { self.rd_fq_kind(reads, s) } else { 0 };
+                let rd_lbl = rd && (LBL_WRITES.latest(reads) == Some(s) || (rd_q == 0 && rd_cls.unwrap_or_else(|| self.rd_classify(reads)).0));
+                let rd_h0 = if rd { rd_hash(reads) } else { None };
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
                 let t = std::time::Instant::now();
                 wait_done(s);
                 let wait_ns = t.elapsed().as_nanos() as u64;
+                if rd {
+                    RD_N[RD_FQ + 2 * rd_q].fetch_add(1, Ordering::Relaxed);
+                    RD_N[RD_FQ + 2 * rd_q + 1].fetch_add(wait_ns, Ordering::Relaxed);
+                    rd_finish(1, rd_caller, wait_ns, rd_h0, reads, rd_lbl);
+                }
                 self.c2_wait(4, wait_ns);
                 if let Some(sn) = snap {
                     let changed = super::titlemap::words_changed(reads, &sn);
@@ -23334,16 +23506,24 @@ impl Exec {
         let spec = std::mem::take(&mut self.sw_spec);
         SW4[2].fetch_add(1, Ordering::Relaxed);
         let s = spec.iter().map(|e| e.0).max().unwrap_or(0);
+        let mut rd_w: Option<(usize, u64)> = None;
+        let rr: Vec<(u64, u64)> = if rd_on() { spec.iter().map(|e| (e.1, e.2)).collect() } else { Vec::new() };
         if s > done_seq() {
             let t = std::time::Instant::now();
+            let q = if rr.is_empty() { 0 } else { self.rd_fq_kind(&rr, s) };
             FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
             let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
             wait_done(s);
             tw.end(&self.name, || format!("wait: batch #{s} writing words read past a wait"));
             SW4[4].fetch_add(1, Ordering::Relaxed);
-            SW4[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = t.elapsed().as_nanos() as u64;
+            SW4[5].fetch_add(ns, Ordering::Relaxed);
+            rd_w = Some((q, ns));
         }
         let changed = spec.iter().any(|&(_, a, n, h)| !super::cp::guest_readable(a, n) || f7_hash(a, n) != h);
+        if let Some((q, ns)) = rd_w {
+            self.rd_foreign_other(s, &rr, q, ns, !changed);
+        }
         if changed {
             SW4[3].fetch_add(1, Ordering::Relaxed);
         }
@@ -23526,11 +23706,16 @@ impl Exec {
         let Some(s) = hits.iter().map(|h| h.s).max() else { return };
         let t = std::time::Instant::now();
         if s > done_seq() {
+            let rr: Vec<(u64, u64)> = if rd_on() { hits.iter().map(|h| (h.a, h.n)).collect() } else { Vec::new() };
+            let q = if rr.is_empty() { 0 } else { self.rd_fq_kind(&rr, s) };
             FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
             let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
             wait_done(s);
             self.c2_wait(4, t.elapsed().as_nanos() as u64);
             tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
+            if !rr.is_empty() {
+                self.rd_foreign_other(s, &rr, q, t.elapsed().as_nanos() as u64, false);
+            }
         }
         self.sw_kept(why, n.max(1), t.elapsed().as_nanos() as u64);
     }
@@ -23642,11 +23827,16 @@ impl Exec {
         // completed, stored into the SGPR data in the ring.
         let t = std::time::Instant::now();
         if late > done_seq() {
+            let rr: Vec<(u64, u64)> = if rd_on() { by_cpu.iter().map(|(h, _)| (h.a, h.n)).collect() } else { Vec::new() };
+            let q = if rr.is_empty() { 0 } else { self.rd_fq_kind(&rr, late) };
             FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
             let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
             wait_done(late);
             self.c2_wait(4, t.elapsed().as_nanos() as u64);
             tw.end(&self.name, || format!("wait: batch #{late} writing inputs"));
+            if !rr.is_empty() {
+                self.rd_foreign_other(late, &rr, q, t.elapsed().as_nanos() as u64, false);
+            }
         }
         SW[7].fetch_add(by_cpu.len() as u64, Ordering::Relaxed);
         self.sw_kept(SWR_SOURCE, avoided.max(1), t.elapsed().as_nanos() as u64);
@@ -23699,6 +23889,9 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if !self.lbl_union.is_empty() && self.lbl_union.overlaps(a, n) {
+            self.lbl_union.remove(a, n);
+        }
         if super::tune::title_waits() != 0 {
             let (x, m) = self.tw_alt_for(a, n);
             self.pending_alt.insert(x, m);
@@ -23924,6 +24117,9 @@ impl Exec {
             }
         }
         self.note_write(a, bytes);
+        if label.is_some() && rd_on() {
+            self.lbl_track((a, bytes), true);
+        }
         if self.held && self.cp_written.len() < 4096 {
             self.cp_written.push((a, bytes));
         }
@@ -25466,12 +25662,19 @@ impl Exec {
         RC3_N[R3_BIND_SYNC].fetch_add(1, Ordering::Relaxed);
         match INFLIGHT.latest(&[(base, size)]) {
             Some(s) if s > done_seq() => {
+                let rr = [(base, size)];
+                let rd = rd_on() && !self.compute_cp;
+                let cls = if rd { self.rd_classify(&rr).0 } else { false };
+                let h0 = if rd { rd_hash(&rr) } else { None };
                 let t = std::time::Instant::now();
                 let fr = super::flightrec::begin();
                 wait_done(s);
                 super::flightrec::end(fr, super::flightrec::W_READ);
                 RC3_N[R3_BIND_WAITS].fetch_add(1, Ordering::Relaxed);
                 RC3_N[R3_BIND_WAIT_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if rd {
+                    rd_finish(0, RDC_BIND, t.elapsed().as_nanos() as u64, h0, &rr, cls);
+                }
             }
             _ => {
                 RC3_N[R3_BIND_GPU].fetch_add(1, Ordering::Relaxed);

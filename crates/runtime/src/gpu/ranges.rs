@@ -316,6 +316,18 @@ impl SeqRanges {
         census::end_prune(t, dropped);
     }
 
+    /// The parts of `reads` that batches after `done` write, as (start, length) (`tune rc3_rdexact`'s
+    /// census: which writers a read overlaps).
+    pub fn pieces(&self, reads: &[(u64, u64)], done: u64) -> Vec<(u64, u64)> {
+        let mut v = Vec::new();
+        for (_, w) in self.by_seq.range(done.saturating_add(1)..) {
+            for &(a, n) in reads {
+                v.extend(w.intersect(a, n));
+            }
+        }
+        v
+    }
+
     /// The latest batch after `done` that writes into any of `reads`.
     /// `log_scan` (see `tune`): bit 0 bounds the scan, bit 2 checks it against
     /// the full scan.

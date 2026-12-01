@@ -251,6 +251,24 @@ pub struct Run {
     fin: [AtomicU64; 2],
     steal_lock: Mutex<()>,
     steal_cv: Condvar,
+    /// `tune turn_commit` as this run started (0 as before; 1 one committer: a worker parks the
+    /// chunk it recorded and goes on, whoever holds the turn pushes the parked chunks in order; 2
+    /// also the order check): fixed for the run so it never mixes methods.
+    commit_mode: u8,
+    /// Per chunk (empty at mode 0): its packed batches waiting for their push (`park`, `drain`).
+    parked: Mutex<Vec<Option<Parked>>>,
+    /// Mode 2 only: the next chunk index the pushes expect, the highest batch sequence of the run's
+    /// program order so far, and per chunk its first sequence (0: not pushed).
+    ord_next: AtomicUsize,
+    ord_floor: AtomicU64,
+    first_seq: Box<[AtomicU64]>,
+}
+
+/// A recorded chunk waiting for its push (`tune turn_commit`).
+struct Parked {
+    packed: super::exec::Packed,
+    pre: Pre,
+    stopped: Option<u64>,
 }
 
 impl Run {
@@ -498,6 +516,10 @@ impl Run {
         let n = chunks.len();
         let turn_mode = super::tune::turn_wake().min(2) as u8;
         let m = if turn_mode != 0 { n } else { 0 };
+        let commit_mode = super::tune::turn_commit().min(2) as u8;
+        if commit_mode != 0 {
+            COMMIT[0].fetch_add(1, Ordering::Relaxed);
+        }
         Run {
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
             next: AtomicUsize::new(0),
@@ -540,7 +562,163 @@ impl Run {
             fin: [AtomicU64::new(0), AtomicU64::new(0)],
             steal_lock: Mutex::new(()),
             steal_cv: Condvar::new(),
+            commit_mode,
+            parked: Mutex::new(if commit_mode != 0 { (0..n).map(|_| None).collect() } else { Vec::new() }),
+            ord_next: AtomicUsize::new(0),
+            ord_floor: AtomicU64::new(0),
+            first_seq: (0..if commit_mode == 2 { n } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    /// `tune turn_commit` as the run started.
+    pub fn commit_mode(&self) -> u8 {
+        self.commit_mode
+    }
+
+    /// Chunk `c`'s packed batches, parked by the worker that recorded it, pushed in order by the
+    /// thread that holds the turn (`tune turn_commit`: the one committer): every parked chunk that is
+    /// next in order and has its turn, one after another with no wake-up between them. `main`:
+    /// the main command processor's grant. Called wherever the turn moved (`grant`, `commit`,
+    /// `segment_post`) and after each `park`; insert and drain share one lock, so a turn raised by
+    /// another thread is either seen by the drain here or the raiser's drain finds the entry.
+    fn drain(&self, main: bool) {
+        let mut g = self.parked.lock();
+        loop {
+            // (The turn passes chunk c only after chunk c - 1 is posted, or by main's grant of c,
+            // which follows its collect of c - 1: so `posted` is the next chunk to push.)
+            let c = self.posted.load(Ordering::Acquire);
+            if c >= self.chunks.len() || self.turn.load(Ordering::Acquire) <= c {
+                break;
+            }
+            let Some(p) = g.get_mut(c).and_then(|x| x.take()) else { break };
+            if self.commit_mode == 2 {
+                self.order_pre(c);
+            }
+            let t = std::time::Instant::now();
+            let (first, last) = super::exec::push_packed(p.packed);
+            COMMIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            COMMIT[if main { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            if self.commit_mode == 2 {
+                self.order_post(c, first, last);
+            }
+            let stopped = p.stopped;
+            self.results.lock()[c] = Some(Done { stopped, state: p.pre.state, last, why: p.pre.why, costs: p.pre.costs, writes: p.pre.writes, held: None, worker: 0 });
+            self.posted.store(c + 1, Ordering::Release);
+            if !(stopped.is_none() && self.pass_turn(c + 2, false)) {
+                self.notify();
+            }
+            if stopped.is_some() {
+                break;
+            }
+        }
+    }
+
+    /// Chunk `i` recorded and packed (`tune turn_commit`): parked for its push; the thread that
+    /// parks it pushes what is next in order if the turn allows. A run cancelled before its turn
+    /// drops it (as `commit` discards a chunk not granted).
+    fn park(&self, i: usize, p: Parked) {
+        let mut g = self.parked.lock();
+        if self.cancelled.load(Ordering::SeqCst) && self.turn.load(Ordering::Acquire) <= i {
+            drop(g);
+            super::exec::drop_packed(p.packed);
+            COMMIT[10].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        COMMIT[1].fetch_add(1, Ordering::Relaxed);
+        g[i] = Some(p);
+        drop(g);
+        self.drain(false);
+    }
+
+    /// Mode 2: one order fault (`FAULT_KINDS`), counted, the first 32 logged.
+    fn fault(&self, kind: usize, c: usize, first: u64, last: u64) {
+        ORDER_FAULTS[kind].fetch_add(1, Ordering::Relaxed);
+        if FAULT_LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::warn!(
+                "gpu: turn_commit order fault: {}: run {} chunk {c} of {}, posted {}, turn {}, seq {first}..{last}, floor {}",
+                FAULT_KINDS[kind],
+                self.id,
+                self.chunks.len(),
+                self.posted.load(Ordering::Acquire),
+                self.turn.load(Ordering::Acquire),
+                self.ord_floor.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    /// Mode 2, before chunk `c` is pushed or posted: its index is the next expected (a counter of
+    /// its own, not `posted`) and its turn came.
+    fn order_pre(&self, c: usize) {
+        if self.ord_next.load(Ordering::Relaxed) != c {
+            self.fault(0, c, 0, 0);
+        }
+        if self.turn.load(Ordering::Acquire) <= c {
+            self.fault(2, c, 0, 0);
+        }
+    }
+
+    /// Mode 2, chunk `c` pushed (`first`, `last`: its batches' sequences; for a chunk that submitted
+    /// itself, the last only in both): above everything before it in program order.
+    fn order_post(&self, c: usize, first: Option<u64>, last: Option<u64>) {
+        if let Some(f) = first {
+            if f <= self.ord_floor.load(Ordering::Relaxed) {
+                self.fault(1, c, f, last.unwrap_or(f));
+            }
+            self.first_seq[c].store(f, Ordering::Relaxed);
+        }
+        if let Some(l) = last {
+            self.ord_floor.fetch_max(l, Ordering::Relaxed);
+        }
+        self.ord_next.store(c + 1, Ordering::Relaxed);
+    }
+
+    /// Mode 2, a chunk that submitted itself (`commit`, `segment_post`) is about to post.
+    fn order_old(&self, c: usize, last: Option<u64>) {
+        self.order_pre(c);
+        self.order_post(c, last, last);
+    }
+
+    /// Mode 2: the main command processor's last submitted sequence at the grant of chunk `i`: the
+    /// chunk's batches come after it, and it is not pushed before.
+    pub fn note_main_seq(&self, i: usize, seq: u64) {
+        if self.commit_mode != 2 {
+            return;
+        }
+        self.ord_floor.fetch_max(seq, Ordering::Relaxed);
+        if self.posted.load(Ordering::Acquire) > i {
+            let f = self.first_seq.get(i).map_or(0, |x| x.load(Ordering::Relaxed));
+            if f != 0 && f <= seq {
+                self.fault(3, i, f, seq);
+            }
+        }
+    }
+
+    /// Main resumed after the run's last chunk: its wait from the slowest chunk's recording end
+    /// (the run census's figure, without the census).
+    pub fn note_crit(&self) {
+        let end = self.cen_end.load(Ordering::Relaxed);
+        if end != 0 {
+            let now = self.born.elapsed().as_nanos() as u64;
+            CRIT_NS.fetch_add(now.saturating_sub(end), Ordering::Relaxed);
+            CRIT_RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Mode 2, at the run's last collect: nothing may be left parked (a lost commit).
+    pub fn check_empty(&self) {
+        let left: Vec<(usize, Parked)> = self.parked.lock().iter_mut().enumerate().filter_map(|(i, x)| x.take().map(|p| (i, p))).collect();
+        for (i, p) in left {
+            self.fault(4, i, 0, 0);
+            super::exec::drop_packed(p.packed);
+        }
+    }
+
+    /// Mode 2, in `collect`'s wait: a granted chunk still parked (nobody pushes it).
+    fn lost_commit(&self) -> bool {
+        let posted = self.posted.load(Ordering::Acquire);
+        // (A try: the pusher holds the lock while it pushes, and `collect` holds `self.lock`, which
+        // its wake needs.)
+        posted < self.chunks.len() && self.turn.load(Ordering::Acquire) > posted && self.parked.try_lock().is_some_and(|g| g.get(posted).is_some_and(|x| x.is_some()))
     }
 
     /// Wakes the recorders waiting in the run for a share or for their share's turn (`tune
@@ -748,6 +926,12 @@ impl Run {
     /// to the GPU).
     pub fn grant(&self, i: usize) {
         self.pass_turn(i + 1, true);
+        // (`tune turn_commit`: main holds the turn here and pushes what is recorded already. It
+        // takes the lock, not a try: a try that fails while the holder decided to stop loses the
+        // commit; the wait lasts at most the pushes main would wait for in `collect` anyway.)
+        if self.commit_mode != 0 {
+            self.drain(true);
+        }
     }
 
     /// Waits for chunk `i` to be posted: it and how long the wait took (ns).
@@ -759,6 +943,7 @@ impl Run {
             0
         } else {
             let t = std::time::Instant::now();
+            let t_wait = t;
             let mut spins = 0;
             let limit = super::tune::par_spins();
             while spins < limit && !ready() {
@@ -767,17 +952,29 @@ impl Run {
             }
             let mut g = self.lock.lock();
             let mut logged = false;
+            // (Mode 2: a short wait, to find a granted chunk nobody pushes within 10 ms.)
+            let slice = std::time::Duration::from_millis(if self.commit_mode == 2 { 10 } else { 3000 });
             while !ready() {
-                if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
+                if self.cv.wait_for(&mut g, slice).timed_out() && !logged && !ready() {
+                    if self.commit_mode == 2 && self.lost_commit() {
+                        self.fault(4, self.posted.load(Ordering::Acquire), 0, 0);
+                        // (Recovers it: the drain's wake takes `self.lock`.)
+                        parking_lot::MutexGuard::unlocked(&mut g, || self.drain(true));
+                        continue;
+                    }
+                    if self.commit_mode == 2 && t_wait.elapsed() < std::time::Duration::from_secs(3) {
+                        continue;
+                    }
                     logged = true;
                     crate::warn!(
-                        "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
+                        "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}{}",
                         self.chunks.len(),
                         self.posted.load(Ordering::Acquire),
                         self.turn.load(Ordering::Acquire),
                         self.next.load(Ordering::Acquire),
                         self.active.load(Ordering::Acquire),
-                        self.cancelled.load(Ordering::Acquire)
+                        self.cancelled.load(Ordering::Acquire),
+                        if self.commit_mode != 0 { format!(", parked {}, turn_commit {}", self.parked.try_lock().map_or(0, |p| p.iter().filter(|x| x.is_some()).count()), self.commit_mode) } else { String::new() }
                     );
                 }
             }
@@ -800,6 +997,16 @@ impl Run {
         if self.steal != 0 {
             self.steal_notify();
         }
+        // (`tune turn_commit`: the chunks parked that have no turn are dropped; those below the turn
+        // are pushed by the thread that gave it, which this waits for.)
+        if self.commit_mode != 0 {
+            let turn = self.turn.load(Ordering::SeqCst);
+            let gone: Vec<Parked> = self.parked.lock().iter_mut().enumerate().filter(|(i, _)| *i >= turn).filter_map(|(_, x)| x.take()).collect();
+            for p in gone {
+                super::exec::drop_packed(p.packed);
+                COMMIT[10].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let t = std::time::Instant::now();
         let mut logged = false;
         while self.active.load(Ordering::SeqCst) != 0 {
@@ -811,6 +1018,16 @@ impl Run {
             if !logged && t.elapsed() > std::time::Duration::from_secs(3) {
                 logged = true;
                 crate::warn!("gpu: a cancelled run waits > 3 s for its workers to leave ({} on it, posted {} of {}, turn {}, taken {})", self.active.load(Ordering::Acquire), self.posted.load(Ordering::Acquire), self.chunks.len(), self.turn.load(Ordering::Acquire), self.next.load(Ordering::Acquire));
+            }
+        }
+        // (Every worker left: whatever is still parked has no one to push it. Mode 2 calls it a lost commit.)
+        if self.commit_mode != 0 {
+            let left: Vec<(usize, Parked)> = self.parked.lock().iter_mut().enumerate().filter_map(|(i, x)| x.take().map(|p| (i, p))).collect();
+            for (i, p) in left {
+                if self.commit_mode == 2 {
+                    self.fault(4, i, 0, 0);
+                }
+                super::exec::drop_packed(p.packed);
             }
         }
     }
@@ -874,6 +1091,20 @@ static STOP_WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 /// hit, 9 ns spun, 10 capped (100 ms) waits, 11 ns of chain (commits and wakes)]. Lag and the
 /// split are counted at modes 1 and 2 only.
 static TURNQ: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// One committer (`tune turn_commit`): [0 runs planned under it, 1 chunks parked, 2 pushed by the
+/// main command processor, 3 pushed by a worker, 4 ns pushing, 5 old path: failed, 6 split, 7 gated,
+/// 8 across events, 9 refused by the pack, 10 dropped at a cancel, 11 stops for no batch slot with
+/// batches parked, 12 flips at the reset, 13 to 15 unused].
+pub(super) static COMMIT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Order faults (`tune turn_commit` 2) by kind (`FAULT_KINDS`).
+static ORDER_FAULTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const FAULT_KINDS: [&str; 5] = ["out of order", "before an earlier part", "before its turn", "before main's work", "lost commit"];
+/// Faults logged this session (the first 32 are).
+static FAULT_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Main's wait from the slowest chunk's recording end to its resume after its last chunk (ns),
+/// and the runs counted (the run census's figure, without the census).
+static CRIT_NS: AtomicU64 = AtomicU64::new(0);
+static CRIT_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// Recording past runs (`tune past_runs`): [runs gone past, committed,
 /// dropped, commands recorded past them, ns from going past to the stop,
@@ -1280,9 +1511,8 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool) {
         // held on this thread until then, `Exec::gated_chunk_begin`.)
         let gated = (run.gated != 0).then(|| cp.held_chunk_end());
         lap(3, &mut t);
-        if rc {
-            run.cen_end.fetch_max(run.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
+        // (Read by `census_end` and `note_crit`: one relaxed atomic a chunk.)
+        run.cen_end.fetch_max(run.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mode = run.turn_mode;
         let own_end = if mode != 0 { run.born.elapsed().as_nanos() as u64 } else { 0 };
         if mode != 0 {
@@ -1301,6 +1531,39 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool) {
         } else {
             None
         };
+        // (`tune turn_commit`: a chunk that goes the ordinary way (not failed, split, gated or across
+        // events) is packed and parked for the one committer (`Run::drain`), and this worker goes on
+        // to its next chunk at once instead of waiting for the turn.)
+        let mut pre = pre;
+        if run.commit_mode != 0 && !failed && seg.is_none() && gated.is_none() && run.ev.is_none() {
+            let p = pre.take().unwrap_or_else(|| make_pre(&mut cp, stopped));
+            match cp.worker_pack() {
+                Some(packed) => {
+                    drop(cp);
+                    run.park(i, Parked { packed, pre: p, stopped });
+                    lap4(&mut t);
+                    if rc {
+                        super::runcensus::chunk_end(run.id, 0, rec_ns);
+                    }
+                    continue;
+                }
+                None => {
+                    COMMIT[9].fetch_add(1, Ordering::Relaxed);
+                    pre = Some(p);
+                }
+            }
+        } else if run.commit_mode != 0 {
+            let at = if failed {
+                5
+            } else if seg.is_some() {
+                6
+            } else if gated.is_some() {
+                7
+            } else {
+                8
+            };
+            COMMIT[at].fetch_add(1, Ordering::Relaxed);
+        }
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tw_rc = rc.then(std::time::Instant::now);
@@ -1418,7 +1681,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     // start, `RunWrites`.)
     let ev_drop = granted && !failed && run.ev.is_some() && cp.ev_validate(true);
     let stopped = if ev_drop { Some(from) } else { stopped };
-    if run.turn_mode == 2 && granted && !failed && !ev_drop && seg.is_none() && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if run.turn_mode == 2 && run.commit_mode == 0 && granted && !failed && !ev_drop && seg.is_none() && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // The next chunk spins through this commit and takes its turn without a wake-up.
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(run.words[i + 1].as_ptr() as *const core::ffi::c_void) };
         TURNQ[7].fetch_add(1, Ordering::Relaxed);
@@ -1468,11 +1731,18 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         lap4(&mut t);
         return;
     }
+    if run.commit_mode == 2 {
+        run.order_old(i, done.last);
+    }
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
     // (The next chunk follows this one's end directly; else the notify is main's, for the posting.)
     if !(stopped.is_none() && run.pass_turn(i + 2, false)) {
         run.notify();
+    }
+    // (`tune turn_commit`: the chunks parked behind it that its end gave their turn.)
+    if run.commit_mode != 0 {
+        run.drain(false);
     }
     lap4(&mut t);
 }
@@ -1521,10 +1791,16 @@ fn segment_post(run: &Run, i: usize, s: &Steal, last: usize, done: Done, rec: u6
     STEAL[11].fetch_add(1, Ordering::Relaxed);
     super::flightrec::stolen(a.moved);
     let stopped = done.stopped;
+    if run.commit_mode == 2 {
+        run.order_old(i, a.last);
+    }
     run.results.lock()[i] = Some(Done { stopped, state: done.state, last: a.last, why, costs: a.costs, writes: a.writes, held: None, worker: 0 });
     run.posted.store(i + 1, Ordering::Release);
     if !(stopped.is_none() && run.pass_turn(i + 2, false)) {
         run.notify();
+    }
+    if run.commit_mode != 0 {
+        run.drain(false);
     }
     if !final_share {
         run.steal_notify();
@@ -1684,6 +1960,16 @@ struct Pre {
     costs: Vec<u32>,
 }
 
+/// The result of a chunk that goes the ordinary way, built from its executor as `take_chunks` does
+/// before its turn (`tune turn_commit`, where `tune turn_wake` 0 built none).
+fn make_pre(cp: &mut Cp, stopped: Option<u64>) -> Pre {
+    let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+    let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
+    let state = cp.chunk_state();
+    let costs = cp.chunk_costs.take().unwrap_or_default();
+    Pre { writes, why, state, costs }
+}
+
 fn lap4(t: &mut std::time::Instant) {
     PHASE_NS[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
@@ -1735,6 +2021,14 @@ pub fn reset_stats() {
     for c in &STEAL {
         c.store(0, Ordering::Relaxed);
     }
+    for c in COMMIT.iter().chain(ORDER_FAULTS.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
+    COMMIT[12].store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+    CRIT_NS.store(0, Ordering::Relaxed);
+    CRIT_RUNS.store(0, Ordering::Relaxed);
+    super::exec::PARKED_MAX.store(0, Ordering::Relaxed);
+    super::exec::PARKED_READ_STOPS.store(0, Ordering::Relaxed);
     for c in IDLE.iter().flatten() {
         c.store(0, Ordering::Relaxed);
     }
@@ -1905,7 +2199,47 @@ pub fn status() -> String {
             )
         }
     };
-    past + &turns + &steals + &share + &format!(
+    let commit_line = {
+        let v = |i: usize| COMMIT[i].load(Ordering::Relaxed);
+        let fa = |i: usize| ORDER_FAULTS[i].load(Ordering::Relaxed);
+        let crit_runs = CRIT_RUNS.load(Ordering::Relaxed);
+        if crit_runs == 0 && v(0) == 0 {
+            String::new()
+        } else {
+            let pushed = (v(2) + v(3)).max(1) as f64;
+            let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(v(12)).max(1) as f64;
+            let crit_ns = CRIT_NS.load(Ordering::Relaxed) as f64;
+            format!(
+                "    one committer (`tune turn_commit` {}): {} runs, {} chunks parked ({} pushed by main, {} by a worker), pushes {:.1} us a chunk; old path {} (failed {}, split {}, gated {}, across events {}, refused by the pack {}); dropped at a cancel {}; most batches parked on one worker {}; stops for no batch slot with batches parked {}; reads that met parked batches {}; order faults {} (out of order {}, before an earlier part {}, before its turn {}, before main's work {}, lost commit {}); main's wait from the slowest chunk's recording end to its resume {:.1} us a run ({:.2} ms a flip, {} runs)\n",
+                super::tune::turn_commit(),
+                v(0),
+                v(1),
+                v(2),
+                v(3),
+                v(4) as f64 / 1e3 / pushed,
+                v(5) + v(6) + v(7) + v(8) + v(9),
+                v(5),
+                v(6),
+                v(7),
+                v(8),
+                v(9),
+                v(10),
+                super::exec::PARKED_MAX.load(Ordering::Relaxed),
+                v(11),
+                super::exec::PARKED_READ_STOPS.load(Ordering::Relaxed),
+                (0..5).map(fa).sum::<u64>(),
+                fa(0),
+                fa(1),
+                fa(2),
+                fa(3),
+                fa(4),
+                crit_ns / 1e3 / crit_runs.max(1) as f64,
+                crit_ns / 1e6 / flips,
+                crit_runs
+            )
+        }
+    };
+    past + &commit_line + &turns + &steals + &share + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),

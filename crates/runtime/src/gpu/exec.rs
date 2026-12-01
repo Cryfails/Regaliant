@@ -14816,6 +14816,12 @@ pub struct Exec {
     /// writes (`Cp::compute_pass`), whose promises its closed batches keep
     /// to their submission.
     par_worker: bool,
+    /// `tune turn_commit`: batches of its chunks packed for another thread's push whose results it
+    /// has not applied yet (`apply_parked`), what they write (its own unsubmitted writes meanwhile,
+    /// `closed_overlap`), and the mailbox the push leaves its results in.
+    parked: usize,
+    parked_writes: super::ranges::Ranges,
+    mailbox: std::sync::Arc<Mutex<Vec<Applied>>>,
     /// Menu & HUD Size (`Exec::scale_ui_layer`): the interface layer's view and the view of our
     /// scaled copy that the composite draw being recorded binds in its place.
     pub(super) ui_sub: Option<(vk::ImageView, vk::ImageView)>,
@@ -16261,6 +16267,219 @@ struct Closed {
     pre_on_c: bool,
 }
 
+/// A worker chunk's closed batches packed for a push by another thread (`tune turn_commit`):
+/// self-contained, it refers to nothing of the executor that recorded it but its mailbox.
+pub(super) struct Packed {
+    batches: Vec<(Closed, PackedSlot)>,
+    name: String,
+    xq_c: bool,
+    race_id: u64,
+    /// `Exec::promise_view` at pack time (the run's view is fixed at the chunk's start).
+    view: u32,
+    mailbox: std::sync::Arc<Mutex<Vec<Applied>>>,
+}
+
+// (The same claim as `Exec`: raw Vulkan handles, a batch's actions and its recorded lists move
+// between threads under the queue's own ordering.)
+unsafe impl Send for Packed {}
+
+/// What a packed batch needs of its slot to be pushed (`Exec::pack_closed`).
+struct PackedSlot {
+    slot: usize,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    queries: vk::QueryPool,
+    bq: vk::QueryPool,
+    reset: Option<SlotReset>,
+}
+
+/// What a push (or a drop) of a packed chunk leaves for the executor that recorded it to apply
+/// (`Exec::apply_parked`).
+pub(super) enum Applied {
+    /// `batches` pushed or skipped at shutdown (`seqs`: slot and sequence, 0 at shutdown), their
+    /// writes by sequence, the last sequence.
+    Pushed { seqs: Vec<(usize, u64)>, writes: Vec<(u64, super::ranges::Ranges)>, batches: usize, last: Option<u64> },
+    Dropped { slots: Vec<usize> },
+}
+
+/// The most batches parked on one worker at once (`tune turn_commit`).
+pub static PARKED_MAX: AtomicU64 = AtomicU64::new(0);
+/// Reads that met the writes of batches parked on the executor that reads (`Exec::closed_overlap`).
+pub static PARKED_READ_STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// `Exec::clear_open_writes`, for an executor that is not at hand (`push_packed`).
+fn clear_open_writes_for(race_id: u64, which: Option<&super::ranges::Ranges>) {
+    let mut g = OPEN_WRITES.lock();
+    if let Some(e) = g.as_mut().and_then(|m| m.get_mut(&race_id)) {
+        match which {
+            Some(w) => {
+                for (a, n) in w.iter() {
+                    e.1.remove(a, n);
+                }
+            }
+            None => e.1.clear(),
+        }
+    }
+}
+
+/// Pushes the batches of a packed chunk (`Exec::pack_closed`) in order, from the thread that holds
+/// the run's turn (`tune turn_commit`); the first and the last sequence. The results that belong
+/// to the executor that recorded them go to its mailbox (`Exec::apply_parked`).
+///
+/// A copy of the loop body of `Exec::submit_closed_list`, which stays as it is for mode 0; read
+/// the two side by side. What differs: the slot's handles and its reset come from the pack
+/// (`PackedSlot`); `name`, `xq_c`, the race id and the promise view from the `Packed`; the word
+/// generations of the uploads are a local; the `rec_up` poison step, the eager action, the
+/// write-backs without an import and `cpu_action_seq` are absent (the pack refuses a chunk that
+/// has them); `COMMIT_AFTER` is not read (it belongs to the thread that set it, on a worker it is
+/// always 0); `runcensus::on` replaces `runcensus::active` (that one is per thread); and what
+/// is the executor's own (`inflight`, `own_gen`, `last_seq`, the slot's sequence) is applied by it
+/// from its mailbox (the `clean_evict` was done at the pack).
+pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
+    let (mut first, mut last) = (None, None);
+    let mut seqs: Vec<(usize, u64)> = Vec::with_capacity(p.batches.len());
+    let mut writes: Vec<(u64, super::ranges::Ranges)> = Vec::with_capacity(p.batches.len());
+    let count = p.batches.len();
+    let mut gens: Vec<u32> = Vec::new();
+    let census = super::runcensus::on();
+    for (b, ps) in p.batches {
+        if super::shutting_down() {
+            // Never submitted: free for reuse.
+            seqs.push((b.slot, 0));
+            continue;
+        }
+        debug_assert!(b.fallback.is_none() && b.eager_action.is_none(), "a packed batch with CPU effects");
+        let rc0 = census.then(std::time::Instant::now);
+        let (cmd, fence, queries, bq) = (ps.cmd, ps.fence, ps.queries, ps.bq);
+        let name = p.name.clone();
+        let (pre, copy_wait) = (b.pre, b.copy_wait);
+        note_copy_waits(false, copy_wait);
+        let reset = ps.reset;
+        let own = b.mm_own;
+        // Front end 2: the words its uploads touch, before it can run.
+        let fe2_ep = super::precache::epoch() as u32;
+        if !b.fe2_up.is_empty() {
+            super::fe2::generations(&b.fe2_up, &mut gens);
+            if upload_hazard_on() {
+                note_submit_hazards(&p.name, &b.fe2_up);
+            }
+        }
+        let lists = b.lists;
+        let on_c = b.on_c;
+        let mut cpu_wait = b.cpu_wait.max(super::fe2::fallback_newest_pending());
+        if cpu_wait > 0 {
+            CPU_WAIT_REQ.fetch_max(cpu_wait, Ordering::SeqCst);
+            if DONE_ATOMIC.load(Ordering::SeqCst) >= cpu_wait {
+                cpu_wait = 0;
+            } else {
+                CPU_WAITS_GPU.fetch_add(1, Ordering::Relaxed);
+                HELD_CPU_WAITS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let pre_on_c = b.pre_on_c && pre.is_some();
+        let (xdep, xwhy) = (b.xq.0, b.xq.1);
+        let xq = xq_tracking().then_some(XqBatch { compute: p.xq_c, on_c, acb: acb_id(&p.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
+        let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+        let mut acts: Vec<Action> = Vec::new();
+        // (A prologue on the compute queue: its uploads count once it completed.)
+        if pre_on_c && !b.fe2_up.is_empty() {
+            let (up, gens) = (b.fe2_up.clone(), gens.clone());
+            acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
+        }
+        let rc1 = rc0.map(|t| (t.elapsed().as_nanos() as u64, std::time::Instant::now()));
+        let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
+        let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
+        let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
+            if DEVICE_LOST.load(Ordering::Relaxed) {
+                return None;
+            }
+            // (Deferred recording: `submit_specs` plays the lists.)
+            Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+        });
+        let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
+        if !b.watch_tags.is_empty() {
+            crate::info!("watch batch #{seq} [{}] (closed): {}", p.name, b.watch_tags.join("; "));
+        }
+        if cpu_wait > 0 {
+            let mut l = CPU_WAIT_LOG.lock();
+            if l.len() >= 64 {
+                l.pop_front();
+            }
+            l.push_back((seq, cpu_wait));
+        }
+        seqs.push((b.slot, seq));
+        if !b.fe2_up.is_empty() && !pre_on_c {
+            // (`tune fuse_war` 4 and 5: before the pages count as current for later readers.)
+            if fw_up_on() {
+                fw_up_mark(&b.fe2_up, seq);
+            }
+            super::fe2::uploaded(&b.fe2_up, &gens, fe2_ep);
+        }
+        if !b.fe2_spans.is_empty() {
+            note_span_uses(&b.fe2_spans, seq);
+        }
+        if let Some(o) = &own {
+            super::resident::own_submitted(o, seq);
+        }
+        super::forward::submitted(&b.forward_ids, seq);
+        if !b.races.is_empty() {
+            let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
+            race_queued(b.races, seq, cpw_submit);
+        }
+        if !b.dt.is_empty() {
+            super::drawtrace::submitted(seq, b.dt);
+        }
+        super::precache::submitted(&b.shared, seq);
+        super::resident::submitted(&b.res_pages, seq);
+        INFLIGHT.note_ranges(seq, &b.writes);
+        crate::cullread::note_submitted(seq, &b.writes);
+        note_track_writes(seq, b.writes.iter());
+        drop(note_gate);
+        journal_note(&b.writes, &p.name);
+        crate::hostcensus::gpu_wrote(seq, &b.writes);
+        if !super::resident::mirror_mode() {
+            super::resident::gpu_wrote(&b.writes);
+        }
+        if super::tune::race_checks() {
+            note_race_writes(seq, &b.writes);
+            clear_open_writes_for(p.race_id, Some(&b.writes));
+        }
+        super::precache::invalidate_ranges_except(&b.writes, &b.kept);
+        // (After its writes are noted, as `submit_for` does.)
+        for (a, v, n) in b.promises {
+            super::cp::promise(seq, a, v, n, false, p.view);
+        }
+        first = first.or(Some(seq));
+        last = Some(seq);
+        writes.push((seq, b.writes));
+        if let Some((b4, pu, t)) = rc2 {
+            super::runcensus::note_commit_split(b4, pu, t.elapsed().as_nanos() as u64);
+        }
+    }
+    if count != 0 {
+        p.mailbox.lock().push(Applied::Pushed { seqs, writes, batches: count, last });
+    }
+    (first, last)
+}
+
+/// A packed chunk that will not be pushed (its run was cancelled before its turn): the global half
+/// of `Exec::discard_closed`; the device resets stay with the executor (`Exec::apply_parked`).
+pub(super) fn drop_packed(p: Packed) {
+    let mut slots = Vec::with_capacity(p.batches.len());
+    for (b, ps) in &p.batches {
+        super::forward::drop_checks(&b.forward_ids);
+        super::forward::drop_entries(&b.forward_ids);
+        super::resident::dropped(&b.res_pages);
+        if super::tune::race_checks() {
+            clear_open_writes_for(p.race_id, Some(&b.writes));
+        }
+        slots.push(ps.slot);
+    }
+    if !slots.is_empty() {
+        p.mailbox.lock().push(Applied::Dropped { slots });
+    }
+}
+
 /// Slot sequence of a batch closed but not yet submitted.
 const PENDING: u64 = u64::MAX;
 /// Batch slots a deferred executor may create (16 instead: level at Doran,
@@ -16711,6 +16930,9 @@ impl Exec {
                 sync_culprit: None,
                 deferred: false,
                 par_worker: false,
+                parked: 0,
+                parked_writes: super::ranges::Ranges::new(),
+                mailbox: std::sync::Arc::new(Mutex::new(Vec::new())),
                 ui_sub: None,
                 ui_job: None,
                 up_plan: None,
@@ -16992,6 +17214,11 @@ impl Exec {
         // call, so a try costs nothing while memory is out.)
         self.pre_failed = false;
         self.label_open = false;
+        // (`tune turn_commit`: slots whose batches were pushed meanwhile are free again before the
+        // search below; before the open generation is set, which a last apply would reset.)
+        if self.parked > 0 {
+            self.apply_parked();
+        }
         // Imports looked up from now on belong to this batch (`reap_spans`).
         if self.open_gen.load(Ordering::Relaxed) == u64::MAX {
             self.open_gen.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -17027,6 +17254,9 @@ impl Exec {
                             None => match next(&|s: &Slot| s.seq != PENDING) {
                                 Some(k) => self.cur = k,
                                 None => {
+                                    if self.parked > 0 {
+                                        super::par::COMMIT[11].fetch_add(1, Ordering::Relaxed);
+                                    }
                                     self.stop("no batch slot");
                                     return;
                                 }
@@ -21832,7 +22062,7 @@ impl Exec {
         }
         let done = done_seq();
         self.inflight.prune(done);
-        let written = |s: &Self, r: (u64, u64)| s.pending.overlaps(r.0, r.1) || s.inflight.latest(&[r], done).is_some() || INFLIGHT.latest(&[r]).is_some();
+        let written = |s: &Self, r: (u64, u64)| s.pending.overlaps(r.0, r.1) || s.inflight.latest(&[r], done).is_some() || INFLIGHT.latest(&[r]).is_some() || (s.parked > 0 && s.parked_writes.overlaps(r.0, r.1));
         let mut hit: Vec<&super::desc::Tsharp> = Vec::new();
         for (r, t) in textures {
             if self.tex_clean.contains(r) {
@@ -23061,7 +23291,16 @@ impl Exec {
     /// Whether a closed batch not yet submitted (a deferred executor's)
     /// writes into `reads`.
     fn closed_overlap(&self, reads: &[(u64, u64)]) -> bool {
-        (!self.closed.is_empty() && self.closed.iter().any(|b| b.writes.overlaps_any(reads))) || (!self.held_extra.is_empty() && self.held_extra.overlaps_any(reads))
+        if (!self.closed.is_empty() && self.closed.iter().any(|b| b.writes.overlaps_any(reads))) || (!self.held_extra.is_empty() && self.held_extra.overlaps_any(reads)) {
+            return true;
+        }
+        // (`tune turn_commit`: batches of its parked chunks count as its own unsubmitted writes
+        // until their push is applied.)
+        if self.parked > 0 && self.parked_writes.overlaps_any(reads) {
+            PARKED_READ_STOPS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// A CP memory write that follows earlier GPU work, performed by the GPU
@@ -24871,15 +25110,113 @@ impl Exec {
                 super::runcensus::note_commit_split(b4, pu, t.elapsed().as_nanos() as u64);
             }
         }
-        // (A worker's: its next chunks find none of these open.)
-        if self.par_worker && !self.held {
+        // (A worker's: its next chunks find none of these open; not while batches of its are
+        // parked, `tune turn_commit`: they belong to those.)
+        if self.par_worker && !self.held && self.parked == 0 {
             self.held_promises.clear();
         }
         // (Closed batches left, a held run's: their imports are still to be kept.)
-        if !self.recording && self.closed.is_empty() {
+        if !self.recording && self.closed.is_empty() && self.parked == 0 {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         last
+    }
+
+    /// A worker's chunk is recorded (`tune turn_commit`): its closed batches packed for another
+    /// thread's push, the chunk's own thread goes on. None (the caller submits as before) for a
+    /// held executor, at shutdown, with `tune rec_up` poison pending (its step needs this executor
+    /// at queue time), or when a batch has CPU effects (`fallback`, `eager_action`: `cpu_action_seq`
+    /// must be exact before the next chunk records). The slots stay `PENDING` until the push's
+    /// results are applied (`apply_parked`), so none is picked meanwhile.
+    pub(super) fn pack_closed(&mut self) -> Option<Packed> {
+        if self.held || super::shutting_down() || !self.rec_up_gens.is_empty() {
+            return None;
+        }
+        if self.closed.iter().any(|b| b.fallback.is_some() || b.eager_action.is_some()) {
+            return None;
+        }
+        let list = std::mem::take(&mut self.closed);
+        let mut batches = Vec::with_capacity(list.len());
+        for b in list {
+            let s = &self.slots[b.slot];
+            let (cmd, fence, queries, bq) = (s.cmd, s.fence, s.queries, s.bq);
+            let reset = self.slot_reset(b.slot);
+            // (Now, not at the push: evicting early is always safe, late is not, the chunk goes on.)
+            self.clean_evict(b.writes.iter());
+            self.parked_writes.extend(&b.writes);
+            self.parked += 1;
+            let slot = b.slot;
+            batches.push((b, PackedSlot { slot, cmd, fence, queries, bq, reset }));
+        }
+        PARKED_MAX.fetch_max(self.parked as u64, Ordering::Relaxed);
+        Some(Packed { batches, name: self.name.clone(), xq_c: self.xq_c, race_id: self.race_id, view: self.promise_view(), mailbox: self.mailbox.clone() })
+    }
+
+    /// Applies what the pushes of its parked batches left in the mailbox (`push_packed`,
+    /// `drop_packed`): the slots' sequences, the in-flight log, the generation count, the last
+    /// sequence; the device resets of dropped ones. At a chunk's start and a batch's begin.
+    pub(super) fn apply_parked(&mut self) {
+        if self.parked == 0 {
+            return;
+        }
+        let list = std::mem::take(&mut *self.mailbox.lock());
+        for a in list {
+            match a {
+                Applied::Pushed { seqs, writes, batches, last } => {
+                    for (s, seq) in seqs {
+                        self.slots[s].seq = seq;
+                        if seq == 0 {
+                            // (Shutdown: never queued, nothing to reset behind.)
+                            self.slots[s].reset_pending = false;
+                        }
+                    }
+                    self.own_gen += writes.len() as u64;
+                    for (seq, w) in writes {
+                        self.inflight.insert_all(seq, &w);
+                    }
+                    if let Some(l) = last {
+                        self.last_seq = self.last_seq.max(l);
+                    }
+                    self.parked -= batches.min(self.parked);
+                }
+                Applied::Dropped { slots } => {
+                    let c = ctx();
+                    for slot in &slots {
+                        let s = &mut self.slots[*slot];
+                        unsafe {
+                            c.device.reset_command_buffer(s.cmd, vk::CommandBufferResetFlags::empty()).ok();
+                            c.device.reset_command_buffer(s.pre, vk::CommandBufferResetFlags::empty()).ok();
+                            c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+                        }
+                        s.homes.clear();
+                        s.keep.clear();
+                        if !s.sw_checks.is_empty() {
+                            SW3[1].fetch_add(s.sw_checks.len() as u64, Ordering::Relaxed);
+                            s.sw_checks.clear();
+                        }
+                        s.reset_pending = false;
+                        s.seq = 0;
+                    }
+                    self.parked -= slots.len().min(self.parked);
+                }
+            }
+        }
+        if self.parked == 0 {
+            self.parked_writes.clear();
+            // (A worker's: its next chunks find none of these open, as `submit_closed_list` leaves it.)
+            if self.par_worker && !self.held {
+                self.held_promises.clear();
+            }
+            // (While it records, its older value stays: the safe side.)
+            if !self.recording && self.closed.is_empty() {
+                self.open_gen.store(u64::MAX, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The sequence of the last batch this queue queued as far as it has applied (the order check).
+    pub fn last_seq_now(&self) -> u64 {
+        self.last_seq
     }
 
     /// Submits the first `n` batches this deferred executor closed (a held run's chunk or the
@@ -24959,8 +25296,11 @@ impl Exec {
             }
             s.seq = 0;
         }
-        self.held_promises.clear();
-        if !self.recording {
+        // (Not while batches of its are parked, `tune turn_commit`: they belong to those.)
+        if self.parked == 0 {
+            self.held_promises.clear();
+        }
+        if !self.recording && self.parked == 0 {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
     }

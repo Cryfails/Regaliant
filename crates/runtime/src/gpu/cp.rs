@@ -3198,6 +3198,8 @@ impl Cp {
 
     pub fn chunk_start(&mut self) {
         if let Some(e) = self.exec.as_mut() {
+            // (`tune turn_commit`: what the pushes of its parked batches left; at once when none.)
+            e.apply_parked();
             e.stopped = false;
             e.stop_why = "";
         }
@@ -3817,6 +3819,18 @@ impl Cp {
     /// in program order); the last one's sequence.
     pub fn worker_submit(&mut self) -> Option<u64> {
         self.exec.as_mut().and_then(|e| e.submit_closed())
+    }
+
+    /// The batches this worker closed packed for another thread's push (`tune turn_commit`,
+    /// `Exec::pack_closed`); None: submit them as before.
+    pub(super) fn worker_pack(&mut self) -> Option<super::exec::Packed> {
+        self.exec.as_mut().and_then(|e| e.pack_closed())
+    }
+
+    /// The last sequence this command processor's executor has applied (`tune turn_commit` 2: the
+    /// order check).
+    pub fn last_seq_now(&self) -> u64 {
+        self.exec.as_ref().map_or(0, |e| e.last_seq_now())
     }
 
     /// A chunk `part` (chunk index + 1) of a run begins on this worker from `from`: with `reg`, the
@@ -5062,6 +5076,9 @@ impl Cp {
             ev_publish(&mut self.exec, pr, i, !last);
         }
         self.submit_gpu("par");
+        if run.commit_mode() == 2 {
+            run.note_main_seq(i, self.last_seq_now());
+        }
         run.grant(i);
         let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
         let (done, waited) = run.collect(i);
@@ -5087,6 +5104,12 @@ impl Cp {
                 }
                 if super::runcensus::on() {
                     run.census_end();
+                }
+                // (`tune turn_commit`: the figure of the run census's line without it; at 2 nothing
+                // may be left parked.)
+                run.note_crit();
+                if run.commit_mode() == 2 {
+                    run.check_empty();
                 }
                 self.par = None;
             }
@@ -5736,6 +5759,9 @@ impl Cp {
         // (`tune run_events`: its own part's writes known; what it records past the run comes later.)
         ev_publish(&mut self.exec, &mut pr, 0, false);
         self.submit_gpu("par");
+        if pr.run.commit_mode() == 2 {
+            pr.run.note_main_seq(0, self.last_seq_now());
+        }
         pr.run.grant(0);
         let end_state = pr.end_state.take().unwrap();
         let end_unknown = std::mem::take(&mut pr.end_unknown);
@@ -5796,6 +5822,9 @@ impl Cp {
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
+            if pr.run.commit_mode() == 2 {
+                pr.run.note_main_seq(i, self.last_seq_now());
+            }
             pr.run.grant(i);
             let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
             let (done, waited) = pr.run.collect(i);

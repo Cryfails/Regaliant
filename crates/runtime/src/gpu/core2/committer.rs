@@ -453,7 +453,8 @@ impl Committer {
         }
         let trc = tsc();
         let mut up_dep = 0u64;
-        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed, &mut up_dep, out.pre.as_ref());
+        let mut pre_clears: Vec<super::super::images::FastClear> = Vec::new();
+        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed, &mut up_dep, &mut pre_clears, out.pre.as_ref());
         ph_add(PH_RESULT, trc);
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
@@ -643,8 +644,10 @@ impl Committer {
     /// recorded the packets before it; `wlog` its position write log. S5, after 4h, the checks of the
     /// piece's uploaded ranges only (`Packed::uploads`, `tune core2_up` read once here): a page front end
     /// 4 holds now, and an unfinished writer on the other device queue (level 1 re-records; at level 2
-    /// `up_dep` is raised to its batch, the caller orders the first batch after it).
-    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64, pre: Option<&exec::PreCheck>) -> Option<Rerecord> {
+    /// `up_dep` is raised to its batch, the caller orders the first batch after it). Lane DCL: the fast clears the
+    /// committer is to record before the piece's batches (deferred clears, `tune core2_aclr` 2, and ImagePending
+    /// hits resolved at commit, `tune core2_x3i` 1) are put in `pre_clears`, taken from the cache.
+    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64, pre_clears: &mut Vec<super::super::images::FastClear>, pre: Option<&exec::PreCheck>) -> Option<Rerecord> {
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
         }
@@ -655,11 +658,16 @@ impl Committer {
             return Some(Rerecord::ImageMap);
         }
         // (Lane fclr: the fast clears the piece adopted are pending by design; `take_adopted` checks them last.)
+        let mut s4: Vec<super::super::images::ImageKey> = Vec::new();
         if !reads.image_keys.is_empty() && (if reads.adopted.is_empty() { super::super::images::pending_hit(&reads.image_keys) } else { super::super::images::pending_hit_except(&reads.image_keys, &reads.adopted) }) {
-            if super::super::tune::core2_x3n() == 1 {
-                super::rr3::ip_keys(reads);
+            // (Lane DCL, `tune core2_x3i` 1: the hit images the piece first used at a resolving site are resolved by the
+            // committer before the piece's batches (S4); at 0 this is as it was.)
+            if !(super::super::tune::core2_x3i() == 1 && Self::s4_keys(reads, &mut s4)) {
+                if super::super::tune::core2_x3n() == 1 {
+                    super::rr3::ip_keys(reads);
+                }
+                return Some(Rerecord::ImagePending);
             }
-            return Some(Rerecord::ImagePending);
         }
         // (A target bound on metadata a fast clear is pending on under another image: the claim moves
         // that clear to this target, which the recorder could not see.)
@@ -800,9 +808,35 @@ impl Committer {
         }
         // (Lane fclr, `tune core2_aclr` 1, last, so that nothing can fail after it: the fast clears the piece
         // adopted are checked as adopted and taken under one lock; else the piece is recorded again.)
-        if !reads.adopted.is_empty() || !reads.words.is_empty() {
-            let fail = super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words));
-            if fail != super::super::images::AdoptFail::None {
+        if !reads.adopted.is_empty() || !reads.words.is_empty() || !s4.is_empty() {
+            // (Lane DCL: a piece with deferred clears or S4 keys is taken by `Images::take_at_commit`; any other as before.)
+            let res: Result<(), (super::super::images::AdoptFail, bool)> = if reads.defer.is_empty() && s4.is_empty() {
+                let fail = super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words));
+                if fail == super::super::images::AdoptFail::None { Ok(()) } else { Err((fail, false)) }
+            } else {
+                match super::super::images::with(|im| im.take_at_commit(&reads.adopted, &reads.words, &reads.defer, &s4, &reads.metas, &reads.first)) {
+                    Ok(clears) => {
+                        exec::dcl_add(exec::D_COMMIT_PIECES, 1);
+                        exec::dcl_add(exec::D_COMMIT_TAKEN, clears.len() as u64);
+                        if !s4.is_empty() {
+                            exec::dcl_add(exec::D_S4_PIECES, 1);
+                            exec::dcl_add(exec::D_S4_KEYS, s4.len() as u64);
+                        }
+                        *pre_clears = clears;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err((fail, is_s4)) = res {
+                if fail == super::super::images::AdoptFail::Claimed {
+                    exec::dcl_add(exec::D_COMMIT_CLAIMED, 1);
+                }
+                if is_s4 {
+                    // (An S4 key failed the final lock: the piece is given back for ImagePending, as without S4.)
+                    exec::dcl_add(exec::D_S4_FAIL, 1);
+                    return Some(Rerecord::ImagePending);
+                }
                 // (`tune core2_l2n` 1, counting only: which test failed.)
                 if super::super::tune::core2_l2n() != 0 {
                     use super::super::images::AdoptFail as F;
@@ -821,9 +855,64 @@ impl Committer {
                 }
                 return Some(Rerecord::ClearChanged);
             }
-            exec::fclr_add(exec::FC_ADOPT_TAKEN, 1);
+            if !reads.adopted.is_empty() || !reads.words.is_empty() {
+                exec::fclr_add(exec::FC_ADOPT_TAKEN, 1);
+            }
         }
         None
+    }
+
+    /// Lane DCL (`tune core2_x3i` 1), check 4e: the images of the piece with a fast clear or an overwrite pending
+    /// that it did not adopt, under one images lock. True, with them in `out`, when the committer may resolve them
+    /// itself before the piece's batches: each was first used at a resolving site with nothing of its own noted (the
+    /// first-use record), has a pending clear with a known value and no overwrite, and its image and metadata
+    /// exist. False (counted by the first reason) leaves the ImagePending verdict as without S4.
+    fn s4_keys(reads: &ReadSet, out: &mut Vec<super::super::images::ImageKey>) -> bool {
+        if reads.first.is_empty() {
+            exec::dcl_add(exec::D_S4_REF_NOREC, 1);
+            return false;
+        }
+        let r: Result<Vec<super::super::images::ImageKey>, usize> = super::super::images::with(|im| {
+            let mut keys = Vec::new();
+            for k in &reads.image_keys {
+                if reads.adopted.iter().any(|a| a.0 == *k) {
+                    continue;
+                }
+                let clear = im.pending_clear_of(*k);
+                let over = im.overwrites_pending(std::slice::from_ref(k));
+                if clear.is_none() && !over {
+                    continue;
+                }
+                if !reads.first.iter().any(|f| f.0 == *k) {
+                    return Err(exec::D_S4_REF_FIRST);
+                }
+                let Some(e) = clear else {
+                    return Err(exec::D_S4_REF_OVER);
+                };
+                if e.1.is_none() {
+                    return Err(exec::D_S4_REF_UNKNOWN);
+                }
+                if over {
+                    return Err(exec::D_S4_REF_OVER);
+                }
+                if im.fast_clear_of(*k, e.0, e.1, e.2, e.3).is_none() {
+                    return Err(exec::D_S4_REF_MISSING);
+                }
+                keys.push(*k);
+            }
+            Ok(keys)
+        });
+        match r {
+            Ok(keys) if !keys.is_empty() => {
+                *out = keys;
+                true
+            }
+            Ok(_) => false,
+            Err(why) => {
+                exec::dcl_add(why, 1);
+                false
+            }
+        }
     }
 
     /// Core2 X4H, counting: a check 4h hit is counted by where it lies. Outside: a write of the

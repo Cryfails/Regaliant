@@ -161,7 +161,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     let fwd = super::super::forward::chunk_take();
     if out.packed.is_some() {
         let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid: u.foreign.as_ref().map_or(vid, |f| f.id), piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own, foreign: u.foreign }).collect();
-        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions };
+        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions, cpu_tags: kept.cpu_tags, rec_end_seq: kept.rec_end_seq, pend_gen0: kept.pend_gen0, raw_placed: kept.raw_placed };
         out.writes.wlog = wlog;
         out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod, stores: kept.stores };
         out.fwd = fwd;

@@ -586,11 +586,17 @@ impl Committer {
             return Some(Rerecord::ImageMap);
         }
         if !reads.image_keys.is_empty() && super::super::images::pending_hit(&reads.image_keys) {
+            if super::super::tune::core2_x3n() == 1 {
+                super::rr3::ip_keys(reads);
+            }
             return Some(Rerecord::ImagePending);
         }
         // (A target bound on metadata a fast clear is pending on under another image: the claim moves
         // that clear to this target, which the recorder could not see.)
         if reads.metas.iter().any(|&(k, meta, _)| super::super::images::pending_meta_hit(meta) && super::super::images::with(|im| im.meta_pending_elsewhere(k, meta))) {
+            if super::super::tune::core2_x3n() == 1 {
+                super::rr3::ip_metas(reads);
+            }
             return Some(Rerecord::ImagePending);
         }
         // Check 4f (draft 1g): the versions the piece made are confirmed first, then each version it
@@ -629,11 +635,21 @@ impl Committer {
                     super::count_cd_served();
                 }
             }
+            if super::super::tune::core2_x3n() == 1 {
+                super::rr3::cd_split(reads, &h, s0);
+            }
             return Some(Rerecord::CardData);
         }
         if exec::hist_effect_hit(&reads.placed, s0) {
             Self::effect_hit_count(&reads.placed, s0, packed);
+            if super::super::tune::core2_x3n() == 1 {
+                super::rr3::efx_split(reads, s0);
+            }
             return Some(Rerecord::EffectOverlap);
+        }
+        // (Counting, `core2_x3n` 1 and `core2_x3p` 1: the old wide set tested on a piece with no hit.)
+        if super::super::tune::core2_x3n() == 1 && super::super::tune::core2_x3p() == 1 {
+            super::rr3::efx_shadow(reads, s0);
         }
         let level = super::super::tune::core2_up();
         if level != 0 {

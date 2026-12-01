@@ -9701,6 +9701,11 @@ pub(super) fn hist_effect_hit(placed: &super::ranges::Ranges, s0: u64) -> bool {
     hist_find(placed, s0, |w, gpu| w == Who::CpEffect || !gpu).is_some()
 }
 
+/// Core2 X3N, counting: check 4h's test returning the entry it found.
+pub(super) fn hist_effect_find(placed: &super::ranges::Ranges, s0: u64) -> Option<HistHit> {
+    hist_find(placed, s0, |w, gpu| w == Who::CpEffect || !gpu)
+}
+
 /// Core2 X4H: check 4h's test split by queue. `other` true: only the entries another queue than the
 /// graphics queue made (a compute queue's CP effects and CPU writes); false: only the committer's own
 /// (`Who::CpuWrite` and `Who::CpEffect` made on the graphics queue).
@@ -12184,6 +12189,13 @@ pub(super) struct Rec2Kept {
     pub metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
     /// Its storage image bindings, noted for the commit (`images::rec_take_stores`).
     pub stores: Vec<super::images::StoreNote>,
+    /// `tune core2_x3n` (counting): the CPU reads by kind with the sequence at the read, the
+    /// sequence at the end of the record, the pending generation at its start and the placed
+    /// pairs as (start, length). Empty or 0 while the tune is 0.
+    pub cpu_tags: Vec<(u64, u64, u8, u64)>,
+    pub rec_end_seq: u64,
+    pub pend_gen0: u64,
+    pub raw_placed: Vec<(u64, u64)>,
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -15466,6 +15478,13 @@ pub struct Exec {
     held_reads: Vec<(u64, u64)>,
     /// Each held read's kind (`HELD_READ_KINDS`), with `DS_TRACE_PAST_DROPS`.
     held_kinds: Vec<u8>,
+    /// Core2 (`tune core2_x3n`, counting): a recorder's CPU reads by kind (`rr3::KINDS`) with the
+    /// sequence at the read; only pushed while `rec2_tag_on`.
+    rec2_tags: Vec<(u64, u64, u8, u64)>,
+    /// `tune core2_x3n` as `rec2_begin` read it.
+    rec2_tag_on: bool,
+    /// The image cache's pending generation at `rec2_begin` (only while `rec2_tag_on`).
+    rec2_pend0: u64,
     /// GPU-performed CP writes recorded while held (diagnostics).
     cp_written: Vec<(u64, u64)>,
     /// Held past a label wait (`past_begin_growing`): a slot still holding
@@ -17741,6 +17760,9 @@ impl Exec {
                 held_promises: Vec::new(),
                 held_reads: Vec::new(),
                 held_kinds: Vec::new(),
+                rec2_tags: Vec::new(),
+                rec2_tag_on: false,
+                rec2_pend0: 0,
                 cp_written: Vec::new(),
                 past_grow: false,
                 rec_up: 0,
@@ -20987,8 +21009,14 @@ impl Exec {
         } else if self.rec2 {
             // (As at `bind_stage`: the words a planner version served are not CPU reads.)
             match super::forward::uncovered_served(reads) {
-                Some(left) => self.held_reads.extend_from_slice(&left),
-                None => self.held_reads.extend_from_slice(reads),
+                Some(left) => {
+                    self.held_reads.extend_from_slice(&left);
+                    self.rec2_tag(0, left.iter().copied());
+                }
+                None => {
+                    self.held_reads.extend_from_slice(reads);
+                    self.rec2_tag(0, reads.iter().copied());
+                }
             }
         }
         // Within their mappings (unbounded descriptors reach far past them),
@@ -21906,6 +21934,7 @@ impl Exec {
         }
         if self.rec2 {
             self.held_reads.push((base, size));
+            self.rec2_tag(1, std::iter::once((base, size)));
         }
         let al = base & !15;
         let bias = base - al;
@@ -23248,6 +23277,7 @@ impl Exec {
         if self.held || self.rec2 {
             // Textures are taken from guest memory as it is now.
             self.held_reads.extend(textures.iter().map(|x| x.0));
+            self.rec2_tag(2, textures.iter().map(|x| x.0));
             self.note_kinds(1, textures.len());
         }
         if textures.is_empty() || super::tune::skip_steps() & 1 != 0 {
@@ -23426,6 +23456,7 @@ impl Exec {
             // Read now, checked at the commit against everything pushed or written since the claim
             // (`core2::committer`, check 4g). No wait, no release, no write-back.
             self.held_reads.extend_from_slice(reads);
+            self.rec2_tag(3, reads.iter().copied());
             return false;
         }
         if super::tune::title_waits() != 0 {
@@ -25344,6 +25375,7 @@ impl Exec {
         snap_count(n, !reuse);
         if held_ok || self.rec2 {
             self.held_reads.push((base, size));
+            self.rec2_tag(4, std::iter::once((base, size)));
             self.note_kinds(2, 1);
             if held_ok {
                 HELD_SNAPS[0].fetch_add(1, Ordering::Relaxed);
@@ -26133,6 +26165,9 @@ impl Exec {
     /// ranges, its own image-cache notes, the images its commands use) starts empty. The read set
     /// is `held_reads`, the placed ranges `past_ranges`, as the held executors keep them.
     pub(super) fn rec2_begin(&mut self) {
+        self.rec2_tag_on = super::tune::core2_x3n() == 1;
+        self.rec2_tags.clear();
+        self.rec2_pend0 = if self.rec2_tag_on { super::images::pending_gen() } else { 0 };
         self.held_reads.clear();
         self.held_kinds.clear();
         self.held_clears.clear();
@@ -26160,6 +26195,22 @@ impl Exec {
         let mut keys = std::mem::take(&mut self.held_keys);
         keys.extend(stores.iter().map(|s| s.key));
         let mut placed = std::mem::take(&mut self.past_ranges);
+        // (`tune core2_x3n`, counting: the data the commit checks split by; the placed pairs as
+        // (start, length) whatever `core2_x3p` is.)
+        let (cpu_tags, rec_end_seq, raw_placed) = if self.rec2_tag_on {
+            self.rec2_tag_on = false;
+            let raw: Vec<(u64, u64)> = placed.iter().map(|&(lo, hi)| (lo, hi.saturating_sub(lo))).collect();
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if !raw.is_empty() && LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+                let lo = placed.iter().map(|p| p.0).min().unwrap_or(0);
+                let end = placed.iter().map(|p| p.1).max().unwrap_or(0);
+                let sum = placed.iter().map(|p| p.0.saturating_add(p.1)).max().unwrap_or(0);
+                crate::info!("core2 x3n: placed ranges of a piece: {} pairs, lowest start {lo:#x}, highest end read as (start, end) {end:#x}, read as (start, length) {sum:#x}", placed.len());
+            }
+            (std::mem::take(&mut self.rec2_tags), next_seq(), raw)
+        } else {
+            (Vec::new(), 0, Vec::new())
+        };
         // `tune core2_x3p` 1: `past_ranges` holds (start, end); the recorder reads pairs as
         // (start, length). Hand them on as (start, length).
         if super::tune::core2_x3p() == 1 {
@@ -26175,6 +26226,10 @@ impl Exec {
             over: std::mem::take(&mut self.held_over),
             metas: std::mem::take(&mut self.rec2_metas),
             stores,
+            cpu_tags,
+            rec_end_seq,
+            pend_gen0: self.rec2_pend0,
+            raw_placed,
         }
     }
 
@@ -26462,7 +26517,18 @@ impl Exec {
     pub fn note_held_reads(&mut self, reads: &[(u64, u64)], kind: u8) {
         if self.held || self.rec2 {
             self.held_reads.extend_from_slice(reads);
+            self.rec2_tag(5, reads.iter().copied());
             self.note_kinds(kind, reads.len());
+        }
+    }
+
+    /// Core2 (`tune core2_x3n`, counting): notes a recorder's CPU reads of kind `kind` with the
+    /// sequence at the read. Nothing while the tune is 0.
+    #[inline]
+    fn rec2_tag(&mut self, kind: u8, reads: impl Iterator<Item = (u64, u64)>) {
+        if self.rec2_tag_on {
+            let s = next_seq();
+            self.rec2_tags.extend(reads.map(|(a, n)| (a, n, kind, s)));
         }
     }
 
@@ -27133,8 +27199,14 @@ impl Exec {
             // (A core2 recorder keeps what the stage read from memory except the words a planner
             // version served: those are checked as versions at the commit, 4f, not as CPU reads, 4g.)
             match super::forward::uncovered_served(&found.reads) {
-                Some(left) => self.held_reads.extend_from_slice(&left),
-                None => self.held_reads.extend_from_slice(&found.reads),
+                Some(left) => {
+                    self.held_reads.extend_from_slice(&left);
+                    self.rec2_tag(6, left.iter().copied());
+                }
+                None => {
+                    self.held_reads.extend_from_slice(&found.reads);
+                    self.rec2_tag(6, found.reads.iter().copied());
+                }
             }
         }
         super::images::BINDING_SHADER.with(|s| s.set(p.addr));

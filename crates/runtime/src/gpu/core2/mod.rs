@@ -11,6 +11,7 @@ pub mod ind;
 pub mod piece;
 pub mod planner;
 pub mod recorder;
+pub mod rr3;
 pub mod sets;
 pub mod versions;
 
@@ -320,6 +321,7 @@ pub fn reset() {
     ind::reset();
     copy::reset();
     cplan::reset();
+    rr3::reset();
 }
 
 /// The reason core2 cannot run with the current switches, or None. Diagnostic and test modes,
@@ -449,7 +451,7 @@ fn cmd_source_report(flips: f64) -> String {
 /// The `core2` line of `profile report` (empty while it never ran).
 pub fn report() -> String {
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(BASE_FRAMES.load(Ordering::Relaxed)).max(1) as f64;
-    let ind = ind::report(flips) + &copy::report(flips) + &copy::cover_report(flips) + &cplan::report(flips);
+    let ind = ind::report(flips) + &copy::report(flips) + &copy::cover_report(flips) + &cplan::report(flips) + &rr3::report(flips);
     if c(C_SUBS) == 0 && c(C_CM_PIECES) == 0 {
         return ind;
     }

@@ -422,6 +422,12 @@ pub fn pending_meta_hit(meta: u64) -> bool {
     })
 }
 
+/// The generation of the published pending set (`pending_hit`): it moves when the fast clears or the
+/// overwrites pending change. Core2 (`tune core2_x3n`, counting) reads it at a recorder's start.
+pub fn pending_gen() -> u64 {
+    PENDING_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether any of `keys` has a fast clear or an overwrite reload pending
 /// (`clears_pending || overwrites_pending` without the cache's lock).
 pub fn pending_hit(keys: &[ImageKey]) -> bool {
@@ -6156,6 +6162,19 @@ impl Images {
     /// Whether a fast clear is pending on metadata `meta` under another image than `key`.
     pub fn meta_pending_elsewhere(&self, key: ImageKey, meta: u64) -> bool {
         self.pending_clears.iter().any(|(k, v)| *k != key && v.0 == meta)
+    }
+
+    /// Core2 (`tune core2_x3n`, counting): what is pending on image `k`: (a fast clear, an overwrite
+    /// reload, the fast clear's value known).
+    pub fn pending_info(&self, k: ImageKey) -> (bool, bool, bool) {
+        let c = self.pending_clears.get(&k);
+        (c.is_some(), self.overwritten_keys.contains(&k), c.is_some_and(|v| v.1.is_some()))
+    }
+
+    /// Core2 (`tune core2_x3n`, counting): `meta_pending_elsewhere`, with whether the clear's value is
+    /// known (None: no such clear).
+    pub fn meta_pending_info(&self, key: ImageKey, meta: u64) -> Option<bool> {
+        self.pending_clears.iter().find(|(k, v)| **k != key && v.0 == meta).map(|(_, v)| v.1.is_some())
     }
 
     /// The metadata image `k` was last bound with (`meta_now`).

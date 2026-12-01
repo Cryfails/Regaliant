@@ -63,6 +63,12 @@ pub struct CVersion {
     /// Not 0: the queue's state or command words were not as planned when its command processor
     /// reached the submission (`BAD_*`).
     pub bad: AtomicU8,
+    /// The sequence of the batch of its queue's executor that holds the dispatch, set when that
+    /// batch is pushed (`date`); 0: not dated.
+    pub seq: AtomicU64,
+    /// The writes of that batch at packets after the dispatch that overlap the destination
+    /// (address, bytes), set before `seq`.
+    pub wr: Mutex<Vec<(u64, u64)>>,
 }
 
 /// A label write of a compute queue's walk and the versions live at it: the label writes later in
@@ -344,6 +350,30 @@ pub fn version_here() -> Option<(Arc<CVersion>, Arc<QC>)> {
     let at = PKT.with(|c| c.get());
     let v = IDX.read().as_ref()?.get(&(q, sub, at))?.clone()?;
     Some((v, c))
+}
+
+/// The packet the compute command processor on this thread is at (`set_packet`).
+#[inline]
+pub fn packet() -> u64 {
+    PKT.with(|c| c.get())
+}
+
+/// A batch of a compute executor was pushed with sequence `seq` (T10, the push sites in `exec`):
+/// `pkts` are the (queue, submission, packet) of its dispatches a plan versioned, `log` the writes it
+/// noted from the first of them on, in order (packet, address, bytes; a zero-length entry marks a
+/// versioned dispatch). Each version found is dated with `seq`, and keeps the writes noted after its
+/// mark over its destination (the batch may call buffers at lower addresses: the order is the log's,
+/// not the packet address's). A batch that is dropped is not dated.
+pub fn date(pkts: &[(u32, u64, u64)], log: &[(u64, u64, u64)], seq: u64) {
+    let g = IDX.read();
+    let Some(m) = g.as_ref() else { return };
+    for &(q, sub, pos) in pkts {
+        let Some(Some(v)) = m.get(&(q, sub, pos)) else { continue };
+        let (lo, hi) = (v.dst.0, v.dst.0 + v.dst.1);
+        let from = log.iter().position(|l| l.0 == pos && l.1 == 0 && l.2 == 0).map_or(log.len(), |k| k + 1);
+        *v.wr.lock() = log[from..].iter().filter(|l| l.2 != 0 && l.1 < hi && lo < l.1 + l.2).map(|l| (l.1, l.2)).collect();
+        v.seq.store(seq, Ordering::Release);
+    }
 }
 
 /// Whether this thread is a compute command processor `cplan` follows (a cheap test for the
@@ -789,6 +819,8 @@ impl Walker<'_> {
                         inputs,
                         through,
                         bad: AtomicU8::new(0),
+                        seq: AtomicU64::new(0),
+                        wr: Mutex::new(Vec::new()),
                     });
                     pv.live.push(Live { id, dst: v.dst, words: Some(words), unsure: false, ver: Some(v.clone()) });
                     self.versions.push(v);

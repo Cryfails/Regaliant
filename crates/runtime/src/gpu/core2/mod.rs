@@ -212,6 +212,30 @@ pub fn enabled() -> bool {
     r.is_none()
 }
 
+/// The re-record and read-hit text of the `core2` line: re-records a flip by reason, commit read
+/// hits a flip by writer with the mean write range, hits by a recorded piece by distance in pieces.
+fn rerecord_report(flips: f64) -> String {
+    let per = |n: u64| n as f64 / flips;
+    let rr: Vec<String> = sets::Rerecord::ALL.iter().map(|r| format!("{} {:.2}", r.name(), per(RERECORDS[*r as usize].load(Ordering::Relaxed)))).collect();
+    const WHO: [&str; 5] = ["recorded piece", "committer", "other queue", "CP effect", "CPU write"];
+    let hits: Vec<String> = (0..5)
+        .map(|k| {
+            let (n, b) = (HIT_N[k].load(Ordering::Relaxed), HIT_BYTES[k].load(Ordering::Relaxed));
+            if n == 0 { format!("{} 0", WHO[k]) } else { format!("{} {:.2} (mean write range {} bytes)", WHO[k], per(n), b / n) }
+        })
+        .collect();
+    let d: Vec<u64> = HIT_DIST.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    format!(
+        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}",
+        rr.join(", "),
+        hits.join(", "),
+        per(d[0]),
+        per(d[1]),
+        per(d[2]),
+        per(d[3])
+    )
+}
+
 /// The `core2` line of `profile report` (empty while it never ran).
 pub fn report() -> String {
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(BASE_FRAMES.load(Ordering::Relaxed)).max(1) as f64;
@@ -228,8 +252,13 @@ pub fn report() -> String {
     let mut gb: Vec<(&'static str, u64)> = GIVEBACKS.lock().iter().map(|(k, v)| (*k, *v)).collect();
     gb.sort_by(|a, b| b.1.cmp(&a.1));
     let gb: Vec<String> = gb.iter().take(14).map(|(k, v)| format!("{k} {:.2}", per(*v))).collect();
+    // (With `core2_ind` 0 every indirect draw the walk passes puts its offset registers in `unknown`,
+    // and the planner claims no piece after one: the recorders have nothing to do.)
+    let idle = if super::tune::core2_rec() != 0 && super::tune::core2_ind() == 0 { "recorders idle: core2_ind 0; " } else { "" };
+    let claims = planner::claim_report(flips);
+    let claims = if claims.is_empty() { claims } else { format!("; {claims}") };
     let rec = format!(
-        "recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}",
+        "{idle}recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}; {}{}",
         super::tune::core2_rec(),
         per(c(C_REC_PIECES)),
         per(c(C_REC_WHOLE)),
@@ -240,7 +269,9 @@ pub fn report() -> String {
         per(cm_cmds),
         cm_cmds as f64 * 100.0 / planned as f64,
         ms(c(C_REC_NS)),
-        if gb.is_empty() { "none".to_string() } else { gb.join(", ") }
+        if gb.is_empty() { "none".to_string() } else { gb.join(", ") },
+        rerecord_report(flips),
+        claims
     );
     format!(
         "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",

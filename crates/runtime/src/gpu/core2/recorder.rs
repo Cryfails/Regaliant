@@ -136,6 +136,11 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
         // (S3b-4: the compute queues' versions the claim brought are the view's fourth source, installed
         // after `hold_begin` and dropped with the view at `view_end`. With `tune core2_cplan` 0 there are none.)
         let foreign = if super::super::tune::core2_cplan() != 0 { foreign } else { Arc::from(Vec::new()) };
+        if !foreign.is_empty() {
+            let r = &super::cplan::REACH;
+            r[0].fetch_add(1, Ordering::Relaxed);
+            r[1].fetch_add(foreign.len() as u64, Ordering::Relaxed);
+        }
         super::super::forward::view_begin(p.start_versions.clone(), &p.versions.list, foreign);
     }
     if serve && !p.versions.list.is_empty() {

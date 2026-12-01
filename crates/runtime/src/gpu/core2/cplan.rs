@@ -179,6 +179,10 @@ static STOPS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static GW: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Time the plan thread worked (ns).
 static BUSY_NS: AtomicU64 = AtomicU64::new(0);
+/// S3b-4 reach counters: 0 claims that brought a foreign set, 1 their set sizes summed, 2 reads with a
+/// foreign candidate, 3 of them hidden for `bad`, 4 and 5 waits not matched because a label at the
+/// address was skipped as already reached (plan time, claim time), 6 and 7 not matched with no such label.
+pub(crate) static REACH: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Executor differences logged.
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 /// The commit check of reads served from compute queues' versions (`check_foreign`): refused for no
@@ -511,7 +515,7 @@ pub fn match_here(a: u64, n: u64) -> Option<(u64, u64)> {
 /// the first queue with such a write answers, with the versions live at it. None: no plan writes a
 /// value that meets the wait (counted). `wide`: a 64-bit wait.
 pub fn versions_before_label(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Vec<Arc<CVersion>>> {
-    let r = lookup(addr, func, reference, mask, wide);
+    let (r, skipped) = lookup(addr, func, reference, mask, wide);
     match &r {
         Some(v) => {
             GW[0].fetch_add(1, Ordering::Relaxed);
@@ -519,6 +523,7 @@ pub fn versions_before_label(addr: u64, func: u32, reference: u64, mask: u64, wi
         }
         None => {
             GW[2].fetch_add(1, Ordering::Relaxed);
+            REACH[if skipped { 4 } else { 6 }].fetch_add(1, Ordering::Relaxed);
         }
     }
     r
@@ -528,7 +533,7 @@ pub fn versions_before_label(addr: u64, func: u32, reference: u64, mask: u64, wi
 /// again (the compute submission that writes its label may have been fed since the piece was planned).
 /// Counted apart.
 pub fn versions_at_claim(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Vec<Arc<CVersion>>> {
-    let r = lookup(addr, func, reference, mask, wide);
+    let (r, skipped) = lookup(addr, func, reference, mask, wide);
     match &r {
         Some(v) => {
             GW[3].fetch_add(1, Ordering::Relaxed);
@@ -536,29 +541,37 @@ pub fn versions_at_claim(addr: u64, func: u32, reference: u64, mask: u64, wide: 
         }
         None => {
             GW[5].fetch_add(1, Ordering::Relaxed);
+            REACH[if skipped { 5 } else { 7 }].fetch_add(1, Ordering::Relaxed);
         }
     }
     r
 }
 
-fn lookup(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Vec<Arc<CVersion>>> {
+/// The versions of the first label that meets the wait, and whether a label at the address was
+/// skipped as already reached (only counted; it is the answer's None case that reads it).
+fn lookup(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> (Option<Vec<Arc<CVersion>>>, bool) {
     let g = SH.lock();
+    let mut skipped = false;
     for q in g.queues.iter() {
         let Some(list) = q.by_addr.get(&addr) else { continue };
         for &n in list.iter() {
             let Some(l) = n.checked_sub(q.first_n).and_then(|k| q.labels.get(k as usize)) else { continue };
-            if l.sub < q.reached || (wide && l.bytes != 8) || !Cp::core2_meets(wide, func, l.value, mask, reference) {
+            if l.sub < q.reached {
+                skipped = true;
                 continue;
             }
-            return Some(l.vers.to_vec());
+            if (wide && l.bytes != 8) || !Cp::core2_meets(wide, func, l.value, mask, reference) {
+                continue;
+            }
+            return (Some(l.vers.to_vec()), skipped);
         }
     }
-    None
+    (None, skipped)
 }
 
 /// `profile reset`.
 pub fn reset() {
-    for x in GW.iter() {
+    for x in GW.iter().chain(REACH.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     BUSY_NS.store(0, Ordering::Relaxed);
@@ -1061,6 +1074,8 @@ pub fn report(flips: f64) -> String {
         per(gw[5]),
         busy as f64 / 1e6 / flips
     ));
+    let rc: Vec<u64> = REACH.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    let mean = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 / b as f64 };
     s.push_str(&format!(
         "    core2 cplan check: foreign VersionRefused a flip by cause (no date {:.2}, state refused {:.2}, inputs written {:.2}, history pruned {:.2}); foreign VersionEnded a flip {:.2}; foreign reads checked at commit a flip {:.1}\n",
         per(fc[FC_NO_DATE]),
@@ -1069,6 +1084,18 @@ pub fn report(flips: f64) -> String {
         per(fc[FC_PRUNED]),
         per(fc[FC_ENDED]),
         per(fc[FC_CHECKED])
+    ));
+    s.push_str(&format!(
+        "    core2 cplan reach: claims with a foreign set a flip {:.1} (mean set size {:.1}); reads with a foreign candidate a flip {:.1} (hidden for bad {:.1}); waits not matched a flip: label already reached at plan time {:.1}, at claim time {:.1}; no label at plan time {:.1}, at claim time {:.1}
+",
+        per(rc[0]),
+        mean(rc[1], rc[0]),
+        per(rc[2]),
+        per(rc[3]),
+        per(rc[4]),
+        per(rc[5]),
+        per(rc[6]),
+        per(rc[7])
     ));
     s
 }

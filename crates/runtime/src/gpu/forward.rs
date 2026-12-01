@@ -632,6 +632,12 @@ fn view_overlay(addr: u64, out: &mut [u32]) {
             let mut fc: Vec<Arc<super::core2::cplan::CVersion>> = Vec::new();
             view_each_foreign(x, addr, end, |v| fc.push(v.clone()));
             let mut from_foreign = false;
+            if !fc.is_empty() {
+                super::core2::cplan::REACH[2].fetch_add(1, Ordering::Relaxed);
+                if fc.iter().any(|v| v.bad.load(Ordering::Relaxed) != 0) {
+                    super::core2::cplan::REACH[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             for v in fc {
                 if v.bad.load(Ordering::Relaxed) != 0 {
                     x.hidden.insert(fid(&v));
@@ -683,7 +689,9 @@ fn view_word(addr: u64, mem: u32) -> u32 {
                 }
             });
             let Some(v) = fc else { return mem };
+            super::core2::cplan::REACH[2].fetch_add(1, Ordering::Relaxed);
             if v.bad.load(Ordering::Relaxed) != 0 {
+                super::core2::cplan::REACH[3].fetch_add(1, Ordering::Relaxed);
                 x.hidden.insert(fid(&v));
                 return mem;
             }

@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 285] = [
+    static ALL: [Tunable; 286] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -324,6 +324,7 @@ pub mod tune {
     Tunable { name: "core2_wake", env: "DS_CORE2_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_prune", env: "DS_CORE2_PRUNE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_scheck", env: "DS_CORE2_SCHECK", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_lean", env: "DS_CORE2_LEAN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -478,6 +479,18 @@ pub mod tune {
     #[inline]
     pub fn core2_scheck() -> u64 {
         get(284)
+    }
+
+    /// Core2 (Y.8): small savings in the committer, by bit. Bit 1: the version table takes its dated
+    /// batches (`absorb`) only when some were noted (an atomic flag, no lock). Bit 2: the counting-only
+    /// work is skipped: the S5 walk of the write history over a result's uploads, and the comparison of
+    /// the planner's versions with the executor's entries when the committer records a whole piece (the
+    /// agree and differ counters stay 0 then, and the cover counter, `DS_CORE2_COVER`, has no piece).
+    /// Bit 4: `core2_submit` is skipped when the committer's open batch is empty (it would do nothing).
+    /// 0 (default): as before. Read at every piece. Needs `core2` 1. Env `DS_CORE2_LEAN`.
+    #[inline]
+    pub fn core2_lean() -> u64 {
+        get(285)
     }
 
     /// Label promises (`Cp::wait`).

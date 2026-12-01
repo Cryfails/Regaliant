@@ -37,6 +37,8 @@ pub type WLog = Vec<(u64, u64, u64)>;
 /// (packet, sequence) of the copy-kernel dispatches whose batch was pushed: filled by the pushers
 /// (`exec`), emptied by the committer (`VersionTable::absorb`).
 static DATED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// `DATED` holds entries (set and cleared under its lock; `tune core2_lean` bit 1 reads it without).
+static DATED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The batch `seq` holds copy-kernel dispatches at packets `pos`, and was pushed.
 pub(crate) fn dated(pos: &[u64], seq: u64) {
@@ -45,10 +47,13 @@ pub(crate) fn dated(pos: &[u64], seq: u64) {
         g.clear();
     }
     g.extend(pos.iter().map(|&p| (p, seq)));
+    DATED_ANY.store(!g.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 fn take_dated() -> Vec<(u64, u64)> {
-    std::mem::take(&mut *super::super::flightrec::lock_c2_k(&DATED, super::super::flightrec::L_DATED))
+    let mut g = super::super::flightrec::lock_c2_k(&DATED, super::super::flightrec::L_DATED);
+    DATED_ANY.store(false, std::sync::atomic::Ordering::Release);
+    std::mem::take(&mut *g)
 }
 
 /// What the committer's own executor made of a version's dispatch (`Committer::verify_versions`).
@@ -130,6 +135,11 @@ impl VersionTable {
     /// whose packet a pusher dated becomes confirmed with that batch's sequence. Pushes that match
     /// no version (copies the planner made none of) are dropped.
     pub(super) fn absorb(&mut self) {
+        // (`tune core2_lean` bit 1: nothing was dated, and the pending list is not past its limit, which
+        // is all the rest of this does.)
+        if super::super::tune::core2_lean() & 1 != 0 && !DATED_ANY.load(std::sync::atomic::Ordering::Acquire) && self.pending.len() <= 4096 {
+            return;
+        }
         for (pos, seq) in take_dated() {
             let map = &self.map;
             let Some(i) = self.pending.iter().rposition(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if *p == pos)) else { continue };

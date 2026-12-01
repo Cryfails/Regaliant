@@ -509,6 +509,90 @@ pub static FAST_CLEARS_KNOWN: AtomicU64 = AtomicU64::new(0);
 /// metadata read after the GPU work, and those that differed.
 pub static FAST_CLEARS_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+// Lane fclr counters (`tune core2_l2n` 1 counts the first six; the last four count while `core2_aclr` and
+// `core2_aclm` adopt), printed on the core2 line by `fclr_report`.
+/// Give-backs on "fast clear (the current frame's" the committer resumed after (`note_clear_resume`).
+pub(crate) const FC_RESUMES: usize = 0;
+/// Of them, those where the committer's first fast clear resolve afterwards found a clear pending.
+pub(crate) const FC_FOUND: usize = 1;
+/// Recorded pieces with a block or depth copy pending for their images at the commit (`MISSED_COPY`).
+pub(crate) const FC_MISSED_COPY: usize = 2;
+/// Runs of `resolve_own_held_clears` on a recorder thread (should read 0).
+pub(crate) const FC_OWN_RUNS: usize = 3;
+/// A recorder's held resolves, and those where the word rule (the latest bound target's words for the
+/// metadata) and the words used differ.
+pub(crate) const FC_WORDS_CHECKED: usize = 4;
+pub(crate) const FC_WORDS_DIFF: usize = 5;
+/// Shared fast clears adopted at a resolve, and at a target's claim.
+pub(crate) const FC_ADOPT_RESOLVE: usize = 6;
+pub(crate) const FC_ADOPT_CLAIM: usize = 7;
+/// Pieces whose adopted clears were taken at the commit.
+pub(crate) const FC_ADOPT_TAKEN: usize = 8;
+/// Resolves and claims that stopped although adoption was on (an unknown value, an overwrite pending,
+/// check mode, a clear to read words for, or a shared entry not adopted).
+pub(crate) const FC_ADOPT_STOP: usize = 9;
+static FCLR: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+pub(crate) fn fclr_add(i: usize, n: u64) {
+    FCLR[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `profile reset`.
+pub(crate) fn fclr_reset() {
+    for x in &FCLR {
+        x.store(0, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// The committer gave a piece back on a fast clear and records its rest: the next fast clear resolve
+    /// on this thread counts whether it found the clear (`tune core2_l2n` 1).
+    static CLEAR_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The committer is about to record the rest of a piece a recorder gave back on "fast clear (the current
+/// frame's" (`tune core2_l2n` 1, counting only).
+pub(crate) fn note_clear_resume() {
+    fclr_add(FC_RESUMES, 1);
+    CLEAR_RESUME.with(|f| f.set(true));
+}
+
+/// A fast clear resolve of the committer's own path ran: counted as found when a clear was pending, once
+/// per resume (the first resolve after it; it need not be the stopped command's own).
+#[inline]
+fn clear_resume_seen(found: bool) {
+    if CLEAR_RESUME.with(|f| f.replace(false)) && found {
+        fclr_add(FC_FOUND, 1);
+    }
+}
+
+/// The fast clear counters of the core2 line (lane fclr): None while `tune core2_l2n` is 0 and every counter
+/// is 0.
+pub(crate) fn fclr_report(flips: f64) -> Option<String> {
+    let c: Vec<u64> = FCLR.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    if super::tune::core2_l2n() == 0 && c.iter().all(|&n| n == 0) {
+        return None;
+    }
+    let per = |i: usize| c[i] as f64 / flips;
+    let found = if c[FC_RESUMES] == 0 { "n/a".to_string() } else { format!("{:.0}%", c[FC_FOUND] as f64 * 100.0 / c[FC_RESUMES] as f64) };
+    Some(format!(
+        "fast clear counters (tune core2_l2n {}, core2_aclr {}, core2_aclm {}): committer resumes after a current-frame clear give-back a flip {:.2}, clear found at the first resolve after {:.2} ({found} of resumes); missed copies at commit a flip {:.2}; runs of resolve_own_held_clears on recorders a flip {:.2}; recorder held resolves checked against the word rule a flip {:.2}, words differ {:.2}; clears adopted a flip: at resolve {:.2}, at claim {:.2}; pieces whose adopted clears were taken at commit a flip {:.2}; stops with adoption on a flip {:.2}",
+        super::tune::core2_l2n(),
+        super::tune::core2_aclr(),
+        super::tune::core2_aclm(),
+        per(FC_RESUMES),
+        per(FC_FOUND),
+        per(FC_MISSED_COPY),
+        per(FC_OWN_RUNS),
+        per(FC_WORDS_CHECKED),
+        per(FC_WORDS_DIFF),
+        per(FC_ADOPT_RESOLVE),
+        per(FC_ADOPT_CLAIM),
+        per(FC_ADOPT_TAKEN),
+        per(FC_ADOPT_STOP)
+    ))
+}
+
 /// `DS_CLEAR_CHECK=1`: fast clears with known values are checked as `DS_GPU_VERIFY=1` checks
 /// them (the GPU work drained first, the metadata read back), every layer of a layered run, and
 /// nothing else of that mode's (it slows a boot to a crawl).
@@ -22257,7 +22341,9 @@ impl Exec {
             // own are, once their values are known (else they wait for its
             // own unsubmitted work).
             if pending_for(keys) && super::images::with(|im| im.clears_pending(keys)) {
-                self.stop("fast clear (the current frame's)");
+                // (`tune core2_l2n` 1, counting only: the stop is named apart when a value is not known.)
+                let why = if super::tune::core2_l2n() != 0 && super::images::with(|im| !im.clears_known(keys)) { "fast clear (the current frame's), value unknown" } else { "fast clear (the current frame's)" };
+                self.stop(why);
                 return;
             }
             let mine: Vec<(super::images::ImageKey, u64, Option<u32>, Option<u32>, u128)> = keys.iter().filter_map(|k| self.held_clears.get(k).map(|&(m, v, kept, layers)| (*k, m, v, kept, layers))).collect();
@@ -22293,7 +22379,13 @@ impl Exec {
             self.record_fast_clears(clears, false);
             return;
         }
-        if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.clears_pending(keys)) {
+        if keys.is_empty() {
+            return;
+        }
+        let found = pending_for(keys) && super::images::with(|im| im.clears_pending(keys));
+        // (`tune core2_l2n` 1, counting only: the first resolve after a give-back resume.)
+        clear_resume_seen(found);
+        if !found {
             return;
         }
         // (`tune run_guard`: a clear pending now was noted inside the run, or since its start by
@@ -26440,6 +26532,10 @@ impl Exec {
     /// its workers would stop at their images' first uses (they cannot apply them in program
     /// order). How many were applied.
     pub fn resolve_own_held_clears(&mut self) -> usize {
+        // (Lane fclr, `tune core2_l2n` 1: a recorder never runs this; counted to show it.)
+        if self.rec2 && super::tune::core2_l2n() != 0 {
+            fclr_add(FC_OWN_RUNS, 1);
+        }
         let keys: Vec<super::images::ImageKey> = self.held_clears.iter().filter(|(_, v)| v.1.is_some()).map(|(k, _)| *k).collect();
         if keys.is_empty() {
             return 0;

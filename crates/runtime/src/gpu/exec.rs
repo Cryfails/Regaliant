@@ -10041,7 +10041,14 @@ pub(super) const K_VIN_ENTRIES: usize = 1;
 pub(super) const K_VIN_AFTER: usize = 2;
 pub(super) const K_HE_PASSES: usize = 3;
 pub(super) const K_HE_ENTRIES: usize = 4;
-pub(super) const K_N: usize = 5;
+/// Level 3 and 4: versions the recorder walked the inputs of (walks, entries), versions the committer
+/// decided from the recorder's walk, and level 4's comparisons and disagreements.
+pub(super) const K_VIN_PRE: usize = 5;
+pub(super) const K_VIN_PRE_ENTRIES: usize = 6;
+pub(super) const K_VIN_PRE_USED: usize = 7;
+pub(super) const K_CMP: usize = 8;
+pub(super) const K_DIS: usize = 9;
+pub(super) const K_N: usize = 10;
 pub(super) static RCK_N: [AtomicU64; K_N] = [const { AtomicU64::new(0) }; K_N];
 
 pub(super) fn rck_add(i: usize, v: u64) {
@@ -10066,6 +10073,9 @@ pub(super) struct PreCheck {
     pub effect: bool,
     /// Check 4h was run (not after a 4g hit, which ends the piece first).
     pub effect_done: bool,
+    /// Lane RCK, `tune core2_rck` 3 and up: the first write at or after `p0` over the inputs of each version
+    /// the piece made (id, hit), walked from the front under the same hold of the history lock.
+    pub vin: Vec<(u64, Option<HistHit>)>,
 }
 
 /// C3b counters (all in `c3b_report`): recorder pre-checks, entries they walked, waits for the history
@@ -10094,7 +10104,7 @@ pub(super) fn c3b_add(i: usize, v: u64) {
 /// Checks 4g and 4h of a recorder's piece (C3b), one hold of the history lock. The walks are the
 /// committer's own (`hist_find_q`'s test, from the front); the count of entries pushed so far is read at
 /// the end of them, with the lock held. Not counted in `HIST_WALKS`: those are the committer's.
-pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Ranges, s0: u64) -> PreCheck {
+pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Ranges, s0: u64, vins: &[(u64, super::ranges::Ranges, u64)]) -> PreCheck {
     let g = match CORE2_HIST.try_lock() {
         Some(g) => g,
         None => {
@@ -10127,17 +10137,31 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
         walked += w;
         (h.is_some(), true)
     };
+    // (Lane RCK, `tune core2_rck` 3 and up: the inputs of the versions the piece made, each from its `p0`, the
+    // test of `Version::why_not_inputs`. The marks are read with the lock held, as for the sets above.)
+    let mut vin = Vec::with_capacity(vins.len());
+    let mut vin_walked = 0u64;
+    for (vid, inp, p0) in vins {
+        let marked = hist_marked(inp, *p0);
+        let (h, w) = hist_scan(&g, 0, inp, *p0, marked, &|_: Who, _: bool, _: bool| true);
+        vin_walked += w;
+        vin.push((*vid, h));
+    }
     // (The walks are done: what had been pushed by now was seen by them.)
     let start = HistStart { epoch: HIST_EPOCH.load(Ordering::Relaxed), count: HIST_PUSHED.load(Ordering::Relaxed) };
     drop(g);
     c3b_add(B_PRE, 1);
     c3b_add(B_PRE_WALKED, walked);
+    if !vins.is_empty() {
+        rck_add(K_VIN_PRE, vins.len() as u64);
+        rck_add(K_VIN_PRE_ENTRIES, vin_walked);
+    }
     if hit.is_some() {
         c3b_add(B_HIT_G, 1);
     } else if effect {
         c3b_add(B_HIT_H, 1);
     }
-    PreCheck { start, hit, effect, effect_done }
+    PreCheck { start, hit, effect, effect_done, vin }
 }
 
 /// A recorder's pre-check still holds a start the history keeps (no `retain` prune or clear since).

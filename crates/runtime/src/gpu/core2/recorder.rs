@@ -92,7 +92,7 @@ fn thread_main(i: usize, name: &str) {
         let t = Instant::now();
         let fr = super::super::flightrec::rec_start();
         let mut out = record(&mut cp, &piece, claim.view, claim.foreign);
-        precheck(&mut out, claim.s0);
+        precheck(&mut out, claim.s0, &piece);
         super::super::flightrec::rec_done(fr);
         let ns = t.elapsed().as_nanos() as u64;
         add(C_REC_NS, ns);
@@ -103,11 +103,23 @@ fn thread_main(i: usize, name: &str) {
 /// `tune core2_hist` 1 and 2 (C3b): the recorder runs checks 4g and 4h over the read set it just made, as the
 /// committer would, and keeps where its walk ended. Only while `tune core2_prune` is above 0 (the history then
 /// loses entries from its front only, so the count is a position), and only for a piece with a result.
-fn precheck(out: &mut RecOut, s0: u64) {
+fn precheck(out: &mut RecOut, s0: u64, piece: &Piece) {
     if super::super::tune::core2_hist() == 0 || super::super::tune::core2_prune() == 0 || !super::recording_ahead() || out.state.is_none() || out.packed.is_none() {
         return;
     }
-    out.pre = Some(super::super::exec::hist_pre(&out.reads.cpu, &out.reads.placed, s0));
+    // (Lane RCK, `tune core2_rck` 3 and up: the inputs of the versions it made, for check 4f; only a version
+    // the committer confirms, a packet before where the recorder stopped, and a planned one.)
+    let mut vins = Vec::new();
+    if super::super::tune::core2_rck() >= 3 && super::super::tune::core2_serve() != 0 {
+        let upto = out.stopped.unwrap_or(piece.to);
+        for v in piece.versions.list.iter().filter(|v| v.pos < upto && v.p0 != 0) {
+            let inp = super::versions::version_inputs(v);
+            if !inp.is_empty() {
+                vins.push((v.id, inp, v.p0));
+            }
+        }
+    }
+    out.pre = Some(super::super::exec::hist_pre(&out.reads.cpu, &out.reads.placed, s0, &vins));
 }
 
 /// Records the packets of `p` into batches of this recorder's executor.

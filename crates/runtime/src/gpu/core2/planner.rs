@@ -1178,6 +1178,7 @@ impl Planner {
                     }
                 }
                 self.live.retain(|l| !(l.dst.0 < dst + bytes && dst < l.dst.0 + l.dst.1));
+                copy::forget_evicted(dst, bytes);
                 let id = self.next_vid;
                 self.next_vid += 1;
                 if hit_ref.get() || hit_unsure.get() {
@@ -1207,6 +1208,7 @@ impl Planner {
                 if let Some((d, bytes)) = dst {
                     copy::note_refused(d, busy as u8, self.frame);
                     self.live.retain(|l| !(l.dst.0 < d + bytes && d < l.dst.0 + l.dst.1));
+                    copy::forget_evicted(d, bytes);
                     let id = self.next_vid;
                     self.next_vid += 1;
                     self.live.push(Live { id, dst: (d, bytes), words: None, unsure: false, ver: None });

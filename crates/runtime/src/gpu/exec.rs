@@ -1014,6 +1014,14 @@ fn reap_dead_images() {
         IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
         out
     };
+    // (The native line's alone mode: no batches run, so a dead image's batch sequence is passed at
+    // once while the cache's batched uploads into it may still be recorded or in flight (they are
+    // flushed ahead of batches otherwise); they are submitted and waited for first. Main's device
+    // was lost three times ~4 s into 1-1's level load by an upload's write in none of its ranges,
+    // NATIVE-FINDINGS.md 2026-12-01.)
+    if !ready.is_empty() && crate::native_rt::exec::alone() {
+        super::images::flush_uploads_wait();
+    }
     for img in ready {
         unsafe {
             for &v in &img.views {

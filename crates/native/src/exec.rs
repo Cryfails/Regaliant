@@ -429,6 +429,8 @@ pub struct Stats {
     pub fills: u64,
     pub copies: u64,
     pub submits: u64,
+    /// Changes of lane (`Exec::set_lane`).
+    pub lane_changes: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
     pub full_barriers: u64,
     /// Full barriers by what first asked for them since the last (`order_why`): CP writes, fills,
@@ -801,6 +803,19 @@ pub struct Exec {
     rec: Option<RecWorker>,
     rec_failed: bool,
     segs: Vec<Seg>,
+    /// Lanes (NATIVE-DESIGN.md 7m, `set_lane`): the lane being recorded (0 the graphics queue's, 1
+    /// the compute-family queue's), the other lane's command pool and free command buffers (swapped
+    /// with `pool` and `free` at a change), lane 1's timeline, its last value and its command
+    /// buffers in flight, and the other lane's last value the next submission waits for. Their
+    /// first form is serial: every change of lane orders the new lane's work after the old one's,
+    /// and `timeline`, `value` and everything keyed by them stay lane 0's (its submission after
+    /// lane 1's work waits for it, so its value covers both).
+    lane: usize,
+    lane_other: Option<(vk::CommandPool, Vec<vk::CommandBuffer>)>,
+    l1_timeline: vk::Semaphore,
+    l1_value: u64,
+    l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>)>,
+    join_wait: Option<(vk::Semaphore, u64)>,
 }
 
 impl Exec {
@@ -830,7 +845,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), join_wait: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -950,6 +965,92 @@ impl Exec {
         before - self.mirror.pages
     }
 
+    /// Lane `l`'s free command buffers (`lane`).
+    fn lane_free(&mut self, l: usize) -> &mut Vec<vk::CommandBuffer> {
+        if l == self.lane {
+            &mut self.free
+        } else {
+            &mut self.lane_other.as_mut().expect("the other lane").1
+        }
+    }
+
+    /// Lane 1's command buffers the GPU has passed back to its free list.
+    fn reclaim_l1(&mut self) -> Result<(), String> {
+        if self.l1_in_flight.is_empty() {
+            return Ok(());
+        }
+        let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.l1_timeline) }, "lane 1's timeline value")?;
+        while self.l1_in_flight.front().is_some_and(|f| f.0 <= done) {
+            let (_, cbs) = self.l1_in_flight.pop_front().unwrap();
+            for cb in cbs {
+                vkr(unsafe { self.gpu.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }, "reset")?;
+                self.lane_free(1).push(cb);
+            }
+        }
+        Ok(())
+    }
+
+    /// The lane recorded from here (`lane`): 0 the graphics queue's, 1 the compute-family queue's
+    /// (`Gpu::cqueue`, `DS_NATIVE_SHARE_COMPUTE=1`; without it, or while a GPU profile runs, lane 0
+    /// stays). The current lane's work is submitted and the new lane's next submission waits for
+    /// it.
+    pub fn set_lane(&mut self, l: usize) -> Result<(), String> {
+        if l == self.lane || (l == 1 && (self.gpu.cqueue.is_none() || self.gprof.is_some())) {
+            return Ok(());
+        }
+        if self.lane_other.is_none() {
+            let cfam = self.gpu.share_families.iter().copied().find(|&f| f != self.gpu.family).ok_or("no compute family")?;
+            let pool = vkr(unsafe { self.gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(cfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "lane 1's command pool")?;
+            let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            self.l1_timeline = vkr(unsafe { self.gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "lane 1's timeline")?;
+            self.lane_other = Some((pool, Vec::new()));
+        }
+        self.flush_lane()?;
+        self.switch_lane(l)
+    }
+
+    /// The lane `l` made current: its pool and free list swapped in, its next submission waiting
+    /// for the old lane's last one.
+    fn switch_lane(&mut self, l: usize) -> Result<(), String> {
+        let (sem, val) = if self.lane == 0 { (self.timeline, self.value) } else { (self.l1_timeline, self.l1_value) };
+        if val > 0 {
+            self.join_wait = Some((sem, val));
+        }
+        let (p, f) = self.lane_other.take().ok_or("no second lane")?;
+        let old_pool = std::mem::replace(&mut self.pool, p);
+        let old_free = std::mem::replace(&mut self.free, f);
+        self.lane_other = Some((old_pool, old_free));
+        self.lane = l;
+        self.stats.lane_changes += 1;
+        Ok(())
+    }
+
+    /// Lane 0's submission of no command buffers that waits for lane 1's last one (`join_wait`), so
+    /// lane 0's value covers both lanes' work.
+    fn submit_join(&mut self) -> Result<(), String> {
+        if self.lane != 0 {
+            return Ok(());
+        }
+        let Some((s, v)) = self.join_wait.take() else { return Ok(()) };
+        self.value += 1;
+        let (ws, wv, ss, sv) = ([s], [v], [self.timeline], [self.value]);
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+        let si = [vk::SubmitInfo::default().wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut ts)];
+        vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit (lanes' join)")?;
+        self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wcbs: Vec::new(), slot: None });
+        for (img, views) in self.retire_pending.drain(..) {
+            self.retire_queue.push_back((self.value, img, views));
+        }
+        for m in self.retire_mem_pending.drain(..) {
+            self.retire_mem_queue.push_back((self.value, m));
+        }
+        self.st_marks.submitted(self.st_head, self.value);
+        self.ring_marks.submitted(self.ring_head, self.value);
+        self.stats.submits += 1;
+        Ok(())
+    }
+
     /// Command buffers of completed submissions back to the free list (all
     /// of them, waiting for the last, when `all`).
     fn reclaim(&mut self, all: bool) -> Result<(), String> {
@@ -996,7 +1097,7 @@ impl Exec {
             }
             for cb in f.cbs {
                 vkr(unsafe { self.gpu.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }, "reset")?;
-                self.free.push(cb);
+                self.lane_free(0).push(cb);
             }
             if !f.wcbs.is_empty() {
                 if let Some(w) = self.rec.as_ref() {
@@ -1498,6 +1599,9 @@ impl Exec {
             return Ok(cb);
         }
         self.reclaim(false)?;
+        if self.lane == 1 {
+            self.reclaim_l1()?;
+        }
         let cb = match self.free.pop() {
             Some(c) => c,
             None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
@@ -1514,7 +1618,7 @@ impl Exec {
             }
             self.zero_ready = true;
         }
-        if let Some((pool, _)) = self.tq {
+        if let Some((pool, _)) = self.tq.filter(|_| self.lane == 0) {
             let slot = self.tq_next;
             self.tq_next = (self.tq_next + 1) % TQ_PAIRS;
             unsafe {
@@ -1611,7 +1715,19 @@ impl Exec {
 
     /// Submits the command buffer being recorded (the mirror's claimed pages
     /// bound first).
+    /// Submits the work recorded so far; with lanes, lane 1's first and then lane 0's after it (an
+    /// empty submission if lane 0 has none), so that `value` covers everything (`timeline_info`).
     pub fn flush(&mut self) -> Result<(), String> {
+        if self.lane == 1 {
+            self.flush_lane()?;
+            self.switch_lane(0)?;
+        }
+        self.flush_lane()?;
+        self.submit_join()
+    }
+
+    /// Submits the current lane's work recorded so far.
+    fn flush_lane(&mut self) -> Result<(), String> {
         if let Some(cb) = self.cb {
             self.end_pass(cb);
         }
@@ -1657,22 +1773,42 @@ impl Exec {
             self.stats.binds += 1;
             self.stats.bind_ns += tb.elapsed().as_nanos() as u64;
         }
-        let wait_vals = [self.bind_value];
-        let wait_sems = [self.bind_timeline];
-        self.value += 1;
-        let vals = [self.value];
-        let sems = [self.timeline];
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        let (mut wait_sems, mut wait_vals) = (Vec::with_capacity(2), Vec::with_capacity(2));
         if bound {
-            ts = ts.wait_semaphore_values(&wait_vals);
+            wait_sems.push(self.bind_timeline);
+            wait_vals.push(self.bind_value);
         }
+        // (Lanes: the other lane's last submission first, `switch_lane`.)
+        if let Some((s, v)) = self.join_wait.take() {
+            wait_sems.push(s);
+            wait_vals.push(v);
+        }
+        let lane1 = self.lane == 1;
+        let (queue, sem, val) = if lane1 {
+            self.l1_value += 1;
+            (self.gpu.cqueue.ok_or("no compute queue")?, self.l1_timeline, self.l1_value)
+        } else {
+            self.value += 1;
+            (self.gpu.queue, self.timeline, self.value)
+        };
+        let vals = [val];
+        let sems = [sem];
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_sems.len()];
+        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wait_vals);
         let mut si0 = vk::SubmitInfo::default().command_buffers(&all).signal_semaphores(&sems);
-        if bound {
+        if !wait_sems.is_empty() {
             si0 = si0.wait_semaphores(&wait_sems).wait_dst_stage_mask(&stages);
         }
         let si = [si0.push_next(&mut ts)];
-        vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit")?;
+        vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
+        if lane1 {
+            // (Its retirements and rings' marks wait for lane 0's next submission, which waits for
+            // this one.)
+            self.l1_in_flight.push_back((val, own));
+            self.stats.submits += 1;
+            self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
+            return Ok(());
+        }
         self.in_flight.push_back(InFlight { value: self.value, cbs: own, wcbs, slot });
         for (img, views) in self.retire_pending.drain(..) {
             self.retire_queue.push_back((self.value, img, views));
@@ -2187,6 +2323,12 @@ impl Drop for Exec {
             d.destroy_semaphore(self.timeline, None);
             d.destroy_semaphore(self.bind_timeline, None);
             d.destroy_command_pool(self.pool, None);
+            if self.l1_timeline != vk::Semaphore::null() {
+                d.destroy_semaphore(self.l1_timeline, None);
+            }
+            if let Some((pool, _)) = self.lane_other.take() {
+                d.destroy_command_pool(pool, None);
+            }
             if let Some((pool, _)) = self.tq.take() {
                 d.destroy_query_pool(pool, None);
             }

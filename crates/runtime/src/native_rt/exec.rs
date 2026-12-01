@@ -2082,6 +2082,14 @@ fn take_check() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// `DS_NATIVE_LANES=1` (with `DS_NATIVE_SHARE_COMPUTE=1`): the executor's lanes (`Exec::set_lane`):
+/// the compute queues' ops on the compute-family queue. Their first form is serial (each change of
+/// lane waits for the other lane's work), to try the second queue's recording and submission.
+fn lanes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_LABEL_OVERLAY=0`: a take's copy of a page from guest memory leaves the CP's labels in
 /// it as guest memory holds them, also those whose GPU write has not reached guest memory yet (as
 /// before 2026-12-01: the copy put a label's old value back over the mirror's, see `Run::
@@ -8325,6 +8333,9 @@ impl Run {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
                 crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
+                if self.ex.stats.lane_changes > 0 {
+                    crate::info!("native exec: lanes: {} changes of lane so far", self.ex.stats.lane_changes);
+                }
                 let sites = ::native::exec::barrier_sites();
                 if !sites.is_empty() {
                     let n: u64 = sites.iter().map(|e| e.2).sum();
@@ -9446,6 +9457,13 @@ impl Run {
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
         self.ex.gq = q;
+        // (`DS_NATIVE_LANES=1`: the title's compute queues' ops recorded for the compute-family queue,
+        // the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m; serial for now.)
+        if lanes_on() {
+            if let Err(e) = self.ex.set_lane(if q == u32::MAX { 0 } else { 1 }) {
+                crate::warn!("native exec: lanes: {e}");
+            }
+        }
         let t0 = Tick::now();
         // (`DS_NATIVE_EXEC_WATCH`: what this op is, when it can write memory.)
         let watched = watch_at().and_then(|_| match &o {

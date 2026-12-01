@@ -118,6 +118,9 @@ pub struct Version {
     /// `exec::next_seq()` when the planner evaluated it (0: not kept, `tune core2_serve` 0). Every
     /// batch pushed from this sequence on is later than what the planner read.
     pub p0: u64,
+    /// The sequence of the batch holding its dispatch, set by the committer when a pusher dates it (0:
+    /// not dated, `u64::MAX`: refused). Shared by every clone of the version (`tune core2_vend`).
+    pub seq: Arc<std::sync::atomic::AtomicU64>,
     /// The destination: address and bytes.
     pub dst: (u64, u64),
     pub words: Arc<Vec<u32>>,

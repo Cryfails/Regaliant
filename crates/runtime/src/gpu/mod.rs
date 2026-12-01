@@ -591,7 +591,9 @@ pub mod tune {
     }
 
     /// Core2 (trunk lane Z): a live version ends when its copy is done on the card and memory holds its
-    /// words. 0 (default): as before. Needs `core2` 1. Env `DS_CORE2_VEND`.
+    /// words. 0 (default): as before. 1: end, at most 8 memory reads a pass, a pass when `done_seq` moved.
+    /// 2: at most 32 reads, a pass at every snapshot. 3: count only, nothing ends. Needs `core2` 1 and
+    /// `core2_serve` 1. Env `DS_CORE2_VEND`.
     #[inline]
     pub fn core2_vend() -> u64 {
         get(297)

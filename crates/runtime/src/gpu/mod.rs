@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 282] = [
+    static ALL: [Tunable; 281] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,7 +320,6 @@ pub mod tune {
     Tunable { name: "core2_serve", env: "DS_CORE2_SERVE", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 1, value: AtomicU64::new(UNSET) },
-    Tunable { name: "core2_4h", env: "DS_CORE2_4H", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -430,17 +429,6 @@ pub mod tune {
     #[inline]
     pub fn core2_up() -> u64 {
         get(280)
-    }
-
-    /// Core2 (X4H): check 4h's own-upload exclusion. 0 (default): the committer tests every range a
-    /// recorder placed against the CP effects and CPU writes made since its claim; 1: it tests the
-    /// placed ranges less the pages the piece uploaded itself against the committer's own writes only
-    /// (a CP effect or a CPU write made on the graphics queue); another queue's writes still test the
-    /// whole placed set. Read once per piece by the recorder (a change moves the tune generation, check
-    /// 4a). Needs `core2` 1. Env `DS_CORE2_4H`.
-    #[inline]
-    pub fn core2_4h() -> u64 {
-        get(281)
     }
 
     /// Label promises (`Cp::wait`).

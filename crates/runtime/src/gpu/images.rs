@@ -819,7 +819,22 @@ pub fn block_copies_possible_lean(keys: &[ImageKey]) -> bool {
 struct RecImages {
     surfaces: Vec<Surface>,
     giveback: Option<&'static str>,
+    /// Storage image bindings the recorder noted (`rec_note_store`), in the order recorded.
+    stores: Vec<StoreNote>,
 }
+
+/// A storage image binding a core2 recorder recorded without marking the image written: the committer
+/// marks it at commit, in stream order (`Images::apply_stores`, `Images::mark_storage`). One note a
+/// bound mip level.
+#[derive(Clone, Copy, Debug)]
+pub struct StoreNote {
+    pub key: ImageKey,
+    pub level: u32,
+    pub shader: u64,
+}
+
+/// Store notes pushed by recorders and applied at commit (`tune core2_simg`): [noted, applied].
+pub static STORE_CTR: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 thread_local! {
     static REC: std::cell::RefCell<Option<RecImages>> = const { std::cell::RefCell::new(None) };
@@ -853,6 +868,41 @@ fn rec_giveback(why: &'static str) {
             x.giveback.get_or_insert(why);
         }
     });
+}
+
+/// The piece's store notes, in the order recorded (taken before `rec_end`).
+pub fn rec_take_stores() -> Vec<StoreNote> {
+    if !rec_active() {
+        return Vec::new();
+    }
+    REC.with(|r| r.borrow_mut().as_mut().map(|x| std::mem::take(&mut x.stores)).unwrap_or_default())
+}
+
+/// A storage binding of `key`'s `level` was recorded: the committer marks it at commit.
+fn rec_note_store(key: ImageKey, level: u32, shader: u64) {
+    REC.with(|r| {
+        if let Some(x) = r.borrow_mut().as_mut() {
+            x.stores.push(StoreNote { key, level, shader });
+            STORE_CTR[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+/// Whether the piece stored an image at the base of a compressed key (`depth` false) or a depth key
+/// (`depth` true) among `keys`: a block or depth copy those stores feed is not pending in the shared
+/// cache yet, so the recorder cannot tell it is due (`Exec::sync_block_textures`, `sync_depth_views`).
+pub fn rec_stores_hit(keys: &[ImageKey], depth: bool) -> bool {
+    if !rec_active() {
+        return false;
+    }
+    REC.with(|r| {
+        r.borrow().as_ref().is_some_and(|x| {
+            !x.stores.is_empty()
+                && keys.iter().any(|k| {
+                    !k.ty3d && (if depth { depth_feed_format(k.format).is_some() } else { is_compressed(k.format) }) && x.stores.iter().any(|s| s.key.base == k.base)
+                })
+        })
+    })
 }
 
 /// Why the recorder's last image-cache call asked to give the piece back, once.
@@ -8231,8 +8281,40 @@ impl Images {
         !self.refreshing.is_empty() && self.refreshing.keys().any(|k| self.map.get(k).is_some_and(|m| m.image == image))
     }
 
-    /// Whether a storage binding of `key` would change only the write sequence and the image's
-    /// generations (the steady state of `view_full`'s storage block): the image is GPU-written, its base is in `gpu_bases`, it is indexed in `owned`
+    /// A storage binding of `key`'s mip `level` by `shader`: the image is GPU-written from now on, with
+    /// the next write sequence (`view_full`; for a core2 recorder's note, `apply_stores` at commit).
+    fn mark_storage(&mut self, key: ImageKey, level: u32, shader: u64) {
+        self.write_seq += 1;
+        let seq = self.write_seq;
+        if matches!(key.format, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
+            // A possible compute view of a depth plane: memos of
+            // `depth_copies_possible` see it from now on.
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        let Some(img) = self.map.get_mut(&key) else { return };
+        img.write_gen = seq;
+        let m = level as usize;
+        if img.mip_gens.len() <= m {
+            img.mip_gens.resize(m + 1, 0);
+        }
+        img.mip_gens[m] = seq;
+        img.writer = shader;
+        if !img.gpu_written {
+            crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x})", key.base, key.width, key.height, key.format, img.source.is_some(), shader);
+        }
+        if !img.gpu_written {
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            gpu_images_changed();
+        }
+        img.gpu_written = true;
+        img.source = None;
+        img.source_gen = None;
+        self.gpu_bases.insert(key.base);
+        self.index_owned(key);
+    }
+
+    /// Whether `mark_storage(key, ..)` would change only the write sequence and the image's
+    /// generations: the image is GPU-written, its base is in `gpu_bases`, it is indexed in `owned`
     /// (`index_owned` does nothing for an image without a span), and an R32F or R16 image's base is
     /// in `depth_feeds`. Read-only.
     fn storage_steady(&self, key: &ImageKey) -> bool {
@@ -8248,6 +8330,14 @@ impl Images {
     pub fn storage_steady_t(&self, t: &Tsharp) -> bool {
         let Some(key) = Self::key_of(t) else { return false };
         self.lookup(&key, true).is_some_and(|(k, _)| self.storage_steady(&k))
+    }
+
+    /// A recorded piece's store notes, in the order recorded (`mark_storage` for each).
+    pub fn apply_stores(&mut self, notes: &[StoreNote]) {
+        for n in notes {
+            self.mark_storage(n.key, n.level, n.shader);
+        }
+        STORE_CTR[1].fetch_add(notes.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<vk::ImageViewType>) -> Result<(vk::ImageView, vk::Image, UseStamp), String> {
@@ -8304,35 +8394,18 @@ impl Images {
         let swz = if storage { [4, 5, 6, 7] } else { [sel(t.dst_sel), sel(t.dst_sel >> 3), sel(t.dst_sel >> 6), sel(t.dst_sel >> 9)] };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, storage as u8 | (stencil as u8) << 1);
         if storage {
-            self.write_seq += 1;
-        }
-        let seq = self.write_seq;
-        if storage && matches!(key.format, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
-            // A possible compute view of a depth plane: memos of
-            // `depth_copies_possible` see it from now on.
-            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-        let img = self.map.get_mut(&key).unwrap();
-        if storage {
-            img.write_gen = seq;
-            let m = t.base_level as usize;
-            if img.mip_gens.len() <= m {
-                img.mip_gens.resize(m + 1, 0);
+            let shader = BINDING_SHADER.with(|s| s.get());
+            if rec_active() && super::tune::core2_simg() != 0 {
+                // (A core2 recorder: in steady state only the generations change, so it keeps a note
+                // for the committer to mark in stream order; a first write is the committer's.)
+                if !self.storage_steady(&key) {
+                    rec_giveback("storage image (first write)");
+                    return Err("core2: a first storage write is the committer's".into());
+                }
+                rec_note_store(key, t.base_level, shader);
+            } else {
+                self.mark_storage(key, t.base_level, shader);
             }
-            img.mip_gens[m] = seq;
-            img.writer = BINDING_SHADER.with(|s| s.get());
-            if !img.gpu_written {
-                crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()));
-            }
-            if !img.gpu_written {
-                LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-                gpu_images_changed();
-            }
-            img.gpu_written = true;
-            img.source = None;
-            img.source_gen = None;
-            self.gpu_bases.insert(key.base);
-            self.index_owned(key);
         }
         let img = self.map.get_mut(&key).unwrap();
         img.used.stamp(frame);

@@ -163,7 +163,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
         let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid: u.foreign.as_ref().map_or(vid, |f| f.id), piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own, foreign: u.foreign }).collect();
         out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions };
         out.writes.wlog = wlog;
-        out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod };
+        out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod, stores: kept.stores };
         out.fwd = fwd;
     }
     out

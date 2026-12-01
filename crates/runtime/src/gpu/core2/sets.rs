@@ -3,7 +3,7 @@
 //! A recorder fills them while it records; the committer checks the read set and applies the
 //! actions when it takes the piece.
 
-use super::super::images::{ImageKey, PendingClear, Surface};
+use super::super::images::{ImageKey, PendingClear, StoreNote, Surface};
 use super::super::ranges::Ranges;
 use std::collections::{HashMap, HashSet};
 
@@ -134,10 +134,12 @@ pub struct Actions {
     pub targets: Vec<Surface>,
     /// The LOD banks it lent to textures: (bank, texture, carried).
     pub lod: Vec<(u8, u64, bool)>,
+    /// Its storage image bindings, marked in this order (`Images::apply_stores`).
+    pub stores: Vec<StoreNote>,
 }
 
 impl Actions {
     pub fn is_empty(&self) -> bool {
-        self.clears.is_empty() && self.over.is_empty() && self.targets.is_empty() && self.lod.is_empty()
+        self.clears.is_empty() && self.over.is_empty() && self.targets.is_empty() && self.lod.is_empty() && self.stores.is_empty()
     }
 }

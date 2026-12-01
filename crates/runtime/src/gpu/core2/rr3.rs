@@ -42,6 +42,16 @@ const I_SAME: usize = 8;
 const I_CHANGED: usize = 9;
 static IP: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+// Lane X3S, `tune core2_x3s`: the patch test of the CardData hits (`x3s_check`).
+const X_HITS: usize = 0;
+const X_UNREC: usize = 1;
+const X_PATCHED: usize = 2;
+const X_WOULD: usize = 3;
+const X_BYTES: usize = 4;
+const X_EQUAL: usize = 5;
+const X_FAIL: usize = 6; // 4: other writer, non-snapshot read, no live immediate data, log pruned
+static X3S: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
 fn add(a: &[AtomicU64], i: usize) {
     a[i].fetch_add(1, Ordering::Relaxed);
 }
@@ -52,7 +62,7 @@ fn get(a: &[AtomicU64], i: usize) -> u64 {
 
 /// `profile reset`.
 pub fn reset() {
-    for x in EFX.iter().chain(CD.iter()).chain(IP.iter()) {
+    for x in EFX.iter().chain(CD.iter()).chain(IP.iter()).chain(X3S.iter()) {
         x.store(0, Ordering::Relaxed);
     }
 }
@@ -178,6 +188,42 @@ pub fn ip_metas(reads: &ReadSet) {
     }
 }
 
+/// Lane X3S (`tune core2_x3s` 1 or 2), on a check 4g hit: the patch test over the whole window from `s0`.
+/// True: level 1 patched the snapshot copies, so the hit is none (the piece goes on to 4h). Level 2 only
+/// tests and counts: false. False too when the test fails or was not possible; CardData stands then.
+/// Costs one more history walk and one lock of the immediate log, on a hit only.
+pub(super) fn x3s_check(reads: &ReadSet, s0: u64) -> bool {
+    let lvl = super::super::tune::core2_x3s();
+    if lvl != 1 && lvl != 2 {
+        return false;
+    }
+    add(&X3S, X_HITS);
+    if !reads.x3s {
+        add(&X3S, X_UNREC);
+        return false;
+    }
+    let patches = match exec::x3s_walk(&reads.cpu, &reads.cpu_ns, s0) {
+        Ok(p) => p,
+        Err(f) => {
+            add(&X3S, X_FAIL + f as usize);
+            return false;
+        }
+    };
+    let write = lvl == 1;
+    let (total, equal, seen) = exec::x3s_apply(&reads.snaps, &patches, write);
+    add(&X3S, if write { X_PATCHED } else { X_WOULD });
+    X3S[X_BYTES].fetch_add(total, Ordering::Relaxed);
+    X3S[X_EQUAL].fetch_add(equal, Ordering::Relaxed);
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    for (a, n, seq, caller) in seen {
+        if LOGGED.fetch_add(1, Ordering::Relaxed) >= 20 {
+            break;
+        }
+        crate::info!("core2 x3s: {} {:#x}, {} bytes, batch sequence {}, snapshot asked for at {}:{}", if write { "patched" } else { "would patch" }, a, n, seq, caller.0, caller.1);
+    }
+    write
+}
+
 /// The report lines (one per group): while `core2_x3n` is 1 or a counter of the group is not 0.
 pub fn report(flips: f64) -> String {
     let on = super::super::tune::core2_x3n() == 1;
@@ -211,6 +257,22 @@ pub fn report(flips: f64) -> String {
             kinds.join(", "),
             per(get(&CD, C_UNTAGGED)),
             per(get(&CD, C_FALSE))
+        ));
+    }
+    if super::super::tune::core2_x3s() > 0 || X3S.iter().any(|x| x.load(Ordering::Relaxed) != 0) {
+        s.push_str(&format!(
+            "    core2 x3s (snapshot patch, tune core2_x3s {}): 4g hits tested a flip {:.2}, patched {:.2}, would patch (dry run) {:.2}, bytes put over snapshots {:.1} of them already equal {:.1}; not tested (piece recorded with the tune off) {:.2}; failed by: other writer {:.2}, bytes also read by a non-snapshot site {:.2}, no live immediate data {:.2}, log pruned {:.2}; first 20 patches logged (address, bytes, batch sequence, snapshot caller)\n",
+            super::super::tune::core2_x3s(),
+            per(get(&X3S, X_HITS)),
+            per(get(&X3S, X_PATCHED)),
+            per(get(&X3S, X_WOULD)),
+            per(get(&X3S, X_BYTES)),
+            per(get(&X3S, X_EQUAL)),
+            per(get(&X3S, X_UNREC)),
+            per(get(&X3S, X_FAIL)),
+            per(get(&X3S, X_FAIL + 1)),
+            per(get(&X3S, X_FAIL + 2)),
+            per(get(&X3S, X_FAIL + 3))
         ));
     }
     if on || IP.iter().any(|x| x.load(Ordering::Relaxed) != 0) {

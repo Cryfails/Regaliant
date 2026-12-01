@@ -9676,6 +9676,121 @@ fn imm_clear() {
     }
 }
 
+/// Why the patch test of a CardData hit failed (`x3s_walk`).
+#[derive(Clone, Copy)]
+pub(super) enum X3sFail {
+    /// An entry over the read is not a committer batch's write through a write log.
+    Other = 0,
+    /// An entry overlaps a CPU read that is not a snapshot.
+    NonSnap = 1,
+    /// An entry's overlap is not covered by live immediate writes of its batch.
+    NoLive = 2,
+    /// The immediate log of an entry's batch is gone (pruned).
+    Pruned = 3,
+}
+
+/// A write to put over snapshot copies: the batch sequence, address and bytes.
+pub(super) struct X3sPatch {
+    pub seq: u64,
+    pub a: u64,
+    pub data: Vec<u8>,
+}
+
+/// The patch test of a CardData hit (draft X3S, one walk from `s0`, one lock of the history): every entry
+/// from `s0` on that overlaps `cpu` must (i) miss `cpu_ns` (the reads that are not snapshots), (ii) be a
+/// committer batch's write through a write log, and (iii) have its whole overlap covered by live immediate
+/// writes of its batch. The patches (immediate writes over the entries' overlaps) come in sequence order.
+pub(super) fn x3s_walk(cpu: &super::ranges::Ranges, cpu_ns: &super::ranges::Ranges, s0: u64) -> Result<Vec<X3sPatch>, X3sFail> {
+    if cpu.is_empty() {
+        return Err(X3sFail::Pruned);
+    }
+    let marked = hist_marked(cpu, s0);
+    // (Entry sequence, who, through a write log, the parts of `cpu` it overlaps.)
+    let mut ents: Vec<(u64, Who, bool, Vec<(u64, u64)>)> = Vec::new();
+    {
+        let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+        for e in g.iter() {
+            if e.seq < s0 || !(marked || !e.gpu) {
+                continue;
+            }
+            let mut o = Vec::new();
+            for (a, n) in e.ranges.iter() {
+                if cpu.overlaps(a, n) {
+                    o.extend(cpu.intersect(a, n));
+                }
+            }
+            if !o.is_empty() {
+                ents.push((e.seq, e.who, e.gpu, o));
+            }
+        }
+    }
+    if ents.is_empty() {
+        // (The entry the hit found went from the history meanwhile.)
+        return Err(X3sFail::Pruned);
+    }
+    for (_, who, gpu, o) in &ents {
+        if *who != Who::Committer || !*gpu {
+            return Err(X3sFail::Other);
+        }
+        if o.iter().any(|&(a, n)| cpu_ns.overlaps(a, n)) {
+            return Err(X3sFail::NonSnap);
+        }
+    }
+    let imm = IMM_HIST.lock();
+    let mut out = Vec::new();
+    for (seq, _, _, o) in &ents {
+        let Some((_, recs)) = imm.iter().rev().find(|e| e.0 == *seq) else {
+            return Err(if *seq < IMM_MARK.load(Ordering::Acquire) { X3sFail::Pruned } else { X3sFail::NoLive });
+        };
+        let mut left = super::ranges::Ranges::new();
+        for &(a, n) in o {
+            left.insert(a, n);
+        }
+        for r in recs.iter().filter(|r| r.live) {
+            left.remove(r.a, r.data.len() as u64);
+        }
+        if !left.is_empty() {
+            return Err(X3sFail::NoLive);
+        }
+        for r in recs.iter().filter(|r| r.live && o.iter().any(|&(a, n)| a < r.a + r.data.len() as u64 && r.a < a + n)) {
+            out.push(X3sPatch { seq: *seq, a: r.a, data: r.data.clone() });
+        }
+    }
+    Ok(out)
+}
+
+/// Puts `patches` over the snapshot copies `snaps` they overlap, in order (`write` false: only compares).
+/// Returns the bytes patched, the bytes that were already equal, and for each overlap (address, bytes,
+/// batch sequence, the snapshot's caller).
+pub(super) fn x3s_apply(snaps: &[super::core2::sets::X3sSnap], patches: &[X3sPatch], write: bool) -> (u64, u64, Vec<(u64, u64, u64, (&'static str, u32))>) {
+    let (mut total, mut equal) = (0u64, 0u64);
+    let mut seen = Vec::new();
+    for p in patches {
+        let pend = p.a + p.data.len() as u64;
+        for s in snaps {
+            let lo = p.a.max(s.base);
+            let hi = pend.min(s.base + s.size);
+            if lo >= hi {
+                continue;
+            }
+            let n = (hi - lo) as usize;
+            // (The copy holds guest bytes from `al` on; `lo` is inside the snapshot, so inside the copy.)
+            let dst = (s.copy + (lo - s.al) as usize) as *mut u8;
+            let src = &p.data[(lo - p.a) as usize..(lo - p.a) as usize + n];
+            let same = unsafe { std::slice::from_raw_parts(dst as *const u8, n) } == src;
+            total += n as u64;
+            if same {
+                equal += n as u64;
+            }
+            if write && !same {
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
+            }
+            seen.push((lo, n as u64, p.seq, s.caller));
+        }
+    }
+    (total, equal, seen)
+}
+
 /// A write the committer performs on the CPU at once (a CP write with nothing to follow, a label):
 /// noted with the next batch sequence. Not noted unless recorders record ahead.
 pub(super) fn hist_note_cpu(name: &str, a: u64, n: u64) {

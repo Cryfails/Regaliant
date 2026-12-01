@@ -11806,6 +11806,75 @@ pub(super) enum Lift {
 pub static WALK_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 /// Walk re-read passes by how the pages were checked: [from the mapping table, by the system query].
 pub static WALK_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Label reads of the lift path (`core2_wait_memory`, `core2_classify_wait`) by how the page was
+/// checked: [from the mapping table, by the system query].
+pub static LABEL_READS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+thread_local! {
+    /// Mappings this thread found in the table, valid while `MAP_GEN` is the number they were found
+    /// under (`guest_pass`).
+    static SPAN_CACHE: std::cell::RefCell<(u64, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+}
+
+/// The guest readers lock held over a read pass, and how its pages were checked.
+pub(super) struct GuestPass {
+    _readers: parking_lot::RwLockReadGuard<'static, ()>,
+    by_table: bool,
+}
+
+impl GuestPass {
+    /// Whether [a, a + len) may be read now: the table showed it mapped and no mapping or protection
+    /// change touched it since (`guest_pass`), else the system is asked (under the lock).
+    pub(super) fn readable(&self, a: u64, len: u64) -> bool {
+        self.by_table || crate::mem::os_readable(a, len)
+    }
+}
+
+/// Takes the guest readers lock for reading the words of `ranges` (address, bytes), checked as the
+/// bulk readers do (`mem::GUEST_READERS`): each range's mapping is found in the mapping table first,
+/// before the lock (the table's lock must not be taken under it: decommits hold it while they wait
+/// for the readers), from this thread's list of mappings while `MAP_GEN` has not moved; the table's
+/// view is trusted while no mapping or protection change touched those mappings since the
+/// generation read before it (`mem::table_view_held`). `Err(a)`: the range at `a` is in no
+/// mapping. `counts`: [passes from the table, passes by the system query].
+pub(super) fn guest_pass(ranges: &[(u64, u64)], counts: &[AtomicU64; 2]) -> Result<GuestPass, u64> {
+    let g0 = crate::mem::MAP_GEN.load(Ordering::SeqCst);
+    // (The mappings found; a range inside one needs no lookup. A range over a mapping's end is left
+    // to the system query.)
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let mut table_ok = true;
+    SPAN_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != g0 {
+            c.0 = g0;
+            c.1.clear();
+        }
+        for &(a, len) in ranges {
+            if spans.iter().any(|&(s, e)| s <= a && a + len <= e) {
+                continue;
+            }
+            if let Some(&sp) = c.1.iter().find(|&&(s, e)| s <= a && a + len <= e) {
+                spans.push(sp);
+                continue;
+            }
+            match crate::mem::mapped_span(a) {
+                Some((s, e)) if s <= a && a + len <= e => {
+                    spans.push((s, e));
+                    if c.1.len() < 16 {
+                        c.1.push((s, e));
+                    }
+                }
+                Some(_) => table_ok = false,
+                None => return Err(a),
+            }
+        }
+        Ok(())
+    })?;
+    let readers = crate::mem::GUEST_READERS.read_recursive();
+    let by_table = table_ok && (crate::mem::table_view_held(g0) || spans.iter().all(|&(s, e)| crate::mem::table_view_held_for(g0, s, e)));
+    counts[usize::from(!by_table)].fetch_add(1, Ordering::Relaxed);
+    Ok(GuestPass { _readers: readers, by_table })
+}
 
 impl Cp {
     /// A recorder's command processor: its executor takes the recorder mode.
@@ -11989,10 +12058,10 @@ impl Cp {
                 return mk(WaitTag::W1, !gpu_writer, None);
             }
         }
-        // (Read only under the readers lock and only if the page is readable now.)
-        let v = {
-            let _readers = crate::mem::GUEST_READERS.read_recursive();
-            if crate::mem::os_readable(a, 8) { Some(if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }) } else { None }
+        // (Read only under the readers lock and only if the page is readable now, `guest_pass`.)
+        let v = match guest_pass(&[(a, 8)], &LABEL_READS) {
+            Ok(pass) if pass.readable(a, 8) => Some(if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }),
+            _ => None,
         };
         let Some(v) = v else {
             return Some(WaitClass { addr: a, tag: WaitTag::W5, cpu: true, view: None, unreadable: true, wide, func: c & 7, mask, reference });
@@ -12011,9 +12080,10 @@ impl Cp {
     /// GPU queue wrote it last, whether the CPU wrote it). Read under the readers lock, only if the
     /// page is readable.
     pub(super) fn core2_wait_memory(a: u64, wide: bool, func: u32, mask: u64, reference: u64) -> Option<(Option<u32>, bool)> {
+        let len = if wide { 8 } else { 4 };
         let v = {
-            let _readers = crate::mem::GUEST_READERS.read_recursive();
-            if !crate::mem::os_readable(a, if wide { 8 } else { 4 }) {
+            let pass = guest_pass(&[(a, len)], &LABEL_READS).ok()?;
+            if !pass.readable(a, len) {
                 return None;
             }
             if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }
@@ -12332,29 +12402,16 @@ impl Cp {
         if reads.is_empty() {
             return None;
         }
-        let g0 = crate::mem::MAP_GEN.load(Ordering::SeqCst);
-        // (The mappings found; a pair inside one needs no lookup. A pair over a mapping's end is
-        // left to the system query.)
-        let mut spans: Vec<(u64, u64)> = Vec::new();
-        let mut table_ok = true;
-        for &(a, _) in reads {
-            if spans.iter().any(|&(s, e)| s <= a && a + 4 <= e) {
-                continue;
+        let ranges: Vec<(u64, u64)> = reads.iter().map(|&(a, _)| (a, 4)).collect();
+        let pass = match guest_pass(&ranges, &WALK_PASSES) {
+            Ok(p) => p,
+            Err(a) => {
+                WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                return Some(a);
             }
-            match crate::mem::mapped_span(a) {
-                Some((s, e)) if s <= a && a + 4 <= e => spans.push((s, e)),
-                Some(_) => table_ok = false,
-                None => {
-                    WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
-                    return Some(a);
-                }
-            }
-        }
-        let _readers = crate::mem::GUEST_READERS.read_recursive();
-        let by_table = table_ok && (crate::mem::table_view_held(g0) || spans.iter().all(|&(s, e)| crate::mem::table_view_held_for(g0, s, e)));
-        WALK_PASSES[usize::from(!by_table)].fetch_add(1, Ordering::Relaxed);
+        };
         for &(a, v) in reads {
-            if !by_table && !crate::mem::os_readable(a, 4) {
+            if !pass.readable(a, 4) {
                 WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
                 return Some(a);
             }

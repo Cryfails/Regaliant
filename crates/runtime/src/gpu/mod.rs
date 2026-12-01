@@ -2220,9 +2220,15 @@ pub mod tune {
     /// dropped as well. 0 as before (the marks are recorded, nothing is cut); 1 the carry; 2 the carry, closed
     /// lists pushed to the submission queue under one hold (one wake), and the census of run seams across
     /// submissions by why they were not one fused group; 3 check mode: decided and counted as 1 (and the census as
-    /// 2), replay unchanged. `seamres` status line. Live.
+    /// 2), replay unchanged; 4 mode 2 plus run grouping: a split run's closed chunk lists reach the submission queue as
+    /// one group, so the run's seams fall inside one fused group and carry (a chunk's commit leaves its list in the
+    /// hold of `push_batch` for the next chunk's commit when that chunk is closed already and waits for its turn, and
+    /// the last such commit hands the group over; nothing waits for a chunk that is still recording; sequence order
+    /// and every dependency as before), with the census, and the status line's `grouped runs` (groups of two or more
+    /// chunk lists and the lists in them), `still late` (the census's `late` bucket) and `close to submit` (us from a
+    /// run part's push to the end of its submission, mean and max; modes 2 to 4). `seamres` status line. Live.
     ///
-    /// Census (modes 2 and 3, counts in the `seamres` line): a seam between consecutive main-queue batches of one run
+    /// Census (modes 2 to 4, counts in the `seamres` line): a seam between consecutive main-queue batches of one run
     /// whose second batch starts a submission step is counted once, by the first reason that applies, in this order:
     /// `late` (the second batch was queued after the first's drain was taken: no decision could have joined them);
     /// else, in different drains, `lane` (taken by the other submission lane) or `drain` (the same lane: the cap

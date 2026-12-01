@@ -202,6 +202,10 @@ pub struct Run {
     pub held_keys: Arc<std::collections::HashMap<super::images::ImageKey, u8>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
+    /// `tune seam_resume` 4 as this run started (empty otherwise): per chunk, whether it is recorded and closed,
+    /// plain (not split, failed, gated or across events) and waiting for its turn, so the commit of the chunk before
+    /// it may leave its closed list in the submission hold for it (`submit_chunk`).
+    waiting: Box<[AtomicBool]>,
     /// `tune turn_wake` as this run started (0 as before; 1 per-chunk turn words; 2 also the
     /// pre-wake): fixed for the run so it never mixes methods.
     turn_mode: u8,
@@ -551,6 +555,7 @@ impl Run {
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            waiting: (0..if super::tune::seam_resume() == 4 { n } else { 0 }).map(|_| AtomicBool::new(false)).collect(),
             turn_mode,
             words: (0..m).map(|_| AtomicU32::new(0)).collect(),
             rec_end: (0..m).map(|_| AtomicU64::new(0)).collect(),
@@ -1666,6 +1671,12 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
             COMMIT[at].fetch_add(1, Ordering::Relaxed);
         }
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
+        // (`tune seam_resume` 4: this chunk's list is closed and its commit follows its turn, whatever the wait.)
+        if let Some(w) = run.waiting.get(i) {
+            if !failed && seg.is_none() && gated.is_none() && run.ev.is_none() {
+                w.store(true, Ordering::Release);
+            }
+        }
         if !ready() {
             let tw_rc = rc.then(std::time::Instant::now);
             let fr_turn = if fr != 0 { super::flightrec::now() } else { 0 };
@@ -1774,7 +1785,25 @@ fn gate_drop(run: &Run, h: &super::exec::HeldChunk) -> bool {
 /// A chunk that split (`tune chunk_steal`; `seg`: its split, the last share it recorded, its
 /// recording's TSC cycles and end) posts once its last share is committed (`segment_post`).
 #[allow(clippy::too_many_arguments)]
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>, seg: Option<(Arc<Steal>, usize, u64, u64)>) {
+fn commit(run: &Run, i: usize, cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>, seg: Option<(Arc<Steal>, usize, u64, u64)>) {
+    // (`tune seam_resume` 4: a group the chunk before it left in the submission hold is handed over at this commit's
+    // exit unless it keeps it for the chunk after it, whatever path it takes or whether it panics.)
+    struct HoldExit<'a>(&'a Run, &'a std::cell::Cell<bool>);
+    impl Drop for HoldExit<'_> {
+        fn drop(&mut self) {
+            if !self.1.get() {
+                super::exec::chunk_hold_end(self.0.id);
+            }
+        }
+    }
+    let keep = std::cell::Cell::new(false);
+    let _exit = HoldExit(run, &keep);
+    commit_inner(run, i, cp, stopped, failed, state, pre, from, gated, seg, &keep)
+}
+
+/// `commit`'s body (`keep`: set when the chunk's list stays in the submission hold for the next chunk's commit).
+#[allow(clippy::too_many_arguments)]
+fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>, seg: Option<(Arc<Steal>, usize, u64, u64)>, keep: &std::cell::Cell<bool>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     // (`tune run_events`: at its turn every earlier part's writes are known; a CPU read after an
@@ -1816,14 +1845,14 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         if let Some(h) = gated.as_ref() {
             gated_commit(h);
         }
-        let last = submit_timed(&mut cp);
+        let last = submit_chunk(run, i, &mut cp, stopped, seg.is_none(), keep);
         Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
         if let Some(h) = gated.as_ref() {
             gated_commit(h);
         }
         let writes = if super::runprobe::on() || super::tune::past_runs() || (run.ev.is_some() && stopped.is_some()) { cp.worker_writes() } else { Default::default() };
-        let last = submit_timed(&mut cp);
+        let last = submit_chunk(run, i, &mut cp, stopped, seg.is_none(), keep);
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
         Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
@@ -2017,6 +2046,19 @@ fn gated_commit(h: &super::exec::HeldChunk) {
         super::images::with(|im| im.apply_held(&h.clears, &h.over));
     }
     super::forward::hold_commit();
+}
+
+/// A chunk's commit of its closed batches (`submit_timed`); `tune seam_resume` 4: pushed into the submission hold
+/// (`exec::ChunkHold`), and left there for the next chunk's commit when that chunk is closed already (`Run::waiting`)
+/// and this one ran to its end (`stopped` none) in a run not cancelled (`keep`; `plain`: not a split chunk's share);
+/// else handed over at once. Nothing waits for a chunk that is still recording.
+fn submit_chunk(run: &Run, i: usize, cp: &mut Cp, stopped: Option<u64>, plain: bool, keep: &std::cell::Cell<bool>) -> Option<u64> {
+    let Some(hold) = super::exec::ChunkHold::begin() else { return submit_timed(cp) };
+    let last = submit_timed(cp);
+    let next = plain && stopped.is_none() && !run.cancelled.load(Ordering::Acquire) && run.waiting.get(i + 1).is_some_and(|w| w.load(Ordering::Acquire));
+    keep.set(next);
+    hold.end(last.is_some(), next.then_some(run.id));
+    last
 }
 
 /// `Cp::worker_submit`, its time counted by the run census.

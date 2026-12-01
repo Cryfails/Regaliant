@@ -226,6 +226,11 @@ fn wake() {
 /// The title queued a graphics submission (called after `submit` released the queue's lock).
 pub fn kick(index: u64, bufs: Vec<(u64, u32)>) {
     STARTED.get_or_init(start);
+    if super::core2::enabled() {
+        // (Core2: the planner, on this thread, plans it.)
+        super::core2::planner::feed(index, bufs);
+        return;
+    }
     {
         let mut g = INBOX.lock();
         if g.len() > 4096 {
@@ -241,6 +246,16 @@ fn start() {
     if let Err(e) = crate::thread::spawn_host("gpu-scout", 8 << 20, Box::new(run)) {
         crate::warn!("gpu: the scout thread could not be started: {e}");
     }
+}
+
+/// The thread is started (core2's committer starts it before it offers a submission).
+pub(super) fn ensure_started() {
+    STARTED.get_or_init(start);
+}
+
+/// Wakes the thread for the core2 planner.
+pub(super) fn wake_planner() {
+    wake();
 }
 
 /// A label wait of the graphics command processor ended.
@@ -643,6 +658,13 @@ fn run() {
     let mut s = Scout::new();
     loop {
         super::prio::apply();
+        if super::core2::enabled() {
+            INBOX.lock().clear();
+            if !super::core2::planner::cycle() {
+                park(Duration::from_millis(1), s.seen_seq);
+            }
+            continue;
+        }
         if super::tune::ingest_scout() == 0 {
             s.clear();
             park(Duration::from_millis(100), s.seen_seq);

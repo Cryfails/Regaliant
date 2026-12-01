@@ -1,2 +1,589 @@
-//! The planner (on the scout thread): walk, cuts, epochs, waits, copy versions.
-//! Empty in slice S1. Never entered with `tune core2` 0.
+//! The planner (on the scout's thread): it walks the graphics queue's submissions as the title
+//! queues them, follows the register state, and cuts each command buffer into pieces
+//! (`tune core2_piece` commands each). It also ends front end 2 epochs at the title's
+//! synchronization points (draft 8.3), writes the title's GPU timestamps in stream order (6.5),
+//! and tags each wait W1 to W5 (6.3).
+//!
+//! It plans a whole submission at a time. A packet whose effect it cannot know ahead (COND_EXEC,
+//! REWIND, BRANCH, COPY_DATA into a register, a bad packet) makes a Horizon piece: the
+//! committer runs the rest of the submission itself and the planner starts again after it,
+//! from the committer's state. A walk miss found by the committer does the same.
+//!
+//! Locks, both leaves: `SH` (the committer, the submit path and the planner) and `PL` (only the
+//! scout thread).
+
+use super::piece::*;
+use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
+use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
+use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use parking_lot::{Condvar, Mutex};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// Submissions, pieces and the generation, shared between the committer, the submit path and
+/// the planner.
+struct Shared {
+    /// Bumped at every start, restart and leave: older pieces are void.
+    gen: u64,
+    active: bool,
+    pieces: VecDeque<Arc<Piece>>,
+    /// Submissions fed by the title's submit path or offered by the committer, by number.
+    inbox: BTreeMap<u64, Vec<(u64, u32)>>,
+    /// The newest submission the committer has taken (numbers below it that are not in the
+    /// inbox are control entries).
+    popped: u64,
+    /// The state and the submission the planner starts at (a start or a restart).
+    start: Option<(WalkState, u64)>,
+}
+
+static SH: Mutex<Shared> = Mutex::new(Shared { gen: 0, active: false, pieces: VecDeque::new(), inbox: BTreeMap::new(), popped: 0, start: None });
+static CV: Condvar = Condvar::new();
+/// Why horizons were made, and how often.
+static CAUSES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+fn wake() {
+    super::super::scout::wake_planner();
+}
+
+/// The title queued submission `index` (the submit path; the scout thread is started).
+pub fn feed(index: u64, bufs: Vec<(u64, u32)>) {
+    {
+        let mut g = SH.lock();
+        if g.inbox.len() > 4096 {
+            g.inbox.clear();
+        }
+        g.inbox.entry(index).or_insert(bufs);
+    }
+    wake();
+}
+
+/// The committer takes submission `index`.
+pub fn offer(index: u64, bufs: &[(u64, u32)]) {
+    {
+        let mut g = SH.lock();
+        g.inbox.entry(index).or_insert_with(|| bufs.to_vec());
+        g.popped = g.popped.max(index);
+    }
+    wake();
+}
+
+/// The planner starts (or starts again) at submission `index` from `state`: the committer's own
+/// state at that submission's start. Returns the new generation.
+pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
+    let gen = {
+        let mut g = SH.lock();
+        g.gen += 1;
+        g.active = true;
+        g.pieces.clear();
+        g.inbox.insert(index, bufs.to_vec());
+        g.popped = index;
+        g.start = Some((state, index));
+        g.gen
+    };
+    CV.notify_all();
+    wake();
+    gen
+}
+
+/// The committer leaves core2: nothing more is planned.
+pub fn leave() {
+    {
+        let mut g = SH.lock();
+        g.gen += 1;
+        g.active = false;
+        g.pieces.clear();
+        g.inbox.clear();
+        g.start = None;
+    }
+    CV.notify_all();
+}
+
+/// What `take` found.
+pub enum Take {
+    Got(Arc<Piece>),
+    /// The planner was started again or stopped.
+    Lost,
+    /// No piece for a long time.
+    Timeout,
+}
+
+/// The next piece of generation `gen`; waits for it (the time is added to `wait_ns`).
+pub fn take(gen: u64, wait_ns: &mut u64) -> Take {
+    let t0 = Instant::now();
+    let mut g = SH.lock();
+    loop {
+        if g.gen != gen || !g.active {
+            *wait_ns += t0.elapsed().as_nanos() as u64;
+            return Take::Lost;
+        }
+        if let Some(p) = g.pieces.pop_front() {
+            drop(g);
+            *wait_ns += t0.elapsed().as_nanos() as u64;
+            wake();
+            return Take::Got(p);
+        }
+        if t0.elapsed() > Duration::from_secs(3) {
+            *wait_ns += t0.elapsed().as_nanos() as u64;
+            return Take::Timeout;
+        }
+        wake();
+        CV.wait_for(&mut g, Duration::from_millis(1));
+    }
+}
+
+/// `profile reset`.
+pub fn reset() {
+    CAUSES.lock().clear();
+}
+
+/// The horizon causes, for the status line.
+pub fn horizon_causes() -> String {
+    let g = CAUSES.lock();
+    if g.is_empty() {
+        return String::new();
+    }
+    format!("; horizons by cause: {}", g.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
+}
+
+/// An open piece: packets from `from` on.
+struct Open {
+    from: u64,
+    start: PieceStart,
+    cmds: u32,
+    waits: Vec<PieceWait>,
+    reads: Vec<WalkRead>,
+    /// A title synchronization (event, acquire, wait, flip) lies in it.
+    sync: bool,
+}
+
+/// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
+/// after the INDIRECT_BUFFER packet.
+struct Level {
+    end: u64,
+    resume: u64,
+}
+
+/// An INDIRECT_BUFFER packet the walk stopped at.
+struct Ib {
+    target: u64,
+    size: u32,
+    chain: bool,
+    next: u64,
+}
+
+struct Planner {
+    gen: u64,
+    /// The walk's state; None before the first start and while halted.
+    w: Option<WalkState>,
+    next_sub: u64,
+    halted: bool,
+    next_id: u64,
+    part: u64,
+    want: u64,
+    /// Labels this queue's walk wrote since the last flip (W1).
+    own: HashSet<u64>,
+    // The submission being planned.
+    sub: u64,
+    out: Vec<Arc<Piece>>,
+    open: Option<Open>,
+    levels: Vec<Level>,
+    cur: (u64, u32),
+    top_buf: usize,
+    depth: u32,
+    pending_chk: Vec<(u64, u32, u64)>,
+    req: Option<Ib>,
+    halt: bool,
+    piece_size: u32,
+    frame: u64,
+    /// Stalled at the cap (counted once per stall).
+    stalled: bool,
+}
+
+static PL: Mutex<Option<Box<Planner>>> = Mutex::new(None);
+
+/// One turn of the planner (the scout thread): true when it planned a submission.
+pub fn cycle() -> bool {
+    let mut guard = PL.lock();
+    let pl = guard.get_or_insert_with(|| Box::new(Planner::new()));
+    let cap = super::super::tune::core2_cap().max(1) as usize;
+    let (sub, bufs) = {
+        let mut g = SH.lock();
+        if g.gen != pl.gen {
+            pl.gen = g.gen;
+            pl.halted = false;
+            pl.own.clear();
+            pl.stalled = false;
+            match g.start.take() {
+                Some((w, next)) => {
+                    pl.w = Some(w);
+                    pl.next_sub = next;
+                }
+                None => pl.w = None,
+            }
+        }
+        if !g.active || pl.w.is_none() || pl.halted {
+            return false;
+        }
+        if g.pieces.len() >= cap {
+            if !pl.stalled {
+                pl.stalled = true;
+                count(C_CAP_STALLS);
+            }
+            return false;
+        }
+        pl.stalled = false;
+        let found = loop {
+            if let Some(b) = g.inbox.get(&pl.next_sub) {
+                break Some((pl.next_sub, b.clone()));
+            }
+            if g.popped >= pl.next_sub {
+                // (A control entry took the number.)
+                pl.next_sub += 1;
+                continue;
+            }
+            break None;
+        };
+        let keep = g.inbox.split_off(&pl.next_sub);
+        g.inbox = keep;
+        match found {
+            Some(f) => f,
+            None => return false,
+        }
+    };
+    pl.next_sub = sub + 1;
+    let t = Instant::now();
+    pl.plan_submission(sub, &bufs);
+    add(C_PLAN_NS, t.elapsed().as_nanos() as u64);
+    {
+        let mut g = SH.lock();
+        if g.gen == pl.gen {
+            g.pieces.extend(pl.out.drain(..));
+            super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
+        } else {
+            pl.out.clear();
+        }
+    }
+    CV.notify_all();
+    true
+}
+
+impl Planner {
+    fn new() -> Planner {
+        Planner {
+            gen: 0,
+            w: None,
+            next_sub: 0,
+            halted: false,
+            next_id: 0,
+            part: 0,
+            want: 0,
+            own: HashSet::new(),
+            sub: 0,
+            out: Vec::new(),
+            open: None,
+            levels: Vec::new(),
+            cur: (0, 0),
+            top_buf: 0,
+            depth: 0,
+            pending_chk: Vec::new(),
+            req: None,
+            halt: false,
+            piece_size: 64,
+            frame: 0,
+            stalled: false,
+        }
+    }
+
+    /// Plans submission `sub`: its pieces are left in `self.out`.
+    fn plan_submission(&mut self, sub: u64, bufs: &[(u64, u32)]) {
+        count(C_SUBS);
+        self.sub = sub;
+        self.out.clear();
+        self.open = None;
+        self.pending_chk.clear();
+        self.req = None;
+        self.halt = false;
+        self.piece_size = super::super::tune::core2_piece().clamp(1, 1 << 16) as u32;
+        // A title submission starts an epoch: the title wrote before it submitted (8.3).
+        super::super::precache::end_scope(0);
+        count(C_EPOCH_SUB);
+        self.want = super::super::precache::epoch();
+        self.frame = super::super::FRAMES.load(Ordering::Relaxed);
+        let Some(mut w) = self.w.take() else { return };
+        for (i, &(addr, size)) in bufs.iter().enumerate() {
+            self.top_buf = i;
+            self.depth = 0;
+            self.levels.clear();
+            self.levels.push(Level { end: addr + 4 * size as u64, resume: 0 });
+            self.cur = (addr, size);
+            if self.walk_buffer(&mut w, addr, size).is_err() {
+                break;
+            }
+            self.emit_marker(&w, PieceEnd::Buffer);
+        }
+        if self.halt {
+            // (The planner starts again from the committer's state after the horizon.)
+            self.halted = true;
+            return;
+        }
+        self.depth = 0;
+        self.emit_marker(&w, PieceEnd::Submission);
+        self.w = Some(w);
+    }
+
+    /// Walks one command buffer (and the buffers it calls). Err: a horizon was made.
+    fn walk_buffer(&mut self, w: &mut WalkState, addr: u64, size: u32) -> Result<(), ()> {
+        let (mut addr, mut size) = (addr, size);
+        let mut from = addr;
+        loop {
+            let d = self.levels.len() - 1;
+            self.levels[d].end = addr + 4 * size as u64;
+            self.cur = (addr, size);
+            self.depth = d as u32;
+            match Cp::core2_walk(w, addr, size, from, self) {
+                WalkEnd::End => {
+                    self.close_open(addr + 4 * size as u64);
+                    return Ok(());
+                }
+                WalkEnd::Bad(why, at) => {
+                    self.close_open(at);
+                    self.horizon_at(at, w, why);
+                    return Err(());
+                }
+                WalkEnd::Stopped(at) => {
+                    if self.halt {
+                        return Err(());
+                    }
+                    let Some(ib) = self.req.take() else {
+                        self.horizon_at(at, w, "walk stopped");
+                        return Err(());
+                    };
+                    if ib.chain {
+                        addr = ib.target;
+                        size = ib.size;
+                        from = ib.target;
+                        continue;
+                    }
+                    if ib.size > 0 {
+                        self.levels.push(Level { end: 0, resume: ib.next });
+                        let r = self.walk_buffer(w, ib.target, ib.size);
+                        self.levels.pop();
+                        r?;
+                    }
+                    from = ib.next;
+                }
+            }
+        }
+    }
+
+    fn ensure_open(&mut self, at: u64, w: &WalkState) {
+        if self.open.is_none() {
+            let mut ws = w.clone();
+            ws.labels.clear();
+            ws.flip = None;
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false });
+        }
+    }
+
+    /// The open piece ends at `to` (exclusive).
+    fn close_open(&mut self, to: u64) {
+        if let Some(o) = self.open.take() {
+            if to > o.from {
+                let p = self.piece(o, to, PieceKind::Record, PieceEnd::None);
+                self.out.push(p);
+            }
+        }
+    }
+
+    /// What is left to run from `at` in the buffer being walked and its callers: (address,
+    /// dwords, depth), innermost first.
+    fn rest_from(&self, at: u64) -> Vec<(u64, u32, u32)> {
+        let d = self.levels.len() - 1;
+        let mut v = vec![(at, (self.levels[d].end.saturating_sub(at) / 4) as u32, d as u32)];
+        for k in (0..d).rev() {
+            let r = self.levels[k + 1].resume;
+            v.push((r, (self.levels[k].end.saturating_sub(r) / 4) as u32, k as u32));
+        }
+        v
+    }
+
+    fn piece(&mut self, o: Open, to: u64, kind: PieceKind, end: PieceEnd) -> Arc<Piece> {
+        let dwords = (to.saturating_sub(o.from) / 4) as u32;
+        let id = self.next_id;
+        self.next_id += 1;
+        count(C_PIECES);
+        add(C_CMDS, o.cmds as u64);
+        let part = self.part;
+        if o.sync {
+            self.part += 1;
+        }
+        Arc::new(Piece {
+            id,
+            gen: self.gen,
+            sub: self.sub,
+            buf: self.cur,
+            top_buf: self.top_buf,
+            from: o.from,
+            to,
+            depth: self.depth,
+            start: o.start,
+            want: self.want,
+            frame: self.frame,
+            tune_gen: 0,
+            versions: VersionSet::default(),
+            waits: o.waits,
+            kind,
+            cost: o.cmds,
+            walk_reads: o.reads,
+            part,
+            end,
+            hash: Cp::core2_hash_range(o.from, dwords),
+            chk: std::mem::take(&mut self.pending_chk),
+            rest: self.rest_from(o.from),
+            rest_to: self.rest_from(to),
+        })
+    }
+
+    /// A marker piece: a top-level buffer or the submission ended.
+    fn emit_marker(&mut self, w: &WalkState, end: PieceEnd) {
+        let at = self.levels.first().map_or(0, |l| l.end);
+        let mut ws = w.clone();
+        ws.labels.clear();
+        ws.flip = None;
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false };
+        let p = self.piece(o, at, PieceKind::Record, end);
+        // (A marker is not a piece of commands.)
+        super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
+        self.out.push(p);
+    }
+
+    /// The committer runs the rest of the submission from `at`; nothing more is planned until it
+    /// has.
+    fn horizon_at(&mut self, at: u64, w: &WalkState, why: &'static str) {
+        self.halt = true;
+        count(C_HORIZONS);
+        *CAUSES.lock().entry(why).or_default() += 1;
+        let mut ws = w.clone();
+        ws.labels.clear();
+        ws.flip = None;
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false };
+        let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
+        self.out.push(p);
+    }
+
+    fn horizon(&mut self, pkt: &WalkPkt, w: &WalkState, why: &'static str) -> Step {
+        self.close_open(pkt.at);
+        self.horizon_at(pkt.at, w, why);
+        Step::Stop
+    }
+}
+
+impl WalkSink for Planner {
+    fn before(&mut self, pkt: &WalkPkt, p: &dyn Fn(u64) -> u32, w: &mut WalkState) -> Step {
+        let (opc, n, at) = (pkt.opcode, pkt.n, pkt.at);
+        match opc {
+            op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
+                pop::FLIP => {
+                    // A flip is a piece of its own.
+                    self.close_open(at);
+                    self.ensure_open(at, w);
+                    if let Some(o) = self.open.as_mut() {
+                        o.sync = true;
+                    }
+                    self.close_open(pkt.next);
+                    self.own.clear();
+                    return Step::Done;
+                }
+                pop::BRANCH => return self.horizon(pkt, w, "BRANCH"),
+                pop::CONTEXT_STATE if n >= 3 && p(2) == 2 && w.stack.is_empty() => {
+                    // (A pop without a push: nothing to restore.)
+                    self.ensure_open(at, w);
+                    return Step::Done;
+                }
+                _ => {}
+            },
+            op::INDIRECT_BUFFER => {
+                let target = addr64(p(0) & !3, p(1));
+                let c = p(2);
+                let size = c & 0xF_FFFF;
+                if self.levels.len() > 6 {
+                    return self.horizon(pkt, w, "indirect buffers nested too deep");
+                }
+                if size > 0 && !Cp::core2_readable(target, 4 * size as u64) {
+                    return self.horizon(pkt, w, "indirect buffer not mapped");
+                }
+                self.close_open(at);
+                // (The packet itself is checked with the first piece after it; the buffer it
+                // calls by that buffer's own pieces.)
+                self.pending_chk.push((at, (n + 1) as u32, Cp::core2_hash_range(at, (n + 1) as u32)));
+                self.req = Some(Ib { target, size, chain: c & (1 << 20) != 0, next: pkt.next });
+                return Step::Stop;
+            }
+            op::COND_EXEC => return self.horizon(pkt, w, "COND_EXEC"),
+            op::REWIND => return self.horizon(pkt, w, "REWIND"),
+            op::COPY_DATA if (p(0) >> 8) & 0xF == 0 => return self.horizon(pkt, w, "COPY_DATA to a register"),
+            op::WRITE_DATA if (p(0) >> 8) & 0xF == 0 => {
+                self.ensure_open(at, w);
+                Cp::core2_walk_write_regs(w, n, p);
+                return Step::Done;
+            }
+            _ => {}
+        }
+        self.ensure_open(at, w);
+        match opc {
+            op::RELEASE_MEM => {
+                if Cp::core2_timestamp(opc, p) {
+                    count(C_TS);
+                }
+                if let Some(o) = self.open.as_mut() {
+                    o.sync = true;
+                }
+            }
+            op::EVENT_WRITE | op::ACQUIRE_MEM => {
+                if let Some(o) = self.open.as_mut() {
+                    o.sync = true;
+                }
+            }
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
+                if let Some(o) = self.open.as_mut() {
+                    o.sync = true;
+                }
+                if let Some((addr, tag, cpu)) = Cp::core2_classify_wait(opc, &self.own, p) {
+                    count(C_WAIT + tag.index());
+                    if let Some(o) = self.open.as_mut() {
+                        o.waits.push(PieceWait { at, addr, tag });
+                    }
+                    if tag == WaitTag::W2 && cpu {
+                        // A wait the CPU released and the label meets now: the CPU's writes
+                        // before it are visible; a new epoch begins (8.3).
+                        super::super::precache::end_scope(1);
+                        count(C_EPOCH_W2);
+                        self.want = super::super::precache::epoch();
+                    }
+                }
+            }
+            _ => {}
+        }
+        Step::Go
+    }
+
+    fn after(&mut self, pkt: &WalkPkt, w: &mut WalkState, reads: Vec<(u64, u32)>) {
+        for (a, _, _) in w.labels.drain(..) {
+            self.own.insert(a & !7);
+        }
+        let piece_size = self.piece_size;
+        let mut cut = false;
+        if let Some(o) = self.open.as_mut() {
+            o.reads.extend(reads.into_iter().map(|(addr, value)| WalkRead { addr, value }));
+            if cp::is_command(pkt.opcode) {
+                o.cmds += 1;
+            }
+            cut = o.cmds >= piece_size;
+        }
+        if cut {
+            self.close_open(pkt.next);
+        }
+    }
+}

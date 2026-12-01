@@ -1,7 +1,8 @@
 //! Core2: the new recording core (design: planner, recorders, committer).
 //!
-//! Step 1, slice S1: the switch, the start refusals and the shared types.
-//! The modules are empty. Nothing here is entered while `tune core2` is 0.
+//! Slice S2: the planner (on the scout's thread) walks the graphics submissions and cuts
+//! pieces; the committer (on gpu-gfx) runs every piece itself, in order, with the full command
+//! processor. The recorder pool comes later. Nothing here is entered while `tune core2` is 0.
 
 pub mod committer;
 pub mod piece;
@@ -9,15 +10,65 @@ pub mod planner;
 pub mod recorder;
 pub mod sets;
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 0 not decided yet, 1 on, 2 off.
-static STATE: AtomicU8 = AtomicU8::new(0);
+// Counters (`CNT`), by index.
+pub(super) const C_SUBS: usize = 0;
+pub(super) const C_PIECES: usize = 1;
+pub(super) const C_HORIZONS: usize = 2;
+pub(super) const C_CMDS: usize = 3;
+/// W1 to W5 are C_WAIT .. C_WAIT + 4.
+pub(super) const C_WAIT: usize = 4;
+pub(super) const C_TS: usize = 9;
+pub(super) const C_EPOCH_SUB: usize = 10;
+pub(super) const C_EPOCH_W2: usize = 11;
+pub(super) const C_PLAN_NS: usize = 12;
+pub(super) const C_CAP_STALLS: usize = 13;
+pub(super) const C_CM_PIECES: usize = 14;
+pub(super) const C_CM_CMDS: usize = 15;
+pub(super) const C_CM_HORIZON_RUNS: usize = 16;
+pub(super) const C_MISS_HASH: usize = 17;
+pub(super) const C_MISS_CHAIN: usize = 18;
+pub(super) const C_MISS_READS: usize = 19;
+pub(super) const C_MISS_STATE: usize = 20;
+pub(super) const C_MISS_ORDER: usize = 21;
+pub(super) const C_MISS_LOST: usize = 22;
+pub(super) const C_CM_NS: usize = 23;
+pub(super) const C_CM_WAIT_NS: usize = 24;
+pub(super) const C_RESTARTS: usize = 25;
+pub(super) const C_DEPTH_MAX: usize = 26;
+const N_COUNTERS: usize = 27;
 
-/// The reason core2 cannot run with the current switches, or None.
-/// Diagnostic and test modes, `rec_up` and the older memory modes are refused.
+static CNT: [AtomicU64; N_COUNTERS] = [const { AtomicU64::new(0) }; N_COUNTERS];
+/// `FRAMES` when the counters started.
+static BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn count(i: usize) {
+    CNT[i].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn add(i: usize, v: u64) {
+    CNT[i].fetch_add(v, Ordering::Relaxed);
+}
+
+fn c(i: usize) -> u64 {
+    CNT[i].load(Ordering::Relaxed)
+}
+
+/// `profile reset`: the counters start again.
+pub fn reset() {
+    for x in CNT.iter() {
+        x.store(0, Ordering::Relaxed);
+    }
+    BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+    planner::reset();
+}
+
+/// The reason core2 cannot run with the current switches, or None. Diagnostic and test modes,
+/// `rec_up`, the scout's own mode and the older memory modes are refused.
 pub fn refusal() -> Option<&'static str> {
-    let env = |n: &str| std::env::var(n).ok();
     if super::tune::rec_up() != 0 {
         return Some("rec_up is not 0");
     }
@@ -27,47 +78,103 @@ pub fn refusal() -> Option<&'static str> {
     if super::tune::xwait_skip() {
         return Some("xwait_skip is on");
     }
-    if env("DS_GPU_SYNC").as_deref() == Some("1") {
-        return Some("DS_GPU_SYNC is 1");
+    if super::tune::ingest_scout() != 0 {
+        return Some("ingest_scout is not 0 (the planner uses the scout's thread)");
     }
-    if super::resident::wanted() || super::resident::mirror_wanted() {
-        return Some("DS_RESIDENT is set (residency or mirror mode)");
+    static ENV: OnceLock<Option<&'static str>> = OnceLock::new();
+    let env = |n: &str| std::env::var(n).ok();
+    let e = *ENV.get_or_init(|| {
+        if env("DS_GPU_SYNC").as_deref() == Some("1") {
+            Some("DS_GPU_SYNC is 1")
+        } else if super::resident::wanted() || super::resident::mirror_wanted() {
+            Some("DS_RESIDENT is set (residency or mirror mode)")
+        } else if env("DS_MM_LAZY").as_deref() == Some("1") {
+            Some("DS_MM_LAZY is 1")
+        } else if env("DS_CAPTURE").is_some() {
+            Some("frame capture is on")
+        } else {
+            None
+        }
+    });
+    if e.is_some() {
+        return e;
     }
-    if env("DS_MM_LAZY").as_deref() == Some("1") {
-        return Some("DS_MM_LAZY is 1");
-    }
-    if env("DS_CAPTURE").is_some() || super::capture::capturing() {
+    if super::capture::capturing() {
         return Some("frame capture is on");
     }
     None
 }
 
-/// Decides once at start whether core2 runs, and logs why not when it falls back.
-/// With `tune core2` 0 this logs nothing and returns false.
+/// What was last logged: None nothing, Some(None) on, Some(Some(why)) fell back.
+static LOGGED: Mutex<Option<Option<&'static str>>> = Mutex::new(None);
+
+/// Whether core2 runs now (read live: `tune core2` may change). Logs a change once; with
+/// `tune core2` 0 it logs nothing.
 pub fn enabled() -> bool {
-    match STATE.load(Ordering::Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     if super::tune::core2() == 0 {
-        // Not latched: the switch may be set later.
+        let mut g = LOGGED.lock();
+        if g.take().is_some_and(|l| l.is_none()) {
+            crate::info!("core2: off");
+        }
         return false;
     }
-    let on = match refusal() {
-        Some(why) => {
-            crate::info!("core2: falling back to the old core: {why}");
-            false
+    let r = refusal();
+    let mut g = LOGGED.lock();
+    if *g != Some(r) {
+        *g = Some(r);
+        match r {
+            Some(why) => crate::info!("core2: falling back to the old core: {why}"),
+            None => crate::info!("core2: on (piece {} commands, at most {} uncommitted pieces)", super::tune::core2_piece(), super::tune::core2_cap()),
         }
-        None => {
-            crate::info!(
-                "core2: on (piece {} commands, at most {} uncommitted pieces)",
-                super::tune::core2_piece(),
-                super::tune::core2_cap()
-            );
-            true
-        }
-    };
-    STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-    on
+    }
+    r.is_none()
+}
+
+/// The `core2` line of `profile report` (empty while it never ran).
+pub fn report() -> String {
+    if c(C_SUBS) == 0 && c(C_CM_PIECES) == 0 {
+        return String::new();
+    }
+    let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(BASE_FRAMES.load(Ordering::Relaxed)).max(1) as f64;
+    let per = |n: u64| n as f64 / flips;
+    let ms = |ns: u64| ns as f64 / 1e6 / flips;
+    let cm_cmds = c(C_CM_CMDS);
+    let planned = c(C_CMDS).max(1);
+    let wait = |i: usize| per(c(C_WAIT + i));
+    format!(
+        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, recorders 0 (S3); walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
+        if enabled() { "on" } else { "off" },
+        flips,
+        per(c(C_PIECES)),
+        per(c(C_HORIZONS)),
+        per(c(C_CMDS)),
+        cm_cmds,
+        c(C_CMDS),
+        cm_cmds as f64 * 100.0 / planned as f64,
+        c(C_CM_PIECES),
+        c(C_PIECES),
+        c(C_CM_HORIZON_RUNS),
+        per(c(C_MISS_HASH) + c(C_MISS_CHAIN) + c(C_MISS_READS) + c(C_MISS_STATE) + c(C_MISS_ORDER) + c(C_MISS_LOST)),
+        c(C_MISS_STATE),
+        c(C_MISS_HASH),
+        c(C_MISS_CHAIN),
+        c(C_MISS_READS),
+        c(C_MISS_ORDER),
+        c(C_MISS_LOST),
+        wait(0),
+        wait(1),
+        wait(2),
+        wait(3),
+        wait(4),
+        per(c(C_TS)),
+        per(c(C_EPOCH_SUB)),
+        per(c(C_EPOCH_W2)),
+        ms(c(C_CM_NS)),
+        ms(c(C_CM_WAIT_NS)),
+        ms(c(C_PLAN_NS)),
+        c(C_CAP_STALLS),
+        c(C_RESTARTS),
+        c(C_DEPTH_MAX),
+        planner::horizon_causes()
+    )
 }

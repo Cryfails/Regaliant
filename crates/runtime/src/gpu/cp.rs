@@ -458,6 +458,11 @@ pub struct Cp {
     main_gfx: bool,
     /// The scout's command processor (`gpu::scout`, `tune ingest_scout`): plans, never executes.
     scout: bool,
+    /// The graphics queue's committer runs this command processor (`gpu::core2`): no parallel
+    /// runs, no stretches past waits.
+    core2: bool,
+    /// Core2: the planner wrote the title's timestamps of the pieces being run.
+    core2_ts_planned: bool,
     /// Scout: the timestamp addresses its scan passed, and where its scan broke.
     scout_ts: Vec<u64>,
     scan_brk: u64,
@@ -1494,7 +1499,7 @@ pub static PRE_RUN_KEPT: AtomicU64 = AtomicU64::new(0);
 /// Command-buffer ends that left the batch open (`tune cmdbuf_merge`).
 pub static CMDBUF_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn is_command(op: u32) -> bool {
+pub(super) fn is_command(op: u32) -> bool {
     matches!(op, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
 }
 
@@ -2239,7 +2244,7 @@ unsafe fn wr64(a: u64, v: u64) {
     unsafe { std::ptr::write_volatile(a as *mut u64, v) }
 }
 
-fn addr64(lo: u32, hi: u32) -> u64 {
+pub(super) fn addr64(lo: u32, hi: u32) -> u64 {
     lo as u64 | ((hi as u64 & 0xFFFF_FFFF) << 32)
 }
 
@@ -3630,6 +3635,8 @@ impl Cp {
             held: None,
             main_gfx: name == "gpu-gfx" || scout,
             scout,
+            core2: false,
+            core2_ts_planned: false,
             scout_ts: Vec::new(),
             scan_brk: 0,
             scout_trim: Vec::new(),
@@ -6832,7 +6839,7 @@ impl Cp {
     /// 2026-11-01).
     fn past_wait_ok(&self, a: u64) -> bool {
         self.main_gfx
-           
+            && !self.core2
             && !self.settling
             && self.held.is_none()
             && self.past.is_none()
@@ -9098,7 +9105,7 @@ impl Cp {
                     }
                 }
             }
-            if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
+            if self.par.is_none() && !self.core2 && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
                 let t = class_start(classes);
                 self.par_plan(&f, cur, end);
                 class_end(7, t);
@@ -10345,7 +10352,12 @@ impl Cp {
         // swamp x1.037, the vista x1.026 against bottom-of-pipe queries stored
         // by a kernel; the title does not react to the values, 2026-11-04).
         if matches!(data_sel, 3 | 4) && (int_sel == 0 || int_sel == 3) {
-            cpu_timestamp(a);
+            if self.core2 && self.core2_ts_planned {
+                // (Written by the planner, in stream order: `core2_timestamp`.)
+                super::joins::cp_event();
+            } else {
+                cpu_timestamp(a);
+            }
             self.fence_pending = false;
             return;
         }
@@ -11595,6 +11607,242 @@ enum Flow {
     Skip(u32),
     Chain(u64, u32),
     Stop,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Core2 (`gpu::core2`): the planner's walk and the committer's helpers.
+
+/// A packet the planner's walk meets.
+pub(super) struct WalkPkt {
+    pub opcode: u32,
+    pub n: u64,
+    pub at: u64,
+    pub next: u64,
+}
+
+/// What the planner's sink wants done with a packet.
+pub(super) enum Step {
+    /// Apply its state effect (`walk_packet`) and go on.
+    Go,
+    /// The sink handled its state effect: go on.
+    Done,
+    /// Stop the walk before it.
+    Stop,
+}
+
+/// The planner's side of a walk: told of each packet before and after its state effect.
+pub(super) trait WalkSink {
+    fn before(&mut self, pkt: &WalkPkt, p: &dyn Fn(u64) -> u32, w: &mut WalkState) -> Step;
+    fn after(&mut self, pkt: &WalkPkt, w: &mut WalkState, reads: Vec<(u64, u32)>);
+}
+
+/// Where a walk of a buffer ended.
+pub(super) enum WalkEnd {
+    End,
+    /// Stopped before the packet at this address.
+    Stopped(u64),
+    Bad(&'static str, u64),
+}
+
+impl Cp {
+    pub fn set_core2(&mut self, on: bool) {
+        self.core2 = on;
+        if !on {
+            self.core2_ts_planned = false;
+        }
+    }
+
+    pub(super) fn core2_set_ts_planned(&mut self, on: bool) {
+        self.core2_ts_planned = on;
+    }
+
+    /// The planner's walk of the command buffer at `addr` (`size` dwords) from `from`: each
+    /// packet goes to `sink`; the state effects are those of `walk_packet`.
+    pub(super) fn core2_walk(w: &mut WalkState, addr: u64, size: u32, from: u64, sink: &mut dyn WalkSink) -> WalkEnd {
+        let end = addr + 4 * size as u64;
+        if !guest_readable(addr, 4 * size as u64) {
+            return WalkEnd::Bad("command buffer not mapped", from);
+        }
+        if from < addr || from > end {
+            return WalkEnd::Bad("position outside its buffer", from);
+        }
+        let f = Fetched::new(addr, size);
+        let mut cur = from;
+        while cur < end {
+            let h = f.rd(cur);
+            match h >> 30 {
+                3 => {}
+                2 => {
+                    cur += 4;
+                    continue;
+                }
+                0 => {
+                    cur += 4 * (((h >> 16) & 0x3FFF) as u64 + 2);
+                    continue;
+                }
+                _ => return WalkEnd::Bad("bad packet header", cur),
+            }
+            let count = (h >> 16) & 0x3FFF;
+            let opcode = (h >> 8) & 0xFF;
+            if count == 0x3FFF {
+                cur += 4;
+                continue;
+            }
+            let n = count as u64 + 1;
+            if cur + 4 * (n + 1) > end {
+                return WalkEnd::Bad("packet overruns its buffer", cur);
+            }
+            let at = cur;
+            let pkt = WalkPkt { opcode, n, at, next: at + 4 * (n + 1) };
+            let p = |i: u64| f.rd(at + 4 * (1 + i));
+            match sink.before(&pkt, &p, w) {
+                Step::Stop => return WalkEnd::Stopped(at),
+                Step::Done => sink.after(&pkt, w, Vec::new()),
+                Step::Go => {
+                    WALK_READS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+                    let r = Self::walk_packet::<true>(w, opcode, n, at, &p);
+                    let mut reads = WALK_READS.with(|r| r.borrow_mut().take()).unwrap_or_default();
+                    // (The arguments of indirect draws are written by GPU work: their registers
+                    // are `unknown`, not walk reads.)
+                    if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+                        reads.clear();
+                    }
+                    if let Err(e) = r {
+                        return WalkEnd::Bad(e, at);
+                    }
+                    sink.after(&pkt, w, reads);
+                }
+            }
+            cur = pkt.next;
+        }
+        WalkEnd::End
+    }
+
+    /// WRITE_DATA to registers (`dst_sel` 0) in a walk: the values are applied as `write_data`
+    /// applies them.
+    pub(super) fn core2_walk_write_regs(w: &mut WalkState, n: u64, p: &dyn Fn(u64) -> u32) {
+        let c = p(0);
+        let no_incr = (c >> 16) & 1 != 0;
+        let a = addr64(p(1), p(2));
+        for i in 0..n.saturating_sub(3) {
+            let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
+            Self::core2_walk_reg(&mut w.st, r, p(3 + i));
+        }
+    }
+
+    fn core2_walk_reg(st: &mut ChunkState, r: u32, v: u32) {
+        match r {
+            0x28000..=0x2FFFF => put_reg(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, ((r - CTX_BASE) / 4) as usize, v),
+            0xB000..=0xBFFF => put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, ((r - SH_BASE) / 4) as usize, v),
+            0x30000..=0x3FFFF => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, ((r - UC_BASE) / 4) as usize, v),
+            _ if r < 0x10000 => Self::core2_walk_reg(st, r * 4, v),
+            _ => {}
+        }
+    }
+
+    /// The class of a WAIT_REG_MEM packet at plan time (`own`: the labels this queue's walk wrote
+    /// earlier): its label, the tag, and whether the CPU (not a GPU queue) released it. None: not
+    /// a wait on memory.
+    pub(super) fn core2_classify_wait(opcode: u32, own: &HashSet<u64>, p: &dyn Fn(u64) -> u32) -> Option<(u64, super::core2::piece::WaitTag, bool)> {
+        use super::core2::piece::WaitTag;
+        let (c, a, wide) = (p(0), addr64(p(1), p(2)), opcode == op::WAIT_REG_MEM64);
+        if (c >> 4) & 3 != 1 {
+            return None;
+        }
+        let gpu_writer = last_write(a).is_some_and(|(q, _, _)| q.starts_with("gpu-"));
+        if own.contains(&(a & !7)) {
+            return Some((a, WaitTag::W1, !gpu_writer));
+        }
+        if !guest_readable(a, 8) {
+            return Some((a, WaitTag::W5, true));
+        }
+        let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+        let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+        if compare(c & 7, v & mask, reference & mask) {
+            return Some((a, WaitTag::W2, !gpu_writer));
+        }
+        if promised(a, wide, c & 7, mask, reference).is_some() {
+            return Some((a, WaitTag::W3, false));
+        }
+        Some((a, if gpu_writer { WaitTag::W4 } else { WaitTag::W5 }, !gpu_writer))
+    }
+
+    /// The title's timestamp a RELEASE_MEM packet asks for, written now by the CPU (the planner
+    /// does it in stream order; the committer's `release_mem` then skips it). True when written.
+    pub(super) fn core2_timestamp(opcode: u32, p: &dyn Fn(u64) -> u32) -> bool {
+        if opcode != op::RELEASE_MEM {
+            return false;
+        }
+        let c = p(1);
+        let (int_sel, data_sel) = ((c >> 24) & 7, (c >> 29) & 7);
+        if matches!(data_sel, 3 | 4) && (int_sel == 0 || int_sel == 3) {
+            cpu_timestamp(addr64(p(2) & !3, p(3)));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn core2_readable(a: u64, bytes: u64) -> bool {
+        guest_readable(a, bytes)
+    }
+
+    /// A hash of the command dwords in [addr, addr + 4 dwords) as they are now (0: not mapped).
+    pub(super) fn core2_hash_range(addr: u64, dwords: u32) -> u64 {
+        if dwords == 0 || !guest_readable(addr, 4 * dwords as u64) {
+            return 0;
+        }
+        hash_dwords(unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) })
+    }
+
+    /// The words the walk read, as they are now: the first that differs.
+    pub(super) fn core2_reads_differ(reads: &[(u64, u32)]) -> Option<u64> {
+        reads.iter().find(|&&(a, v)| (if valid(a, 4) { unsafe { rd32(a) } } else { 0 }) != v).map(|r| r.0)
+    }
+
+    /// The state this command processor is in against the state a piece was planned to start
+    /// from: the registers that differ (the first few), and whether the other fields agree.
+    /// None: equal (SH registers an indirect draw set are not compared).
+    pub(super) fn core2_state_diff(&self, start: &WalkState) -> Option<(Vec<(usize, u32)>, bool)> {
+        let (mut d, fields) = start.diff(&self.walk_start());
+        if d.is_empty() && fields {
+            return None;
+        }
+        d.truncate(4);
+        Some((d, fields))
+    }
+
+    /// Runs the packets in [addr, addr + 4 dwords) of command buffer `buf` of the submission as
+    /// a piece (`depth` 0: top level; the batch is not submitted at its end: `core2_buffer_end`).
+    pub(super) fn core2_run(&mut self, addr: u64, dwords: u32, depth: u32, buf: usize, nbufs: usize) {
+        self.cur_buf = buf;
+        self.next_in_submission = buf + 1 < nbufs;
+        self.depth = depth + 1;
+        self.run(addr, dwords);
+        self.depth = 0;
+    }
+
+    /// Runs a remainder of a command buffer at its own depth, as `run` runs a buffer (a horizon).
+    pub(super) fn core2_run_rest(&mut self, addr: u64, dwords: u32, depth: u32, buf: usize, nbufs: usize) {
+        self.cur_buf = buf;
+        self.next_in_submission = buf + 1 < nbufs;
+        self.depth = depth;
+        self.run(addr, dwords);
+        self.depth = 0;
+    }
+
+    /// The end of a top-level command buffer the pieces ran (what `run` does at depth 0).
+    pub(super) fn core2_buffer_end(&mut self, buf: usize, nbufs: usize) {
+        self.cur_buf = buf;
+        self.next_in_submission = buf + 1 < nbufs;
+        self.depth = 0;
+        let mode = super::tune::cmdbuf_merge();
+        let merge = (mode >= 2 || (mode == 1 && !self.compute)) && (self.next_in_submission || self.more_follows.as_ref().is_some_and(|f| f()));
+        if merge {
+            CMDBUF_MERGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.submit_gpu("cmdbuf");
+        }
+    }
 }
 
 #[cfg(test)]

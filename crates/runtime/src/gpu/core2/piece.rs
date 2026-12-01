@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use super::super::cp::ChunkState;
+use super::super::cp::WalkState;
+use super::sets::Reason;
 
 /// Why a piece is not an ordinary recorded one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PieceKind {
     Record,
     /// One command the committer records itself, learned from a give-back.
-    Learned(super::sets::Reason),
+    Learned(Reason),
+    /// The committer runs the rest of the submission itself; the planner starts again after it.
     Horizon,
     /// Held back until the committer passes this wait (W5).
     HeldBy(u32),
@@ -30,10 +32,22 @@ pub enum WaitTag {
     W5,
 }
 
+impl WaitTag {
+    pub fn index(self) -> usize {
+        match self {
+            WaitTag::W1 => 0,
+            WaitTag::W2 => 1,
+            WaitTag::W3 => 2,
+            WaitTag::W4 => 3,
+            WaitTag::W5 => 4,
+        }
+    }
+}
+
 /// A wait with its tag and the packet it sits at.
 #[derive(Clone, Copy, Debug)]
 pub struct PieceWait {
-    pub at: u32,
+    pub at: u64,
     pub addr: u64,
     pub tag: WaitTag,
 }
@@ -49,11 +63,11 @@ pub struct UnknownReg {
 /// The state a piece starts from.
 #[derive(Clone)]
 pub struct PieceStart {
-    pub state: ChunkState,
-    /// Names of the context stack depth and the fence flag the old chunk
-    /// state does not carry.
-    pub ctx_depth: u32,
+    /// Registers, context stack and the SH registers indirect draws set (`walk.unknown`).
+    pub walk: WalkState,
+    /// Not tracked by the planner in S2 (the committer keeps its own).
     pub fence_pending: bool,
+    /// The record address of each unknown register (S3).
     pub unknown: Vec<UnknownReg>,
 }
 
@@ -81,25 +95,54 @@ pub struct WalkRead {
     pub value: u32,
 }
 
-/// A range of one buffer, cut by the planner.
+/// What a piece ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceEnd {
+    /// A range of packets (or a horizon).
+    None,
+    /// A marker: top-level command buffer `top_buf` ended.
+    Buffer,
+    /// A marker: the submission ended.
+    Submission,
+}
+
+/// A range of packets of one command buffer, cut by the planner.
 pub struct Piece {
     /// Stream order.
     pub id: u64,
+    /// The planner's generation (a restart makes a new one).
+    pub gen: u64,
     pub sub: u64,
-    pub buf: (u64, u64),
-    pub from: u32,
-    pub to: u32,
+    /// The command buffer the range is in: address and size in dwords.
+    pub buf: (u64, u32),
+    /// The top-level command buffer of the submission it is in.
+    pub top_buf: usize,
+    /// The packets are in [from, to).
+    pub from: u64,
+    pub to: u64,
+    /// Indirect buffer nesting (0: top level).
     pub depth: u32,
     pub start: PieceStart,
-    /// The front end 2 epoch the piece needs.
+    /// The front end 2 epoch the piece needs (section 8.3).
     pub want: u64,
     pub frame: u64,
     pub tune_gen: u64,
     pub versions: VersionSet,
     pub waits: Vec<PieceWait>,
     pub kind: PieceKind,
+    /// Commands (draws and dispatches) in it.
     pub cost: u32,
     pub walk_reads: Vec<WalkRead>,
     /// Seamless part id.
     pub part: u64,
+    pub end: PieceEnd,
+    /// A hash of its command dwords as the planner read them.
+    pub hash: u64,
+    /// Indirect buffer packets before it: (address, dwords, hash).
+    pub chk: Vec<(u64, u32, u64)>,
+    /// What is left to run from its start, innermost first: (address, dwords, depth). A horizon
+    /// runs these, then the submission's later top-level buffers.
+    pub rest: Vec<(u64, u32, u32)>,
+    /// The same from its end.
+    pub rest_to: Vec<(u64, u32, u32)>,
 }

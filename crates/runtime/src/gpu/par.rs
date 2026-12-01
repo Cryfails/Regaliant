@@ -555,7 +555,7 @@ impl Run {
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
-            waiting: (0..if super::tune::seam_resume() == 4 { n } else { 0 }).map(|_| AtomicBool::new(false)).collect(),
+            waiting: (0..if matches!(super::tune::seam_resume(), 4 | 5) { n } else { 0 }).map(|_| AtomicBool::new(false)).collect(),
             turn_mode,
             words: (0..m).map(|_| AtomicU32::new(0)).collect(),
             rec_end: (0..m).map(|_| AtomicU64::new(0)).collect(),
@@ -983,6 +983,17 @@ impl Run {
         if slept {
             TURNQ[1].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// `tune seam_resume` 5: chunk `i` is recorded and closed and waits for its turn (false: not noted, or the
+    /// run has no such chunk, or it was cancelled).
+    pub fn closed_waiting(&self, i: usize) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.waiting.get(i).is_some_and(|w| w.load(Ordering::Acquire))
+    }
+
+    /// The run was cancelled (`tune seam_resume` 5's hold ends differently).
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     /// Chunk `i` may submit (the main command processor's work before it went
@@ -2057,7 +2068,11 @@ fn submit_chunk(run: &Run, i: usize, cp: &mut Cp, stopped: Option<u64>, plain: b
     let last = submit_timed(cp);
     let next = plain && stopped.is_none() && !run.cancelled.load(Ordering::Acquire) && run.waiting.get(i + 1).is_some_and(|w| w.load(Ordering::Acquire));
     keep.set(next);
-    hold.end(last.is_some(), next.then_some(run.id));
+    // (Mode 5: a chunk that ends the group with the next one still recording, counted.)
+    if !next && plain && stopped.is_none() && super::tune::seam_resume() == 5 && !run.cancelled.load(Ordering::Acquire) && run.waiting.get(i + 1).is_some_and(|w| !w.load(Ordering::Acquire)) {
+        super::exec::note_next_recording();
+    }
+    hold.end(last.is_some(), next.then_some(run.id), run.id);
     last
 }
 

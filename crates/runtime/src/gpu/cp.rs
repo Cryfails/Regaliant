@@ -5084,13 +5084,22 @@ impl Cp {
         if let Some(pr) = self.par.as_mut() {
             ev_publish(&mut self.exec, pr, i, !last);
         }
+        // (`tune seam_resume` 5: while chunk i is closed and waiting its commit joins this part in the submission hold; the
+        // guard hands over what it did not, the moment `collect` returns or this function is left some other way.)
+        let mut main_hold = if run.closed_waiting(i) { super::exec::MainHold::begin(run.id) } else { None };
         self.submit_gpu("par");
+        if let Some(m) = main_hold.as_mut() {
+            m.pushed();
+        }
         if run.commit_mode() == 2 {
             run.note_main_seq(i, self.last_seq_now());
         }
         run.grant(i);
         let tw = super::timeline::wait_start(super::flightrec::W_WORKERS);
         let (done, waited) = run.collect(i);
+        if let Some(m) = main_hold.take() {
+            m.finish(last, run.is_cancelled());
+        }
         tw.end(&self.name, || "wait: parallel chunk".into());
         // (`run.gated` first: with `tune pipe_runs` 0 no string compare a collect.)
         if run.gated != 0 && done.why == super::par::GATED_DROP {

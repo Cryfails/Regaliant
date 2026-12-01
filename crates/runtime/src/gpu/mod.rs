@@ -2226,7 +2226,12 @@ pub mod tune {
     /// the last such commit hands the group over; nothing waits for a chunk that is still recording; sequence order
     /// and every dependency as before), with the census, and the status line's `grouped runs` (groups of two or more
     /// chunk lists and the lists in them), `still late` (the census's `late` bucket) and `close to submit` (us from a
-    /// run part's push to the end of its submission, mean and max; modes 2 to 4). `seamres` status line. Live.
+    /// run part's push to the end of its submission, mean and max; modes 2 to 4); 5 mode 4 plus (a) the main command
+    /// processor's own part before a chunk (`par_collect`) is held in the submission hold while that chunk is closed and
+    /// waiting and the main queue is not idle, so the chunk's commit joins it (handed over at the latest after
+    /// `collect(i)`, whatever the exit), and (b) `plan_lane` fuses the batches before the first one that fails the fuse
+    /// test instead of refusing the whole group (`main held/joined/backstop`, `next recording`, `refused split/fused`
+    /// and `flush` by exit path in the status line). `seamres` status line. Live.
     ///
     /// Census (modes 2 to 4, counts in the `seamres` line): a seam between consecutive main-queue batches of one run
     /// whose second batch starts a submission step is counted once, by the first reason that applies, in this order:

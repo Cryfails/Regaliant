@@ -6464,7 +6464,7 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
     // render pass across, `carry`; else after a kept pass-end barrier the next part's attachment-only barrier is
     // dropped, `drop_light`. Mode 3 decides and counts, the replay stays as 0's.)
     let mode = super::tune::seam_resume();
-    let apply = matches!(mode, 1 | 2 | 4);
+    let apply = matches!(mode, 1 | 2 | 4 | 5);
     let (mut carry, mut carry_at, mut drop_light) = (vec![false; n], vec![0u32; n], vec![false; n]);
     if mode != 0 {
         decide_carries(&lists, &seam, &mut carry, &mut carry_at, &mut drop_light);
@@ -6569,7 +6569,7 @@ fn decide_carries(lists: &[super::vk::defer::Lists], seam: &[bool], carry: &mut 
 }
 
 /// `seamres` status line's counters (`tune seam_resume`; always on, relaxed): see `SR_*`.
-pub(super) static SEAMRES: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+pub(super) static SEAMRES: [AtomicU64; SR_N] = [const { AtomicU64::new(0) }; SR_N];
 // (In-group seams, carried, then why not: no pass open at the close, the next part opens with none, a command between,
 // other attachments, a feedback hazard in the masks, masks not noted; light barriers dropped; then the census of
 // consecutive parts of one run in different submissions, by why they were not one fused group: the batch pushed after
@@ -6600,6 +6600,24 @@ const SR_GLISTS: usize = 19;
 const SR_STILL: usize = 20;
 const SR_CTS_NS: usize = 21;
 const SR_CTS_N: usize = 22;
+// (Mode 5: the main command processor's part held for the next chunk's commit, joined by it, handed over by the backstop
+// after `collect`; chunks that ended a group with the next one still recording; refused groups fused in a prefix and the
+// batches in the prefixes; then the backstop's hand-overs by the exit path that ended the hold: `FL_*`.)
+const SR_MHELD: usize = 23;
+const SR_MJOIN: usize = 24;
+const SR_MBACK: usize = 25;
+const SR_NREC: usize = 26;
+const SR_RSPLIT: usize = 27;
+const SR_RFUSED: usize = 28;
+const SR_FLUSH: usize = 29;
+const SR_N: usize = 34;
+/// The exit paths of the main part's hold, `MainHold::finish`: after `collect(i)` of a chunk in the middle of a run,
+/// of its last chunk, of a cancelled run, at shutdown, and the hold dropped before that (an error or a panic).
+const FL_COLLECT: usize = 0;
+const FL_RUNEND: usize = 1;
+const FL_CANCEL: usize = 2;
+const FL_SHUTDOWN: usize = 3;
+const FL_ERROR: usize = 4;
 /// The longest push-to-submit delay since the last status (ns; taken at the status).
 static SR_CTS_MAX: AtomicU64 = AtomicU64::new(0);
 
@@ -6961,7 +6979,7 @@ fn barsite_line() -> String {
     )
 }
 
-static SEAMRES_PREV: Mutex<([u64; 23], u64)> = Mutex::new(([0; 23], 0));
+static SEAMRES_PREV: Mutex<([u64; SR_N], u64)> = Mutex::new(([0; SR_N], 0));
 
 /// The `seamres` status line (`tune seam_resume`), counts over the window since the last status (the reader divides by
 /// the flips); always printed: in-group seams and how they were carried or why not, light barriers dropped, and the
@@ -6969,13 +6987,13 @@ static SEAMRES_PREV: Mutex<([u64; 23], u64)> = Mutex::new(([0; 23], 0));
 fn seamres_line() -> String {
     let frames = super::FRAMES.load(Ordering::Relaxed);
     let mut g = SEAMRES_PREV.lock();
-    let now: [u64; 23] = std::array::from_fn(|i| SEAMRES[i].load(Ordering::Relaxed));
-    let d: [u64; 23] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let now: [u64; SR_N] = std::array::from_fn(|i| SEAMRES[i].load(Ordering::Relaxed));
+    let d: [u64; SR_N] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
     let cts_max = SR_CTS_MAX.swap(0, Ordering::Relaxed);
     let flips = frames.saturating_sub(g.1);
     *g = (now, frames);
     format!(
-        "    seamres flips {flips} | mode {} | ingroup {} carried {} | broken nopass {} noopen {} targets {} opbetween {} masks {} slots {} | light dropped {} | xsub {} drain {} lane {} alone {} notplain {} refused {} fusewar {} late {} other {} | grouped runs {} lists {} | still late {} | close to submit us mean {} max {}\n",
+        "    seamres flips {flips} | mode {} | ingroup {} carried {} | broken nopass {} noopen {} targets {} opbetween {} masks {} slots {} | light dropped {} | xsub {} drain {} lane {} alone {} notplain {} refused {} fusewar {} late {} other {} | grouped runs {} lists {} | still late {} | close to submit us mean {} max {} | main held {} joined {} backstop {} | next recording {} | refused split {} fused {} | flush collect {} runend {} cancel {} shutdown {} error {}\n",
         super::tune::seam_resume(),
         d[SR_INGROUP],
         d[SR_CARRIED],
@@ -6999,7 +7017,18 @@ fn seamres_line() -> String {
         d[SR_GLISTS],
         d[SR_STILL],
         d[SR_CTS_NS] / 1000 / d[SR_CTS_N].max(1),
-        cts_max / 1000
+        cts_max / 1000,
+        d[SR_MHELD],
+        d[SR_MJOIN],
+        d[SR_MBACK],
+        d[SR_NREC],
+        d[SR_RSPLIT],
+        d[SR_RFUSED],
+        d[SR_FLUSH + FL_COLLECT],
+        d[SR_FLUSH + FL_RUNEND],
+        d[SR_FLUSH + FL_CANCEL],
+        d[SR_FLUSH + FL_SHUTDOWN],
+        d[SR_FLUSH + FL_ERROR]
     )
 }
 
@@ -11478,7 +11507,7 @@ struct HeldPush;
 
 impl HeldPush {
     fn begin(batches: usize) -> Option<HeldPush> {
-        if batches < 2 || !matches!(super::tune::seam_resume(), 2 | 4) || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
+        if batches < 2 || !matches!(super::tune::seam_resume(), 2 | 4 | 5) || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
             return None;
         }
         HOLDING.with(|h| h.set(true));
@@ -11501,6 +11530,7 @@ fn held_flush() {
     let mut h = HELD.lock();
     if let Some(v) = h.take() {
         CHUNK_KEPT.store(0, Ordering::Relaxed);
+        MAIN_KEPT.store(0, Ordering::Relaxed);
         // (Mode 4: two or more chunk lists of a run in one hand-over are one grouped run.)
         let n = HELD_LISTS.swap(0, Ordering::Relaxed);
         if n >= 2 {
@@ -11529,7 +11559,7 @@ pub(super) struct ChunkHold;
 impl ChunkHold {
     /// None unless mode 4 is on, a submission thread takes the jobs, and no push of this thread is held already.
     pub(super) fn begin() -> Option<ChunkHold> {
-        if super::tune::seam_resume() != 4 || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
+        if !matches!(super::tune::seam_resume(), 4 | 5) || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
             return None;
         }
         HOLDING.with(|h| h.set(true));
@@ -11539,10 +11569,14 @@ impl ChunkHold {
     /// The thread's commit pushed the chunk's list (`pushed`: it had batches): counted for the group it joins; handed
     /// over now unless `keep` is the run's id (the next chunk of that run is closed and its commit follows: it takes
     /// the group on, or hands it over at its exit, `chunk_hold_end`).
-    pub(super) fn end(self, pushed: bool, keep: Option<u64>) {
+    pub(super) fn end(self, pushed: bool, keep: Option<u64>, run: u64) {
         drop(self);
         if pushed {
             HELD_LISTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // (Mode 5: the main part of this run left in the hold is joined by this list: handed over with it, or kept with it.)
+        if MAIN_KEPT.compare_exchange(run, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() && pushed {
+            SEAMRES[SR_MJOIN].fetch_add(1, Ordering::Relaxed);
         }
         match keep {
             Some(run) => CHUNK_KEPT.store(run, Ordering::Relaxed),
@@ -11559,6 +11593,92 @@ impl Drop for ChunkHold {
 
 /// The run whose chunk commit left a group in `HELD` for the next chunk's commit (0: none).
 static CHUNK_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The run whose main command processor left its part in `HELD` for chunk i's commit (`MainHold`, mode 5; 0: none).
+/// Cleared by that commit (`ChunkHold::end`: the chunk hands it over or keeps it with the group) or by any hand-over.
+static MAIN_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// `tune seam_resume` 5: a chunk ended a group while the next one of its run was still recording (counted).
+pub(super) fn note_next_recording() {
+    SEAMRES[SR_NREC].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `tune seam_resume` 5: the main command processor's own part before chunk `i` (`par_collect`'s `submit_gpu`) goes into
+/// `HELD` instead of the submission queue, so chunk `i`'s commit (closed and waiting: `Run::closed_waiting`) joins it and
+/// the chunk lists after it, while the main queue still has earlier work (not idle: `batch_value` below
+/// `LAST_MAIN_SUBMITTED`; an idle queue is fed at once). The hold must end: the guard lives until `collect(i)` has
+/// returned, and `finish` hands over whatever chunk `i`'s commit did not (`MAIN_KEPT` still the run's); dropped any
+/// other way (a return or a panic before) it hands over as well, counted as an error. At most one such hold, and none
+/// while another hold is on.
+pub(super) struct MainHold {
+    run: u64,
+    pushed: bool,
+    done: bool,
+}
+
+impl MainHold {
+    /// None unless mode 5 is on, a submission thread takes the jobs, nothing is held, and the main queue is not idle.
+    pub(super) fn begin(run: u64) -> Option<MainHold> {
+        if super::tune::seam_resume() != 5 || !(super::tune::submit_thread() || lanes_on()) || HOLDING.with(|h| h.get()) {
+            return None;
+        }
+        if HOLD_ON.load(Ordering::Acquire) || CHUNK_KEPT.load(Ordering::Relaxed) != 0 || MAIN_KEPT.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        if ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
+            return None;
+        }
+        HOLDING.with(|h| h.set(true));
+        Some(MainHold { run, pushed: false, done: false })
+    }
+
+    /// The part is pushed (`submit_gpu` returned): this thread's own pushes go on as usual; the batches stay in `HELD` for
+    /// chunk `i`'s commit (a no-op when the part had no batch).
+    pub(super) fn pushed(&mut self) {
+        HOLDING.with(|h| h.set(false));
+        self.pushed = true;
+        if HOLD_ON.load(Ordering::Acquire) {
+            SEAMRES[SR_MHELD].fetch_add(1, Ordering::Relaxed);
+            MAIN_KEPT.store(self.run, Ordering::Relaxed);
+            CHUNK_KEPT.store(self.run, Ordering::Relaxed);
+        }
+    }
+
+    /// Chunk `i` is collected (`last`: the run's last chunk): hands over what its commit did not, counted by the path.
+    pub(super) fn finish(mut self, last: bool, cancelled: bool) {
+        self.done = true;
+        let why = if super::shutting_down() {
+            FL_SHUTDOWN
+        } else if cancelled {
+            FL_CANCEL
+        } else if last {
+            FL_RUNEND
+        } else {
+            FL_COLLECT
+        };
+        self.flush(why);
+    }
+
+    fn flush(&mut self, why: usize) {
+        HOLDING.with(|h| h.set(false));
+        if MAIN_KEPT.compare_exchange(self.run, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() && HOLD_ON.load(Ordering::Acquire) {
+            SEAMRES[SR_MBACK].fetch_add(1, Ordering::Relaxed);
+            SEAMRES[SR_FLUSH + why].fetch_add(1, Ordering::Relaxed);
+            held_flush();
+        } else if !self.pushed {
+            // (Dropped before the push ended: whatever it left in `HELD` goes now.)
+            held_flush();
+        }
+    }
+}
+
+impl Drop for MainHold {
+    fn drop(&mut self) {
+        if !self.done {
+            self.flush(FL_ERROR);
+        }
+    }
+}
 
 /// The exit of a commit of chunk of run `run` that did not keep the group for a next one (`par::commit`, whatever its
 /// path: a chunk that was cancelled, failed or dropped pushed nothing): hands over what the chunk before it left in
@@ -11646,7 +11766,7 @@ fn submitter_thread(lane: usize) {
         let lanes = lanes_on();
         // (`tune seam_resume` 2 and 3: the census of run seams across submissions: this drain's lane, ticket, the instant
         // it was taken and when its jobs were queued.)
-        let census = matches!(super::tune::seam_resume(), 2..=4);
+        let census = matches!(super::tune::seam_resume(), 2..=5);
         let drain = Drain { lane, ticket, take: std::time::Instant::now(), pushed: if census { jobs.iter().map(|j| (j.0, j.2)).collect() } else { Vec::new() } };
         if lanes {
             GATE_PLAN.wait(ticket);
@@ -11795,6 +11915,19 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64, census: Option<&Drain
         main_ahead = true;
         let cdone_now = if ctx().compute.is_some() { ctx().batch_value_c() } else { 0 };
         let copied_now = ctx().copy.as_ref().map_or(u64::MAX, |q| unsafe { ctx().device.get_semaphore_counter_value(q.copied) }.unwrap_or(0));
+        // (`tune seam_resume` 5: a group the fuse test refuses is fused up to the first batch that fails it, when that
+        // prefix is two batches or more; the batch that fails starts the next step with its own waits, as in `Many`,
+        // and the seam at it stays `refused`.)
+        let mut split_refused = false;
+        if super::tune::seam_resume() == 5 && super::tune::submit_fuse() {
+            let bad = (i..j).find(|&k| !specs[k].1.lists.as_ref().is_some_and(|l| l.has_main()) || (k > i && !(specs[k].1.xwait <= cdone_now && specs[k].1.wait <= copied_now))).unwrap_or(j);
+            if bad < j && bad >= i + 2 {
+                SEAMRES[SR_RSPLIT].fetch_add(1, Ordering::Relaxed);
+                SEAMRES[SR_RFUSED].fetch_add((bad - i) as u64, Ordering::Relaxed);
+                j = bad;
+                split_refused = true;
+            }
+        }
         if super::tune::submit_fuse() && specs[i..j].iter().all(|(_, s)| s.lists.as_ref().is_some_and(|l| l.has_main())) && specs[i + 1..j].iter().all(|(_, s)| s.xwait <= cdone_now && s.wait <= copied_now) {
             // (`tune fuse_war`: the census of 1, 3, 4 and 5; at 2 and 4 the group in parts at the cuts,
             // `fw_cuts`: a part's prologues are hoisted over its own batches only, a part of one batch
@@ -11826,7 +11959,7 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64, census: Option<&Drain
                 xs_next = XsBound::FuseWar;
                 a = b;
             }
-            xs_next = XsBound::NotPlain;
+            xs_next = if split_refused { XsBound::Refused } else { XsBound::NotPlain };
             i = j;
             continue;
         }

@@ -113,6 +113,18 @@ pub enum AdoptFail {
     Words,
 }
 
+/// Lane DCL (`tune core2_aclr` 2): a shared fast clear a recorder adopted and left to the committer to resolve
+/// before the piece's batches. `key`: the image; `at`: the number of the piece's metadata claims made before the
+/// image's first use (a claim group: the number made up to and with the claim); `claim`: for the members of a
+/// claim group, the index of the claim in the piece's metadata claims (the target is the claim's own image, the
+/// other members are the images whose clears the claim moved to it); None for a clear adopted at a resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Defer {
+    pub key: ImageKey,
+    pub at: u32,
+    pub claim: Option<u32>,
+}
+
 /// Two pending clears' layers together (0, the whole image, wins).
 fn union_layers(a: u128, b: u128) -> u128 {
     if a == 0 || b == 0 { 0 } else { a | b }

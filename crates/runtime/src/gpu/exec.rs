@@ -12710,6 +12710,8 @@ pub(super) struct Rec2Kept {
     pub words: Vec<(u64, [u32; 2])>,
     /// Lane DCL: the first-use record (image, metadata claims made before its first use).
     pub first: Vec<(super::images::ImageKey, u32)>,
+    /// Lane DCL: the adopted clears left to the committer.
+    pub defer: Vec<super::images::Defer>,
     /// Core2 X3S: the snapshot copies of the piece and its CPU reads that are not snapshots; `x3s` says
     /// they are complete (the tune was on when the piece began and the read list was not cut).
     pub x3s: bool,
@@ -16210,6 +16212,8 @@ pub struct Exec {
     rec2_first_on: bool,
     rec2_first: HashMap<super::images::ImageKey, u32>,
     rec2_resolving: bool,
+    /// Core2 (lane DCL, `tune core2_aclr` 2): the adopted clears left to the committer (`images::Defer`).
+    rec2_defer: Vec<super::images::Defer>,
     /// Core2: the seamless part id of the piece being recorded (0: none).
     core2_part: u64,
     /// Core2 S5 (`tune core2_up`, read once per piece by the recorder): 0 gives a piece back at its
@@ -18340,6 +18344,7 @@ impl Exec {
                 rec2_first_on: false,
                 rec2_first: HashMap::new(),
                 rec2_resolving: false,
+                rec2_defer: Vec::new(),
                 held_claimed: HashMap::new(),
                 held_base: 0,
                 stopped: false,
@@ -22844,7 +22849,7 @@ impl Exec {
             }
             // (Lane fclr: an adopted clear whose metadata the piece bound through the cache's slow path only
             // has words the committer's bind would have set; the recorder cannot see them, so it stops.)
-            if self.rec2 && !self.rec2_adopted.is_empty() && mine.iter().any(|x| self.rec2_adopted.iter().any(|a| a.0 == x.0) && !self.rec2_metas.iter().any(|e| e.1 == x.1) && super::images::rec_surface_meta(x.1)) {
+            if self.rec2 && !self.rec2_adopted.is_empty() && mine.iter().any(|x| self.rec2_adopted.iter().any(|a| a.0 == x.0) && !self.rec2_defer.iter().any(|d| d.key == x.0) && !self.rec2_metas.iter().any(|e| e.1 == x.1) && super::images::rec_surface_meta(x.1)) {
                 fclr_add(FC_ADOPT_STOP, 1);
                 self.stop("fast clear (the current frame's)");
                 return;
@@ -22876,7 +22881,8 @@ impl Exec {
                 let (mut seen, mut diff) = (0u64, 0u64);
                 for c in clears.iter_mut() {
                     let rule = self.rec2_metas.iter().rev().find(|e| e.1 == c.meta).map(|e| e.2);
-                    if self.rec2_adopted.iter().any(|a| a.0 == c.key) {
+                    // (Lane DCL: a deferred key's own entry noted later is an own clear.)
+                    if self.rec2_adopted.iter().any(|a| a.0 == c.key) && !self.rec2_defer.iter().any(|d| d.key == c.key) {
                         match rule {
                             Some(w) => c.clear = w,
                             None => {
@@ -22952,30 +22958,102 @@ impl Exec {
             return false;
         }
         let check = verify::enabled() || clear_check();
-        let (found, stop) = super::images::with(|im| {
+        // (Lane DCL, `tune core2_aclr` 2: check mode does not stop for keys the committer resolves itself.)
+        let defer_on = self.rec2_first_on && super::tune::core2_aclr() == 2;
+        let (found, hard, unknown) = super::images::with(|im| {
             let found: Vec<(ImageKey, PendingClear)> = rest.iter().filter_map(|k| im.pending_clear_of(*k).map(|e| (*k, e))).collect();
             if found.is_empty() {
-                return (found, None);
+                return (found, false, false);
             }
             let fkeys: Vec<ImageKey> = found.iter().map(|f| f.0).collect();
             let unknown = found.iter().any(|&(_, e)| e.1.is_none());
-            let bad = unknown || check || im.overwrites_pending(&fkeys) || found.iter().any(|&(k, e)| im.fast_clear_of(k, e.0, e.1, e.2, e.3).is_none());
-            (found, if bad { Some(unknown) } else { None })
+            let hard = unknown || im.overwrites_pending(&fkeys) || found.iter().any(|&(k, e)| im.fast_clear_of(k, e.0, e.1, e.2, e.3).is_none());
+            (found, hard, unknown)
         });
         if found.is_empty() {
             return false;
         }
-        if let Some(unknown) = stop {
+        let deferred: Vec<Option<u32>> = if defer_on && !hard { found.iter().map(|&(k, e)| self.rec2_defer_at(k, e)).collect() } else { vec![None; found.len()] };
+        let all_deferred = defer_on && deferred.iter().all(|d| d.is_some());
+        if hard || (check && !all_deferred) {
             fclr_add(FC_ADOPT_STOP, 1);
             self.stop(if unknown && super::tune::core2_l2n() != 0 { "fast clear (the current frame's), value unknown" } else { "fast clear (the current frame's)" });
             return true;
         }
         super::images::rec_adopt(found.iter().map(|f| f.0));
         fclr_add(FC_ADOPT_RESOLVE, found.len() as u64);
-        for (k, e) in found {
-            self.rec2_adopt_into(k, e);
+        let mut n_def = 0u64;
+        for ((k, e), d) in found.into_iter().zip(deferred) {
+            match d {
+                Some(at) => {
+                    // (Lane DCL: adopted, but no clear is recorded and the cache's entry stays for the committer.)
+                    self.rec2_adopted.push((k, e));
+                    self.rec2_defer.push(super::images::Defer { key: k, at, claim: None });
+                    n_def += 1;
+                }
+                None => self.rec2_adopt_into(k, e),
+            }
+        }
+        if n_def != 0 {
+            dcl_add(D_DEF_RESOLVE, n_def);
         }
         false
+    }
+
+    /// Core2 (lane DCL, `tune core2_aclr` 2), in a recorder: the number of metadata claims before the first use
+    /// of `k` when its shared clear `e` can be left to the committer; None keeps it on the old path (counted).
+    /// It must have been first used at a resolving site with nothing of its own noted (`rec2_first`), its
+    /// entry must not lie on metadata of a surface the piece bound through the slow path without claiming it,
+    /// and no claim of the entry's metadata by another target may lie before the first use (the committer's
+    /// stream order would have moved a whole-image entry to that target).
+    fn rec2_defer_at(&self, k: super::images::ImageKey, e: super::images::PendingClear) -> Option<u32> {
+        let Some(&at) = self.rec2_first.get(&k) else {
+            dcl_add(D_REF_FIRST, 1);
+            return None;
+        };
+        if super::images::rec_surface_meta(e.0) && !self.rec2_metas.iter().any(|m| m.1 == e.0) {
+            dcl_add(D_REF_SURF, 1);
+            return None;
+        }
+        let before = &self.rec2_metas[..(at as usize).min(self.rec2_metas.len())];
+        if e.3 == 0 && before.iter().any(|m| m.1 == e.0 && m.0 != k) {
+            dcl_add(D_REF_CLAIMED, 1);
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Core2 (lane DCL, `tune core2_aclr` 2), in a recorder: the group `found` of the claim just pushed (target
+    /// `key`, metadata `meta`) is left to the committer, which makes the claim and takes the target's clear
+    /// before the piece's batches. Only when none of the images (nor the target) was used before in the piece
+    /// or has an entry or a store of its own, no earlier claim of `meta` lies in the piece, and nothing on
+    /// `meta` or of these images was adopted before. True: deferred (adopted, a `Defer` for the target and
+    /// for each moved image); false keeps the old path (counted).
+    fn rec2_defer_claim(&mut self, key: super::images::ImageKey, meta: u64, found: &[(super::images::ImageKey, super::images::PendingClear)]) -> bool {
+        let len = self.rec2_metas.len();
+        let mut all: Vec<super::images::ImageKey> = found.iter().map(|f| f.0).collect();
+        if !all.contains(&key) {
+            all.push(key);
+        }
+        if all.iter().any(|k| self.held_keys.contains(k) || self.held_clears.contains_key(k) || self.held_over.contains(k) || super::images::rec_stored(k)) {
+            dcl_add(D_REF_FIRST, 1);
+            return false;
+        }
+        if self.rec2_metas[..len.saturating_sub(1)].iter().any(|m| m.1 == meta) || self.rec2_adopted.iter().any(|a| a.1.0 == meta || all.contains(&a.0)) {
+            dcl_add(D_REF_CLAIMED, 1);
+            return false;
+        }
+        super::images::rec_adopt(found.iter().map(|f| f.0));
+        fclr_add(FC_ADOPT_CLAIM, found.len() as u64);
+        let claim = Some(len.saturating_sub(1) as u32);
+        for &(k, e) in found {
+            self.rec2_adopted.push((k, e));
+        }
+        for k in all {
+            self.rec2_defer.push(super::images::Defer { key: k, at: len as u32, claim });
+        }
+        dcl_add(D_DEF_CLAIM, 1);
+        true
     }
 
     /// Core2 (lane fclr): the shared clear `e` of `k` is adopted: kept as it was, and made the entry of its
@@ -23013,6 +23091,9 @@ impl Exec {
             if im.overwrites_pending(&vkeys) { Vec::new() } else { v }
         });
         if found.is_empty() {
+            return;
+        }
+        if self.rec2_first_on && super::tune::core2_aclr() == 2 && self.rec2_defer_claim(key, meta, &found) {
             return;
         }
         super::images::rec_adopt(found.iter().map(|f| f.0));
@@ -26923,6 +27004,7 @@ impl Exec {
         self.rec2_first_on = super::tune::core2_aclr() == 2 || super::tune::core2_x3i() != 0;
         self.rec2_first.clear();
         self.rec2_resolving = false;
+        self.rec2_defer.clear();
         self.copy_pos.clear();
         self.past_ranges.clear();
         self.past_want_min = u32::MAX;
@@ -27002,6 +27084,7 @@ impl Exec {
             adopted: std::mem::take(&mut self.rec2_adopted),
             words: std::mem::take(&mut self.rec2_words),
             first: self.rec2_first.drain().collect(),
+            defer: std::mem::take(&mut self.rec2_defer),
             x3s,
             x3s_snaps,
             cpu_ns,

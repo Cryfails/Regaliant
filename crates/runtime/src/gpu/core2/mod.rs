@@ -11,6 +11,7 @@ pub mod piece;
 pub mod planner;
 pub mod recorder;
 pub mod sets;
+pub mod versions;
 
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -81,8 +82,11 @@ static HIT_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Hits whose writer was a recorded piece, by its distance in pieces to the reader: 1, 2 to 3,
 /// 4 to 7, 8 and more.
 static HIT_DIST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Commit read hits whose overlap lies in a copy destination, by writer: other queues, CP effects and
+/// CPU writes (0); the graphics queue's own, a recorded piece or the committer (1).
+static HIT_COPY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64) {
+pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64, copy_dst: bool) {
     use super::exec::Who;
     let k = match who {
         Who::Piece(w) => {
@@ -103,6 +107,11 @@ pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64) {
     };
     HIT_N[k].fetch_add(1, Ordering::Relaxed);
     HIT_BYTES[k].fetch_add(bytes, Ordering::Relaxed);
+    if copy_dst {
+        // (The bytes lie in the destination of a copy the planner made a version of: the writer is the
+        // copy kernel. Its own queue: a recorded piece or the committer.)
+        HIT_COPY[matches!(who, Who::Piece(_) | Who::Committer) as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Why recorders gave pieces back (in whole or in part), and how often.
@@ -137,7 +146,7 @@ pub fn reset() {
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     GIVEBACKS.lock().clear();
     super::cp::WALK_UNMAPPED.store(0, Ordering::Relaxed);
-    for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()) {
+    for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     planner::reset();
@@ -227,13 +236,15 @@ fn rerecord_report(flips: f64) -> String {
         .collect();
     let d: Vec<u64> = HIT_DIST.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     format!(
-        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}",
+        "re-records a flip by reason: {}; commit read hits a flip by writer: {}; hits by a recorded piece by its distance in pieces a flip: 1 {:.2}, 2 to 3 {:.2}, 4 to 7 {:.2}, 8 and more {:.2}; CardData hits a flip whose overlap lies in a copy destination: writer copy, own queue {:.2}, other writers {:.2}",
         rr.join(", "),
         hits.join(", "),
         per(d[0]),
         per(d[1]),
         per(d[2]),
-        per(d[3])
+        per(d[3]),
+        per(HIT_COPY[1].load(Ordering::Relaxed)),
+        per(HIT_COPY[0].load(Ordering::Relaxed))
     )
 }
 

@@ -9488,6 +9488,9 @@ pub(super) struct HistHit {
     pub who: Who,
     pub seq: u64,
     pub bytes: u64,
+    /// The first part of the read the entry overlapped: address and bytes.
+    pub at: u64,
+    pub len: u64,
 }
 
 /// The first entry from sequence `s0` on that `kind` (who, written through a write log) accepts and
@@ -9506,7 +9509,35 @@ fn hist_find(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool) ->
     for e in g.iter().filter(|e| e.seq >= s0 && kind(e.who, e.gpu) && (marked || !e.gpu)) {
         for (a, n) in e.ranges.iter() {
             if reads.overlaps(a, n) {
-                return Some(HistHit { who: e.who, seq: e.seq, bytes: n });
+                let (at, len) = reads.intersect(a, n).first().copied().unwrap_or((a, n));
+                return Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len });
+            }
+        }
+    }
+    None
+}
+
+/// Check 4f (draft 1g point 4), the history half: of `reads` (the ranges a piece was served from one
+/// version, and the sequence of the batch holding that version's dispatch), the first for which a
+/// history entry of a later batch (a sequence above it, any queue, a CP effect or a CPU write of
+/// the committer) overlaps its ranges. One pass over the history; a write log's entry is looked at
+/// only where a page or 4 MiB mark of `INFLIGHT` or `CP_WRITES` is above the version's sequence.
+pub(super) fn hist_ended(reads: &[(&super::ranges::Ranges, u64)]) -> Option<usize> {
+    if reads.is_empty() {
+        return None;
+    }
+    let marked: Vec<bool> = reads
+        .iter()
+        .map(|(r, seq)| {
+            let v: Vec<(u64, u64)> = r.iter().collect();
+            INFLIGHT.may_overlap(&v, *seq) || CP_WRITES.may_overlap(&v, *seq)
+        })
+        .collect();
+    let g = CORE2_HIST.lock();
+    for e in g.iter() {
+        for (k, (r, seq)) in reads.iter().enumerate() {
+            if e.seq > *seq && (marked[k] || !e.gpu) && r.iter().any(|(a, n)| e.ranges.overlaps(a, n)) {
+                return Some(k);
             }
         }
     }
@@ -15415,6 +15446,9 @@ pub struct Exec {
     race_name: std::sync::Arc<str>,
     /// Forwarded copies recorded into the batch being recorded (`gpu::forward`).
     forward_ids: Vec<u64>,
+    /// Core2 (S3b-2): the packets of the copy-kernel dispatches recorded into the batch being
+    /// recorded (dated with the batch's sequence when it is pushed: `core2::versions::dated`).
+    copy_pos: Vec<u64>,
     /// The compute queue id in this executor's name (`gpu-acb<id>`; 0: none,
     /// a parallel worker's too).
     alt_id: u64,
@@ -16674,6 +16708,8 @@ struct Closed {
     dt: Vec<super::drawtrace::Draw>,
     /// Checks of the buffer updates recorded in it (`forward::add_check`).
     forward_ids: Vec<u64>,
+    /// The packets of its copy-kernel dispatches (core2: `Exec::copy_pos`).
+    copy_pos: Vec<u64>,
     /// Its barrier segments' marks (`seg_stamps`).
     segs: Vec<SegMark>,
     /// Pages it uploads into the residency mirror (`Exec::res_pages`).
@@ -16913,6 +16949,9 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
             super::resident::own_submitted(o, seq);
         }
         super::forward::submitted(&b.forward_ids, seq);
+        if !b.copy_pos.is_empty() {
+            super::core2::versions::dated(&b.copy_pos, seq);
+        }
         if !b.races.is_empty() {
             let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
             race_queued(b.races, seq, cpw_submit);
@@ -17572,6 +17611,7 @@ impl Exec {
                 race_id: RACE_IDS.fetch_add(1, Ordering::Relaxed),
                 race_name: name.into(),
                 forward_ids: Vec::new(),
+                copy_pos: Vec::new(),
                 alt_id,
                 compute_cp: name.starts_with("gpu-acb"),
                 acb50: name == "gpu-acb0x50",
@@ -18314,7 +18354,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -18473,6 +18513,9 @@ impl Exec {
         }
         if !self.forward_ids.is_empty() {
             super::forward::submitted(&std::mem::take(&mut self.forward_ids), seq);
+        }
+        if !self.copy_pos.is_empty() {
+            super::core2::versions::dated(&std::mem::take(&mut self.copy_pos), seq);
         }
         if let Some(o) = self.mm_own.take() {
             super::resident::own_submitted(&o, seq);
@@ -25835,6 +25878,7 @@ impl Exec {
         self.held_extra = super::ranges::Ranges::new();
         self.held_run_metas = None;
         self.rec2_metas.clear();
+        self.copy_pos.clear();
         self.past_ranges.clear();
         self.past_want_min = u32::MAX;
         self.past_up.clear();
@@ -26524,6 +26568,9 @@ impl Exec {
                 super::resident::own_submitted(o, seq);
             }
             super::forward::submitted(&b.forward_ids, seq);
+            if !b.copy_pos.is_empty() {
+                super::core2::versions::dated(&b.copy_pos, seq);
+            }
             if !b.races.is_empty() {
                 let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
                 race_queued(b.races, seq, cpw_submit);
@@ -29976,6 +30023,11 @@ impl Exec {
         }
         let mut chk_id = 0u64;
         if indirect.is_none() {
+            // (Core2, S3b-2: a copy-kernel dispatch at a packet the planner may have made a version
+            // at: the batch dates it when it is pushed.)
+            if (self.rec2 || self.name == "gpu-gfx") && super::forward::is_copy_hash(p.code_hash) && super::forward::pos() != 0 && super::tune::core2_serve() != 0 {
+                self.copy_pos.push(super::forward::pos());
+            }
             let copy = super::forward::note_dispatch(&p, groups, &self.name);
             if let Some((base, words, _)) = copy_check {
                 let id = super::forward::add_check(base, words, "a copy kernel's dispatch", &self.name, self.fwd_mode == 2);

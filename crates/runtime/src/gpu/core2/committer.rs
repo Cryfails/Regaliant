@@ -13,6 +13,7 @@ use super::piece::*;
 use super::planner::{self, Take};
 use super::recorder::RecOut;
 use super::sets::{Actions, ReadSet, Rerecord};
+use super::versions::{Match, VersionTable, WLog};
 use super::super::exec::{self, Who};
 use super::{C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
@@ -37,11 +38,20 @@ pub struct Committer {
     gn: u64,
     /// The planner needs a start at the next submission.
     restart: bool,
+    /// The planner's versions confirmed at their pieces' commits (S3b-2).
+    vt: VersionTable,
+}
+
+/// What the committer made of a piece it ran from some packet on: its position write log and what
+/// its executor made of each version at packets from there.
+struct Ran {
+    wlog: WLog,
+    m: Vec<Match>,
 }
 
 impl Committer {
     pub fn new() -> Committer {
-        Committer { gn: 0, restart: true }
+        Committer { gn: 0, restart: true, vt: VersionTable::default() }
     }
 
     /// The command processor's state was set from a saved one: the planner's chain is wrong.
@@ -55,6 +65,7 @@ impl Committer {
         super::copy::RUNNING.store(false, Ordering::Relaxed);
         super::set_ahead(false);
         planner::leave();
+        self.vt = VersionTable::default();
         self.restart = true;
     }
 
@@ -158,31 +169,62 @@ impl Committer {
         }
     }
 
+    /// The committer records `p` from packet `from` on with its full command processor. `stats`: the
+    /// executor's entries are compared with the planner's versions and counted (agree, differ), as
+    /// before S3b-2. With `tune core2_serve` 1 the run also keeps its position write log and the
+    /// comparison, for the version table (`VersionTable::add_run`).
+    fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool) -> Ran {
+        let serve = super::super::tune::core2_serve() != 0;
+        let mine = serve && p.versions.list.iter().any(|v| v.pos >= from);
+        if stats {
+            super::super::forward::log_begin();
+            super::copy::set_current(Some(p));
+        } else if mine {
+            super::super::forward::log_begin();
+        }
+        if mine {
+            super::super::forward::wlog_begin();
+        }
+        cp.core2_run(from, ((p.to - from) / 4) as u32, p.depth, p.top_buf, nbufs);
+        if stats {
+            super::copy::set_current(None);
+        }
+        let wlog = if mine { super::super::forward::wlog_take() } else { Vec::new() };
+        let m = if stats || mine { Self::verify_versions(p, from, super::super::forward::log_take(), stats) } else { Vec::new() };
+        Ran { wlog, m }
+    }
+
     /// The piece passed its checks: push what a recorder made of it, and record the rest.
     fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, s0: u64, nbufs: usize) {
-        let dwords = |from: u64| ((p.to - from) / 4) as u32;
+        let serve = super::super::tune::core2_serve() != 0;
+        if serve {
+            // (Versions whose batches were pushed since: dated.)
+            self.vt.absorb();
+        }
         // (Its timestamps are written: the planner did.)
         cp.core2_set_ts_planned(true);
         let Some(out) = out else {
-            super::super::forward::log_begin();
-            super::copy::set_current(Some(p));
-            cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
-            super::copy::set_current(None);
-            Self::verify_versions(p, super::super::forward::log_take());
+            let ran = self.run_piece(cp, p, p.from, nbufs, true);
+            if serve && !p.versions.list.is_empty() {
+                self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+            }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
             return;
         };
-        let out = *out;
+        let mut out = *out;
         count(C_REC_PIECES);
         if !p.versions.list.is_empty() {
             super::copy::add(super::copy::K_NOT_CHECKED, p.versions.list.len() as u64);
         }
-        let (Some(state), Some(mut packed)) = (out.state, out.packed) else {
+        let (Some(state), Some(mut packed)) = (out.state.take(), out.packed.take()) else {
             // (Nothing was recorded: the whole piece is the committer's.)
             count(C_REC_NONE);
             giveback(out.why);
-            cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            let ran = self.run_piece(cp, p, p.from, nbufs, false);
+            if serve && !p.versions.list.is_empty() {
+                self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+            }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
             return;
@@ -190,11 +232,20 @@ impl Committer {
         // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
         // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
         cp.core2_submit();
-        if let Some(why) = Self::result_check(p, &out.reads, s0) {
+        // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
+        let upto = out.stopped.unwrap_or(p.to);
+        let rwlog: Arc<WLog> = Arc::new(std::mem::take(&mut out.writes.wlog));
+        if serve {
+            self.vt.absorb();
+        }
+        if let Some(why) = self.result_check(p, &out.reads, &rwlog, s0, upto, serve) {
             // (The result is dropped, no action applied: the committer records the whole piece.)
             super::rerecord(why);
             super::super::exec::drop_packed(packed);
-            cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            let ran = self.run_piece(cp, p, p.from, nbufs, false);
+            if serve && !p.versions.list.is_empty() {
+                self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+            }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
             return;
@@ -215,53 +266,87 @@ impl Committer {
         {
             let _who = exec::who_scope(Who::Piece(p.id));
             // The forward entries its writes ended go, before its batches are queued (`forward::
-            // submitted` dates the entries the push adds; a recorder adds none until S3b-2).
-            super::super::forward::publish_chunk(out.fwd, || std::borrow::Cow::Borrowed(&out.writes.gpu), |_| 0);
+            // submitted` dates the entries the push adds; a recorder adds none).
+            super::super::forward::publish_chunk(out.fwd.take(), || std::borrow::Cow::Borrowed(&out.writes.gpu), |_| 0);
             let (_, last) = super::super::exec::push_packed(packed);
             cp.core2_adopt(&state, last);
         }
-        Self::apply_actions(&out.reads, out.actions);
+        if serve {
+            // (The batches just pushed date the versions the piece made.)
+            self.vt.absorb();
+        }
+        Self::apply_actions(&out.reads, std::mem::take(&mut out.actions));
         add(C_REC_CMDS, out.cmds);
         match out.stopped {
-            None => count(C_REC_WHOLE),
+            None => {
+                count(C_REC_WHOLE);
+                if serve && !p.versions.list.is_empty() {
+                    self.vt.publish(p, p.to, &rwlog);
+                }
+            }
             Some(at) => {
                 count(C_REC_PART);
                 giveback(out.why);
-                cp.core2_run(at, dwords(at), p.depth, p.top_buf, nbufs);
+                let ran = self.run_piece(cp, p, at, nbufs, false);
+                if serve && !p.versions.list.is_empty() {
+                    // (The log of the whole piece: the recorder's writes, then the committer's.)
+                    let mut all: WLog = (*rwlog).clone();
+                    all.extend_from_slice(&ran.wlog);
+                    let all = Arc::new(all);
+                    self.vt.set_log(p, at, &all);
+                    self.vt.add_run(p, at, &ran.m, &all);
+                    self.vt.publish(p, at, &all);
+                }
                 count(C_CM_PIECES);
                 add(C_CM_CMDS, (p.cost as u64).saturating_sub(out.cmds));
             }
         }
     }
 
-    /// The planner's copy versions of a piece the committer ran, against the entries its own
-    /// executor made at the same dispatches (draft 5.3: a version that does not match was made
-    /// from inputs that were not as the planner read them).
-    fn verify_versions(p: &Piece, log: Vec<(u64, Vec<u32>)>) {
+    /// The planner's copy versions of a piece the committer ran from packet `from` on, against the
+    /// entries its own executor made at the same dispatches (draft 5.3: a version that does not match
+    /// was made from inputs that were not as the planner read them). What the executor made of each,
+    /// in order; with `stats` the agreement is counted.
+    fn verify_versions(p: &Piece, from: u64, log: Vec<(u64, Vec<u32>)>, stats: bool) -> Vec<Match> {
         use super::copy::{K_AGREE, K_DIFFER, K_EXEC_ONLY, K_NO_EXEC, count as kcount};
         let mut used = vec![false; log.len()];
-        for v in &p.versions.list {
+        let mut res = Vec::new();
+        for v in p.versions.list.iter().filter(|v| v.pos >= from) {
             match (0..log.len()).find(|&k| !used[k] && log[k].0 == v.dst.0 && 4 * log[k].1.len() as u64 == v.dst.1) {
                 Some(k) => {
                     used[k] = true;
                     if log[k].1[..] == v.words[..] {
-                        kcount(K_AGREE);
+                        if stats {
+                            kcount(K_AGREE);
+                        }
+                        res.push(Match::Agree);
                     } else {
-                        kcount(K_DIFFER);
-                        static LOGGED: AtomicU32 = AtomicU32::new(0);
-                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
-                            let d = log[k].1.iter().zip(v.words.iter()).position(|(a, b)| a != b).unwrap_or(0);
-                            crate::info!("core2: copy version at {:#x} (dispatch {:#x}, piece {}) differs from the executor's entry at word {d}", v.dst.0, v.pos, p.id);
+                        res.push(Match::Differ);
+                        if stats {
+                            kcount(K_DIFFER);
+                            static LOGGED: AtomicU32 = AtomicU32::new(0);
+                            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                                let d = log[k].1.iter().zip(v.words.iter()).position(|(a, b)| a != b).unwrap_or(0);
+                                crate::info!("core2: copy version at {:#x} (dispatch {:#x}, piece {}) differs from the executor's entry at word {d}", v.dst.0, v.pos, p.id);
+                            }
                         }
                     }
                 }
-                None => kcount(K_NO_EXEC),
+                None => {
+                    if stats {
+                        kcount(K_NO_EXEC);
+                    }
+                    res.push(Match::NoExec);
+                }
             }
         }
-        for u in used.iter().filter(|u| !**u) {
-            let _ = u;
-            kcount(K_EXEC_ONLY);
+        if stats {
+            for u in used.iter().filter(|u| !**u) {
+                let _ = u;
+                kcount(K_EXEC_ONLY);
+            }
         }
+        res
     }
 
     /// What the committer applies for a recorded piece after pushing its batches (draft 1c step 5):
@@ -288,9 +373,10 @@ impl Committer {
     }
 
     /// The checks of draft 1c step 4 on a recorder's result that this slice has (4a tune
-    /// generation, 4b mapping generation, 4e image lookups and pending image work, 4g CPU reads,
-    /// 4h placed ranges); the first that fails. 4c, 4d and 4f come with S3b-3 and S3b-2.
-    fn result_check(p: &Piece, reads: &ReadSet, s0: u64) -> Option<Rerecord> {
+    /// generation, 4b mapping generation, 4e image lookups and pending image work, 4f versions, 4g CPU
+    /// reads, 4h placed ranges); the first that fails. 4c and 4d come with S3b-3. `upto`: the recorder
+    /// recorded the packets before it; `wlog` its position write log.
+    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool) -> Option<Rerecord> {
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
         }
@@ -308,8 +394,22 @@ impl Committer {
         if reads.metas.iter().any(|&(k, meta, _)| super::super::images::pending_meta_hit(meta) && super::super::images::with(|im| im.meta_pending_elsewhere(k, meta))) {
             return Some(Rerecord::ImagePending);
         }
+        // Check 4f (draft 1g): the versions the piece made are confirmed first, then each version it
+        // was served passes or the piece is re-recorded.
+        if serve {
+            if !p.versions.list.is_empty() {
+                self.vt.confirm_recorded(p, upto, wlog);
+            }
+            if !reads.versions.is_empty() {
+                if let Some(why) = self.vt.check_reads(p, &reads.versions, wlog) {
+                    return Some(why);
+                }
+            }
+        } else if !reads.versions.is_empty() {
+            return Some(Rerecord::VersionRefused);
+        }
         if let Some(h) = exec::hist_hit(&reads.cpu, s0) {
-            super::hit(h.who, p.id, h.bytes);
+            super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len));
             return Some(Rerecord::CardData);
         }
         if exec::hist_effect_hit(&reads.placed, s0) {

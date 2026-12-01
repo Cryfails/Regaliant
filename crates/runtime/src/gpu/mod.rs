@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 281] = [
+    static ALL: [Tunable; 282] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,6 +320,7 @@ pub mod tune {
     Tunable { name: "core2_serve", env: "DS_CORE2_SERVE", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_vage", env: "DS_CORE2_VAGE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -429,6 +430,15 @@ pub mod tune {
     #[inline]
     pub fn core2_up() -> u64 {
         get(280)
+    }
+
+    /// Core2 (Y.3, an instrument): the most sequence numbers a live version's `p0` may lag behind
+    /// `exec::next_seq()` in the planner's live list. 0 (default): off. N above 0: at each snapshot the
+    /// planner drops the live versions older than N (counted as evicted, and apart as aged out). Queued
+    /// pieces keep their `min_p0` until they leave the queue. Needs `core2` 1. Env `DS_CORE2_VAGE`.
+    #[inline]
+    pub fn core2_vage() -> u64 {
+        get(281)
     }
 
     /// Label promises (`Cp::wait`).

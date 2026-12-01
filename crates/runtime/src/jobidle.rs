@@ -250,10 +250,12 @@ fn now_us() -> u64 {
 }
 
 /// The return address at the entry of a hooked function, as an eboot offset
-/// (`rsp` the hook's saved rsp: `patch.rs` lowers rsp by 0x80 before the
-/// pushes, so [guest rsp] is at saved + 0x80). 0 if unreadable.
+/// (`rsp` the hook's saved rsp: `patch.rs` lowers rsp by 0x80 and
+/// pushes 11 registers (r15..rbp) before PUSH RSP, so [guest rsp] is at
+/// saved + 0xD8). 0 if unreadable.
 fn entry_ret(rsp: u64) -> u64 {
-    let a = rsp.wrapping_add(0x80);
+    // 0x80 red-zone lea + 11 pushes (r15..rbp) before PUSH RSP in patch.rs hook.
+    let a = rsp.wrapping_add(0x80 + 0x58);
     if plausible(a) { rd(a).wrapping_sub(IMAGE[0].load(Ordering::Relaxed)) } else { 0 }
 }
 

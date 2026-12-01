@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 278] = [
+    static ALL: [Tunable; 279] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -317,6 +317,7 @@ pub mod tune {
     Tunable { name: "core2_rec", env: "DS_CORE2_REC", default: 8, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_lift", env: "DS_CORE2_LIFT", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -396,6 +397,15 @@ pub mod tune {
     #[inline]
     pub fn core2_lift() -> u64 {
         get(277)
+    }
+
+    /// Core2: 1 (default) a planner thread plans every compute queue's submissions ahead of its
+    /// command processor and makes copy versions of them (`gpu::core2::cplan`, S3b-4); 0: no
+    /// compute stream is fed or planned. Needs `core2` 1. Read when a submission is fed. Env
+    /// `DS_CORE2_CPLAN`.
+    #[inline]
+    pub fn core2_cplan() -> u64 {
+        get(278)
     }
 
     /// Label promises (`Cp::wait`).
@@ -3884,6 +3894,8 @@ fn worker(q: &'static Queue, name: &str) {
                     if q.id == GFX {
                         // (The scout's chain no longer follows the command processor's state.)
                         scout::state_jumped();
+                    } else {
+                        core2::cplan::state_jumped(q.id);
                     }
                 }
             }
@@ -3929,6 +3941,11 @@ fn worker(q: &'static Queue, name: &str) {
                 }
                 cp.set_core2(false);
             }
+        }
+        if q.id != GFX && tune::core2() != 0 && core2::cplan::wanted() {
+            // (Core2, `tune core2_cplan`: the plan of this compute queue's submission is checked
+            // against this command processor's state, and the dispatches below find their versions.)
+            core2::cplan::reached(q.id, batch.index, &cp);
         }
         match c2.as_mut() {
             Some(c) => c.run_submission(&mut cp, batch.index, &batch.bufs, batch.at),
@@ -4278,6 +4295,8 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     let snap = if queue_id == GFX { subsnap::at_submit() } else { None };
     // (`tune ingest_scout`: the scout gets the submission's buffers once the queue's lock is released.)
     let scout_bufs = (queue_id == GFX && (tune::ingest_scout() != 0 || tune::core2() != 0)).then(|| buffers.clone());
+    // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
+    let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
     let mut g = q.pending.lock();
     if throttle() {
         let t0 = std::time::Instant::now();
@@ -4347,6 +4366,9 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     q.cv.notify_one();
     if let Some(b) = scout_bufs {
         scout::kick(index, b);
+    }
+    if let Some(b) = cplan_bufs {
+        core2::cplan::feed(queue_id, index, b);
     }
 }
 

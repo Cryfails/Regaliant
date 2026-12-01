@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 305] = [
+    static ALL: [Tunable; 306] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -344,6 +344,7 @@ pub mod tune {
     Tunable { name: "core2_rck", env: "DS_CORE2_RCK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_oth", env: "DS_CORE2_OTH", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_nbs", env: "DS_CORE2_NBS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_c42", env: "DS_CORE2_C42", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -662,6 +663,13 @@ pub mod tune {
     #[inline]
     pub fn core2_nbs() -> u64 {
         get(304)
+    }
+
+    /// Core2 (lane C42): the committer's own batch-slot waits. 0 (default): nothing. 1: count only (the
+    /// wait time in the run phase by source, and elsewhere). Env `DS_CORE2_C42`. (Entry 305.)
+    #[inline]
+    pub fn core2_c42() -> u64 {
+        get(305)
     }
 
     /// Label promises (`Cp::wait`).

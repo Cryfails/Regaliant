@@ -216,7 +216,7 @@ pub(crate) fn note_flip() {
 }
 
 /// The committer is running pieces (set by it).
-pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
+pub(in crate::gpu) static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The newest submission the planner planned, and the one the committer runs.
 pub(super) static PLANNED_SUB: AtomicU64 = AtomicU64::new(0);
 pub(super) static COMMIT_SUB: AtomicU64 = AtomicU64::new(0);

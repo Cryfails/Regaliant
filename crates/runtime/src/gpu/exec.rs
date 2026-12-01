@@ -5791,11 +5791,33 @@ fn note_copy_waits(own: bool, wait: u64) {
     }
 }
 
+/// Compute batches that took the main queue's progress wait while core2 ran, by what they bind:
+/// [an image, the GDS (no image), neither]. See `full_wait_line`.
+static FULL_WAIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `profile reset`: the census of `g_progress_wait` starts again.
+pub(super) fn full_wait_reset() {
+    for c in FULL_WAIT.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The census of the full progress wait for the core2 line (`flips`: flips counted).
+pub(super) fn full_wait_line(flips: f64) -> String {
+    let v: Vec<f64> = FULL_WAIT.iter().map(|c| c.load(Ordering::Relaxed) as f64 / flips).collect();
+    format!("compute batches a flip by full-wait reason: image {:.1}, GDS {:.1}, neither {:.1}", v[0], v[1], v[2])
+}
+
 /// A compute-queue batch's wait for the main queue's progress (`tune xq_gwait`): 0 for the value of
 /// its latest submission of any kind (as always); 1 only for the latest page-table update and the
 /// batch's own main-queue prologue (`own`, 0: none); 2 none. The value it would wait for is noted
 /// for the flight recorder (`tune gate_inst` bit 1).
-fn g_progress_wait(c: &super::vk::Ctx, waits: &mut Vec<(vk::Semaphore, u64, vk::PipelineStageFlags2)>, seq: u64, own: u64, all: vk::PipelineStageFlags2) {
+fn g_progress_wait(c: &super::vk::Ctx, waits: &mut Vec<(vk::Semaphore, u64, vk::PipelineStageFlags2)>, seq: u64, own: u64, all: vk::PipelineStageFlags2, bind: u8) {
+    // (Core2 census, counted while core2 runs: what keeps the full wait, one batch once, an image
+    // before the GDS.)
+    if super::core2::copy::RUNNING.load(Ordering::Relaxed) {
+        FULL_WAIT[if bind & 1 != 0 { 0 } else if bind & 2 != 0 { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    }
     let now = c.g_progress_value();
     crate::ginst::pv_note(seq, now);
     match super::tune::xq_gwait() {
@@ -5822,7 +5844,7 @@ fn g_progress_wait(c: &super::vk::Ctx, waits: &mut Vec<(vk::Semaphore, u64, vk::
 /// there after all the main queue's work so far. Called in sequence order
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
-fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
+fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64, bind: u8) -> Result<(), String> {
     let c = ctx();
     // Guest page table updates queued before this batch, ahead of it (after
     // the compute family's queue's batches, which read the old entries),
@@ -5851,7 +5873,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
         // (Its prologue on the compute queue too, `pre_on_c`: after every earlier batch there,
         // whose writes its uploads would otherwise wait for on the main queue.)
         if pre_on_c {
-            g_progress_wait(c, &mut waits, seq, 0, all);
+            g_progress_wait(c, &mut waits, seq, 0, all, bind);
             let cmds: Vec<vk::CommandBuffer> = pre.into_iter().chain([cmd]).collect();
             c.submit_timeline_on(false, true, &cmds, &waits, &[(cq.batches, seq)], vk::Fence::null())?;
             XQ_SUBMITTED.store(seq, Ordering::Release);
@@ -5870,7 +5892,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
             r?;
             own = crate::ginst::prog_val(2);
         }
-        g_progress_wait(c, &mut waits, seq, own, all);
+        g_progress_wait(c, &mut waits, seq, own, all, bind);
         // (Its timeline signal is what the completion thread waits for.)
         c.submit_timeline_on(false, true, &[cmd], &waits, &[(cq.batches, seq)], vk::Fence::null())?;
         XQ_SUBMITTED.store(seq, Ordering::Release);
@@ -5918,6 +5940,8 @@ pub(super) struct SubmitSpec {
     /// The batch whose deferred effects must have run first (0: none;
     /// `Exec::order_after_cpu`).
     cpu_wait: u64,
+    /// What the batch binds (`Exec::batch_bind`): the core2 census of the full progress wait.
+    bind: u8,
     name: String,
     /// `tune fuse_war` 1 to 5 (census and cuts): the batch's uploads into the mirror, the pages its bindings read,
     /// and its shader ids. Empty at 0.
@@ -6615,7 +6639,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind) {
                 fail(e, &s.name);
             }
             if !s.on_c {
@@ -6631,7 +6655,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, specs[i].1.pre.is_some());
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind) {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
@@ -11347,7 +11371,7 @@ fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
         match st {
             Step::One { i, alone, .. } => {
                 let (seq, s) = &specs[i];
-                if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+                if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind) {
                     fail(e, &s.name);
                 }
                 if alone {
@@ -15508,6 +15532,9 @@ pub struct Exec {
     since_img_r: Vec<vk::Image>,
     since_img_w: Vec<vk::Image>,
     since_gds: bool,
+    /// Core2 census: what the batch being recorded binds (bit 0 an image, bit 1 the GDS), noted per
+    /// dispatch while core2 runs; carried on `Closed` and `SubmitSpec` to `g_progress_wait`.
+    batch_bind: u8,
     since_draws: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
@@ -16710,6 +16737,8 @@ struct Closed {
     forward_ids: Vec<u64>,
     /// The packets of its copy-kernel dispatches (core2: `Exec::copy_pos`).
     copy_pos: Vec<u64>,
+    /// `Exec::batch_bind` of the batch.
+    bind: u8,
     /// Its barrier segments' marks (`seg_stamps`).
     segs: Vec<SegMark>,
     /// Pages it uploads into the residency mirror (`Exec::res_pages`).
@@ -16916,12 +16945,13 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         let rc1 = rc0.map(|t| (t.elapsed().as_nanos() as u64, std::time::Instant::now()));
         let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
         let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
+        let bind = b.bind;
         let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
-            Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
         let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
         if !b.watch_tags.is_empty() {
@@ -17629,6 +17659,7 @@ impl Exec {
                 since_img_r: Vec::new(),
                 since_img_w: Vec::new(),
                 since_gds: false,
+                batch_bind: 0,
                 since_draws: false,
                 segs: Vec::new(),
                 seg_wb: 0,
@@ -18354,7 +18385,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -18441,13 +18472,14 @@ impl Exec {
             self.fw_at.fill(FW_NONE);
         }
         let (fw_snap, fw_bytes) = (std::mem::take(&mut self.fw_snap), std::mem::take(&mut self.fw_bytes));
+        let bind = std::mem::take(&mut self.batch_bind);
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
@@ -26531,12 +26563,13 @@ impl Exec {
             let rc1 = rc0.map(|t| (t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
             let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
+            let bind = b.bind;
             let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
             });
             let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             if !b.watch_tags.is_empty() {
@@ -29464,6 +29497,10 @@ impl Exec {
         }
         if unordered_diag() {
             self.note_unordered_mirror(&bound, p.addr);
+        }
+        if super::core2::copy::RUNNING.load(Ordering::Relaxed) {
+            // (Core2 census of the full progress wait: what this batch binds.)
+            self.batch_bind |= (!bound.images.is_empty() || !bound.stored.is_empty() || !bound.img_arrays.is_empty()) as u8 | (bound.gds as u8) << 1;
         }
         if profiling() || unordered_diag() {
             self.note_since_reads(&bound, indirect);

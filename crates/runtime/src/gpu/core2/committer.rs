@@ -28,6 +28,8 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 // `core2_submit` calls with those that found the committer's open batch empty.
 static SC_CYCLES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static SUBMIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pieces where the two state comparisons disagreed (`tune core2_scheck` 3).
+static SC_DISAGREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUBMIT_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn sc_add(i: usize, t0: u64) {
@@ -36,7 +38,7 @@ fn sc_add(i: usize, t0: u64) {
 
 /// `profile reset`.
 pub fn reset() {
-    for c in SC_CYCLES.iter().chain([&SUBMIT_CALLS, &SUBMIT_EMPTY]) {
+    for c in SC_CYCLES.iter().chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE]) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -45,11 +47,13 @@ pub fn reset() {
 pub fn check_report(flips: f64, hz: f64) -> String {
     let ms = |i: usize| SC_CYCLES[i].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
     format!(
-        "state check ms a flip: hash {:.2}, chain {:.2}, walk_reads {:.2}, diff {:.2}; core2_submit calls a flip {:.1}, with an empty open batch {:.1}",
+        "state check ms a flip: hash {:.2}, chain {:.2}, walk_reads {:.2}, diff {:.2}; state check disagreements a flip {:.2} (tune core2_scheck {}); core2_submit calls a flip {:.1}, with an empty open batch {:.1}",
         ms(0),
         ms(1),
         ms(2),
         ms(3),
+        SC_DISAGREE.load(Ordering::Relaxed) as f64 / flips,
+        super::super::tune::core2_scheck(),
         SUBMIT_CALLS.load(Ordering::Relaxed) as f64 / flips,
         SUBMIT_EMPTY.load(Ordering::Relaxed) as f64 / flips
     )
@@ -192,7 +196,9 @@ impl Committer {
                             stop = true;
                         } else if {
                             let tk = tsc();
-                            let miss = self.check(cp, &p);
+                            // (`tune core2_scheck` 2: the state check is for a piece with a result to push.)
+                            let push = out.as_ref().is_some_and(|o| o.state.is_some() && o.packed.is_some());
+                            let miss = self.check(cp, &p, push);
                             ph_add(PH_CHECK, tk);
                             miss
                         } {
@@ -644,8 +650,9 @@ impl Committer {
         super::efx_add(k);
     }
 
-    /// The checks of a piece before it is committed. True: a miss was found (counted).
-    fn check(&mut self, cp: &Cp, p: &Piece) -> bool {
+    /// The checks of a piece before it is committed. True: a miss was found (counted). `push`: a
+    /// recorder's result is to be pushed (`tune core2_scheck` 2 makes the state check only then).
+    fn check(&mut self, cp: &Cp, p: &Piece, push: bool) -> bool {
         let t = tsc();
         let bad = Cp::core2_hash_range(p.from, ((p.to - p.from) / 4) as u32) != p.hash;
         sc_add(0, t);
@@ -671,7 +678,27 @@ impl Committer {
             }
         }
         let t = tsc();
-        let diff = cp.core2_state_diff(&p.start.walk);
+        let diff = match super::super::tune::core2_scheck() {
+            0 => cp.core2_state_diff(&p.start.walk),
+            // (A check mode: both comparisons, the old verdict wins, the pieces they disagree on are counted.)
+            3 => {
+                let same = cp.core2_state_matches(&p.start.walk);
+                let d = cp.core2_state_diff(&p.start.walk);
+                if same != d.is_none() {
+                    SC_DISAGREE.fetch_add(1, Ordering::Relaxed);
+                }
+                d
+            }
+            2 if !push => None,
+            // (In place; the old comparison only on a miss, for the verdict and the log.)
+            _ => {
+                if cp.core2_state_matches(&p.start.walk) {
+                    None
+                } else {
+                    cp.core2_state_diff(&p.start.walk)
+                }
+            }
+        };
         sc_add(3, t);
         if let Some((diffs, fields)) = diff {
             count(C_MISS_STATE);

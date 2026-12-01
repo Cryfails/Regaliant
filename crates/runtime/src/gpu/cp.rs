@@ -12490,6 +12490,35 @@ impl Cp {
         Some((d, fields))
     }
 
+    /// Whether the state this command processor is in equals the state a piece was planned to start
+    /// from: true exactly when `core2_state_diff` says None. The same comparison, made in place on the
+    /// live registers (the lean span `chunk_state` copies; beyond it and beyond a shorter side a
+    /// register reads as 0), with no copy of the state and the context stack. SH registers in the
+    /// planned state's `unknown` are left out; the stack is compared by its depth only.
+    pub(super) fn core2_state_matches(&self, start: &WalkState) -> bool {
+        let (c, s, u) = if super::tune::lean_regs() { (high(Space::Ctx, CTX_DWORDS), high(Space::Sh, SH_DWORDS), high(Space::Uc, UC_DWORDS)) } else { (CTX_DWORDS, SH_DWORDS, UC_DWORDS) };
+        let same = |a: &[u32], b: &[u32]| {
+            let m = a.len().min(b.len());
+            a[..m] == b[..m] && a[m..].iter().all(|&v| v == 0) && b[m..].iter().all(|&v| v == 0)
+        };
+        let live_sh = &self.regs.sh[..s];
+        let sh = if start.unknown.is_empty() {
+            same(&start.st.regs.sh, live_sh)
+        } else {
+            let a = &start.st.regs.sh;
+            (0..a.len().max(live_sh.len())).all(|i| start.unknown.contains(&(i as u32)) || a.get(i).copied().unwrap_or(0) == live_sh.get(i).copied().unwrap_or(0))
+        };
+        same(&start.st.regs.ctx, &self.regs.ctx[..c])
+            && sh
+            && same(&start.st.regs.uc, &self.regs.uc[..u])
+            && start.st.index_base == self.index_base
+            && start.st.index_count == self.index_count
+            && start.st.num_instances == self.num_instances
+            && start.st.draw_indirect_base == self.draw_indirect_base
+            && start.st.dispatch_indirect_base == self.dispatch_indirect_base
+            && start.stack.len() == self.ctx_stack.len()
+    }
+
     /// Runs the packets in [addr, addr + 4 dwords) of command buffer `buf` of the submission as
     /// a piece (`depth` 0: top level; the batch is not submitted at its end: `core2_buffer_end`).
     pub(super) fn core2_run(&mut self, addr: u64, dwords: u32, depth: u32, buf: usize, nbufs: usize) {

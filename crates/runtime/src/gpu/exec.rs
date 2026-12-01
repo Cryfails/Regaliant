@@ -16566,6 +16566,17 @@ pub(super) struct Packed {
     mailbox: std::sync::Arc<Mutex<Vec<Applied>>>,
 }
 
+impl Packed {
+    /// The union of the guest ranges its batches write (core2: the write set of a recorded piece).
+    pub(super) fn writes(&self) -> super::ranges::Ranges {
+        let mut w = super::ranges::Ranges::new();
+        for (b, _) in &self.batches {
+            w.extend(&b.writes);
+        }
+        w
+    }
+}
+
 // (The same claim as `Exec`: raw Vulkan handles, a batch's actions and its recorded lists move
 // between threads under the queue's own ordering.)
 unsafe impl Send for Packed {}
@@ -25529,6 +25540,42 @@ impl Exec {
         self.held_run_keys = Some(keys);
         self.held_run_metas = None;
         self.held_claimed.clear();
+    }
+
+    /// Core2: a recorder begins a piece. What it keeps for the piece (the CPU reads, the placed
+    /// ranges, its own image-cache notes, the images its commands use) starts empty. The read set
+    /// is `held_reads`, the placed ranges `past_ranges`, as the held executors keep them.
+    pub(super) fn rec2_begin(&mut self) {
+        self.held_reads.clear();
+        self.held_kinds.clear();
+        self.held_clears.clear();
+        self.held_over.clear();
+        self.held_keys.clear();
+        self.held_claimed.clear();
+        self.held_extra = super::ranges::Ranges::new();
+        self.held_run_metas = None;
+        self.past_ranges.clear();
+        self.past_want_min = u32::MAX;
+        self.past_up.clear();
+    }
+
+    /// Core2: what the piece's recording kept (`rec2_begin`), taken. `batches` and `writes` are
+    /// left empty: the pack knows them (`Packed::writes`).
+    pub(super) fn rec2_take(&mut self) -> HeldChunk {
+        self.held_kinds.clear();
+        self.held_claimed.clear();
+        self.held_run_metas = None;
+        HeldChunk {
+            batches: 0,
+            writes: super::ranges::Ranges::new(),
+            reads: std::mem::take(&mut self.held_reads),
+            keys: std::mem::take(&mut self.held_keys),
+            clears: std::mem::take(&mut self.held_clears),
+            over: std::mem::take(&mut self.held_over),
+            ranges: std::mem::take(&mut self.past_ranges),
+            up: std::mem::take(&mut self.past_up),
+            want_min: std::mem::replace(&mut self.past_want_min, u32::MAX),
+        }
     }
 
     /// A parallel worker begins a chunk of a gated run (`par::Run::gated`, `tune pipe_runs`): held

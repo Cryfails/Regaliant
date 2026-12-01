@@ -79,8 +79,8 @@ impl Committer {
         let nbufs = bufs.len();
         let mut pos = Pos::Start;
         loop {
-            let (p, out) = match planner::take(self.gn, &mut wait_ns) {
-                Take::Got(p, out) => (p, out),
+            let (p, out, s0) = match planner::take(self.gn, &mut wait_ns) {
+                Take::Got(p, out, s0) => (p, out, s0),
                 Take::Lost | Take::Timeout => {
                     count(C_MISS_LOST);
                     self.fallback(cp, index, bufs, &pos);
@@ -110,7 +110,7 @@ impl Committer {
                             self.horizon(cp, bufs, &p.rest, p.top_buf);
                             stop = true;
                         } else {
-                            self.commit_piece(cp, &p, out, nbufs);
+                            self.commit_piece(cp, &p, out, s0, nbufs);
                             pos = Pos::Mid(p.clone());
                         }
                     }
@@ -133,7 +133,7 @@ impl Committer {
     }
 
     /// The piece passed its checks: push what a recorder made of it, and record the rest.
-    fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, nbufs: usize) {
+    fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, _s0: u64, nbufs: usize) {
         let dwords = |from: u64| ((p.to - from) / 4) as u32;
         // (Its timestamps are written: the planner did.)
         cp.core2_set_ts_planned(true);

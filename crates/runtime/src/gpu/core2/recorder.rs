@@ -8,7 +8,11 @@
 
 use super::piece::*;
 use super::planner;
+use super::sets::{Actions, ReadSet, WriteSet};
 use super::{C_REC_NS, add};
+use super::super::ranges::Ranges;
+use super::super::forward::ChunkView;
+use std::sync::atomic::Ordering;
 use super::super::cp::{ChunkState, Cp};
 use super::super::exec::Packed;
 use parking_lot::Mutex;
@@ -27,6 +31,21 @@ pub struct RecOut {
     pub why: &'static str,
     /// Commands recorded.
     pub cmds: u64,
+    /// What it read and the generations it recorded under (draft 1c).
+    pub reads: ReadSet,
+    /// What its batches write.
+    pub writes: WriteSet,
+    /// Its view of the forward table: the entries its writes ended, published at the commit.
+    pub fwd: Option<ChunkView>,
+    /// What the committer applies after pushing its batches.
+    pub actions: Actions,
+}
+
+impl RecOut {
+    /// A result with nothing recorded.
+    fn nothing(from: u64, why: &'static str) -> RecOut {
+        RecOut { stopped: Some(from), state: None, packed: None, why, cmds: 0, reads: ReadSet::default(), writes: WriteSet::default(), fwd: None, actions: Actions::default() }
+    }
 }
 
 /// Recorder threads started.
@@ -63,7 +82,7 @@ fn thread_main(i: usize, name: &str) {
             crate::thread::std_sleep(Duration::from_millis(50));
             continue;
         }
-        let Some((gn, piece)) = planner::claim(&|| false) else { continue };
+        let Some((gn, piece, _s0)) = planner::claim(&|| false) else { continue };
         let t = Instant::now();
         let out = record(&mut cp, &piece);
         add(C_REC_NS, t.elapsed().as_nanos() as u64);
@@ -73,10 +92,35 @@ fn thread_main(i: usize, name: &str) {
 
 /// Records the packets of `p` into batches of this recorder's executor.
 fn record(cp: &mut Cp, p: &Piece) -> RecOut {
-    let none = |why: &'static str| RecOut { stopped: Some(p.from), state: None, packed: None, why, cmds: 0 };
+    // (Read before anything is recorded: the committer compares them, draft 1c 4a, 4b, 4e.)
+    let tune_gen = super::super::tune::generation();
+    let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
+    let lookup_gen = super::super::images::LOOKUP_GEN.load(Ordering::Acquire);
     cp.core2_load(&p.start.walk, p.part + 1);
     cp.fe2_set_view(p.want as u32);
     cp.chunk_start();
+    cp.core2_rec_begin();
+    let mut out = record_in(cp, p);
+    let kept = cp.core2_rec_take();
+    if out.packed.is_some() {
+        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.ranges), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen };
+        out.actions.clears = kept.clears;
+        out.actions.over = kept.over;
+    }
+    out
+}
+
+/// The ranges of a list of (address, bytes), merged.
+fn to_ranges(v: &[(u64, u64)]) -> Ranges {
+    let mut r = Ranges::new();
+    for &(a, n) in v {
+        r.insert(a, n);
+    }
+    r
+}
+
+fn record_in(cp: &mut Cp, p: &Piece) -> RecOut {
+    let none = |why: &'static str| RecOut::nothing(p.from, why);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(p.from, p.to)));
     cp.chunk_finish();
     let Ok(stopped) = r else {
@@ -93,7 +137,10 @@ fn record(cp: &mut Cp, p: &Piece) -> RecOut {
     }
     let state = cp.chunk_state();
     match cp.worker_pack() {
-        Some(packed) => RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds },
+        Some(packed) => {
+            let writes = WriteSet { gpu: packed.writes() };
+            RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default() }
+        }
         None => {
             cp.worker_discard();
             none("CPU effect, or an executor that cannot be packed")

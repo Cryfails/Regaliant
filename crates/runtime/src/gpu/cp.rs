@@ -11778,6 +11778,18 @@ impl Cp {
         }
     }
 
+    /// Core2: a recorder begins a piece (`Exec::rec2_begin`).
+    pub(super) fn core2_rec_begin(&mut self) {
+        if let Some(e) = self.exec.as_mut() {
+            e.rec2_begin();
+        }
+    }
+
+    /// Core2: what the recorder's piece kept (`Exec::rec2_take`).
+    pub(super) fn core2_rec_take(&mut self) -> super::exec::HeldChunk {
+        self.exec.as_mut().map(|e| e.rec2_take()).unwrap_or_default()
+    }
+
     /// The committer took over what a recorder did: the state at its end, and its batches' last
     /// sequence (this queue's later work follows it).
     pub(super) fn core2_adopt(&mut self, st: &ChunkState, last: Option<u64>) {

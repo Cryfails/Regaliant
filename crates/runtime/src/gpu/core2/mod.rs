@@ -541,7 +541,7 @@ pub fn report() -> String {
         extra.push_str(&format!("; {c3b}"));
     }
     extra.push_str(&format!("; {}", copy::aged_report(flips)));
-    for line in [planner::pcount_report(flips), committer::pcount_report(flips, hz)] {
+    for line in [planner::pcount_report(flips), committer::pcount_report(flips, hz), committer::rck_report(flips, hz)] {
         if !line.is_empty() {
             extra.push_str(&format!("; {line}"));
         }

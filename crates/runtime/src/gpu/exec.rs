@@ -9931,7 +9931,7 @@ pub(super) fn hist_stat_report() -> String {
 }
 
 pub(super) fn hist_stat_reset() {
-    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()).chain(C3B.iter()) {
+    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()).chain(C3B.iter()).chain(RCK_N.iter()) {
         x.store(0, Ordering::Relaxed);
     }
 }
@@ -10032,6 +10032,21 @@ fn hist_find_from(reads: &super::ranges::Ranges, s0: u64, start: Option<HistStar
 
 /// History walks of `hist_find` and the entries they went through (Y.4).
 static HIST_WALKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Lane RCK counters (`tune core2_rck` 1 and up; `rck_report` in the committer): the version input walks
+/// (`hist_hit_stat`: walks, entries walked, entries at or after the version's `p0`) and the served-read
+/// history passes (`hist_ended`: passes, entries passed).
+pub(super) const K_VIN_WALKS: usize = 0;
+pub(super) const K_VIN_ENTRIES: usize = 1;
+pub(super) const K_VIN_AFTER: usize = 2;
+pub(super) const K_HE_PASSES: usize = 3;
+pub(super) const K_HE_ENTRIES: usize = 4;
+pub(super) const K_N: usize = 5;
+pub(super) static RCK_N: [AtomicU64; K_N] = [const { AtomicU64::new(0) }; K_N];
+
+pub(super) fn rck_add(i: usize, v: u64) {
+    RCK_N[i].fetch_add(v, Ordering::Relaxed);
+}
 
 /// Where a committer walk may start (C3b): the entries ever pushed when a recorder's walk of the same
 /// ranges ended, and the epoch of the history then.
@@ -10195,19 +10210,61 @@ pub(super) fn hist_ended(reads: &[(&super::ranges::Ranges, u64)]) -> Option<usiz
         })
         .collect();
     let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
-    for e in g.iter() {
+    let mut found = None;
+    let mut passed = 0u64;
+    'scan: for e in g.iter() {
+        passed += 1;
         for (k, (r, seq)) in reads.iter().enumerate() {
             if e.seq > *seq && (marked[k] || !e.gpu) && r.iter().any(|(a, n)| e.ranges.overlaps(a, n)) {
-                return Some(k);
+                found = Some(k);
+                break 'scan;
             }
         }
     }
-    None
+    drop(g);
+    // (Lane RCK, counting: the passes and the entries they went through.)
+    if super::tune::core2_rck() >= 1 {
+        rck_add(K_HE_PASSES, 1);
+        rck_add(K_HE_ENTRIES, passed);
+    }
+    found
 }
 
 /// Check 4g (draft 1c): a write after the piece's claim over a range it read on the CPU.
 pub(super) fn hist_hit(reads: &super::ranges::Ranges, s0: u64) -> Option<HistHit> {
     hist_find(reads, s0, |_, _| true)
+}
+
+/// `hist_hit` (lane RCK, counting): the same walk from the front with the same test and the same
+/// `HIST_WALKS` counts, and with the entries it went through and those of them at or after `s0`.
+pub(super) fn hist_hit_stat(reads: &super::ranges::Ranges, s0: u64) -> (Option<HistHit>, u64, u64) {
+    if reads.is_empty() {
+        return (None, 0, 0);
+    }
+    let marked = hist_marked(reads, s0);
+    let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    let mut walked = 0u64;
+    let mut after = 0u64;
+    let mut found = None;
+    'scan: for e in g.iter() {
+        walked += 1;
+        if e.seq >= s0 {
+            after += 1;
+            if marked || !e.gpu {
+                for (a, n) in e.ranges.iter() {
+                    if reads.overlaps(a, n) {
+                        let (at, len) = reads.intersect(a, n).first().copied().unwrap_or((a, n));
+                        found = Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len });
+                        break 'scan;
+                    }
+                }
+            }
+        }
+    }
+    drop(g);
+    HIST_WALKS[0].fetch_add(1, Ordering::Relaxed);
+    HIST_WALKS[1].fetch_add(walked, Ordering::Relaxed);
+    (found, walked, after)
 }
 
 /// Core2 S5 (check 4h's neighbour): the newest unfinished batch that writes into guest [a, b) when it

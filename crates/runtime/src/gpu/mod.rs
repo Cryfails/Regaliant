@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 302] = [
+    static ALL: [Tunable; 303] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -341,6 +341,7 @@ pub mod tune {
     Tunable { name: "core2_cpw", env: "DS_CORE2_CPW", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_pass", env: "DS_CORE2_PASS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_x3i", env: "DS_CORE2_X3I", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_rck", env: "DS_CORE2_RCK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -632,6 +633,16 @@ pub mod tune {
     #[inline]
     pub fn core2_x3i() -> u64 {
         get(301)
+    }
+
+    /// Core2 (lane RCK): the committer's result check. 0 (default): nothing. 1: count only (the check by
+    /// part, the version input walks, the served-read history passes). 2: also no counting-only wide set
+    /// shadow walk (`rr3::efx_shadow`). 3: also the recorder walks the version inputs (check 4f from a
+    /// start). 4: also check mode for 3 (both walks, the old verdict stands, disagreements counted).
+    /// Env `DS_CORE2_RCK`.
+    #[inline]
+    pub fn core2_rck() -> u64 {
+        get(302)
     }
 
     /// Label promises (`Cp::wait`).

@@ -291,7 +291,17 @@ impl VersionTable {
             inp.remove(t.lo, t.hi - t.lo);
         }
         if !inp.is_empty() {
-            if exec::hist_hit(&inp, v.p0).is_some() {
+            // (Lane RCK, `tune core2_rck` 1 and up, counting: the same walk with its entries counted.)
+            let hit = if super::super::tune::core2_rck() >= 1 {
+                let (h, walked, after) = exec::hist_hit_stat(&inp, v.p0);
+                exec::rck_add(exec::K_VIN_WALKS, 1);
+                exec::rck_add(exec::K_VIN_ENTRIES, walked);
+                exec::rck_add(exec::K_VIN_AFTER, after);
+                h
+            } else {
+                exec::hist_hit(&inp, v.p0)
+            };
+            if hit.is_some() {
                 return Some(VR_INPUTS);
             }
             if wlog.iter().any(|&(pos, a, n)| pos < v.pos && inp.overlaps(a, n)) {

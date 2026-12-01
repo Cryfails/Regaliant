@@ -338,6 +338,7 @@ pub mod tune {
     Tunable { name: "core2_flush", env: "DS_CORE2_FLUSH", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_vend", env: "DS_CORE2_VEND", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_x3s", env: "DS_CORE2_X3S", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_cpw", env: "DS_CORE2_CPW", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -611,6 +612,14 @@ pub mod tune {
     #[inline]
     pub fn core2_x3s() -> u64 {
         get(298)
+    }
+
+    /// Core2 (lane CPW): the front Recording episodes of the committer. 0 (default): nothing. 1: count
+    /// only (claim distance, claim age, arrival to done). 2: reserved for the cut fix, not built. Env
+    /// `DS_CORE2_CPW`.
+    #[inline]
+    pub fn core2_cpw() -> u64 {
+        get(299)
     }
 
     /// Label promises (`Cp::wait`).

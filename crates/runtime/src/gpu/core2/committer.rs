@@ -251,7 +251,8 @@ impl Committer {
             self.vt.absorb();
         }
         let trc = tsc();
-        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed);
+        let mut up_dep = 0u64;
+        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed, &mut up_dep);
         ph_add(PH_RESULT, trc);
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
@@ -291,6 +292,14 @@ impl Committer {
             let fx = cp.core2_cpu_fx();
             if fx != 0 {
                 packed.raise_cpu_wait(fx);
+            }
+            // (S5, `tune core2_up` 2: its uploads come after the other queue's unfinished writer.)
+            if up_dep != 0 {
+                if let Some(d) = exec::upload_deps(up_dep) {
+                    if packed.add_deps(d) {
+                        super::up_add(super::UP_ORDERS, 1);
+                    }
+                }
             }
         }
         {
@@ -408,8 +417,9 @@ impl Committer {
     /// reads, 4h placed ranges); the first that fails. 4c and 4d come with S3b-3. `upto`: the recorder
     /// recorded the packets before it; `wlog` its position write log. S5, after 4h, the checks of the
     /// piece's uploaded ranges only (`Packed::uploads`, `tune core2_up` read once here): a page front end
-    /// 4 holds now, and an unfinished writer on the other device queue (both re-record).
-    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed) -> Option<Rerecord> {
+    /// 4 holds now, and an unfinished writer on the other device queue (level 1 re-records; at level 2
+    /// `up_dep` is raised to its batch, the caller orders the first batch after it).
+    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64) -> Option<Rerecord> {
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
         }
@@ -475,8 +485,14 @@ impl Committer {
                 return Some(Rerecord::UploadHeld);
             }
             for &(on_c, a, e) in &ups {
-                if exec::upload_other_queue(on_c, a, e).is_some() {
-                    return Some(Rerecord::UploadOtherQueue);
+                if let Some(s) = exec::upload_other_queue(on_c, a, e) {
+                    // (Level 2 orders a main-queue batch after the compute writer; any other case, and
+                    // a push that would not apply the order, re-records.)
+                    if level >= 2 && !on_c && exec::upload_deps(s).is_some() {
+                        *up_dep = (*up_dep).max(s);
+                    } else {
+                        return Some(Rerecord::UploadOtherQueue);
+                    }
                 }
             }
         }

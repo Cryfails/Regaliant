@@ -125,13 +125,14 @@ pub(crate) fn up_add(i: usize, n: u64) {
 fn up_report(flips: f64) -> String {
     let per = |i: usize| UP[i].load(Ordering::Relaxed) as f64 / flips;
     format!(
-        "uploads in recorders (tune core2_up {}): upload runs and pages recorded by recorders a flip {:.1} and {:.1}; duplicate upload pages a flip {:.1}; uploads over GPU writes pushed since the claim a flip {:.2}; pages staged by recorders a flip {:.2}",
+        "uploads in recorders (tune core2_up {}): upload runs and pages recorded by recorders a flip {:.1} and {:.1}; duplicate upload pages a flip {:.1}; uploads over GPU writes pushed since the claim a flip {:.2}; pages staged by recorders a flip {:.2}; orders after an other-queue writer a flip {:.2}",
         super::tune::core2_up(),
         per(UP_RUNS),
         per(UP_PAGES),
         per(UP_DUP),
         per(UP_OVER_GPU),
-        per(UP_STAGED)
+        per(UP_STAGED),
+        per(UP_ORDERS)
     )
 }
 

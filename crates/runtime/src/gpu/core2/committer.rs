@@ -724,6 +724,9 @@ impl Committer {
             }
             None => exec::hist_hit(&reads.cpu, s0),
         };
+        // (Lane X3S, `tune core2_x3s` 1: a hit only over the committer's immediate CP writes, whose bytes the
+        // snapshot copies of the piece lacked, is mended by writing them into the copies. Then no hit.)
+        let found_g = if found_g.is_some() && super::rr3::x3s_check(reads, s0) { None } else { found_g };
         if let Some(h) = found_g {
             super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len), super::cplan::is_dst(h.at, h.len));
             // (Counting only: a hit that is gone once every range served from a version is taken out

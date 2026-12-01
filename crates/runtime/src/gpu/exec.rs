@@ -12552,6 +12552,11 @@ pub(super) struct Rec2Kept {
     /// those whose metadata it did not bind itself.
     pub adopted: Vec<(super::images::ImageKey, super::images::PendingClear)>,
     pub words: Vec<(u64, [u32; 2])>,
+    /// Core2 X3S: the snapshot copies of the piece and its CPU reads that are not snapshots; `x3s` says
+    /// they are complete (the tune was on when the piece began and the read list was not cut).
+    pub x3s: bool,
+    pub x3s_snaps: Vec<super::core2::sets::X3sSnap>,
+    pub cpu_ns: Vec<(u64, u64)>,
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -15844,6 +15849,10 @@ pub struct Exec {
     /// Core2 X3S (`tune core2_x3s` 1 or 2): the immediate CP writes of the open batch of the committer's
     /// executor, in order (`gpu_cp_write`), published at the batch's push (`x3s_publish`).
     x3s_log: Vec<ImmRec>,
+    /// Core2 X3S: `tune core2_x3s` as `rec2_begin` read it, and the snapshot copies a recorder made
+    /// since (`snapshot_as`).
+    rec2_x3s: bool,
+    x3s_snaps: Vec<super::core2::sets::X3sSnap>,
     /// GPU-performed CP writes recorded while held (diagnostics).
     cp_written: Vec<(u64, u64)>,
     /// Held past a label wait (`past_begin_growing`): a slot still holding
@@ -18127,6 +18136,8 @@ impl Exec {
                 rec2_tags: Vec::new(),
                 rec2_tag_on: false,
                 x3s_log: Vec::new(),
+                rec2_x3s: false,
+                x3s_snaps: Vec::new(),
                 rec2_pend0: 0,
                 cp_written: Vec::new(),
                 past_grow: false,
@@ -25858,17 +25869,20 @@ impl Exec {
     /// `base` in it), as memory holds it now. None: the range is larger than
     /// `limit` (0: off), GPU work not yet complete (or a deferred CP write)
     /// writes it, or no space.
+    #[track_caller]
     pub(super) fn snapshot(&mut self, base: u64, size: u64, limit: u64) -> Option<(vk::Buffer, u64, u64)> {
         self.snapshot_as(base, size, limit, true)
     }
 
     /// A snapshot of [base, base + size) as memory holds it now, never one
     /// taken earlier in the batch (CP writes may have changed it since).
+    #[track_caller]
     pub(super) fn snapshot_exact(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
         DATA_SNAPS.fetch_add(1, Ordering::Relaxed);
         self.snapshot_as(base, size, 65536, false)
     }
 
+    #[track_caller]
     fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool) -> Option<(vk::Buffer, u64, u64)> {
         // Held batches copy at their start instead: on the GPU, after the
         // work they follow.
@@ -25925,6 +25939,11 @@ impl Exec {
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
         if held_ok || self.rec2 {
+            if self.rec2 && self.rec2_x3s {
+                // (Core2 X3S: where the copy lives, and which entry of the read list is its.)
+                let l = std::panic::Location::caller();
+                self.x3s_snaps.push(super::core2::sets::X3sSnap { base, size, al, copy: ptr as usize + at as usize, hidx: self.held_reads.len(), caller: (l.file(), l.line()) });
+            }
             self.held_reads.push((base, size));
             self.rec2_tag(4, std::iter::once((base, size)));
             self.note_kinds(2, 1);
@@ -26719,6 +26738,8 @@ impl Exec {
         self.rec2_tag_on = super::tune::core2_x3n() == 1;
         self.rec2_tags.clear();
         self.rec2_pend0 = if self.rec2_tag_on { super::images::pending_gen() } else { 0 };
+        self.rec2_x3s = x3s_on();
+        self.x3s_snaps.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
         self.held_clears.clear();
@@ -26771,6 +26792,29 @@ impl Exec {
                 *p = (p.0, p.1.saturating_sub(p.0));
             }
         }
+        // (Core2 X3S: the read list without the snapshots' entries. Whole only while every snapshot's entry is
+        // still where it was put.)
+        let (x3s, x3s_snaps, cpu_ns) = if self.rec2_x3s {
+            self.rec2_x3s = false;
+            let snaps = std::mem::take(&mut self.x3s_snaps);
+            let whole = snaps.windows(2).all(|w| w[0].hidx < w[1].hidx) && snaps.iter().all(|s| self.held_reads.get(s.hidx) == Some(&(s.base, s.size)));
+            if whole {
+                let mut ns = Vec::with_capacity(self.held_reads.len() - snaps.len());
+                let mut k = 0;
+                for (i, r) in self.held_reads.iter().enumerate() {
+                    if k < snaps.len() && snaps[k].hidx == i {
+                        k += 1;
+                    } else {
+                        ns.push(*r);
+                    }
+                }
+                (true, snaps, ns)
+            } else {
+                (false, Vec::new(), Vec::new())
+            }
+        } else {
+            (false, Vec::new(), Vec::new())
+        };
         Rec2Kept {
             reads: std::mem::take(&mut self.held_reads),
             placed,
@@ -26785,6 +26829,9 @@ impl Exec {
             raw_placed,
             adopted: std::mem::take(&mut self.rec2_adopted),
             words: std::mem::take(&mut self.rec2_words),
+            x3s,
+            x3s_snaps,
+            cpu_ns,
         }
     }
 

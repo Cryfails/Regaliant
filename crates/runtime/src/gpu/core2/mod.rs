@@ -402,7 +402,8 @@ pub fn enabled() -> bool {
 /// hits a flip by writer with the mean write range, hits by a recorded piece by distance in pieces.
 fn rerecord_report(flips: f64) -> String {
     let per = |n: u64| n as f64 / flips;
-    let rr: Vec<String> = sets::Rerecord::ALL.iter().map(|r| format!("{} {:.2}", r.name(), per(RERECORDS[*r as usize].load(Ordering::Relaxed)))).collect();
+    // (Lane fclr: `ClearChanged` shows only when it happened, so the line at `tune core2_aclr` 0 is as before.)
+    let rr: Vec<String> = sets::Rerecord::ALL.iter().filter(|r| **r != sets::Rerecord::ClearChanged || RERECORDS[**r as usize].load(Ordering::Relaxed) != 0).map(|r| format!("{} {:.2}", r.name(), per(RERECORDS[*r as usize].load(Ordering::Relaxed)))).collect();
     const WHO: [&str; 5] = ["recorded piece", "committer", "other queue", "CP effect", "CPU write"];
     let hits: Vec<String> = (0..5)
         .map(|k| {

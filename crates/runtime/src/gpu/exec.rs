@@ -15473,6 +15473,13 @@ pub struct Exec {
     /// Core2 (S3b-2): the packets of the copy-kernel dispatches recorded into the batch being
     /// recorded (dated with the batch's sequence when it is pushed: `core2::versions::dated`).
     copy_pos: Vec<u64>,
+    /// Core2 (S3b-4, T10): (queue, submission, packet) of the dispatches of the batch being recorded
+    /// that `core2::cplan` made a copy version of (a compute executor; dated with the batch's
+    /// sequence when it is pushed: `cplan::date`), and the writes noted since the first of them
+    /// (packet, address, bytes: the position write log of the batch, in the order noted; a zero-length
+    /// entry at a dispatch's packet marks where it was).
+    cplan_pkts: Vec<(u32, u64, u64)>,
+    cplan_log: Vec<(u64, u64, u64)>,
     /// The compute queue id in this executor's name (`gpu-acb<id>`; 0: none,
     /// a parallel worker's too).
     alt_id: u64,
@@ -16737,6 +16744,10 @@ struct Closed {
     forward_ids: Vec<u64>,
     /// The packets of its copy-kernel dispatches (core2: `Exec::copy_pos`).
     copy_pos: Vec<u64>,
+    /// Core2 (S3b-4): the compute dispatches a plan versioned, and the batch's position write log
+    /// (`Exec::cplan_pkts`, `Exec::cplan_log`).
+    cplan_pkts: Vec<(u32, u64, u64)>,
+    cplan_log: Vec<(u64, u64, u64)>,
     /// `Exec::batch_bind` of the batch.
     bind: u8,
     /// Its barrier segments' marks (`seg_stamps`).
@@ -16981,6 +16992,9 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         super::forward::submitted(&b.forward_ids, seq);
         if !b.copy_pos.is_empty() {
             super::core2::versions::dated(&b.copy_pos, seq);
+        }
+        if !b.cplan_pkts.is_empty() {
+            super::core2::cplan::date(&b.cplan_pkts, &b.cplan_log, seq);
         }
         if !b.races.is_empty() {
             let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
@@ -17642,6 +17656,8 @@ impl Exec {
                 race_name: name.into(),
                 forward_ids: Vec::new(),
                 copy_pos: Vec::new(),
+                cplan_pkts: Vec::new(),
+                cplan_log: Vec::new(),
                 alt_id,
                 compute_cp: name.starts_with("gpu-acb"),
                 acb50: name == "gpu-acb0x50",
@@ -18385,7 +18401,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -18548,6 +18564,9 @@ impl Exec {
         }
         if !self.copy_pos.is_empty() {
             super::core2::versions::dated(&std::mem::take(&mut self.copy_pos), seq);
+        }
+        if !self.cplan_pkts.is_empty() {
+            super::core2::cplan::date(&std::mem::take(&mut self.cplan_pkts), &std::mem::take(&mut self.cplan_log), seq);
         }
         if let Some(o) = self.mm_own.take() {
             super::resident::own_submitted(&o, seq);
@@ -24421,6 +24440,11 @@ impl Exec {
         }
         super::precache::invalidate_gpu(a, n);
         super::forward::written(a, n);
+        if !self.cplan_pkts.is_empty() {
+            // (Core2, S3b-4: a batch holding a dispatch a compute plan versioned keeps its writes by
+            // packet: one after the copy over its destination ends the version.)
+            self.cplan_log.push((super::core2::cplan::packet(), a, n));
+        }
         crate::engine::note(crate::engine::C_GPU_WRITE, a, n);
         if super::tune::race_checks() {
             self.note_open_write(a, n);
@@ -25818,6 +25842,8 @@ impl Exec {
         self.late_clear();
         super::forward::hold_drop();
         super::forward::drop_entries(&std::mem::take(&mut self.forward_ids));
+        self.cplan_pkts.clear();
+        self.cplan_log.clear();
         self.discard_closed();
         if self.recording {
             self.discard();
@@ -26613,6 +26639,9 @@ impl Exec {
             super::forward::submitted(&b.forward_ids, seq);
             if !b.copy_pos.is_empty() {
                 super::core2::versions::dated(&b.copy_pos, seq);
+            }
+            if !b.cplan_pkts.is_empty() {
+                super::core2::cplan::date(&b.cplan_pkts, &b.cplan_log, seq);
             }
             if !b.races.is_empty() {
                 let cpw_submit = super::cp::CPW_SEQ.load(Ordering::Acquire);
@@ -30189,6 +30218,8 @@ impl Exec {
                 let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some(); // cplan:
                 let got = super::forward::compute_ov(&p, groups, local, busy, false, None).ok().map(|(b, w, _)| (b, w)); // cplan:
                 super::core2::cplan::note_exec(&v, &qc, got); // cplan:
+                self.cplan_log.push((v.pos, 0, 0)); // cplan: (a mark in the log: the writes after it are later than the dispatch)
+                self.cplan_pkts.push((v.queue, v.sub, v.pos)); // cplan:
             } // cplan:
         } // cplan:
         // The write lists go back for the next binding (their capacity).

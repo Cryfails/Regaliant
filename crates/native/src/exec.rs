@@ -757,6 +757,10 @@ pub struct Exec {
     /// The next dispatch's written guest ranges (set by the caller): a dispatch whose record loads
     /// words from a range an earlier dispatch of the open run writes begins a new run.
     pub disp_writes: Vec<(u64, u64)>,
+    /// Batches' vectors kept for the next batches (`gfx::Batch`: emptied, their room kept; each
+    /// rendering instance grew its own from nothing), and a draw's records' copies' scratch.
+    batch_spare: Vec<(Vec<vk::BufferCopy>, Vec<guard::GuardJob>, Vec<gfx::BatchDraw>)>,
+    draw_copies: Vec<vk::BufferCopy>,
     /// The title's queue of the op being recorded (set by the caller): the GPU profile's marks
     /// carry it.
     pub gq: u32,
@@ -797,7 +801,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size

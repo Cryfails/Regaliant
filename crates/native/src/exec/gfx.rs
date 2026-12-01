@@ -485,7 +485,8 @@ impl Exec {
             }
         };
         // (Its records' loads copied from the mirror before the batch's rendering instance.)
-        let mut copies: Vec<vk::BufferCopy> = Vec::new();
+        let mut copies = std::mem::take(&mut self.draw_copies);
+        copies.clear();
         for (k, at) in [(0usize, at_v), (1, at_p)] {
             if k == 1 && ps_rec.is_none() {
                 continue;
@@ -530,11 +531,13 @@ impl Exec {
             self.cb_in(false)?;
             let mut colors = [None; 8];
             colors[..ncol].copy_from_slice(&t.colors[..ncol]);
-            self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: Vec::new(), guards: Vec::new(), draws: Vec::new(), writes: false, jok: true, rspan: None, wspan: None });
+            let (copies0, guards0, draws0) = self.batch_spare.pop().unwrap_or_default();
+            self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: copies0, guards: guards0, draws: draws0, writes: false, jok: true, rspan: None, wspan: None });
         }
         self.stats.ring_loads += copies.iter().map(|r| r.size / 4).sum::<u64>();
         let b = self.batch.as_mut().unwrap();
-        b.copies.extend(copies);
+        b.copies.extend(copies.drain(..));
+        self.draw_copies = copies;
         b.guards.extend(guard);
         b.draws.push(BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None, hash: 0 });
         b.writes |= self.draw_writes;
@@ -626,6 +629,14 @@ impl Exec {
         // runs -230131, -230601, -231020.)
         if !b.guards.is_empty() {
             self.cbind = None;
+        }
+        // (Its vectors kept for the next batches, emptied.)
+        if self.batch_spare.len() < 4 {
+            let Batch { mut copies, mut guards, mut draws, .. } = b;
+            copies.clear();
+            guards.clear();
+            draws.clear();
+            self.batch_spare.push((copies, guards, draws));
         }
     }
 

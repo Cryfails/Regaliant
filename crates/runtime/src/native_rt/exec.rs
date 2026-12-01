@@ -2088,6 +2088,38 @@ fn in_window(base: u64, size: u64) -> bool {
 
 /// A record's load words read from guest memory now (`exec_takes`, in place of a snapshot's
 /// copy): the words changed.
+/// A fast 64-bit hasher of good quality for the keys that name pipelines (`Run::draw`: a collision
+/// would give two render states one pipeline): each 8 bytes of the stream (and its length) folded
+/// in by a 128-bit multiply, as wyhash does. SipHash's rounds there were ~1.2% of the executor's
+/// thread standing at Sec01 (run -010821).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl KeyHasher {
+    const K0: u64 = 0xa076_1d64_78bd_642f;
+    const K1: u64 = 0xe703_7ed1_a0b4_28db;
+    const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+    fn mum(a: u64, b: u64) -> u64 {
+        let r = (a as u128).wrapping_mul(b as u128);
+        (r as u64) ^ ((r >> 64) as u64)
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.0 = Self::mum(self.0 ^ u64::from_le_bytes(w) ^ Self::K0, Self::K1 ^ c.len() as u64);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        Self::mum(self.0 ^ Self::K2, Self::K1)
+    }
+}
+
 fn patch_from_guest(rec: &mut [u32], loads: &[(u32, u64, u32)]) -> u64 {
     // (`DS_NATIVE_ALONE_GUEST_WORDS=0`, diagnosis: the walk's words kept.)
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -2143,7 +2175,7 @@ fn exact_all() -> bool {
     (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_wb()
 }
 
-/// `native set arm 0|1` (A/B; on by default, `DS_NATIVE_ARM=0` off): quiet take windows of the GPU-private allocators
+/// `native set arm 0|1` (A/B; off by default, `DS_NATIVE_ARM=1` on): quiet take windows of the GPU-private allocators
 /// (the engine map's GPU-type `PageAllocator`, `HeapAllocator` and `BucketAllocator`; not textures,
 /// render targets or the frame arena) armed through the host against CPU writes (`Run::arm_round`),
 /// and a take passes over the look of a window whose pages are all still armed: a CPU write there
@@ -2154,7 +2186,10 @@ fn exact_all() -> bool {
 pub static AB_ARM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn arm_on() -> bool {
-    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() != Some("0"))
+    // (Off by default since 2026-12-01 ~02:40: with the executor's trims beside it the courtyard's
+    // floor tiles went missing at Sec01's start (9.3/255 from a good shot, run -013831), each alone
+    // right (runs -013418, -010150): a race a faster executor shows, NATIVE-FINDINGS.md.)
+    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() == Some("1"))
 }
 
 /// Flips a window must go unwritten before it is armed, doubled for it each time a CPU write ended
@@ -9081,7 +9116,12 @@ impl Run {
         if self.arm_rounds % 8 == 1 {
             self.arm_targets = [false; 256];
             for a in crate::engine::allocators() {
-                if a.mtype == 2 && (a.name.starts_with("PageAllocator") || a.name.starts_with("HeapAllocator") || a.name.starts_with("BucketAllocator")) {
+                // (Not the CPU-type heap: armed too, the courtyard's floor tiles went missing at Sec01's
+                // start in both phases of its A/B, 9.5/255 from a good shot, run -012624; with arming
+                // off the same build drew them, run -013418. NATIVE-TRIED.md. `DS_NATIVE_ARM_CPU_HEAP=1`
+                // arms it, a diagnosis.)
+                let cpu_heap = a.mtype == 1 && a.name.starts_with("HeapAllocator") && std::env::var("DS_NATIVE_ARM_CPU_HEAP").ok().as_deref() == Some("1");
+                if cpu_heap || (a.mtype == 2 && (a.name.starts_with("PageAllocator") || a.name.starts_with("HeapAllocator") || a.name.starts_with("BucketAllocator"))) {
                     self.arm_targets[a.id as usize] = true;
                 }
             }
@@ -10687,10 +10727,11 @@ impl Run {
             let (h, q, g) = (d.prog.hash, self.cur_queue, d.groups);
             self.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
         }
-        self.ex.rec_loads[0] = d.own_loads.clone();
+        // (Moved, not cloned: neither is read after this.)
+        self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
         // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
         // new run, `Exec::disp_writes`.)
-        self.ex.disp_writes = d.wb.clone();
+        self.ex.disp_writes = std::mem::take(&mut d.wb);
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
@@ -10818,7 +10859,7 @@ impl Run {
         let key = match &self.last_gfx_key {
             Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance => *k,
             _ => {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let mut h = KeyHasher::default();
                 vck.hash(&mut h);
                 pck.hash(&mut h);
                 vsp.hash(&mut h);
@@ -10992,7 +11033,8 @@ impl Run {
             let ps = prec.as_ref().map_or(0, |x| x.1);
             self.img.note_frame_op(|| format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}"));
         }
-        self.ex.rec_loads = [d.vs_own_loads.clone(), d.ps_own_loads.clone()];
+        let own_counts = (d.vs_own_loads.len(), d.ps_own_loads.len());
+        self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
         // (`DS_NATIVE_EXEC_STENCIL_PROBE=1` with a traced pixel program: its first draw a checked
         // frame clears a 64x64 corner of its stencil inside the rendering, and the stencil is read
         // after it.)
@@ -11005,7 +11047,7 @@ impl Run {
             if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, index } = p.args {
                 if LINES.fetch_add(1, Ordering::Relaxed) < 400 {
                     let tg: Vec<String> = p.colors.iter().flatten().map(|s| format!("{:#x}", s.key.base)).chain(p.depth.iter().map(|(s, _)| format!("z{:#x}", s.key.base))).collect();
-                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t)| format!("{i:#x} {t:?}")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), d.vs_own_loads.len(), d.ps_own_loads.len(), d.cond);
+                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t)| format!("{i:#x} {t:?}")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), own_counts.0, own_counts.1, d.cond);
                 }
             }
         }

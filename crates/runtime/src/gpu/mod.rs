@@ -593,7 +593,9 @@ pub mod tune {
 
     /// Core2 (trunk lane Z): a live version ends when its copy is done on the card and memory holds its
     /// words. 0 (default): as before. 1: end, at most 8 memory reads a pass, a pass when `done_seq` moved.
-    /// 2: at most 32 reads, a pass at every snapshot. 3: count only, nothing ends. Needs `core2` 1 and
+    /// 2: at most 32 reads, a pass at every snapshot. 3: count only, nothing ends. 4: as 1 with at most
+    /// 16 reads, and also ends a version refused at commit, and a done one whose memory differs only in
+    /// words the guard refuses (neither old nor an earlier word). Needs `core2` 1 and
     /// `core2_serve` 1. Env `DS_CORE2_VEND`.
     #[inline]
     pub fn core2_vend() -> u64 {

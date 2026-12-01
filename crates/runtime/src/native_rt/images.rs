@@ -72,6 +72,8 @@ pub struct IStats {
     /// Every frame drawn: images filled again because main wrote their texels again since (a
     /// texture the title rewrote), their bytes and time.
     pub refills: u64,
+    /// Refills left part done at a flip, to go on at the next (`REFILL_FLIP_BYTES`).
+    pub refill_pieces: u64,
     pub refill_bytes: u64,
     pub refill_us: u64,
     /// The checks for them (`refresh_changed`), refills included.
@@ -189,6 +191,9 @@ pub struct Reg {
     idx_flip: [Vec<u64>; 2],
     /// Images whose refill failed, tried again at the next flip (`refresh_inner`).
     refill_retry: HashSet<ImageKey>,
+    /// Refills of large images in progress (`refresh_inner`, `REFILL_FLIP_BYTES`): main's sequence
+    /// they bring and the next (level, layer) to copy.
+    refilling: HashMap<ImageKey, (u64, u32, u32)>,
     /// Indices of the executor's own for T#s the title wrote after submitting (`local_index`),
     /// by T# identity and view, and the next free one from each heap's top (0: none taken).
     local: HashMap<([u32; 8], View), u32>,
@@ -1886,9 +1891,16 @@ impl Reg {
 
     /// `sync_one` with the levels read by `read`.
     fn sync_with(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey, u64), String>) -> Result<u64, String> {
+        self.sync_range(ex, key, read, (0, 0), u64::MAX).map(|(b, _)| b)
+    }
+
+    /// `sync_with` from level and layer `from`, stopping once `budget` bytes are copied: the bytes
+    /// and the (level, layer) to go on from, or None when the image is whole (its sequence taken
+    /// then only).
+    fn sync_range(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey, u64), String>, from: (u32, u32), budget: u64) -> Result<(u64, Option<(u32, u32)>), String> {
         // (Over main's memory: main's texels already.)
         if self.shared.contains_key(key) {
-            return Ok(0);
+            return Ok((0, None));
         }
         let mut seq = None;
         let Some(img) = self.images.get_mut(key) else { return Err("no such image".into()) };
@@ -1896,13 +1908,17 @@ impl Reg {
         // (Depth formats: the depth aspect's bytes, as main's readback gives them.)
         let unit = unit_of(key.format);
         let mut bytes = 0u64;
-        for level in 0..key.levels.max(1) {
+        for level in from.0..key.levels.max(1) {
             // (In pieces of layers of at most 64 MiB: the shadow atlas's 80 layers take 320,
             // past the staging buffer.)
             let per = Exec::level_bytes(&img.n, level, 1, unit).max(1);
             let step = if key.ty3d { 1 } else { ((64u64 << 20) / per).clamp(1, count as u64) as u32 };
-            let mut layer = 0;
+            let mut layer = if level == from.0 { from.1.min(count) } else { 0 };
             while layer < count {
+                // (The budget spent: the rest at a later call.)
+                if bytes >= budget {
+                    return Ok((bytes, Some((level, layer))));
+                }
                 let n = step.min(count - layer);
                 let r = read(key, level, layer, n);
                 let (data, main_key) = match r {
@@ -1947,7 +1963,7 @@ impl Reg {
             self.seqs.insert(*key, s);
         }
         self.drawn.remove(key);
-        Ok(bytes)
+        Ok((bytes, None))
     }
 
     /// Every frame drawn: a new image filled from main's cache now, the cache's lock held only to
@@ -2184,6 +2200,7 @@ impl Reg {
         let now: Vec<Option<(u64, bool)>> = crate::gpu::images::with(|im| keys.iter().map(|k| im.content_seq_for(k)).collect());
         self.rparts[3] = tp.elapsed();
         let tp = std::time::Instant::now();
+        let mut flip_bytes = 0u64;
         for (k, n) in keys.iter().zip(now) {
             let Some((seq, gpu)) = n else { continue };
             if gpu || self.seqs.get(k) == Some(&seq) {
@@ -2191,8 +2208,30 @@ impl Reg {
             }
             let t0 = std::time::Instant::now();
             let before = self.seqs.get(k).copied();
-            match self.sync_with(ex, k, read_main_unlocked) {
-                Ok(b) => {
+            // (At most `REFILL_FLIP_BYTES` a flip, a large image in pieces over several flips: at
+            // 1-1's level load whole texture arrays refilled at once held flips 100-200 ms, the
+            // shadow atlas's 320 MiB 106 ms, run -040858. An image's other refills wait for the
+            // next flip once the budget is spent.)
+            if flip_bytes >= REFILL_FLIP_BYTES {
+                self.refill_retry.insert(*k);
+                continue;
+            }
+            let from = match self.refilling.get(k) {
+                Some(&(target, level, layer)) if target == seq => (level, layer),
+                _ => (0, 0),
+            };
+            match self.sync_range(ex, k, read_main_unlocked, from, REFILL_FLIP_BYTES - flip_bytes) {
+                Ok((b, Some((level, layer)))) => {
+                    flip_bytes += b;
+                    self.refilling.insert(*k, (seq, level, layer));
+                    self.refill_retry.insert(*k);
+                    self.stats.refill_bytes += b;
+                    self.stats.refill_us += t0.elapsed().as_micros() as u64;
+                    self.stats.refill_pieces += 1;
+                }
+                Ok((b, None)) => {
+                    flip_bytes += b;
+                    self.refilling.remove(k);
                     self.stats.refills += 1;
                     self.stats.refill_bytes += b;
                     self.stats.refill_us += t0.elapsed().as_micros() as u64;
@@ -2551,3 +2590,7 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
     free();
     Ok((out, src.key, src.content_seq))
 }
+
+/// The most bytes a flip refills from main's cache (`Reg::refresh_inner`): a larger image goes on
+/// at the next flips (~20 ms a flip at ~3 GB/s).
+const REFILL_FLIP_BYTES: u64 = 64 << 20;

@@ -9582,9 +9582,10 @@ struct HistEntry {
 static CORE2_HIST: Mutex<std::collections::VecDeque<HistEntry>> = Mutex::new(std::collections::VecDeque::new());
 
 // Where an entry sits (C3b, `tune core2_hist`): entry number k ever pushed (from 0) sits at position k
-// less the entries taken off the front. These move only under the `CORE2_HIST` lock: pushed (a push),
-// popped (`hist_prune_front`), and the epoch (a prune by `retain` and a clear, after which numbers and
-// positions no longer match). A walk start from before an epoch change is not used.
+// less the entries taken out. These move only under the `CORE2_HIST` lock: pushed (a push), popped
+// (every entry taken out: `hist_prune_front`, a prune by `retain`, a clear), and the epoch (a prune by
+// `retain` and a clear, which may take entries from the middle). A walk start from before an epoch
+// change is not used; a start from after one is exact, since every entry taken out is older than it.
 static HIST_PUSHED: AtomicU64 = AtomicU64::new(0);
 static HIST_POPPED: AtomicU64 = AtomicU64::new(0);
 static HIST_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -9616,8 +9617,10 @@ pub(super) fn hist_note_cpu(name: &str, a: u64, n: u64) {
 pub(super) fn hist_prune(floor: u64) {
     let len = {
         let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+        let before = g.len();
         g.retain(|e| e.seq >= floor);
-        // (Entries went from anywhere: positions no longer follow the numbers.)
+        // (Entries went from anywhere: positions of older numbers no longer follow them.)
+        HIST_POPPED.fetch_add((before - g.len()) as u64, Ordering::Relaxed);
         HIST_EPOCH.fetch_add(1, Ordering::Relaxed);
         g.len() as u64
     };
@@ -9677,6 +9680,7 @@ pub(super) fn hist_mark() -> u64 {
 pub(super) fn hist_clear() {
     {
         let mut g = CORE2_HIST.lock();
+        HIST_POPPED.fetch_add(g.len() as u64, Ordering::Relaxed);
         g.clear();
         HIST_EPOCH.fetch_add(1, Ordering::Relaxed);
     }

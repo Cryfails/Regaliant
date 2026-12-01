@@ -9583,6 +9583,11 @@ pub(super) fn hist_hit(reads: &super::ranges::Ranges, s0: u64) -> Option<HistHit
     hist_find(reads, s0, |_, _| true)
 }
 
+/// Core2 S5, counting: a write through a write log (a batch pushed) from sequence `s0` on over `reads`.
+pub(super) fn hist_gpu_hit(reads: &super::ranges::Ranges, s0: u64) -> bool {
+    hist_find(reads, s0, |_, gpu| gpu).is_some()
+}
+
 /// Check 4h: a CP effect or a CPU write of the committer after the claim over a range it placed.
 pub(super) fn hist_effect_hit(placed: &super::ranges::Ranges, s0: u64) -> bool {
     hist_find(placed, s0, |w, gpu| w == Who::CpEffect || !gpu).is_some()
@@ -16846,6 +16851,16 @@ impl Packed {
         }
     }
 
+    /// The guest ranges its batches upload into the mirror (`Closed::fe2_up`), each with whether its
+    /// batch runs on the compute family's queue (core2 S5: the commit checks of a recorder's uploads).
+    pub(super) fn uploads(&self) -> Vec<(bool, u64, u64)> {
+        let mut v = Vec::new();
+        for (b, _) in &self.batches {
+            v.extend(b.fe2_up.iter().map(|&(a, e)| (b.on_c, a, e)));
+        }
+        v
+    }
+
     /// The union of the guest ranges its batches write (core2: the write set of a recorded piece).
     pub(super) fn writes(&self) -> super::ranges::Ranges {
         let mut w = super::ranges::Ranges::new();
@@ -16937,6 +16952,13 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         let fe2_ep = super::precache::epoch() as u32;
         if !b.fe2_up.is_empty() {
             super::fe2::generations(&b.fe2_up, &mut gens);
+            if matches!(HIST_WHO.with(|c| c.get()), Who::Piece(_)) {
+                // (Core2 S5, counting: pages of a recorded piece's upload that are valid already.)
+                let dup: u64 = b.fe2_up.iter().map(|&(a, e)| super::fe2::valid_pages(a, e)).sum();
+                if dup != 0 {
+                    super::core2::up_add(super::core2::UP_DUP, dup);
+                }
+            }
             if upload_hazard_on() {
                 note_submit_hazards(&p.name, &b.fe2_up);
             }
@@ -21100,6 +21122,10 @@ impl Exec {
                         }
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
+                        if self.rec2 {
+                            super::core2::up_add(super::core2::UP_RUNS, 1);
+                            super::core2::up_add(super::core2::UP_PAGES, (ce - cx) / PAGE);
+                        }
                         let merge = up.len() > self.fe2_up_floor;
                         match up.last_mut() {
                             Some(l) if merge && l.1 == cx => l.1 = ce,
@@ -21611,6 +21637,11 @@ impl Exec {
     /// staging buffers of the slot. Returns where the copy is.
     fn mirror_stage(&mut self, mbuf: vk::Buffer, pg: u64) -> Option<*const u8> {
         use super::resident as res;
+        if self.rec2 {
+            // (Core2 S5: a recorder stages nothing, its copy would be as old as the recording; counted,
+            // it must stay 0.)
+            super::core2::up_add(super::core2::UP_STAGED, 1);
+        }
         if self.stage_used + res::PAGE <= STAGE_SEG {
             let (sbuf, sptr) = self.stage_buffer()?;
             let at = self.stage_used;

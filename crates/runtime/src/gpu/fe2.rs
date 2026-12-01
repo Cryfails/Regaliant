@@ -1723,6 +1723,21 @@ pub fn gpu_pages(lo: u64, hi: u64) -> u64 {
     n
 }
 
+/// Pages of [lo, hi) valid in the mirror now (core2 S5: the duplicate upload count, pages a pushed
+/// batch uploads that an earlier push made valid already).
+pub fn valid_pages(lo: u64, hi: u64) -> u64 {
+    let (mut x, hi) = ((lo & !(PAGE - 1)).max(MIRROR_BASE), hi.min(MIRROR_END));
+    let mut n = 0;
+    while x < hi {
+        let e = word_end(x, hi);
+        if let Some(c) = chunk(x, false) {
+            n += (c.valid[idx(x) / 64].load(Ordering::Acquire) & word_mask(x, e)).count_ones() as u64;
+        }
+        x = e;
+    }
+    n
+}
+
 /// Counts pages copied into the mirror by the CPU (no import window).
 pub fn note_memcpy(pages: u64) {
     STATS[S_MEMCPY].fetch_add(pages, Ordering::Relaxed);

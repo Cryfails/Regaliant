@@ -311,7 +311,7 @@ pub fn reset() {
     super::exec::fclr_reset();
     super::exec::hist_stat_reset();
     super::flightrec::c2lock_reset();
-    for x in UP.iter().chain(EFX.iter()) {
+    for x in UP.iter().chain(EFX.iter()).chain(super::images::STORE_CTR.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     for x in RERECORDS.iter().chain(RERECORD_CMDS.iter()).chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {

@@ -3,10 +3,12 @@
 //! results, the table publish, the submit split). 2 and 3 add their fixes below. Every counter prints on the
 //! `core2` line only while the tune is 1 or more or a counter is not 0.
 
-use super::{po_add, tsc, PO_DROP_OUT, PO_DROP_PIECE};
+use super::{po_add, tsc, PO_DROP_OUT, PO_DROP_PIECE, PO_REAP};
 use super::piece::Piece;
+use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Counters (`OC`), by index.
 /// Pieces dropped by the committer (a held piece, counted before its drop), those it held last, those whose
@@ -35,7 +37,10 @@ const O_SUB_CMD_N: usize = 14;
 const O_SUB_CMD_CYC: usize = 15;
 const O_SUB_CP_N: usize = 16;
 const O_SUB_CP_CYC: usize = 17;
-const N_OC: usize = 18;
+/// The reaper (level 2 and up): graves it emptied, and its cycles outside waiting.
+const O_REAPED: usize = 18;
+const O_REAP_BUSY: usize = 19;
+const N_OC: usize = 20;
 static OC: [AtomicU64; N_OC] = [const { AtomicU64::new(0) }; N_OC];
 
 /// Counting is on (`tune core2_oth` 1 or more at the committer's last submission start).
@@ -90,12 +95,18 @@ pub(super) fn drop_piece(p: Arc<Piece>, lvl: u64) {
         return;
     }
     add(O_PIECE_DROPS, 1);
-    if Arc::strong_count(&p) == 1 {
+    let last = Arc::strong_count(&p) == 1;
+    if last {
         add(O_LAST_HOLDER, 1);
         if Arc::strong_count(&p.start_versions) == 1 {
             add(O_LIVE_FREED, 1);
             add(O_LIVE_LEN, p.start_versions.len() as u64);
         }
+    }
+    if lvl >= 2 && last {
+        // (Level 2: the last holder hands the piece to the reaper.)
+        reap([Grave::Piece(p)]);
+        return;
     }
     let t = tsc();
     drop(p);
@@ -112,11 +123,95 @@ pub(super) fn retire_out(lvl: u64, out: super::recorder::RecOut, state: super::s
     add(O_OUT_CPU, out.reads.cpu.len() as u64);
     add(O_OUT_VERS, out.reads.versions.len() as u64);
     add(O_OUT_TAGS, out.reads.cpu_tags.len() as u64);
+    // (Level 2: only after the batches were pushed and the forward view was taken, as on the success paths.)
+    if lvl >= 2 && out.packed.is_none() && out.fwd.is_none() {
+        reap([Grave::Out(out), Grave::State(state), Grave::Log(rwlog)]);
+        return;
+    }
     let t = tsc();
     drop(out);
     drop(state);
     drop(rwlog);
     po_add(PO_DROP_OUT, t);
+}
+
+/// What the committer hands to the reaper: only memory is freed (no type here has a `Drop` with effects).
+#[allow(dead_code)]
+enum Grave {
+    Piece(Arc<Piece>),
+    Out(super::recorder::RecOut),
+    State(super::super::cp::ChunkState),
+    Log(Arc<super::versions::WLog>),
+}
+
+static GRAVE: Mutex<Vec<Grave>> = Mutex::new(Vec::new());
+static WAKE: Condvar = Condvar::new();
+/// The reaper thread runs (set once it started).
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// The grave is woken when it holds this many.
+const WAKE_AT: usize = 32;
+
+/// Starts the `core2-reap` thread (level 2 and up; once).
+pub(super) fn ensure() {
+    if STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    // (Set first so a second call cannot start another; undone when no thread came.)
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = crate::thread::spawn_host("core2-reap", 1 << 20, Box::new(reaper_main)) {
+        crate::warn!("core2: no thread for the reaper: {e}");
+        STARTED.store(false, Ordering::Release);
+    }
+}
+
+fn reaper_main() {
+    crate::log::set_thread_name("core2-reap");
+    let mut batch: Vec<Grave> = Vec::with_capacity(64);
+    loop {
+        {
+            let mut g = GRAVE.lock();
+            if g.is_empty() {
+                WAKE.wait_for(&mut g, Duration::from_millis(20));
+            }
+            // (The list is swapped out; the committer's pushes go to the emptied one, which has room.)
+            std::mem::swap(&mut *g, &mut batch);
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        let n = batch.len() as u64;
+        let t = tsc();
+        batch.clear();
+        add(O_REAP_BUSY, tsc().wrapping_sub(t));
+        add(O_REAPED, n);
+    }
+}
+
+/// Hands `graves` to the reaper (dropped here when it is not running). Timed as `PO_REAP`.
+fn reap<const N: usize>(graves: [Grave; N]) {
+    if !STARTED.load(Ordering::Acquire) {
+        drop(graves);
+        return;
+    }
+    let t = tsc();
+    let n = {
+        let mut g = GRAVE.lock();
+        g.extend(graves);
+        g.len()
+    };
+    if n >= WAKE_AT {
+        WAKE.notify_one();
+    }
+    po_add(PO_REAP, t);
+}
+
+/// Wakes the reaper (a submission ends, core2 leaves, the state jumped).
+pub(super) fn flush() {
+    if STARTED.load(Ordering::Relaxed) {
+        WAKE.notify_one();
+    }
 }
 
 /// One `VersionTable::publish` call that published `n` versions in `cyc` cycles, `add` of them in
@@ -198,6 +293,9 @@ pub fn report(flips: f64, hz: f64) -> Vec<String> {
         per(O_PUB_VERS),
         per(O_PUB_CALLS)
     ));
+    if level() >= 2 || c(O_REAPED) != 0 {
+        v.push(format!("reaped a flip {:.1}, reaper busy {:.2} ms a flip", per(O_REAPED), ms(O_REAP_BUSY)));
+    }
     v.push(format!(
         "real core2_submit calls a flip: after committer commands {:.1} ({:.2} ms), CP writes or labels only {:.1} ({:.2} ms)",
         per(O_SUB_CMD_N),

@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 304] = [
+    static ALL: [Tunable; 305] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -343,6 +343,7 @@ pub mod tune {
     Tunable { name: "core2_x3i", env: "DS_CORE2_X3I", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rck", env: "DS_CORE2_RCK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_oth", env: "DS_CORE2_OTH", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_nbs", env: "DS_CORE2_NBS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -653,6 +654,14 @@ pub mod tune {
     #[inline]
     pub fn core2_oth() -> u64 {
         get(303)
+    }
+
+    /// Core2 (lane NBS): the give-backs for "no batch slot". 0 (default): nothing. 1: count only (the
+    /// stops by cause). 2: also a recorder claims only with room in its slots. 3: also a recorder may
+    /// hold 16 slots in place of 12. 4: both. Env `DS_CORE2_NBS`. (Entry 304.)
+    #[inline]
+    pub fn core2_nbs() -> u64 {
+        get(304)
     }
 
     /// Label promises (`Cp::wait`).

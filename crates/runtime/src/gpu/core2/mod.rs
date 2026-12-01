@@ -307,8 +307,38 @@ fn c(i: usize) -> u64 {
     CNT[i].load(Ordering::Relaxed)
 }
 
+/// `tune core2_nbs`: "no batch slot" stops in a recorder: [0] stops, [1] sum of parked batches at the stop,
+/// [2] sum of the closed batches of the piece at the stop, [3] stops where a slot could have been made (below
+/// the cap), [4] stops at the piece's first begin (no batch closed yet), [5] stops right after a full close,
+/// [6] most parked plus closed seen, [7] failed `Slot::new` in a recorder.
+pub(super) static NBS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The `core2_nbs` text for the `core2` line, with its leading "; ": empty while the tune is 0 and no counter moved.
+fn nbs_report(flips: f64) -> String {
+    let n = |i: usize| NBS[i].load(Ordering::Relaxed);
+    let lvl = super::tune::core2_nbs();
+    if lvl == 0 && NBS.iter().all(|x| x.load(Ordering::Relaxed) == 0) {
+        return String::new();
+    }
+    let stops = n(0).max(1) as f64;
+    format!(
+        "; no batch slot stops a flip (tune core2_nbs {lvl}): {:.2}, parked at the stop (mean) {:.1}, own closed (mean) {:.1}, slot not made {:.2}, at the piece's first begin {:.2}, after a full close {:.2}, most pending {}, slot makes failed {:.2}",
+        n(0) as f64 / flips,
+        n(1) as f64 / stops,
+        n(2) as f64 / stops,
+        n(3) as f64 / flips,
+        n(4) as f64 / flips,
+        n(5) as f64 / flips,
+        n(6),
+        n(7) as f64 / flips
+    )
+}
+
 /// `profile reset`: the counters start again.
 pub fn reset() {
+    for x in NBS.iter() {
+        x.store(0, Ordering::Relaxed);
+    }
     for x in CNT.iter().chain(PH.iter()).chain(PO.iter()).chain(PT.iter()) {
         x.store(0, Ordering::Relaxed);
     }
@@ -504,7 +534,7 @@ pub fn report() -> String {
         per(cm_cmds),
         cm_cmds as f64 * 100.0 / planned as f64,
         ms(c(C_REC_NS)),
-        format!("{}; claims where the view was raised above Piece::want a flip {:.1}", if gb.is_empty() { "none".to_string() } else { gb.join(", ") }, planner::view_raised(flips)),
+        format!("{}; claims where the view was raised above Piece::want a flip {:.1}{}", if gb.is_empty() { "none".to_string() } else { gb.join(", ") }, planner::view_raised(flips), nbs_report(flips)),
         rerecord_report(flips),
         claims
     );

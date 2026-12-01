@@ -16312,6 +16312,8 @@ pub struct Exec {
     card_impure: bool,
     /// Core2: a recorder's executor (`gpu::core2::recorder`): it gives back instead of waiting.
     rec2: bool,
+    /// `tune core2_nbs`: the last batch this executor closed was closed as "full" (recorders only).
+    nbs_full: bool,
     /// Core2: the targets it bound with metadata (image, metadata address, clear words), for the
     /// committer's `Images::claim_meta` and its check for fast clears pending elsewhere.
     rec2_metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
@@ -18507,6 +18509,7 @@ impl Exec {
                 since_barrier: Some(Vec::new()),
                 card_impure: false,
                 rec2: false,
+                nbs_full: false,
                 core2_part: 0,
                 rec2_up: 0,
                 ind_ring: None,
@@ -18741,7 +18744,16 @@ impl Exec {
                 match next(&free) {
                     Some(k) => self.cur = k,
                     None => {
-                        let made = if n < if self.held || self.rec2 { HELD_SLOTS } else { DEFERRED_SLOTS } { Slot::new(self.family, self.xfamily, self.cfamily).ok() } else { None };
+                        let cap = if self.held || self.rec2 { HELD_SLOTS } else { DEFERRED_SLOTS };
+                        let made = if n < cap {
+                            let m = Slot::new(self.family, self.xfamily, self.cfamily).ok();
+                            if m.is_none() && self.rec2 && super::tune::core2_nbs() >= 1 {
+                                super::core2::NBS[7].fetch_add(1, Ordering::Relaxed);
+                            }
+                            m
+                        } else {
+                            None
+                        };
                         match made {
                             Some(s) => {
                                 self.slots.push(s);
@@ -18753,6 +18765,23 @@ impl Exec {
                                 None => {
                                     if self.parked > 0 {
                                         super::par::COMMIT[11].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if self.rec2 && super::tune::core2_nbs() >= 1 {
+                                        // (`tune core2_nbs`: count the stop by cause; reads only.)
+                                        let nbs = &super::core2::NBS;
+                                        nbs[0].fetch_add(1, Ordering::Relaxed);
+                                        nbs[1].fetch_add(self.parked as u64, Ordering::Relaxed);
+                                        nbs[2].fetch_add(self.closed.len() as u64, Ordering::Relaxed);
+                                        if n < cap {
+                                            nbs[3].fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if self.closed.is_empty() {
+                                            nbs[4].fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if self.nbs_full {
+                                            nbs[5].fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        nbs[6].fetch_max((self.parked + self.closed.len()) as u64, Ordering::Relaxed);
                                     }
                                     self.stop("no batch slot");
                                     return;
@@ -19060,6 +19089,9 @@ impl Exec {
         self.label_close();
         if !self.recording {
             return;
+        }
+        if self.rec2 && super::tune::core2_nbs() >= 1 {
+            self.nbs_full = why == "full";
         }
         if super::runprobe::on() && self.name == "gpu-gfx" {
             super::runprobe::stop(why);

@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 263] = [
+    static ALL: [Tunable; 264] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -301,6 +301,7 @@ pub mod tune {
     Tunable { name: "xq_gwait", env: "DS_XQ_GWAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "par_idle_spin", env: "DS_PAR_IDLE_SPIN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "job_wake", env: "DS_JOB_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "pass_lazy", env: "DS_PASS_LAZY", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2189,6 +2190,14 @@ pub mod tune {
     #[inline]
     pub fn job_wake() -> u64 {
         get(262)
+    }
+
+    /// `pass_lazy` (live): 1 a batch's close ends its open render pass without the pass-end full barrier
+    /// when a later barrier covers it (the close's write-back, or the next batch's opening barrier);
+    /// mid-batch pass ends unchanged. 0 as before.
+    #[inline]
+    pub fn pass_lazy() -> u64 {
+        get(263)
     }
 
     /// `forward_compute` is not 0.

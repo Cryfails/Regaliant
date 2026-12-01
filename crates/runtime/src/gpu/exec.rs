@@ -6720,6 +6720,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
 #[track_caller]
 fn global_barrier(cmd: vk::CommandBuffer) {
     note_vk(VK_BARRIERS);
+    if super::tune::pass_lazy() != 0 {
+        PASS_LAZY[4].fetch_add(1, Ordering::Relaxed);
+    }
     if profiling() {
         let l = std::panic::Location::caller();
         *BARRIER_SITES.lock().get_or_insert_with(HashMap::new).entry((l.file(), l.line())).or_default() += 1;
@@ -17645,7 +17648,29 @@ impl Exec {
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             st.restart();
         }
-        self.end_rendering();
+        // (`tune pass_lazy` 1: an open pass ends without its barrier when a later one covers it: the
+        // write-back's first barrier (ALL_COMMANDS source), else the next main-queue batch's opening
+        // barrier. Not for a batch of a parallel run (`fe2_run`): the seam cuts of pure run parts
+        // (`main_cuts`, `seamless_replay`) could remove that opening barrier or the write-back, so those
+        // keep their barrier: every cut needs a run part before it, and a batch outside a run is none.)
+        let mut lazy = false;
+        if self.rendering.is_some() && super::tune::pass_lazy() == 1 {
+            if !self.batch_c && self.fe2_run.0 == 0 && !seg_stamps() && super::tune::skip_barriers() & (1 | 64 | 128) == 0 {
+                lazy = true;
+            } else {
+                PASS_LAZY[2].fetch_add(1, Ordering::Relaxed);
+                if self.fe2_run.0 != 0 {
+                    PASS_LAZY[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        PASS_END_CAUSE.with(|c| c.set(1));
+        if lazy {
+            self.end_rendering_lazy();
+        } else {
+            self.end_rendering();
+        }
+        PASS_END_CAUSE.with(|c| c.set(0));
         st.mark(1);
         st.mark(2);
         // Front end 2: what the batch's work wrote into the mirror goes to
@@ -17670,6 +17695,7 @@ impl Exec {
             }
         }
         self.wb_unheld = 0;
+        let mut wb_rec = false;
         if self.fe2_marked {
             SCATTER_SITES[1].fetch_add(1, Ordering::Relaxed);
             if self.pending_promises.is_empty() && self.actions.is_empty() {
@@ -17678,9 +17704,20 @@ impl Exec {
             if self.batch_lists {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, true);
             }
-            self.fe2_scatter_at(1);
+            wb_rec = self.fe2_scatter_at(1);
             if self.batch_lists {
                 super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, false);
+            }
+        }
+        if lazy {
+            if wb_rec {
+                PASS_LAZY[0].fetch_add(1, Ordering::Relaxed);
+            } else if self.unimported.is_empty() && self.mm_cp.is_empty() && self.owned.is_empty() {
+                PASS_LAZY[1].fetch_add(1, Ordering::Relaxed);
+            } else {
+                // (Copies follow that may read what the pass wrote: the barrier stays, before them.)
+                self.barrier();
+                PASS_LAZY[2].fetch_add(1, Ordering::Relaxed);
             }
         }
         // Written ranges whose import failed: their pages and mask words copied out after the
@@ -27992,7 +28029,9 @@ impl Exec {
             self.write_set(set, std::slice::from_ref(&bound));
         }
         lap.mark(10);
+        PASS_END_CAUSE.with(|c| c.set(3));
         self.end_rendering();
+        PASS_END_CAUSE.with(|c| c.set(0));
         // (`tune gpu_stage_words`: data loads another queue's batch writes, copied into the SGPR
         // data on the GPU after it, `sw_copy`.)
         let sw_used = !self.sw_hits.is_empty();
@@ -28708,6 +28747,61 @@ fn clear_pass_line() -> String {
     )
 }
 
+/// `tune pass_lazy` counters: close barriers dropped under the write-back / the next opening, closes
+/// with an open pass that kept the barrier, of those the ones kept by the seam guard (a run part),
+/// global barriers recorded (while the switch is not 0).
+static PASS_LAZY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static PASS_LAZY_PREV: Mutex<([u64; 5], u64)> = Mutex::new(([0; 5], 0));
+
+/// The `passlazy` status line, per flip since the last status; empty while the switch is 0.
+fn pass_lazy_line() -> String {
+    if super::tune::pass_lazy() == 0 {
+        return String::new();
+    }
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = PASS_LAZY_PREV.lock();
+    let now: [u64; 5] = std::array::from_fn(|i| PASS_LAZY[i].load(Ordering::Relaxed));
+    let d: [u64; 5] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    format!(
+        "    passlazy flips {flips} | dropped wb {:.2} open {:.2} | kept {:.2} | cuts refused {:.2} | barriers {:.1}
+",
+        d[0] as f64 / f,
+        d[1] as f64 / f,
+        d[2] as f64 / f,
+        d[3] as f64 / f,
+        d[4] as f64 / f
+    )
+}
+
+/// Render passes: [begun, ended at a batch's close, at a target switch, before a dispatch, other].
+pub(super) static PASSES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static PASSES_PREV: Mutex<([u64; 5], u64)> = Mutex::new(([0; 5], 0));
+thread_local! {
+    /// Why the pass being ended ends: 0 other, 1 close, 2 target switch, 3 before a dispatch.
+    pub(super) static PASS_END_CAUSE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_pass_end() {
+    let k = PASS_END_CAUSE.with(|c| c.get()) as usize;
+    PASSES[if k == 0 { 4 } else { k }].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `passes` status line, per flip since the last status; always printed.
+fn passes_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = PASSES_PREV.lock();
+    let now: [u64; 5] = std::array::from_fn(|i| PASSES[i].load(Ordering::Relaxed));
+    let d: [u64; 5] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    let f = flips.max(1) as f64;
+    format!("    passes flips {flips} | begun {:.2} | ends close {:.2} switch {:.2} dispatch {:.2} other {:.2}
+", d[0] as f64 / f, d[1] as f64 / f, d[2] as f64 / f, d[3] as f64 / f, d[4] as f64 / f)
+}
+
 /// One status line for hang reports.
 pub fn status() -> String {
     format!(
@@ -28792,6 +28886,8 @@ pub fn status() -> String {
         + &async_line()
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
+        + &pass_lazy_line()
+        + &passes_line()
         + &xq_line()
         + &foreign_gpu_line()
         + &gpu_words_line()

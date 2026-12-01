@@ -2259,6 +2259,7 @@ impl Exec {
             self.pair_ring_n = 0;
             unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
             self.ops[super::OP_PASS_ENDS] += 1;
+            super::note_pass_end();
             if super::super::tune::skip_barriers() & 1 == 0 {
                 self.barrier();
             }
@@ -2278,7 +2279,22 @@ impl Exec {
         } else if self.rendering.take().is_some() {
             unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
             self.ops[super::OP_PASS_ENDS] += 1;
+            super::note_pass_end();
             MERGED_PASS_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `tune pass_lazy` 1, a batch's close: ends the rendering instance without the pass-end barrier
+    /// (the caller makes sure a later barrier covers the attachment writes).
+    #[track_caller]
+    pub(super) fn end_rendering_lazy(&mut self) {
+        if self.rendering.take().is_some() {
+            self.pair_ring_n = 0;
+            unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
+            self.ops[super::OP_PASS_ENDS] += 1;
+            super::note_pass_end();
+            self.barrier_wanted = false;
+            self.dispatched = false;
         }
     }
 
@@ -2313,6 +2329,7 @@ impl Exec {
             }
         }
         super::note_vk(super::VK_RENDER_PASSES);
+        super::PASSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe { ctx().device.cmd_begin_rendering(self.cmd(), &ri) };
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
@@ -3668,11 +3685,13 @@ impl Exec {
                 }
             }
             if !same || feedback {
+                super::PASS_END_CAUSE.with(|c| c.set(2));
                 if feedback {
                     self.end_rendering();
                 } else {
                     self.end_rendering();
                 }
+                super::PASS_END_CAUSE.with(|c| c.set(0));
                 self.barrier_if_wanted(true);
                 // Menu & HUD Size: the interface layer's scaled copy before the composite.
                 if let Some(job) = self.ui_job.take() {

@@ -1006,6 +1006,8 @@ struct Flip {
     rb_idx: u64,
     gpu_k: [u64; 3],
     gpu_unstarted: u64,
+    /// The head phase columns (`tune gate_inst` bit 1; empty when off), each with its comma first.
+    gcols: String,
 }
 
 fn load(r: &Rings, n: u64, f: usize) -> u64 {
@@ -1227,6 +1229,55 @@ fn d(a: u64, b: u64) -> i64 {
     if a == 0 || b == 0 { 0 } else { a as i64 - b as i64 }
 }
 
+/// The head phase columns of an unknown flip.
+const GINST_EMPTY: &str = ",nan,nan,nan,-1,-1,-1,-1,nan,nan,nan,nan,nan,-1,-1,-1,nan,nan";
+
+fn ginst_empty() -> String {
+    GINST_EMPTY.to_string()
+}
+
+/// Flip `n`'s head phase columns (`tune gate_inst` bit 1): times in ms from flip N-1's command
+/// processor stamp (`nan` when unknown), integers -1 when unknown. The wait is the longest of the
+/// graphics command processor's waits that ended in the flip's interval (`ginst::wait_rec`); the
+/// batches are the one it waited for and the flip's own.
+fn ginst_cols(r: &Rings, bt: &Batches, n: u64, flip_batch: Option<Batch>) -> String {
+    let (cp0, cp1) = (load(r, n - 1, F_CP_T), load(r, n, F_CP_T));
+    if cp0 == 0 || cp1 == 0 {
+        return ginst_empty();
+    }
+    let base = ticks_to_us(cp0);
+    let end = ticks_to_us(cp1);
+    let us = |t: u64| if t == 0 { "nan".to_string() } else { format!("{:.3}", (t as i64 - base as i64) as f64 / 1e3) };
+    let tk = |t: u64| if t == 0 { "nan".to_string() } else { us(ticks_to_us(t)) };
+    let prev_sub = load(r, n - 1, F_CP_SUB);
+    let take = if prev_sub != 0 { sub_field(prev_sub + 1, S_TAKEN) } else { 0 };
+    let w = crate::ginst::wait_find(base, end);
+    let (beg, wend, kind, sub, seq) = w.map_or((0, 0, -1, -1, 0), |v| (v[0], v[1], v[2] as i64, v[3] as i64, v[4]));
+    let b = if seq != 0 { bt.get(seq) } else { None };
+    let q = b.map_or(-1, |b| b.kind as i64 + if b.on_c { 256 } else { 0 });
+    let g = crate::ginst::gate_find(if wend != 0 { wend } else { end }, base);
+    let (pv, pv_seq) = crate::ginst::pv_of(seq);
+    let pvb = pv_seq.and_then(|s| bt.get(s));
+    let opt = |v: Option<u64>| v.map_or(-1, |x| x as i64);
+    format!(
+        ",{},{},{},{kind},{sub},{},{q},{},{},{},{},{},{},{},{},{},{}",
+        tk(take),
+        us(beg),
+        us(wend),
+        if seq != 0 { seq as i64 } else { -1 },
+        b.map_or("nan".to_string(), |b| tk(b.close)),
+        b.map_or("nan".to_string(), |b| tk(b.sub)),
+        b.map_or("nan".to_string(), |b| tk(b.gbeg)),
+        b.map_or("nan".to_string(), |b| tk(b.gend)),
+        g.map_or("nan".to_string(), |g| us(g.t)),
+        g.map_or(-1, |g| g.writer as i64),
+        opt(pv),
+        opt(pv_seq),
+        pvb.map_or("nan".to_string(), |b| tk(b.gend)),
+        flip_batch.map_or("nan".to_string(), |b| tk(b.gend)),
+    )
+}
+
 /// The window's report (and its CSV); a new window starts after it.
 pub fn report(at_flip: u64) -> String {
     if !on() {
@@ -1247,6 +1298,7 @@ pub fn report(at_flip: u64) -> String {
     let gk: [Vec<(u64, u64)>; 3] = if cen { [0u8, 1, 2].map(|k| gpu_union_by(&bt, |x| x.kind == k)) } else { Default::default() };
     let gun = if cen { gpu_unstarted(&bt, &gu) } else { Vec::new() };
     let tsc = super::threadcpu::tsc_hz();
+    let ginst = crate::ginst::on1();
     let mut flips: Vec<Flip> = Vec::new();
     for n in from..=last {
         if load(r, n, F_P_NUM) != n || load(r, n - 1, F_P_NUM) != n - 1 {
@@ -1329,6 +1381,7 @@ pub fn report(at_flip: u64) -> String {
             rb_idx: if cen && cp_ok { load(r, n, F_CEN + 7) } else { 0 },
             gpu_k: if cen { [busy_in(&gk[0], f, p), busy_in(&gk[1], f, p), busy_in(&gk[2], f, p)] } else { [0; 3] },
             gpu_unstarted: if cen { busy_in(&gun, f, p) } else { 0 },
+            gcols: if ginst && cp_ok { ginst_cols(r, &bt, n, fb) } else if ginst { ginst_empty() } else { String::new() },
         });
     }
     if flips.len() < 8 {
@@ -1801,6 +1854,11 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     if cen {
         out.push_str(",n_subs,title_prod,tw_idx,tw_at,sub_grp,rb_win,rb_long,rb_idx,gpu_gfx,gpu_par,gpu_other,gpu_unstarted");
     }
+    // (`tune gate_inst` bit 1: the head phase columns, in ms from flip N-1's command processor stamp.)
+    let ginst = flips.iter().any(|x| !x.gcols.is_empty());
+    if ginst {
+        out.push_str(",g_sub1_take,g_wait_beg,g_wait_end,g_wait_kind,g_wait_sub,g_wait_seq,g_wait_q,g_b_close,g_b_submit,g_b_gbeg,g_b_gend,g_true,g_writer,g_pv,g_pv_seq,g_pv_gend,g_flipb_gend");
+    }
     out.push('\n');
     for x in flips {
         let _ = write!(out, "{},{:.3},{:.3},{}", x.n, ms(x.p - t0), ms(x.interval), (x.interval > slow_cut) as u8);
@@ -1842,6 +1900,9 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         }
         if cen {
             let _ = write!(out, ",{},{:.3},{},{:.3},{},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3}", x.n_subs, msi(x.title_prod), x.tw_idx, ms(x.tw_at), x.sub_grp, ms(x.rb_win), ms(x.rb_long), x.rb_idx, ms(x.gpu_k[0]), ms(x.gpu_k[1]), ms(x.gpu_k[2]), ms(x.gpu_unstarted));
+        }
+        if ginst {
+            out.push_str(if x.gcols.is_empty() { GINST_EMPTY } else { x.gcols.as_str() });
         }
         out.push('\n');
     }

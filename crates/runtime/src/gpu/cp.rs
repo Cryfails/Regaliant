@@ -5015,7 +5015,7 @@ impl Cp {
         for w in &workers {
             w.give(run.clone());
         }
-        self.par_pool.wake();
+        self.par_pool.wake_run(&run, self.compute);
         lap.mark(10);
         super::par::RUNS.fetch_add(1, Ordering::Relaxed);
         super::par::CHUNKS.fetch_add(starts.len() as u64, Ordering::Relaxed);
@@ -8857,6 +8857,11 @@ impl Cp {
         // Recording goes on past it, held (`Cp::past_wait_ok`).
         if self.past_wait_ok(a) {
             self.last_wait_kind = b'G';
+            // (`tune gate_inst` bit 1: a wait on the gate word passed by recording on past it.)
+            if crate::ginst::on1() && a & !7 == crate::ginst::gate_addr() {
+                let t = crate::ginst::now_us();
+                crate::ginst::wait_rec(3, t, t, self.sub_index, crate::jobidle::lbl_seq(a));
+            }
             return self.past_wait_start(control, a, wide, reference, mask, at);
         }
         if let Some(why) = self.past_wait_not(a) {
@@ -8967,6 +8972,13 @@ impl Cp {
         if probe {
             super::xwait::wait_end();
         }
+        // (`tune gate_inst` bit 1: a wait on the gate word: 1 yields and short sleeps, 2 the sleep on the
+        // word's address.)
+        if crate::ginst::on1() && a & !7 == crate::ginst::gate_addr() {
+            let end = crate::ginst::now_us();
+            let aligned = a % (if wide { 8 } else { 4 }) == 0;
+            crate::ginst::wait_rec(if gpu_label && aligned { 2 } else { 1 }, end.saturating_sub(t0.elapsed().as_micros() as u64), end, self.sub_index, crate::jobidle::lbl_seq(a));
+        }
         {
             let by = last_write(a).map(|w| w.0).unwrap_or_else(|| "cpu".into());
             tw.end(&self.name, || format!("wait: label {a:#x} (written by {by})"));
@@ -9058,7 +9070,7 @@ impl Cp {
                     break;
                 }
                 WAKE_SLEEPS.fetch_add(1, Ordering::Relaxed);
-                unsafe { windows_sys::Win32::System::Threading::WaitOnAddress(a as *const core::ffi::c_void, &seen as *const u64 as *const core::ffi::c_void, if wide { 8 } else { 4 }, 1) };
+                crate::thread::wait_on_address(a as *const core::ffi::c_void, &seen as *const u64 as *const core::ffi::c_void, if wide { 8 } else { 4 }, 1);
             } else if spins < yields {
                 std::thread::yield_now();
             } else {
@@ -9120,7 +9132,7 @@ impl Cp {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     let fr = super::flightrec::begin();
                     while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
-                        std::thread::sleep(Duration::from_micros(500));
+                        crate::thread::std_sleep(Duration::from_micros(500));
                         r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
                     }
                     super::flightrec::end(fr, super::flightrec::W_FLIPQ);
@@ -9168,7 +9180,7 @@ impl Cp {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     let fr = super::flightrec::begin();
                     while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
-                        std::thread::sleep(Duration::from_micros(500));
+                        crate::thread::std_sleep(Duration::from_micros(500));
                         r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
                     }
                     super::flightrec::end(fr, super::flightrec::W_FLIPQ);

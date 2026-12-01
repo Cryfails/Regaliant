@@ -32,6 +32,7 @@ mod patch;
 mod pcsettings;
 mod perfhud;
 mod jobidle;
+mod ginst;
 mod camhook;
 mod gamestep;
 mod game;
@@ -1519,6 +1520,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         if name == "power_optout" {
                             thread::apply_power_optout(v != 0);
+                        }
+                        if name == "gate_inst" {
+                            ginst::gate_changed();
                         }
                         Ok(())
                     }

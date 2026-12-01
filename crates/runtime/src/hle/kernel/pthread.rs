@@ -269,7 +269,7 @@ sysv! {
     }
     fn scePthreadSelf() -> u64 { cur().handle() }
     fn scePthreadEqual(a: u64, b: u64) -> i32 { (a == b) as i32 }
-    fn scePthreadYield() { std::thread::yield_now(); }
+    fn scePthreadYield() { crate::hle::waitcensus::yield_now_counted(); }
     fn scePthreadExit(value: u64) { thread::exit_current(value) }
     fn scePthreadJoin(t: u64, value: *mut u64) -> i32 {
         let Some(t) = thread::from_handle(t) else { return sce(ESRCH) };
@@ -380,8 +380,8 @@ sysv! {
     fn pthread_key_delete(key: i32) -> i32 { key_delete(key) }
     fn pthread_getspecific(key: i32) -> u64 { getspecific(key) }
     fn pthread_setspecific(key: i32, v: u64) -> i32 { setspecific(key, v) }
-    fn pthread_yield() { std::thread::yield_now(); }
-    fn sched_yield() -> i32 { std::thread::yield_now(); 0 }
+    fn pthread_yield() { crate::hle::waitcensus::yield_now_counted(); }
+    fn sched_yield() -> i32 { crate::hle::waitcensus::yield_now_counted(); 0 }
 }
 
 pub fn register(r: &mut Registry) {

@@ -54,6 +54,11 @@ static TIMEOUTS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// A wait on `kind` object `obj` (named `name`) timed out after `us`.
 pub fn note_timeout(kind: &'static str, obj: u64, name: &str, us: u64) {
+    // (`tune gate_inst`: this wait ended by its timeout. The event queue's is flagged in its wait,
+    // inside its scope.)
+    if kind != "equeue" {
+        crate::ginst::note_timeout();
+    }
     let first = {
         let mut g = TIMEOUTS.lock();
         let e = g.get_or_insert_with(Default::default).entry((kind, obj)).or_default();

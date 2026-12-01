@@ -86,9 +86,18 @@ impl Drop for WaitGuard {
     fn drop(&mut self) {
         if let Some(t) = self.0 {
             let w = t.wait.lock().take();
-            if let Some(w) = w.filter(|_| crate::jobidle::classify()) {
-                let end = crate::hle::kernel::time::process_time_us();
-                crate::jobidle::mark(end.saturating_sub(w.since.elapsed().as_micros() as u64), end, 1);
+            if let Some(w) = w {
+                let inst = crate::ginst::on1();
+                if inst || crate::jobidle::classify() {
+                    let end = crate::hle::kernel::time::process_time_us();
+                    let from = end.saturating_sub(w.since.elapsed().as_micros() as u64);
+                    if crate::jobidle::classify() {
+                        crate::jobidle::mark(from, end, 1);
+                    }
+                    if inst {
+                        crate::ginst::wait_end(w.what, w.obj, from, end);
+                    }
+                }
             }
         }
     }
@@ -113,6 +122,11 @@ pub fn describe_wait(t: &GuestThread) -> Option<String> {
         s.push_str(&d(w.obj));
     }
     Some(s)
+}
+
+/// Guest thread id -> its name, without blocking (`ginst`).
+pub fn name_only(id: u64) -> Option<String> {
+    THREADS.try_lock()?.iter().find(|t| t.id == id).map(|t| t.name())
 }
 
 /// Guest thread id -> name, without blocking (diagnostics).
@@ -331,7 +345,49 @@ pub fn sampler_priority() {
 /// command processors' 100 us polling sleeps that was ~4.5% of the compute
 /// queues' busy samples in `ZwClose` alone, run 20261014-161648). Falls back
 /// to `thread::sleep` when the timer cannot be made.
+#[track_caller]
 pub fn short_sleep(d: std::time::Duration) {
+    if crate::ginst::on2() {
+        // (`tune gate_inst` bit 2: the sleep census, by call site.)
+        let loc = std::panic::Location::caller();
+        let t0 = crate::ginst::tsc();
+        short_sleep_inner(d);
+        crate::ginst::sleep_end(loc, Some(d.as_micros() as u64), t0);
+    } else {
+        short_sleep_inner(d);
+    }
+}
+
+/// `std::thread::sleep(d)` counted in the sleep census (`tune gate_inst` bit 2) by call site.
+#[track_caller]
+pub fn std_sleep(d: std::time::Duration) {
+    if crate::ginst::on2() {
+        let loc = std::panic::Location::caller();
+        let t0 = crate::ginst::tsc();
+        std::thread::sleep(d);
+        crate::ginst::sleep_end(loc, Some(d.as_micros() as u64), t0);
+    } else {
+        std::thread::sleep(d);
+    }
+}
+
+/// `WaitOnAddress` counted in the sleep census (`tune gate_inst` bit 2) by call site; the call is the
+/// same (`ms` as `INFINITE` is no limit in the census).
+#[track_caller]
+pub fn wait_on_address(addr: *const core::ffi::c_void, cmp: *const core::ffi::c_void, len: usize, ms: u32) -> i32 {
+    use windows_sys::Win32::System::Threading::{WaitOnAddress, INFINITE};
+    if crate::ginst::on2() {
+        let loc = std::panic::Location::caller();
+        let t0 = crate::ginst::tsc();
+        let r = unsafe { WaitOnAddress(addr, cmp, len, ms) };
+        crate::ginst::sleep_end(loc, if ms == INFINITE { None } else { Some(ms as u64 * 1000) }, t0);
+        r
+    } else {
+        unsafe { WaitOnAddress(addr, cmp, len, ms) }
+    }
+}
+
+fn short_sleep_inner(d: std::time::Duration) {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
     struct Timer(HANDLE);
@@ -380,7 +436,20 @@ impl Waker {
 
 /// Sleeps about `d` on the calling thread's high-resolution timer as `short_sleep` does, or
 /// until `waker` is woken; true when woken. (Without the timer or the event: `short_sleep`.)
+#[track_caller]
 pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
+    if crate::ginst::on2() {
+        let loc = std::panic::Location::caller();
+        let t0 = crate::ginst::tsc();
+        let r = sleep_or_wake_inner(d, waker);
+        crate::ginst::sleep_end(loc, Some(d.as_micros() as u64), t0);
+        r
+    } else {
+        sleep_or_wake_inner(d, waker)
+    }
+}
+
+fn sleep_or_wake_inner(d: std::time::Duration, waker: &Waker) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{CancelWaitableTimer, CreateWaitableTimerExW, SetWaitableTimer, WaitForMultipleObjects, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
     struct Timer(HANDLE);
@@ -395,7 +464,7 @@ pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
         static TIMER: Timer = Timer(unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) });
     }
     if waker.0 == 0 || d.is_zero() {
-        short_sleep(d);
+        short_sleep_inner(d);
         return false;
     }
     let due = -((d.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
@@ -413,7 +482,7 @@ pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
     match r {
         Ok(Some(woken)) => woken,
         _ => {
-            short_sleep(d);
+            short_sleep_inner(d);
             false
         }
     }

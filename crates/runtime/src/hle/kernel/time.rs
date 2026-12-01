@@ -158,7 +158,7 @@ sysv! {
     fn sceKernelReadTsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
     fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }
     fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
-    fn sceKernelSleep(s: u32) -> i32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }
+    fn sceKernelSleep(s: u32) -> i32 { let _c = crate::hle::waitcensus::scope_inst("sleep", s as u64 * 1_000_000); std::thread::sleep(Duration::from_secs(s as u64)); 0 }
     fn sceKernelNanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_SLEEP, || "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
@@ -210,7 +210,7 @@ sysv! {
         0
     }
     fn usleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
-    fn sleep(s: u32) -> u32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }
+    fn sleep(s: u32) -> u32 { let _c = crate::hle::waitcensus::scope_inst("sleep", s as u64 * 1_000_000); std::thread::sleep(Duration::from_secs(s as u64)); 0 }
 }
 
 pub fn register(r: &mut Registry) {

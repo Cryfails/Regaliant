@@ -1117,7 +1117,18 @@ fn watch_env_init() {
             SLOT_MODE[0].store(rw | (2 << 4), Ordering::SeqCst);
             SLOT_ADDR[0].store(a, Ordering::SeqCst);
         }
+        // (`DS_GATE_INST` bit 1, test instrument inst3: the gate word's writes, slot 3, guest threads.)
+        let g = crate::ginst::boot_watch();
+        if g != 0 {
+            SLOT_MODE[3].store(1 | (2 << 4) | 0x100, Ordering::SeqCst);
+            SLOT_ADDR[3].store(g, Ordering::SeqCst);
+        }
     });
+}
+
+/// The address watch slot `slot` is set to (0: off).
+pub fn watch_slot_addr(slot: usize) -> u64 {
+    SLOT_ADDR[slot].load(Ordering::SeqCst)
 }
 
 /// Sets the debug registers of a context from the slots.
@@ -1240,6 +1251,11 @@ unsafe fn handle_watch_hit(ctx: &mut CONTEXT) -> bool {
             continue;
         }
         ours = true;
+        // The gate word's write watch (`ginst`, slot 3): atomics only, no log, no allocation.
+        if i == 3 && a == crate::ginst::gate_addr_fast() && crate::ginst::on1() {
+            crate::ginst::gate_hit(ctx.Rip, a);
+            continue;
+        }
         static MAX: OnceLock<u32> = OnceLock::new();
         let n = SLOT_HITS[i].fetch_add(1, Ordering::Relaxed);
         if n < *MAX.get_or_init(|| std::env::var("DS_WATCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64)) {

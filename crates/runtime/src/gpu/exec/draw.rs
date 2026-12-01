@@ -406,6 +406,8 @@ pub struct CardArgs {
     pub count: u32,
     /// Bytes between records.
     pub stride: u32,
+    /// A multi draw whose count the card reads at this address (0: the packet's `count`).
+    pub count_addr: u64,
 }
 
 

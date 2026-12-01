@@ -109,7 +109,7 @@ fn skip_cs(cp: &Cp) -> bool {
 fn cs_addr(cp: &Cp) -> u64 {
     ((cp.reg(Space::Sh, 0x20C) as u64) | ((cp.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8
 }
-pub use draw::{DrawArgs, NEEDS_CPU_ARGS};
+pub use draw::{CardArgs, DrawArgs, NEEDS_CPU_ARGS};
 
 pub static EXECUTED: AtomicU64 = AtomicU64::new(0);
 

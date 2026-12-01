@@ -8589,7 +8589,8 @@ impl Run {
             }
             gathered_pages = Some(d);
         }
-        let gather_k = if gathered { Some(self.ex.wb_gather(MARKS_BASE)?) } else { None };
+        // (Each lane's map gathered on its lane, NATIVE-DESIGN.md 7m step c.)
+        let gathers = if gathered { self.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
         if acts.is_empty() && wbs.is_empty() && !gathered {
             return Ok(());
         }
@@ -8601,10 +8602,13 @@ impl Run {
             }
             self.gather_pending.push_back((v, p));
         }
-        if let (Some(k), Some(g)) = (gather_k, self.ex.wbg.as_ref()) {
-            acts.insert(0, GuestDone::Gather(g.ring.ptr as usize, g.heads.ptr as usize, k));
+        if !gathers.is_empty() {
+            let n = gathers.len();
+            for (i, (ring, heads, k)) in gathers.into_iter().enumerate() {
+                acts.insert(i, GuestDone::Gather(ring, heads, k));
+            }
             if !written.is_empty() {
-                acts.insert(1, GuestDone::Written(written));
+                acts.insert(n, GuestDone::Written(written));
             }
         }
         if !wbs.is_empty() {

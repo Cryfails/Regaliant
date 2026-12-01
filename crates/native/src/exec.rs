@@ -86,6 +86,7 @@ pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 pub struct WbGather {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
     set: vk::DescriptorSet,
     pub ring: Buffer,
     /// A bit a page of the map's window: the pages whose stores are written back (the host sets
@@ -203,6 +204,11 @@ pub struct Pipe {
     /// Made in the translator's batched compute mode (`Spec::batched`): its direct dispatches of
     /// one row join a run (`CsRun`), any other gets `BATCH_SINGLE` with its record's offset.
     pub batched: bool,
+    /// Its set's bindings (lane 0's written-bit map at `marks_at`), and lane 1's set binding lane
+    /// 1's map, made at its first dispatch there (`Exec::lane_set`).
+    binds: Vec<(u32, vk::DescriptorType, vk::Buffer, u64)>,
+    marks_at: Option<usize>,
+    set1: std::cell::OnceCell<(vk::DescriptorPool, vk::DescriptorSet)>,
 }
 
 /// What a compute pipeline needs from the device, for threads other than the executor's
@@ -527,6 +533,9 @@ struct LaneParts {
     free: Vec<vk::CommandBuffer>,
     ring: (u64, u64, u64, RingMarks),
     st: (u64, u64, u64, RingMarks),
+    /// Its written-bit map and gather (`make_lane_marks`; none without exact write-backs).
+    wmarks: Option<Buffer>,
+    wbg: Option<WbGather>,
 }
 
 struct InFlight {
@@ -929,14 +938,17 @@ impl Exec {
             g.device.destroy_descriptor_set_layout(set_layout, None);
         };
         let mut binds = Vec::new();
+        let mut marks_at = None;
         for b in &bindings {
             match b.kind {
                 K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring.buffer, RING_BYTES)),
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
-                K::Marks if self.wmarks.is_some() => {
-                    let m = self.wmarks.as_ref().unwrap();
+                // (Lane 0's map, whichever lane is recorded now: lane 1's set is `lane_set`'s.)
+                K::Marks if self.lane_marks(0).is_some() => {
+                    let m = self.lane_marks(0).unwrap();
+                    marks_at = Some(binds.len());
                     binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, m.buffer, m.size));
                 }
                 K::Address(_) => {}
@@ -953,7 +965,7 @@ impl Exec {
                 return Err(e);
             }
         };
-        Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy, batched, modes })
+        Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy, batched, modes, binds, marks_at, set1: std::cell::OnceCell::new() })
     }
 
     /// A pipeline built by `build_compute` and never used, destroyed (the executor's thread).
@@ -969,6 +981,9 @@ impl Exec {
         unsafe {
             self.gpu.device.destroy_pipeline(p.pipeline, None);
             self.gpu.device.destroy_descriptor_pool(p.pool, None);
+            if let Some((pool, _)) = p.set1.get() {
+                self.gpu.device.destroy_descriptor_pool(*pool, None);
+            }
             self.gpu.device.destroy_pipeline_layout(p.layout, None);
             self.gpu.device.destroy_descriptor_set_layout(p.set_layout, None);
         }
@@ -1073,7 +1088,13 @@ impl Exec {
             }
             self.ring_size = rh;
             self.st_size = sh;
-            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), st: (sh, sh, 0, RingMarks::default()) });
+            let (wmarks, wbg) = if self.wmarks.is_some() {
+                let (m, g) = self.make_lane_marks()?;
+                (Some(m), Some(g))
+            } else {
+                (None, None)
+            };
+            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg });
         }
         self.flush_lane()?;
         self.switch_lane(l)
@@ -1093,7 +1114,9 @@ impl Exec {
         let ring = (std::mem::replace(&mut self.ring_base, rb), std::mem::replace(&mut self.ring_size, rs), std::mem::replace(&mut self.ring_head, rhd), std::mem::replace(&mut self.ring_marks, rm));
         let (sb, ss, shd, sm) = o.st;
         let st = (std::mem::replace(&mut self.st_base, sb), std::mem::replace(&mut self.st_size, ss), std::mem::replace(&mut self.st_head, shd), std::mem::replace(&mut self.st_marks, sm));
-        self.lane_other = Some(LaneParts { pool, free, ring, st });
+        let wmarks = std::mem::replace(&mut self.wmarks, o.wmarks);
+        let wbg = std::mem::replace(&mut self.wbg, o.wbg);
+        self.lane_other = Some(LaneParts { pool, free, ring, st, wmarks, wbg });
         self.lane = l;
         self.stats.lane_changes += 1;
         Ok(())
@@ -1385,12 +1408,88 @@ impl Exec {
         ];
         let (set_layout, layout) = self.gpu.module_layout(&binds)?;
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
+        let set_layout_kept = set_layout;
         let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
         let heads = self.gpu.buffer(WB_HEADS * 4, true)?;
         unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 4) as usize) };
         self.wmarks = Some(b);
-        self.wbg = Some(WbGather { pipeline, layout, set, ring, wanted, heads, n: 0, table });
+        self.wbg = Some(WbGather { pipeline, layout, set_layout: set_layout_kept, set, ring, wanted, heads, n: 0, table });
         Ok(())
+    }
+
+    /// Lane 1's written-bit map and gather (NATIVE-DESIGN.md 7m step c): a map of its own (~1 GiB,
+    /// zeroed by the current lane's work, which lane 1's first submission waits for), its own
+    /// records' ring and heads, the gather's pipeline, the host's wanted pages and the imports'
+    /// table shared with lane 0's (the same buffers, never freed twice: the executor frees
+    /// neither).
+    fn make_lane_marks(&mut self) -> Result<(Buffer, WbGather), String> {
+        let (pipeline, layout, set_layout, wanted, table) = {
+            let g = self.wbg.as_ref().ok_or("no gather")?;
+            let cp = |b: &Buffer| Buffer { buffer: b.buffer, memory: b.memory, address: b.address, size: b.size, ptr: b.ptr };
+            (g.pipeline, g.layout, g.set_layout, cp(&g.wanted), cp(&g.table))
+        };
+        let bytes = rdna::kernels::MARK_TOTAL_WORDS as u64 * 4;
+        let b = self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
+        self.need_full();
+        let records = WB_RING_N.load(std::sync::atomic::Ordering::Relaxed).max(1024) as u64;
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
+        let ring = self.gpu.buffer(ring_bytes, true)?;
+        unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
+        let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
+        let heads = self.gpu.buffer(WB_HEADS * 4, true)?;
+        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 4) as usize) };
+        Ok((b, WbGather { pipeline, layout, set_layout, set, ring, wanted, heads, n: 0, table }))
+    }
+
+    /// The gathers of every lane that has a written-bit map, each on its own lane (each lane's
+    /// stores marked its own map): (its ring's mapping, its heads' mapping, the gather's number),
+    /// for the guest thread's acts (`wb_apply`). The caller's `flush` then ends on lane 0.
+    pub fn gather_lanes(&mut self, window: u64) -> Result<Vec<(usize, usize, u64)>, String> {
+        let mut out = Vec::with_capacity(2);
+        let two = self.lane_other.as_ref().is_some_and(|o| o.wbg.is_some()) || (self.lane == 1 && self.wbg.is_some());
+        let lanes: &[usize] = if two { &[1, 0] } else { &[0] };
+        for &l in lanes {
+            if two {
+                self.set_lane(l)?;
+            }
+            if self.lane != l {
+                continue;
+            }
+            let k = self.wb_gather(window)?;
+            let g = self.wbg.as_ref().ok_or("no gather")?;
+            out.push((g.ring.ptr as usize, g.heads.ptr as usize, k));
+        }
+        Ok(out)
+    }
+
+    /// The written-bit map of lane `l` (`lane_other` holds the other lane's).
+    fn lane_marks(&self, l: usize) -> Option<&Buffer> {
+        if l == self.lane {
+            self.wmarks.as_ref()
+        } else {
+            self.lane_other.as_ref().and_then(|o| o.wmarks.as_ref())
+        }
+    }
+
+    /// A compute pipeline's descriptor set for the current lane: lane 0's is made with the pipeline;
+    /// lane 1's, binding lane 1's written-bit map instead, at its first dispatch there.
+    fn lane_set(&self, p: &Pipe) -> Result<vk::DescriptorSet, String> {
+        let Some(at) = p.marks_at.filter(|_| self.lane == 1) else { return Ok(p.set) };
+        if let Some(s) = p.set1.get() {
+            return Ok(s.1);
+        }
+        let m = self.wmarks.as_ref().ok_or("lane 1 has no written-bit map")?;
+        let mut binds = p.binds.clone();
+        binds[at].2 = m.buffer;
+        binds[at].3 = m.size;
+        let made = self.gpu.buffer_set(p.set_layout, &binds)?;
+        let _ = p.set1.set(made);
+        Ok(made.1)
     }
 
     /// Exact write-backs: the gather recorded after the work so far (an indirect dispatch over the
@@ -1558,10 +1657,11 @@ impl Exec {
         let off32 = (at / 4) as u32;
         let push = if pipe.batched { rdna::translate::BATCH_SINGLE | off32 } else { off32 };
         let writes = std::mem::take(&mut self.disp_writes);
+        let set = self.lane_set(pipe)?;
         let st = self.istretch.as_mut().ok_or("no stretch")?;
         st.copies.extend(copies);
         st.guards.push(job);
-        st.items.push(IItem { pipeline: pipe.pipeline, layout: pipe.layout, set: pipe.set, push, buf, off, marker: None, hash: 0 });
+        st.items.push(IItem { pipeline: pipe.pipeline, layout: pipe.layout, set, push, buf, off, marker: None, hash: 0 });
         st.writes.extend(writes);
         self.stats.indirect += 1;
         self.stats.dispatches += 1;
@@ -1626,7 +1726,8 @@ impl Exec {
         if !join {
             self.cb_in(false)?;
             let table = self.ring_alloc(4 * (rdna::translate::BATCH_ENTRY_DWORDS * RUN_GROUPS) as u64)?;
-            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set: pipe.set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0 });
+            let set = self.lane_set(pipe)?;
+            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0 });
         }
         let item = (at / 4) as u32;
         let r = self.crun.as_mut().unwrap();
@@ -2183,11 +2284,12 @@ impl Exec {
         let off = (at / 4) as u32;
         unsafe {
             // (Bound once for consecutive dispatches of a program, `cbind`.)
-            let same = self.cbind == Some((self.cb_serial, pipe.pipeline, pipe.set));
+            let pset = self.lane_set(pipe)?;
+            let same = self.cbind == Some((self.cb_serial, pipe.pipeline, pset));
             if !same {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pipe.set, self.gpu.heap_set], &[]);
-                self.cbind = Some((self.cb_serial, pipe.pipeline, pipe.set));
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pset, self.gpu.heap_set], &[]);
+                self.cbind = Some((self.cb_serial, pipe.pipeline, pset));
             }
             // (A batched program's dispatch of its own: its record's offset flagged as one.)
             let pcw = if pipe.batched { rdna::translate::BATCH_SINGLE | off } else { off };

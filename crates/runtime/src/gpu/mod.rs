@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 274] = [
+    static ALL: [Tunable; 275] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -313,6 +313,7 @@ pub mod tune {
     Tunable { name: "core2", env: "DS_CORE2", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_piece", env: "DS_CORE2_PIECE", default: 64, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_cap", env: "DS_CORE2_CAP", default: 48, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_ind", env: "DS_CORE2_IND", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -362,6 +363,14 @@ pub mod tune {
     #[inline]
     pub fn core2_cap() -> u64 {
         get(273)
+    }
+
+    /// Core2: indirect draws read their records on the card (0 off, as before; 1 on; 2 on with
+    /// every 64th record checked after its draw). Needs `core2` 1; 1 and 2 are refused until the
+    /// executor side is in.
+    #[inline]
+    pub fn core2_ind() -> u64 {
+        get(274)
     }
 
     /// Label promises (`Cp::wait`).

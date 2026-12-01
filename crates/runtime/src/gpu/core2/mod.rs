@@ -5,6 +5,7 @@
 //! processor. The recorder pool comes later. Nothing here is entered while `tune core2` is 0.
 
 pub mod committer;
+pub mod ind;
 pub mod piece;
 pub mod planner;
 pub mod recorder;
@@ -64,6 +65,7 @@ pub fn reset() {
     }
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     planner::reset();
+    ind::reset();
 }
 
 /// The reason core2 cannot run with the current switches, or None. Diagnostic and test modes,
@@ -77,6 +79,10 @@ pub fn refusal() -> Option<&'static str> {
     }
     if super::tune::xwait_skip() {
         return Some("xwait_skip is on");
+    }
+    if super::tune::core2_ind() != 0 {
+        // (The packet arms and the executor path come with slices I2 and I3.)
+        return Some("core2_ind 1 and 2 are not supported yet (the card path is not in)");
     }
     if super::tune::ingest_scout() != 0 {
         return Some("ingest_scout is not 0 (the planner uses the scout's thread)");
@@ -112,6 +118,10 @@ static LOGGED: Mutex<Option<Option<&'static str>>> = Mutex::new(None);
 /// `tune core2` 0 it logs nothing.
 pub fn enabled() -> bool {
     if super::tune::core2() == 0 {
+        if super::tune::core2_ind() != 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::info!("core2: core2_ind needs core2 1; ignored"));
+        }
         let mut g = LOGGED.lock();
         if g.take().is_some_and(|l| l.is_none()) {
             crate::info!("core2: off");
@@ -132,10 +142,11 @@ pub fn enabled() -> bool {
 
 /// The `core2` line of `profile report` (empty while it never ran).
 pub fn report() -> String {
-    if c(C_SUBS) == 0 && c(C_CM_PIECES) == 0 {
-        return String::new();
-    }
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(BASE_FRAMES.load(Ordering::Relaxed)).max(1) as f64;
+    let ind = ind::report(flips);
+    if c(C_SUBS) == 0 && c(C_CM_PIECES) == 0 {
+        return ind;
+    }
     let per = |n: u64| n as f64 / flips;
     let ms = |ns: u64| ns as f64 / 1e6 / flips;
     let cm_cmds = c(C_CM_CMDS);
@@ -176,5 +187,5 @@ pub fn report() -> String {
         c(C_RESTARTS),
         c(C_DEPTH_MAX),
         planner::horizon_causes()
-    )
+    ) + &ind
 }

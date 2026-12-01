@@ -23,7 +23,7 @@ mod images;
 pub mod trcache;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
-pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
+pub use gfx::{build_gfx, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
 use std::collections::VecDeque;

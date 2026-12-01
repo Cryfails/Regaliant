@@ -632,21 +632,7 @@ impl Gpu {
     /// The pipeline layout of a native module: set 0 its own bindings
     /// (storage and uniform buffers), set 1 the heap, the push constants.
     pub fn module_layout(&self, bindings: &[rdna::translate::Binding]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), String> {
-        let mut b0 = Vec::new();
-        for b in bindings {
-            let ty = match b.kind {
-                BindingKind::SgprUniform => vk::DescriptorType::UNIFORM_BUFFER,
-                BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => vk::DescriptorType::STORAGE_BUFFER,
-                BindingKind::Address(_) => continue,
-                ref k => return Err(format!("binding {k:?} in a native module")),
-            };
-            b0.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
-        }
-        let set0 = vkr(unsafe { self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None) }, "set 0 layout")?;
-        let sets = [set0, self.heap_layout];
-        let pc = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::ALL, offset: 0, size: PUSH_BYTES }];
-        let layout = vkr(unsafe { self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None) }, "pipeline layout")?;
-        Ok((set0, layout))
+        module_layout_on(&self.device, self.heap_layout, bindings)
     }
 
     /// A descriptor set of `layout` with these storage or uniform buffers
@@ -1047,4 +1033,30 @@ impl Drop for Gpu {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// A native module's set 0 layout (its bindings) and its pipeline layout (set 1 the heap's), on any
+/// thread (`Gpu::module_layout`; the pipelines built ahead on worker threads, `exec::build_gfx`).
+pub fn module_layout_on(device: &ash::Device, heap_layout: vk::DescriptorSetLayout, bindings: &[rdna::translate::Binding]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), String> {
+    let mut b0 = Vec::new();
+    for b in bindings {
+        let ty = match b.kind {
+            BindingKind::SgprUniform => vk::DescriptorType::UNIFORM_BUFFER,
+            BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => vk::DescriptorType::STORAGE_BUFFER,
+            BindingKind::Address(_) => continue,
+            ref k => return Err(format!("binding {k:?} in a native module")),
+        };
+        b0.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
+    }
+    let set0 = vkr(unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None) }, "set 0 layout")?;
+    let sets = [set0, heap_layout];
+    let pc = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::ALL, offset: 0, size: PUSH_BYTES }];
+    let layout = match vkr(unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None) }, "pipeline layout") {
+        Ok(l) => l,
+        Err(e) => {
+            unsafe { device.destroy_descriptor_set_layout(set0, None) };
+            return Err(e);
+        }
+    };
+    Ok((set0, layout))
 }

@@ -200,43 +200,207 @@ fn span_union(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)
     }
 }
 
-impl Exec {
-    /// The graphics pipeline of a vertex and pixel stage with `d` baked.
-    /// (`vh`, `ph`: the vertex and pixel programs' hashes, for `super::trcache`.)
-    pub fn gfx_pipe(&self, vh: u64, ph: u64, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
-        use rdna::translate::BindingKind as K;
-        let t = std::time::Instant::now();
-        let mut vo = super::trcache::translate(vh, vs.0, vs.1, vs.2)?;
-        super::PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
-        let mut po = match ps {
-            Some(p) => Some(super::trcache::translate(ph, p.0, p.1, p.2)?),
+/// A graphics pipeline made off the executor's thread, its descriptor set not yet made
+/// (`Exec::gfx_from`, on the executor's thread: the set binds the executor's buffers).
+pub struct BuiltGfx {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    bindings: Vec<rdna::translate::Binding>,
+    pub made_in: std::time::Duration,
+    pub translated_in: std::time::Duration,
+    marked: bool,
+    heavy: usize,
+}
+
+/// The graphics pipeline of a vertex and pixel stage with `d` baked, on any thread
+/// (`super::PipeFactory`; the runtime builds a draw's ahead of it on worker threads as it builds
+/// the dispatches', NATIVE-DESIGN.md 8.1): its modules translated (`super::trcache`), its layouts
+/// and the pipeline made through the driver's cache. Its descriptor set is the executor's
+/// (`Exec::gfx_from`). (`vh`, `ph`: the vertex and pixel programs' hashes, for `super::trcache`.)
+pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<BuiltGfx, String> {
+    use rdna::translate::BindingKind as K;
+    let t = std::time::Instant::now();
+    let mut vo = super::trcache::translate(vh, vs.0, vs.1, vs.2)?;
+    let mut po = match ps {
+        Some(p) => Some(super::trcache::translate(ph, p.0, p.1, p.2)?),
+        None => None,
+    };
+    // (Exact write-backs: marked modules past the limit made unmarked, `super::MARKED_BLOCKS_MAX`.)
+    let is_marked = |o: &rdna::translate::Output| o.bindings.iter().any(|b| matches!(b.kind, K::Marks));
+    let mut marked = is_marked(&vo) || po.as_ref().is_some_and(is_marked);
+    let blocks = super::spv_blocks(&vo.spirv) + po.as_ref().map_or(0, |p| super::spv_blocks(&p.spirv));
+    let mut heavy = 0;
+    if marked && blocks > super::MARKED_BLOCKS_MAX {
+        heavy = blocks;
+        vo = super::trcache::translate(vh, vs.0, vs.1, &super::unmarked(vs.2))?;
+        po = match ps {
+            Some(p) => Some(super::trcache::translate(ph, p.0, p.1, &super::unmarked(p.2))?),
             None => None,
         };
-        // (Exact write-backs: marked modules past the limit made unmarked, `super::MARKED_BLOCKS_MAX`.)
-        let is_marked = |o: &rdna::translate::Output| o.bindings.iter().any(|b| matches!(b.kind, K::Marks));
-        let mut marked = is_marked(&vo) || po.as_ref().is_some_and(is_marked);
-        let blocks = super::spv_blocks(&vo.spirv) + po.as_ref().map_or(0, |p| super::spv_blocks(&p.spirv));
-        let mut heavy = 0;
-        if marked && blocks > super::MARKED_BLOCKS_MAX {
-            heavy = blocks;
-            vo = super::trcache::translate(vh, vs.0, vs.1, &super::unmarked(vs.2))?;
-            po = match ps {
-                Some(p) => Some(super::trcache::translate(ph, p.0, p.1, &super::unmarked(p.2))?),
-                None => None,
-            };
-            marked = false;
+        marked = false;
+    }
+    if let Ok(mut m) = super::PIPE_MODULES.lock() {
+        *m = std::iter::once(vo.spirv.clone()).chain(po.as_ref().map(|p| p.spirv.clone())).collect();
+    }
+    let translated_in = t.elapsed();
+    let mut bindings = vo.bindings.clone();
+    if let Some(p) = &po {
+        bindings.extend(p.bindings.iter().cloned());
+    }
+    let dev = &f.device;
+    let (set_layout, layout) = crate::gpu::module_layout_on(dev, f.heap_layout, &bindings)?;
+    let destroy = || unsafe {
+        dev.destroy_pipeline_layout(layout, None);
+        dev.destroy_descriptor_set_layout(set_layout, None);
+    };
+    let module = |code: &[u32]| vkr(unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) }, "shader module");
+    let vm = match module(&vo.spirv) {
+        Ok(m) => m,
+        Err(e) => {
+            destroy();
+            return Err(e);
         }
-        if let Ok(mut m) = super::PIPE_MODULES.lock() {
-            *m = std::iter::once(vo.spirv.clone()).chain(po.as_ref().map(|p| p.spirv.clone())).collect();
+    };
+    let pm = match po.as_ref().map(|p| module(&p.spirv)).transpose() {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe { dev.destroy_shader_module(vm, None) };
+            destroy();
+            return Err(e);
         }
+    };
+    let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+    let gm = if d.rect {
+        let mask = vo.param_mask | po.as_ref().map_or(0, |p| p.in_mask);
+        match module(&rdna::translate::gs::rect_list_gs(vo.param_mask, mask)) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                unsafe {
+                    dev.destroy_shader_module(vm, None);
+                    if let Some(m) = pm {
+                        dev.destroy_shader_module(m, None);
+                    }
+                }
+                destroy();
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(m) = gm {
+        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
+    }
+    if let Some(m) = pm {
+        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main"));
+    }
+    let vi = vk::PipelineVertexInputStateCreateInfo::default();
+    let topo = match d.topology_class {
+        0 => vk::PrimitiveTopology::POINT_LIST,
+        1 => vk::PrimitiveTopology::LINE_LIST,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    };
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topo);
+    let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(d.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let dss = vk::PipelineDepthStencilStateCreateInfo::default();
+    let n = d.colors.iter().rposition(|&f| f != vk::Format::UNDEFINED).map(|i| i + 1).unwrap_or(0);
+    let formats: Vec<vk::Format> = d.colors[..n].to_vec();
+    let atts: Vec<vk::PipelineColorBlendAttachmentState> = (0..n)
+        .map(|i| {
+            let b = d.blend[i];
+            let enable = b & (1 << 30) != 0 && formats[i] != vk::Format::UNDEFINED;
+            let sep = b & (1 << 29) != 0;
+            let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
+            let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(enable)
+                .src_color_blend_factor(blend_factor(cs))
+                .dst_color_blend_factor(blend_factor(cd))
+                .color_blend_op(blend_op(cf))
+                .src_alpha_blend_factor(blend_factor(asrc))
+                .dst_alpha_blend_factor(blend_factor(ad))
+                .alpha_blend_op(blend_op(af))
+                .color_write_mask(vk::ColorComponentFlags::from_raw(d.masks[i] as u32))
+        })
+        .collect();
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+    let dyns = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::LINE_WIDTH,
+        vk::DynamicState::DEPTH_BIAS,
+        vk::DynamicState::BLEND_CONSTANTS,
+        vk::DynamicState::STENCIL_COMPARE_MASK,
+        vk::DynamicState::STENCIL_WRITE_MASK,
+        vk::DynamicState::STENCIL_REFERENCE,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::PRIMITIVE_TOPOLOGY,
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::STENCIL_OP,
+        vk::DynamicState::DEPTH_BIAS_ENABLE,
+        vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+        vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+    ];
+    let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+    let has_stencil = matches!(d.depth, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(d.depth).stencil_attachment_format(if has_stencil { d.depth } else { vk::Format::UNDEFINED });
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vps)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&dss)
+        .color_blend_state(&cb)
+        .dynamic_state(&dy)
+        .layout(layout)
+        .push_next(&mut rendering)];
+    let r = unsafe { dev.create_graphics_pipelines(f.pcache, &info, None) };
+    unsafe {
+        dev.destroy_shader_module(vm, None);
+        if let Some(m) = pm {
+            dev.destroy_shader_module(m, None);
+        }
+        if let Some(m) = gm {
+            dev.destroy_shader_module(m, None);
+        }
+    }
+    match r {
+        Ok(v) => Ok(BuiltGfx { pipeline: v[0], layout, set_layout, bindings, made_in: t.elapsed(), translated_in, marked, heavy }),
+        Err((_, e)) => {
+            destroy();
+            Err(format!("graphics pipeline: {e:?}"))
+        }
+    }
+}
+
+impl Exec {
+    /// The graphics pipeline of a vertex and pixel stage with `d` baked, made on the executor's
+    /// thread (`build_gfx`, then `gfx_from`).
+    pub fn gfx_pipe(&self, vh: u64, ph: u64, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
+        super::PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
+        let b = build_gfx(&self.pipe_factory(), vh, ph, vs, ps, d)?;
         super::PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
-        let translated_in = t.elapsed();
-        let mut bindings = vo.bindings.clone();
-        if let Some(p) = &po {
-            bindings.extend(p.bindings.iter().cloned());
-        }
-        let (set_layout, layout) = self.gpu.module_layout(&bindings)?;
+        self.gfx_from(b)
+    }
+
+    /// A graphics pipeline built by `build_gfx` made usable: its set 0 bound to the executor's
+    /// record ring and helper buffers (lane 0's written-bit map: the draws are lane 0's).
+    pub fn gfx_from(&self, b: BuiltGfx) -> Result<GfxPipe, String> {
+        use rdna::translate::BindingKind as K;
+        self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let BuiltGfx { pipeline, layout, set_layout, bindings, made_in, translated_in, marked, heavy } = b;
         let destroy = |g: &crate::gpu::Gpu| unsafe {
+            g.device.destroy_pipeline(pipeline, None);
             g.device.destroy_pipeline_layout(layout, None);
             g.device.destroy_descriptor_set_layout(set_layout, None);
         };
@@ -247,8 +411,8 @@ impl Exec {
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
-                K::Marks if self.wmarks.is_some() => {
-                    let m = self.wmarks.as_ref().unwrap();
+                K::Marks if self.lane_marks(0).is_some() => {
+                    let m = self.lane_marks(0).unwrap();
                     binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, m.buffer, m.size));
                 }
                 K::Address(_) => {}
@@ -265,140 +429,15 @@ impl Exec {
                 return Err(e);
             }
         };
-        let dev = &self.gpu.device;
-        let module = |code: &[u32]| vkr(unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) }, "shader module");
-        let vm = match module(&vo.spirv) {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe { dev.destroy_descriptor_pool(pool, None) };
-                destroy(&self.gpu);
-                return Err(e);
-            }
-        };
-        let pm = match po.as_ref().map(|p| module(&p.spirv)).transpose() {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe {
-                    dev.destroy_shader_module(vm, None);
-                    dev.destroy_descriptor_pool(pool, None);
-                }
-                destroy(&self.gpu);
-                return Err(e);
-            }
-        };
-        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
-        let gm = if d.rect {
-            let mask = vo.param_mask | po.as_ref().map_or(0, |p| p.in_mask);
-            match module(&rdna::translate::gs::rect_list_gs(vo.param_mask, mask)) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    unsafe {
-                        dev.destroy_shader_module(vm, None);
-                        if let Some(m) = pm {
-                            dev.destroy_shader_module(m, None);
-                        }
-                        dev.destroy_descriptor_pool(pool, None);
-                    }
-                    destroy(&self.gpu);
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(m) = gm {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
-        }
-        if let Some(m) = pm {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main"));
-        }
-        let vi = vk::PipelineVertexInputStateCreateInfo::default();
-        let topo = match d.topology_class {
-            0 => vk::PrimitiveTopology::POINT_LIST,
-            1 => vk::PrimitiveTopology::LINE_LIST,
-            _ => vk::PrimitiveTopology::TRIANGLE_LIST,
-        };
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topo);
-        let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(d.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let dss = vk::PipelineDepthStencilStateCreateInfo::default();
-        let n = d.colors.iter().rposition(|&f| f != vk::Format::UNDEFINED).map(|i| i + 1).unwrap_or(0);
-        let formats: Vec<vk::Format> = d.colors[..n].to_vec();
-        let atts: Vec<vk::PipelineColorBlendAttachmentState> = (0..n)
-            .map(|i| {
-                let b = d.blend[i];
-                let enable = b & (1 << 30) != 0 && formats[i] != vk::Format::UNDEFINED;
-                let sep = b & (1 << 29) != 0;
-                let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
-                let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
-                vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(enable)
-                    .src_color_blend_factor(blend_factor(cs))
-                    .dst_color_blend_factor(blend_factor(cd))
-                    .color_blend_op(blend_op(cf))
-                    .src_alpha_blend_factor(blend_factor(asrc))
-                    .dst_alpha_blend_factor(blend_factor(ad))
-                    .alpha_blend_op(blend_op(af))
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(d.masks[i] as u32))
-            })
-            .collect();
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
-        let dyns = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::LINE_WIDTH,
-            vk::DynamicState::DEPTH_BIAS,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-            vk::DynamicState::PRIMITIVE_TOPOLOGY,
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-            vk::DynamicState::DEPTH_BIAS_ENABLE,
-            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
-            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
-        ];
-        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let has_stencil = matches!(d.depth, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT);
-        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(d.depth).stencil_attachment_format(if has_stencil { d.depth } else { vk::Format::UNDEFINED });
-        let info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vi)
-            .input_assembly_state(&ia)
-            .viewport_state(&vps)
-            .rasterization_state(&rs)
-            .multisample_state(&ms)
-            .depth_stencil_state(&dss)
-            .color_blend_state(&cb)
-            .dynamic_state(&dy)
-            .layout(layout)
-            .push_next(&mut rendering)];
-        let r = unsafe { dev.create_graphics_pipelines(self.gpu.pcache, &info, None) };
-        self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(GfxPipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy })
+    }
+
+    /// A pipeline built by `build_gfx` and never used, destroyed.
+    pub fn free_built_gfx(&self, b: BuiltGfx) {
         unsafe {
-            dev.destroy_shader_module(vm, None);
-            if let Some(m) = pm {
-                dev.destroy_shader_module(m, None);
-            }
-            if let Some(m) = gm {
-                dev.destroy_shader_module(m, None);
-            }
-        }
-        match r {
-            Ok(v) => Ok(GfxPipe { pipeline: v[0], layout, set_layout, pool, set, made_in: t.elapsed(), translated_in, marked, heavy }),
-            Err((_, e)) => {
-                unsafe { dev.destroy_descriptor_pool(pool, None) };
-                destroy(&self.gpu);
-                Err(format!("graphics pipeline: {e:?}"))
-            }
+            self.gpu.device.destroy_pipeline(b.pipeline, None);
+            self.gpu.device.destroy_pipeline_layout(b.layout, None);
+            self.gpu.device.destroy_descriptor_set_layout(b.set_layout, None);
         }
     }
 

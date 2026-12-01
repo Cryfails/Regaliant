@@ -173,7 +173,7 @@ pub fn feed(index: u64, bufs: Vec<(u64, u32)>) {
 /// The committer takes submission `index`.
 pub fn offer(index: u64, bufs: &[(u64, u32)]) {
     {
-        let mut g = flightrec::lock_c2(&SH);
+        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
         g.inbox.entry(index).or_insert_with(|| bufs.to_vec());
         g.popped = g.popped.max(index);
     }
@@ -184,7 +184,7 @@ pub fn offer(index: u64, bufs: &[(u64, u32)]) {
 /// state at that submission's start. Returns the new generation.
 pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
     let gn = {
-        let mut g = flightrec::lock_c2(&SH);
+        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
         g.gn += 1;
         g.active = true;
         drop_entries(std::mem::take(&mut g.pieces));
@@ -253,7 +253,7 @@ fn flightrec_span(span: &mut (u8, u64), col: u8) {
 
 fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
     let t0 = Instant::now();
-    let mut g = flightrec::lock_c2(&SH);
+    let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
     loop {
         if g.gn != gn || !g.active {
             *wait_ns += t0.elapsed().as_nanos() as u64;
@@ -302,7 +302,7 @@ fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
 /// The committer is done with the piece `take` gave it.
 pub fn finish(gn: u64) {
     {
-        let mut g = flightrec::lock_c2(&SH);
+        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
         if g.gn != gn {
             return;
         }
@@ -678,7 +678,7 @@ pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
             }
         }
     }
-    let g = flightrec::lock_c2(&SH);
+    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
     if g.gn != gn {
         return 0;
     }
@@ -712,7 +712,7 @@ pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
 pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
     let mut n = 0u64;
     {
-        let mut g = flightrec::lock_c2(&SH);
+        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
         if g.gn != gn {
             return 0;
         }
@@ -747,7 +747,7 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
 /// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none, and
 /// the oldest `p0` of the versions queued pieces hold: the write history before it is no longer needed.
 pub fn history_floor(now: u64) -> u64 {
-    let g = flightrec::lock_c2(&SH);
+    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
     let claimed = g.pieces.iter().filter(|e| e.s0 != 0 && matches!(e.st, St::Recording | St::Done(_) | St::Committing)).map(|e| e.s0).min().unwrap_or(now);
     // (S3b-2: back to the oldest version a queued piece may take or make: its inputs are checked
     // against the writes since it was planned, and a served read against those since its batch.)
@@ -791,7 +791,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
 
 /// Whether the planner has begun planning submission `index` in generation `gn`.
 pub fn planned(gn: u64, index: u64) -> bool {
-    let g = flightrec::lock_c2(&SH);
+    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
     g.gn == gn && g.planned >= index
 }
 

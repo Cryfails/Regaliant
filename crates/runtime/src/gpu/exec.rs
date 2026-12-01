@@ -655,6 +655,40 @@ pub(crate) fn fclr_report(flips: f64) -> Option<String> {
     ))
 }
 
+/// The lane DCL counters of the core2 line (deferred clears at `tune core2_aclr` 2, S4 at `core2_x3i` 1): None
+/// while `core2_aclr` is not 2, `core2_x3i` is 0 and every counter is 0.
+pub(crate) fn dcl_report(flips: f64) -> Option<String> {
+    let c: Vec<u64> = DCL.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    let (aclr, x3i) = (super::tune::core2_aclr(), super::tune::core2_x3i());
+    if aclr != 2 && x3i == 0 && c.iter().all(|&n| n == 0) {
+        return None;
+    }
+    let per = |i: usize| c[i] as f64 / flips;
+    Some(format!(
+        "deferred clear counters (tune core2_aclr {aclr}, core2_x3i {x3i}): first uses a flip {:.2}, of them recorded (resolving and clean) {:.2}; deferred clears a flip: at resolve {:.2}, at claim {:.2}; kept on the old path by: first use not resolving or not clean {:.2}, surface metadata not claimed {:.2}, metadata claimed earlier {:.2}; at commit a flip: pieces with deferred clears or S4 keys {:.2}, clears taken {:.2}, found gone {:.2}, ClearChanged claimed elsewhere {:.2}; pre-resolves run a flip {:.2}; core2 x3i (ImagePending resolve at commit): pieces a flip {:.2}, keys a flip {:.2}; refused by: first use not resolving or not clean {:.2}, value unknown {:.2}, overwrite {:.2}, image or metadata missing {:.2}, recorded without the first-use record {:.2}; failed at the final lock {:.2}",
+        per(D_FIRST_ALL),
+        per(D_FIRST_REC),
+        per(D_DEF_RESOLVE),
+        per(D_DEF_CLAIM),
+        per(D_REF_FIRST),
+        per(D_REF_SURF),
+        per(D_REF_CLAIMED),
+        per(D_COMMIT_PIECES),
+        per(D_COMMIT_TAKEN),
+        per(D_COMMIT_GONE),
+        per(D_COMMIT_CLAIMED),
+        per(D_PRE_RUNS),
+        per(D_S4_PIECES),
+        per(D_S4_KEYS),
+        per(D_S4_REF_FIRST),
+        per(D_S4_REF_UNKNOWN),
+        per(D_S4_REF_OVER),
+        per(D_S4_REF_MISSING),
+        per(D_S4_REF_NOREC),
+        per(D_S4_FAIL)
+    ))
+}
+
 /// `DS_CLEAR_CHECK=1`: fast clears with known values are checked as `DS_GPU_VERIFY=1` checks
 /// them (the GPU work drained first, the metadata read back), every layer of a layered run, and
 /// nothing else of that mode's (it slows a boot to a crawl).
@@ -26972,6 +27006,24 @@ impl Exec {
         let xq = (std::mem::take(&mut self.xq_dep), std::mem::take(&mut self.xq_why), std::mem::take(&mut self.xq_img));
         let cw = std::mem::take(&mut self.cpu_wait).max(std::mem::take(&mut self.cpu_dep_seq));
         Deps { xq, cpu_wait: if cw > done_seq() { cw } else { 0 } }
+    }
+
+    /// Core2 (lane DCL), on the committer's executor: the fast clears `clears` (taken from the cache at the commit
+    /// of a piece, `Images::take_at_commit`) are recorded, to be submitted before the piece's batches. As a held
+    /// resolve does for its own clears; it does not touch the resume count, the run guard or the resolve site.
+    /// Check mode (`DS_GPU_VERIFY`, `DS_CLEAR_CHECK`): the GPU work is drained first and the metadata compared.
+    pub(super) fn core2_pre_resolve(&mut self, clears: Vec<super::images::FastClear>) {
+        let check = verify::enabled() || clear_check();
+        self.end_rendering();
+        if check {
+            self.flush_for("fast clear");
+            if self.stopped {
+                return;
+            }
+        }
+        CLEAR_VIA.with(|v| v.set("core2 pre-resolve"));
+        self.record_fast_clears(clears, check);
+        dcl_add(D_PRE_RUNS, 1);
     }
 
     /// Core2, the cpu_fx rule: the batch of this executor's latest CP effect, when its CPU action

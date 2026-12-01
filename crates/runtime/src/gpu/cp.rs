@@ -11948,6 +11948,14 @@ impl Cp {
         self.submit_gpu("core2 piece");
     }
 
+    /// Core2 (lane DCL): the committer records the fast clears of a piece it took (`Exec::core2_pre_resolve`); the
+    /// caller submits them (`core2_submit`) before the piece's batches are pushed.
+    pub(super) fn core2_pre_resolve(&mut self, clears: Vec<super::images::FastClear>) {
+        if let Some(e) = self.exec.as_mut() {
+            e.core2_pre_resolve(clears);
+        }
+    }
+
     /// Whether `core2_submit` would find nothing to submit: no open batch (Y.4).
     pub(super) fn core2_open_empty(&self) -> bool {
         self.exec.as_ref().map_or(true, |e| e.core2_open_empty())

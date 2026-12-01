@@ -550,6 +550,10 @@ pub fn report() -> String {
     if let Some(l) = super::exec::fclr_report(flips) {
         extra.push_str(&format!("; {l}"));
     }
+    // (Lane DCL: only while `tune core2_aclr` is 2, `core2_x3i` is not 0 or a counter is not 0.)
+    if let Some(l) = super::exec::dcl_report(flips) {
+        extra.push_str(&format!("; {l}"));
+    }
     let vend = copy::vend_report(flips);
     if !vend.is_empty() {
         extra.push_str(&format!("; {vend}"));

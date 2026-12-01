@@ -511,6 +511,12 @@ impl Committer {
                 }
             }
         }
+        // (Lane DCL: the clears the commit took for the piece, deferred or S4, come before its batches: recorded by the
+        // committer's executor between batches and submitted alone. With none, nothing here runs.)
+        if !pre_clears.is_empty() {
+            cp.core2_pre_resolve(std::mem::take(&mut pre_clears));
+            cp.core2_submit();
+        }
         {
             let _who = exec::who_scope(Who::Piece(p.id));
             // The forward entries its writes ended go, before its batches are queued (`forward::

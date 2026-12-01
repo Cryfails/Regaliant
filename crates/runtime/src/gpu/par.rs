@@ -275,6 +275,16 @@ pub struct Run {
     /// chunk it recorded and goes on, whoever holds the turn pushes the parked chunks in order; 2
     /// also the order check): fixed for the run so it never mixes methods.
     commit_mode: u8,
+    /// Turn hold instrument (`tune cp_phases` 2): on for this run, the first recorded and committed and the last committed (ns from the
+    /// plan, MAX for none), the longest recording, the commands, main's collect time, per chunk the time it was parked.
+    th: bool,
+    th_first_rec: AtomicU64,
+    th_first_commit: AtomicU64,
+    th_last_commit: AtomicU64,
+    th_maxrec: AtomicU64,
+    th_cmds: AtomicU64,
+    th_collect: AtomicU64,
+    th_park: Vec<AtomicU64>,
     /// Per chunk (empty at mode 0): its packed batches waiting for their push (`park`, `drain`).
     parked: Mutex<Vec<Option<Parked>>>,
     /// Mode 2 only: the next chunk index the pushes expect, the highest batch sequence of the run's
@@ -627,6 +637,14 @@ impl Run {
             steal_lock: Mutex::new(()),
             steal_cv: Condvar::new(),
             commit_mode,
+            th: super::tune::cp_phases() == 2,
+            th_first_rec: AtomicU64::new(u64::MAX),
+            th_first_commit: AtomicU64::new(u64::MAX),
+            th_last_commit: AtomicU64::new(0),
+            th_maxrec: AtomicU64::new(0),
+            th_cmds: AtomicU64::new(0),
+            th_collect: AtomicU64::new(0),
+            th_park: (0..if commit_mode != 0 && super::tune::cp_phases() == 2 { n } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
             parked: Mutex::new(if commit_mode != 0 { (0..n).map(|_| None).collect() } else { Vec::new() }),
             ord_next: AtomicUsize::new(0),
             ord_floor: AtomicU64::new(0),
@@ -667,11 +685,14 @@ impl Run {
                 break;
             }
             let Some(p) = g.get_mut(c).and_then(|x| x.take()) else { break };
+            let mut th = ThHold::begin(self, if self.th { (self.born.elapsed().as_nanos() as u64).saturating_sub(self.th_park.get(c).map_or(0, |x| x.load(Ordering::Relaxed))) } else { 0 });
             if self.commit_mode == 2 {
                 self.order_pre(c);
             }
             let t = std::time::Instant::now();
+            let thm = th_mark();
             let (first, last) = super::exec::push_packed(p.packed);
+            th_batch(thm);
             COMMIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             COMMIT[if main { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             if self.commit_mode == 2 {
@@ -680,9 +701,12 @@ impl Run {
             let stopped = p.stopped;
             self.results.lock()[c] = Some(Done { stopped, state: p.pre.state, last, why: p.pre.why, costs: p.pre.costs, writes: p.pre.writes, held: None, worker: 0 });
             self.posted.store(c + 1, Ordering::Release);
+            let thw = th_t();
             if !(stopped.is_none() && self.pass_turn(c + 2, false)) {
                 self.notify();
             }
+            th_add(TH_WAKE, thw);
+            th.finish();
             if stopped.is_some() {
                 break;
             }
@@ -701,6 +725,9 @@ impl Run {
             return;
         }
         COMMIT[1].fetch_add(1, Ordering::Relaxed);
+        if let Some(x) = self.th_park.get(i) {
+            x.store(self.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         g[i] = Some(p);
         self.drain_locked(&mut g, false);
     }
@@ -1101,6 +1128,9 @@ impl Run {
             t.elapsed().as_nanos() as u64
         };
         WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+        if self.th {
+            self.th_collect.fetch_add(ns, Ordering::Relaxed);
+        }
         let d = self.results.lock()[i].take().expect("parallel chunk posted twice");
         (d, ns)
     }
@@ -1219,6 +1249,143 @@ static TURNQ: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// 8 across events, 9 refused by the pack, 10 dropped at a cancel, 11 stops for no batch slot with
 /// batches parked, 12 flips at the reset, 13 to 15 unused].
 pub(super) static COMMIT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Turn hold instrument (`tune cp_phases` 2, test only; cumulative, ns except counts): [0 chunks, 1 recording, 2 wait for turn,
+/// 3 hold, 4 seq, 5 lock, 6 batch, 7 wb, 8 lbl, 9 push, 10 wake, 11 other, 12 runs, 13 first recorded, 14 first commit, 15 last
+/// commit (all from the run's plan), 16 main's collect, 17 commands, 18 chunks in the runs, 19 longest chunk recording].
+pub(super) const TH_N: usize = 20;
+pub(super) static TH: [AtomicU64; TH_N] = [const { AtomicU64::new(0) }; TH_N];
+/// The window's baseline for the status line: the TH counters and the flip count at the last print.
+static TH_BASE: Mutex<[u64; TH_N + 1]> = Mutex::new([0; TH_N + 1]);
+/// Pieces of a hold (`th_ns`): seq, lock, batch, wb, lbl, push, wake.
+pub(super) const TH_SEQ: usize = 0;
+pub(super) const TH_LOCK: usize = 1;
+pub(super) const TH_BATCH: usize = 2;
+pub(super) const TH_WB: usize = 3;
+pub(super) const TH_LBL: usize = 4;
+pub(super) const TH_PUSH: usize = 5;
+pub(super) const TH_WAKE: usize = 6;
+thread_local! {
+    /// This thread holds a chunk's turn and the instrument is on.
+    static TH_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TH_ACC: std::cell::Cell<[u64; 7]> = const { std::cell::Cell::new([0; 7]) };
+    static TH_WAIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// A clock read only while this thread holds a turn with the instrument on (else one load and a branch).
+#[inline]
+pub(super) fn th_t() -> Option<std::time::Instant> {
+    if TH_ON.with(|c| c.get()) { Some(std::time::Instant::now()) } else { None }
+}
+/// Adds `ns` to piece `k` of the hold.
+#[inline]
+pub(super) fn th_ns(k: usize, ns: u64) {
+    TH_ACC.with(|a| {
+        let mut v = a.get();
+        v[k] += ns;
+        a.set(v);
+    });
+}
+/// Adds the time since `t` to piece `k`; the ns (0 when off).
+#[inline]
+pub(super) fn th_add(k: usize, t: Option<std::time::Instant>) -> u64 {
+    match t {
+        Some(t) => {
+            let ns = t.elapsed().as_nanos() as u64;
+            th_ns(k, ns);
+            ns
+        }
+        None => 0,
+    }
+}
+/// Start of a span whose own work is the "batch" piece: what the pieces timed inside it do not cover.
+#[inline]
+pub(super) fn th_mark() -> Option<(std::time::Instant, [u64; 7])> {
+    if TH_ON.with(|c| c.get()) { Some((std::time::Instant::now(), TH_ACC.with(|a| a.get()))) } else { None }
+}
+#[inline]
+pub(super) fn th_batch(m: Option<(std::time::Instant, [u64; 7])>) {
+    if let Some((t, a0)) = m {
+        let a1 = TH_ACC.with(|a| a.get());
+        let inner: u64 = [TH_SEQ, TH_LOCK, TH_WB, TH_PUSH].iter().map(|&k| a1[k] - a0[k]).sum();
+        th_ns(TH_BATCH, (t.elapsed().as_nanos() as u64).saturating_sub(inner));
+    }
+}
+/// One chunk's hold of the turn, from taking it to passing it (`finish`; also on drop).
+struct ThHold<'a> {
+    run: &'a Run,
+    t: Option<std::time::Instant>,
+    wait: u64,
+}
+impl<'a> ThHold<'a> {
+    fn begin(run: &'a Run, wait: u64) -> ThHold<'a> {
+        let on = run.th && !TH_ON.with(|c| c.get());
+        if on {
+            TH_ON.with(|c| c.set(true));
+            TH_ACC.with(|a| a.set([0; 7]));
+        }
+        ThHold { run, t: on.then(std::time::Instant::now), wait }
+    }
+    fn discard(&mut self) {
+        if self.t.take().is_some() {
+            TH_ON.with(|c| c.set(false));
+        }
+    }
+    fn finish(&mut self) {
+        let Some(t) = self.t.take() else { return };
+        let hold = t.elapsed().as_nanos() as u64;
+        let a = TH_ACC.with(|a| a.get());
+        TH_ON.with(|c| c.set(false));
+        let other = hold.saturating_sub(a.iter().sum());
+        TH[0].fetch_add(1, Ordering::Relaxed);
+        TH[2].fetch_add(self.wait, Ordering::Relaxed);
+        TH[3].fetch_add(hold, Ordering::Relaxed);
+        for k in 0..7 {
+            TH[4 + k].fetch_add(a[k], Ordering::Relaxed);
+        }
+        TH[11].fetch_add(other, Ordering::Relaxed);
+        let at = self.run.born.elapsed().as_nanos() as u64;
+        self.run.th_first_commit.fetch_min(at, Ordering::Relaxed);
+        self.run.th_last_commit.fetch_max(at, Ordering::Relaxed);
+    }
+}
+impl Drop for ThHold<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        let first = self.th_first_commit.load(Ordering::Relaxed);
+        if !self.th || first == u64::MAX {
+            return;
+        }
+        let fr = self.th_first_rec.load(Ordering::Relaxed);
+        TH[12].fetch_add(1, Ordering::Relaxed);
+        TH[13].fetch_add(if fr == u64::MAX { 0 } else { fr }, Ordering::Relaxed);
+        TH[14].fetch_add(first, Ordering::Relaxed);
+        TH[15].fetch_add(self.th_last_commit.load(Ordering::Relaxed), Ordering::Relaxed);
+        TH[16].fetch_add(self.th_collect.load(Ordering::Relaxed), Ordering::Relaxed);
+        TH[17].fetch_add(self.th_cmds.load(Ordering::Relaxed), Ordering::Relaxed);
+        TH[18].fetch_add(self.chunks.len() as u64, Ordering::Relaxed);
+        TH[19].fetch_add(self.th_maxrec.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+/// The status line of the window since the last print (`tune cp_phases` 2; zeros otherwise).
+fn th_line() -> String {
+    let now: [u64; TH_N + 1] = std::array::from_fn(|k| if k < TH_N { TH[k].load(Ordering::Relaxed) } else { super::FRAMES.load(Ordering::Relaxed) });
+    let mut b = TH_BASE.lock();
+    let d: [u64; TH_N + 1] = std::array::from_fn(|k| now[k].saturating_sub(b[k]));
+    *b = now;
+    drop(b);
+    let d = if super::tune::cp_phases() == 2 { d } else { [0; TH_N + 1] };
+    let fl = d[TH_N].max(1) as f64;
+    let m = |k: usize| d[k] as f64 / 1e6 / fl;
+    let runs = d[12].max(1) as f64;
+    format!(
+        "    turn hold: chunks {} rec {:.3} wait {:.3} hold {:.3} (seq {:.3} lock {:.3} batch {:.3} wb {:.3} lbl {:.3} push {:.3} wake {:.3} other {:.3}) ms a flip | runs {} first rec {:.3} first commit {:.3} last commit {:.3} collect {:.3} ms a flip | per run: cmds {:.1} chunks {:.2} max rec {:.3} ms last commit {:.3} ms\n",
+        d[0], m(1), m(2), m(3), m(4), m(5), m(6), m(7), m(8), m(9), m(10), m(11), d[12], m(13), m(14), m(15), m(16),
+        d[17] as f64 / runs, d[18] as f64 / runs, d[19] as f64 / 1e6 / runs, d[15] as f64 / 1e6 / runs
+    )
+}
 /// Order faults (`tune turn_commit` 2) by kind (`FAULT_KINDS`).
 static ORDER_FAULTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const FAULT_KINDS: [&str; 5] = ["out of order", "before an earlier part", "before its turn", "before main's work", "lost commit"];
@@ -1613,7 +1780,15 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         lap(1, &mut t);
         let fr = if k == 0 && super::flightrec::on() { super::flightrec::now() } else { 0 };
         let c0 = if steal { tsc() } else { 0 };
+        let th_rt = run.th.then(std::time::Instant::now);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+        if let Some(t) = th_rt {
+            let ns = t.elapsed().as_nanos() as u64;
+            TH[1].fetch_add(ns, Ordering::Relaxed);
+            run.th_maxrec.fetch_max(ns, Ordering::Relaxed);
+            run.th_first_rec.fetch_min(run.born.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            run.th_cmds.fetch_add(cp.chunk_cmds, Ordering::Relaxed);
+        }
         if run.guard == 2 && cp.run_guard_would() {
             run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
         }
@@ -1738,6 +1913,7 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
                 w.store(true, Ordering::Release);
             }
         }
+        let th_w = run.th.then(std::time::Instant::now);
         if !ready() {
             let tw_rc = rc.then(std::time::Instant::now);
             let fr_turn = if fr != 0 { super::flightrec::now() } else { 0 };
@@ -1775,6 +1951,9 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
             }
         }
         let tc = rc.then(std::time::Instant::now);
+        if let Some(t) = th_w {
+            TH_WAIT.with(|c| c.set(t.elapsed().as_nanos() as u64));
+        }
         commit(run, i, cp, stopped, failed, state, pre, from, gated, seg);
         if let Some(tc) = tc {
             super::runcensus::chunk_end(run.id, tc.elapsed().as_nanos() as u64, rec_ns);
@@ -1866,6 +2045,7 @@ fn commit(run: &Run, i: usize, cp: parking_lot::MutexGuard<'_, Cp>, stopped: Opt
 #[allow(clippy::too_many_arguments)]
 fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>, from: u64, gated: Option<super::exec::HeldChunk>, seg: Option<(Arc<Steal>, usize, u64, u64)>, keep: &std::cell::Cell<bool>) {
     let mut t = std::time::Instant::now();
+    let mut th = ThHold::begin(run, TH_WAIT.with(|c| c.take()));
     let granted = run.turn.load(Ordering::Acquire) > i;
     // (`tune run_events`: at its turn every earlier part's writes are known; a CPU read after an
     // event of what one writes drops the chunk, recorded by the main command processor from its
@@ -1874,10 +2054,12 @@ fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, st
     let stopped = if ev_drop { Some(from) } else { stopped };
     if run.turn_mode == 2 && run.commit_mode == 0 && granted && !failed && !ev_drop && seg.is_none() && i + 1 < run.chunks.len() && run.words[i + 1].compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // The next chunk spins through this commit and takes its turn without a wake-up.
+        let thw = th_t();
         if crate::ginst::on4() {
             run.inst_turn[i + 1].store(crate::ginst::tsc().max(1), Ordering::Relaxed);
         }
         unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(run.words[i + 1].as_ptr() as *const core::ffi::c_void) };
+        th_add(TH_WAKE, thw);
         TURNQ[7].fetch_add(1, Ordering::Relaxed);
     }
     if !granted || failed || ev_drop {
@@ -1889,6 +2071,7 @@ fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, st
         }
     }
     if !granted {
+        th.discard();
         return;
     }
     // (A gated run never goes across events, `Cp::pipe_not`: never both drops.)
@@ -1910,7 +2093,9 @@ fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, st
         // (`tune rc3_label`: the labels are posted after the chunk's batches took their sequences, held or not
         // (`seam_resume` 4); the main command processor attaches them behind those sequences.)
         if run.label != 0 {
+            let thl = th_t();
             run.post_labels(i, cp.take_labels());
+            th_add(TH_LBL, thl);
         }
         Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
     } else {
@@ -1920,7 +2105,9 @@ fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, st
         let writes = if super::runprobe::on() || super::tune::past_runs() || (run.ev.is_some() && stopped.is_some()) { cp.worker_writes() } else { Default::default() };
         let last = submit_chunk(run, i, &mut cp, stopped, seg.is_none(), keep);
         if run.label != 0 {
+            let thl = th_t();
             run.post_labels(i, cp.take_labels());
+            th_add(TH_LBL, thl);
         }
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
@@ -1941,9 +2128,12 @@ fn commit_inner(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, st
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
     // (The next chunk follows this one's end directly; else the notify is main's, for the posting.)
+    let thw = th_t();
     if !(stopped.is_none() && run.pass_turn(i + 2, false)) {
         run.notify();
     }
+    th_add(TH_WAKE, thw);
+    th.finish();
     // (`tune turn_commit`: the chunks parked behind it that its end gave their turn.)
     if let Some(mut g) = pg {
         run.drain_locked(&mut g, false);
@@ -2140,6 +2330,13 @@ fn submit_chunk(run: &Run, i: usize, cp: &mut Cp, stopped: Option<u64>, plain: b
 
 /// `Cp::worker_submit`, its time counted by the run census.
 fn submit_timed(cp: &mut Cp) -> Option<u64> {
+    let thm = th_mark();
+    let r = submit_timed0(cp);
+    th_batch(thm);
+    r
+}
+
+fn submit_timed0(cp: &mut Cp) -> Option<u64> {
     if super::runcensus::active() {
         let t = std::time::Instant::now();
         let r = cp.worker_submit();
@@ -2466,7 +2663,7 @@ pub fn status() -> String {
             )
         }
     };
-    past + &commit_line + &turns + &steals + &share + &format!(
+    past + &commit_line + &th_line() + &turns + &steals + &share + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),

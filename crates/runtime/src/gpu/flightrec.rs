@@ -704,7 +704,9 @@ const F_PC: usize = F_PH + NPH;
 /// submission to Vulkan, then the queue time of the frame's first title submission (the one after
 /// the previous flip's; 0: not known) (`tune ingest`).
 const F_CEN: usize = F_PC + NPC_COUNTS;
-const F_W: usize = F_CEN + 8;
+/// The turn hold instrument's cumulative counters (`par::TH`, `tune cp_phases` 2).
+const F_TH: usize = F_CEN + 8;
+const F_W: usize = F_TH + super::par::TH_N;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -721,6 +723,11 @@ pub fn cp_flip(n: u64, sub: u64) {
     f.at(n, F_WK_TURN).store(WK_TURN.load(R), R);
     f.at(n, F_WK_CHUNKS).store(WK_CHUNKS.load(R), R);
     f.at(n, F_WK_MAX).store(WK_MAX.swap(0, R), R);
+    if super::tune::cp_phases() == 2 {
+        for k in 0..super::par::TH_N {
+            f.at(n, F_TH + k).store(super::par::TH[k].load(R), R);
+        }
+    }
     let l = LONG.lock().take().map_or_else(ChunkDetail::default, |x| x.1);
     f.at(n, F_L).store(l.cmds as u64, R);
     f.at(n, F_L + 1).store(l.first, R);
@@ -961,6 +968,8 @@ struct Flip {
     wk_turn: u64,
     wk_chunks: u64,
     wk_max: u64,
+    /// The turn hold instrument's deltas (`par::TH`; zeros unless `tune cp_phases` 2).
+    th: [u64; super::par::TH_N],
     /// The longest chunk's commands, first packet, slowest command's opcode and kind, its
     /// time and the chunk's planned time (ms; 0: not planned at measured costs).
     wl_cmds: u64,
@@ -1348,6 +1357,7 @@ pub fn report(at_flip: u64) -> String {
             wk_turn: dl(F_WK_TURN),
             wk_chunks: dl(F_WK_CHUNKS),
             wk_max: if cp_ok { load(r, n, F_WK_MAX) } else { 0 },
+            th: std::array::from_fn(|k| dl(F_TH + k)),
             wl_cmds: if cp_ok { load(r, n, F_L) } else { 0 },
             wl_first: if cp_ok { load(r, n, F_L + 1) } else { 0 },
             wl_op: lop as u32,
@@ -1856,6 +1866,10 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     }
     // (`tune gate_inst` bit 1: the head phase columns, in ms from flip N-1's command processor stamp.)
     let ginst = flips.iter().any(|x| !x.gcols.is_empty());
+    let thc = super::tune::cp_phases() == 2;
+    if thc {
+        out.push_str(",th_n,th_rec,th_wait,th_hold,th_seq,th_lock,th_batch,th_wb,th_lbl,th_push,th_wake,th_other,tr_n,tr_first_rec,tr_first_commit,tr_last_commit,tr_collect,tr_cmds,tr_chunks,tr_maxrec");
+    }
     if ginst {
         out.push_str(",g_sub1_take,g_wait_beg,g_wait_end,g_wait_kind,g_wait_sub,g_wait_seq,g_wait_q,g_b_close,g_b_submit,g_b_gbeg,g_b_gend,g_true,g_writer,g_pv,g_pv_seq,g_pv_gend,g_flipb_gend");
     }

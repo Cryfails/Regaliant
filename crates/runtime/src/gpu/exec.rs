@@ -11407,7 +11407,11 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         crate::thread::spawn_host("gpu-release", 1 << 20, Box::new(|| releaser_thread(0))).expect("gpu release thread");
         crate::thread::spawn_host("gpu-release-c", 1 << 20, Box::new(|| releaser_thread(1))).expect("gpu release thread");
     });
+    // (`tune cp_phases` 2: the turn hold's pieces, `par::th_t`: the lock waits and the wake of the submission thread apart, the rest the sequence.)
+    let (th0, mut thin) = (super::par::th_t(), 0u64);
+    let tl = super::par::th_t();
     let mut q = BATCHES.lock();
+    thin += super::par::th_add(super::par::TH_LOCK, tl);
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
     if super::flightrec::on() {
         super::flightrec::batch_closed(seq, name, on_c);
@@ -11438,7 +11442,9 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     let mut submit = Some(submit);
     let hold_mine = HOLDING.with(|h| h.get());
     if hold_mine || HOLD_ON.load(Ordering::Acquire) {
+        let tl = super::par::th_t();
         let mut h = HELD.lock();
+        thin += super::par::th_add(super::par::TH_LOCK, tl);
         if hold_mine && h.is_none() {
             *h = Some(Vec::new());
             HOLD_ON.store(true, Ordering::Release);
@@ -11450,11 +11456,15 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         }
     }
     if let Some(submit) = submit {
+    let tl = super::par::th_t();
     let mut sq = SUBMIT_Q.lock();
+    thin += super::par::th_add(super::par::TH_LOCK, tl);
     if super::tune::submit_thread() || !sq.is_empty() || lanes_on() {
         sq.push_back((seq, Box::new(submit), std::time::Instant::now()));
         drop(sq);
+        let tn = super::par::th_t();
         SUBMIT_CV.notify_one();
+        thin += super::par::th_add(super::par::TH_PUSH, tn);
     } else {
         drop(sq);
         if let Some(s) = submit(seq) {
@@ -11476,6 +11486,9 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     }
     q.push_back(Batch { seq, fence, on_c, actions, checks, name: name.to_string(), gpu_labels });
     BATCHES_CV.notify_one();
+    if let Some(t) = th0 {
+        super::par::th_ns(super::par::TH_SEQ, (t.elapsed().as_nanos() as u64).saturating_sub(thin));
+    }
     seq
 }
 
@@ -11527,6 +11540,12 @@ impl Drop for HeldPush {
 
 /// The batches in `HELD` go to the submission queue together, under one lock and one wake (a no-op when none wait).
 fn held_flush() {
+    let t = super::par::th_t();
+    held_flush0();
+    super::par::th_add(super::par::TH_PUSH, t);
+}
+
+fn held_flush0() {
     if !HOLD_ON.load(Ordering::Acquire) {
         return;
     }
@@ -17383,7 +17402,10 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         }
         let lists = b.lists;
         let on_c = b.on_c;
-        let mut cpu_wait = b.cpu_wait.max(super::fe2::fallback_newest_pending());
+        let thw = super::par::th_t();
+        let fnp = super::fe2::fallback_newest_pending();
+        super::par::th_add(super::par::TH_WB, thw);
+        let mut cpu_wait = b.cpu_wait.max(fnp);
         if cpu_wait > 0 {
             CPU_WAIT_REQ.fetch_max(cpu_wait, Ordering::SeqCst);
             if DONE_ATOMIC.load(Ordering::SeqCst) >= cpu_wait {
@@ -26572,7 +26594,10 @@ impl Exec {
             // `submit_for` registers it.)
             // (After batches whose write-backs without an import the CPU has not stored yet: their
             // stores first, `fe2::fallback_newest_pending`.)
-            let mut cpu_wait = b.cpu_wait.max(super::fe2::fallback_newest_pending());
+            let thw = super::par::th_t();
+            let fnp = super::fe2::fallback_newest_pending();
+            super::par::th_add(super::par::TH_WB, thw);
+            let mut cpu_wait = b.cpu_wait.max(fnp);
             if cpu_wait > 0 {
                 CPU_WAIT_REQ.fetch_max(cpu_wait, Ordering::SeqCst);
                 if DONE_ATOMIC.load(Ordering::SeqCst) >= cpu_wait {

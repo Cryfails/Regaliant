@@ -30,6 +30,7 @@ use super::super::ranges::Ranges;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A piece's position write log: (packet, address, bytes), in the order the writes were noted.
 pub type WLog = Vec<(u64, u64, u64)>;
@@ -66,7 +67,7 @@ pub enum Match {
 
 enum VState {
     /// Passed its checks; its batch is not pushed yet (or not found yet).
-    Pending { pos: u64, log: Arc<WLog>, run: bool },
+    Pending { pos: u64, log: Arc<WLog>, run: bool, seq: Arc<AtomicU64> },
     /// Confirmed: the sequence of the batch holding its dispatch, its packet, its piece's log.
     Conf { seq: u64, pos: u64, log: Arc<WLog> },
     Refused,
@@ -113,12 +114,16 @@ impl VersionTable {
         }
     }
 
-    fn set_pending(&mut self, vid: u64, pos: u64, log: Arc<WLog>, run: bool) {
-        self.put(vid, VState::Pending { pos, log, run });
+    fn set_pending(&mut self, vid: u64, pos: u64, log: Arc<WLog>, run: bool, seq: &Arc<AtomicU64>) {
+        self.put(vid, VState::Pending { pos, log, run, seq: seq.clone() });
         self.pending.push(vid);
     }
 
     fn refuse(&mut self, vid: u64, why: usize) {
+        // (`tune core2_vend`: the planner reads the cell; a refused version is never ended.)
+        if let Some(VState::Pending { seq, .. }) = self.map.get(&vid) {
+            seq.store(u64::MAX, Ordering::Release);
+        }
         self.put(vid, VState::Refused);
         copy::count(K_VR + why);
     }
@@ -144,7 +149,8 @@ impl VersionTable {
             let map = &self.map;
             let Some(i) = self.pending.iter().rposition(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if *p == pos)) else { continue };
             let vid = self.pending.remove(i);
-            if let Some(VState::Pending { pos, log, run }) = self.map.remove(&vid) {
+            if let Some(VState::Pending { pos, log, run, seq: cell }) = self.map.remove(&vid) {
+                cell.store(seq, Ordering::Release);
                 copy::count(K_CONF);
                 if run {
                     copy::count(K_CONF_RUN);
@@ -233,8 +239,11 @@ impl VersionTable {
     pub(super) fn confirm_recorded(&mut self, p: &Piece, upto: u64, wlog: &Arc<WLog>) {
         for v in p.versions.list.iter().filter(|v| v.pos < upto) {
             match self.why_not(p, v, wlog) {
-                None => self.set_pending(v.id, v.pos, wlog.clone(), false),
-                Some(r) => self.refuse(v.id, r),
+                None => self.set_pending(v.id, v.pos, wlog.clone(), false, &v.seq),
+                Some(r) => {
+                    v.seq.store(u64::MAX, Ordering::Release);
+                    self.refuse(v.id, r)
+                }
             }
         }
     }
@@ -249,8 +258,11 @@ impl VersionTable {
                 Match::Agree => self.why_not_inputs(v, log),
             };
             match why {
-                None => self.set_pending(v.id, v.pos, log.clone(), true),
-                Some(r) => self.refuse(v.id, r),
+                None => self.set_pending(v.id, v.pos, log.clone(), true, &v.seq),
+                Some(r) => {
+                    v.seq.store(u64::MAX, Ordering::Release);
+                    self.refuse(v.id, r)
+                }
             }
         }
     }

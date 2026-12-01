@@ -1370,6 +1370,8 @@ struct Live {
     unsure: bool,
     /// The version (None: refused). Its `piece` is set when its piece is cut.
     ver: Option<Arc<Version>>,
+    /// `tune core2_vend`: memory differed at the last test; not read again until `done_seq` passes this.
+    retry: u64,
 }
 
 /// An open piece: packets from `from` on.
@@ -1452,6 +1454,8 @@ struct Planner {
     snap: Arc<[Arc<Version>]>,
     snap_min: u64,
     snap_dirty: bool,
+    /// `tune core2_vend`: `done_seq` at the last walk.
+    vend_done: u64,
     /// The compute queues' versions the waits tagged so far found (S3b-4): carried by every later
     /// piece, until a later copy overlaps them. Shared as a sorted slice, rebuilt when it changed.
     foreign: Vec<Arc<super::cplan::CVersion>>,
@@ -1583,6 +1587,7 @@ impl Planner {
             snap: Arc::from(Vec::new()),
             snap_min: u64::MAX,
             snap_dirty: false,
+            vend_done: 0,
             foreign: Vec::new(),
             fsnap: Arc::from(Vec::new()),
             fdirty: false,
@@ -1934,6 +1939,57 @@ impl Planner {
                 self.snap_dirty = true;
             }
         }
+        let vend = super::super::tune::core2_vend();
+        if vend != 0 {
+            // (Z.4: a live version whose copy is done on the card (its batch's sequence is at or below
+            // `done_seq`) and whose words guest memory holds ends. Oldest first; the walk stops at the
+            // first copy not done. Not `note_evicted`: the reads it served are now plain memory reads.)
+            let done = super::super::exec::done_seq();
+            if vend == 2 || done != self.vend_done {
+                let t0 = Instant::now();
+                self.vend_done = done;
+                let k_max = if vend == 2 { 32 } else { 8 };
+                let mut reads = 0;
+                let mut ended: Vec<u64> = Vec::new();
+                for l in self.live.iter_mut() {
+                    if reads >= k_max {
+                        break;
+                    }
+                    let Some(v) = &l.ver else { continue };
+                    let s = v.seq.load(Ordering::Acquire);
+                    if s == u64::MAX {
+                        copy::count(copy::K_VEND_REFUSED);
+                        continue;
+                    }
+                    if s == 0 || s > done {
+                        copy::count(copy::K_VEND_NOTDONE);
+                        break;
+                    }
+                    if done < l.retry {
+                        continue;
+                    }
+                    reads += 1;
+                    copy::count(copy::K_VEND_TESTED);
+                    let mem = super::super::forward::read_guest_words(v.dst.0, v.words.len());
+                    if !mem.is_empty() && mem[..] == v.words[..] {
+                        if vend == 3 {
+                            l.retry = done + 64;
+                        } else {
+                            ended.push(l.id);
+                        }
+                    } else {
+                        copy::count(copy::K_VEND_DIFFERS);
+                        l.retry = done + 64;
+                    }
+                }
+                if !ended.is_empty() {
+                    copy::add(copy::K_VEND_ENDED, ended.len() as u64);
+                    self.live.retain(|l| !ended.contains(&l.id));
+                    self.snap_dirty = true;
+                }
+                copy::add(copy::K_VEND_NS, t0.elapsed().as_nanos() as u64);
+            }
+        }
         if self.snap_dirty {
             let mut v: Vec<Arc<Version>> = self.live.iter().filter_map(|l| l.ver.clone()).collect();
             v.sort_by_key(|x| x.dst.0);
@@ -2064,7 +2120,7 @@ impl Planner {
                 if hit_ref.get() || hit_unsure.get() {
                     copy::count(if hit_ref.get() { K_REF_THROUGH_REF } else { K_REF_THROUGH_UNSURE });
                     copy::note_refused(dst, if hit_ref.get() { 2 } else { 3 }, self.frame);
-                    self.live.push(Live { id, dst: dst_of(dst, bytes), words: None, unsure: false, ver: None });
+                    self.live.push(Live { id, dst: dst_of(dst, bytes), words: None, unsure: false, ver: None, retry: 0 });
                 } else {
                     let through = through.into_inner();
                     if !through.is_empty() {
@@ -2075,8 +2131,8 @@ impl Planner {
                     let inputs = super::super::forward::inputs_ranges(&from).to_vec();
                     let old: Arc<[u32]> = if serve { super::super::forward::read_guest_words(dst, words.len()) } else { Arc::from(Vec::new()) };
                     copy::note_dst(dst, bytes);
-                    let v = Arc::new(Version { id, piece: 0, pos: at, p0, dst: dst_of(dst, bytes), words: words.clone(), old, earlier, inputs, through, program, hash, from: Arc::new(from) });
-                    self.live.push(Live { id, dst: v.dst, words: Some(words), unsure: false, ver: Some(v.clone()) });
+                    let v = Arc::new(Version { id, piece: 0, pos: at, p0, seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), dst: dst_of(dst, bytes), words: words.clone(), old, earlier, inputs, through, program, hash, from: Arc::new(from) });
+                    self.live.push(Live { id, dst: v.dst, words: Some(words), unsure: false, ver: Some(v.clone()), retry: 0 });
                     if let Some(o) = self.open.as_mut() {
                         o.versions.push(v);
                     }
@@ -2092,7 +2148,7 @@ impl Planner {
                     copy::forget_evicted(d, bytes);
                     let id = self.next_vid;
                     self.next_vid += 1;
-                    self.live.push(Live { id, dst: (d, bytes), words: None, unsure: false, ver: None });
+                    self.live.push(Live { id, dst: (d, bytes), words: None, unsure: false, ver: None, retry: 0 });
                 }
             }
         }

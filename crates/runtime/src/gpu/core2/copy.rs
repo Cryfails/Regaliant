@@ -63,7 +63,16 @@ pub(crate) const K_GAVE_BACK_FOREIGN: usize = 35;
 /// aged out, whenever it left (Y.3).
 pub(crate) const K_AGED: usize = 36;
 pub(crate) const K_WANT_AGED: usize = 37;
-const N: usize = 38;
+/// Live versions the planner ended (`tune core2_vend`), versions whose memory it read, those kept
+/// because memory differs, passes that stopped at a copy not done, entries seen refused at commit, and
+/// the ns the walk took.
+pub(crate) const K_VEND_ENDED: usize = 38;
+pub(crate) const K_VEND_TESTED: usize = 39;
+pub(crate) const K_VEND_DIFFERS: usize = 40;
+pub(crate) const K_VEND_NOTDONE: usize = 41;
+pub(crate) const K_VEND_REFUSED: usize = 42;
+pub(crate) const K_VEND_NS: usize = 43;
+const N: usize = 44;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -158,6 +167,25 @@ pub(super) fn note_aged(a: u64, n: u64) {
 /// "live versions aged out a flip X; reads that wanted an aged-out version a flip X" (the `core2` line).
 pub fn aged_report(flips: f64) -> String {
     format!("live versions aged out a flip {:.2} (tune core2_vage {}); reads that wanted an aged-out version a flip {:.2}", c(K_AGED) as f64 / flips, super::super::tune::core2_vage(), c(K_WANT_AGED) as f64 / flips)
+}
+
+/// The `core2_vend` text for the `core2` line: empty while the tune is 0 and no counter moved.
+pub fn vend_report(flips: f64) -> String {
+    let t = super::super::tune::core2_vend();
+    if t == 0 && (K_VEND_ENDED..=K_VEND_NS).all(|i| c(i) == 0) {
+        return String::new();
+    }
+    let f = |i: usize| c(i) as f64 / flips;
+    format!(
+        "live versions ended a flip {:.2}, tested {:.2}, kept because memory differs {:.2}, kept because the copy is not done {:.2} (refused at commit {:.2}); vend ms a flip {:.3}; tune core2_vend {}",
+        f(K_VEND_ENDED),
+        f(K_VEND_TESTED),
+        f(K_VEND_DIFFERS),
+        f(K_VEND_NOTDONE),
+        f(K_VEND_REFUSED),
+        c(K_VEND_NS) as f64 / 1e6 / flips,
+        t
+    )
 }
 
 /// A stage sync in a recorder (`reads`: what is left after the served words) wants a version that

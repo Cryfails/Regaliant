@@ -8690,6 +8690,12 @@ impl Cp {
     /// its base vertex, start instance and draw index in the user SGPRs the
     /// packet names. Returns the outcome summary.
     fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> String {
+        if let Some(r) = self.ind_card_multi(indexed, p) {
+            return r;
+        }
+        if self.core2 && super::tune::core2_ind() != 0 {
+            super::core2::ind::count(super::core2::ind::I_CPU_READS);
+        }
         let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
         let id_enable = p(3) & (1 << 31) != 0;
@@ -9594,7 +9600,10 @@ impl Cp {
                 let instances = self.num_instances;
                 let mut multi: Option<std::borrow::Cow<'static, str>> = None;
                 let mut indirect: Option<String> = None;
+                // (Core2, `tune core2_ind`: the card reads the record; nothing is read here.)
+                let card_single = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { self.ind_card_single(opcode, p) } else { None };
                 let args = match opcode {
+                    op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
                     op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
@@ -9612,6 +9621,9 @@ impl Cp {
                             IDRAW_GROUP.with(|g| g.set(if !self.main_gfx { 2 } else if self.past_wait.is_some() { 1 } else { 0 }));
                             Instant::now()
                         });
+                        if self.core2 && super::tune::core2_ind() != 0 {
+                            super::core2::ind::count(super::core2::ind::I_CPU_READS);
+                        }
                         self.sync_reads_ind(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })], IAS_SINGLE);
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
@@ -11829,6 +11841,138 @@ impl Cp {
             ok = false;
         }
         (kind, ok)
+    }
+
+    /// Core2 card path (`tune core2_ind`, draft 4.2): whether the card can read the indirect
+    /// draw's records (`bytes` from `rec`, in the mirror) and its index buffer. Ok: the index
+    /// size (0 for a non-indexed draw). Err: the sub-reason of an IndCpu give-back, nothing
+    /// read; `usize::MAX`: the card path is not on.
+    fn ind_card_check(&self, indexed: bool, vtx_loc: u32, inst_loc: u32, rec: u64, bytes: u64) -> Result<u32, usize> {
+        use super::core2::ind::{S_8BIT, S_DIAG, S_INDEX0, S_SGPR, S_SPAN, S_UNSUPPORTED};
+        const GS_USER_DATA: u32 = 0x8C;
+        if !self.core2 || super::tune::core2_ind() == 0 {
+            return Err(usize::MAX);
+        }
+        let inside = |a: u64, n: u64| a >= super::resident::MIRROR_BASE && a.saturating_add(n) <= super::resident::MIRROR_END;
+        if super::capture::capturing() || super::verify::args_check_on() || super::drawring::on() || super::exec::draw::trace_args_addr() != 0 {
+            return Err(S_DIAG);
+        }
+        let mut sz = 0;
+        if indexed {
+            let Some(s) = self.index_size() else { return Err(S_8BIT) };
+            if self.index_count == 0 {
+                return Err(S_INDEX0);
+            }
+            if !inside(self.index_base, self.index_count as u64 * s as u64) {
+                return Err(S_SPAN);
+            }
+            sz = s;
+        }
+        if !inside(rec, bytes) {
+            return Err(S_SPAN);
+        }
+        if !(vtx_loc == 0 && (inst_loc == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc))) {
+            return Err(S_SGPR);
+        }
+        if self.exec_failed || !super::exec::enabled() || !super::vk::try_ctx().is_some_and(|c| c.draw_parameters) || super::shaders::cpu_args_program(super::shaders::ngg_addr(self)) {
+            return Err(S_UNSUPPORTED);
+        }
+        Ok(sz)
+    }
+
+    /// Counts an IndCpu give-back (the draw is read on the CPU as before).
+    fn ind_cpu(r: usize) {
+        if r != usize::MAX {
+            super::core2::ind::count(super::core2::ind::I_INDCPU);
+            super::core2::ind::count(super::core2::ind::I_SUB + r);
+        }
+    }
+
+    /// A single indirect draw (0x24, 0x25) the card reads: its arguments, with no record read.
+    /// The count and instances are placeholders (1); the card takes them from the record.
+    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32) -> Option<super::exec::DrawArgs> {
+        let indexed = opcode == op::DRAW_INDEX_INDIRECT;
+        let rec = if indexed { 20 } else { 16 };
+        let a = self.draw_indirect_base + p(0) as u64;
+        let (vtx_loc, mut inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
+        if inst_loc == 0 {
+            inst_loc = self.instance_offset_loc();
+        }
+        match self.ind_card_check(indexed, vtx_loc, inst_loc, a, rec) {
+            Ok(sz) => {
+                super::core2::ind::count(super::core2::ind::I_CARD);
+                Some(super::exec::DrawArgs {
+                    count: 1,
+                    instances: 1,
+                    index: indexed.then_some((self.index_base, sz)),
+                    base_vertex: None,
+                    first_instance: 0,
+                    base_inst: (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16),
+                    card: Some(super::exec::CardArgs { record: a, indexed, count: 1, stride: rec as u32, count_addr: 0 }),
+                })
+            }
+            Err(r) => {
+                Self::ind_cpu(r);
+                None
+            }
+        }
+    }
+
+    /// The multi forms on the card: the count from the packet (a draw id register gets the known
+    /// value i before each record's draw), or from memory when no draw id is needed. None: IndCpu.
+    fn ind_card_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> Option<String> {
+        let (vtx_loc, mut inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
+        if inst_loc == 0 {
+            inst_loc = self.instance_offset_loc();
+        }
+        let id = p(3) & (1 << 31) != 0 && id_loc != 0;
+        let from_mem = p(3) & (1 << 30) != 0;
+        let count = p(4);
+        let rec: u64 = if indexed { 20 } else { 16 };
+        let stride = if p(7) != 0 { p(7) as u64 } else { rec };
+        let first = self.draw_indirect_base + p(0) as u64;
+        let bytes = (count.clamp(1, 1 << 16) as u64 - 1) * stride + rec;
+        let r = if !self.core2 || super::tune::core2_ind() == 0 {
+            Err(usize::MAX)
+        } else if from_mem && id {
+            Err(super::core2::ind::S_COUNTMEM)
+        } else if from_mem && !super::vk::try_ctx().is_some_and(|c| c.draw_indirect_count) {
+            Err(super::core2::ind::S_UNSUPPORTED)
+        } else {
+            self.ind_card_check(indexed, vtx_loc, inst_loc, first, bytes)
+        };
+        let sz = match r {
+            Ok(sz) => sz,
+            Err(r) => {
+                Self::ind_cpu(r);
+                return None;
+            }
+        };
+        let (index_base, base_inst) = (self.index_base, (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16));
+        let mk = |record: u64, n: u32, count_addr: u64| super::exec::DrawArgs {
+            count: 1,
+            instances: 1,
+            index: indexed.then_some((index_base, sz)),
+            base_vertex: None,
+            first_instance: 0,
+            base_inst,
+            card: Some(super::exec::CardArgs { record, indexed, count: n, stride: stride as u32, count_addr }),
+        };
+        let n = count.min(1 << 16);
+        if n == 0 {
+            return Some("not drawn (count 0)".into());
+        }
+        if id && !from_mem {
+            for i in 0..n {
+                self.set_reg(Space::Sh, id_loc, i);
+                self.draw(mk(first + i as u64 * stride, 1, 0));
+                super::core2::ind::count(super::core2::ind::I_CARD);
+            }
+        } else {
+            self.draw(mk(first, n, if from_mem { addr64(p(5), p(6)) } else { 0 }));
+            super::core2::ind::count(super::core2::ind::I_CARD);
+        }
+        Some(format!("drawn on the card ({n} records)"))
     }
 
     pub(super) fn core2_readable(a: u64, bytes: u64) -> bool {

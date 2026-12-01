@@ -161,11 +161,11 @@ pub fn report(flips: f64) -> String {
         return String::new();
     }
     let per = |i: usize| c(i) as f64 / flips;
-    let served = c(K_SERVED_IN) + c(K_SERVED_START);
+    let served = c(K_SERVED_IN) + c(K_SERVED_START) + c(K_SERVED_FOREIGN);
     let refused: u64 = (0..VR_NAMES.len()).map(|k| c(K_VR + k)).sum();
     let by: Vec<String> = (0..VR_NAMES.len()).map(|k| format!("{} {:.2}", VR_NAMES[k], per(K_VR + k))).collect();
     format!(
-        "    core2 copy: a flip: copies evaluated by the planner {:.1}, versions made {:.1} (read through another version {:.1}), refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}; against the committer's own entries: agree {:.1}, differ {}, none made by the executor {:.1}, made by the executor only {:.1}, not checked (a recorder ran part) {:.1}; stage reads served by a planner version {:.1} (in the piece {:.1}, from the start list {:.1}, from the global table 0: recorders do not take it in S3b-2); served misses: guard refused {:.1}, view inactive {:.1}, skipped by read_lean {:.1}; stage syncs that wanted a version that had left the live list of {} {:.1} (versions that left it {:.1}; counted in recorders at their stage syncs, no DS_FLIP_WRITES needed); stage syncs with reads left that had no version in view and none that left the live list over them (none made) {:.1}; served syncs that still gave back {:.1}; versions confirmed at commit and dated {:.1} (of them run by the committer {:.1}) / refused {:.2} by reason: {}; served reads checked at commit {:.1}; versions published {:.1}; planner copy evaluation {:.2} ms; tune core2_serve {}\n",
+        "    core2 copy: a flip: copies evaluated by the planner {:.1}, versions made {:.1} (read through another version {:.1}), refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}; against the committer's own entries: agree {:.1}, differ {}, none made by the executor {:.1}, made by the executor only {:.1}, not checked (a recorder ran part) {:.1}; stage reads served by a planner version {:.1} (in the piece {:.1}, from the start list {:.1}, foreign {:.1} (a compute queue's version, S3b-4), from the global table 0: recorders do not take it in S3b-2); served misses: guard refused {:.1}, view inactive {:.1}, skipped by read_lean {:.1}; stage syncs that wanted a version that had left the live list of {} {:.1} (versions that left it {:.1}; counted in recorders at their stage syncs, no DS_FLIP_WRITES needed); stage syncs with reads left that had no version in view and none that left the live list over them (none made) {:.1}; served syncs that still gave back {:.1} (of them with words served from a foreign version {:.1}); versions confirmed at commit and dated {:.1} (of them run by the committer {:.1}) / refused {:.2} by reason: {}; served reads checked at commit {:.1}; versions published {:.1}; planner copy evaluation {:.2} ms; tune core2_serve {}\n",
         per(K_EVAL),
         per(K_MADE),
         per(K_THROUGH),
@@ -181,6 +181,7 @@ pub fn report(flips: f64) -> String {
         served as f64 / flips,
         per(K_SERVED_IN),
         per(K_SERVED_START),
+        per(K_SERVED_FOREIGN),
         per(K_MISS_GUARD),
         per(K_MISS_INACTIVE),
         per(K_MISS_SKIP),
@@ -189,6 +190,7 @@ pub fn report(flips: f64) -> String {
         per(K_EVICTED),
         per(K_NONE_MADE),
         per(K_GAVE_BACK),
+        per(K_GAVE_BACK_FOREIGN),
         per(K_CONF),
         per(K_CONF_RUN),
         refused as f64 / flips,

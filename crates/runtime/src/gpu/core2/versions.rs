@@ -87,6 +87,15 @@ pub struct VersionTable {
     order: VecDeque<u64>,
     /// Versions in `Pending` (stale ids are skipped: the state is looked at).
     pending: Vec<u64>,
+    /// `tune core2_lean` bit 8: the ids in `Pending` by packet, oldest first (stale ids are skipped:
+    /// the state is looked at), and how many ids in `pending` were matched (`Conf`) and left there.
+    idx: super::super::fx::Map<u64, Vec<u64>>,
+    gone: usize,
+}
+
+/// `tune core2_lean` bit 8: the pending index.
+fn idx_on() -> bool {
+    super::super::tune::core2_lean() & 8 != 0
 }
 
 /// Most versions kept; past it the oldest go (a reader of one is re-recorded: VersionRefused).
@@ -110,11 +119,39 @@ impl VersionTable {
                 }
             }
             let map = &self.map;
-            self.pending.retain(|v| map.contains_key(v));
+            if idx_on() {
+                self.pending.retain(|v| matches!(map.get(v), Some(VState::Pending { .. })));
+                self.gone = 0;
+                self.prune_idx();
+            } else {
+                self.pending.retain(|v| map.contains_key(v));
+            }
         }
     }
 
+    /// Drops the index entries whose id is no longer in `Pending` at that packet.
+    fn prune_idx(&mut self) {
+        let map = &self.map;
+        self.idx.retain(|pos, ids| {
+            ids.retain(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if p == pos));
+            !ids.is_empty()
+        });
+    }
+
     fn set_pending(&mut self, vid: u64, pos: u64, log: Arc<WLog>, run: bool, seq: &Arc<AtomicU64>) {
+        if idx_on() {
+            // (An id already Pending at this packet is not listed twice.)
+            let was = matches!(self.map.get(&vid), Some(VState::Pending { pos: p, .. }) if *p == pos);
+            let listed = was || matches!(self.map.get(&vid), Some(VState::Pending { .. }));
+            self.put(vid, VState::Pending { pos, log, run, seq: seq.clone() });
+            if !was {
+                self.idx.entry(pos).or_default().push(vid);
+            }
+            if !listed {
+                self.pending.push(vid);
+            }
+            return;
+        }
         self.put(vid, VState::Pending { pos, log, run, seq: seq.clone() });
         self.pending.push(vid);
     }
@@ -142,12 +179,44 @@ impl VersionTable {
     pub(super) fn absorb(&mut self) {
         // (`tune core2_lean` bit 1: nothing was dated, and the pending list is not past its limit, which
         // is all the rest of this does.)
-        if super::super::tune::core2_lean() & 1 != 0 && !DATED_ANY.load(std::sync::atomic::Ordering::Acquire) && self.pending.len() <= 4096 {
+        let idx = idx_on();
+        let live = self.pending.len().saturating_sub(if idx { self.gone } else { 0 });
+        if super::super::tune::core2_lean() & 1 != 0 && !DATED_ANY.load(std::sync::atomic::Ordering::Acquire) && live <= 4096 {
             return;
         }
         let (mut n_dated, mut n_miss, mut n_walk) = (0u64, 0u64, 0u64);
         for (pos, seq) in take_dated() {
             n_dated += 1;
+            if idx {
+                // (The newest id still Pending at this packet, as the scan below picks.)
+                let mut found = None;
+                if let Some(ids) = self.idx.get_mut(&pos) {
+                    while let Some(v) = ids.pop() {
+                        n_walk += 1;
+                        if matches!(self.map.get(&v), Some(VState::Pending { pos: p, .. }) if *p == pos) {
+                            found = Some(v);
+                            break;
+                        }
+                    }
+                    if ids.is_empty() {
+                        self.idx.remove(&pos);
+                    }
+                }
+                let Some(vid) = found else {
+                    n_miss += 1;
+                    continue;
+                };
+                self.gone += 1;
+                if let Some(VState::Pending { pos, log, run, seq: cell }) = self.map.remove(&vid) {
+                    cell.store(seq, Ordering::Release);
+                    copy::count(K_CONF);
+                    if run {
+                        copy::count(K_CONF_RUN);
+                    }
+                    self.map.insert(vid, VState::Conf { seq, pos, log });
+                }
+                continue;
+            }
             let map = &self.map;
             let Some(i) = self.pending.iter().rposition(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if *p == pos)) else {
                 n_miss += 1;
@@ -168,6 +237,12 @@ impl VersionTable {
         copy::add(K_ABS_DATED, n_dated);
         copy::add(K_ABS_MISS, n_miss);
         copy::add(K_ABS_WALK, n_walk);
+        if idx && self.pending.len() - self.gone.min(self.pending.len()) > 4096 {
+            // (The matched ids left in the list go first, then the same trim.)
+            let map = &self.map;
+            self.pending.retain(|v| matches!(map.get(v), Some(VState::Pending { .. })));
+            self.gone = 0;
+        }
         if self.pending.len() > 4096 {
             // (Never dated: their batches were not found.)
             let n = self.pending.len() - 2048;
@@ -176,6 +251,9 @@ impl VersionTable {
                 if matches!(self.map.get(&vid), Some(VState::Pending { .. })) {
                     self.refuse(vid, VR_NO_DATE);
                 }
+            }
+            if idx {
+                self.prune_idx();
             }
         }
     }

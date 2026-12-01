@@ -18623,6 +18623,11 @@ impl Exec {
         if !super::homes::any() && !(kind == HomeUse::Index && super::tune::homes()) && !read_use {
             return None;
         }
+        // (A core2 recorder takes no home: they are the committer's.)
+        if self.rec2 {
+            self.stop("home");
+            return None;
+        }
         if self.deferred && super::homes::copy_in_pending(base, size) {
             self.stop("home copy-in");
             return None;
@@ -29026,6 +29031,12 @@ impl Exec {
         }
         self.keys_scratch = keys;
         if self.stopped {
+            return Err(STOPPED.into());
+        }
+        // (A core2 recorder gives the title's TAA back when an upscaler replaces it: the upscaler's
+        // plan and images are the committer's.)
+        if self.rec2 && p.addr == TAA_CS && indirect.is_none() && super::upscale::active() {
+            self.stop("upscaler");
             return Err(STOPPED.into());
         }
         // The title's VG per-view placement: its instance buffer zeroed first

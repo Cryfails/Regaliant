@@ -23183,6 +23183,7 @@ impl Exec {
             // CPU read to check; the committer checks each version it was served, `versions_read`.)
             let left = super::forward::uncovered_served(reads);
             let had_served = left.is_some();
+            let foreign_served = had_served && super::forward::served_foreign_over(reads);
             let reads: &[(u64, u64)] = left.as_deref().unwrap_or(reads);
             if matches!(why, SYNC_CS_READS | SYNC_DRAW_READS) {
                 super::core2::copy::note_wanted(reads);
@@ -23193,6 +23194,9 @@ impl Exec {
             if self.would_wait(reads) {
                 if had_served {
                     super::core2::copy::count(super::core2::copy::K_GAVE_BACK);
+                    if foreign_served {
+                        super::core2::copy::count(super::core2::copy::K_GAVE_BACK_FOREIGN);
+                    }
                 }
                 self.stop(WAIT_WHY[why.min(5)]);
                 return true;

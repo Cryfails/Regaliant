@@ -352,6 +352,17 @@ pub struct VUsed {
     pub pkt: u64,
     pub own: bool,
     pub piece: u64,
+    /// The version, when it is a compute queue's (`core2::cplan`, S3b-4): the fourth source.
+    pub foreign: Option<Arc<super::core2::cplan::CVersion>>,
+}
+
+/// The key of a compute queue's version among the view's version ids (`hidden`, `served`, `used`): its
+/// id with the top bit set, so that it cannot meet a planner version's id.
+const FKEY: u64 = 1 << 63;
+
+#[inline]
+fn fid(v: &super::core2::cplan::CVersion) -> u64 {
+    v.id | FKEY
 }
 
 struct VView {
@@ -366,6 +377,9 @@ struct VView {
     /// The ranges served since the packet began: (version, lo, hi).
     served: Vec<(u64, u64, u64)>,
     used: HashMap<u64, VUsed>,
+    /// The compute queues' versions the claim brought (S3b-4), by destination, and the longest of them.
+    foreign: Arc<[Arc<super::core2::cplan::CVersion>]>,
+    fmax: u64,
     /// The span [lo, hi) of every destination.
     lo: u64,
     hi: u64,
@@ -375,6 +389,8 @@ struct VView {
     n_start: u64,
     n_guard: u64,
     n_skip: u64,
+    /// Reads served from a compute queue's version.
+    n_foreign: u64,
 }
 
 thread_local! {
@@ -411,15 +427,31 @@ pub fn set_pos(at: u64) {
 }
 
 /// Starts the version view on this thread for a piece whose live versions at its start are
-/// `start` and which made `own`.
-pub fn view_begin(start: Arc<[Arc<super::core2::piece::Version>]>, own: &[Arc<super::core2::piece::Version>]) {
+/// `start` and which made `own`; `foreign` are the compute queues' versions its claim brought (S3b-4;
+/// the fourth source, consulted after the other two: their destinations are in the view's span and
+/// the cache key moves with the view, like theirs).
+pub fn view_begin(start: Arc<[Arc<super::core2::piece::Version>]>, own: &[Arc<super::core2::piece::Version>], foreign: Arc<[Arc<super::core2::cplan::CVersion>]>) {
     let (mut lo, mut hi) = (u64::MAX, 0u64);
     for v in start.iter().chain(own.iter()) {
         lo = lo.min(v.dst.0);
         hi = hi.max(v.dst.0 + v.dst.1);
     }
+    let mut fmax = 0u64;
+    for v in foreign.iter() {
+        lo = lo.min(v.dst.0);
+        hi = hi.max(v.dst.0 + v.dst.1);
+        fmax = fmax.max(v.dst.1);
+    }
+    // (By destination, as `view_each_foreign` looks them up.)
+    let foreign = if foreign.windows(2).all(|w| w[0].dst.0 <= w[1].dst.0) {
+        foreign
+    } else {
+        let mut v = foreign.to_vec();
+        v.sort_by_key(|x| x.dst.0);
+        v.into()
+    };
     VIEW.with(|v| {
-        *v.borrow_mut() = Some(VView { start, own: own.to_vec(), hidden: HashSet::new(), cur: 0, served: Vec::new(), used: HashMap::new(), lo, hi, n_in: 0, n_start: 0, n_guard: 0, n_skip: 0 });
+        *v.borrow_mut() = Some(VView { start, own: own.to_vec(), hidden: HashSet::new(), cur: 0, served: Vec::new(), used: HashMap::new(), foreign, fmax, lo, hi, n_in: 0, n_start: 0, n_guard: 0, n_skip: 0, n_foreign: 0 });
     });
     VIEW_ON.with(|v| v.set(true));
     HOOK.with(|h| h.set(true));
@@ -433,7 +465,8 @@ pub fn view_end() -> Vec<(u64, VUsed)> {
     HOOK.with(|h| h.set(WLOG.with(|w| w.borrow().is_some())));
     held_moved();
     let Some(x) = VIEW.with(|v| v.borrow_mut().take()) else { return Vec::new() };
-    use super::core2::copy::{K_MISS_GUARD, K_MISS_SKIP, K_SERVED_IN, K_SERVED_START, add};
+    use super::core2::copy::{K_MISS_GUARD, K_MISS_SKIP, K_SERVED_FOREIGN, K_SERVED_IN, K_SERVED_START, add};
+    add(K_SERVED_FOREIGN, x.n_foreign);
     add(K_SERVED_IN, x.n_in);
     add(K_SERVED_START, x.n_start);
     add(K_MISS_GUARD, x.n_guard);
@@ -444,6 +477,15 @@ pub fn view_end() -> Vec<(u64, VUsed)> {
 /// Whether words were served from a version since the packet began.
 pub fn view_served_any() -> bool {
     VIEW_ON.with(|v| v.get()) && VIEW.with(|v| v.borrow().as_ref().is_some_and(|x| !x.served.is_empty()))
+}
+
+/// Whether words of a compute queue's version were served over `reads` since the packet began (a read
+/// that still gave back after them is counted apart, S3b-4).
+pub fn served_foreign_over(reads: &[(u64, u64)]) -> bool {
+    VIEW_ON.with(|v| v.get())
+        && VIEW.with(|v| {
+            v.borrow().as_ref().is_some_and(|x| x.served.iter().any(|s| s.0 & FKEY != 0 && reads.iter().any(|&(a, n)| s.1 < a + n && a < s.2)))
+        })
 }
 
 /// Starts a position write log on this thread.
@@ -482,6 +524,30 @@ fn view_each(x: &VView, addr: u64, end: u64, mut f: impl FnMut(&Arc<super::core2
     }
 }
 
+/// The compute queues' versions of the view that overlap [addr, end) and are not hidden, highest base
+/// first.
+fn view_each_foreign(x: &VView, addr: u64, end: u64, mut f: impl FnMut(&Arc<super::core2::cplan::CVersion>)) {
+    let mut j = x.foreign.partition_point(|v| v.dst.0 < end);
+    while j > 0 {
+        j -= 1;
+        let v = &x.foreign[j];
+        if v.dst.0 + x.fmax <= addr {
+            break;
+        }
+        if v.dst.0 + v.dst.1 > addr && !x.hidden.contains(&fid(v)) {
+            f(v);
+        }
+    }
+}
+
+/// The staleness guard for a compute queue's version: memory's word `m` at word `k` is the copied
+/// word, the word the destination held when it was planned, or one of the words of the versions it
+/// replaced over the same destination.
+#[inline]
+fn fversion_word_ok(v: &super::core2::cplan::CVersion, k: usize, m: u32) -> bool {
+    v.words[k] == m || v.old.as_ref().is_some_and(|o| o.get(k) == Some(&m)) || v.earlier.iter().any(|e| e.get(k) == Some(&m))
+}
+
 /// Whether memory's word `m` at word `k` of `v` is one it can hold: the copied word, or one it can
 /// hold before the copy runs.
 #[inline]
@@ -497,7 +563,20 @@ impl VView {
             _ => self.served.push((v.id, lo, hi)),
         }
         let cur = self.cur;
-        let u = self.used.entry(v.id).or_insert_with(|| VUsed { ranges: super::ranges::Ranges::new(), pkt: 0, own, piece: v.piece });
+        let u = self.used.entry(v.id).or_insert_with(|| VUsed { ranges: super::ranges::Ranges::new(), pkt: 0, own, piece: v.piece, foreign: None });
+        u.ranges.insert(lo, hi - lo);
+        u.pkt = u.pkt.max(cur);
+    }
+
+    /// A compute queue's version served [lo, hi) to the reader at the current packet.
+    fn served_range_f(&mut self, v: &Arc<super::core2::cplan::CVersion>, lo: u64, hi: u64) {
+        let id = fid(v);
+        match self.served.last_mut() {
+            Some(l) if l.0 == id && l.2 == lo => l.2 = hi,
+            _ => self.served.push((id, lo, hi)),
+        }
+        let cur = self.cur;
+        let u = self.used.entry(id).or_insert_with(|| VUsed { ranges: super::ranges::Ranges::new(), pkt: 0, own: false, piece: 0, foreign: Some(v.clone()) });
         u.ranges.insert(lo, hi - lo);
         u.pkt = u.pkt.max(cur);
     }
@@ -546,6 +625,36 @@ fn view_overlay(addr: u64, out: &mut [u32]) {
         }
         x.n_in += in_piece as u64;
         x.n_start += from_start as u64;
+        // (The fourth source: the compute queues' versions. A version its command processor refused
+        // is not served at all. The guard looks at what is in `out` now, memory's word or one a
+        // source above put there; one it cannot account for refuses the version.)
+        if !x.foreign.is_empty() {
+            let mut fc: Vec<Arc<super::core2::cplan::CVersion>> = Vec::new();
+            view_each_foreign(x, addr, end, |v| fc.push(v.clone()));
+            let mut from_foreign = false;
+            for v in fc {
+                if v.bad.load(Ordering::Relaxed) != 0 {
+                    x.hidden.insert(fid(&v));
+                    continue;
+                }
+                let (b0, len) = v.dst;
+                let (lo, hi) = (addr.max(b0), end.min(b0 + len));
+                if lo >= hi {
+                    continue;
+                }
+                let ok = (lo..hi).step_by(4).all(|a| fversion_word_ok(&v, ((a - b0) / 4) as usize, out[((a - addr) / 4) as usize]));
+                if !ok {
+                    x.refuse(fid(&v));
+                    continue;
+                }
+                for a in (lo..hi).step_by(4) {
+                    out[((a - addr) / 4) as usize] = v.words[((a - b0) / 4) as usize];
+                }
+                x.served_range_f(&v, lo, hi);
+                from_foreign = true;
+            }
+            x.n_foreign += from_foreign as u64;
+        }
     });
 }
 
@@ -563,7 +672,30 @@ fn view_word(addr: u64, mem: u32) -> u32 {
                 cand = Some((v.clone(), own));
             }
         });
-        let Some((v, own)) = cand else { return mem };
+        let Some((v, own)) = cand else {
+            if x.foreign.is_empty() {
+                return mem;
+            }
+            let mut fc: Option<Arc<super::core2::cplan::CVersion>> = None;
+            view_each_foreign(x, addr, addr + 4, |v| {
+                if fc.is_none() {
+                    fc = Some(v.clone());
+                }
+            });
+            let Some(v) = fc else { return mem };
+            if v.bad.load(Ordering::Relaxed) != 0 {
+                x.hidden.insert(fid(&v));
+                return mem;
+            }
+            let k = ((addr - v.dst.0) / 4) as usize;
+            if !fversion_word_ok(&v, k, mem) {
+                x.refuse(fid(&v));
+                return mem;
+            }
+            x.served_range_f(&v, addr, addr + 4);
+            x.n_foreign += 1;
+            return v.words[k];
+        };
         let k = ((addr - v.dst.0) / 4) as usize;
         if !version_word_ok(&v, k, mem) {
             x.refuse(v.id);
@@ -624,6 +756,7 @@ fn view_uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
                 continue;
             }
             view_each(x, a, a + n, |v, _| cover.push((v.dst.0.max(a), (v.dst.0 + v.dst.1).min(a + n))));
+            view_each_foreign(x, a, a + n, |v| cover.push((v.dst.0.max(a), (v.dst.0 + v.dst.1).min(a + n))));
         }
         if cover.is_empty() { None } else { Some(subtract(reads, cover)) }
     })
@@ -642,6 +775,7 @@ pub fn view_note_skip(addr: u64, end: u64) {
         }
         let mut any = false;
         view_each(x, addr, end, |_, _| any = true);
+        view_each_foreign(x, addr, end, |_| any = true);
         x.n_skip += any as u64;
     });
 }
@@ -662,6 +796,8 @@ fn hook_written(a: u64, n: u64) {
             }
             let mut ids = Vec::new();
             view_each(x, a, a + n, |v, _| ids.push(v.id));
+            // (A compute queue's version the piece's write overlaps is hidden the same way.)
+            view_each_foreign(x, a, a + n, |v| ids.push(fid(v)));
             for id in ids {
                 x.hidden.insert(id);
                 x.served.retain(|s| s.0 != id);

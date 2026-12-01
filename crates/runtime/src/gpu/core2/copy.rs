@@ -55,7 +55,11 @@ pub(crate) const K_CONF_RUN: usize = 32;
 /// Stage syncs in a recorder left with reads (after the served words) that had no version in view
 /// and none that left the live list over them (none made).
 pub(crate) const K_NONE_MADE: usize = 33;
-const N: usize = 34;
+/// Stage reads served by a compute queue's version (S3b-4: the fourth source), and stage syncs with
+/// words served from one that still gave back.
+pub(crate) const K_SERVED_FOREIGN: usize = 34;
+pub(crate) const K_GAVE_BACK_FOREIGN: usize = 35;
+const N: usize = 36;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).

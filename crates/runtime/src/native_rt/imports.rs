@@ -28,6 +28,12 @@ const WINDOW: u64 = 4 << 20;
 const SETTLE_MS: u64 = 500;
 const SETTLE_PAD: u64 = 64 << 10;
 
+/// `DS_NATIVE_IMPORT_TABLE_NOW=1`: a new import's table entries written at once (`Imports::entries`).
+fn table_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_TABLE_NOW").ok().as_deref() == Some("1"))
+}
+
 /// Live imports at most: the driver's memory allocations are ~4,096 in all on Windows, and the
 /// executor's images and buffers take their share.
 const MAX_LIVE: usize = 2500;
@@ -198,6 +204,15 @@ pub struct Imports {
     pub made: u64,
     /// Imports put off beside a fresh unmap of the title's (`SETTLE_MS`).
     pub settles: u64,
+    /// New imports' table entries not written yet: (the executor's last submitted value when the
+    /// import was made, guest range, device address). The gather kernel reads the table as it runs,
+    /// and the CPU wrote it at once: work submitted before an import existed (a gather in flight)
+    /// could store through the new import's address, memory made after its submission. The entries
+    /// are written once the GPU has passed that value; meanwhile the import's blocks are gathered as
+    /// before it was made (`DS_NATIVE_IMPORT_TABLE_NOW=1`: at once, as before 2026-12-01).
+    entries: Vec<(u64, u64, u64, u64)>,
+    /// Entries written late so far (`entries`).
+    pub entries_late: u64,
     pub made_bytes: u64,
     pub dropped: u64,
     pub fails: u64,
@@ -210,7 +225,7 @@ impl Imports {
     /// Over [base, base + span), the table mapped at `table` (the gather's, zeroed).
     pub fn new(table: *mut u8, base: u64, span: u64) -> Self {
         ON.store(true, Ordering::Relaxed);
-        Imports { base, span, table: table as *mut u64, settles: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
+        Imports { base, span, table: table as *mut u64, settles: 0, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), failed: HashMap::new(), made: 0, made_bytes: 0, dropped: 0, fails: 0 }
     }
 
     pub fn live(&self) -> usize {
@@ -275,7 +290,26 @@ impl Imports {
 
     /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
     /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
+    /// New imports' table entries wait to be written (`entries`).
+    pub fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
+        // (New imports' entries written once the work submitted before them is done, if the import
+        // is still the live one there.)
+        let mut k = 0;
+        while k < self.entries.len() {
+            let (v, g0, g1, addr) = self.entries[k];
+            if v <= passed {
+                self.entries.swap_remove(k);
+                if self.live.get(&g0).is_some_and(|(e, b)| *e == g1 && b.address == addr) {
+                    self.set_blocks(g0, g1, Some(addr));
+                }
+            } else {
+                k += 1;
+            }
+        }
         // (Every 10 s: every 16th page of every live import, resident or not, `residency`.)
         {
             static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -403,7 +437,12 @@ impl Imports {
                 }
                 match gpu.import_host(g0, g1 - g0) {
                     Ok(b) => {
-                        self.set_blocks(g0, g1, Some(b.address));
+                        if table_now() {
+                            self.set_blocks(g0, g1, Some(b.address));
+                        } else {
+                            self.entries.push((submitted, g0, g1, b.address));
+                            self.entries_late += 1;
+                        }
                         LIVE.lock().insert(g0, g1);
                         self.live.insert(g0, (g1, b));
                         self.made_at.insert(g0, (flip, std::time::Instant::now()));

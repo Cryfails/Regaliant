@@ -2373,6 +2373,24 @@ static LAST_WRITE: parking_lot::Mutex<Option<std::collections::HashMap<u64, (Str
 /// its command buffer was submitted (`missed_write`).
 static LABEL_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
 const LABEL_WRITES_KEEP: usize = 64;
+
+/// `DS_LABEL_HIST_ALL=1`: the values written to every label (the newest `LABEL_WRITES_KEEP`
+/// each), read only by the stuck-wait report's text (`label_writes`). No wait rule reads it:
+/// `LABEL_WRITES` and `LABEL_WRITES_GEN` are as with the switch off. Cleared at 1 << 14 labels.
+static LABEL_WRITES_ALL: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<u64>>>> = parking_lot::Mutex::new(None);
+
+fn label_writes_all_note(addr: u64, value: u64) {
+    let mut g = LABEL_WRITES_ALL.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 1 << 14 {
+        m.clear();
+    }
+    let h = m.entry(addr).or_default();
+    if h.len() >= LABEL_WRITES_KEEP {
+        h.pop_front();
+    }
+    h.push_back(value);
+}
 /// Values added to `LABEL_WRITES`, over all labels: a waiting queue checks `counter_passed` again
 /// when it moves. (The history can lag the label's memory: a GPU-performed write reaches it when
 /// its batch completes, a CP write just after memory; a check made between them, keyed by the
@@ -2452,6 +2470,13 @@ const STALL_ONE_STEP: Duration = Duration::from_secs(1);
 
 /// The recorded writes of a waited-on label (wait reports).
 fn label_writes(addr: u64) -> String {
+    if label_hist_all() {
+        let g = LABEL_WRITES_ALL.lock();
+        return match g.as_ref().and_then(|m| m.get(&addr)) {
+            Some(h) => h.iter().rev().take(12).rev().map(|v| format!("{v:#x}")).collect::<Vec<_>>().join(" "),
+            None => "none".into(),
+        };
+    }
     let g = LABEL_WRITES.lock();
     let Some(h) = g.as_ref().and_then(|m| m.get(&addr)) else { return "none".into() };
     let v: Vec<String> = h.iter().rev().take(12).rev().map(|&(_, v)| format!("{v:#x}")).collect();
@@ -2556,6 +2581,9 @@ fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
                 LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
             }
         }
+    }
+    if label_hist_all() {
+        label_writes_all_note(addr, value);
     }
     {
         let mut g = LAST_WRITE.lock();
@@ -2744,6 +2772,9 @@ pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
                 LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
             }
         }
+    }
+    if label_hist_all() {
+        label_writes_all_note(addr, value);
     }
     let mut woke: Vec<u64> = Vec::new();
     {

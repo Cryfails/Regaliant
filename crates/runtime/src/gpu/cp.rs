@@ -2889,18 +2889,27 @@ pub(super) fn promised_writer(addr: u64, v: u64, wide: bool) -> Option<u64> {
 }
 const LABEL_LOG_CAP: usize = 1 << 15;
 
+/// `DS_LABEL_HIST_ALL=1` (diagnosis): the label log records every label write, not only those of
+/// labels a command processor has waited on, in a ring of 1 << 19 events (a long-wait line then
+/// prints the history of a label nobody waited on before).
+fn label_hist_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LABEL_HIST_ALL").ok().as_deref() == Some("1"))
+}
+
 fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, packet: u64) {
     let a = addr & !7;
     if matches!(kind, b'I' | b'P' | b'M' | b'K' | b'E' | b'L') && queue == "gpu-gfx" && super::drawtrace::mode() != 0 {
         super::drawtrace::note_wait(a, value, kind);
     }
-    if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains(&a)) {
+    if kind == b'W' && !label_hist_all() && !WAITED.lock().as_ref().is_some_and(|w| w.contains(&a)) {
         return;
     }
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let us = T0.get_or_init(Instant::now).elapsed().as_micros() as u64;
     let mut g = LABEL_LOG.lock();
-    if g.len() >= LABEL_LOG_CAP {
+    let cap = if label_hist_all() { 1 << 19 } else { LABEL_LOG_CAP };
+    if g.len() >= cap {
         g.pop_front();
     }
     g.push_back(LabelEvent { us, queue: queue.to_string(), kind, addr: a, value, reference, packet, sub: CUR_SUB.with(|c| c.get()) });

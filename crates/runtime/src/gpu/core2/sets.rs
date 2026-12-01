@@ -138,6 +138,9 @@ pub struct ReadSet {
     /// own noted, with the number of metadata claims (`metas`) made before that use. Empty while
     /// `core2_aclr` is below 2 and `core2_x3i` is 0.
     pub first: Vec<(ImageKey, u32)>,
+    /// Lane DCL (`tune core2_aclr` 2): the adopted clears it left to the committer (a subset of `adopted`),
+    /// resolved by the committer before the piece's batches (`Images::take_at_commit`).
+    pub defer: Vec<super::super::images::Defer>,
     /// Core2 X3S (`tune core2_x3s` 1 or 2 when the piece began): true when `snaps` and `cpu_ns` are
     /// complete. Else a CardData hit over this piece is never tested for a patch.
     pub x3s: bool,

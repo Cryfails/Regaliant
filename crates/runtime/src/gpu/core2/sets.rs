@@ -101,6 +101,9 @@ pub struct VRead {
     pub ranges: Ranges,
     pub pkt: u64,
     pub own: bool,
+    /// A compute queue's version (S3b-4): then `vid` is its id, `piece` is 0, and the queue and the
+    /// sequence the check uses (`p0`) are its fields.
+    pub foreign: Option<std::sync::Arc<super::cplan::CVersion>>,
 }
 
 /// What its batches write.

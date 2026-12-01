@@ -12,6 +12,7 @@ use super::sets::{Actions, ReadSet, VRead, WriteSet};
 use super::{C_REC_NS, add};
 use super::super::ranges::Ranges;
 use super::super::forward::ChunkView;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use super::super::cp::{ChunkState, Cp};
 use super::super::exec::Packed;
@@ -125,7 +126,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64) -> RecOut {
     // is not consulted on this thread, whose entries have no check at the commit.)
     let view = serve;
     if view {
-        super::super::forward::view_begin(p.start_versions.clone(), &p.versions.list);
+        super::super::forward::view_begin(p.start_versions.clone(), &p.versions.list, Arc::from(Vec::new()));
     }
     if serve && !p.versions.list.is_empty() {
         super::super::forward::wlog_begin();
@@ -143,7 +144,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64) -> RecOut {
     let lod = super::super::lodstats::rec_end();
     let fwd = super::super::forward::chunk_take();
     if out.packed.is_some() {
-        let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid, piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own }).collect();
+        let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid: u.foreign.as_ref().map_or(vid, |f| f.id), piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own, foreign: u.foreign }).collect();
         out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions };
         out.writes.wlog = wlog;
         out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod };

@@ -251,6 +251,10 @@ impl VersionTable {
         copy::add(K_READS_CHECKED, vreads.len() as u64);
         let mut hist: Vec<(&Ranges, u64)> = Vec::new();
         for r in vreads {
+            if r.foreign.is_some() {
+                // (A compute queue's version: not in this table, checked by `cplan::check_foreign`.)
+                return Some(Rerecord::VersionRefused);
+            }
             if r.own {
                 let Some(v) = p.versions.list.iter().find(|v| v.id == r.vid) else { return Some(Rerecord::VersionRefused) };
                 if !matches!(self.look(r.vid), Look::Pending | Look::Conf(..)) {

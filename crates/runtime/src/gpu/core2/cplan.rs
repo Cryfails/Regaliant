@@ -259,9 +259,10 @@ pub fn reached(queue: u32, index: u64, cp: &Cp) {
         q.reached = index;
         TL.with(|t| {
             let mut t = t.borrow_mut();
-            match t.as_mut() {
-                Some(x) if x.0 == queue => x.1 = index,
-                _ => *t = Some((queue, index, q.c.clone())),
+            if t.as_ref().is_some_and(|x| x.0 == queue) {
+                t.as_mut().unwrap().1 = index;
+            } else {
+                *t = Some((queue, index, q.c.clone()));
             }
         });
         match q.subs.iter().find(|s| s.index == index) {

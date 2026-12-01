@@ -15,7 +15,7 @@ use super::recorder::RecOut;
 use super::sets::{Actions, ReadSet, Rerecord};
 use super::versions::{Match, VersionTable, WLog};
 use super::super::exec::{self, Who};
-use super::{PH_CHECK, PH_PUSH, PH_RESULT, PH_RUN, PH_TAKE, PH_TOTAL, ph_add, tsc, C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
+use super::{po_add, PO_ABSORB, PO_ACTIONS, PO_ADD_RUN, PO_GIVEBACK, PO_PRUNE, PO_SUBMIT, PO_WAITS, PH_CHECK, PH_PUSH, PH_RESULT, PH_RUN, PH_TAKE, PH_TOTAL, ph_add, tsc, C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -100,7 +100,9 @@ impl Committer {
         loop {
             if super::recording_ahead() {
                 // (Entries before the oldest claim a recorder still holds are no longer needed.)
+                let tp = tsc();
                 exec::hist_prune(planner::history_floor(exec::next_seq()));
+                po_add(PO_PRUNE, tp);
             }
             let tt = tsc();
             let taken = planner::take(self.gn, &mut wait_ns);
@@ -116,8 +118,10 @@ impl Committer {
             let mut stop = false;
             // A blocking piece with waits a label can lift (draft 1j, counter a): what its waits are
             // now, and whether a scan lifted its hold.
+            let tw = tsc();
             let lifted = if p.block && p.end == PieceEnd::None && p.waits.iter().any(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5)) { planner::blocking_reached(self.gn, &p) } else { 0 };
             let slow0 = cp.core2_slow_waits();
+            po_add(PO_WAITS, tw);
             if p.sub != index {
                 count(C_MISS_ORDER);
                 Self::drop_out(out);
@@ -126,7 +130,9 @@ impl Committer {
             } else {
                 match p.end {
                     PieceEnd::Buffer => {
+                        let tw = tsc();
                         cp.core2_buffer_end(p.top_buf, nbufs);
+                        po_add(PO_WAITS, tw);
                         pos = Pos::Bufs(p.top_buf + 1);
                     }
                     PieceEnd::Submission => stop = true,
@@ -157,11 +163,13 @@ impl Committer {
             }
             // A wait this piece passed that did not pass at once (blocked, 'M', 'K'): what recorders
             // took after it rested on a label that may not have been as it was then (draft 1i, support 4).
+            let tw = tsc();
             let slow1 = cp.core2_slow_waits();
             if let Some(cause) = (0..3).find(|&k| slow1[k] > slow0[k]) {
                 planner::redo_after(self.gn, p.id, cause, lifted);
             }
             planner::finish(self.gn);
+            po_add(PO_WAITS, tw);
             if stop {
                 break;
             }
@@ -172,10 +180,19 @@ impl Committer {
         ph_add(PH_TOTAL, tc0);
     }
 
+    /// `VersionTable::absorb`, timed as the committer's "absorb" part of "other".
+    fn absorb_t(&mut self) {
+        let t = tsc();
+        self.vt.absorb();
+        po_add(PO_ABSORB, t);
+    }
+
     /// A recorder's result nobody will use: its batches go back to their slots.
     fn drop_out(out: Option<Box<RecOut>>) {
         if let Some(p) = out.and_then(|o| o.packed) {
+            let tg = tsc();
             super::super::exec::drop_packed(p);
+            po_add(PO_GIVEBACK, tg);
         }
     }
 
@@ -211,14 +228,20 @@ impl Committer {
         let serve = super::super::tune::core2_serve() != 0;
         if serve {
             // (Versions whose batches were pushed since: dated.)
-            self.vt.absorb();
+            self.absorb_t();
         }
         // (Its timestamps are written: the planner did.)
+        let ts = tsc();
         cp.core2_set_ts_planned(true);
+        po_add(PO_ACTIONS, ts);
         let Some(out) = out else {
             let ran = self.run_piece(cp, p, p.from, nbufs, true);
             if serve && !p.versions.list.is_empty() {
-                self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+                {
+                    let ta = tsc();
+                    self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+                    po_add(PO_ADD_RUN, ta);
+                }
             }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
@@ -232,10 +255,18 @@ impl Committer {
         let (Some(state), Some(mut packed)) = (out.state.take(), out.packed.take()) else {
             // (Nothing was recorded: the whole piece is the committer's.)
             count(C_REC_NONE);
-            giveback(out.why);
+            {
+                let tg = tsc();
+                giveback(out.why);
+                po_add(PO_GIVEBACK, tg);
+            }
             let ran = self.run_piece(cp, p, p.from, nbufs, false);
             if serve && !p.versions.list.is_empty() {
-                self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+                {
+                    let ta = tsc();
+                    self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+                    po_add(PO_ADD_RUN, ta);
+                }
             }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
@@ -243,12 +274,14 @@ impl Committer {
         };
         // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
         // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
+        let tsu = tsc();
         cp.core2_submit();
+        po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
         let upto = out.stopped.unwrap_or(p.to);
         let rwlog: Arc<WLog> = Arc::new(std::mem::take(&mut out.writes.wlog));
         if serve {
-            self.vt.absorb();
+            self.absorb_t();
         }
         let trc = tsc();
         let mut up_dep = 0u64;
@@ -257,10 +290,16 @@ impl Committer {
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
             super::rerecord(why);
+            let tg = tsc();
             super::super::exec::drop_packed(packed);
+            po_add(PO_GIVEBACK, tg);
             let ran = self.run_piece(cp, p, p.from, nbufs, false);
             if serve && !p.versions.list.is_empty() {
-                self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+                {
+                    let ta = tsc();
+                    self.vt.add_run(p, p.from, &ran.m, &Arc::new(ran.wlog));
+                    po_add(PO_ADD_RUN, ta);
+                }
             }
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
@@ -313,29 +352,39 @@ impl Committer {
         ph_add(PH_PUSH, tpu);
         if serve {
             // (The batches just pushed date the versions the piece made.)
-            self.vt.absorb();
+            self.absorb_t();
         }
+        let tac = tsc();
         Self::apply_actions(&out.reads, std::mem::take(&mut out.actions));
+        po_add(PO_ACTIONS, tac);
         add(C_REC_CMDS, out.cmds);
         match out.stopped {
             None => {
                 count(C_REC_WHOLE);
                 if serve && !p.versions.list.is_empty() {
+                    let ta = tsc();
                     self.vt.publish(p, p.to, &rwlog);
+                    po_add(PO_ADD_RUN, ta);
                 }
             }
             Some(at) => {
                 count(C_REC_PART);
-                giveback(out.why);
+                {
+                    let tg = tsc();
+                    giveback(out.why);
+                    po_add(PO_GIVEBACK, tg);
+                }
                 let ran = self.run_piece(cp, p, at, nbufs, false);
                 if serve && !p.versions.list.is_empty() {
                     // (The log of the whole piece: the recorder's writes, then the committer's.)
                     let mut all: WLog = (*rwlog).clone();
                     all.extend_from_slice(&ran.wlog);
                     let all = Arc::new(all);
+                    let ta = tsc();
                     self.vt.set_log(p, at, &all);
                     self.vt.add_run(p, at, &ran.m, &all);
                     self.vt.publish(p, at, &all);
+                    po_add(PO_ADD_RUN, ta);
                 }
                 count(C_CM_PIECES);
                 add(C_CM_CMDS, (p.cost as u64).saturating_sub(out.cmds));

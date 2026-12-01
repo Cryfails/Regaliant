@@ -63,6 +63,38 @@ pub(super) const PH_RUN: usize = 4;
 pub(super) const PH_TOTAL: usize = 5;
 static PH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// The committer's "other" by part (cycles, `PO_*`): the history prune with its floor, `absorb`,
+/// `add_run` with `set_log` and `publish`, the waits and bookkeeping around a piece (`blocking_reached`,
+/// `core2_slow_waits`, `core2_buffer_end`, `redo_after`, `finish`), the give-backs and drops of recorded
+/// batches, `apply_actions` with `core2_set_ts_planned`, and `core2_submit`. Nothing else is timed here:
+/// the rest is "other" less these.
+pub(super) const PO_PRUNE: usize = 0;
+pub(super) const PO_ABSORB: usize = 1;
+pub(super) const PO_ADD_RUN: usize = 2;
+pub(super) const PO_WAITS: usize = 3;
+pub(super) const PO_GIVEBACK: usize = 4;
+pub(super) const PO_ACTIONS: usize = 5;
+pub(super) const PO_SUBMIT: usize = 6;
+static PO: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The committer's `take` by part (cycles, `PT_*`): the waits in `planner::take` while no piece is queued
+/// (for the planner) and while the front piece is being recorded (for recorders), and getting the lock.
+/// The rest of `take` is the phase less these.
+pub(super) const PT_PLANNER: usize = 0;
+pub(super) const PT_RECORDERS: usize = 1;
+pub(super) const PT_LOCK: usize = 2;
+static PT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+pub(super) fn po_add(i: usize, t0: u64) {
+    PO[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn pt_add(i: usize, t0: u64) {
+    PT[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+}
+
 /// The cycle counter (a few ns; only the committer's phases read it).
 #[inline]
 pub(super) fn tsc() -> u64 {
@@ -206,7 +238,7 @@ fn c(i: usize) -> u64 {
 
 /// `profile reset`: the counters start again.
 pub fn reset() {
-    for x in CNT.iter().chain(PH.iter()) {
+    for x in CNT.iter().chain(PH.iter()).chain(PO.iter()).chain(PT.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -381,6 +413,27 @@ pub fn report() -> String {
     let phase_ms = [parts[0], parts[1], parts[2], parts[3], parts[4], (pt(PH_TOTAL) - parts.iter().sum::<f64>()).max(0.0)];
     // (The parts of the `core2` line after the phase field: the committer's counters by part, lock and the history.)
     let mut extra = String::new();
+    let cyc = |x: &AtomicU64| x.load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
+    let po: Vec<f64> = PO.iter().map(cyc).collect();
+    let tk: Vec<f64> = PT.iter().map(cyc).collect();
+    extra.push_str(&format!(
+        "; committer other ms a flip by part: prune {:.2}, absorb {:.2}, add_run {:.2}, waits {:.2}, giveback {:.2}, actions {:.2}, submit {:.2}, rest {:.2}",
+        po[PO_PRUNE],
+        po[PO_ABSORB],
+        po[PO_ADD_RUN],
+        po[PO_WAITS],
+        po[PO_GIVEBACK],
+        po[PO_ACTIONS],
+        po[PO_SUBMIT],
+        (phase_ms[5] - po.iter().sum::<f64>()).max(0.0)
+    ));
+    extra.push_str(&format!(
+        "; committer take ms a flip by part: wait planner {:.2}, wait recorders {:.2}, lock {:.2}, rest {:.2}",
+        tk[PT_PLANNER],
+        tk[PT_RECORDERS],
+        tk[PT_LOCK],
+        (parts[0] - tk.iter().sum::<f64>()).max(0.0)
+    ));
     extra.push_str(&format!("; {}", super::flightrec::c2lock_report(flips)));
     extra.push_str(&format!("; {}", super::exec::hist_stat_report()));
     format!(

@@ -43,16 +43,21 @@ pub enum Rerecord {
     ImageMap,
     /// An image the piece used has a fast clear or an overwrite pending in the image cache.
     ImagePending,
+    /// A version the piece was served is not confirmed (its inputs were written, it read through a
+    /// version that was not confirmed, its batch was not found, the executor's entry differs).
+    VersionRefused,
+    /// A write ended a version the piece was served, between its dispatch and the reader.
+    VersionEnded,
     /// Something pushed or written after the claim overlaps a range the piece read on the CPU.
     CardData,
     /// A CP effect or a CPU write of the committer after the claim overlaps a placed range.
     EffectOverlap,
 }
 
-pub const RERECORDS: usize = 6;
+pub const RERECORDS: usize = 8;
 
 impl Rerecord {
-    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::CardData, Rerecord::EffectOverlap];
+    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -60,6 +65,8 @@ impl Rerecord {
             Rerecord::MapChanged => "MapChanged",
             Rerecord::ImageMap => "ImageMap",
             Rerecord::ImagePending => "ImagePending",
+            Rerecord::VersionRefused => "VersionRefused",
+            Rerecord::VersionEnded => "VersionEnded",
             Rerecord::CardData => "CardData",
             Rerecord::EffectOverlap => "EffectOverlap",
         }
@@ -82,6 +89,18 @@ pub struct ReadSet {
     /// The targets it bound with metadata: (image, metadata address, clear words). The committer
     /// claims them as `Exec::claim_meta` does, after finding no fast clear pending elsewhere.
     pub metas: Vec<(ImageKey, u64, [u32; 2])>,
+    /// The words it was served from planner versions, one entry per version (draft 1g point 2).
+    pub versions: Vec<VRead>,
+}
+
+/// What a piece took from one planner version: the version, its piece, the ranges (merged), the
+/// latest reader packet, and whether the version is the piece's own.
+pub struct VRead {
+    pub vid: u64,
+    pub piece: u64,
+    pub ranges: Ranges,
+    pub pkt: u64,
+    pub own: bool,
 }
 
 /// What its batches write.
@@ -89,6 +108,9 @@ pub struct ReadSet {
 pub struct WriteSet {
     /// The union of the batches' `Closed.writes`.
     pub gpu: Ranges,
+    /// The position write log of a piece that made versions (packet, address, bytes), in the order
+    /// the writes were noted; empty otherwise (draft 1g point 4).
+    pub wlog: Vec<(u64, u64, u64)>,
 }
 
 /// What the committer applies for a recorded piece, in this order, once its batches are pushed.

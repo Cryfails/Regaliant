@@ -271,6 +271,8 @@ impl Committer {
     /// before S3b-2. With `tune core2_serve` 1 the run also keeps its position write log and the
     /// comparison, for the version table (`VersionTable::add_run`).
     fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool) -> Ran {
+        // (`tune core2_lean` bit 2: the agree and differ counting is skipped.)
+        let stats = stats && super::super::tune::core2_lean() & 2 == 0;
         let serve = super::super::tune::core2_serve() != 0;
         let mine = serve && p.versions.list.iter().any(|v| v.pos >= from);
         if stats {
@@ -349,10 +351,14 @@ impl Committer {
         // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
         let tsu = tsc();
         SUBMIT_CALLS.fetch_add(1, Ordering::Relaxed);
-        if cp.core2_open_empty() {
+        let empty = cp.core2_open_empty();
+        if empty {
             SUBMIT_EMPTY.fetch_add(1, Ordering::Relaxed);
         }
-        cp.core2_submit();
+        // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
+        if !(empty && super::super::tune::core2_lean() & 4 != 0) {
+            cp.core2_submit();
+        }
         po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
         let upto = out.stopped.unwrap_or(p.to);
@@ -384,8 +390,8 @@ impl Committer {
             return;
         }
         // (S5, counting only: the uploads of the piece lie over a write through a write log, a batch
-        // pushed, since the claim.)
-        {
+        // pushed, since the claim; `tune core2_lean` bit 2 skips it.)
+        if super::super::tune::core2_lean() & 2 == 0 {
             let ups = packed.uploads();
             if !ups.is_empty() {
                 let mut r = super::super::ranges::Ranges::new();

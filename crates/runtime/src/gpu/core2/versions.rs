@@ -21,7 +21,7 @@
 //! (the write history, any queue), and in the reader's own piece (hidden by the recorder's own
 //! writes, `forward::written`; the log is looked at as well).
 
-use super::copy::{self, K_CONF, K_CONF_RUN, K_PUBLISHED, K_READS_CHECKED, K_VR, VR_DIFFER, VR_INPUTS, VR_INPUTS_PIECE, VR_NO_DATE, VR_NO_EXEC, VR_THROUGH_ENDED, VR_THROUGH_REF, VR_UNPLANNED};
+use super::copy::{self, K_ABS_DATED, K_ABS_MISS, K_ABS_WALK, K_CONF, K_CONF_RUN, K_PUBLISHED, K_READS_CHECKED, K_VR, VR_DIFFER, VR_INPUTS, VR_INPUTS_PIECE, VR_NO_DATE, VR_NO_EXEC, VR_THROUGH_ENDED, VR_THROUGH_REF, VR_UNPLANNED};
 use super::piece::{Piece, Version};
 use super::sets::{Rerecord, VRead};
 use super::super::exec;
@@ -145,9 +145,16 @@ impl VersionTable {
         if super::super::tune::core2_lean() & 1 != 0 && !DATED_ANY.load(std::sync::atomic::Ordering::Acquire) && self.pending.len() <= 4096 {
             return;
         }
+        let (mut n_dated, mut n_miss, mut n_walk) = (0u64, 0u64, 0u64);
         for (pos, seq) in take_dated() {
+            n_dated += 1;
             let map = &self.map;
-            let Some(i) = self.pending.iter().rposition(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if *p == pos)) else { continue };
+            let Some(i) = self.pending.iter().rposition(|v| matches!(map.get(v), Some(VState::Pending { pos: p, .. }) if *p == pos)) else {
+                n_miss += 1;
+                n_walk += self.pending.len() as u64;
+                continue;
+            };
+            n_walk += (self.pending.len() - i) as u64;
             let vid = self.pending.remove(i);
             if let Some(VState::Pending { pos, log, run, seq: cell }) = self.map.remove(&vid) {
                 cell.store(seq, Ordering::Release);
@@ -158,6 +165,9 @@ impl VersionTable {
                 self.map.insert(vid, VState::Conf { seq, pos, log });
             }
         }
+        copy::add(K_ABS_DATED, n_dated);
+        copy::add(K_ABS_MISS, n_miss);
+        copy::add(K_ABS_WALK, n_walk);
         if self.pending.len() > 4096 {
             // (Never dated: their batches were not found.)
             let n = self.pending.len() - 2048;

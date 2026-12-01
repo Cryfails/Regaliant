@@ -9601,6 +9601,11 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
+        // (Core2, `tune core2_cplan`: a compute queue's packet address, for the copy version
+        // `core2::cplan` made of this dispatch.)
+        if self.compute && super::tune::core2() != 0 && super::tune::core2_cplan() != 0 {
+            super::core2::cplan::set_packet(at);
+        }
         // (Core2: `tune core2_rec_cmds` 0 is a kill switch: a recorder then gives a draw or
         // dispatch back before it reads or places anything.)
         if self.core2_rec && super::tune::core2_rec_cmds() == 0 && (is_command(opcode) || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) {

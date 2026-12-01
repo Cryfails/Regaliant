@@ -153,6 +153,24 @@ pub(crate) fn up_add(i: usize, n: u64) {
     UP[i].fetch_add(n, Ordering::Relaxed);
 }
 
+/// Check 4h hits (X4H), by where they lie: all inside the pages the piece uploaded itself (`Packed::
+/// uploads`, rounded to pages), some outside them (the committer's own ordered writes), and by another
+/// queue's write (none of the committer's outside the uploads).
+pub(super) const EFX_INSIDE: usize = 0;
+pub(super) const EFX_OUTSIDE: usize = 1;
+pub(super) const EFX_OTHER: usize = 2;
+static EFX: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn efx_add(i: usize) {
+    EFX[i].fetch_add(1, Ordering::Relaxed);
+}
+
+/// "EffectOverlap hits a flip: inside own uploads X.XX, outside X.XX, other queue X.XX".
+fn efx_report(flips: f64) -> String {
+    let per = |i: usize| EFX[i].load(Ordering::Relaxed) as f64 / flips;
+    format!("EffectOverlap hits a flip: inside own uploads {:.2}, outside {:.2}, other queue {:.2}", per(EFX_INSIDE), per(EFX_OUTSIDE), per(EFX_OTHER))
+}
+
 /// The upload counters of the `core2` line.
 fn up_report(flips: f64) -> String {
     let per = |i: usize| UP[i].load(Ordering::Relaxed) as f64 / flips;
@@ -252,7 +270,7 @@ pub fn reset() {
     super::exec::full_wait_reset();
     super::exec::hist_stat_reset();
     super::flightrec::c2lock_reset();
-    for x in UP.iter() {
+    for x in UP.iter().chain(EFX.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()).chain(HIT_COPY.iter()) {
@@ -389,7 +407,7 @@ pub fn report() -> String {
     let claims = if claims.is_empty() { claims } else { format!("; {claims}") };
     let lift = planner::lift_report(flips);
     let claims = if lift.is_empty() { claims } else { format!("{claims}; {lift}") };
-    let claims = format!("{claims}; {}", up_report(flips));
+    let claims = format!("{claims}; {}; {}", up_report(flips), efx_report(flips));
     let rec = format!(
         "{idle}recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}; {}{}",
         super::tune::core2_rec(),

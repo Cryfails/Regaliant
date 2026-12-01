@@ -87,7 +87,9 @@ fn thread_main(i: usize, name: &str) {
         let Some(claim) = planner::claim(&|| false) else { continue };
         let (gn, piece) = (claim.gn, claim.piece.clone());
         let t = Instant::now();
+        let fr = super::super::flightrec::rec_start();
         let out = record(&mut cp, &piece, claim.view, claim.foreign);
+        super::super::flightrec::rec_done(fr);
         add(C_REC_NS, t.elapsed().as_nanos() as u64);
         planner::complete(gn, piece.id, Box::new(out));
     }

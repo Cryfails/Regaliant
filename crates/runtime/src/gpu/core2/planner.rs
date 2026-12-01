@@ -16,6 +16,7 @@ use super::piece::*;
 use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
 use super::copy::{self, K_EVAL, K_MADE, K_NS, K_REF_BUSY, K_REF_SHAPE, K_REF_THROUGH_REF, K_REF_THROUGH_UNSURE, K_THROUGH, K_EVICTED};
 use super::recorder::RecOut;
+use super::super::flightrec;
 use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::{Condvar, Mutex};
@@ -146,7 +147,7 @@ pub fn feed(index: u64, bufs: Vec<(u64, u32)>) {
 /// The committer takes submission `index`.
 pub fn offer(index: u64, bufs: &[(u64, u32)]) {
     {
-        let mut g = SH.lock();
+        let mut g = flightrec::lock_c2(&SH);
         g.inbox.entry(index).or_insert_with(|| bufs.to_vec());
         g.popped = g.popped.max(index);
     }
@@ -157,7 +158,7 @@ pub fn offer(index: u64, bufs: &[(u64, u32)]) {
 /// state at that submission's start. Returns the new generation.
 pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
     let gn = {
-        let mut g = SH.lock();
+        let mut g = flightrec::lock_c2(&SH);
         g.gn += 1;
         g.active = true;
         drop_entries(std::mem::take(&mut g.pieces));
@@ -199,8 +200,34 @@ pub enum Take {
 /// The next piece of generation `gn`; waits for it (the time is added to `wait_ns`). The
 /// committer calls `finish` when it is done with it.
 pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
+    // (The flight recorder's span of the wait now going on: its column and start; start 0: none.)
+    let mut span: (u8, u64) = (0, 0);
+    let r = take_in(gn, wait_ns, &mut span);
+    flightrec_span(&mut span, u8::MAX);
+    r
+}
+
+/// Moves the committer's wait span to column `col` (`u8::MAX`: none): the span going on ends when the
+/// reason changes, so the spans never overlap. With the flight recorder off `begin` gives 0.
+fn flightrec_span(span: &mut (u8, u64), col: u8) {
+    if span.1 != 0 && span.0 == col {
+        return;
+    }
+    if span.1 != 0 {
+        flightrec::end(span.1, span.0);
+        *span = (0, 0);
+    }
+    if col != u8::MAX {
+        let t = flightrec::begin();
+        if t != 0 {
+            *span = (col, t);
+        }
+    }
+}
+
+fn take_in(gn: u64, wait_ns: &mut u64, span: &mut (u8, u64)) -> Take {
     let t0 = Instant::now();
-    let mut g = SH.lock();
+    let mut g = flightrec::lock_c2(&SH);
     loop {
         if g.gn != gn || !g.active {
             *wait_ns += t0.elapsed().as_nanos() as u64;
@@ -221,7 +248,11 @@ pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
                     *wait_ns += t0.elapsed().as_nanos() as u64;
                     return Take::Got(p, Some(out), s0);
                 }
-                St::Recording => e.st = St::Recording,
+                St::Recording => {
+                    // (A front entry a recorder is recording: the old core's "parallel workers".)
+                    e.st = St::Recording;
+                    flightrec_span(span, flightrec::W_WORKERS);
+                }
                 St::Committing => {
                     // (A piece not finished: a bug; the committer falls back.)
                     *wait_ns += t0.elapsed().as_nanos() as u64;
@@ -233,6 +264,10 @@ pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
             *wait_ns += t0.elapsed().as_nanos() as u64;
             return Take::Timeout;
         }
+        if g.pieces.front().is_none() {
+            // (A submission not yet planned.)
+            flightrec_span(span, flightrec::W_C2PLAN);
+        }
         wake();
         CV.wait_for(&mut g, Duration::from_millis(1));
     }
@@ -241,7 +276,7 @@ pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
 /// The committer is done with the piece `take` gave it.
 pub fn finish(gn: u64) {
     {
-        let mut g = SH.lock();
+        let mut g = flightrec::lock_c2(&SH);
         if g.gn != gn {
             return;
         }
@@ -616,7 +651,7 @@ pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
             }
         }
     }
-    let g = SH.lock();
+    let g = flightrec::lock_c2(&SH);
     if g.gn != gn {
         return 0;
     }
@@ -650,7 +685,7 @@ pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
 pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
     let mut n = 0u64;
     {
-        let mut g = SH.lock();
+        let mut g = flightrec::lock_c2(&SH);
         if g.gn != gn {
             return 0;
         }
@@ -685,7 +720,7 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
 /// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none, and
 /// the oldest `p0` of the versions queued pieces hold: the write history before it is no longer needed.
 pub fn history_floor(now: u64) -> u64 {
-    let g = SH.lock();
+    let g = flightrec::lock_c2(&SH);
     let claimed = g.pieces.iter().filter(|e| e.s0 != 0 && matches!(e.st, St::Recording | St::Done(_) | St::Committing)).map(|e| e.s0).min().unwrap_or(now);
     // (S3b-2: back to the oldest version a queued piece may take or make: its inputs are checked
     // against the writes since it was planned, and a served read against those since its batch.)
@@ -725,7 +760,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
 
 /// Whether the planner has begun planning submission `index` in generation `gn`.
 pub fn planned(gn: u64, index: u64) -> bool {
-    let g = SH.lock();
+    let g = flightrec::lock_c2(&SH);
     g.gn == gn && g.planned >= index
 }
 
@@ -854,6 +889,14 @@ struct Planner {
 
 static PL: Mutex<Option<Box<Planner>>> = Mutex::new(None);
 
+/// Why the last turn of the planner that planned nothing did not (`flightrec::PL_*`).
+static IDLE_WHY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The flight recorder's kind of the planner's last idle turn.
+pub fn idle_why() -> usize {
+    IDLE_WHY.load(Ordering::Relaxed) as usize
+}
+
 /// One turn of the planner (the scout thread): true when it planned a submission.
 pub fn cycle() -> bool {
     let mut guard = PL.lock();
@@ -879,6 +922,7 @@ pub fn cycle() -> bool {
             }
         }
         if !g.active || pl.w.is_none() || pl.halted {
+            IDLE_WHY.store(flightrec::PL_HALT as u8, Ordering::Relaxed);
             return false;
         }
         if g.pieces.len() >= cap {
@@ -886,6 +930,7 @@ pub fn cycle() -> bool {
                 pl.stalled = true;
                 count(C_CAP_STALLS);
             }
+            IDLE_WHY.store(flightrec::PL_CAP as u8, Ordering::Relaxed);
             return false;
         }
         pl.stalled = false;
@@ -904,7 +949,10 @@ pub fn cycle() -> bool {
         g.inbox = keep;
         match found {
             Some(f) => f,
-            None => return false,
+            None => {
+                IDLE_WHY.store(flightrec::PL_NOSUB as u8, Ordering::Relaxed);
+                return false;
+            }
         }
     };
     pl.next_sub = sub + 1;

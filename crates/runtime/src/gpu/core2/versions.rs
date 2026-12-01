@@ -40,7 +40,7 @@ static DATED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// The batch `seq` holds copy-kernel dispatches at packets `pos`, and was pushed.
 pub(crate) fn dated(pos: &[u64], seq: u64) {
-    let mut g = DATED.lock();
+    let mut g = super::super::flightrec::lock_c2(&DATED);
     if g.len() > 16384 {
         g.clear();
     }
@@ -48,7 +48,7 @@ pub(crate) fn dated(pos: &[u64], seq: u64) {
 }
 
 fn take_dated() -> Vec<(u64, u64)> {
-    std::mem::take(&mut *DATED.lock())
+    std::mem::take(&mut *super::super::flightrec::lock_c2(&DATED))
 }
 
 /// What the committer's own executor made of a version's dispatch (`Committer::verify_versions`).

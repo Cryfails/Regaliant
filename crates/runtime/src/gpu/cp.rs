@@ -26,6 +26,46 @@ const SH_DWORDS: usize = 0x400;
 const UC_DWORDS: usize = 0x4000;
 
 pub static DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// The `indargs` status line's counters (`indargs_line`; relaxed, always on, count only):
+/// [packets 0x24, 0x25, 0x2c, 0x38; multi-draw records read, of them zero; single draws with a zero
+/// count or instances 0x24, 0x25; indirect draws drawn 0x24, 0x25, multi records; indexed single
+/// draws taking `cpu_args_base`, the register path, the redraw `NEEDS_CPU_ARGS` made; SGPR writes of
+/// argument values (vertex, instance, id); sync checks by caller [single, multi count, multi
+/// records, run], waits by caller, wait time us; index bytes placed, whole index buffer, indexed
+/// indirect draws with INDEX_BUFFER_SIZE 0].
+static IA: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+const IA_PK: usize = 0;
+const IA_MDI: usize = 4;
+const IA_ZERO1: usize = 6;
+const IA_DRAWN: usize = 8;
+const IA_ARGBASE: usize = 11;
+const IA_SGPR: usize = 14;
+const IA_SYNC: usize = 18;
+const IA_SYNC_WAIT: usize = 22;
+const IA_SYNC_US: usize = 26;
+const IA_IDX: usize = 27;
+/// Callers of the sync before an indirect read (`Cp::sync_reads_ind`).
+const IAS_SINGLE: usize = 0;
+const IAS_MCOUNT: usize = 1;
+const IAS_MREC: usize = 2;
+const IAS_RUN: usize = 3;
+#[inline(always)]
+fn ia(i: usize) {
+    IA[i].fetch_add(1, Ordering::Relaxed);
+}
+/// An indexed indirect draw's index bytes (`IA_IDX`): placed (its count of indices), what binding the
+/// whole index buffer (INDEX_BUFFER_SIZE) would be, and a draw whose buffer size is 0.
+#[inline]
+fn ia_index(count: u32, buffer: u32, size: u32) {
+    IA[IA_IDX].fetch_add(count as u64 * size as u64, Ordering::Relaxed);
+    IA[IA_IDX + 1].fetch_add(buffer as u64 * size as u64, Ordering::Relaxed);
+    if buffer == 0 {
+        ia(IA_IDX + 2);
+    }
+}
+static IA_SNAP: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+static IA_PREV: parking_lot::Mutex<(u64, u64)> = parking_lot::Mutex::new((0, 0));
 pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub static PACKETS: AtomicU64 = AtomicU64::new(0);
 pub static EOP_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
@@ -782,6 +822,10 @@ struct ParRun {
     ev_prefix: Option<super::ranges::Ranges>,
     /// `tune ingest`: its census row, closed when the run goes (`CenRow`'s drop).
     cen: Option<CenRow>,
+    /// `tune run_guard`: a chunk collected so far stopped before an image-cache note (its tail,
+    /// recorded here, notes), and the run's would-cancel counted (mode 2, once a run).
+    guard_stopped: bool,
+    guard_counted: bool,
 }
 
 /// A run's census row (`flightrec::run_planned`) and the run (for its helpers' recording):
@@ -1480,6 +1524,21 @@ const RUN_EVENT_TYPES: [(u32, u64, &str); 9] = [
 const RUN_EVENT_KINDS: usize = RUN_EVENT_TYPES.len() + 1;
 const RUN_KIND_ACQ: usize = RUN_EVENT_TYPES.len();
 
+/// Whether `tune rc3_mask` lets level 3 cross a label-write packet (`rt_ev`: it follows a render-target
+/// change event with no draw or dispatch between): the render-target form follows bit 4 only, WRITE_DATA
+/// bit 1, RELEASE_MEM bit 2; waits are not idioms' writes and go on (a wait for a label not crossed is
+/// not met by a write of the run, `gfx_pass`).
+#[inline]
+fn rc3_crosses(mask: u64, opc: u32, rt_ev: bool) -> bool {
+    match opc {
+        op::WRITE_DATA | op::RELEASE_MEM => {
+            let bit = if rt_ev { 4 } else if opc == op::WRITE_DATA { 1 } else { 2 };
+            mask & bit != 0
+        }
+        _ => true,
+    }
+}
+
 /// The level `tune run_events` crosses at, at least 2 while `tune run_cross` is on (live).
 #[inline]
 fn cross_level() -> u64 {
@@ -1518,6 +1577,10 @@ fn x3_tripped() -> bool {
 
 /// The totals at the last status line, and the frame count then.
 static RC_SNAP: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// The `tune run_guard` counters (`exec::RUN_GUARD_N`) and the level-3 read census (`exec::L3_READS`,
+/// checked and unchecked by site) at the last status line.
+static RG_SNAP: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static L3_SNAP: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Counts a chunk dropped at its turn by its reason.
 fn rc_drop(why: &str) {
@@ -1562,8 +1625,36 @@ pub fn runcross_line() -> String {
     let cut_n: u64 = cut.iter().map(|c| c.1).sum();
     let cut_top: Vec<String> = cut.iter().take(4).map(|&(w, c)| format!("{w:#x} {:.2}", c as f64 / f)).collect();
     let check = if super::tune::plan_check() { format!(" | plancheck mismatches {:.2}", r(9)) } else { String::new() };
+    // (`tune run_guard`'s counters and the level-3 read census, per flip.)
+    let rg: Vec<f64> = super::exec::RUN_GUARD_N.iter().zip(RG_SNAP.iter()).map(|(c, s)| {
+        let n = c.load(Ordering::Relaxed);
+        n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64 / f
+    }).collect();
+    let l3: Vec<f64> = super::exec::L3_READS.iter().flatten().zip(L3_SNAP.iter()).map(|(c, s)| {
+        let n = c.load(Ordering::Relaxed);
+        n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64 / f
+    }).collect();
+    let guard = format!(
+        " | guard mode {} | guarded {:.2} | stops {:.2} (fill {:.2} dispatch {:.2} storage {:.2} draw {:.2} meta {:.2} resolve {:.2}) | cp notes {:.2} | cancels {:.2} | would stop {:.2} would cancel {:.2}",
+        super::tune::run_guard(),
+        rg[0],
+        rg[1..7].iter().sum::<f64>(),
+        rg[1],
+        rg[2],
+        rg[3],
+        rg[4],
+        rg[5],
+        rg[6],
+        rg[7],
+        rg[8],
+        rg[9],
+        rg[10]
+    );
+    let names = ["ind", "idx", "vtx", "tex", "const", "plan", "other"];
+    let reads: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{n} {:.2}/{:.2}", l3[2 * i], l3[2 * i + 1])).collect();
+    let l3reads = format!(" | l3reads {} | rc3 mask {}", reads.join(" "), super::tune::rc3_mask());
     format!(
-        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({}) | selfwait folded {:.2} | closed at selfwait {:.2} | submits at selfwait {:.2} | cpw crossed {:.2} | release crossed {:.2} | watchdog {}
+        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({}) | selfwait folded {:.2} | closed at selfwait {:.2} | submits at selfwait {:.2} | cpw crossed {:.2} | release crossed {:.2} | watchdog {}{guard}{l3reads}
 ",
         r(0),
         r(1),
@@ -1581,6 +1672,60 @@ pub fn runcross_line() -> String {
         r(15),
         r(16),
         ld(&RC_X3[6])
+    )
+}
+
+/// The `indargs` status line: the counters of `IA` summed over the window since the last status, and the
+/// flips in it (always printed).
+pub fn indargs_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let absurd = super::exec::draw::ABSURD_DROPPED.load(Ordering::Relaxed);
+    let (flips, absurd_d) = {
+        let mut g = IA_PREV.lock();
+        let r = (frames.saturating_sub(g.0), absurd.saturating_sub(g.1));
+        *g = (frames, absurd);
+        r
+    };
+    let d: Vec<u64> = IA.iter().zip(IA_SNAP.iter()).map(|(c, s)| {
+        let n = c.load(Ordering::Relaxed);
+        n.saturating_sub(s.swap(n, Ordering::Relaxed))
+    }).collect();
+    let sum = |a: usize, n: usize| d[a..a + n].iter().sum::<u64>();
+    format!(
+        "    indargs flips {flips} | pk 0x24 {} 0x25 {} 0x2c {} 0x38 {} | mdi records {} zero {} | zero single 0x24 {} 0x25 {} | drawn ind {} (0x24 {} 0x25 {} multi {}) | argbase {} reg {} needcpu {} | sgpr vtx {} inst {} id {} | absurd {absurd_d} | sync checks {} waits {} wait_us {} (single {}/{} mcount {}/{} mrec {}/{} run {}/{}) | idxbytes placed {} whole {} nosize {}
+",
+        d[IA_PK],
+        d[IA_PK + 1],
+        d[IA_PK + 2],
+        d[IA_PK + 3],
+        d[IA_MDI],
+        d[IA_MDI + 1],
+        d[IA_ZERO1],
+        d[IA_ZERO1 + 1],
+        sum(IA_DRAWN, 3),
+        d[IA_DRAWN],
+        d[IA_DRAWN + 1],
+        d[IA_DRAWN + 2],
+        d[IA_ARGBASE],
+        d[IA_ARGBASE + 1],
+        d[IA_ARGBASE + 2],
+        d[IA_SGPR],
+        d[IA_SGPR + 1],
+        d[IA_SGPR + 2],
+        sum(IA_SYNC, 4),
+        sum(IA_SYNC_WAIT, 4),
+        d[IA_SYNC_US],
+        d[IA_SYNC],
+        d[IA_SYNC_WAIT],
+        d[IA_SYNC + 1],
+        d[IA_SYNC_WAIT + 1],
+        d[IA_SYNC + 2],
+        d[IA_SYNC_WAIT + 2],
+        d[IA_SYNC + 3],
+        d[IA_SYNC_WAIT + 3],
+        d[IA_IDX],
+        d[IA_IDX + 1],
+        d[IA_IDX + 2]
     )
 }
 
@@ -4403,6 +4548,63 @@ impl Cp {
         self.self_lbl = Some((a, now));
     }
 
+    /// `tune run_guard`: a guarded split graphics run (`par::Run::guard`, 1 or 2) begins on this
+    /// command processor's executor (a worker's chunk, or the main command processor's own part),
+    /// or ends (0).
+    pub fn run_guard_begin(&mut self, mode: u8) {
+        if let Some(e) = self.exec.as_mut() {
+            e.run_guard_begin(mode);
+        }
+    }
+
+    /// `tune run_cross` 3's census: a level-3 split run's recording begins on this executor
+    /// (`par::Run::l3`; `part`: the chunk's index + 1, 0 the main command processor's own), or ends.
+    pub fn l3_begin(&mut self, on: bool, reg: Option<Arc<super::par::RunWrites>>, part: usize) {
+        if let Some(e) = self.exec.as_mut() {
+            e.l3_begin(on.then_some((reg, part)));
+        }
+    }
+
+    /// A worker's chunk passed a command a guarded run (mode 2) would have stopped at.
+    pub fn run_guard_would(&self) -> bool {
+        self.exec.as_ref().is_some_and(|e| e.run_guard_would())
+    }
+
+    /// `tune run_guard`, before chunk `next` of a guarded run is given its turn: this command
+    /// processor's part of the run noted into the image cache (`Exec::run_noted`), or a chunk
+    /// before stopped for the guard (its tail, recorded here, notes). The chunks after have
+    /// recorded meanwhile and may have used what the notes change: the run is cancelled (mode 1)
+    /// and their commands recorded here in program order. Mode 2 counts it, once a run. Returns
+    /// where to continue when it cancelled.
+    fn guard_check(&mut self) -> Option<u64> {
+        let pr = self.par.as_ref()?;
+        let mode = pr.run.guard;
+        if mode == 0 || pr.held {
+            return None;
+        }
+        let i = pr.next;
+        let at = *pr.starts.get(i)?;
+        let noted = self.exec.as_ref().is_some_and(|e| e.run_noted());
+        if mode == 1 {
+            if !(noted || pr.guard_stopped) {
+                return None;
+            }
+            super::exec::RUN_GUARD_N[super::exec::RGN_CANCELS].fetch_add(1, Ordering::Relaxed);
+            self.par_cancel();
+            return Some(at);
+        }
+        let before = if i >= 64 { u64::MAX } else { (1u64 << i) - 1 };
+        let would = pr.run.guard_would.load(Ordering::Acquire) & before != 0;
+        if !(noted || would) || pr.guard_counted {
+            return None;
+        }
+        super::exec::RUN_GUARD_N[super::exec::RGN_WOULD_CANCEL].fetch_add(1, Ordering::Relaxed);
+        if let Some(pr) = self.par.as_mut() {
+            pr.guard_counted = true;
+        }
+        None
+    }
+
     /// A chunk `part` (chunk index + 1) of a run begins on this worker from `from`: with `reg`, the
     /// run goes across events (`par::RunWrites`), and its CPU reads after the first are checked.
     pub fn ev_chunk_begin(&mut self, reg: Option<Arc<super::par::RunWrites>>, part: usize, from: u64) {
@@ -4700,6 +4902,11 @@ impl Cp {
         let x3 = xl >= 3 && super::fe2::on() && super::tune::ingest_scout() == 0 && self.held.is_none() && !x3_tripped();
         let mut pend_x3 = [0u32; 3];
         let mut x3c = [0u32; 4];
+        // (`tune rc3_mask`: which label-write idioms level 3 crosses. `rt_ev`: a DB cache or DB metadata
+        // flush and invalidate event (0x2a, 0x2c) came after the last draw or dispatch, the render-target
+        // change form: such idioms follow bit 4 only, the others bit 1 (WRITE_DATA) or 2 (RELEASE_MEM).)
+        let rc3 = if x3 { super::tune::rc3_mask() } else { 7 };
+        let mut rt_ev = false;
         let mut xc = [0u32; 5];
         let mut depth = self.ctx_stack.len() as i64;
         let mut ev = [0u32; RUN_EVENT_KINDS];
@@ -4744,7 +4951,11 @@ impl Cp {
             }
             let at = c;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
+            if x3 && opc == op::EVENT_WRITE && n == 1 && matches!(p(0) & 0x3F, 0x2A | 0x2C) {
+                rt_ev = true;
+            }
             if is_command(opc) || self.run_multi(opc) {
+                rt_ev = false;
                 let after = cross && (crossed || pend.is_some());
                 if after && (matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) || (opc == op::DISPATCH_INDIRECT && !(xl >= 1 && gpu_dispatch_args))) {
                     why = RUN_END_INDIRECT;
@@ -4841,7 +5052,7 @@ impl Cp {
                 pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[k] += 1;
             } else if xl >= 1 && opc == op::ACQUIRE_MEM && super::fe2::on() {
                 pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[RUN_KIND_ACQ] += 1;
-            } else if let Some(k) = if x3 { self.gfx_pass(opc, n, &p, &cwrites, &cp_writes) } else { None } {
+            } else if let Some(k) = if x3 && rc3_crosses(rc3, opc, rt_ev) { self.gfx_pass(opc, n, &p, &cwrites, &cp_writes) } else { None } {
                 match k {
                     // (A write that follows no pended marker, a wait the run's write does not meet: today's end.)
                     GFX_PASS_END => {
@@ -5509,6 +5720,15 @@ impl Cp {
                 e.evict_watched_homes();
             }
         }
+        // (`tune run_cross` 3's census: the indirect arguments read now that a label write of the run
+        // crossed writes; nothing checks them.)
+        if !args.is_empty() && !cp_writes.is_empty() && !held_run && gating == 0 && self.main_gfx && !self.compute && super::tune::run_cross() >= 3 {
+            for &(a, n) in &args {
+                if cp_writes.iter().any(|w| a < w.1 + w.2 && w.1 < a + n) {
+                    super::exec::L3_READS[super::exec::L3_PLAN][1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         if !args.is_empty() && !super::tune::plan_fast() {
             args.sort_unstable();
             let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -5518,7 +5738,7 @@ impl Cp {
                     _ => merged.push((a, n)),
                 }
             }
-            self.sync_reads(&merged);
+            self.sync_reads_ind(&merged, IAS_RUN);
         } else if !args.is_empty() {
             // The records come from a few arrays, interleaved (sorting
             // thousands per run was ~13% of the graphics CP's busy time at
@@ -5544,7 +5764,7 @@ impl Cp {
                     _ => merged.push((a, e - a)),
                 }
             }
-            self.sync_reads(&merged);
+            self.sync_reads_ind(&merged, IAS_RUN);
         }
         lap.mark(3);
         // (Held: a fast clear or a read of its own held work stopped the stretch here; it
@@ -5702,7 +5922,33 @@ impl Cp {
         }
         // (`tune chunk_steal`: not in a census run of `tune pipe_runs` either.)
         run.steal = if run.gated == 0 && run.ev.is_none() && !run.held { steal as u32 } else { 0 };
+        // (`tune run_guard`: a split graphics run of `tune run_cross`, not held or gated: its workers'
+        // chunks stop before a note into the image cache and this command processor cancels the run
+        // before it grants a chunk after a note, `guard_check`; 2: the same decisions, counted.)
+        let guard = if self.main_gfx && !self.compute && !held_run && gating == 0 && run.gated == 0 && !run.held && self.past_wait.is_none() && super::tune::run_cross() != 0 {
+            match super::tune::run_guard() {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        run.guard = guard;
+        // (`tune run_cross` 3: the census of the run's CPU reads, `Exec::l3_note`.)
+        run.l3 = self.main_gfx && !self.compute && !held_run && gating == 0 && run.gated == 0 && !run.held && self.past_wait.is_none() && super::tune::run_cross() >= 3;
         let run = Arc::new(run);
+        // (Its own part notes as today, and remembers it: the clears pending at its start were
+        // applied above.)
+        if self.main_gfx && !self.compute {
+            if let Some(e) = self.exec.as_mut() {
+                e.run_guard_begin(guard);
+                e.l3_begin(run.l3.then(|| (run.ev.clone(), 0)));
+            }
+            if guard != 0 {
+                super::exec::RUN_GUARD_N[super::exec::RGN_RUNS].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // Its own part, queued before the workers' chunks: part 0 of the run
         // (not past a run or held: then it has none before them).
         if self.past.is_none() && self.held.is_none() {
@@ -5750,7 +5996,7 @@ impl Cp {
         } else {
             None
         };
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
         if ph {
             super::flightrec::count(super::flightrec::C_SPLIT);
         }
@@ -5773,6 +6019,12 @@ impl Cp {
         }
         // (Its own part of the run ends here.)
         self.fe2_set_run(0, 0);
+        // (`tune run_guard`: before any chunk after a note is given its turn, in either path below.)
+        if self.par.as_ref().is_some_and(|p| p.run.guard != 0) {
+            if let Some(at) = self.guard_check() {
+                return at;
+            }
+        }
         if self.past_ok() {
             return self.past_start();
         }
@@ -5833,6 +6085,12 @@ impl Cp {
                 if run.commit_mode() == 2 {
                     run.check_empty();
                 }
+                if run.guard != 0 {
+                    self.run_guard_begin(0);
+                }
+                if run.l3 {
+                    self.l3_begin(false, None, 0);
+                }
                 self.par = None;
             }
             Some(pr) => {
@@ -5845,6 +6103,18 @@ impl Cp {
         }
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
+            // (`tune run_cross` 3's census: what this command processor records on from the stop is
+            // the chunk's part.)
+            if run.l3 {
+                if let Some(e) = self.exec.as_mut() {
+                    e.l3_part(i + 1);
+                }
+            }
+            if done.why == super::exec::GUARD_STOP {
+                if let Some(pr) = self.par.as_mut() {
+                    pr.guard_stopped = true;
+                }
+            }
         }
         if done.why == super::par::EV_DROP || done.why == super::par::STEAL_DROP {
             // (`tune chunk_steal`: a share of its split stopped or failed before the chunk's end;
@@ -6494,6 +6764,9 @@ impl Cp {
         self.past = Some(Box::new(Past { pr, end_state, end_unknown, across, stack: self.ctx_stack.clone(), markers: self.markers.clone(), pred: self.pred.clone(), fence_pending: self.fence_pending, began: Instant::now() }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         if let Some(e) = self.exec.as_mut() {
+            // (`tune run_guard`: what it records past the run is held, noted when the stretch commits.)
+            e.run_guard_begin(0);
+            e.l3_begin(None);
             e.past_begin();
         }
         super::par::PAST[0].fetch_add(1, Ordering::Relaxed);
@@ -6576,6 +6849,9 @@ impl Cp {
                     ev_drop = true;
                 } else if pr.run.ev.is_some() {
                     pr.ev_prefix = Some(done.writes.clone());
+                }
+                if done.why == super::exec::GUARD_STOP {
+                    pr.guard_stopped = true;
                 }
                 stopped = Some((s, done.state));
                 break;
@@ -6674,6 +6950,17 @@ impl Cp {
                             e.ev_acc_set(true);
                         }
                     }
+                    // (`tune run_guard`: its tail is recorded here, outside the stretch, as a guarded part.)
+                    if pr.run.guard != 0 {
+                        if let Some(e) = self.exec.as_mut() {
+                            e.run_guard_begin(pr.run.guard);
+                        }
+                    }
+                    if pr.run.l3 {
+                        if let Some(e) = self.exec.as_mut() {
+                            e.l3_begin(Some((pr.run.ev.clone(), pr.next)));
+                        }
+                    }
                     self.par = Some(pr);
                 }
                 s
@@ -6747,6 +7034,12 @@ impl Cp {
         let Some(pr) = self.par.take() else { return };
         if let Some(e) = self.exec.as_mut() {
             e.ev_acc_set(false);
+            if pr.run.guard != 0 {
+                e.run_guard_begin(0);
+            }
+            if pr.run.l3 {
+                e.l3_begin(None);
+            }
         }
         pr.run.cancel();
         super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
@@ -7374,7 +7667,7 @@ impl Cp {
     /// work (and deferred CP writes) that writes into `reads`. Indirect
     /// arguments are typically written by a culling dispatch shortly before;
     /// the draws after the first then find nothing pending.
-    fn sync_reads(&mut self, reads: &[(u64, u64)]) {
+    fn sync_reads(&mut self, reads: &[(u64, u64)]) -> bool {
         // Past a label wait, a read that dropped a stretch on this label
         // before: the stretch stops before it (the packet runs again once
         // the label passed), keeping what it recorded.
@@ -7382,17 +7675,36 @@ impl Cp {
             if past_conflicts_hit(w.a, reads) {
                 let at = self.cur_packet;
                 self.held_stop("a read its label's writer wrote before", at);
-                return;
+                return false;
             }
         }
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(reads, 4);
         }
+        // (`tune run_cross` 3's census of CPU reads of what the run's earlier GPU work writes.)
+        if let Some(e) = self.exec.as_mut() {
+            let ind = matches!(self.cur_opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DISPATCH_INDIRECT);
+            e.l3_note(reads, if ind { super::exec::L3_IND } else { super::exec::L3_OTHER }, true);
+        }
         if let Some(e) = self.exec.as_mut() {
             if e.flush_if_writes(reads) {
                 let k = (self.cur_opcode as usize).min(255);
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
+                return true;
             }
+        }
+        false
+    }
+
+    /// `sync_reads` for indirect arguments, counted by its caller (`IAS_*`) for the `indargs` line:
+    /// calls, the calls that waited, and the time they waited.
+    fn sync_reads_ind(&mut self, reads: &[(u64, u64)], caller: usize) {
+        let t = Instant::now();
+        let waited = self.sync_reads(reads);
+        ia(IA_SYNC + caller);
+        if waited {
+            ia(IA_SYNC_WAIT + caller);
+            IA[IA_SYNC_US].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -7755,6 +8067,7 @@ impl Cp {
         let _full = FullLap(laps);
         self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16) });
         if self.last_draw == super::exec::NEEDS_CPU_ARGS {
+            ia(IA_ARGBASE + 2);
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
             self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None });
@@ -7889,7 +8202,7 @@ impl Cp {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
             let ca = addr64(p(5), p(6));
-            self.sync_reads(&[(ca, 4)]);
+            self.sync_reads_ind(&[(ca, 4)], IAS_MCOUNT);
             let mem = if valid(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
@@ -7909,7 +8222,7 @@ impl Cp {
         // So may the arguments.
         if count > 0 {
             let first = self.draw_indirect_base + p(0) as u64;
-            self.sync_reads(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)]);
+            self.sync_reads_ind(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)], IAS_MREC);
         }
         let size = if indexed { self.index_size() } else { Some(0) };
         let Some(sz) = size else {
@@ -7923,6 +8236,7 @@ impl Cp {
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
+            ia(IA_MDI);
             if capturing && subs.len() < 8 {
                 subs.push(format!("{:?}", &w[..rec as usize / 4]));
             }
@@ -7934,6 +8248,9 @@ impl Cp {
             } else {
                 w
             };
+            if indexed {
+                ia_index(w[0], self.index_count, sz);
+            }
             let (args, bv, si) = if indexed {
                 (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])
             } else {
@@ -7941,21 +8258,28 @@ impl Cp {
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);
+                ia(IA_SGPR);
             }
             let mut args = args;
             if inst_loc != 0 {
                 self.set_reg(Space::Sh, inst_loc, si);
+                ia(IA_SGPR + 1);
                 args.first_instance = 0;
             }
             if id_enable && id_loc != 0 {
                 self.set_reg(Space::Sh, id_loc, i);
+                ia(IA_SGPR + 2);
             }
             if args.count == 0 || args.instances == 0 {
+                ia(IA_MDI + 1);
                 continue;
             }
             self.draw(args);
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
+            if self.last_draw == "drawn" {
+                ia(IA_DRAWN + 2);
+            }
             outcome = std::mem::take(&mut self.last_draw).into_owned();
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
@@ -8748,6 +9072,13 @@ impl Cp {
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
+                match opcode {
+                    op::DRAW_INDIRECT => ia(IA_PK),
+                    op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),
+                    op::DRAW_INDIRECT_MULTI => ia(IA_PK + 2),
+                    op::DRAW_INDEX_INDIRECT_MULTI => ia(IA_PK + 3),
+                    _ => {}
+                }
                 super::exec::draw::TRACE_DRAW.with(|c| c.set(false));
                 let instances = self.num_instances;
                 let mut multi: Option<std::borrow::Cow<'static, str>> = None;
@@ -8770,7 +9101,7 @@ impl Cp {
                             IDRAW_GROUP.with(|g| g.set(if !self.main_gfx { 2 } else if self.past_wait.is_some() { 1 } else { 0 }));
                             Instant::now()
                         });
-                        self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
+                        self.sync_reads_ind(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })], IAS_SINGLE);
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
                         // The CP hands the base vertex and start instance to the
@@ -8784,11 +9115,17 @@ impl Cp {
                         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
                         let args = if opcode == op::DRAW_INDIRECT && valid(a, 16) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
+                            if w[0] == 0 || w[1] == 0 {
+                                ia(IA_ZERO1);
+                            }
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
                             Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3]))
                         } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
+                            if w[0] == 0 || w[1] == 0 {
+                                ia(IA_ZERO1 + 1);
+                            }
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
                             }
@@ -8802,14 +9139,23 @@ impl Cp {
                             let sz = self.index_size();
                             let ok = sz.is_some() && self.cpu_args_base_ok(vtx_loc, inst_loc);
                             idraw_part(1, laps);
+                            if let Some(s) = sz {
+                                ia_index(w[0], self.index_count, s);
+                            }
                             match sz {
                                 // The start instance as Vulkan's first instance
                                 // (`tune cpu_args_base`): drawn here.
                                 Some(sz) if ok => {
+                                    ia(IA_ARGBASE);
                                     multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
                                     None
                                 }
-                                sz => sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])),
+                                sz => {
+                                    if sz.is_some() {
+                                        ia(IA_ARGBASE + 1);
+                                    }
+                                    sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4]))
+                                }
                             }
                         } else {
                             None
@@ -8817,9 +9163,11 @@ impl Cp {
                         if let Some((_, bv, si)) = args {
                             if vtx_loc != 0 {
                                 self.set_reg(Space::Sh, vtx_loc, bv);
+                                ia(IA_SGPR);
                             }
                             if inst_loc != 0 {
                                 self.set_reg(Space::Sh, inst_loc, si);
+                                ia(IA_SGPR + 1);
                             }
                         }
                         args.map(|(mut a, _, _)| {
@@ -8860,6 +9208,12 @@ impl Cp {
                         self.note("draws with 8-bit indices are not rendered yet")
                     }
                     None => {}
+                }
+                // (The `indargs` line: indirect draws drawn, the repeat of the draw before one too.)
+                if opcode == op::DRAW_INDIRECT && self.last_draw.starts_with("drawn") {
+                    ia(IA_DRAWN);
+                } else if opcode == op::DRAW_INDEX_INDIRECT && self.last_draw.starts_with("drawn") {
+                    ia(IA_DRAWN + 1);
                 }
                 // (`DS_ARGS_CHECK`: the arguments read, checked when the draw's batch completes.)
                 if let Some((aa, w)) = args_checked {

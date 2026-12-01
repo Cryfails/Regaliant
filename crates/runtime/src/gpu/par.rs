@@ -190,6 +190,15 @@ pub struct Run {
     /// `tune run_cross` 3: the graphics run holds CP writes, release labels and label waits met
     /// by a write earlier in it (`Cp::gfx_pass`); the waits' packets, ascending. None: it holds none.
     pub x3_own: Option<std::sync::Arc<[u64]>>,
+    /// `tune run_guard`: the image-cache guard of a split graphics run (0 none; 1 its workers' chunks
+    /// stop before an image-cache note and the main command processor cancels the run before a
+    /// later chunk's turn; 2 the same decisions, counted only): `Cp::run_guard_begin`.
+    pub guard: u8,
+    /// Mode 2 only: bit i (i < 64) is set once chunk i recorded a command mode 1 would have stopped at.
+    pub guard_would: AtomicU64,
+    /// A split graphics run planned at `tune run_cross` 3: its recording counts the CPU reads of what
+    /// its earlier GPU work writes (`Exec::l3_note`).
+    pub l3: bool,
     /// The graphics queue's handshake census: the run's segment
     /// (`gpu::hscensus`; 0: not counted).
     pub hs_seg: u64,
@@ -549,6 +558,9 @@ impl Run {
             passed_waits: std::sync::Arc::from(Vec::new()),
             cp_writes: std::sync::Arc::from(Vec::new()),
             x3_own: None,
+            guard: 0,
+            guard_would: AtomicU64::new(0),
+            l3: false,
             hs_seg: 0,
             held: false,
             part_base: 0,
@@ -1540,6 +1552,8 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         cp.set_hs_seg(run.hs_seg);
         cp.chunk_waits = run.passed_waits.clone();
         cp.x3_own = run.x3_own.clone();
+        cp.run_guard_begin(run.guard);
+        cp.l3_begin(run.l3, run.ev.clone(), i + 1);
         cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { part_of(run, i, 0) });
@@ -1560,6 +1574,9 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         let fr = if k == 0 && super::flightrec::on() { super::flightrec::now() } else { 0 };
         let c0 = if steal { tsc() } else { 0 };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+        if run.guard == 2 && cp.run_guard_would() {
+            run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
+        }
         let c1 = if steal { tsc() } else { 0 };
         // (Its split, if it made one: the shares it covers; else its time counts for the run's mean.)
         // (A recording that panicked lost its splitter: a split it made is still posted, dropped.)
@@ -1965,6 +1982,8 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     cp.chunk_waits = run.passed_waits.clone();
     // (A run across level 3's markers is not split into shares: `Cp::par_plan`.)
     cp.x3_own = None;
+    cp.run_guard_begin(run.guard);
+    cp.l3_begin(run.l3, None, i + 1);
     cp.set_run_writes(run.cp_writes.iter().filter(|x| x.0 < from).map(|x| (x.1, x.2)).collect());
     cp.fe2_set_view(run.fe2_view);
     cp.fe2_set_run(run.id, part_of(run, i, b));
@@ -1975,6 +1994,9 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
     let c0 = tsc();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+    if run.guard == 2 && cp.run_guard_would() {
+        run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
+    }
     let c1 = tsc();
     let last = cp.chunk_split.take().map_or(b, |sp| sp.last);
     if fr != 0 {

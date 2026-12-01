@@ -15024,6 +15024,17 @@ pub struct Exec {
     pub(crate) stopped: bool,
     /// Why (statistics), and the reason a caller gives a flush that follows.
     pub(crate) stop_why: &'static str,
+    /// `tune run_guard` (`Cp::run_guard_begin`), this executor's part of a guarded split graphics
+    /// run: 0 off; 1 a deferred executor stops before a command that notes into the image cache
+    /// (`guard_note`), the main command processor's own notes as today and sets `run_noted`;
+    /// 2 the same decisions, counted only (`guard_would`: a deferred one passed a command mode 1
+    /// would have stopped at).
+    run_guard: u8,
+    run_noted: bool,
+    guard_would: bool,
+    /// `tune run_cross` 3's census of CPU reads of memory the run's earlier GPU work writes
+    /// (`l3_note`): the run's writes by part and this executor's part (None: not a level-3 run).
+    l3: Option<Box<L3Rec>>,
     flush_why: &'static str,
     closed: Vec<Closed>,
     /// SPAN_GEN when its oldest batch not yet submitted began (u64::MAX:
@@ -16596,6 +16607,51 @@ pub static WORKER_SLOTS: AtomicU64 = AtomicU64::new(0);
 /// Error of a command a deferred executor stopped at (see `Exec::stopped`).
 pub(crate) const STOPPED: &str = "stopped (parallel run)";
 
+/// The stop reason of a deferred executor before a command that would note into the image cache
+/// inside a guarded run (`tune run_guard`, `Exec::guard_note`).
+pub(crate) const GUARD_STOP: &str = "image note in a guarded run";
+
+/// `tune run_guard`'s sites (`Exec::guard_note`): the in-place fill of a fill kernel, a dispatch's
+/// writes, a storage image binding, a draw's storage writes, a claim of another image's clear
+/// on a target's metadata, a pending clear or overwrite seen at resolve.
+pub(crate) const RG_FILL: usize = 0;
+pub(crate) const RG_DISPATCH: usize = 1;
+pub(crate) const RG_STORAGE: usize = 2;
+pub(crate) const RG_DRAW: usize = 3;
+pub(crate) const RG_META: usize = 4;
+pub(crate) const RG_RESOLVE: usize = 5;
+/// A level-3 run's writes as this executor's recording sees them (`Exec::l3_note`): what the
+/// parts before its own part wrote (`par::RunWrites`, those known; None: the run goes across no
+/// event) and its own part (the chunk's index + 1; 0 the main command processor's).
+pub(crate) struct L3Rec {
+    reg: Option<std::sync::Arc<super::par::RunWrites>>,
+    part: usize,
+}
+
+/// `tune run_cross` 3's read sites (`Exec::l3_note`): indirect arguments, index data, buffer
+/// bindings (vertex data and other buffer sources), texture sources, shader constants and
+/// descriptors, the planner's reads, others.
+pub(crate) const L3_IND: usize = 0;
+pub(crate) const L3_IDX: usize = 1;
+pub(crate) const L3_VTX: usize = 2;
+pub(crate) const L3_TEX: usize = 3;
+pub(crate) const L3_CONST: usize = 4;
+pub(crate) const L3_PLAN: usize = 5;
+pub(crate) const L3_OTHER: usize = 6;
+/// CPU reads in level-3 split runs that overlap what the run's earlier GPU work writes, by site:
+/// [checked, unchecked] (the runcross line's `l3reads`).
+pub(crate) static L3_READS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+
+/// `tune run_guard`'s counters (the runcross status line): [guarded runs, stops by site (6),
+/// notes of the main command processor's own executor, cancels, would-stops, would-cancels].
+pub(crate) static RUN_GUARD_N: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub(crate) const RGN_RUNS: usize = 0;
+pub(crate) const RGN_STOPS: usize = 1;
+pub(crate) const RGN_CP_NOTES: usize = 7;
+pub(crate) const RGN_CANCELS: usize = 8;
+pub(crate) const RGN_WOULD_STOP: usize = 9;
+pub(crate) const RGN_WOULD_CANCEL: usize = 10;
+
 /// The title's TAA program (01.007.000; `gpu::upscale`): resources 1 colour, 2 depth, 4 motion
 /// vectors, 9 output.
 const TAA_CS: u64 = 0x100893aa00;
@@ -17069,6 +17125,10 @@ impl Exec {
                 held_base: 0,
                 stopped: false,
                 stop_why: "",
+                run_guard: 0,
+                run_noted: false,
+                guard_would: false,
+                l3: None,
                 flush_why: "",
                 closed: Vec::new(),
                 open_gen: {
@@ -21461,6 +21521,11 @@ impl Exec {
         if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.clears_pending(keys)) {
             return;
         }
+        // (`tune run_guard`: a clear pending now was noted inside the run, or since its start by
+        // another thread; taking it is the main command processor's, in program order.)
+        if self.guard_note(RG_RESOLVE) {
+            return;
+        }
         note_clear_resolve(self.rendering.is_some());
         self.end_rendering();
         // The metadata write may still be in flight: read it back after the
@@ -21512,6 +21577,10 @@ impl Exec {
         }
         let hit = super::images::pending_meta_hit(meta);
         if hit {
+            // (`tune run_guard`: the claim moves another image's pending clear to this target.)
+            if self.guard_note(RG_META) {
+                return;
+            }
             let moved = super::images::with(|im| im.claim_meta(key, meta, clear));
             if super::images::trace_clears() {
                 crate::info!("trace clears: {:#x} ({}x{}) bound with metadata {meta:#x}: claim {} (for flip {}, [{}])", key.base, key.width, key.height, if moved { "took another image's clear" } else { "found none elsewhere" }, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name);
@@ -21715,6 +21784,10 @@ impl Exec {
             return;
         }
         if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.overwrites_pending(keys)) {
+            return;
+        }
+        // (`tune run_guard`: as at `resolve_fast_clears`.)
+        if self.guard_note(RG_RESOLVE) {
             return;
         }
         self.end_rendering();
@@ -22327,6 +22400,16 @@ impl Exec {
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if super::tune::title_waits() != 0 {
             super::titlemap::sample_check(reads);
+        }
+        // (`tune run_cross` 3's census; the main command processor's own reads, why 0, are counted
+        // where it asks, `Cp::sync_reads`.)
+        if self.l3.is_some() && why != SYNC_CP {
+            let kind = match why {
+                SYNC_DRAW_INDICES => L3_IDX,
+                SYNC_CS_TEXTURES | SYNC_DRAW_TEXTURES => L3_TEX,
+                _ => L3_CONST,
+            };
+            self.l3_note(reads, kind, true);
         }
         // (`tune run_events`: a worker's chunk past an event its run goes across may read what an
         // earlier part of the run writes, not submitted yet: checked before the quick answer,
@@ -25125,6 +25208,112 @@ impl Exec {
         }
     }
 
+    /// A level-3 split run's recording begins on this executor (`reg`: the run's writes by part,
+    /// when it goes across events; `part`: this recording's), or ends (None).
+    pub(crate) fn l3_begin(&mut self, l3: Option<(Option<std::sync::Arc<super::par::RunWrites>>, usize)>) {
+        self.l3 = l3.map(|(reg, part)| Box::new(L3Rec { reg, part }));
+    }
+
+    /// The recording's part changed (the main command processor records on from a stopped chunk).
+    pub(crate) fn l3_part(&mut self, part: usize) {
+        if let Some(l) = self.l3.as_deref_mut() {
+            l.part = part;
+        }
+    }
+
+    /// A CPU read of guest memory `reads` at read site `kind` (`L3_*`) while recording a level-3 split
+    /// run: counted when it overlaps what the run's earlier GPU work writes (the CP writes of the
+    /// chunks before it, the writes of the earlier parts known now, this recording's own unsubmitted
+    /// writes), as checked when something acts on it (`via_sync`: the read goes through `sync_for`,
+    /// which stops a chunk on the CP writes before it and, past the run's first event, on the earlier
+    /// parts' writes; the main command processor's reads wait for what it submitted; own unsubmitted
+    /// writes are flushed or refused) and as unchecked when nothing does.
+    #[inline(always)]
+    pub(crate) fn l3_note(&mut self, reads: &[(u64, u64)], kind: usize, via_sync: bool) {
+        if self.l3.is_some() {
+            self.l3_note_in(reads, kind, via_sync);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn l3_note_in(&mut self, reads: &[(u64, u64)], kind: usize, via_sync: bool) {
+        let Some(l3) = self.l3.as_deref() else { return };
+        let (mut hit, mut unchecked) = (false, false);
+        if !self.run_writes.is_empty() && reads.iter().any(|&(a, n)| self.run_writes.iter().any(|&(w, m)| a < w + m && w < a + n)) {
+            hit = true;
+            unchecked |= !via_sync;
+        }
+        if let Some(reg) = l3.reg.as_deref() {
+            if (0..l3.part).any(|p| reg.part(p).is_some_and(|w| w.overlaps_any(reads))) {
+                hit = true;
+                let acts = via_sync && (!self.deferred || self.ev_run.as_deref().is_some_and(|e| e.after));
+                unchecked |= !acts;
+            }
+        }
+        if self.pending.overlaps_any(reads) || self.closed_overlap(reads) {
+            hit = true;
+        }
+        if hit {
+            L3_READS[kind][unchecked as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `tune run_guard`: a guarded run (`mode` 1 or 2, `par::Run::guard`) begins on this executor,
+    /// or ends (0). The main command processor's own executor begins it after the run's start
+    /// resolved the clears pending (those are not the run's notes).
+    pub(crate) fn run_guard_begin(&mut self, mode: u8) {
+        self.run_guard = mode;
+        self.run_noted = false;
+        self.guard_would = false;
+    }
+
+    /// Whether the main command processor's own executor noted into the image cache since its
+    /// guarded run began (`Cp::guard_check`).
+    pub(crate) fn run_noted(&self) -> bool {
+        self.run_noted
+    }
+
+    /// Whether this deferred executor passed a command a guarded run (mode 2) would have stopped
+    /// at since its chunk began.
+    pub(crate) fn run_guard_would(&self) -> bool {
+        self.guard_would
+    }
+
+    /// `tune run_guard`: the command being recorded notes into the image cache (`site`: `RG_*`).
+    /// In a guarded run a helper's chunk (a deferred executor) stops before recording it: the
+    /// notes are the main command processor's, in program order, and it cancels the run before
+    /// a later chunk's turn (`Cp::guard_check`); the main command processor's own executor notes
+    /// as today and remembers it (`run_noted`). Mode 2 counts only. True: the caller stops the
+    /// command (`Err(STOPPED)`), before it records anything.
+    #[inline(always)]
+    fn guard_note(&mut self, site: usize) -> bool {
+        self.run_guard != 0 && self.guard_note_in(site)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn guard_note_in(&mut self, site: usize) -> bool {
+        // (A held executor notes for itself: the image cache does not see it until it commits.)
+        if self.held {
+            return false;
+        }
+        if !self.deferred {
+            self.run_noted = true;
+            RUN_GUARD_N[RGN_CP_NOTES].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.run_guard == 1 {
+            RUN_GUARD_N[RGN_STOPS + site].fetch_add(1, Ordering::Relaxed);
+            self.stop(GUARD_STOP);
+            true
+        } else {
+            self.guard_would = true;
+            RUN_GUARD_N[RGN_WOULD_STOP].fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
     /// The reason the next flush has (a deferred executor's stop statistics).
     #[track_caller]
     fn flush_for(&mut self, why: &'static str) {
@@ -25838,6 +26027,10 @@ impl Exec {
                             imm_note(base, format!("[{}] batch {} epoch {ep} want {want} past {} held {}; placed by the {how} ({fine}); page {:#x}: {}; positions {}", self.name, self.batch_count, self.past_grow as u8, self.held as u8, base & !4095, super::fe2::page_state(base, want), pos.join(",")));
                         }
                         BindClock::mark(&mut clk, 1);
+                        // (`tune run_cross` 3's census: a buffer binding GPU work earlier in the run writes.)
+                        if read_only && matches!(*res_i, Resolved::Buffer(_)) {
+                            self.l3_note(&[(base, size)], L3_VTX, false);
+                        }
                         // Inside a resident shadow: its working copy is newer.
                         let resident = if read_only && home.is_none() { self.resident_read(base, size)? } else { None };
                         BindClock::mark(&mut clk, 2);
@@ -26227,6 +26420,10 @@ impl Exec {
         // image cache, which the work before them would see.
         if self.held && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) {
             self.stop("storage image");
+            return Err(STOPPED.into());
+        }
+        // (`tune run_guard`: the binding marks it written in the image cache, as for a held one.)
+        if self.run_guard != 0 && !self.held && found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))) && self.guard_note(RG_STORAGE) {
             return Err(STOPPED.into());
         }
         bound.imgs.clear();
@@ -27077,6 +27274,15 @@ impl Exec {
     /// path records the command).
     fn join_commit(&mut self, r: &mut CsRun, addr: u64, groups: [u32; 3]) -> bool {
         let Some(j) = r.join.as_ref() else { return false };
+        // (`tune run_guard`: the notes below, in a guarded run; before anything is committed, so a
+        // helper's command goes to the full path, which stops at its own note.)
+        if self.run_guard != 0 && !self.held && !j.writes.is_empty() {
+            let gens = note_gens();
+            let repeat = super::tune::lean_notes() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized;
+            if !repeat && super::images::may_note(&j.writes) && self.guard_note(RG_DISPATCH) {
+                return false;
+            }
+        }
         let bytes = 4 * self.join_block.len() as u64;
         let which = j.which;
         let Some(off) = self.ring_alloc(which, bytes) else {
@@ -27788,6 +27994,11 @@ impl Exec {
         }
         if plain && (super::tune::fill_dma() || super::fe2::on()) && !super::resident::mirror_mode() {
             if let Some((base, len, v)) = verify::full_fill(&p, groups, local, threads_x) {
+                // (`tune run_guard`: the fill notes its metadata range into the image cache, a later use
+                // in the run may miss it: a helper stops here, nothing recorded yet.)
+                if self.guard_note(RG_FILL) {
+                    return Err(STOPPED.into());
+                }
                 // A zero fill over nothing but GPU-written images it clears
                 // stores nothing into their guest memory (`tune fill_skip`).
                 let skip = v == 0
@@ -27984,6 +28195,11 @@ impl Exec {
         // change by another thread while they run makes the next one note.
         let gens = note_gens();
         let repeat = super::tune::lean_notes() && fill.is_none() && !writes_here.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == writes_here && self.last_notes.1 == sized_here;
+        // (`tune run_guard`: what the notes below would do, in a guarded run; the command is not
+        // recorded yet: its descriptor set and ring data are only reserved.)
+        if self.run_guard != 0 && !self.held && !repeat && (fill.is_some() || super::images::may_note(&writes_here)) && self.guard_note(RG_DISPATCH) {
+            return Err(STOPPED.into());
+        }
         // Writes on no page of a GPU-owned image or fast-clear metadata have
         // nothing to note there (`images::may_note`). A held executor notes
         // them for itself (the image cache must not see writes that work
@@ -28809,6 +29025,7 @@ pub fn status() -> String {
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
         + &vksubmit_line()
+        + &super::cp::indargs_line()
         + &xq_line()
         + &foreign_gpu_line()
         + &gpu_words_line()

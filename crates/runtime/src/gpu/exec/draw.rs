@@ -3553,6 +3553,11 @@ impl Exec {
             bounds.push(b);
             lap.mark(10 + k.min(1));
         }
+        // (`tune run_guard`: the draw notes its stages' storage writes into the image cache when it
+        // ends (below); in a guarded run a helper stops here, nothing recorded yet.)
+        if self.run_guard != 0 && !self.held && bounds.iter().any(|b| !b.sized_writes.is_empty() && crate::gpu::images::may_note(&b.sized_writes)) && self.guard_note(super::RG_DRAW) {
+            return Err(super::STOPPED.into());
+        }
         // (`tune gpu_stage_words`: data loads another queue's batch writes, copied into the
         // stages' SGPR data on the GPU after it, outside a rendering instance; the instance
         // logic below begins one again.)

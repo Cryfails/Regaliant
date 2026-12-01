@@ -123,9 +123,14 @@ fn unlifted_sub() {
 /// of ended ones, and is counted if an unfinished batch still writes its destination.
 fn rdw_note_ended(v: &Version, done: u64, reason: u8) {
     copy::note_ended(v.dst.0, v.dst.1, v.seq.load(Ordering::Acquire), reason);
-    if super::super::exec::inflight_latest(&[v.dst]).is_some_and(|s| s > done) {
+    if rdw_unfinished(v, done) {
         copy::count(copy::K_RDW_ENDED_UNF + reason as usize);
     }
+}
+
+/// An unfinished batch (later than `done`) is noted as writing the version's destination.
+fn rdw_unfinished(v: &Version, done: u64) -> bool {
+    super::super::exec::inflight_latest(&[v.dst]).is_some_and(|s| s > done)
 }
 
 fn foreign_min(v: &[Arc<super::cplan::CVersion>]) -> u64 {
@@ -2088,6 +2093,12 @@ impl Planner {
                         if vend == 3 {
                             l.retry = done + 64;
                         } else {
+                            if rdw >= 2 && rdw_unfinished(v, done) {
+                                // (Level 2: an unfinished batch still writes it; it keeps serving until that batch is done.)
+                                copy::count(copy::K_RDW_KEPT);
+                                l.retry = done + 1;
+                                continue;
+                            }
                             if rdw >= 1 {
                                 rdw_note_ended(v, done, 0);
                             }
@@ -2100,6 +2111,11 @@ impl Planner {
                             m == v.words[k] || (v.old.get(k) != Some(&m) && !v.earlier.iter().any(|e| e.get(k) == Some(&m)))
                         })
                     } {
+                        if rdw >= 2 && rdw_unfinished(v, done) {
+                            copy::count(copy::K_RDW_KEPT);
+                            l.retry = done + 1;
+                            continue;
+                        }
                         copy::count(copy::K_VEND_DEAD);
                         if rdw >= 1 {
                             rdw_note_ended(v, done, 1);

@@ -89,7 +89,9 @@ pub(crate) const K_RDW_ENDED_UNF: usize = 49;
 pub(crate) const K_RDW_WAIT_ENDED: usize = 52;
 pub(crate) const K_RDW_WAIT_LATER: usize = 53;
 pub(crate) const K_RDW_WAIT_SAME_OR_EARLIER: usize = 54;
-const N: usize = 55;
+/// `core2_rdw` 2: held or dead versions kept live because an unfinished batch still writes their destination.
+pub(crate) const K_RDW_KEPT: usize = 55;
+const N: usize = 56;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -183,13 +185,13 @@ pub(crate) fn note_wait_ended(reads: &[(u64, u64)]) {
 /// The `core2_rdw` text for the `core2` line: empty while the tune is 0 and no counter moved.
 pub fn rdw_report(flips: f64) -> String {
     let t = super::super::tune::core2_rdw();
-    if t == 0 && (K_RDW_ENDED_UNF..=K_RDW_WAIT_SAME_OR_EARLIER).all(|i| c(i) == 0) {
+    if t == 0 && (K_RDW_ENDED_UNF..=K_RDW_KEPT).all(|i| c(i) == 0) {
         return String::new();
     }
     let f = |i: usize| c(i) as f64 / flips;
     let x = f(K_RDW_ENDED_UNF) + f(K_RDW_ENDED_UNF + 1) + f(K_RDW_ENDED_UNF + 2);
     format!(
-        "core2 rdw: ended with an unfinished write over it a flip {:.2} (held {:.2}, dead {:.2}, refused {:.2}); read-wait give-backs over an ended destination {:.2} (latest writer later than its batch {:.2}, at or before {:.2}); tune core2_rdw {}",
+        "core2 rdw: ended with an unfinished write over it a flip {:.2} (held {:.2}, dead {:.2}, refused {:.2}); read-wait give-backs over an ended destination {:.2} (latest writer later than its batch {:.2}, at or before {:.2}); kept live {:.2}; tune core2_rdw {}",
         x,
         f(K_RDW_ENDED_UNF),
         f(K_RDW_ENDED_UNF + 1),
@@ -197,6 +199,7 @@ pub fn rdw_report(flips: f64) -> String {
         f(K_RDW_WAIT_ENDED),
         f(K_RDW_WAIT_LATER),
         f(K_RDW_WAIT_SAME_OR_EARLIER),
+        f(K_RDW_KEPT),
         t
     )
 }

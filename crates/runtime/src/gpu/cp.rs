@@ -9601,6 +9601,10 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
+        // (Core2: the packet's address, for the version view and the position write log, S3b-2.)
+        if self.core2_rec || self.core2 {
+            super::forward::set_pos(at);
+        }
         // (Core2: `tune core2_rec_cmds` 0 is a kill switch: a recorder then gives a draw or
         // dispatch back before it reads or places anything.)
         if self.core2_rec && super::tune::core2_rec_cmds() == 0 && (is_command(opcode) || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) {
@@ -11774,7 +11778,7 @@ pub(super) trait WalkSink {
 pub(super) enum CopyEval {
     /// Not the copy kernel.
     Not,
-    Made { dst: u64, words: Vec<u32>, inputs: Vec<(u64, u64)> },
+    Made { dst: u64, words: Vec<u32>, from: super::forward::Inputs, program: u64, hash: u64 },
     /// A copy that left no version: `busy` an input is still written by GPU work (else its
     /// shape); the destination range when known.
     Refused { busy: bool, dst: Option<(u64, u64)> },
@@ -12255,7 +12259,7 @@ impl Cp {
         }
         let local = [g(0x207) & 0xFFFF, g(0x208) & 0xFFFF, g(0x209) & 0xFFFF];
         match super::forward::compute_ov(&p, groups, local, busy, false, Some(overlay)) {
-            Ok((dst, words, inputs)) => CopyEval::Made { dst, words, inputs: super::forward::inputs_ranges(&inputs).to_vec() },
+            Ok((dst, words, from)) => CopyEval::Made { dst, words, from, program: p.addr, hash: p.code_hash },
             Err((busy, dst)) => CopyEval::Refused { busy, dst },
         }
     }

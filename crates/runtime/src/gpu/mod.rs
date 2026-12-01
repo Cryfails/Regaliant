@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 278] = [
+    static ALL: [Tunable; 279] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -317,6 +317,7 @@ pub mod tune {
     Tunable { name: "core2_rec", env: "DS_CORE2_REC", default: 8, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_lift", env: "DS_CORE2_LIFT", default: 1, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_serve", env: "DS_CORE2_SERVE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -396,6 +397,15 @@ pub mod tune {
     #[inline]
     pub fn core2_lift() -> u64 {
         get(277)
+    }
+
+    /// Core2: stage reads in a recorder take planner versions (S3b-2). 1 (default): a recorder
+    /// serves the words of a copy the planner evaluated from its version view, with no card and no
+    /// wait, and the committer confirms the versions and checks each served read; 0: recorders read
+    /// stage words as S3b-1 does. Needs `core2` 1. Env `DS_CORE2_SERVE`.
+    #[inline]
+    pub fn core2_serve() -> u64 {
+        get(278)
     }
 
     /// Label promises (`Cp::wait`).

@@ -14,12 +14,15 @@
 
 use super::piece::*;
 use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
-use super::copy::{self, K_EVAL, K_MADE, K_NS, K_REF_BUSY, K_REF_SHAPE, K_REF_THROUGH_REF, K_REF_THROUGH_UNSURE, K_THROUGH};
+use super::copy::{self, K_EVAL, K_MADE, K_NS, K_REF_BUSY, K_REF_SHAPE, K_REF_THROUGH_REF, K_REF_THROUGH_UNSURE, K_THROUGH, K_EVICTED};
 use super::recorder::RecOut;
 use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// Earlier versions' words a version keeps (as `forward`'s `EARLIER_MAX`).
+const EARLIER_MAX: usize = 8;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -627,11 +630,15 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
     n
 }
 
-/// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none:
-/// the write history before it is no longer needed.
+/// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none, and
+/// the oldest `p0` of the versions queued pieces hold: the write history before it is no longer needed.
 pub fn history_floor(now: u64) -> u64 {
     let g = SH.lock();
-    g.pieces.iter().filter(|e| e.s0 != 0 && matches!(e.st, St::Recording | St::Done(_) | St::Committing)).map(|e| e.s0).min().unwrap_or(now)
+    let claimed = g.pieces.iter().filter(|e| e.s0 != 0 && matches!(e.st, St::Recording | St::Done(_) | St::Committing)).map(|e| e.s0).min().unwrap_or(now);
+    // (S3b-2: back to the oldest version a queued piece may take or make: its inputs are checked
+    // against the writes since it was planned, and a served read against those since its batch.)
+    let versions = g.pieces.iter().map(|e| e.piece.min_p0).min().unwrap_or(u64::MAX);
+    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed))
 }
 
 /// A recorder is done with piece `id` of generation `gn`.
@@ -688,6 +695,14 @@ pub fn horizon_causes() -> String {
     format!("; horizons by cause: {}", g.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
 }
 
+/// The oldest `p0` among the live versions the planner last handed to a piece (`u64::MAX`: none).
+static LIVE_MIN_P0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The most live versions the planner keeps (the oldest goes first). 1,024 in both `tune
+/// core2_serve` levels, so that "versions that left the list before a read wanted them" measures
+/// the same list in both (draft 1k (S3b-2), term 5).
+pub(super) const LIVE_MAX: usize = 1024;
+
 /// A copy version the planner holds for later copies to read through, or a refused one.
 struct Live {
     id: u64,
@@ -697,6 +712,8 @@ struct Live {
     words: Option<Arc<Vec<u32>>>,
     /// Other GPU work came after it in the stream: it may no longer hold.
     unsure: bool,
+    /// The version (None: refused). Its `piece` is set when its piece is cut.
+    ver: Option<Arc<Version>>,
 }
 
 /// An open piece: packets from `from` on.
@@ -717,6 +734,9 @@ struct Open {
     hard: bool,
     /// The copy versions made at its dispatches, in stream order.
     versions: Vec<Arc<Version>>,
+    /// The live versions with words at its start (`Piece::start_versions`), and the oldest `p0` of them.
+    svers: Arc<[Arc<Version>]>,
+    smin: u64,
 }
 
 /// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
@@ -766,6 +786,11 @@ struct Planner {
     /// Copy versions held for read-through (draft 5.5), oldest first.
     live: Vec<Live>,
     next_vid: u64,
+    /// The live versions with words, by destination (copy on write: rebuilt when the list changed
+    /// and a piece opens, shared by the pieces that open on the same list), and the oldest `p0`.
+    snap: Arc<[Arc<Version>]>,
+    snap_min: u64,
+    snap_dirty: bool,
 }
 
 static PL: Mutex<Option<Box<Planner>>> = Mutex::new(None);
@@ -782,6 +807,7 @@ pub fn cycle() -> bool {
             pl.halted = false;
             pl.own.clear();
             pl.live.clear();
+            pl.snap_dirty = true;
             pl.stalled = false;
             match g.start.take() {
                 Some((w, next)) => {
@@ -866,6 +892,9 @@ impl Planner {
             memo: std::collections::HashMap::new(),
             live: Vec::new(),
             next_vid: 1,
+            snap: Arc::from(Vec::new()),
+            snap_min: u64::MAX,
+            snap_dirty: false,
         }
     }
 
@@ -972,7 +1001,8 @@ impl Planner {
             let mut ws = w.clone();
             ws.labels.clear();
             ws.flip = None;
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new() });
+            let (svers, smin) = self.snapshot();
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin });
         }
     }
 
@@ -1020,6 +1050,21 @@ impl Planner {
         if o.sync {
             self.part += 1;
         }
+        // (The versions it made now know their piece; the live list keeps the cut ones, which the
+        // pieces that open next share.)
+        let mut made = Vec::with_capacity(o.versions.len());
+        let mut min_p0 = o.smin;
+        for v in o.versions {
+            let nv = Arc::new(Version { piece: id, ..(*v).clone() });
+            if let Some(l) = self.live.iter_mut().rev().find(|l| l.id == nv.id) {
+                l.ver = Some(nv.clone());
+                self.snap_dirty = true;
+            }
+            if nv.p0 != 0 {
+                min_p0 = min_p0.min(nv.p0);
+            }
+            made.push(nv);
+        }
         Arc::new(Piece {
             id,
             gn: self.gn,
@@ -1033,7 +1078,9 @@ impl Planner {
             want: self.want,
             frame: self.frame,
             tune_gen: 0,
-            versions: VersionSet { list: o.versions },
+            versions: VersionSet { list: made },
+            start_versions: o.svers,
+            min_p0,
             waits: o.waits,
             kind,
             cost: o.cmds,
@@ -1051,12 +1098,33 @@ impl Planner {
         })
     }
 
+    /// The live versions with words as a sorted shared list (see `snap`), and the oldest `p0`. Empty
+    /// with `tune core2_serve` 0: recorders then take no version.
+    fn snapshot(&mut self) -> (Arc<[Arc<Version>]>, u64) {
+        if super::super::tune::core2_serve() == 0 {
+            LIVE_MIN_P0.store(u64::MAX, Ordering::Relaxed);
+            return (Arc::from(Vec::new()), u64::MAX);
+        }
+        if self.snap_dirty {
+            let mut v: Vec<Arc<Version>> = self.live.iter().filter_map(|l| l.ver.clone()).collect();
+            v.sort_by_key(|x| x.dst.0);
+            self.snap_min = v.iter().map(|x| x.p0).filter(|&p| p != 0).min().unwrap_or(u64::MAX);
+            self.snap = v.into();
+            self.snap_dirty = false;
+            // (A piece the planner cuts later may take any of these: the write history is kept back to
+            // the oldest, `history_floor`.)
+            LIVE_MIN_P0.store(self.snap_min, Ordering::Relaxed);
+        }
+        (self.snap.clone(), self.snap_min)
+    }
+
     /// A direct dispatch of the walk: when it is the copy kernel, its version (draft 5.1 to 5.5).
     /// Not a copy: other GPU work, which makes the versions held unsure.
     fn eval_copy(&mut self, w: &WalkState, at: u64, groups: [u32; 3]) {
         use std::cell::{Cell, RefCell};
         let t = Instant::now();
-        let (hit_ref, hit_unsure, through) = (Cell::new(false), Cell::new(false), RefCell::new(Vec::<u64>::new()));
+        let serve = super::super::tune::core2_serve() != 0;
+        let (hit_ref, hit_unsure, through) = (Cell::new(false), Cell::new(false), RefCell::new(Vec::<Through>::new()));
         let r = {
             let live = &self.live;
             // (Words read from a version of ours, not from guest memory: the copy it reads from
@@ -1075,7 +1143,7 @@ impl Planner {
                     if l.unsure {
                         hit_unsure.set(true);
                     }
-                    through.borrow_mut().push(l.id);
+                    through.borrow_mut().push(Through { vid: l.id, lo: addr.max(b), hi: end.min(b + len), pkt: at });
                     for (k, o) in out.iter_mut().enumerate() {
                         let a = addr + 4 * k as u64;
                         if a >= b && a < b + 4 * words.len() as u64 {
@@ -1087,22 +1155,35 @@ impl Planner {
             Cp::core2_eval_copy(w, groups, &mut self.memo, &overlay, &|r| super::super::exec::Exec::ranges_busy(r))
         };
         let dst_of = |d: u64, bytes: u64| (d, bytes);
+        let p0 = if serve { super::super::exec::next_seq().max(1) } else { 0 };
         match r {
             cp::CopyEval::Not => {
                 for l in self.live.iter_mut() {
                     l.unsure = true;
                 }
             }
-            cp::CopyEval::Made { dst, words, inputs } => {
+            cp::CopyEval::Made { dst, words, from, program, hash } => {
                 copy::count(K_EVAL);
                 let bytes = 4 * words.len() as u64;
+                // (The words of the versions this one replaces over the same destination: memory may
+                // hold one of them until this copy runs. Oldest first, at most 8.)
+                let mut earlier: Vec<Arc<Vec<u32>>> = Vec::new();
+                if serve {
+                    if let Some(v) = self.live.iter().filter(|l| l.dst.0 == dst).find_map(|l| l.ver.as_ref()) {
+                        earlier.extend(v.earlier.iter().cloned());
+                        earlier.push(v.words.clone());
+                        if earlier.len() > EARLIER_MAX {
+                            earlier.drain(..earlier.len() - EARLIER_MAX);
+                        }
+                    }
+                }
                 self.live.retain(|l| !(l.dst.0 < dst + bytes && dst < l.dst.0 + l.dst.1));
                 let id = self.next_vid;
                 self.next_vid += 1;
                 if hit_ref.get() || hit_unsure.get() {
                     copy::count(if hit_ref.get() { K_REF_THROUGH_REF } else { K_REF_THROUGH_UNSURE });
                     copy::note_refused(dst, if hit_ref.get() { 2 } else { 3 }, self.frame);
-                    self.live.push(Live { id, dst: dst_of(dst, bytes), words: None, unsure: false });
+                    self.live.push(Live { id, dst: dst_of(dst, bytes), words: None, unsure: false, ver: None });
                 } else {
                     let through = through.into_inner();
                     if !through.is_empty() {
@@ -1110,8 +1191,11 @@ impl Planner {
                     }
                     copy::count(K_MADE);
                     let words = Arc::new(words);
-                    let v = Arc::new(Version { id, pos: at, dst: dst_of(dst, bytes), words: words.clone(), inputs, through });
-                    self.live.push(Live { id, dst: v.dst, words: Some(words), unsure: false });
+                    let inputs = super::super::forward::inputs_ranges(&from).to_vec();
+                    let old: Arc<[u32]> = if serve { super::super::forward::read_guest_words(dst, words.len()) } else { Arc::from(Vec::new()) };
+                    copy::note_dst(dst, bytes);
+                    let v = Arc::new(Version { id, piece: 0, pos: at, p0, dst: dst_of(dst, bytes), words: words.clone(), old, earlier, inputs, through, program, hash, from: Arc::new(from) });
+                    self.live.push(Live { id, dst: v.dst, words: Some(words), unsure: false, ver: Some(v.clone()) });
                     if let Some(o) = self.open.as_mut() {
                         o.versions.push(v);
                     }
@@ -1125,12 +1209,19 @@ impl Planner {
                     self.live.retain(|l| !(l.dst.0 < d + bytes && d < l.dst.0 + l.dst.1));
                     let id = self.next_vid;
                     self.next_vid += 1;
-                    self.live.push(Live { id, dst: (d, bytes), words: None, unsure: false });
+                    self.live.push(Live { id, dst: (d, bytes), words: None, unsure: false, ver: None });
                 }
             }
         }
-        if self.live.len() > 64 {
-            self.live.remove(0);
+        self.snap_dirty = true;
+        if self.live.len() > LIVE_MAX {
+            // (Counted, and its destination remembered: a read that wants it later is counted as
+            // "left the live list", `copy::note_wanted`.)
+            let l = self.live.remove(0);
+            if l.ver.is_some() {
+                copy::count(K_EVICTED);
+                copy::note_evicted(l.dst.0, l.dst.1);
+            }
         }
         copy::add(K_NS, t.elapsed().as_nanos() as u64);
     }
@@ -1141,7 +1232,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new() };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -1157,7 +1248,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new() };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.out.push(p);
     }

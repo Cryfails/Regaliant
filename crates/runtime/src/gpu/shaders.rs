@@ -660,6 +660,9 @@ impl<'a> Reader<'a> {
         let skip = self.fwd_skip(addr, end);
         if skip {
             rl_count(3);
+            // (Core2, S3b-2: a read the lean overlay skipped that a version of the view overlaps is
+            // counted as a served miss.)
+            super::forward::view_note_skip(addr, end);
         }
         match self.rl {
             1 => super::forward::overlay(addr, out),

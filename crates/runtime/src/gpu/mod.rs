@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 300] = [
+    static ALL: [Tunable; 302] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -339,6 +339,8 @@ pub mod tune {
     Tunable { name: "core2_vend", env: "DS_CORE2_VEND", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_x3s", env: "DS_CORE2_X3S", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_cpw", env: "DS_CORE2_CPW", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_pass", env: "DS_CORE2_PASS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_x3i", env: "DS_CORE2_X3I", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -541,14 +543,15 @@ pub mod tune {
 
     /// Core2 (lane fclr): a recorder adopts a pending fast clear with a known value at its first use and
     /// resolves it itself; the committer checks the entry is unchanged at commit. 0 (default): gives back
-    /// as before. 1: adopt at resolve. Needs `core2` 1. Env `DS_CORE2_ACLR`.
+    /// as before. 1: adopt at resolve. 2: as 1, and the clear is not resolved by the recorder: the committer
+    /// resolves it before the piece's batches (lane DCL). Needs `core2` 1. Env `DS_CORE2_ACLR`.
     #[inline]
     pub fn core2_aclr() -> u64 {
         get(290)
     }
 
     /// Core2 (lane fclr): as `core2_aclr`, at a target's metadata claim (another image's clear on this
-    /// target's metadata). 0 (default): gives back as before. 1: adopt at claim. Needs `core2_aclr` 1.
+    /// target's metadata). 0 (default): gives back as before. 1: adopt at claim. Needs `core2_aclr` at least 1.
     /// Env `DS_CORE2_ACLM`.
     #[inline]
     pub fn core2_aclm() -> u64 {
@@ -620,6 +623,15 @@ pub mod tune {
     #[inline]
     pub fn core2_cpw() -> u64 {
         get(299)
+    }
+
+    /// Core2 (lane DCL, S4): a piece the recorder recorded over an `ImagePending` hit (an image with a
+    /// pending shared clear, first used at a resolving site) is not given back for it: the committer
+    /// resolves the clear before the piece's batches. 0 (default): gives back as before. 1: on. Needs
+    /// `core2` 1. Env `DS_CORE2_X3I`. (Entry 300, `core2_pass`, is held for the pass lane's accessor.)
+    #[inline]
+    pub fn core2_x3i() -> u64 {
+        get(301)
     }
 
     /// Label promises (`Cp::wait`).

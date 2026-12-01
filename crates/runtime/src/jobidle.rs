@@ -31,7 +31,7 @@
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The three hooks are in place (`titlefix::apply`).
 static READY: AtomicBool = AtomicBool::new(false);
@@ -317,6 +317,10 @@ pub extern "sysv64" fn true_hook(regs: *const u64, _: u32) {
 /// a job without an entry is first seen now. The release's call (return
 /// 0x83b194) tests a descriptor, not a job that runs: skipped.
 pub extern "sysv64" fn test_hook(regs: *const u64, _: u32) {
+    // (`tune job_wake`: the submit of a job wakes one napping worker, also without the classifier.)
+    if crate::gpu::tune::job_wake() != 0 && entry_ret(unsafe { *regs.add(4) }) == RET_SUBMIT {
+        post_wake();
+    }
     if !classify() {
         return;
     }
@@ -683,6 +687,9 @@ static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 pub fn set_image(base: u64, len: usize) {
     IMAGE[0].store(base, Ordering::Relaxed);
     IMAGE[1].store(len as u64, Ordering::Relaxed);
+    // The job-submit hook (`test_hook`) is installed with the classifier or with `DS_JOB_WAKE=1`.
+    let on = |k: &str, v: &str| std::env::var(k).ok().as_deref() == Some(v);
+    POST_HOOK.store(on("DS_PROFILE_GUEST", "3") || on("DS_JOB_WAKE", "1"), Ordering::Relaxed);
 }
 
 fn push_seg(w: &mut Window, i: usize, a: u64, b: u64) {
@@ -979,6 +986,106 @@ fn ticks_per_us() -> u64 {
     t
 }
 
+// ---- Job wake (`tune job_wake`, test switch) ----------------------------------------------
+
+/// The job-submit hook (`test_hook`) is in place (set at boot by `set_image`).
+static POST_HOOK: AtomicBool = AtomicBool::new(false);
+/// Sleeper slots: the address of the sleeping worker's leaked `Waker`, 0 when the slot is free.
+/// A sleeper takes a free slot before its nap and frees it after. A post empties one slot (CAS to
+/// 0) and wakes that worker. Fixed array, atomics only: no lock, no allocation on the post path.
+const SLOTS: usize = 32;
+static SLEEPERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+/// Where the next post starts looking (spreads the wakes over the workers).
+static POST_AT: AtomicUsize = AtomicUsize::new(0);
+/// [naps, woken by a post, ended by their timeout, posts that found no sleeper, ns asleep].
+static JW: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// The cumulative counts and the flip count at the last status line.
+static JW_LAST: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+
+thread_local! {
+    /// This worker's waker (made on its first nap and kept for the process's life: a slot may
+    /// still point at it while a post is waking it).
+    static WAKER: Cell<Option<&'static crate::thread::Waker>> = const { Cell::new(None) };
+}
+
+/// A job was submitted (the submit's call of the second condition test): wakes one sleeping
+/// worker, if any. Runs on the title's threads: atomics and one SetEvent, nothing else.
+fn post_wake() {
+    let start = POST_AT.fetch_add(1, Ordering::Relaxed);
+    for k in 0..SLOTS {
+        let slot = &SLEEPERS[(start + k) % SLOTS];
+        let w = slot.load(Ordering::Relaxed);
+        if w != 0 && slot.compare_exchange(w, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            // (Leaked, never freed: the address stays valid.)
+            unsafe { (*(w as *const crate::thread::Waker)).wake() };
+            return;
+        }
+    }
+    JW[3].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The nap of an idle worker with `job_wake` on: ends at a job post or after `d`.
+fn nap_wake(d: std::time::Duration) {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        if POST_HOOK.load(Ordering::Relaxed) {
+            crate::info!("job_wake 1: idle job workers sleep until a job post or their nap ends");
+        } else {
+            crate::info!("job_wake needs DS_JOB_WAKE=1 at boot or DS_PROFILE_GUEST=3 (the job-submit hook); naps are not woken");
+        }
+    }
+    if !POST_HOOK.load(Ordering::Relaxed) {
+        crate::thread::short_sleep(d);
+        return;
+    }
+    let waker = match WAKER.with(Cell::get) {
+        Some(w) => w,
+        None => {
+            let w: &'static crate::thread::Waker = Box::leak(Box::new(crate::thread::Waker::new()));
+            WAKER.with(|c| c.set(Some(w)));
+            w
+        }
+    };
+    let me = waker as *const crate::thread::Waker as usize;
+    let Some(slot) = SLEEPERS.iter().find(|s| s.compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed).is_ok()) else {
+        // No free slot (more sleepers than slots): an ordinary nap.
+        let t = std::time::Instant::now();
+        crate::thread::short_sleep(d);
+        JW[0].fetch_add(1, Ordering::Relaxed);
+        JW[2].fetch_add(1, Ordering::Relaxed);
+        JW[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return;
+    };
+    let t = std::time::Instant::now();
+    crate::thread::sleep_or_wake(d, waker);
+    // Still ours: nobody took it, the nap ran out. Gone: a post took it (and wakes, or woke, us).
+    let by_timeout = slot.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+    JW[0].fetch_add(1, Ordering::Relaxed);
+    JW[if by_timeout { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    JW[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// The window line of the job wake counts (`job_wake` not 0 only), per flip since the last status.
+fn jobwake_status() -> String {
+    if crate::gpu::tune::job_wake() == 0 {
+        return String::new();
+    }
+    let now: Vec<u64> = JW.iter().map(|c| c.load(Ordering::Relaxed)).chain([crate::gpu::FRAMES.load(Ordering::Relaxed)]).collect();
+    let mut last = JW_LAST.lock();
+    let d: Vec<u64> = (0..6).map(|i| now[i].saturating_sub(last[i])).collect();
+    last.copy_from_slice(&now);
+    let (flips, naps) = (d[5], d[0]);
+    let f = flips.max(1) as f64;
+    format!(
+        "    jobwakeup flips {flips} | naps {:.2} by_post {:.2} by_timeout {:.2} no_sleeper {:.2} mean_nap_us {:.0}\n",
+        naps as f64 / f,
+        d[1] as f64 / f,
+        d[2] as f64 / f,
+        d[3] as f64 / f,
+        d[4] as f64 / 1000.0 / naps.max(1) as f64
+    )
+}
+
 /// This worker found nothing to run: starts its streak, or once the streak
 /// is `job_idle` us old sleeps (or watches).
 fn nothing_found() {
@@ -1019,7 +1126,12 @@ fn nothing_found() {
     let t = std::time::Instant::now();
     let m = mode();
     let from = if m { crate::hle::kernel::time::process_time_us() } else { 0 };
-    crate::thread::short_sleep(std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1)));
+    let nap = std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1));
+    if crate::gpu::tune::job_wake() != 0 {
+        nap_wake(nap);
+    } else {
+        crate::thread::short_sleep(nap);
+    }
     if m {
         mark(from, crate::hle::kernel::time::process_time_us(), 0);
     }
@@ -1103,8 +1215,9 @@ pub fn status() -> String {
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     let c: Vec<u64> = CLASS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let classes = if mode() { class_line(&c) + &window_line() + &fires_line() } else { String::new() };
+    let jw = jobwake_status();
     format!(
-        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}{inst}",
+        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n{classes}{jw}{inst}",
         crate::gpu::tune::job_idle(),
         crate::gpu::tune::job_sleep(),
         crate::gpu::tune::job_watch(),

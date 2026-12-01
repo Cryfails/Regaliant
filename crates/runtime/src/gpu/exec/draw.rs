@@ -4320,9 +4320,11 @@ impl Exec {
                     crate::gpu::images::with(|im| im.note_overwrites(&b.sized_writes));
                 }
             }
+            super::super::flipw::set_tag(super::super::flipw::SITE_DRAW, 0);
             for &(w, n) in &b.writes {
                 self.note_write(w, n);
             }
+            super::super::flipw::set_tag(0, 0);
             self.recycle(b);
         }
         self.draw_bounds = bounds;

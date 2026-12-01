@@ -18675,7 +18675,9 @@ impl Exec {
         self.dispatched = false;
         for (a, n) in written {
             self.rd_kind = "copy";
+            super::flipw::set_tag(super::flipw::SITE_HOME, 0);
             self.note_write(a, n);
+            super::flipw::set_tag(0, 0);
         }
     }
 
@@ -22843,7 +22845,7 @@ impl Exec {
         let w = self.sync_for_inner(reads, why);
         if super::flipw::on() {
             let this: &Exec = self;
-            super::flipw::sync_read(reads, why, w, &|r| this.flipw_unfinished(r));
+            super::flipw::sync_read(reads, why, w, &|r| this.flipw_unfinished(r), super::flipw::qid(&this.name));
         }
         w
     }
@@ -23068,6 +23070,17 @@ impl Exec {
             self.pre_open = true;
         }
         pre
+    }
+
+    /// `flipw`: the program class of a dispatch (0 other, 1 copy kernel or `cs_memset32`, 2 cull).
+    pub(crate) fn flipw_prog(addr: u64) -> u8 {
+        if addr == 0x10_0888_1200 {
+            1
+        } else if CULL_CS.contains(&addr) {
+            2
+        } else {
+            0
+        }
     }
 
     /// `flipw`: whether GPU work writing `reads` is not complete on the card: this executor's own
@@ -24063,7 +24076,7 @@ impl Exec {
             super::hscensus::wrote(a, n, self.hs_seg, self.noting);
         }
         if super::flipw::on() {
-            super::flipw::wrote(a, n);
+            super::flipw::wrote(a, n, super::flipw::qid(&self.name));
         }
         self.note_since(a, n);
         self.own_gen += 1;
@@ -24364,7 +24377,9 @@ impl Exec {
             }
         }
         self.rd_kind = "cp_write";
+        super::flipw::set_tag(super::flipw::SITE_CPW, 0);
         self.note_write(a, bytes);
+        super::flipw::set_tag(0, 0);
         if label.is_some() && rd_on() {
             self.lbl_track((a, bytes), true);
         }
@@ -28056,6 +28071,11 @@ impl Exec {
             for &(b, n) in &j.writes {
                 super::forward::written(b, n);
                 self.pending.insert(b, n);
+                if super::flipw::on() {
+                    super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(addr));
+                    super::flipw::wrote(b, n, super::flipw::qid(&self.name));
+                    super::flipw::set_tag(0, 0);
+                }
                 if rdname_on() {
                     self.rd_claim(b, n, addr, "replayed_note", "shader");
                 }
@@ -28068,9 +28088,11 @@ impl Exec {
             hot_add(Hot::NotesSkipped, 1);
         } else {
             self.noting = addr;
+            super::flipw::set_tag(super::flipw::SITE_JOIN, Self::flipw_prog(addr));
             for &(b, n) in &j.writes {
                 self.note_write(b, n);
             }
+            super::flipw::set_tag(0, 0);
             self.noting = 0;
             if !j.writes.is_empty() {
                 self.last_notes.0.clone_from(&j.writes);
@@ -28826,7 +28848,9 @@ impl Exec {
                         self.clear_images_zero(&zeroed);
                     }
                     self.rd_kind = "fill";
+                    super::flipw::set_tag(super::flipw::SITE_FILL, 0);
                     self.note_write(base, len);
+                    super::flipw::set_tag(0, 0);
                     if lazy_barriers() {
                         self.dispatched = true;
                     }
@@ -29518,6 +29542,11 @@ impl Exec {
                     self.note_open_write(b, n);
                 }
                 self.pending.insert(b, n);
+                if super::flipw::on() {
+                    super::flipw::set_tag(super::flipw::SITE_REPEAT, Self::flipw_prog(p.addr));
+                    super::flipw::wrote(b, n, super::flipw::qid(&self.name));
+                    super::flipw::set_tag(0, 0);
+                }
                 if rdname_on() {
                     self.rd_claim(b, n, p.addr, "replayed_note", "shader");
                 }
@@ -29533,9 +29562,11 @@ impl Exec {
             hot_add(Hot::NotesSkipped, 1);
         } else {
             self.noting = p.addr;
+            super::flipw::set_tag(super::flipw::SITE_DISPATCH, Self::flipw_prog(p.addr));
             for &(b, n) in &writes_here {
                 self.note_write(b, n);
             }
+            super::flipw::set_tag(0, 0);
             self.noting = 0;
             if fill.is_some() {
                 // Known values noted: the next write of the range is not a

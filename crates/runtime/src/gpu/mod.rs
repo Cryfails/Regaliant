@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 299] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -337,6 +337,7 @@ pub mod tune {
     Tunable { name: "core2_lead", env: "DS_CORE2_LEAD", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_flush", env: "DS_CORE2_FLUSH", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_vend", env: "DS_CORE2_VEND", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_x3s", env: "DS_CORE2_X3S", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -597,6 +598,17 @@ pub mod tune {
     #[inline]
     pub fn core2_vend() -> u64 {
         get(297)
+    }
+
+    /// Core2 (trunk lane X3S): the CardData snapshot patch at commit. 0 (default): as before, nothing
+    /// is logged or walked. 2: a dry run (the committer logs its immediate CP writes, recorders list
+    /// their snapshots, and a CardData hit is tested for a patch; the hit stands, and "would patch" and
+    /// "bytes already equal" are counted). 1: the patch is made, the snapshot copies get the committer's
+    /// immediate data in sequence order and the piece goes on to check 4h. Needs `core2` 1 and
+    /// `core2_rec` above 0. Env `DS_CORE2_X3S`.
+    #[inline]
+    pub fn core2_x3s() -> u64 {
+        get(298)
     }
 
     /// Label promises (`Cp::wait`).

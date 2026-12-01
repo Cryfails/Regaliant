@@ -9573,6 +9573,11 @@ impl Drop for WhoGuard {
     }
 }
 
+/// Whether this thread's pushes are noted as the committer's.
+fn hist_is_committer() -> bool {
+    HIST_WHO.with(|c| c.get()) == Who::Committer
+}
+
 pub(super) fn who_scope(w: Who) -> WhoGuard {
     WhoGuard(hist_who(w), HIST_OQ.with(|c| c.get()))
 }
@@ -9621,6 +9626,56 @@ fn hist_push(seq: u64, gpu: bool, ranges: super::ranges::Ranges) {
     HIST_PUSHED.fetch_add(1, Ordering::Relaxed);
 }
 
+// Core2 X3S (`tune core2_x3s`): the committer's immediate CP writes, kept so that a CardData hit over a
+// recorder's snapshot copy can be mended instead of re-recorded.
+
+/// Whether `tune core2_x3s` is 1 (patch) or 2 (dry run).
+#[inline]
+pub(super) fn x3s_on() -> bool {
+    matches!(super::tune::core2_x3s(), 1 | 2)
+}
+
+/// Largest immediate write kept (bytes). A bigger one is not logged, so a hit over it fails the test.
+const X3S_MAX_BYTES: u64 = 512;
+
+/// An immediate CP write of the committer's open batch (`gpu_cp_write`): address, data, and whether a later
+/// write of the same batch has left it alone (`note_write` clears `live`).
+struct ImmRec {
+    a: u64,
+    data: Vec<u8>,
+    live: bool,
+}
+
+/// The live immediate writes of each pushed committer batch, by batch sequence (ascending). Published
+/// before the batch's history entry is pushed, pruned with the history (`hist_prune`, `hist_prune_front`).
+static IMM_HIST: Mutex<std::collections::VecDeque<(u64, Vec<ImmRec>)>> = Mutex::new(std::collections::VecDeque::new());
+/// Whether `IMM_HIST` may hold entries (a prune takes the lock only then).
+static IMM_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The newest floor `IMM_HIST` was pruned to or emptied at.
+static IMM_MARK: AtomicU64 = AtomicU64::new(0);
+
+/// Entries of `IMM_HIST` older than `floor` go.
+fn imm_prune(floor: u64) {
+    IMM_MARK.fetch_max(floor, Ordering::AcqRel);
+    if !IMM_ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut g = IMM_HIST.lock();
+    while g.front().is_some_and(|e| e.0 < floor) {
+        g.pop_front();
+    }
+    if g.is_empty() {
+        IMM_ANY.store(false, Ordering::Relaxed);
+    }
+}
+
+fn imm_clear() {
+    IMM_MARK.fetch_max(next_seq(), Ordering::AcqRel);
+    if IMM_ANY.swap(false, Ordering::Relaxed) {
+        IMM_HIST.lock().clear();
+    }
+}
+
 /// A write the committer performs on the CPU at once (a CP write with nothing to follow, a label):
 /// noted with the next batch sequence. Not noted unless recorders record ahead.
 pub(super) fn hist_note_cpu(name: &str, a: u64, n: u64) {
@@ -9646,6 +9701,7 @@ pub(super) fn hist_prune(floor: u64) {
         g.len() as u64
     };
     HIST_MARK.fetch_max(floor, Ordering::AcqRel);
+    imm_prune(floor);
     // (Counters: what the history holds after each prune, in entries and in sequence numbers.)
     HIST_STAT[0].fetch_add(len, Ordering::Relaxed);
     HIST_STAT[1].fetch_add(next_seq().saturating_sub(floor), Ordering::Relaxed);
@@ -9668,6 +9724,7 @@ pub(super) fn hist_prune_front(floor: u64) {
         g.len() as u64
     };
     HIST_MARK.fetch_max(floor, Ordering::AcqRel);
+    imm_prune(floor);
     HIST_STAT[0].fetch_add(len, Ordering::Relaxed);
     HIST_STAT[1].fetch_add(next_seq().saturating_sub(floor), Ordering::Relaxed);
     HIST_STAT[2].fetch_add(1, Ordering::Relaxed);
@@ -9706,6 +9763,7 @@ pub(super) fn hist_clear() {
         HIST_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
     HIST_MARK.fetch_max(next_seq(), Ordering::AcqRel);
+    imm_clear();
 }
 
 /// What a history entry found: who, its sequence, and the bytes of its range that overlapped.
@@ -15783,6 +15841,9 @@ pub struct Exec {
     rec2_tag_on: bool,
     /// The image cache's pending generation at `rec2_begin` (only while `rec2_tag_on`).
     rec2_pend0: u64,
+    /// Core2 X3S (`tune core2_x3s` 1 or 2): the immediate CP writes of the open batch of the committer's
+    /// executor, in order (`gpu_cp_write`), published at the batch's push (`x3s_publish`).
+    x3s_log: Vec<ImmRec>,
     /// GPU-performed CP writes recorded while held (diagnostics).
     cp_written: Vec<(u64, u64)>,
     /// Held past a label wait (`past_begin_growing`): a slot still holding
@@ -18065,6 +18126,7 @@ impl Exec {
                 held_kinds: Vec::new(),
                 rec2_tags: Vec::new(),
                 rec2_tag_on: false,
+                x3s_log: Vec::new(),
                 rec2_pend0: 0,
                 cp_written: Vec::new(),
                 past_grow: false,
@@ -18672,6 +18734,22 @@ impl Exec {
         !self.recording && self.late.is_empty() && !self.label_open
     }
 
+    /// Core2 X3S: the live immediate writes of the batch just pushed as `seq` go to `IMM_HIST`, before the
+    /// batch's history entry is pushed. Only the committer's own batches (the entry will say so).
+    fn x3s_publish(&mut self, seq: u64) {
+        let log = std::mem::take(&mut self.x3s_log);
+        if !x3s_on() || !super::core2::recording_ahead() || !hist_is_committer() {
+            return;
+        }
+        let live: Vec<ImmRec> = log.into_iter().filter(|r| r.live).collect();
+        if live.is_empty() {
+            return;
+        }
+        let mut g = IMM_HIST.lock();
+        IMM_ANY.store(true, Ordering::Relaxed);
+        g.push_back((seq, live));
+    }
+
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
     /// Submits the recorded batch; `why` (profiling): what ended it.
@@ -18886,6 +18964,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
+            self.x3s_log.clear();
             self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
@@ -19062,6 +19141,9 @@ impl Exec {
         // ranges stay on the main queue, after this batch).
         let writes = std::mem::take(&mut self.pending);
         self.pending_log.clear();
+        if !self.x3s_log.is_empty() {
+            self.x3s_publish(seq);
+        }
         INFLIGHT.note_ranges(seq, &writes);
         if rdname_on() {
             rd_register(seq, &std::mem::take(&mut self.rd_claims));
@@ -19150,6 +19232,7 @@ impl Exec {
         }
         self.pending.clear();
         self.pending_log.clear();
+        self.x3s_log.clear();
         self.pending_alt.clear();
         self.tw_map.clear();
         self.rd_claims.clear();
@@ -25128,6 +25211,14 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if !self.x3s_log.is_empty() {
+            // (Core2 X3S: a later write of the batch over an immediate write ends it.)
+            for r in self.x3s_log.iter_mut() {
+                if r.live && r.a < a.saturating_add(n) && a < r.a + r.data.len() as u64 {
+                    r.live = false;
+                }
+            }
+        }
         if rdname_on() {
             self.rd_note(a, n);
         }
@@ -25446,6 +25537,10 @@ impl Exec {
         super::flipw::set_tag(super::flipw::SITE_CPW, 0);
         self.note_write(a, bytes);
         super::flipw::set_tag(0, 0);
+        // (Core2 X3S: on the committer's executor only, after its own note so that it stays live.)
+        if bytes <= X3S_MAX_BYTES && x3s_on() && !self.rec2 && !self.deferred && super::core2::recording_ahead() && hist_is_committer() {
+            self.x3s_log.push(ImmRec { a, data: raw.clone(), live: true });
+        }
         if label.is_some() && rd_on() {
             self.lbl_track((a, bytes), true);
         }

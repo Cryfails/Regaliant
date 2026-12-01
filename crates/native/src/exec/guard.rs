@@ -258,7 +258,12 @@ impl Exec {
             self.guard = Some(g);
         }
         let exact = n as u64 * stride as u64;
-        let at = if follow && stride % 4 == 0 && exact >= 4 * words as u64 { self.guard.as_ref().and_then(|g| g.last.filter(|&(e, s)| s == stride && e + exact <= GUARD_SCRATCH_BYTES).map(|(e, _)| e)) } else { None };
+        // (Only where a record's `words` dwords fit in its stride: the kernel writes each record's
+        // words at `x * stride`, so with a smaller stride a run's last record wrote past `n *
+        // stride`, into the first dwords of the records placed right after it by the next draw's
+        // guard pass, which runs beside it: a candidate for the garbage over the courtyard while
+        // `follow` was on, NATIVE-FINDINGS.md 2026-12-01; the 64-byte rounding had hidden it.)
+        let at = if follow && stride % 4 == 0 && stride as u64 >= 4 * words as u64 && exact >= 4 * words as u64 { self.guard.as_ref().and_then(|g| g.last.filter(|&(e, s)| s == stride && e + exact <= GUARD_SCRATCH_BYTES).map(|(e, _)| e)) } else { None };
         let bytes = if at.is_some() { exact } else { exact.max(4 * words as u64).next_multiple_of(64) };
         if bytes > GUARD_SCRATCH_BYTES {
             return Err(format!("indirect records of {bytes} bytes for the guard"));

@@ -862,7 +862,7 @@ pub fn take_giveback() -> Option<&'static str> {
 pub fn target(s: &Surface) -> Result<Target, String> {
     let k = surface_key(s);
     if let Some(t) = tls(|m| m.targets.get(&k).copied()) {
-        t.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        t.used.stamp(super::frame_now());
         return Ok(t);
     }
     if rec_active() {
@@ -5881,7 +5881,7 @@ impl Images {
         // clear only when the write covers its metadata's start, as above (the review of
         // 2026-11-26).
         if !out.is_empty() {
-            let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            let now = super::frame_now();
             let mut more = Vec::new();
             for (&k2, &(m2, _)) in self.meta_now.iter() {
                 if m2 == 0 || out.iter().any(|o| o.1 == k2) {
@@ -6089,7 +6089,7 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        self.meta_now.insert(key, (meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+        self.meta_now.insert(key, (meta, super::frame_now()));
         if !others.is_empty() {
             self.pending_change += 1;
         }
@@ -6417,7 +6417,7 @@ impl Images {
             return plus;
         }
         let end = base.saturating_add(len);
-        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let frame = super::frame_now();
         for (k, img) in self.map.iter() {
             if k.base >= end || k.base.saturating_add(img.span.max(1)) <= base {
                 continue;
@@ -7173,7 +7173,7 @@ impl Images {
         if s.meta != 0 {
             mark_note_pages(s.meta, 4);
         }
-        self.meta_now.insert(k, (s.meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+        self.meta_now.insert(k, (s.meta, super::frame_now()));
         // `DS_TRACE_LAYER_BINDS=1` (diagnosis): binds of layered depth surfaces, each distinct
         // (base, slice, layers, metadata) once, with the flip.
         static TRACE_LAYER_BINDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7228,7 +7228,7 @@ impl Images {
         if s.meta != 0 {
             mark_note_pages(s.meta, 4);
         }
-        self.meta_now.insert(k, (s.meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+        self.meta_now.insert(k, (s.meta, super::frame_now()));
         if s.meta != 0 && self.meta_of.insert(s.meta, (k, s.clear)) != Some((k, s.clear)) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -7243,7 +7243,7 @@ impl Images {
     /// The attachment of image `k` for surface `s`.
     fn target_of(&mut self, k: ImageKey, s: &Surface) -> Result<Target, String> {
         let img = self.map.get_mut(&k).unwrap();
-        img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        img.used.stamp(super::frame_now());
         let mip = s.mip.min(img.key.levels - 1);
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
         let vkey = (s.format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u8);

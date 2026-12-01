@@ -1377,7 +1377,7 @@ struct PipeEntry {
 }
 
 fn flip_now() -> u32 {
-    super::FRAMES.load(Ordering::Relaxed) as u32
+    super::frame_now() as u32
 }
 
 /// `PipeEntry.last` of a pipeline the startup preload made, until its first draw or dispatch
@@ -3403,7 +3403,7 @@ fn window_cold(start: u64, end: u64, flips: u32, oldest_open: u64) -> bool {
     if start < crate::mem::GUEST_BASE || end > crate::mem::GUEST_END || end <= start {
         return false;
     }
-    let now = super::FRAMES.load(Ordering::Relaxed);
+    let now = super::frame_now();
     if now < flips as u64 {
         return false;
     }
@@ -3429,7 +3429,7 @@ fn window_idle(start: u64, end: u64) -> u32 {
     if start < crate::mem::GUEST_BASE || end > crate::mem::GUEST_END || end <= start {
         return 0;
     }
-    let now = super::FRAMES.load(Ordering::Relaxed) as u32;
+    let now = super::frame_now() as u32;
     let w = window_bytes();
     let uses = win_use();
     ((start - crate::mem::GUEST_BASE) / w..=(end - 1 - crate::mem::GUEST_BASE) / w)
@@ -3592,7 +3592,7 @@ pub(super) fn window_age(addr: u64) -> Option<u32> {
         return None;
     }
     let a = win_use().get(((addr - crate::mem::GUEST_BASE) / window_bytes()) as usize)?.load(Ordering::Relaxed);
-    (a != 0).then(|| (super::FRAMES.load(Ordering::Relaxed) as u32).wrapping_sub(a))
+    (a != 0).then(|| (super::frame_now() as u32).wrapping_sub(a))
 }
 
 fn note_window_use(start: u64, end: u64) {
@@ -3602,7 +3602,7 @@ fn note_window_use(start: u64, end: u64) {
     let w = window_bytes();
     // (The generation first: `window_cold` reads it after the flip.)
     let g = SPAN_GEN.load(Ordering::Acquire);
-    let f = super::FRAMES.load(Ordering::Relaxed) as u32;
+    let f = super::frame_now() as u32;
     let (uses, gens) = (win_use(), win_gen());
     for i in ((start - crate::mem::GUEST_BASE) / w)..=((end - 1 - crate::mem::GUEST_BASE) / w) {
         // (Only ever raised: a thread preempted between reading and storing wrote an older
@@ -4298,7 +4298,7 @@ fn group_paused(code_hash: u64) -> Option<usize> {
         return None;
     }
     let g = super::particles::safe_group(code_hash)? as usize;
-    if super::FRAMES.load(Ordering::Relaxed) < GROUP_READY_AT[g].load(Ordering::Acquire) {
+    if super::frame_now() < GROUP_READY_AT[g].load(Ordering::Acquire) {
         return Some(g);
     }
     if mask & (1 << g) != 0 {
@@ -8524,7 +8524,7 @@ fn note_large_binding(queue: &str, p: &Prepared, i: usize, base: u64, size: u64,
 /// What the binding memos' sampled views hold for (`images::view_hit`):
 /// the image cache's lookups, the write tracker's generation, the frame.
 fn bind_gens() -> [u64; 3] {
-    [super::images::LOOKUP_GEN.load(Ordering::Acquire), super::track::GEN.load(Ordering::Acquire), super::FRAMES.load(Ordering::Relaxed)]
+    [super::images::LOOKUP_GEN.load(Ordering::Acquire), super::track::GEN.load(Ordering::Acquire), super::frame_now()]
 }
 
 fn texture_ranges_into(p: &Prepared, out: &mut Vec<((u64, u64), super::desc::Tsharp)>) {
@@ -19127,7 +19127,7 @@ impl Exec {
             map_gen: crate::mem::MAP_GEN.load(Ordering::Acquire),
             seq: self.slot_rep_gen,
             tune_gen: super::tune::generation(),
-            flip: super::FRAMES.load(Ordering::Relaxed) as u32,
+            flip: super::frame_now() as u32,
             flags: self.held as u32 | (self.past as u32) << 1 | (self.fe2_unsized as u32) << 2 | (self.late_ok as u32) << 3 | (self.deferred as u32) << 4 | (self.compute_cp as u32) << 5,
         })
     }
@@ -27393,7 +27393,7 @@ impl Exec {
             self.bind_items = items;
             return Ok(bound);
         }
-        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let frame = super::frame_now();
         // A buffer-delta draw's: the last draw's (`draw::DrawDelta`).
         if let Some(k) = reuse {
             self.delta.bind_into(k, &mut bound);
@@ -27771,7 +27771,7 @@ impl Exec {
             ONCE.call_once(|| crate::warn!("upscaler: the TAA's constant buffer is not bound as expected: the title's TAA runs"));
             return false;
         };
-        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let frame = super::frame_now();
         let t: Vec<Option<super::desc::Tsharp>> = TAA_RES.iter().map(|&i| match p.resources.get(i) {
             Some(Resolved::Image(t)) => Some(t.clone()),
             _ => None,

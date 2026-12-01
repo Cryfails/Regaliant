@@ -50,6 +50,7 @@ impl Committer {
     /// Core2 stops (`tune core2` 0): nothing more is planned, what recorders made is given back
     /// to their slots. Recorders still recording find their piece gone and give theirs back.
     pub fn leave(&mut self) {
+        super::copy::RUNNING.store(false, Ordering::Relaxed);
         planner::leave();
         self.restart = true;
     }
@@ -60,6 +61,8 @@ impl Committer {
         let mut wait_ns = 0u64;
         cp.submitted_at = Some(at);
         cp.sub_index = index;
+        super::copy::COMMIT_SUB.store(index, Ordering::Relaxed);
+        super::copy::RUNNING.store(true, Ordering::Relaxed);
         cp.new_submission();
         super::super::scout::ensure_started();
         if super::super::tune::core2_rec() != 0 {
@@ -130,13 +133,15 @@ impl Committer {
     }
 
     /// The piece passed its checks: push what a recorder made of it, and record the rest.
-    fn commit_piece(&mut self, cp: &mut Cp, p: &Piece, out: Option<Box<RecOut>>, nbufs: usize) {
+    fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, nbufs: usize) {
         let dwords = |from: u64| ((p.to - from) / 4) as u32;
         // (Its timestamps are written: the planner did.)
         cp.core2_set_ts_planned(true);
         let Some(out) = out else {
             super::super::forward::log_begin();
+            super::copy::set_current(Some(p));
             cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            super::copy::set_current(None);
             Self::verify_versions(p, super::super::forward::log_take());
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);

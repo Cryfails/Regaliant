@@ -29569,9 +29569,11 @@ impl Exec {
         } else {
             self.noting = p.addr;
             super::flipw::set_tag(super::flipw::SITE_DISPATCH, Self::flipw_prog(p.addr));
+            super::flipw::set_indirect(indirect.is_some());
             for &(b, n) in &writes_here {
                 self.note_write(b, n);
             }
+            super::flipw::set_indirect(false);
             super::flipw::set_tag(0, 0);
             self.noting = 0;
             if fill.is_some() {

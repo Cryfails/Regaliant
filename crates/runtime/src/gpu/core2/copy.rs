@@ -21,6 +21,13 @@ pub(crate) const K_NS: usize = 11;
 pub(crate) const K_NOT_CHECKED: usize = 12;
 const N: usize = 13;
 
+/// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
+/// writes it reads).
+pub fn cover_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CORE2_COVER").ok().as_deref() == Some("1"))
+}
+
 static CNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 pub(crate) fn count(i: usize) {
@@ -34,6 +41,11 @@ pub(crate) fn add(i: usize, v: u64) {
 pub(crate) fn reset() {
     for x in CNT.iter() {
         x.store(0, Ordering::Relaxed);
+    }
+    for c in COVER.iter() {
+        for x in c.iter() {
+            x.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -63,4 +75,112 @@ pub fn report(flips: f64) -> String {
         per(K_NOT_CHECKED),
         c(K_NS) as f64 / 1e6 / flips
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cover counter (`DS_CORE2_COVER=1`, test only): what the planner's versions would cover.
+
+use super::piece::Piece;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// The committer is running pieces (set by it).
+pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The newest submission the planner planned, and the one the committer runs.
+pub(super) static PLANNED_SUB: AtomicU64 = AtomicU64::new(0);
+pub(super) static COMMIT_SUB: AtomicU64 = AtomicU64::new(0);
+/// Copies the planner refused, by destination: (reason 0 shape, 1 busy, 2 through a refused
+/// version, 3 through after other GPU work; the flip it planned at).
+static REFUSED: parking_lot::Mutex<Option<HashMap<u64, (u8, u64)>>> = parking_lot::Mutex::new(None);
+
+thread_local! {
+    /// The piece the committer runs, and which of its versions were matched to a write.
+    static CUR: RefCell<Option<(Arc<Piece>, Vec<bool>)>> = const { RefCell::new(None) };
+}
+
+/// The committer runs piece `p` (None: no piece).
+pub(super) fn set_current(p: Option<&Arc<Piece>>) {
+    if !cover_on() {
+        return;
+    }
+    CUR.with(|c| *c.borrow_mut() = p.map(|p| (p.clone(), vec![false; p.versions.list.len()])));
+}
+
+/// The planner refused a copy into `dst` (reason as `REFUSED`).
+pub(super) fn note_refused(dst: u64, reason: u8, flip: u64) {
+    if cover_on() {
+        REFUSED.lock().get_or_insert_with(HashMap::new).insert(dst, (reason, flip));
+    }
+}
+
+/// A write of the copy kernel [a, a + n) noted while the committer runs a piece: the first
+/// version of the piece, not matched yet, whose destination starts in it (address, bytes).
+pub fn match_version(a: u64, n: u64) -> Option<(u64, u64)> {
+    CUR.with(|c| {
+        let mut g = c.borrow_mut();
+        let (p, used) = g.as_mut()?;
+        let k = (0..used.len()).find(|&k| !used[k] && p.versions.list[k].dst.0 >= a && p.versions.list[k].dst.0 < a + n)?;
+        used[k] = true;
+        Some(p.versions.list[k].dst)
+    })
+}
+
+/// Per reader kind (0 draw stage, 1 dispatch stage): reads, full, part, none, and none by reason
+/// (other queue, refused x4, indirect copy, before the planner reached it, other).
+static COVER: [[AtomicU64; 12]; 2] = [const { [const { AtomicU64::new(0) }; 12] }; 2];
+
+/// A read of `n` bytes of reader kind `k` (3 draw stage, 1 dispatch stage) met copy writes;
+/// `covered` of its bytes lie in versions; `last` is the latest write it met.
+pub(super) fn note_cover(k: usize, covered: u64, n: u64, last: &(u64, u64, u8, u16, u32, Option<(u64, u64)>), q: u16) {
+    if !RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    let c = &COVER[(k == 1) as usize];
+    c[0].fetch_add(1, Ordering::Relaxed);
+    if covered >= n {
+        c[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if covered > 0 {
+        c[2].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    c[3].fetch_add(1, Ordering::Relaxed);
+    let flip = super::super::FRAMES.load(Ordering::Relaxed);
+    let reason = if last.3 != q {
+        0
+    } else if last.2 & 0x80 != 0 {
+        5
+    } else if last.5.is_some() {
+        7
+    } else if let Some((r, _f)) = REFUSED.lock().as_ref().and_then(|m| m.get(&last.0).copied()).filter(|x| flip.saturating_sub(x.1) <= 2) {
+        1 + r as usize
+    } else if PLANNED_SUB.load(Ordering::Relaxed) < COMMIT_SUB.load(Ordering::Relaxed) {
+        6
+    } else {
+        7
+    };
+    c[4 + reason].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `core2 cover:` line (empty when `DS_CORE2_COVER` is unset).
+pub fn cover_report(flips: f64) -> String {
+    if !cover_on() {
+        return String::new();
+    }
+    if COVER.iter().all(|c| c.iter().all(|x| x.load(Ordering::Relaxed) == 0)) {
+        return format!("    core2 cover: no counts ({})\n", if RUNNING.load(Ordering::Relaxed) { "none met a same-flip copy write; needs DS_FLIP_WRITES=1" } else { "core2 off" });
+    }
+    let mut s = String::from("    core2 cover:");
+    for (i, name) in ["draw stage", "dispatch stage"].iter().enumerate() {
+        let v: Vec<f64> = COVER[i].iter().map(|x| x.load(Ordering::Relaxed) as f64 / flips).collect();
+        s.push_str(&format!(
+            " {name} a flip: reads overlapping a same-flip copy write {:.1}, full {:.1}, part {:.1}, none {:.1} (none by reason: other queue {:.1}, refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}, indirect copy {:.1}, recorded before the planner reached it {:.1}, other {:.1});",
+            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]
+        ));
+    }
+    s.push('\n');
+    s
 }

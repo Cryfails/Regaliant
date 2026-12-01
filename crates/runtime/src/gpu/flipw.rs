@@ -47,7 +47,9 @@ const MAX_PAGES_PER_READ: u64 = 1 << 14;
 const MAX_LOG: u64 = 20_000;
 
 /// A noted write: start, end, writer tag (`set_tag`), writer queue (`qid`), order of noting.
-type Range = (u64, u64, u8, u16, u32);
+/// The last: the planner version the copy that wrote it was matched to (address, bytes), if any
+/// (`DS_CORE2_COVER`). Bit 7 of the tag: an indirect dispatch.
+type Range = (u64, u64, u8, u16, u32, Option<(u64, u64)>);
 
 struct Writes {
     pages: HashMap<u64, Vec<Range>>,
@@ -98,6 +100,26 @@ thread_local! {
     static PACKET: Cell<u64> = const { Cell::new(0) };
     static KIND: Cell<usize> = const { Cell::new(usize::MAX) };
     static TAG: Cell<u8> = const { Cell::new(0) };
+    static INDIRECT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The next tagged writes come from an indirect dispatch (core2's cover counter).
+#[inline]
+pub fn set_indirect(on: bool) {
+    if !on_fast() {
+        return;
+    }
+    INDIRECT.with(|c| c.set(on));
+}
+
+fn on_fast() -> bool {
+    on()
+}
+
+/// Whether a tag is a write of the copy kernel (dispatch, join or repeated dispatch).
+fn is_copy_tag(t: u8) -> bool {
+    let t = t & 0x7F;
+    matches!(t / 4, 1 | 2 | 7) && t % 4 == 2
 }
 
 /// The writer tag of the `Exec::note_write` calls that follow on this thread (0: none).
@@ -136,9 +158,17 @@ pub fn wrote(a: u64, n: u64, q: u16) {
         return;
     }
     let end = a.saturating_add(n);
-    let (tag, seq) = (TAG.with(|c| c.get()), SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut tag = TAG.with(|c| c.get());
+    let mut ver = None;
+    if is_copy_tag(tag) && super::core2::copy::cover_on() {
+        if INDIRECT.with(|c| c.get()) {
+            tag |= 0x80;
+        }
+        ver = super::core2::copy::match_version(a, n);
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     for page in (a >> 12)..=((end - 1) >> 12) {
-        w.pages.entry(page).or_default().push((a, end, tag, q, seq));
+        w.pages.entry(page).or_default().push((a, end, tag, q, seq, ver));
     }
     w.ranges += 1;
     N[1].fetch_add(1, Ordering::Relaxed);
@@ -156,6 +186,9 @@ pub fn read_q(kind: usize, a: u64, n: u64, waited: bool, unfinished: Option<&dyn
     }
     let k = kind.min(NK - 1);
     C[k][0].fetch_add(1, Ordering::Relaxed);
+    if (k == 1 || k == 3) && super::core2::copy::cover_on() {
+        cover_read(k, a, n, q);
+    }
     let end = a.saturating_add(n);
     let hit = {
         let g = W.lock();
@@ -164,9 +197,9 @@ pub fn read_q(kind: usize, a: u64, n: u64, waited: bool, unfinished: Option<&dyn
         // (The latest write noted that the read meets.)
         (p0..=p1.min(p0 + MAX_PAGES_PER_READ)).filter_map(|p| w.pages.get(&p)).flat_map(|v| v.iter()).filter(|&&(s, e, ..)| s < end && a < e).max_by_key(|r| r.4).copied()
     };
-    let Some((hs, he, htag, hq, _)) = hit else { return };
+    let Some((hs, he, htag, hq, _, _)) = hit else { return };
     {
-        let h = &HT[k][(htag as usize).min(NT - 1)];
+        let h = &HT[k][((htag & 0x7F) as usize).min(NT - 1)];
         h[0].fetch_add(1, Ordering::Relaxed);
         h[1].fetch_add(he - hs, Ordering::Relaxed);
         if q != 0 && q == hq {
@@ -186,6 +219,38 @@ pub fn read_q(kind: usize, a: u64, n: u64, waited: bool, unfinished: Option<&dyn
     if super::cp::DUMP_STATE.load(Ordering::Relaxed) == 2 && LOGGED.fetch_add(1, Ordering::Relaxed) < MAX_LOG {
         crate::info!("flipw {} read {a:#x}+{n} at {:#x}", NAMES[k], PACKET.with(|c| c.get()));
     }
+}
+
+/// `DS_CORE2_COVER`: what the planner's versions would cover of a read (draw stage 3, dispatch
+/// stage 1) that overlaps a same-flip write of the copy kernel. The copy writes are the noted
+/// ranges with a copy tag; each carries the version of the piece's list matched to it at its
+/// note (`core2::copy::match_version`). Nothing is served.
+fn cover_read(k: usize, a: u64, n: u64, q: u16) {
+    use super::core2::copy as cv;
+    let end = a.saturating_add(n);
+    let g = W.lock();
+    let Some(w) = g.as_ref() else { return };
+    let (p0, p1) = (a >> 12, (end - 1) >> 12);
+    let hits: Vec<Range> = (p0..=p1.min(p0 + MAX_PAGES_PER_READ)).filter_map(|p| w.pages.get(&p)).flat_map(|v| v.iter()).filter(|r| is_copy_tag(r.2) && r.0 < end && a < r.1).copied().collect();
+    drop(g);
+    if hits.is_empty() {
+        return;
+    }
+    // (The bytes of the read inside a version's destination, merged.)
+    let mut iv: Vec<(u64, u64)> = hits.iter().filter_map(|r| r.5).map(|(b, len)| (b.max(a), (b + len).min(end))).filter(|x| x.0 < x.1).collect();
+    iv.sort_unstable();
+    let mut covered = 0u64;
+    let mut hi = 0u64;
+    for (s, e) in iv {
+        let s = s.max(hi);
+        if e > s {
+            covered += e - s;
+            hi = e;
+        }
+    }
+    // (The latest write of the copy kernel the read meets gives the reason when nothing is covered.)
+    let last = hits.iter().max_by_key(|r| r.4).copied().unwrap();
+    cv::note_cover(k, covered, n, &last, q);
 }
 
 /// `Exec::sync_for`'s reads, counted after it returns (`why` as `SYNC_*`).

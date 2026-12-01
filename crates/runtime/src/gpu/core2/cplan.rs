@@ -162,8 +162,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Plan stops by what stopped them.
 static STOPS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
-/// Graphics waits asked about at plan time: matched (and the versions they got), not matched.
-static GW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Graphics waits asked about: at plan time matched, the versions they got, not matched; at claim time
+/// (a hold lifted) matched, the versions they got, not matched.
+static GW: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Time the plan thread worked (ns).
 static BUSY_NS: AtomicU64 = AtomicU64::new(0);
 /// Executor differences logged.
@@ -399,6 +400,37 @@ pub fn match_here(a: u64, n: u64) -> Option<(u64, u64)> {
 /// the first queue with such a write answers, with the versions live at it. None: no plan writes a
 /// value that meets the wait (counted). `wide`: a 64-bit wait.
 pub fn versions_before_label(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Vec<Arc<CVersion>>> {
+    let r = lookup(addr, func, reference, mask, wide);
+    match &r {
+        Some(v) => {
+            GW[0].fetch_add(1, Ordering::Relaxed);
+            GW[1].fetch_add(v.len() as u64, Ordering::Relaxed);
+        }
+        None => {
+            GW[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    r
+}
+
+/// The same question at claim time: a hold lifted, and each W3, W4 and W5 wait of its piece is asked
+/// again (the compute submission that writes its label may have been fed since the piece was planned).
+/// Counted apart.
+pub fn versions_at_claim(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Vec<Arc<CVersion>>> {
+    let r = lookup(addr, func, reference, mask, wide);
+    match &r {
+        Some(v) => {
+            GW[3].fetch_add(1, Ordering::Relaxed);
+            GW[4].fetch_add(v.len() as u64, Ordering::Relaxed);
+        }
+        None => {
+            GW[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    r
+}
+
+fn lookup(addr: u64, func: u32, reference: u64, mask: u64, wide: bool) -> Option<Vec<Arc<CVersion>>> {
     let g = SH.lock();
     for q in g.queues.iter() {
         let Some(list) = q.by_addr.get(&addr) else { continue };
@@ -407,13 +439,9 @@ pub fn versions_before_label(addr: u64, func: u32, reference: u64, mask: u64, wi
             if l.sub < q.reached || (wide && l.bytes != 8) || !Cp::core2_meets(wide, func, l.value, mask, reference) {
                 continue;
             }
-            let v = l.vers.to_vec();
-            GW[0].fetch_add(1, Ordering::Relaxed);
-            GW[1].fetch_add(v.len() as u64, Ordering::Relaxed);
-            return Some(v);
+            return Some(l.vers.to_vec());
         }
     }
-    GW[2].fetch_add(1, Ordering::Relaxed);
     None
 }
 
@@ -899,12 +927,16 @@ pub fn report(flips: f64) -> String {
         .collect();
     let stops: Vec<String> = stops.iter().map(|(k, v)| format!("{k} {:.2}", per(*v))).collect();
     s.push_str(&format!(
-        "    core2 cplan: compute walk misses a flip, per queue: {}; compute plan stops a flip by packet: {}; graphics waits matched at plan time {:.1} (mean versions {:.1}) / at claim time 0 / not matched {:.1}, a flip; cplan busy {:.2} ms a flip\n",
+        "    core2 cplan: compute walk misses a flip, per queue: {}; compute plan stops a flip by packet: {}; graphics waits matched at plan time {:.1} (mean versions {:.1}) / at claim time {:.1} (mean versions {:.1}) / not matched at plan time {:.1}, at claim time {:.1}, a flip; cplan busy {:.2} ms a flip
+",\n",
         if misses.is_empty() { "none".to_string() } else { misses.join(", ") },
         if stops.is_empty() { "none".to_string() } else { stops.join(", ") },
         per(gw[0]),
         if gw[0] == 0 { 0.0 } else { gw[1] as f64 / gw[0] as f64 },
+        per(gw[3]),
+        if gw[3] == 0 { 0.0 } else { gw[4] as f64 / gw[3] as f64 },
         per(gw[2]),
+        per(gw[5]),
         busy as f64 / 1e6 / flips
     ));
     s

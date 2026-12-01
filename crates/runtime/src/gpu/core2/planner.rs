@@ -60,6 +60,32 @@ struct Entry {
     /// `exec::next_seq()` less one when a recorder claimed it (0: not claimed): every write
     /// pushed from this sequence on is after what the recorder may have read (draft 1c).
     s0: u64,
+    /// The compute queues' versions its readers may be served (S3b-4): the plan's at the time the
+    /// piece was planned, and those the claim-time lookup added when a hold before it lifted.
+    foreign: Arc<[Arc<super::cplan::CVersion>]>,
+}
+
+/// Most compute queue versions a planner or an entry keeps (the oldest go).
+const FOREIGN_MAX: usize = 512;
+
+/// `cur` with the versions of `add` it has not got (by id), by destination; None when nothing was added.
+fn merge_foreign(cur: &Arc<[Arc<super::cplan::CVersion>]>, add: &[Arc<super::cplan::CVersion>]) -> Option<Arc<[Arc<super::cplan::CVersion>]>> {
+    let mut v: Vec<Arc<super::cplan::CVersion>> = cur.to_vec();
+    let n = v.len();
+    for a in add {
+        if a.bad.load(Ordering::Relaxed) == 0 && !v.iter().any(|x| x.id == a.id) {
+            v.push(a.clone());
+        }
+    }
+    if v.len() == n {
+        return None;
+    }
+    if v.len() > FOREIGN_MAX {
+        v.sort_by_key(|x| x.id);
+        v.drain(..v.len() - FOREIGN_MAX);
+    }
+    v.sort_by_key(|x| x.dst.0);
+    Some(v.into())
 }
 
 /// What the claim scans keep of a blocking entry: how its hold lifted, the promises seen for its
@@ -500,6 +526,8 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             let mut found = None;
             let mut stopped_at: Option<usize> = None;
             let (mut view, mut behind) = (0u64, false);
+            // (S3b-4: the versions the compute plans have for the waits of a hold that lifted in this scan.)
+            let mut lifted_found: Vec<(usize, Vec<Arc<super::cplan::CVersion>>)> = Vec::new();
             for i in 0..g.pieces.len() {
                 let e = &mut g.pieces[i];
                 if e.piece.kind == PieceKind::Horizon {
@@ -511,10 +539,25 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                         stopped_at = Some(cs_of_block(e.piece.block_kind));
                         break;
                     }
+                    let was_lifted = e.lift.src != 0;
                     match entry_ready(e, pgen) {
                         Some(v) => {
                             view = view.max(v);
                             behind = true;
+                            if !was_lifted && super::cplan::wanted() {
+                                // (The claim-time lookup, once per lift: the label write its wait wants is
+                                // promised or met by now, so a compute plan fed after this piece was
+                                // planned may have it. The pieces behind it carry what it finds.)
+                                let mut found: Vec<Arc<super::cplan::CVersion>> = Vec::new();
+                                for w in e.piece.waits.iter().filter(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5)) {
+                                    if let Some(vs) = super::cplan::versions_at_claim(w.addr, w.func, w.reference, w.mask, w.wide) {
+                                        found.extend(vs);
+                                    }
+                                }
+                                if !found.is_empty() {
+                                    lifted_found.push((i, found));
+                                }
+                            }
                         }
                         None => {
                             stopped_at = Some(cs_of_block(e.piece.block_kind));
@@ -528,6 +571,13 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                     break;
                 }
             }
+            for (i, vs) in lifted_found {
+                for e in g.pieces.iter_mut().skip(i + 1).filter(|e| matches!(e.st, St::Planned)) {
+                    if let Some(m) = merge_foreign(&e.foreign, &vs) {
+                        e.foreign = m;
+                    }
+                }
+            }
             if let Some(i) = found {
                 // (One less than the next sequence: a batch handed its sequence but not yet noted in
                 // the write logs, as its push goes on, still counts as after the claim.)
@@ -539,7 +589,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 if behind {
                     lc(LC_BEHIND_LIFTED);
                 }
-                return Some(Claim { gn, piece: e.piece.clone(), s0, view, foreign: Arc::from(Vec::new()) });
+                return Some(Claim { gn, piece: e.piece.clone(), s0, view, foreign: e.foreign.clone() });
             }
             let term = stopped_at.unwrap_or_else(|| claim_stop(&g.pieces));
             CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);
@@ -739,6 +789,8 @@ struct Open {
     /// The live versions with words at its start (`Piece::start_versions`), and the oldest `p0` of them.
     svers: Arc<[Arc<Version>]>,
     smin: u64,
+    /// The compute queues' versions known when it opened (`Piece::foreign`).
+    fvers: Arc<[Arc<super::cplan::CVersion>]>,
 }
 
 /// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
@@ -793,6 +845,11 @@ struct Planner {
     snap: Arc<[Arc<Version>]>,
     snap_min: u64,
     snap_dirty: bool,
+    /// The compute queues' versions the waits tagged so far found (S3b-4): carried by every later
+    /// piece, until a later copy overlaps them. Shared as a sorted slice, rebuilt when it changed.
+    foreign: Vec<Arc<super::cplan::CVersion>>,
+    fsnap: Arc<[Arc<super::cplan::CVersion>]>,
+    fdirty: bool,
 }
 
 static PL: Mutex<Option<Box<Planner>>> = Mutex::new(None);
@@ -810,6 +867,8 @@ pub fn cycle() -> bool {
             pl.own.clear();
             pl.live.clear();
             pl.snap_dirty = true;
+            pl.foreign.clear();
+            pl.fdirty = true;
             pl.stalled = false;
             match g.start.take() {
                 Some((w, next)) => {
@@ -856,7 +915,7 @@ pub fn cycle() -> bool {
     {
         let mut g = SH.lock();
         if g.gn == pl.gn {
-            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { piece, st: St::Planned, planned_at: Instant::now(), stale: false, lift: LiftSlot::default(), s0: 0 }));
+            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { foreign: piece.foreign.clone(), piece, st: St::Planned, planned_at: Instant::now(), stale: false, lift: LiftSlot::default(), s0: 0 }));
             g.planned = g.planned.max(sub);
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {
@@ -897,6 +956,9 @@ impl Planner {
             snap: Arc::from(Vec::new()),
             snap_min: u64::MAX,
             snap_dirty: false,
+            foreign: Vec::new(),
+            fsnap: Arc::from(Vec::new()),
+            fdirty: false,
         }
     }
 
@@ -1004,7 +1066,8 @@ impl Planner {
             ws.labels.clear();
             ws.flip = None;
             let (svers, smin) = self.snapshot();
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin });
+            let fvers = if super::cplan::wanted() { self.foreign_snap() } else { Arc::from(Vec::new()) };
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin, fvers });
         }
     }
 
@@ -1082,6 +1145,7 @@ impl Planner {
             tune_gen: 0,
             versions: VersionSet { list: made },
             start_versions: o.svers,
+            foreign: o.fvers,
             min_p0,
             waits: o.waits,
             kind,
@@ -1118,6 +1182,29 @@ impl Planner {
             LIVE_MIN_P0.store(self.snap_min, Ordering::Relaxed);
         }
         (self.snap.clone(), self.snap_min)
+    }
+
+    /// The compute queues' versions the waits found, as a shared slice by destination (rebuilt when
+    /// the set changed; a version its command processor refused is left out).
+    fn foreign_snap(&mut self) -> Arc<[Arc<super::cplan::CVersion>]> {
+        if self.fdirty {
+            self.foreign.retain(|v| v.bad.load(Ordering::Relaxed) == 0);
+            let mut v = self.foreign.clone();
+            v.sort_by_key(|x| x.dst.0);
+            self.fsnap = v.into();
+            self.fdirty = false;
+        }
+        self.fsnap.clone()
+    }
+
+    /// A copy over [dst, dst + bytes) (a version, or one refused for shape or busy inputs) ends the
+    /// compute queues' versions over it: later pieces do not carry them.
+    fn drop_foreign(&mut self, dst: u64, bytes: u64) {
+        let n = self.foreign.len();
+        self.foreign.retain(|v| !(v.dst.0 < dst + bytes && dst < v.dst.0 + v.dst.1));
+        if self.foreign.len() != n {
+            self.fdirty = true;
+        }
     }
 
     /// A direct dispatch of the walk: when it is the copy kernel, its version (draft 5.1 to 5.5).
@@ -1180,6 +1267,7 @@ impl Planner {
                     }
                 }
                 self.live.retain(|l| !(l.dst.0 < dst + bytes && dst < l.dst.0 + l.dst.1));
+                self.drop_foreign(dst, bytes);
                 copy::forget_evicted(dst, bytes);
                 let id = self.next_vid;
                 self.next_vid += 1;
@@ -1210,6 +1298,7 @@ impl Planner {
                 if let Some((d, bytes)) = dst {
                     copy::note_refused(d, busy as u8, self.frame);
                     self.live.retain(|l| !(l.dst.0 < d + bytes && d < l.dst.0 + l.dst.1));
+                    self.drop_foreign(d, bytes);
                     copy::forget_evicted(d, bytes);
                     let id = self.next_vid;
                     self.next_vid += 1;
@@ -1236,7 +1325,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()) };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -1252,7 +1341,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()) };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.out.push(p);
     }
@@ -1388,8 +1477,21 @@ impl WalkSink for Planner {
                         count(C_WAIT + c.tag.index());
                         if c.tag != WaitTag::W1 && super::cplan::wanted() {
                             // (The compute queues' plans: the versions planned before the label write
-                            // that meets this wait, counted. Nothing is done with them here, S3b-4.)
-                            let _ = super::cplan::versions_before_label(c.addr, c.func, c.reference, c.mask, c.wide);
+                            // that meets this wait. Every later piece carries them, until a later copy
+                            // overlaps them; a wait with none adds nothing, counted.)
+                            if let Some(vs) = super::cplan::versions_before_label(c.addr, c.func, c.reference, c.mask, c.wide) {
+                                for v in vs {
+                                    if !self.foreign.iter().any(|x| x.id == v.id) {
+                                        self.foreign.push(v);
+                                        self.fdirty = true;
+                                    }
+                                }
+                                if self.foreign.len() > FOREIGN_MAX {
+                                    self.foreign.sort_by_key(|x| x.id);
+                                    let n = self.foreign.len() - FOREIGN_MAX;
+                                    self.foreign.drain(..n);
+                                }
+                            }
                         }
                         if let Some(o) = self.open.as_mut() {
                             o.waits.push(PieceWait { at, addr: c.addr, tag: c.tag, wide: c.wide, func: c.func, mask: c.mask, reference: c.reference });

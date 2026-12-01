@@ -3534,10 +3534,19 @@ fn long_wait(waiter: &str, a: u64, wide: bool, func: u32, mask: u64, reference: 
                 format!("batch {seq} ({}; completed through {}), value {v:#x} ({bytes} bytes{}), made {since}, satisfies: {}", if by_cpu { "CPU after it" } else { "GPU in it" }, super::exec::completed_seq(), "", !(wide && bytes < 8) && compare(func, vv & mask, reference & mask))
             }
         };
-        let header = if wpk != 0 && valid(wpk, 4) { unsafe { rd32(wpk) } } else { 0 };
+        // (Read only under the readers lock and only if the pages are readable now: the title may have
+        // unmapped the command buffer the packet address points into, `mem::GUEST_READERS`.)
+        let (header, now) = {
+            let _readers = crate::mem::GUEST_READERS.read_recursive();
+            let header = if wpk != 0 && crate::mem::os_readable(wpk, 4) { unsafe { rd32(wpk) } } else { 0 };
+            let len = if wide { 8 } else { 4 };
+            let now = if crate::mem::os_readable(a, len) { Some(if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }) } else { None };
+            (header, now)
+        };
+        let now = now.map_or_else(|| "unmapped".to_string(), |v| format!("{v:#x}"));
         let op = if header >> 30 == 3 { format!("{:#04x}", (header >> 8) & 0xFF) } else { "?".into() };
         crate::info!(
-            "gpu[{waiter}]: label wait {:.2} ms at {at:#x} on [{a:#x}] func {func} ref {reference:#x} mask {mask:#x} ended {} (value now {:#x}); last write {wv:#x} by {by} (packet {wpk:#x}, opcode {op}); promise: {promise}; label history:{}",
+            "gpu[{waiter}]: label wait {:.2} ms at {at:#x} on [{a:#x}] func {func} ref {reference:#x} mask {mask:#x} ended {} (value now {}); last write {wv:#x} by {by} (packet {wpk:#x}, opcode {op}); promise: {promise}; label history:{}",
             ns as f64 / 1e6,
             match kind {
                 b'P' => "on a promise",
@@ -3545,7 +3554,7 @@ fn long_wait(waiter: &str, a: u64, wide: bool, func: u32, mask: u64, reference: 
                 b'K' => "as its counter moved on past it",
                 _ => "in memory",
             },
-            if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 },
+            now,
             label_history(a, 10)
         );
     }

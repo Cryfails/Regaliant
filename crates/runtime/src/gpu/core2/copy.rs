@@ -52,7 +52,10 @@ pub(crate) const VR_NAMES: [&str; 8] = ["inputs written after the plan", "inputs
 pub(crate) const K_READS_CHECKED: usize = 31;
 /// Versions confirmed that the committer's own executor made (its piece ran on it).
 pub(crate) const K_CONF_RUN: usize = 32;
-const N: usize = 33;
+/// Stage syncs in a recorder left with reads (after the served words) that had no version in view
+/// and none that left the live list over them (none made).
+pub(crate) const K_NONE_MADE: usize = 33;
+const N: usize = 34;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -122,15 +125,17 @@ pub(super) fn forget_evicted(a: u64, n: u64) {
 /// A stage sync in a recorder (`reads`: what is left after the served words) wants a version that
 /// left the live list within the last two flips: counted once per sync.
 pub(crate) fn note_wanted(reads: &[(u64, u64)]) {
-    if GRAVE_N.load(Ordering::Relaxed) == 0 {
+    if reads.is_empty() {
         return;
     }
-    let now = super::super::FRAMES.load(Ordering::Relaxed);
-    let g = GRAVE.read();
-    let hit = reads.iter().any(|&(a, n)| g.0.range(..a + n).rev().take(4).any(|(&b, &(e, f))| b < a + n && a < e && now.saturating_sub(f) <= 2));
-    if hit {
-        count(K_WANT_LEFT);
-    }
+    let hit = GRAVE_N.load(Ordering::Relaxed) != 0 && {
+        let now = super::super::FRAMES.load(Ordering::Relaxed);
+        let g = GRAVE.read();
+        reads.iter().any(|&(a, n)| g.0.range(..a + n).rev().take(4).any(|(&b, &(e, f))| b < a + n && a < e && now.saturating_sub(f) <= 2))
+    };
+    // (A read left after the served words: a version that left the live list over it, else none was
+    // made for it.)
+    count(if hit { K_WANT_LEFT } else { K_NONE_MADE });
 }
 
 /// The destinations of every version the planner made (merged): a CardData hit over one of them
@@ -156,7 +161,7 @@ pub fn report(flips: f64) -> String {
     let refused: u64 = (0..VR_NAMES.len()).map(|k| c(K_VR + k)).sum();
     let by: Vec<String> = (0..VR_NAMES.len()).map(|k| format!("{} {:.2}", VR_NAMES[k], per(K_VR + k))).collect();
     format!(
-        "    core2 copy: a flip: copies evaluated by the planner {:.1}, versions made {:.1} (read through another version {:.1}), refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}; against the committer's own entries: agree {:.1}, differ {}, none made by the executor {:.1}, made by the executor only {:.1}, not checked (a recorder ran part) {:.1}; stage reads served by a planner version {:.1} (in the piece {:.1}, from the start list {:.1}, from the global table 0: recorders do not take it in S3b-2); served misses: guard refused {:.1}, view inactive {:.1}, skipped by read_lean {:.1}; stage syncs that wanted a version that had left the live list of {} {:.1} (versions that left it {:.1}; counted in recorders at their stage syncs, no DS_FLIP_WRITES needed); served syncs that still gave back {:.1}; versions confirmed at commit and dated {:.1} (of them run by the committer {:.1}) / refused {:.2} by reason: {}; served reads checked at commit {:.1}; versions published {:.1}; planner copy evaluation {:.2} ms; tune core2_serve {}\n",
+        "    core2 copy: a flip: copies evaluated by the planner {:.1}, versions made {:.1} (read through another version {:.1}), refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}; against the committer's own entries: agree {:.1}, differ {}, none made by the executor {:.1}, made by the executor only {:.1}, not checked (a recorder ran part) {:.1}; stage reads served by a planner version {:.1} (in the piece {:.1}, from the start list {:.1}, from the global table 0: recorders do not take it in S3b-2); served misses: guard refused {:.1}, view inactive {:.1}, skipped by read_lean {:.1}; stage syncs that wanted a version that had left the live list of {} {:.1} (versions that left it {:.1}; counted in recorders at their stage syncs, no DS_FLIP_WRITES needed); stage syncs with reads left that had no version in view and none that left the live list over them (none made) {:.1}; served syncs that still gave back {:.1}; versions confirmed at commit and dated {:.1} (of them run by the committer {:.1}) / refused {:.2} by reason: {}; served reads checked at commit {:.1}; versions published {:.1}; planner copy evaluation {:.2} ms; tune core2_serve {}\n",
         per(K_EVAL),
         per(K_MADE),
         per(K_THROUGH),
@@ -178,6 +183,7 @@ pub fn report(flips: f64) -> String {
         super::planner::LIVE_MAX,
         per(K_WANT_LEFT),
         per(K_EVICTED),
+        per(K_NONE_MADE),
         per(K_GAVE_BACK),
         per(K_CONF),
         per(K_CONF_RUN),

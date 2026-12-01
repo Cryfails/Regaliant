@@ -115,7 +115,12 @@ impl VersionTable {
         if self.order.len() > TABLE_MAX {
             while self.order.len() > TABLE_MAX / 2 {
                 if let Some(k) = self.order.pop_front() {
-                    self.map.remove(&k);
+                    if let Some(VState::Pending { seq, .. }) = self.map.remove(&k) {
+                        // (`tune core2_vend`: the planner's walk never stops on a dropped version.)
+                        if super::super::tune::core2_vend() != 0 {
+                            seq.store(u64::MAX, Ordering::Release);
+                        }
+                    }
                 }
             }
             let map = &self.map;

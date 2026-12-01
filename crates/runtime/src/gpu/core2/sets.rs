@@ -85,6 +85,23 @@ impl Rerecord {
     }
 }
 
+/// Core2 X3S: one snapshot copy a recorder made (`Exec::snapshot_as`): the guest range it covers, where
+/// the copy lives, where it sits in the recorder's CPU read list, and the code that asked for it.
+#[derive(Clone, Debug)]
+pub struct X3sSnap {
+    /// The guest range the snapshot was taken for.
+    pub base: u64,
+    pub size: u64,
+    /// The guest address the copy starts at (`base` rounded down to 16); `copy` holds that byte.
+    pub al: u64,
+    /// The address of the copy's first byte in the snapshot segment.
+    pub copy: usize,
+    /// The index of its entry in the recorder's CPU read list.
+    pub hidx: usize,
+    /// File and line of the caller of the snapshot.
+    pub caller: (&'static str, u32),
+}
+
 /// What a recorder read, and the generations it recorded under.
 #[derive(Default)]
 pub struct ReadSet {
@@ -117,6 +134,14 @@ pub struct ReadSet {
     /// Lane fclr: the clear words it used for an adopted clear whose metadata it did not bind itself
     /// (metadata address, words); the committer checks the cache holds them still.
     pub words: Vec<(u64, [u32; 2])>,
+    /// Core2 X3S (`tune core2_x3s` 1 or 2 when the piece began): true when `snaps` and `cpu_ns` are
+    /// complete. Else a CardData hit over this piece is never tested for a patch.
+    pub x3s: bool,
+    /// The snapshot copies it made, in the order made.
+    pub snaps: Vec<X3sSnap>,
+    /// The CPU reads (`cpu`) that are not snapshots: every entry of the recorder's read list but the
+    /// snapshots'.
+    pub cpu_ns: Ranges,
 }
 
 /// What a piece took from one planner version: the version, its piece, the ranges (merged), the

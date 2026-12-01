@@ -652,6 +652,7 @@ pub fn gpu_batch(seq: u64, start: u64, end: u64) {
     batch_set(seq, B_GBEG, conv(start));
     batch_set(seq, B_GEND, conv(end));
     if crate::jobidle::classify() {
+        crate::jobidle::seq_stamp_at(seq, crate::jobidle::SQ_GPU_BEG, ticks_to_us(conv(start)));
         crate::jobidle::seq_stamp_at(seq, crate::jobidle::SQ_GPU_END, ticks_to_us(conv(end)));
     }
 }

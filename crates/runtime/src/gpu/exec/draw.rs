@@ -2290,11 +2290,18 @@ impl Exec {
         let rec_size = if c.indexed { 20 } else { 16 };
         let bytes = (c.count.max(1) as u64 - 1) * c.stride as u64 + rec_size;
         let Some((rb, ro, _)) = self.fw_place_path(c.record, bytes) else {
+            // (A recorder's refused upload is a stop, not an error.)
+            if self.stopped {
+                return Err(super::STOPPED.into());
+            }
             return Err(format!("indirect draw records {:#x}+{bytes:#x} are not mapped GPU memory (draw skipped)", c.record));
         };
         self.card_order(&[(c.record, bytes)]);
         let cnt = if c.count_addr != 0 {
             let Some((cb, co, _)) = self.fw_place_path(c.count_addr, 4) else {
+                if self.stopped {
+                    return Err(super::STOPPED.into());
+                }
                 return Err(format!("indirect draw count {:#x} is not mapped GPU memory (draw skipped)", c.count_addr));
             };
             self.card_order(&[(c.count_addr, 4)]);
@@ -2306,6 +2313,9 @@ impl Exec {
             Some((addr, size)) => {
                 let ib = c.index_count as u64 * size as u64;
                 let Some((b, o, _)) = self.fw_place_path(addr, ib) else {
+                    if self.stopped {
+                        return Err(super::STOPPED.into());
+                    }
                     return Err(format!("index buffer {addr:#x}+{ib:#x} is not mapped GPU memory (draw skipped)"));
                 };
                 self.card_order(&[(addr, ib)]);

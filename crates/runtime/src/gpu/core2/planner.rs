@@ -67,6 +67,44 @@ struct Entry {
     /// The oldest `p0` of `foreign` (`u64::MAX`: none): the write history is kept back to it
     /// (`history_floor`).
     fmin: u64,
+    /// What a claim scan and `finish` need of the piece, copied at the publish so that they read no
+    /// piece (`tune core2_wake` 1): a horizon, a blocking piece (and whether the block is hard, and
+    /// its kind), a barrier piece, and `claimable_shape`.
+    horizon: bool,
+    block: bool,
+    hard_block: bool,
+    block_kind: u8,
+    barrier: bool,
+    shape: bool,
+}
+
+/// The entry of a piece the planner publishes.
+fn new_entry(piece: Arc<Piece>) -> Entry {
+    Entry {
+        foreign: piece.foreign.clone(),
+        fmin: foreign_min(&piece.foreign),
+        horizon: piece.kind == PieceKind::Horizon,
+        block: piece.block,
+        hard_block: piece.hard_block,
+        block_kind: piece.block_kind,
+        barrier: piece.barrier,
+        shape: claimable_shape(&piece),
+        piece,
+        st: St::Planned,
+        planned_at: Instant::now(),
+        stale: false,
+        lift: LiftSlot::default(),
+        s0: 0,
+    }
+}
+
+/// Holds of queued blocking entries a scan can lift and has not lifted (`block` and not `hard_block`,
+/// `lift.src` 0), kept under `SH`; `poke` reads it (`tune core2_wake` 2).
+static UNLIFTED: AtomicU64 = AtomicU64::new(0);
+
+/// One hold less in `UNLIFTED` (never below 0).
+fn unlifted_sub() {
+    let _ = UNLIFTED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
 }
 
 /// The oldest `p0` of the versions in `v` (`u64::MAX`: none).
@@ -121,6 +159,9 @@ fn merge_foreign(cur: &Arc<[Arc<super::cplan::CVersion>]>, add: &[Arc<super::cpl
 struct LiftSlot {
     /// 0 not lifted yet, 1 by memory, 2 by a promise.
     src: u8,
+    /// The view of a lift the last scan found (`tune core2_wake` 2); valid while `pgen` is the promise
+    /// generation of that scan.
+    ready: Option<u64>,
     epoch: u64,
     /// `PROMISE_GEN` when the promises of its waits were last looked at, and what they said.
     pgen: u64,
@@ -151,6 +192,9 @@ fn drop_entries(list: VecDeque<Entry>) {
 
 static SH: Mutex<Shared> = Mutex::new(Shared { gn: 0, active: false, pieces: VecDeque::new(), planned: 0, inbox: BTreeMap::new(), popped: 0, start: None });
 static CV: Condvar = Condvar::new();
+/// `tune core2_wake` 1 and 2: the committer waits on `CV_C`, recorders on `CV_R` (both with `SH`).
+static CV_C: Condvar = Condvar::new();
+static CV_R: Condvar = Condvar::new();
 
 // What woke recorders (Y.4): each notify site tags its cause before it notifies; a recorder whose scan
 // found nothing counts the cause of the wake it came from (`WK_*`). `WK_TIMEOUT`: its wait ended by
@@ -168,10 +212,35 @@ static WAKE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 /// Recorder scans that found nothing, by what woke them.
 static EMPTY_BY: [std::sync::atomic::AtomicU64; WK_N] = [const { std::sync::atomic::AtomicU64::new(0) }; WK_N];
 
-/// Wakes everything waiting on `SH`'s condition variable, tagged with its cause.
+/// Wakes everyone waiting on `SH` (the committer and the recorders), tagged with its cause.
 fn wake_all(cause: u8) {
     WAKE_LAST.store(cause, Ordering::Relaxed);
-    CV.notify_all();
+    if super::super::tune::core2_wake() == 0 {
+        CV.notify_all();
+    } else {
+        CV_C.notify_all();
+        CV_R.notify_all();
+    }
+}
+
+/// Wakes the recorders (with `tune core2_wake` 0: everyone, on the one condition variable).
+fn wake_recorders(cause: u8) {
+    WAKE_LAST.store(cause, Ordering::Relaxed);
+    if super::super::tune::core2_wake() == 0 {
+        CV.notify_all();
+    } else {
+        CV_R.notify_all();
+    }
+}
+
+/// Wakes the committer (with `tune core2_wake` 0: everyone, on the one condition variable).
+fn wake_committer(cause: u8) {
+    WAKE_LAST.store(cause, Ordering::Relaxed);
+    if super::super::tune::core2_wake() == 0 {
+        CV.notify_all();
+    } else {
+        CV_C.notify_all();
+    }
 }
 
 // The committer's waits in `take` (Y.4), by cause (`TW_*`): the count of `wait_for` calls and the cycles
@@ -236,6 +305,7 @@ pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
         g.gn += 1;
         g.active = true;
         drop_entries(std::mem::take(&mut g.pieces));
+        UNLIFTED.store(0, Ordering::Relaxed);
         g.planned = 0;
         g.inbox.insert(index, bufs.to_vec());
         g.popped = index;
@@ -254,6 +324,7 @@ pub fn leave() {
         g.gn += 1;
         g.active = false;
         drop_entries(std::mem::take(&mut g.pieces));
+        UNLIFTED.store(0, Ordering::Relaxed);
         g.inbox.clear();
         g.start = None;
     }
@@ -358,7 +429,11 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
             TW_OTHER
         };
         let tw = super::tsc();
-        CV.wait_for(&mut g, Duration::from_millis(1));
+        if super::super::tune::core2_wake() == 0 {
+            CV.wait_for(&mut g, Duration::from_millis(1));
+        } else {
+            CV_C.wait_for(&mut g, Duration::from_millis(1));
+        }
         super::pt_add(if none_queued { super::PT_PLANNER } else { super::PT_RECORDERS }, tw);
         TW_COUNT[cause].fetch_add(1, Ordering::Relaxed);
         TW_CYCLES[cause].fetch_add(super::tsc().wrapping_sub(tw), Ordering::Relaxed);
@@ -367,15 +442,32 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
 
 /// The committer is done with the piece `take` gave it.
 pub fn finish(gn: u64) {
-    {
+    let (recorders, left) = {
         let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
         if g.gn != gn {
             return;
         }
-        g.pieces.pop_front();
+        // (A hold nobody lifted leaves the count of unlifted holds.)
+        let popped = g.pieces.pop_front();
+        if popped.as_ref().is_some_and(|e| e.block && !e.hard_block && e.lift.src == 0) {
+            unlifted_sub();
+        }
+        // (`tune core2_wake` 1: what recorders may now find changed: a blocking piece, a horizon or a barrier
+        // piece went, which may have written a label a hold waits on.)
+        (popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier), g.pieces.len())
+    };
+    if super::super::tune::core2_wake() == 0 {
+        wake_all(WK_FINISH);
+        wake();
+        return;
     }
-    wake_all(WK_FINISH);
-    wake();
+    if recorders {
+        wake_recorders(WK_FINISH);
+    }
+    // (The planner waits only at the cap.)
+    if left < super::super::tune::core2_cap().max(1) as usize {
+        wake();
+    }
 }
 
 /// Whether a recorder may take the entry now (the scan has already passed what is ahead of it).
@@ -497,7 +589,16 @@ pub fn note_barrier_wait() {
 
 /// A promise was made: recorders look at the holds again (core2 on).
 pub fn poke() {
-    wake_all(WK_POKE);
+    match super::super::tune::core2_wake() {
+        0 => wake_all(WK_POKE),
+        1 => wake_recorders(WK_POKE),
+        // (A promise matters to a scan only while a hold waits for one.)
+        _ => {
+            if UNLIFTED.load(Ordering::Relaxed) > 0 {
+                wake_recorders(WK_POKE);
+            }
+        }
+    }
 }
 
 /// Whether the holds of a blocking entry can lift now (draft 1j): every W3, W4 and W5 wait of its
@@ -537,6 +638,7 @@ fn entry_ready(e: &mut Entry, pgen: u64) -> Option<u64> {
     }
     if e.lift.src == 0 {
         e.lift.src = src;
+        unlifted_sub();
         lc(if src == 1 { LC_LIFT_MEM } else { LC_LIFT_PROMISE });
         lc(LC_LIFT_N);
         lc_add(LC_LIFT_MS, e.planned_at.elapsed().as_millis() as u64);
@@ -654,6 +756,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
         }
         if g.active && super::super::tune::core2_rec() != 0 {
             let gn = g.gn;
+            let wake_lvl = super::super::tune::core2_wake();
             let lift_on = super::super::tune::core2_lift() != 0;
             let pgen = cp::core2_promise_gen();
             let mut found = None;
@@ -663,17 +766,28 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             let mut lifted_found: Vec<(usize, Vec<Arc<super::cplan::CVersion>>)> = Vec::new();
             for i in 0..g.pieces.len() {
                 let e = &mut g.pieces[i];
-                if e.piece.kind == PieceKind::Horizon {
+                // (`tune core2_wake` 1: the entry carries what the scan asks, so no piece is read.)
+                let (is_horizon, is_block) = if wake_lvl >= 1 { (e.horizon, e.block) } else { (e.piece.kind == PieceKind::Horizon, e.piece.block) };
+                if is_horizon {
                     stopped_at = Some(cs_of_block(BK_HORIZON));
                     break;
                 }
-                if e.piece.block {
-                    if !lift_on || e.piece.hard_block {
-                        stopped_at = Some(cs_of_block(e.piece.block_kind));
+                if is_block {
+                    let (hard, kind) = if wake_lvl >= 1 { (e.hard_block, e.block_kind) } else { (e.piece.hard_block, e.piece.block_kind) };
+                    if !lift_on || hard {
+                        stopped_at = Some(cs_of_block(kind));
                         break;
                     }
                     let was_lifted = e.lift.src != 0;
-                    match entry_ready(e, pgen) {
+                    // (`tune core2_wake` 2: a lift found stays until the promises move.)
+                    let ready = if wake_lvl >= 2 && e.lift.ready.is_some() && e.lift.pgen == pgen {
+                        e.lift.ready
+                    } else {
+                        let r = entry_ready(e, pgen);
+                        e.lift.ready = if wake_lvl >= 2 { r } else { None };
+                        r
+                    };
+                    match ready {
                         Some(v) => {
                             view = view.max(v);
                             behind = true;
@@ -693,13 +807,14 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                             }
                         }
                         None => {
-                            stopped_at = Some(cs_of_block(e.piece.block_kind));
+                            stopped_at = Some(cs_of_block(kind));
                             break;
                         }
                     }
                     continue;
                 }
-                if claimable_ok(e) {
+                let open = if wake_lvl >= 1 { matches!(e.st, St::Planned) && e.shape } else { claimable_ok(e) };
+                if open {
                     found = Some(i);
                     break;
                 }
@@ -729,7 +844,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);
             EMPTY_BY[woke as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let r = CV.wait_for(&mut g, Duration::from_millis(2));
+        let r = if super::super::tune::core2_wake() == 0 { CV.wait_for(&mut g, Duration::from_millis(2)) } else { CV_R.wait_for(&mut g, Duration::from_millis(2)) };
         woke = if r.timed_out() { WK_TIMEOUT } else { WAKE_LAST.load(Ordering::Relaxed) };
     }
 }
@@ -813,7 +928,8 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
         let k = 3 * cause.min(2) + lifted.min(2) as usize;
         lc(LC_REDO_EV + k);
         lc_add(LC_REDO_DROPPED + k, n);
-        wake_all(WK_REDO);
+        // (The pieces are claimable again: the recorders; the committer is the caller.)
+        wake_recorders(WK_REDO);
     }
     n
 }
@@ -906,7 +1022,8 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
             }
             e.st = St::Done(out);
             drop(g);
-            wake_all(WK_COMPLETE);
+            // (`tune core2_wake` 1: a result matters to the committer only.)
+            wake_committer(WK_COMPLETE);
             return;
         }
     }
@@ -1131,7 +1248,9 @@ pub fn cycle() -> bool {
     {
         let mut g = SH.lock();
         if g.gn == pl.gn {
-            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { foreign: piece.foreign.clone(), fmin: foreign_min(&piece.foreign), piece, st: St::Planned, planned_at: Instant::now(), stale: false, lift: LiftSlot::default(), s0: 0 }));
+            let before = g.pieces.len();
+            g.pieces.extend(pl.out.drain(..).map(new_entry));
+            UNLIFTED.fetch_add(g.pieces.iter().skip(before).filter(|e| e.block && !e.hard_block).count() as u64, Ordering::Relaxed);
             g.planned = g.planned.max(sub);
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {

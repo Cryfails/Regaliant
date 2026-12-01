@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 282] = [
+    static ALL: [Tunable; 283] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -321,6 +321,7 @@ pub mod tune {
     Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_vage", env: "DS_CORE2_VAGE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_wake", env: "DS_CORE2_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -439,6 +440,19 @@ pub mod tune {
     #[inline]
     pub fn core2_vage() -> u64 {
         get(281)
+    }
+
+    /// Core2 (Y.5): who is woken when something changes in the planner's queue. 0 (default): one
+    /// condition variable, every change wakes the committer and all recorders. 1: two (the committer's
+    /// and the recorders'); a recorder's result wakes only the committer, a piece the committer is done
+    /// with wakes recorders only when it was blocking, a horizon or a barrier piece (and the planner
+    /// only below the piece cap), a publish wakes both. Claimed entries carry the fields a scan needs,
+    /// so a scan reads no piece for them. 2: as 1, and a lift a scan found is kept until the promises
+    /// move, and a promise wakes recorders only while a hold is unlifted. Read at every wake and wait.
+    /// Needs `core2` 1. Env `DS_CORE2_WAKE`.
+    #[inline]
+    pub fn core2_wake() -> u64 {
+        get(282)
     }
 
     /// Label promises (`Cp::wait`).

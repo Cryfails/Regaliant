@@ -1177,6 +1177,21 @@ fn trace_life(what: std::fmt::Arguments) {
     }
 }
 
+thread_local! {
+    /// Core2: the entries this thread's copies add, while the committer logs them (`log_begin`).
+    static LOG: RefCell<Option<Vec<(u64, Vec<u32>)>>> = const { RefCell::new(None) };
+}
+
+/// Starts logging the entries this thread adds (destination, words).
+pub fn log_begin() {
+    LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stops logging: the entries added since `log_begin`.
+pub fn log_take() -> Vec<(u64, Vec<u32>)> {
+    LOG.with(|l| l.borrow_mut().take()).unwrap_or_default()
+}
+
 /// The copy kernel's roles, if the program is it (cached by code hash).
 /// `p` is the copy kernel (profiling: its dispatch steps apart).
 pub fn is_copy_kernel(p: &Prepared) -> bool {
@@ -1283,57 +1298,87 @@ pub fn compute(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[
 
 /// `compute`, with the refusal counted (`STATS[7]`) or not (`tune fwd_par` 2's own: it changes no count but its own).
 pub fn compute_counted(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[(u64, u64)]) -> bool, count: bool) -> Option<(u64, Vec<u32>, Inputs)> {
-    let r = roles(p)?;
+    compute_ov(p, groups, local, busy, count, None).ok()
+}
+
+/// `compute_counted`, reading the words it reads through `overlay` (core2's planner: earlier
+/// versions of its own, `gpu::core2::planner`), and telling why it refused: Err((busy, dst)),
+/// `busy`: an input is still written by GPU work; `dst`: the destination range when known.
+pub fn compute_ov(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[(u64, u64)]) -> bool, count: bool, overlay: Option<&dyn Fn(u64, &mut [u32])>) -> Result<(u64, Vec<u32>, Inputs), (bool, Option<(u64, u64)>)> {
+    let r = roles(p).ok_or((false, None))?;
     let buf = |i: usize| match p.found.resources.get(i) {
         Some(Resolved::Buffer(v)) => Some(*v),
         _ => None,
     };
-    let (src, dst, cb) = (buf(r.src)?, buf(r.dst)?, buf(r.cb)?);
+    let (Some(src), Some(dst), Some(cb)) = (buf(r.src), buf(r.dst), buf(r.cb)) else { return Err((false, None)) };
+    let dst_range = Some((dst.base, 4 * dst.num_records as u64));
     if DISTRUSTED.lock().as_ref().is_some_and(|d| d.contains(&(p.code_hash, dst.base))) {
-        return None;
+        return Err((false, dst_range));
     }
-    let refuse = || {
+    let refuse = |b: bool| {
         if count {
             STATS[7].fetch_add(1, Ordering::Relaxed);
         }
-        None
+        Err((b, dst_range))
     };
     if local != [64, 1, 1] || groups[1] != 1 || groups[2] != 1 || !plain32(src.format) || !plain32(dst.format) || dst.stride != 4 || src.stride < 4 || src.add_tid || dst.add_tid {
-        return refuse();
+        return refuse(false);
     }
     if !super::cp::guest_readable(cb.base, 8) {
-        return refuse();
+        return refuse(false);
     }
-    let n = unsafe { std::ptr::read_volatile(cb.base as *const u32) } as u64;
-    let m = unsafe { std::ptr::read_volatile((cb.base + 4) as *const u32) } as u64;
-    let count = n.min(groups[0] as u64 * 64).min(dst.num_records as u64);
+    let mut cbw = unsafe { [std::ptr::read_volatile(cb.base as *const u32), std::ptr::read_volatile((cb.base + 4) as *const u32)] };
+    if let Some(ov) = overlay {
+        ov(cb.base, &mut cbw);
+    }
+    let n = cbw[0] as u64;
+    let m = cbw[1] as u64;
+    let count_w = n.min(groups[0] as u64 * 64).min(dst.num_records as u64);
     let in_src = m.min(src.num_records as u64);
-    if m == 0 || count == 0 || count > 1 << 16 || in_src > 1 << 16 {
-        return refuse();
+    if m == 0 || count_w == 0 || count_w > 1 << 16 || in_src > 1 << 16 {
+        return refuse(false);
     }
     let src_bytes = (in_src - 1) * src.stride as u64 + 4;
     let inputs = [(cb.base, 8), (src.base, src_bytes)];
     if busy(&inputs) || super::homes::any_stale(&inputs) || !super::cp::guest_readable(src.base, src_bytes) {
-        trace_refusal(dst.base, 4 * count, &inputs, &busy);
-        return refuse();
+        trace_refusal(dst.base, 4 * count_w, &inputs, &busy);
+        return refuse(true);
     }
-    let src_words: Vec<u32> = if src.stride == 4 {
+    let mut src_words: Vec<u32> = if src.stride == 4 {
         let mut v = vec![0u32; in_src as usize];
         unsafe { read_words(src.base, &mut v) };
+        if let Some(ov) = overlay {
+            ov(src.base, &mut v);
+        }
         v
     } else {
-        (0..in_src).map(|j| unsafe { std::ptr::read_volatile((src.base + j * src.stride as u64) as *const u32) }).collect()
+        (0..in_src)
+            .map(|j| {
+                let a = src.base + j * src.stride as u64;
+                let mut w = [unsafe { std::ptr::read_volatile(a as *const u32) }];
+                if let Some(ov) = overlay {
+                    ov(a, &mut w);
+                }
+                w[0]
+            })
+            .collect()
     };
+    src_words.shrink_to_fit();
     // dst[i] = src[i % m], zero past the source's records: the source's
     // words a period at a time (a division per word was most of this).
-    let mut words: Vec<u32> = Vec::with_capacity(count as usize);
-    while (words.len() as u64) < count {
-        let k = (count - words.len() as u64).min(m) as usize;
+    let mut words: Vec<u32> = Vec::with_capacity(count_w as usize);
+    while (words.len() as u64) < count_w {
+        let k = (count_w - words.len() as u64).min(m) as usize;
         let have = k.min(src_words.len());
         words.extend_from_slice(&src_words[..have]);
         words.resize(words.len() + (k - have), 0);
     }
-    Some((dst.base, words, Inputs { src: src.base, stride: src.stride as u64, src_words, cb: cb.base, count: n, modulus: m }))
+    Ok((dst.base, words, Inputs { src: src.base, stride: src.stride as u64, src_words, cb: cb.base, count: n, modulus: m }))
+}
+
+/// The guest ranges a copy read (its control block, its source).
+pub fn inputs_ranges(f: &Inputs) -> [(u64, u64); 2] {
+    input_ranges(f)
 }
 
 /// `DS_TRACE_FORWARD=<hex address>[-<hex end>]`: the first 60 copies into
@@ -1390,6 +1435,11 @@ fn trace_refusal(dst: u64, bytes: u64, inputs: &[(u64, u64); 2], busy: &impl Fn(
 static BY_OWNER: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
 
 pub fn add(base: u64, words: Vec<u32>, program: u64, hash: u64, from: Inputs, how: &'static str, queue: &str) -> u64 {
+    LOG.with(|l| {
+        if let Some(v) = l.borrow_mut().as_mut() {
+            v.push((base, words.clone()));
+        }
+    });
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let o = &BY_OWNER[crate::engine::owner(base) as usize];
     o[0].fetch_add(1, Ordering::Relaxed);

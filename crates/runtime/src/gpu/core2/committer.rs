@@ -135,13 +135,18 @@ impl Committer {
         // (Its timestamps are written: the planner did.)
         cp.core2_set_ts_planned(true);
         let Some(out) = out else {
+            super::super::forward::log_begin();
             cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            Self::verify_versions(p, super::super::forward::log_take());
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
             return;
         };
         let out = *out;
         count(C_REC_PIECES);
+        if !p.versions.list.is_empty() {
+            super::copy::add(super::copy::K_NOT_CHECKED, p.versions.list.len() as u64);
+        }
         let (Some(state), Some(packed)) = (out.state, out.packed) else {
             // (Nothing was recorded: the whole piece is the committer's.)
             count(C_REC_NONE);
@@ -166,6 +171,36 @@ impl Committer {
                 count(C_CM_PIECES);
                 add(C_CM_CMDS, (p.cost as u64).saturating_sub(out.cmds));
             }
+        }
+    }
+
+    /// The planner's copy versions of a piece the committer ran, against the entries its own
+    /// executor made at the same dispatches (draft 5.3: a version that does not match was made
+    /// from inputs that were not as the planner read them).
+    fn verify_versions(p: &Piece, log: Vec<(u64, Vec<u32>)>) {
+        use super::copy::{K_AGREE, K_DIFFER, K_EXEC_ONLY, K_NO_EXEC, count as kcount};
+        let mut used = vec![false; log.len()];
+        for v in &p.versions.list {
+            match (0..log.len()).find(|&k| !used[k] && log[k].0 == v.dst.0 && 4 * log[k].1.len() as u64 == v.dst.1) {
+                Some(k) => {
+                    used[k] = true;
+                    if log[k].1[..] == v.words[..] {
+                        kcount(K_AGREE);
+                    } else {
+                        kcount(K_DIFFER);
+                        static LOGGED: AtomicU32 = AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                            let d = log[k].1.iter().zip(v.words.iter()).position(|(a, b)| a != b).unwrap_or(0);
+                            crate::info!("core2: copy version at {:#x} (dispatch {:#x}, piece {}) differs from the executor's entry at word {d}", v.dst.0, v.pos, p.id);
+                        }
+                    }
+                }
+                None => kcount(K_NO_EXEC),
+            }
+        }
+        for u in used.iter().filter(|u| !**u) {
+            let _ = u;
+            kcount(K_EXEC_ONLY);
         }
     }
 

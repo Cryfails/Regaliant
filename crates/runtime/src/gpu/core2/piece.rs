@@ -75,9 +75,13 @@ pub struct PieceStart {
 #[derive(Clone, Debug)]
 pub struct Version {
     pub id: u64,
-    pub pos: u32,
+    /// The dispatch packet's address.
+    pub pos: u64,
+    /// The destination: address and bytes.
     pub dst: (u64, u64),
     pub words: Arc<Vec<u32>>,
+    /// The guest ranges it read (control block, source).
+    pub inputs: Vec<(u64, u64)>,
     /// Versions this one read through.
     pub through: Vec<u64>,
 }

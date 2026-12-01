@@ -26159,9 +26159,17 @@ impl Exec {
         let stores = super::images::rec_take_stores();
         let mut keys = std::mem::take(&mut self.held_keys);
         keys.extend(stores.iter().map(|s| s.key));
+        let mut placed = std::mem::take(&mut self.past_ranges);
+        // `tune core2_x3p` 1: `past_ranges` holds (start, end); the recorder reads pairs as
+        // (start, length). Hand them on as (start, length).
+        if super::tune::core2_x3p() == 1 {
+            for p in placed.iter_mut() {
+                *p = (p.0, p.1.saturating_sub(p.0));
+            }
+        }
         Rec2Kept {
             reads: std::mem::take(&mut self.held_reads),
-            placed: std::mem::take(&mut self.past_ranges),
+            placed,
             keys,
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),

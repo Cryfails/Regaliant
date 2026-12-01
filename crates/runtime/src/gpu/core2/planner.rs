@@ -406,6 +406,7 @@ pub fn cycle() -> bool {
     pl.next_sub = sub + 1;
     let t = Instant::now();
     pl.plan_submission(sub, &bufs);
+    copy::PLANNED_SUB.store(sub, Ordering::Relaxed);
     add(C_PLAN_NS, t.elapsed().as_nanos() as u64);
     {
         let mut g = SH.lock();
@@ -668,6 +669,7 @@ impl Planner {
                 self.next_vid += 1;
                 if hit_ref.get() || hit_unsure.get() {
                     copy::count(if hit_ref.get() { K_REF_THROUGH_REF } else { K_REF_THROUGH_UNSURE });
+                    copy::note_refused(dst, if hit_ref.get() { 2 } else { 3 }, self.frame);
                     self.live.push(Live { id, dst: dst_of(dst, bytes), words: None, unsure: false });
                 } else {
                     let through = through.into_inner();
@@ -687,6 +689,7 @@ impl Planner {
                 copy::count(K_EVAL);
                 copy::count(if busy { K_REF_BUSY } else { K_REF_SHAPE });
                 if let Some((d, bytes)) = dst {
+                    copy::note_refused(d, busy as u8, self.frame);
                     self.live.retain(|l| !(l.dst.0 < d + bytes && d < l.dst.0 + l.dst.1));
                     let id = self.next_vid;
                     self.next_vid += 1;

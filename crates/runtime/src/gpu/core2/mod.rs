@@ -157,7 +157,7 @@ pub fn enabled() -> bool {
 /// The `core2` line of `profile report` (empty while it never ran).
 pub fn report() -> String {
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(BASE_FRAMES.load(Ordering::Relaxed)).max(1) as f64;
-    let ind = ind::report(flips) + &copy::report(flips);
+    let ind = ind::report(flips) + &copy::report(flips) + &copy::cover_report(flips);
     if c(C_SUBS) == 0 && c(C_CM_PIECES) == 0 {
         return ind;
     }

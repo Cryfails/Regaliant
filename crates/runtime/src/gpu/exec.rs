@@ -26727,6 +26727,15 @@ impl Exec {
         self.rec2 = on;
     }
 
+    /// `tune core2_nbs` 2 and 4: the batch slots a recorder could still close a batch into, the
+    /// cap less the slots at PENDING (slots not made yet count as room). Applies what the pushes
+    /// left first, as a chunk's start does.
+    pub(super) fn rec2_slot_room(&mut self) -> usize {
+        self.apply_parked();
+        let pending = self.slots.iter().filter(|s| s.seq == PENDING).count();
+        self.rec2_slot_cap().saturating_sub(pending)
+    }
+
     /// The most batch slots this executor makes: a plain deferred worker's, a held or recorder's
     /// (`tune core2_nbs` 3 and 4: a recorder's 16).
     fn rec2_slot_cap(&self) -> usize {

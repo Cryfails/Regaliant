@@ -71,6 +71,33 @@ pub fn ensure() {
     }
 }
 
+/// `tune core2_nbs` 2 and 4: the room (batch slots not waiting on a push) a recorder wants before it
+/// claims a piece. Below it the recorder polls with `yield_now` for up to 2 ms, then claims as before.
+const GATE_ROOM: usize = 3;
+
+fn slot_gate(cp: &mut Cp) {
+    if cp.core2_slot_room() >= GATE_ROOM {
+        return;
+    }
+    let t = Instant::now();
+    let mut gave_up = false;
+    loop {
+        std::thread::yield_now();
+        if cp.core2_slot_room() >= GATE_ROOM {
+            break;
+        }
+        if t.elapsed() >= Duration::from_millis(2) {
+            gave_up = true;
+            break;
+        }
+    }
+    super::NBSG[0].fetch_add(1, Ordering::Relaxed);
+    super::NBSG[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if gave_up {
+        super::NBSG[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn thread_main(i: usize, name: &str) {
     crate::log::set_thread_name(name);
     crate::exception::arm_watch_current_thread(false);
@@ -86,6 +113,10 @@ fn thread_main(i: usize, name: &str) {
         if i as u64 >= super::super::tune::core2_rec() {
             crate::thread::std_sleep(Duration::from_millis(50));
             continue;
+        }
+        // (`tune core2_nbs` 2 and 4: no claim while the slots are nearly all waiting on the committer.)
+        if matches!(super::super::tune::core2_nbs(), 2 | 4) {
+            slot_gate(&mut cp);
         }
         let Some(claim) = planner::claim(&|| false) else { continue };
         let (gn, piece) = (claim.gn, claim.piece.clone());

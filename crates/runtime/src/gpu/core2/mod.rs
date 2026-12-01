@@ -313,16 +313,19 @@ fn c(i: usize) -> u64 {
 /// [6] most parked plus closed seen, [7] failed `Slot::new` in a recorder.
 pub(super) static NBS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// `tune core2_nbs` 2 and 4: [0] claim gate waits, [1] recorder ns spent in them, [2] waits that gave up after 2 ms.
+pub(super) static NBSG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The `core2_nbs` text for the `core2` line, with its leading "; ": empty while the tune is 0 and no counter moved.
 fn nbs_report(flips: f64) -> String {
     let n = |i: usize| NBS[i].load(Ordering::Relaxed);
     let lvl = super::tune::core2_nbs();
-    if lvl == 0 && NBS.iter().all(|x| x.load(Ordering::Relaxed) == 0) {
+    if lvl == 0 && NBS.iter().chain(NBSG.iter()).all(|x| x.load(Ordering::Relaxed) == 0) {
         return String::new();
     }
     let stops = n(0).max(1) as f64;
     format!(
-        "; no batch slot stops a flip (tune core2_nbs {lvl}): {:.2}, parked at the stop (mean) {:.1}, own closed (mean) {:.1}, slot not made {:.2}, at the piece's first begin {:.2}, after a full close {:.2}, most pending {}, slot makes failed {:.2}",
+        "; no batch slot stops a flip (tune core2_nbs {lvl}): {:.2}, parked at the stop (mean) {:.1}, own closed (mean) {:.1}, slot not made {:.2}, at the piece's first begin {:.2}, after a full close {:.2}, most pending {}, slot makes failed {:.2}, claim gate waits {:.2} (recorder ms {:.3}, gave up after 2 ms {:.2})",
         n(0) as f64 / flips,
         n(1) as f64 / stops,
         n(2) as f64 / stops,
@@ -330,13 +333,16 @@ fn nbs_report(flips: f64) -> String {
         n(4) as f64 / flips,
         n(5) as f64 / flips,
         n(6),
-        n(7) as f64 / flips
+        n(7) as f64 / flips,
+        NBSG[0].load(Ordering::Relaxed) as f64 / flips,
+        NBSG[1].load(Ordering::Relaxed) as f64 / 1e6 / flips,
+        NBSG[2].load(Ordering::Relaxed) as f64 / flips
     )
 }
 
 /// `profile reset`: the counters start again.
 pub fn reset() {
-    for x in NBS.iter() {
+    for x in NBS.iter().chain(NBSG.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     for x in CNT.iter().chain(PH.iter()).chain(PO.iter()).chain(PT.iter()) {

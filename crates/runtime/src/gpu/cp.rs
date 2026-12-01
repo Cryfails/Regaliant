@@ -11897,6 +11897,11 @@ pub(super) fn guest_pass(ranges: &[(u64, u64)], counts: &[AtomicU64; 2]) -> Resu
 
 impl Cp {
     /// A recorder's command processor: its executor takes the recorder mode.
+    /// `tune core2_nbs` 2 and 4: the batch slots the recorder's executor has room in (all, with none).
+    pub(super) fn core2_slot_room(&mut self) -> usize {
+        self.exec.as_mut().map_or(usize::MAX, |e| e.rec2_slot_room())
+    }
+
     pub(super) fn core2_set_rec(&mut self, on: bool) {
         self.core2_rec = on;
         if let Some(e) = self.exec.as_mut() {

@@ -64,7 +64,19 @@ struct Entry {
     /// The compute queues' versions its readers may be served (S3b-4): the plan's at the time the
     /// piece was planned, and those the claim-time lookup added when a hold before it lifted.
     foreign: Arc<[Arc<super::cplan::CVersion>]>,
+    /// The oldest `p0` of `foreign` (`u64::MAX`: none): the write history is kept back to it
+    /// (`history_floor`).
+    fmin: u64,
 }
+
+/// The oldest `p0` of the versions in `v` (`u64::MAX`: none).
+fn foreign_min(v: &[Arc<super::cplan::CVersion>]) -> u64 {
+    v.iter().map(|x| x.p0).min().unwrap_or(u64::MAX)
+}
+
+/// The oldest `p0` in the planner's own set of compute queues' versions, published by the planner
+/// when the set changes (`history_floor` reads it, as it cannot take the planner's lock).
+static FOREIGN_MIN_P0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Most compute queue versions a planner or an entry keeps (the oldest go).
 const FOREIGN_MAX: usize = 512;
@@ -609,6 +621,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             for (i, vs) in lifted_found {
                 for e in g.pieces.iter_mut().skip(i + 1).filter(|e| matches!(e.st, St::Planned)) {
                     if let Some(m) = merge_foreign(&e.foreign, &vs) {
+                        e.fmin = foreign_min(&m);
                         e.foreign = m;
                     }
                 }
@@ -725,7 +738,12 @@ pub fn history_floor(now: u64) -> u64 {
     // (S3b-2: back to the oldest version a queued piece may take or make: its inputs are checked
     // against the writes since it was planned, and a served read against those since its batch.)
     let versions = g.pieces.iter().map(|e| e.piece.min_p0).min().unwrap_or(u64::MAX);
-    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed)).min(super::cplan::min_p0())
+    // (S3b-4: the versions of compute queues the queued pieces may be served, and those the planner
+    // carries to the pieces it cuts next; the plans' own recent ones, until a reader had its turn.
+    // Not the idle queues' old versions: a read of one is refused for the history, `check_foreign`.)
+    let foreign = g.pieces.iter().map(|e| e.fmin).min().unwrap_or(u64::MAX);
+    let planner_foreign = if super::cplan::wanted() { FOREIGN_MIN_P0.load(Ordering::Relaxed) } else { u64::MAX };
+    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed)).min(foreign).min(planner_foreign).min(super::cplan::min_p0())
 }
 
 /// A recorder is done with piece `id` of generation `gn`.
@@ -912,6 +930,7 @@ pub fn cycle() -> bool {
             pl.snap_dirty = true;
             pl.foreign.clear();
             pl.fdirty = true;
+            FOREIGN_MIN_P0.store(u64::MAX, Ordering::Relaxed);
             pl.stalled = false;
             match g.start.take() {
                 Some((w, next)) => {
@@ -963,7 +982,7 @@ pub fn cycle() -> bool {
     {
         let mut g = SH.lock();
         if g.gn == pl.gn {
-            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { foreign: piece.foreign.clone(), piece, st: St::Planned, planned_at: Instant::now(), stale: false, lift: LiftSlot::default(), s0: 0 }));
+            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { foreign: piece.foreign.clone(), fmin: foreign_min(&piece.foreign), piece, st: St::Planned, planned_at: Instant::now(), stale: false, lift: LiftSlot::default(), s0: 0 }));
             g.planned = g.planned.max(sub);
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {
@@ -1238,7 +1257,8 @@ impl Planner {
         if self.fdirty {
             self.foreign.retain(|v| v.bad.load(Ordering::Relaxed) == 0);
             let mut v = self.foreign.clone();
-            v.sort_by_key(|x| x.dst.0);
+            v.sort_by_key(|x| (x.dst.0, x.id));
+            FOREIGN_MIN_P0.store(foreign_min(&v), Ordering::Relaxed);
             self.fsnap = v.into();
             self.fdirty = false;
         }
@@ -1530,6 +1550,7 @@ impl WalkSink for Planner {
                             if let Some(vs) = super::cplan::versions_before_label(c.addr, c.func, c.reference, c.mask, c.wide) {
                                 for v in vs {
                                     if !self.foreign.iter().any(|x| x.id == v.id) {
+                                        FOREIGN_MIN_P0.fetch_min(v.p0, Ordering::Relaxed);
                                         self.foreign.push(v);
                                         self.fdirty = true;
                                     }

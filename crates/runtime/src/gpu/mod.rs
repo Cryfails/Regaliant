@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 286] = [
+    static ALL: [Tunable; 292] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -325,6 +325,12 @@ pub mod tune {
     Tunable { name: "core2_prune", env: "DS_CORE2_PRUNE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_scheck", env: "DS_CORE2_SCHECK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_lean", env: "DS_CORE2_LEAN", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_x3p", env: "DS_CORE2_X3P", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_x3n", env: "DS_CORE2_X3N", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_l2n", env: "DS_CORE2_L2N", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_simg", env: "DS_CORE2_SIMG", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_aclr", env: "DS_CORE2_ACLR", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_aclm", env: "DS_CORE2_ACLM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -491,6 +497,54 @@ pub mod tune {
     #[inline]
     pub fn core2_lean() -> u64 {
         get(285)
+    }
+
+    /// Core2 (lane efx): check 4h reads each placed binding as its start and length. 0 (default): as
+    /// before (the pair is stored as start and end and read as start and length, so a binding covers
+    /// [base, 2*base+size)). 1: the pair is turned into start and length when the recorder hands it on.
+    /// Read once a piece. Needs `core2` 1. Env `DS_CORE2_X3P`.
+    #[inline]
+    pub fn core2_x3p() -> u64 {
+        get(286)
+    }
+
+    /// Core2 (lane efx): counters only, the re-record checks 4e, 4g and 4h split by writer, read kind
+    /// and site. 0 (default): off. 1: on. Needs `core2` 1. Env `DS_CORE2_X3N`.
+    #[inline]
+    pub fn core2_x3n() -> u64 {
+        get(287)
+    }
+
+    /// Core2 (lanes fclr and simg): counters only, the fast clear and storage image give-backs split by
+    /// reason, and the clear-found-on-resume count. 0 (default): off. 1: on. Needs `core2` 1. Env
+    /// `DS_CORE2_L2N`.
+    #[inline]
+    pub fn core2_l2n() -> u64 {
+        get(288)
+    }
+
+    /// Core2 (lane simg): a recorder records a storage image binding and keeps a store note that the
+    /// committer applies at commit, instead of giving back. 0 (default): gives back as before. 1: store
+    /// notes. Needs `core2` 1. Env `DS_CORE2_SIMG`.
+    #[inline]
+    pub fn core2_simg() -> u64 {
+        get(289)
+    }
+
+    /// Core2 (lane fclr): a recorder adopts a pending fast clear with a known value at its first use and
+    /// resolves it itself; the committer checks the entry is unchanged at commit. 0 (default): gives back
+    /// as before. 1: adopt at resolve. Needs `core2` 1. Env `DS_CORE2_ACLR`.
+    #[inline]
+    pub fn core2_aclr() -> u64 {
+        get(290)
+    }
+
+    /// Core2 (lane fclr): as `core2_aclr`, at a target's metadata claim (another image's clear on this
+    /// target's metadata). 0 (default): gives back as before. 1: adopt at claim. Needs `core2_aclr` 1.
+    /// Env `DS_CORE2_ACLM`.
+    #[inline]
+    pub fn core2_aclm() -> u64 {
+        get(291)
     }
 
     /// Label promises (`Cp::wait`).

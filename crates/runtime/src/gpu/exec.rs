@@ -12280,6 +12280,10 @@ pub(super) struct Rec2Kept {
     pub rec_end_seq: u64,
     pub pend_gen0: u64,
     pub raw_placed: Vec<(u64, u64)>,
+    /// Lane fclr: the shared fast clears it adopted (each as adopted) and the clear words it used for
+    /// those whose metadata it did not bind itself.
+    pub adopted: Vec<(super::images::ImageKey, super::images::PendingClear)>,
+    pub words: Vec<(u64, [u32; 2])>,
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -15756,6 +15760,11 @@ pub struct Exec {
     /// Core2: the targets it bound with metadata (image, metadata address, clear words), for the
     /// committer's `Images::claim_meta` and its check for fast clears pending elsewhere.
     rec2_metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
+    /// Core2 (lane fclr, `tune core2_aclr`): the shared fast clears this recorder adopted for its piece, each
+    /// as it was when adopted (the committer checks and takes them), and the clear words it used for an
+    /// adopted clear whose metadata the piece did not bind (metadata address, words).
+    rec2_adopted: Vec<(super::images::ImageKey, super::images::PendingClear)>,
+    rec2_words: Vec<(u64, [u32; 2])>,
     /// Core2: the seamless part id of the piece being recorded (0: none).
     core2_part: u64,
     /// Core2 S5 (`tune core2_up`, read once per piece by the recorder): 0 gives a piece back at its
@@ -17878,6 +17887,8 @@ impl Exec {
                 gated_chunk: false,
                 held_run_metas: None,
                 rec2_metas: Vec::new(),
+                rec2_adopted: Vec::new(),
+                rec2_words: Vec::new(),
                 held_claimed: HashMap::new(),
                 held_base: 0,
                 stopped: false,
@@ -22340,7 +22351,12 @@ impl Exec {
             // Clears of the work before the stretch are not its to take; its
             // own are, once their values are known (else they wait for its
             // own unsubmitted work).
-            if pending_for(keys) && super::images::with(|im| im.clears_pending(keys)) {
+            if self.rec2 && super::tune::core2_aclr() != 0 {
+                // (Lane fclr, `tune core2_aclr` 1: a recorder adopts the shared clears it can resolve itself.)
+                if self.rec2_adopt(keys) {
+                    return;
+                }
+            } else if pending_for(keys) && super::images::with(|im| im.clears_pending(keys)) {
                 // (`tune core2_l2n` 1, counting only: the stop is named apart when a value is not known.)
                 let why = if super::tune::core2_l2n() != 0 && super::images::with(|im| !im.clears_known(keys)) { "fast clear (the current frame's), value unknown" } else { "fast clear (the current frame's)" };
                 self.stop(why);
@@ -22354,12 +22370,19 @@ impl Exec {
                 self.stop("fast clear (its own, value unknown)");
                 return;
             }
+            // (Lane fclr: an adopted clear whose metadata the piece bound through the cache's slow path only
+            // has words the committer's bind would have set; the recorder cannot see them, so it stops.)
+            if self.rec2 && !self.rec2_adopted.is_empty() && mine.iter().any(|x| self.rec2_adopted.iter().any(|a| a.0 == x.0) && !self.rec2_metas.iter().any(|e| e.1 == x.1) && super::images::rec_surface_meta(x.1)) {
+                fclr_add(FC_ADOPT_STOP, 1);
+                self.stop("fast clear (the current frame's)");
+                return;
+            }
             for x in &mine {
                 self.held_clears.remove(&x.0);
             }
             // (A clear taken over from another image (`claim_meta`) with its new target's words.)
             let claimed = &self.held_claimed;
-            let clears = super::images::with(|im| {
+            let mut clears = super::images::with(|im| {
                 mine.iter()
                     .filter_map(|&(k, m, v, kept, layers)| {
                         im.fast_clear_of(k, m, v, kept, layers).map(|mut c| {
@@ -22373,6 +22396,35 @@ impl Exec {
                     })
                     .collect::<Vec<_>>()
             });
+            // (Lane fclr: a recorder's adopted clear takes the words of the piece's latest bind of its metadata,
+            // else the cache's, which the commit checks (`rec2_words`); `tune core2_l2n` 1 counts how often
+            // that rule and the words an own clear takes differ.)
+            if self.rec2 && (!self.rec2_adopted.is_empty() || super::tune::core2_l2n() != 0) {
+                let l2n = super::tune::core2_l2n() != 0;
+                let (mut seen, mut diff) = (0u64, 0u64);
+                for c in clears.iter_mut() {
+                    let rule = self.rec2_metas.iter().rev().find(|e| e.1 == c.meta).map(|e| e.2);
+                    if self.rec2_adopted.iter().any(|a| a.0 == c.key) {
+                        match rule {
+                            Some(w) => c.clear = w,
+                            None => {
+                                if !self.rec2_words.iter().any(|w| *w == (c.meta, c.clear)) {
+                                    self.rec2_words.push((c.meta, c.clear));
+                                }
+                            }
+                        }
+                    } else if l2n {
+                        seen += 1;
+                        if rule.is_some_and(|w| w != c.clear) {
+                            diff += 1;
+                        }
+                    }
+                }
+                if seen != 0 {
+                    fclr_add(FC_WORDS_CHECKED, seen);
+                    fclr_add(FC_WORDS_DIFF, diff);
+                }
+            }
             note_clear_resolve(self.rendering.is_some());
             self.end_rendering();
             CLEAR_VIA.with(|v| v.set("held resolve"));
@@ -22409,6 +22461,65 @@ impl Exec {
         let clears = super::images::with(|im| im.take_clears(keys));
         CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
         self.record_fast_clears(clears, check);
+    }
+
+    /// Core2 (lane fclr, `tune core2_aclr` 1), in a recorder: the shared fast clears pending for `keys` that
+    /// it has not adopted are adopted: each is copied into its own clears (with the piece's own entry for
+    /// the image merged after it, which is what `Images::apply_held` would make at the commit) and kept as
+    /// it was (`rec2_adopted`), and `images::pending_hit` stops reporting the image on this thread. Then
+    /// the held resolve takes the clear with its known value. The executor stops, as without adoption, for
+    /// an unknown value, an overwrite pending on one of the images, an image or metadata the clear cannot
+    /// be made for, and check mode. True: it stopped.
+    fn rec2_adopt(&mut self, keys: &[super::images::ImageKey]) -> bool {
+        use super::images::{ImageKey, PendingClear};
+        if !pending_for(keys) {
+            return false;
+        }
+        let rest: Vec<ImageKey> = keys.iter().copied().filter(|k| !self.rec2_adopted.iter().any(|a| a.0 == *k)).collect();
+        if rest.is_empty() {
+            return false;
+        }
+        let check = verify::enabled() || clear_check();
+        let (found, stop) = super::images::with(|im| {
+            let found: Vec<(ImageKey, PendingClear)> = rest.iter().filter_map(|k| im.pending_clear_of(*k).map(|e| (*k, e))).collect();
+            if found.is_empty() {
+                return (found, None);
+            }
+            let fkeys: Vec<ImageKey> = found.iter().map(|f| f.0).collect();
+            let unknown = found.iter().any(|&(_, e)| e.1.is_none());
+            let bad = unknown || check || im.overwrites_pending(&fkeys) || found.iter().any(|&(k, e)| im.fast_clear_of(k, e.0, e.1, e.2, e.3).is_none());
+            (found, if bad { Some(unknown) } else { None })
+        });
+        if found.is_empty() {
+            return false;
+        }
+        if let Some(unknown) = stop {
+            fclr_add(FC_ADOPT_STOP, 1);
+            self.stop(if unknown && super::tune::core2_l2n() != 0 { "fast clear (the current frame's), value unknown" } else { "fast clear (the current frame's)" });
+            return true;
+        }
+        super::images::rec_adopt(found.iter().map(|f| f.0));
+        fclr_add(FC_ADOPT_RESOLVE, found.len() as u64);
+        for (k, e) in found {
+            self.rec2_adopt_into(k, e);
+        }
+        false
+    }
+
+    /// Core2 (lane fclr): the shared clear `e` of `k` is adopted: kept as it was, and made the entry of its
+    /// own clears, with the piece's own entry for `k` (noted before) merged after it.
+    fn rec2_adopt_into(&mut self, k: super::images::ImageKey, e: super::images::PendingClear) {
+        self.rec2_adopted.push((k, e));
+        let merged = match self.held_clears.remove(&k) {
+            Some(own) => {
+                let mut m: HashMap<super::images::ImageKey, super::images::PendingClear> = HashMap::new();
+                m.insert(k, e);
+                super::images::merge_pending(&mut m, k, own);
+                m.remove(&k).unwrap_or(e)
+            }
+            None => e,
+        };
+        self.held_clears.insert(k, merged);
     }
 
     /// A target bound now with metadata `meta` (a draw's colour or depth target): a fast clear
@@ -22652,6 +22763,10 @@ impl Exec {
     pub(crate) fn resolve_overwrites(&mut self, keys: &[super::images::ImageKey]) {
         if (self.held || self.rec2) && keys.iter().any(|k| self.held_over.contains(k)) {
             self.stop("overwritten image (its own)");
+            return;
+        }
+        // (Lane fclr: the shared clears a recorder adopted have no overwrite pending; the commit checks it.)
+        if self.rec2 && !self.rec2_adopted.is_empty() && keys.iter().all(|k| self.rec2_adopted.iter().any(|a| a.0 == *k)) {
             return;
         }
         if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.overwrites_pending(keys)) {
@@ -26269,6 +26384,8 @@ impl Exec {
         self.held_extra = super::ranges::Ranges::new();
         self.held_run_metas = None;
         self.rec2_metas.clear();
+        self.rec2_adopted.clear();
+        self.rec2_words.clear();
         self.copy_pos.clear();
         self.past_ranges.clear();
         self.past_want_min = u32::MAX;
@@ -26322,6 +26439,8 @@ impl Exec {
             rec_end_seq,
             pend_gen0: self.rec2_pend0,
             raw_placed,
+            adopted: std::mem::take(&mut self.rec2_adopted),
+            words: std::mem::take(&mut self.rec2_words),
         }
     }
 

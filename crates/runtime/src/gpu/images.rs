@@ -440,7 +440,30 @@ pub fn pending_hit(keys: &[ImageKey]) -> bool {
         if t.0 != g {
             *t = (g, PENDING_SET.lock().clone().unwrap_or_default());
         }
+        // (Lane fclr: a core2 recorder does not see the fast clears it adopted, `rec_adopt`.)
+        if rec_active() {
+            return REC.with(|r| match r.borrow().as_ref() {
+                Some(x) if !x.adopted.is_empty() => keys.iter().any(|k| t.1.contains(k) && !x.adopted.contains(k)),
+                _ => keys.iter().any(|k| t.1.contains(k)),
+            });
+        }
         keys.iter().any(|k| t.1.contains(k))
+    })
+}
+
+/// `pending_hit` for the committer's check of a recorder's result (lane fclr): the fast clears the piece
+/// adopted (`adopted`) are pending by design and do not count; `Images::take_adopted` checks them.
+pub fn pending_hit_except(keys: &[ImageKey], adopted: &[(ImageKey, PendingClear)]) -> bool {
+    if !any_pending() {
+        return false;
+    }
+    let g = PENDING_GEN.load(std::sync::atomic::Ordering::Acquire);
+    PENDING_TLS.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.0 != g {
+            *t = (g, PENDING_SET.lock().clone().unwrap_or_default());
+        }
+        keys.iter().any(|k| t.1.contains(k) && !adopted.iter().any(|a| a.0 == *k))
     })
 }
 
@@ -827,6 +850,9 @@ struct RecImages {
     giveback: Option<&'static str>,
     /// Storage image bindings the recorder noted (`rec_note_store`), in the order recorded.
     stores: Vec<StoreNote>,
+    /// Lane fclr (`tune core2_aclr`): the images whose shared fast clear the recorder adopted; `pending_hit`
+    /// does not report them on this thread.
+    adopted: std::collections::HashSet<ImageKey>,
 }
 
 /// A storage image binding a core2 recorder recorded without marking the image written: the committer
@@ -865,6 +891,22 @@ pub fn rec_end() -> Vec<Surface> {
 #[inline]
 fn rec_active() -> bool {
     REC_ON.with(|c| c.get())
+}
+
+/// The recorder adopted the shared fast clears of `keys` (lane fclr): `pending_hit` on this thread skips them.
+pub fn rec_adopt(keys: impl Iterator<Item = ImageKey>) {
+    REC.with(|r| {
+        if let Some(x) = r.borrow_mut().as_mut() {
+            x.adopted.extend(keys);
+        }
+    });
+}
+
+/// Whether the recorder bound a render target with metadata `meta` through the cache's slow path in this
+/// piece (lane fclr: the committer's bind would set the metadata's clear words, the recorder's notes of it
+/// are applied at the commit only).
+pub fn rec_surface_meta(meta: u64) -> bool {
+    REC.with(|r| r.borrow().as_ref().is_some_and(|x| x.surfaces.iter().any(|s| s.meta == meta)))
 }
 
 /// The piece must be given back for `why` (the first one counts).
@@ -6175,6 +6217,38 @@ impl Images {
     /// known (None: no such clear).
     pub fn meta_pending_info(&self, key: ImageKey, meta: u64) -> Option<bool> {
         self.pending_clears.iter().find(|(k, v)| **k != key && v.0 == meta).map(|(_, v)| v.1.is_some())
+    }
+
+    /// The fast clear pending for `k` as it stands (lane fclr: what a recorder adopts).
+    pub fn pending_clear_of(&self, k: ImageKey) -> Option<PendingClear> {
+        self.pending_clears.get(&k).copied()
+    }
+
+    /// The commit of the fast clears a recorder adopted (lane fclr, `tune core2_aclr`): each must be pending
+    /// as it was adopted, with no overwrite pending on its image, and each (metadata, words) pair must be what
+    /// the cache holds for that metadata. If all hold the entries are taken (the piece's own leftovers are
+    /// added by `apply_held`) and this is true; else nothing changes. One lock covers the check and the
+    /// removal.
+    pub fn take_adopted(&mut self, adopted: &[(ImageKey, PendingClear)], words: &[(u64, [u32; 2])]) -> bool {
+        for (k, e) in adopted {
+            if self.pending_clears.get(k) != Some(e) || self.map.get(k).is_some_and(|i| i.overwritten) {
+                return false;
+            }
+        }
+        for &(meta, w) in words {
+            if self.meta_of.get(&meta).map(|m| m.1) != Some(w) {
+                return false;
+            }
+        }
+        for (k, _) in adopted {
+            self.pending_clears.remove(k);
+        }
+        if !adopted.is_empty() {
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        true
     }
 
     /// The metadata image `k` was last bound with (`meta_now`).

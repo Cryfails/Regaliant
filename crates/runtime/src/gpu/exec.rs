@@ -6383,7 +6383,7 @@ fn fw_check(group: &[(u64, SubmitSpec)], k: usize, x: u64, y: u64, cuts: &[usize
 /// in its place). The group's prologue buffer returned (None: none).
 fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::CommandBuffer, cross_pre: Option<bool>) -> Option<vk::CommandBuffer> {
     let light = true;
-    use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
+    use super::vk::defer::{Cut, SEAM_LEAD, SEAM_PE, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     use ash::vk::Handle;
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     let host = lists.iter().position(|l| l.pre_raw() != 0);
@@ -6397,11 +6397,11 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
         for (j, &k) in pres.iter().enumerate() {
             let mut cuts: Vec<Cut> = Vec::with_capacity(2);
             if j + 1 < pres.len() && marks[j][SEAM_TAIL] && marks[j + 1][SEAM_LEAD] {
-                cuts.push(Cut { kind: SEAM_TAIL, light: false });
+                cuts.push(Cut::seam(SEAM_TAIL, false));
                 SEAMS[7].fetch_add(1, Ordering::Relaxed);
             }
             if j > 0 && marks[j - 1][SEAM_TAIL] && marks[j][SEAM_LEAD] {
-                cuts.push(Cut { kind: SEAM_LEAD, light: false });
+                cuts.push(Cut::seam(SEAM_LEAD, false));
             }
             if j == 0 {
                 lists[k].play_part(1, None, SKIP_END, &cuts);
@@ -6460,27 +6460,45 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
         };
         SEAM_APART[why].fetch_add(1, Ordering::Relaxed);
     }
+    // (`tune seam_resume`, decided before any other rule on the seam: a seam that passes every check carries one
+    // render pass across, `carry`; else after a kept pass-end barrier the next part's attachment-only barrier is
+    // dropped, `drop_light`. Mode 3 decides and counts, the replay stays as 0's.)
+    let mode = super::tune::seam_resume();
+    let apply = mode == 1 || mode == 2;
+    let (mut carry, mut carry_at, mut drop_light) = (vec![false; n], vec![0u32; n], vec![false; n]);
+    if mode != 0 {
+        decide_carries(&lists, &seam, &mut carry, &mut carry_at, &mut drop_light);
+    }
     for (k, l) in lists.iter_mut().enumerate() {
-        let mut cuts: Vec<Cut> = Vec::with_capacity(3);
+        let mut cuts: Vec<Cut> = Vec::with_capacity(5);
         if cut_wb[k] {
-            cuts.push(Cut { kind: SEAM_WB, light: false });
+            cuts.push(Cut::seam(SEAM_WB, false));
             SEAMS[3].fetch_add(1, Ordering::Relaxed);
         }
         if seams[k].has[SEAM_TAIL] && (seam[k] || (seams[k].pure_run != 0 && !seams[k].has[SEAM_WB])) {
-            cuts.push(Cut { kind: SEAM_TAIL, light: false });
+            cuts.push(Cut::seam(SEAM_TAIL, false));
+        }
+        if apply && carry[k] {
+            cuts.push(Cut::seam(SEAM_PE, false));
         }
         if k > 0 && seam[k - 1] {
-            cuts.push(Cut { kind: SEAM_LEAD, light });
+            if apply && carry[k - 1] {
+                // (The pass goes on: neither the leading barrier nor the BeginRendering.)
+                cuts.push(Cut::seam(SEAM_LEAD, false));
+                cuts.push(Cut::one(carry_at[k - 1]));
+            } else {
+                cuts.push(Cut::seam(SEAM_LEAD, light && !(apply && drop_light[k - 1])));
+            }
             SEAMS[2].fetch_add(1, Ordering::Relaxed);
         }
         if k == 0 && cross {
-            cuts.push(Cut { kind: SEAM_LEAD, light });
+            cuts.push(Cut::seam(SEAM_LEAD, light));
             SEAMS[5].fetch_add(1, Ordering::Relaxed);
         }
         // (The group's first batch after its hoisted prologues: the last
         // one's trailing barrier already holds all earlier work before it.)
         if k == 0 && host.is_some() && seams[0].has[SEAM_LEAD] {
-            cuts.push(Cut { kind: SEAM_LEAD, light: false });
+            cuts.push(Cut::seam(SEAM_LEAD, false));
             SEAMS[8].fetch_add(1, Ordering::Relaxed);
         }
         if k == 0 {
@@ -6491,6 +6509,144 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
     }
     end_fused(first_cmd);
     pre_cb
+}
+
+/// `tune seam_resume`'s decisions for a fused group's seams (`seam[k]`: after batch k, in the group, between pure parts
+/// of one run): `carry[k]` the seam carries one render pass across (`carry_at[k]`: the BeginRendering op of batch k + 1
+/// that is not replayed), `drop_light[k]` batch k + 1's attachment-only barrier is not replayed (the pass-end
+/// barrier of batch k stays and orders the attachment writes). A seam is counted once, by why a carry was not made, in
+/// the order: no pass open at batch k's close, batch k + 1 opens with none, a command between that may not sit inside a
+/// pass, attachment slots not noted, other attachments, a feedback hazard of the slot masks.
+fn decide_carries(lists: &[super::vk::defer::Lists], seam: &[bool], carry: &mut [bool], carry_at: &mut [u32], drop_light: &mut [bool]) {
+    use super::vk::defer::{Edge, Lists};
+    // (The masks [written, sampled] of the pass open at the close of the batch before, when it carried into this one,
+    // and that batch's leading edge.)
+    let mut chain: Option<[u16; 2]> = None;
+    let mut lead_k = Edge::Absent;
+    for k in 0..lists.len().saturating_sub(1) {
+        if !seam[k] {
+            chain = None;
+            continue;
+        }
+        SEAMRES[SR_INGROUP].fetch_add(1, Ordering::Relaxed);
+        let (tail, lead) = (lists[k].tail_pass(), lists[k + 1].lead_pass());
+        // (The merged pass's masks so far: the carried chain's, joined with this batch's when it is one pass.)
+        let close = lists[k].close_masks();
+        let run = match (chain, lead_k, tail) {
+            (Some(c), Edge::At(b0), Edge::At(b1)) if b0 == b1 => close.map(|m| [c[0] | m[0], c[1] | m[1]]),
+            _ => close,
+        };
+        chain = None;
+        lead_k = lead;
+        let why = match (tail, lead) {
+            (Edge::Absent, _) => SR_NOPASS,
+            (_, Edge::Absent) => SR_NOOPEN,
+            (Edge::Blocked, _) | (_, Edge::Blocked) => SR_OPBETWEEN,
+            (Edge::NoMasks, _) | (_, Edge::NoMasks) => SR_SLOTS,
+            (Edge::At(a), Edge::At(b)) => {
+                if !Lists::same_pass(&lists[k], a, &lists[k + 1], b) {
+                    SR_TARGETS
+                } else {
+                    match (run, lists[k + 1].first_masks()) {
+                        (Some(r), Some(m)) if r[0] & m[1] != 0 || r[1] & m[0] != 0 => SR_MASKS,
+                        (Some(r), Some(_)) => {
+                            carry[k] = true;
+                            carry_at[k] = b;
+                            chain = Some(r);
+                            SR_CARRIED
+                        }
+                        _ => SR_SLOTS,
+                    }
+                }
+            }
+        };
+        SEAMRES[why].fetch_add(1, Ordering::Relaxed);
+        if why != SR_CARRIED && why != SR_NOPASS && lists[k].pe_barrier() {
+            drop_light[k] = true;
+            SEAMRES[SR_LIGHT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `seamres` status line's counters (`tune seam_resume`; always on, relaxed): see `SR_*`.
+pub(super) static SEAMRES: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+// (In-group seams, carried, then why not: no pass open at the close, the next part opens with none, a command between,
+// other attachments, a feedback hazard in the masks, masks not noted; light barriers dropped; then the census of
+// consecutive parts of one run in different submissions, by why they were not one fused group: the batch pushed after
+// the earlier one's drain was taken, the drain's cap, the other lane, the first batch alone, a spec not plain, fuse
+// refused, a fuse_war cut, none of these.)
+const SR_INGROUP: usize = 0;
+const SR_CARRIED: usize = 1;
+const SR_NOPASS: usize = 2;
+const SR_NOOPEN: usize = 3;
+const SR_TARGETS: usize = 4;
+const SR_OPBETWEEN: usize = 5;
+const SR_MASKS: usize = 6;
+const SR_SLOTS: usize = 7;
+const SR_LIGHT: usize = 8;
+const SR_XSUB: usize = 9;
+const SR_DRAIN: usize = 10;
+const SR_LANE: usize = 11;
+const SR_ALONE: usize = 12;
+const SR_NOTPLAIN: usize = 13;
+const SR_REFUSED: usize = 14;
+const SR_FUSEWAR: usize = 15;
+const SR_LATE: usize = 16;
+const SR_OTHER: usize = 17;
+
+/// A submission thread's drain of the queue, for the census of run seams across submissions (`xs_note`).
+struct Drain {
+    lane: usize,
+    ticket: u64,
+    take: std::time::Instant,
+    /// Each job's sequence and the instant it was queued.
+    pushed: Vec<(u64, std::time::Instant)>,
+}
+
+/// Why a step of a group starts where it does (`xs_note`): `Same` it does not (inside a fused part), `Alone` the batch before
+/// went alone, `NotPlain` a spec that is not plain ended the group before, `Refused` the group was not fused, `FuseWar`
+/// a `fuse_war` cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XsBound {
+    Same,
+    Alone,
+    NotPlain,
+    Refused,
+    FuseWar,
+}
+
+/// The last main-queue batch noted by `xs_note`: its run, drain ticket and lane, the instant its drain was taken.
+static XS_LAST: Mutex<(u64, u64, usize, Option<std::time::Instant>)> = Mutex::new((0, 0, 0, None));
+
+/// `tune seam_resume` 2 and 3: the census of a main-queue batch handed over in sequence order (`plan_lane`), by the
+/// boundary before it (`XsBound`): when it is the first of its step and the batch before it is one of its run (as
+/// `SEAM_ORDER[1]`), the seam lies across submissions, and it is counted by the first reason that applies: it was queued
+/// after the drain of the batch before was taken (`late`: no decision of the submitter could have joined them); else
+/// by the drain when they are in different ones (the other lane's: `lane`; else the drain's cap: `drain`); in one
+/// drain by the step boundary: the first batch alone, a spec not plain, fuse refused, a `fuse_war` cut; else `other`.
+fn xs_note(dr: &Drain, seq: u64, s: &super::vk::defer::Seams, b: XsBound) {
+    let mut g = XS_LAST.lock();
+    if s.run != 0 && s.run == g.0 && b != XsBound::Same {
+        SEAMRES[SR_XSUB].fetch_add(1, Ordering::Relaxed);
+        let why = if g.1 != dr.ticket {
+            match (g.3, dr.pushed.iter().find(|p| p.0 == seq)) {
+                (Some(t), Some(p)) if p.1 > t => SR_LATE,
+                (Some(_), Some(_)) if lanes_on() && g.2 != dr.lane => SR_LANE,
+                (Some(_), Some(_)) => SR_DRAIN,
+                _ => SR_OTHER,
+            }
+        } else {
+            match b {
+                XsBound::Alone => SR_ALONE,
+                XsBound::NotPlain => SR_NOTPLAIN,
+                XsBound::Refused => SR_REFUSED,
+                XsBound::FuseWar => SR_FUSEWAR,
+                XsBound::Same => SR_OTHER,
+            }
+        };
+        SEAMRES[why].fetch_add(1, Ordering::Relaxed);
+    }
+    *g = (s.run, dr.ticket, dr.lane, Some(dr.take));
 }
 
 /// Seamless chunks' census (`Exec::submit_for`): run parts recorded into
@@ -6544,11 +6700,11 @@ fn main_cuts(l: &super::vk::defer::Lists, has_pre: bool) -> Vec<super::vk::defer
     let s = l.seams();
     let mut cuts: Vec<Cut> = Vec::new();
     if s.pure_run != 0 && !s.has[SEAM_WB] && s.has[SEAM_TAIL] {
-        cuts.push(Cut { kind: SEAM_TAIL, light: false });
+        cuts.push(Cut::seam(SEAM_TAIL, false));
         SEAMS[6].fetch_add(1, Ordering::Relaxed);
     }
     if !has_pre && cross_seam(&s) {
-        cuts.push(Cut { kind: SEAM_LEAD, light: true });
+        cuts.push(Cut::seam(SEAM_LEAD, true));
         SEAMS[5].fetch_add(1, Ordering::Relaxed);
     }
     note_run_order(&[s]);
@@ -6790,6 +6946,42 @@ fn barsite_line() -> String {
         s(BS_FINISH),
         s(BS_OWNWAIT),
         s(BS_OTHER)
+    )
+}
+
+static SEAMRES_PREV: Mutex<([u64; 18], u64)> = Mutex::new(([0; 18], 0));
+
+/// The `seamres` status line (`tune seam_resume`), counts over the window since the last status (the reader divides by
+/// the flips); always printed: in-group seams and how they were carried or why not, light barriers dropped, and the
+/// census of run seams across submissions (see `SR_*`, `xs_note`).
+fn seamres_line() -> String {
+    let frames = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = SEAMRES_PREV.lock();
+    let now: [u64; 18] = std::array::from_fn(|i| SEAMRES[i].load(Ordering::Relaxed));
+    let d: [u64; 18] = std::array::from_fn(|i| now[i].wrapping_sub(g.0[i]));
+    let flips = frames.saturating_sub(g.1);
+    *g = (now, frames);
+    format!(
+        "    seamres flips {flips} | mode {} | ingroup {} carried {} | broken nopass {} noopen {} targets {} opbetween {} masks {} slots {} | light dropped {} | xsub {} drain {} lane {} alone {} notplain {} refused {} fusewar {} late {} other {}\n",
+        super::tune::seam_resume(),
+        d[SR_INGROUP],
+        d[SR_CARRIED],
+        d[SR_NOPASS],
+        d[SR_NOOPEN],
+        d[SR_TARGETS],
+        d[SR_OPBETWEEN],
+        d[SR_MASKS],
+        d[SR_SLOTS],
+        d[SR_LIGHT],
+        d[SR_XSUB],
+        d[SR_DRAIN],
+        d[SR_LANE],
+        d[SR_ALONE],
+        d[SR_NOTPLAIN],
+        d[SR_REFUSED],
+        d[SR_FUSEWAR],
+        d[SR_LATE],
+        d[SR_OTHER]
     )
 }
 
@@ -11190,6 +11382,24 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     };
     // The submission thread submits in sequence order; inline only while
     // nothing is queued for it (the order holds when the switch changes).
+    // (`tune seam_resume` 2: while a closed list is being pushed (`HeldPush`), its batches wait in `HELD`, and so does
+    // any batch another thread pushes meanwhile, to keep the sequence order; the list's end hands them over under one
+    // lock and one wake.)
+    let mut submit = Some(submit);
+    let hold_mine = HOLDING.with(|h| h.get());
+    if hold_mine || HOLD_ON.load(Ordering::Acquire) {
+        let mut h = HELD.lock();
+        if hold_mine && h.is_none() {
+            *h = Some(Vec::new());
+            HOLD_ON.store(true, Ordering::Release);
+        }
+        if let Some(v) = h.as_mut() {
+            if let Some(s) = submit.take() {
+                v.push((seq, Box::new(s), std::time::Instant::now()));
+            }
+        }
+    }
+    if let Some(submit) = submit {
     let mut sq = SUBMIT_Q.lock();
     if super::tune::submit_thread() || !sq.is_empty() || lanes_on() {
         sq.push_back((seq, Box::new(submit), std::time::Instant::now()));
@@ -11207,6 +11417,7 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         if super::flightrec::on() {
             super::flightrec::submitted(&[seq], 0);
         }
+    }
     }
     if fence != vk::Fence::null() {
         let k = on_c as usize;
@@ -11232,6 +11443,46 @@ thread_local! {
 type SubmitJob = Box<dyn FnOnce(u64) -> Option<SubmitSpec> + Send>;
 static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, SubmitJob, std::time::Instant)>> = Mutex::new(std::collections::VecDeque::new());
 static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+/// Batches waiting for the end of a closed list's push (`tune seam_resume` 2, `HeldPush`), in sequence order; `HOLD_ON`
+/// while there are any (the push of another thread then joins them).
+static HELD: Mutex<Option<Vec<(u64, SubmitJob, std::time::Instant)>>> = Mutex::new(None);
+static HOLD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// This thread is pushing a closed list under `HeldPush`.
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A closed list's push under one hold (`tune seam_resume` 2): the batches go to `HELD` as `push_batch` takes
+/// their sequences, and to the submission queue together, under one lock and one wake, when this ends: the submission
+/// thread cannot take the first of them alone and leave the next to a drain of its own. Nothing is waited for meanwhile
+/// (the list is closed); a batch another thread pushes in between joins them (the queue holds sequence order).
+struct HeldPush;
+
+impl HeldPush {
+    fn begin(batches: usize) -> Option<HeldPush> {
+        if batches < 2 || super::tune::seam_resume() != 2 || !(super::tune::submit_thread() || lanes_on()) {
+            return None;
+        }
+        HOLDING.with(|h| h.set(true));
+        Some(HeldPush)
+    }
+}
+
+impl Drop for HeldPush {
+    fn drop(&mut self) {
+        HOLDING.with(|h| h.set(false));
+        let mut h = HELD.lock();
+        if let Some(v) = h.take() {
+            let mut sq = SUBMIT_Q.lock();
+            sq.extend(v);
+            drop(sq);
+            HOLD_ON.store(false, Ordering::Release);
+            drop(h);
+            SUBMIT_CV.notify_one();
+        }
+    }
+}
+
 /// Highest batch sequence submitted to Vulkan (the completion thread waits
 /// for a fence only once its batch was submitted).
 static SUBMITTED: Mutex<u64> = Mutex::new(0);
@@ -11307,6 +11558,10 @@ fn submitter_thread(lane: usize) {
         let closed: Vec<std::time::Instant> = jobs.iter().map(|j| j.2).collect();
         let cls_seqs: Vec<u64> = if crate::jobidle::classify() { jobs.iter().map(|j| j.0).collect() } else { Vec::new() };
         let lanes = lanes_on();
+        // (`tune seam_resume` 2 and 3: the census of run seams across submissions: this drain's lane, ticket, the instant
+        // it was taken and when its jobs were queued.)
+        let census = matches!(super::tune::seam_resume(), 2 | 3);
+        let drain = Drain { lane, ticket, take: std::time::Instant::now(), pushed: if census { jobs.iter().map(|j| (j.0, j.2)).collect() } else { Vec::new() } };
         if lanes {
             GATE_PLAN.wait(ticket);
         }
@@ -11323,7 +11578,7 @@ fn submitter_thread(lane: usize) {
         if lanes {
             // Replay on this lane while the other lane replays its group; the
             // submissions stay in sequence order (a ticket per group).
-            let mut steps = plan_lane(&mut specs, ticket);
+            let mut steps = plan_lane(&mut specs, ticket, census.then_some(&drain));
             GATE_PLAN.done();
             // (`submit_fuse` 2's batch alone on an idle queue: planned only when every
             // earlier group was submitted, so this lane's turn has come; it and the steps
@@ -11383,7 +11638,7 @@ enum Step {
 
 /// `submit_specs`' decisions for a group, in sequence order (the cuts' run state, the idle check):
 /// what is replayed and how, and how it is submitted. The replay itself comes after (`replay_lane`).
-fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
+fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64, census: Option<&Drain>) -> Vec<Step> {
     let mut steps = Vec::new();
     if specs.is_empty() || DEVICE_LOST.load(Ordering::Relaxed) {
         return steps;
@@ -11393,6 +11648,8 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
     let mut i = 0;
     // (A main-queue step planned earlier in this group: not submitted yet, so the queue is not idle.)
     let mut main_ahead = false;
+    // (The census, `xs_note`: why the next step starts where it does.)
+    let mut xs_next = XsBound::NotPlain;
     while i < specs.len() {
         if DEVICE_LOST.load(Ordering::Relaxed) {
             break;
@@ -11408,9 +11665,15 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
             let has_pre = specs[i].1.pre.is_some() || specs[i].1.xpre.is_some();
             let lists = specs[i].1.lists.take();
             let cuts = match &lists {
-                Some(l) if !on_c => main_cuts(l, has_pre),
+                Some(l) if !on_c => {
+                    if let Some(dr) = census {
+                        xs_note(dr, specs[i].0, &l.seams(), xs_next);
+                    }
+                    main_cuts(l, has_pre)
+                }
                 _ => Vec::new(),
             };
+            xs_next = XsBound::NotPlain;
             steps.push(Step::One { i, lists, cuts, alone: false });
             main_ahead |= !on_c;
             i = j;
@@ -11420,7 +11683,11 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
         if super::tune::submit_fuse_mode() == 2 && !main_ahead && *GATE_SUBMIT.next.lock() == ticket && ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
             let has_pre = specs[i].1.pre.is_some();
             let lists = specs[i].1.lists.take();
+            if let (Some(dr), Some(l)) = (census, &lists) {
+                xs_note(dr, specs[i].0, &l.seams(), xs_next);
+            }
             let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
+            xs_next = XsBound::Alone;
             steps.push(Step::One { i, lists, cuts, alone: true });
             main_ahead = true;
             i += 1;
@@ -11441,18 +11708,28 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
                 if b - a == 1 {
                     let has_pre = specs[a].1.pre.is_some();
                     let lists = specs[a].1.lists.take();
+                    if let (Some(dr), Some(l)) = (census, &lists) {
+                        xs_note(dr, specs[a].0, &l.seams(), xs_next);
+                    }
                     let mc = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
                     steps.push(Step::One { i: a, lists, cuts: mc, alone: false });
                     FUSE_WAR2[3].fetch_add(1, Ordering::Relaxed);
                 } else {
                     let lists: Vec<super::vk::defer::Lists> = (a..b).map(|k| specs[k].1.lists.take().expect("lists")).collect();
                     let seams: Vec<super::vk::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
+                    if let Some(dr) = census {
+                        for (t, s) in seams.iter().enumerate() {
+                            xs_note(dr, specs[a + t].0, s, if t == 0 { xs_next } else { XsBound::Same });
+                        }
+                    }
                     let cross = lists.iter().all(|l| l.pre_raw() == 0) && cross_seam(&seams[0]);
                     note_run_order(&seams);
                     steps.push(Step::Fuse { i: a, j: b, lists, cross, pre_cb: None });
                 }
+                xs_next = XsBound::FuseWar;
                 a = b;
             }
+            xs_next = XsBound::NotPlain;
             i = j;
             continue;
         }
@@ -11460,10 +11737,14 @@ fn plan_lane(specs: &mut [(u64, SubmitSpec)], ticket: u64) -> Vec<Step> {
         for k in i..j {
             let has_pre = specs[k].1.pre.is_some();
             let lists = specs[k].1.lists.take();
+            if let (Some(dr), Some(l)) = (census, &lists) {
+                xs_note(dr, specs[k].0, &l.seams(), if k == i { xs_next } else { XsBound::Refused });
+            }
             let cuts = lists.as_ref().map(|l| main_cuts(l, has_pre)).unwrap_or_default();
             ls.push((lists, cuts));
         }
         steps.push(Step::Many { i, j, lists: ls });
+        xs_next = XsBound::NotPlain;
         i = j;
     }
     steps
@@ -18188,10 +18469,19 @@ impl Exec {
             }
         }
         PASS_END_CAUSE.with(|c| c.set(1));
+        // (`tune seam_resume`: the close's pass end and its barrier marked for a part of a run; recorded in every
+        // mode, a switch read at the replay.)
+        let pe_mark = !lazy && self.batch_lists && self.fe2_run.0 != 0;
+        if pe_mark {
+            super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_PE, true);
+        }
         if lazy {
             self.end_rendering_lazy();
         } else {
             self.end_rendering();
+        }
+        if pe_mark {
+            super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_PE, false);
         }
         PASS_END_CAUSE.with(|c| c.set(0));
         st.mark(1);
@@ -25707,6 +25997,8 @@ impl Exec {
     /// last one's sequence.
     fn submit_closed_list(&mut self, list: Vec<Closed>) -> Option<u64> {
         let mut last = None;
+        // (`tune seam_resume` 2: the list reaches the submission queue as one, `HeldPush`.)
+        let hold = HeldPush::begin(list.len());
         for b in list {
             if super::shutting_down() {
                 // Never submitted: free for reuse (begin resets a command
@@ -25855,6 +26147,7 @@ impl Exec {
                 super::runcensus::note_commit_split(b4, pu, t.elapsed().as_nanos() as u64);
             }
         }
+        drop(hold);
         // (A worker's: its next chunks find none of these open; not while batches of its are
         // parked, `tune turn_commit`: they belong to those.)
         if self.par_worker && !self.held && self.parked == 0 {
@@ -29439,6 +29732,7 @@ pub fn status() -> String {
         + &passes_line()
         + &barsite_line()
         + &vksubmit_line()
+        + &seamres_line()
         + &xq_line()
         + &xq_exact_line()
         + &foreign_gpu_line()

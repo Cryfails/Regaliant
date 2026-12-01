@@ -116,8 +116,8 @@ impl VersionTable {
             while self.order.len() > TABLE_MAX / 2 {
                 if let Some(k) = self.order.pop_front() {
                     if let Some(VState::Pending { seq, .. }) = self.map.remove(&k) {
-                        // (`tune core2_vend`: the planner's walk never stops on a dropped version.)
-                        if super::super::tune::core2_vend() != 0 {
+                        // (`tune core2_vend` 4 only, the level that reads it as refused: at 1 to 3 the walk is as before.)
+                        if super::super::tune::core2_vend() == 4 {
                             seq.store(u64::MAX, Ordering::Release);
                         }
                     }

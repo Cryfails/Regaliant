@@ -133,6 +133,7 @@ impl Exec {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        let ci = if self.gpu.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.gpu.share_families) } else { ci };
         let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "image")?;
         let req = unsafe { self.gpu.device.get_image_memory_requirements(image) };
         let placed = (|| -> Result<vk::DeviceMemory, String> {

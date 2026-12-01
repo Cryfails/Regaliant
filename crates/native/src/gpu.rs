@@ -30,6 +30,11 @@ pub struct Gpu {
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub family: u32,
+    /// `DS_NATIVE_SHARE_COMPUTE=1` (NATIVE-DESIGN.md 7m, measured first): a queue of the
+    /// compute-only family beside `queue`, and the two families whose concurrent sharing the
+    /// executor's buffers and its own images are made with (empty: exclusive to `family`).
+    pub cqueue: Option<vk::Queue>,
+    pub share_families: Vec<u32>,
     pub name: String,
     pub subgroup_size: u32,
     /// Sparse buffers (the mirror) are available and enabled.
@@ -482,7 +487,15 @@ impl Gpu {
             idp.device_uuid
         };
         let prio = [1.0f32];
-        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        let cfam = if std::env::var("DS_NATIVE_SHARE_COMPUTE").ok().as_deref() == Some("1") {
+            families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32)
+        } else {
+            None
+        };
+        let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        if let Some(c) = cfam {
+            qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio));
+        }
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         if want_bary {
             dinfo = dinfo.push_next(&mut bary);
@@ -500,6 +513,8 @@ impl Gpu {
         let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
+        let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
+        let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
         let bindings = [
@@ -522,7 +537,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -544,7 +559,9 @@ impl Gpu {
     /// scratch: indirect commands read it).
     pub fn buffer_usage(&self, size: u64, host: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER | extra;
-        let buffer = vkr(unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None) }, "buffer")?;
+        let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let want = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };
         let mt = self.memory_type(req.memory_type_bits, want).ok_or("no memory type")?;
@@ -575,7 +592,9 @@ impl Gpu {
             }
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
             let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
-            let buffer = vkr(self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut ebi), None), "imported buffer")?;
+            let ci = vk::BufferCreateInfo::default().size(size).usage(usage);
+            let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+            let buffer = vkr(self.device.create_buffer(&ci.push_next(&mut ebi), None), "imported buffer")?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             let bits = req.memory_type_bits & props.memory_type_bits;
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -760,6 +779,7 @@ impl Gpu {
             .usage(usage)
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
         let image = vkr(unsafe { self.device.create_image(&ci, None) }, "image")?;
         let req = unsafe { self.device.get_image_memory_requirements(image) };
         let mt = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for an image")?;
@@ -879,6 +899,7 @@ impl Gpu {
             usage |= vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT;
         }
         let ci = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "mirror buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;

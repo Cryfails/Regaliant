@@ -81,23 +81,37 @@ static FOREIGN_MIN_P0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// Most compute queue versions a planner or an entry keeps (the oldest go).
 const FOREIGN_MAX: usize = 512;
 
-/// `cur` with the versions of `add` it has not got (by id), by destination; None when nothing was added.
+/// Adds version `a` to the set `v` (by id): the versions of the same queue over an overlapping
+/// destination with a lower id go (a newer copy replaces an older one, which no reader may be
+/// served instead); it is not added when a newer one of its queue overlaps it. True: `v` changed.
+fn add_foreign(v: &mut Vec<Arc<super::cplan::CVersion>>, a: &Arc<super::cplan::CVersion>) -> bool {
+    let over = |x: &Arc<super::cplan::CVersion>| x.queue == a.queue && x.dst.0 < a.dst.0 + a.dst.1 && a.dst.0 < x.dst.0 + x.dst.1;
+    if v.iter().any(|x| x.id == a.id || (over(x) && x.id > a.id)) {
+        return false;
+    }
+    v.retain(|x| !(over(x) && x.id < a.id));
+    v.push(a.clone());
+    true
+}
+
+/// `cur` with the versions of `add` it has not got (by id, `add_foreign`), sorted by (destination,
+/// id); None when nothing changed.
 fn merge_foreign(cur: &Arc<[Arc<super::cplan::CVersion>]>, add: &[Arc<super::cplan::CVersion>]) -> Option<Arc<[Arc<super::cplan::CVersion>]>> {
     let mut v: Vec<Arc<super::cplan::CVersion>> = cur.to_vec();
-    let n = v.len();
+    let mut changed = false;
     for a in add {
-        if a.bad.load(Ordering::Relaxed) == 0 && !v.iter().any(|x| x.id == a.id) {
-            v.push(a.clone());
+        if a.bad.load(Ordering::Relaxed) == 0 {
+            changed |= add_foreign(&mut v, a);
         }
     }
-    if v.len() == n {
+    if !changed {
         return None;
     }
     if v.len() > FOREIGN_MAX {
         v.sort_by_key(|x| x.id);
         v.drain(..v.len() - FOREIGN_MAX);
     }
-    v.sort_by_key(|x| x.dst.0);
+    v.sort_by_key(|x| (x.dst.0, x.id));
     Some(v.into())
 }
 
@@ -1549,9 +1563,8 @@ impl WalkSink for Planner {
                             // overlaps them; a wait with none adds nothing, counted.)
                             if let Some(vs) = super::cplan::versions_before_label(c.addr, c.func, c.reference, c.mask, c.wide) {
                                 for v in vs {
-                                    if !self.foreign.iter().any(|x| x.id == v.id) {
+                                    if add_foreign(&mut self.foreign, &v) {
                                         FOREIGN_MIN_P0.fetch_min(v.p0, Ordering::Relaxed);
-                                        self.foreign.push(v);
                                         self.fdirty = true;
                                     }
                                 }

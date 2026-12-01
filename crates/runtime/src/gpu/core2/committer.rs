@@ -194,6 +194,7 @@ impl Committer {
 
     /// The command processor's state was set from a saved one: the planner's chain is wrong.
     pub fn state_jumped(&mut self) {
+        oth::flush();
         self.restart = true;
     }
 
@@ -202,6 +203,7 @@ impl Committer {
     pub fn leave(&mut self) {
         super::copy::RUNNING.store(false, Ordering::Relaxed);
         super::set_ahead(false);
+        oth::flush();
         planner::leave();
         self.vt = VersionTable::default();
         self.restart = true;
@@ -214,6 +216,9 @@ impl Committer {
         // (Lane OTH: `tune core2_oth`, read once for the submission.)
         let lvl = oth::level();
         oth::set_on(lvl);
+        if lvl >= 2 {
+            oth::ensure();
+        }
         let mut wait_ns = 0u64;
         cp.submitted_at = Some(at);
         cp.sub_index = index;
@@ -418,6 +423,9 @@ impl Committer {
         exec::hist_who(prev_who);
         add(C_CM_NS, t0.elapsed().as_nanos() as u64);
         add(C_CM_WAIT_NS, wait_ns);
+        if lvl >= 2 {
+            oth::flush();
+        }
         if lvl >= 1 {
             po_add(PO_SUB, tail);
         }

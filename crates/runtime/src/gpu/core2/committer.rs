@@ -593,7 +593,8 @@ impl Committer {
         if reads.lookup_gen != super::super::images::LOOKUP_GEN.load(Ordering::Acquire) {
             return Some(Rerecord::ImageMap);
         }
-        if !reads.image_keys.is_empty() && super::super::images::pending_hit(&reads.image_keys) {
+        // (Lane fclr: the fast clears the piece adopted are pending by design; `take_adopted` checks them last.)
+        if !reads.image_keys.is_empty() && (if reads.adopted.is_empty() { super::super::images::pending_hit(&reads.image_keys) } else { super::super::images::pending_hit_except(&reads.image_keys, &reads.adopted) }) {
             if super::super::tune::core2_x3n() == 1 {
                 super::rr3::ip_keys(reads);
             }
@@ -685,6 +686,14 @@ impl Committer {
             if super::super::images::with(|im| !im.block_copies(keys).is_empty() || (depth && !im.depth_copies(keys).is_empty())) {
                 exec::fclr_add(exec::FC_MISSED_COPY, 1);
             }
+        }
+        // (Lane fclr, `tune core2_aclr` 1, last, so that nothing can fail after it: the fast clears the piece
+        // adopted are checked as adopted and taken under one lock; else the piece is recorded again.)
+        if !reads.adopted.is_empty() || !reads.words.is_empty() {
+            if !super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words)) {
+                return Some(Rerecord::ClearChanged);
+            }
+            exec::fclr_add(exec::FC_ADOPT_TAKEN, 1);
         }
         None
     }

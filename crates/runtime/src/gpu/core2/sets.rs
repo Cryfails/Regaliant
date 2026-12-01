@@ -58,12 +58,15 @@ pub enum Rerecord {
     /// A page the piece uploads is written by an unfinished batch of the other device queue (S5,
     /// `tune core2_up` 1; at 2 the first batch is ordered after that batch instead).
     UploadOtherQueue,
+    /// A fast clear the piece adopted from the shared image cache (`tune core2_aclr` 1) is not as it was
+    /// adopted (taken, changed, or an overwrite pending), or the clear words it used differ now.
+    ClearChanged,
 }
 
-pub const RERECORDS: usize = 10;
+pub const RERECORDS: usize = 11;
 
 impl Rerecord {
-    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap, Rerecord::UploadHeld, Rerecord::UploadOtherQueue];
+    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap, Rerecord::UploadHeld, Rerecord::UploadOtherQueue, Rerecord::ClearChanged];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -77,6 +80,7 @@ impl Rerecord {
             Rerecord::EffectOverlap => "EffectOverlap",
             Rerecord::UploadHeld => "UploadHeld",
             Rerecord::UploadOtherQueue => "UploadOtherQueue",
+            Rerecord::ClearChanged => "ClearChanged",
         }
     }
 }
@@ -107,6 +111,12 @@ pub struct ReadSet {
     pub rec_end_seq: u64,
     pub pend_gen0: u64,
     pub raw_placed: Vec<(u64, u64)>,
+    /// Lane fclr (`tune core2_aclr`): the shared fast clears it adopted, each as it was when adopted. The
+    /// committer checks they are unchanged and takes them (`Images::take_adopted`), last of its checks.
+    pub adopted: Vec<(ImageKey, PendingClear)>,
+    /// Lane fclr: the clear words it used for an adopted clear whose metadata it did not bind itself
+    /// (metadata address, words); the committer checks the cache holds them still.
+    pub words: Vec<(u64, [u32; 2])>,
 }
 
 /// What a piece took from one planner version: the version, its piece, the ranges (merged), the

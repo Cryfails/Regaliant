@@ -82,22 +82,35 @@ fn thread_main(i: usize, name: &str) {
             crate::thread::std_sleep(Duration::from_millis(50));
             continue;
         }
-        let Some((gn, piece, _s0)) = planner::claim(&|| false) else { continue };
+        let Some(claim) = planner::claim(&|| false) else { continue };
+        let (gn, piece) = (claim.gn, claim.piece.clone());
         let t = Instant::now();
-        let out = record(&mut cp, &piece);
+        let out = record(&mut cp, &piece, claim.view);
         add(C_REC_NS, t.elapsed().as_nanos() as u64);
         planner::complete(gn, piece.id, Box::new(out));
     }
 }
 
 /// Records the packets of `p` into batches of this recorder's executor.
-fn record(cp: &mut Cp, p: &Piece) -> RecOut {
+fn record(cp: &mut Cp, p: &Piece, lifted_view: u64) -> RecOut {
     // (Read before anything is recorded: the committer compares them, draft 1c 4a, 4b, 4e.)
     let tune_gen = super::super::tune::generation();
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let lookup_gen = super::super::images::LOOKUP_GEN.load(Ordering::Acquire);
     cp.core2_load(&p.start.walk, p.part + 1);
-    cp.fe2_set_view(p.want as u32);
+    // The view the recorder's front end 2 checks as of: the piece's planned one, raised to the view
+    // the committer holds now (the waits it passed took in their writers' views, draft 1i
+    // continued) and to what the holds lifted before it raise (promise views, writer views, a new
+    // epoch for a label the CPU wrote, draft 1j). A later epoch is always safe, it costs takes.
+    let mut want = p.want;
+    if let Some(v) = super::super::fe2::view_of("gpu-gfx") {
+        want = want.max(v as u64);
+    }
+    want = want.max(lifted_view);
+    if want > p.want {
+        planner::note_view_raised();
+    }
+    cp.fe2_set_view(want as u32);
     cp.chunk_start();
     cp.core2_rec_begin();
     // (The shared tables a recorder must not change out of order take its piece's changes for the

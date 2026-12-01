@@ -99,6 +99,10 @@ impl Committer {
                 }
             };
             let mut stop = false;
+            // A blocking piece with waits a label can lift (draft 1j, counter a): what its waits are
+            // now, and whether a scan lifted its hold.
+            let lifted = if p.block && p.end == PieceEnd::None && p.waits.iter().any(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5)) { planner::blocking_reached(self.gn, &p) } else { 0 };
+            let slow0 = cp.core2_slow_waits();
             if p.sub != index {
                 count(C_MISS_ORDER);
                 Self::drop_out(out);
@@ -123,9 +127,19 @@ impl Committer {
                         } else {
                             self.commit_piece(cp, &p, out, s0, nbufs);
                             pos = Pos::Mid(p.clone());
+                            if p.barrier && p.cost == 0 && !p.waits.is_empty() {
+                                // (A barrier piece that passed a wait and recorded no command, counted.)
+                                planner::note_barrier_wait();
+                            }
                         }
                     }
                 }
+            }
+            // A wait this piece passed that did not pass at once (blocked, 'M', 'K'): what recorders
+            // took after it rested on a label that may not have been as it was then (draft 1i, support 4).
+            let slow1 = cp.core2_slow_waits();
+            if let Some(cause) = (0..3).find(|&k| slow1[k] > slow0[k]) {
+                planner::redo_after(self.gn, p.id, cause, lifted);
             }
             planner::finish(self.gn);
             if stop {
@@ -164,7 +178,7 @@ impl Committer {
         if !p.versions.list.is_empty() {
             super::copy::add(super::copy::K_NOT_CHECKED, p.versions.list.len() as u64);
         }
-        let (Some(state), Some(packed)) = (out.state, out.packed) else {
+        let (Some(state), Some(mut packed)) = (out.state, out.packed) else {
             // (Nothing was recorded: the whole piece is the committer's.)
             count(C_REC_NONE);
             giveback(out.why);
@@ -184,6 +198,19 @@ impl Committer {
             count(C_CM_PIECES);
             add(C_CM_CMDS, p.cost as u64);
             return;
+        }
+        // The ordering the passed waits left on the committer's executor moves onto the first batch
+        // pushed (a barrier piece that recorded no command left no open batch to carry it), and, while
+        // the latest CP effect with a write is not done, that batch waits for it on the GPU (the cpu_fx
+        // rule): the recorded batches are not ordered after it otherwise.
+        if packed.has_batches() {
+            if packed.add_deps(cp.core2_take_deps()) {
+                planner::note_deps_moved();
+            }
+            let fx = cp.core2_cpu_fx();
+            if fx != 0 {
+                packed.raise_cpu_wait(fx);
+            }
         }
         {
             let _who = exec::who_scope(Who::Piece(p.id));

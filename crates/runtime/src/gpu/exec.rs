@@ -16720,7 +16720,46 @@ pub(super) struct Packed {
     mailbox: std::sync::Arc<Mutex<Vec<Applied>>>,
 }
 
+/// Ordering a wait the committer passed left on its executor, moved onto the next batches a
+/// recorder made (`Exec::core2_take_deps`, `Packed::add_deps`).
+#[derive(Default, Clone, Copy)]
+pub(super) struct Deps {
+    /// (the unfinished compute batch to wait for, why, image work).
+    pub xq: (u64, u32, bool),
+    /// The batch whose CPU actions this one waits for on the GPU.
+    pub cpu_wait: u64,
+}
+
+impl Deps {
+    pub(super) fn is_empty(&self) -> bool {
+        self.xq.0 == 0 && self.cpu_wait == 0
+    }
+}
+
 impl Packed {
+    /// Whether it holds a batch.
+    pub(super) fn has_batches(&self) -> bool {
+        !self.batches.is_empty()
+    }
+
+    /// Raises its first batch's ordering by `d` (`push_packed` applies `Closed::xq` and
+    /// `Closed::cpu_wait`); whether anything moved.
+    pub(super) fn add_deps(&mut self, d: Deps) -> bool {
+        let Some((b, _)) = self.batches.first_mut() else { return false };
+        b.xq.0 = b.xq.0.max(d.xq.0);
+        b.xq.1 |= d.xq.1;
+        b.xq.2 |= d.xq.2;
+        b.cpu_wait = b.cpu_wait.max(d.cpu_wait);
+        !d.is_empty()
+    }
+
+    /// The cpu_fx rule: its first batch waits on the GPU for the CPU action of batch `seq`.
+    pub(super) fn raise_cpu_wait(&mut self, seq: u64) {
+        if let Some((b, _)) = self.batches.first_mut() {
+            b.cpu_wait = b.cpu_wait.max(seq);
+        }
+    }
+
     /// The union of the guest ranges its batches write (core2: the write set of a recorded piece).
     pub(super) fn writes(&self) -> super::ranges::Ranges {
         let mut w = super::ranges::Ranges::new();
@@ -25751,6 +25790,22 @@ impl Exec {
         self.held_run_keys = Some(keys);
         self.held_run_metas = None;
         self.held_claimed.clear();
+    }
+
+    /// Core2: the ordering waits left on this executor (the compute batch to wait for, the CPU
+    /// actions to wait for), taken: it moves onto the first batch of the next recorded piece pushed
+    /// (`Packed::add_deps`). A barrier piece that recorded no command leaves it here, since
+    /// `submit_for` does nothing without an open batch.
+    pub(super) fn core2_take_deps(&mut self) -> Deps {
+        let xq = (std::mem::take(&mut self.xq_dep), std::mem::take(&mut self.xq_why), std::mem::take(&mut self.xq_img));
+        let cw = std::mem::take(&mut self.cpu_wait).max(std::mem::take(&mut self.cpu_dep_seq));
+        Deps { xq, cpu_wait: if cw > done_seq() { cw } else { 0 } }
+    }
+
+    /// Core2, the cpu_fx rule: the batch of this executor's latest CP effect, when its CPU action
+    /// has not run (the batch is not done); else 0.
+    pub(super) fn core2_cpu_fx(&self) -> u64 {
+        if self.cpu_action_seq > done_seq() { self.cpu_action_seq } else { 0 }
     }
 
     /// Core2: a recorder begins a piece. What it keeps for the piece (the CPU reads, the placed

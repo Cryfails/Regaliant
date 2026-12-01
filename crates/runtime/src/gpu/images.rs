@@ -103,6 +103,8 @@ pub type PendingClear = (u64, Option<u32>, Option<u32>, u128);
 
 /// Which test of `Images::take_adopted` failed (lane fclr): none, the shared entry is gone, it changed
 /// with the fast clear value known or not known, an overwrite is pending, or the metadata words differ.
+/// Lane DCL (`Images::take_at_commit` only): `Claimed`, a claim of the entry's metadata by another target
+/// before the image's first use would have moved the entry in stream order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AdoptFail {
     None,
@@ -111,6 +113,15 @@ pub enum AdoptFail {
     ChangedUnknown,
     Overwrite,
     Words,
+    Claimed,
+}
+
+/// One step of `Images::take_at_commit`: an image's clear resolved at its first use (the number of the
+/// piece's metadata claims before it, whether it is an S4 key), or the claim with that index.
+#[derive(Clone, Copy)]
+enum TakeItem {
+    Resolve(ImageKey, u32, bool),
+    Claim(u32),
 }
 
 /// Lane DCL (`tune core2_aclr` 2): a shared fast clear a recorder adopted and left to the committer to resolve
@@ -6302,6 +6313,166 @@ impl Images {
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         AdoptFail::None
+    }
+
+    /// The commit of a recorded piece that left clears to the committer (lane DCL: `defer`, from `tune
+    /// core2_aclr` 2, and `s4`, the images of an ImagePending hit resolved at commit, `tune core2_x3i`). One
+    /// lock covers the tests and the takes; nothing changes unless all tests pass. The adopted entries not in
+    /// `defer` and `words` are tested and removed as `take_adopted` does. A deferred or S4 image has no
+    /// equality test: its entry may be gone (counted), but if present its value must be known, no overwrite
+    /// may be pending on it, and no claim of its metadata by another target may lie in `metas` before its
+    /// first use (`first`, for S4 keys; `Defer::at`). A deferred claim group is simulated in a copy of the
+    /// pending entries (the claim moves the whole-image entries on its metadata under other images to the
+    /// target, merged as `claim_meta` merges them) and must leave a known value and no overwrite. The takes
+    /// follow in stream order, and the clears returned are for the committer to record before the piece's
+    /// batches: each with the words of the latest claim of its metadata before its first use, else the
+    /// cache's. The error is the failing test, and whether it was an S4 key's.
+    pub fn take_at_commit(
+        &mut self,
+        adopted: &[(ImageKey, PendingClear)],
+        words: &[(u64, [u32; 2])],
+        defer: &[Defer],
+        s4: &[ImageKey],
+        metas: &[(ImageKey, u64, [u32; 2])],
+        first: &[(ImageKey, u32)],
+    ) -> Result<Vec<FastClear>, (AdoptFail, bool)> {
+        let plain = |k: &ImageKey| !defer.iter().any(|d| d.key == *k);
+        for (k, e) in adopted.iter().filter(|a| plain(&a.0)) {
+            let cur = self.pending_clears.get(k);
+            if cur != Some(e) {
+                return Err((
+                    match cur {
+                        None => AdoptFail::Gone,
+                        Some(c) if c.1.is_some() => AdoptFail::ChangedKnown,
+                        Some(_) => AdoptFail::ChangedUnknown,
+                    },
+                    false,
+                ));
+            }
+            if self.map.get(k).is_some_and(|i| i.overwritten) {
+                return Err((AdoptFail::Overwrite, false));
+            }
+        }
+        for &(meta, w) in words {
+            if self.meta_of.get(&meta).map(|m| m.1) != Some(w) {
+                return Err((AdoptFail::Words, false));
+            }
+        }
+        // (The steps in stream order: a resolve at 2 * (claims before its first use), a claim at 2 * its index + 1.)
+        let mut items: Vec<(u32, TakeItem)> = Vec::new();
+        for d in defer {
+            match d.claim {
+                None => items.push((2 * d.at, TakeItem::Resolve(d.key, d.at, false))),
+                Some(i) => match metas.get(i as usize) {
+                    Some(m) if m.0 == d.key => items.push((2 * i + 1, TakeItem::Claim(i))),
+                    Some(_) => {}
+                    None => return Err((AdoptFail::ChangedUnknown, false)),
+                },
+            }
+        }
+        for &k in s4 {
+            let Some(&(_, at)) = first.iter().find(|f| f.0 == k) else {
+                return Err((AdoptFail::ChangedUnknown, true));
+            };
+            items.push((2 * at, TakeItem::Resolve(k, at, true)));
+        }
+        items.sort_by_key(|x| x.0);
+        let claims = items.iter().any(|x| matches!(x.1, TakeItem::Claim(_)));
+        let mut sim = if claims { self.pending_clears.clone() } else { Default::default() };
+        let mut gone = 0u64;
+        for &(_, it) in &items {
+            match it {
+                TakeItem::Resolve(k, at, is_s4) => {
+                    let cur = if claims { sim.get(&k).copied() } else { self.pending_clears.get(&k).copied() };
+                    let Some(e) = cur else {
+                        gone += 1;
+                        continue;
+                    };
+                    if e.1.is_none() {
+                        return Err((AdoptFail::ChangedUnknown, is_s4));
+                    }
+                    if self.map.get(&k).is_some_and(|i| i.overwritten) {
+                        return Err((AdoptFail::Overwrite, is_s4));
+                    }
+                    if !self.map.contains_key(&k) || !self.meta_of.contains_key(&e.0) {
+                        return Err((AdoptFail::ChangedUnknown, is_s4));
+                    }
+                    if e.3 == 0 && metas[..(at as usize).min(metas.len())].iter().any(|m| m.1 == e.0 && m.0 != k) {
+                        return Err((AdoptFail::Claimed, is_s4));
+                    }
+                    if claims {
+                        sim.remove(&k);
+                    }
+                }
+                TakeItem::Claim(i) => {
+                    let (t, meta, _) = metas[i as usize];
+                    let others: Vec<ImageKey> = sim.iter().filter(|(k, v)| **k != t && v.0 == meta && v.3 == 0).map(|(k, _)| *k).collect();
+                    if others.iter().any(|o| self.map.get(o).is_some_and(|i| i.overwritten)) {
+                        return Err((AdoptFail::Overwrite, false));
+                    }
+                    for o in others {
+                        if let Some(e) = sim.remove(&o) {
+                            merge_pending(&mut sim, t, e);
+                        }
+                    }
+                    if let Some(e) = sim.remove(&t) {
+                        if e.1.is_none() {
+                            return Err((AdoptFail::ChangedUnknown, false));
+                        }
+                        if self.map.get(&t).is_some_and(|i| i.overwritten) {
+                            return Err((AdoptFail::Overwrite, false));
+                        }
+                        if !self.map.contains_key(&t) || !(e.0 == meta || self.meta_of.contains_key(&e.0)) {
+                            return Err((AdoptFail::ChangedUnknown, false));
+                        }
+                    }
+                }
+            }
+        }
+        // (The entries the recorder resolves itself are still as adopted after the claims' moves.)
+        if claims && adopted.iter().filter(|a| plain(&a.0)).any(|(k, e)| sim.get(k) != Some(e)) {
+            return Err((AdoptFail::Gone, false));
+        }
+        if gone != 0 {
+            super::exec::dcl_add(super::exec::D_COMMIT_GONE, gone);
+        }
+        // All tests passed: the takes.
+        let rule = |upto: usize, meta: u64| metas[..upto.min(metas.len())].iter().rev().find(|m| m.1 == meta).map(|m| m.2);
+        let mut out: Vec<FastClear> = Vec::new();
+        for &(_, it) in &items {
+            match it {
+                TakeItem::Resolve(k, at, _) => {
+                    let mut v = self.take_clears(&[k]);
+                    for c in v.iter_mut() {
+                        if let Some(w) = rule(at as usize, c.meta) {
+                            c.clear = w;
+                        }
+                    }
+                    out.extend(v);
+                }
+                TakeItem::Claim(i) => {
+                    let (t, meta, w) = metas[i as usize];
+                    self.claim_meta(t, meta, w);
+                    let mut v = self.take_clears(&[t]);
+                    for c in v.iter_mut() {
+                        if let Some(w) = rule(i as usize + 1, c.meta) {
+                            c.clear = w;
+                        }
+                    }
+                    out.extend(v);
+                }
+            }
+        }
+        let mut removed = false;
+        for (k, _) in adopted.iter().filter(|a| plain(&a.0)) {
+            removed |= self.pending_clears.remove(k).is_some();
+        }
+        if !adopted.is_empty() && removed {
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Ok(out)
     }
 
     /// The metadata image `k` was last bound with (`meta_now`).

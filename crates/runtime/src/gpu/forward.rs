@@ -838,7 +838,12 @@ pub fn add_version(v: &super::core2::piece::Version, seq: u64) -> u64 {
     let earlier: Arc<[Arc<[u32]>]> = v.earlier.iter().map(|e| Arc::<[u32]>::from(e.as_slice())).collect::<Vec<_>>().into();
     let base = v.dst.0;
     let end = base + v.dst.1;
+    // (Lane OTH, `tune core2_oth` 1 or more: counting only, the wait for the lock.)
+    let tl = if super::core2::oth::on() { super::core2::tsc() } else { 0 };
     let mut g = ENTRIES.write();
+    if tl != 0 {
+        super::core2::oth::note_lock(tl);
+    }
     g.retain(|e| !(e.base < end && base < e.base + 4 * e.words.len() as u64));
     if g.len() >= MAX_ENTRIES {
         g.remove(0);

@@ -15,7 +15,8 @@ use super::recorder::RecOut;
 use super::sets::{Actions, ReadSet, Rerecord};
 use super::versions::{Match, VersionTable, WLog};
 use super::super::exec::{self, Who};
-use super::{po_add, PO_ABSORB, PO_ACTIONS, PO_ADD_RUN, PO_GIVEBACK, PO_PRUNE, PO_SUBMIT, PO_WAITS, PH_CHECK, PH_PUSH, PH_RESULT, PH_RUN, PH_TAKE, PH_TOTAL, ph_add, tsc, C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
+use super::oth;
+use super::{po_add, PO_ABSORB, PO_ACTIONS, PO_ADD_RUN, PO_DROP_OUT, PO_GIVEBACK, PO_PRUNE, PO_RUNX, PO_SUB, PO_SUBMIT, PO_WAITS, PH_CHECK, PH_PUSH, PH_RESULT, PH_RUN, PH_TAKE, PH_TOTAL, ph_add, tsc, C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -174,6 +175,9 @@ pub struct Committer {
     /// X4H: a hard-block piece was passed and no recorded piece since (counts the unclaimed command pieces
     /// behind a hard block).
     after_hard: bool,
+    /// Lane OTH (`tune core2_oth` 1 or more, counting only): the committer ran commands since its last
+    /// `core2_submit` of a piece's check 0.
+    cmds_open: bool,
 }
 
 /// What the committer made of a piece it ran from some packet on: its position write log and what
@@ -185,7 +189,7 @@ struct Ran {
 
 impl Committer {
     pub fn new() -> Committer {
-        Committer { gn: 0, restart: true, vt: VersionTable::default(), after_hard: false }
+        Committer { gn: 0, restart: true, vt: VersionTable::default(), after_hard: false, cmds_open: false }
     }
 
     /// The command processor's state was set from a saved one: the planner's chain is wrong.
@@ -207,6 +211,9 @@ impl Committer {
     pub fn run_submission(&mut self, cp: &mut Cp, index: u64, bufs: &[(u64, u32)], at: Instant) {
         let t0 = Instant::now();
         let tc0 = tsc();
+        // (Lane OTH: `tune core2_oth`, read once for the submission.)
+        let lvl = oth::level();
+        oth::set_on(lvl);
         let mut wait_ns = 0u64;
         cp.submitted_at = Some(at);
         cp.sub_index = index;
@@ -241,6 +248,9 @@ impl Committer {
         let fuse = super::super::tune::core2_fuse() != 0;
         let mut done: Option<planner::Done> = None;
         let mut end_floor: Option<u64> = None;
+        if lvl >= 1 {
+            po_add(PO_SUB, tc0);
+        }
         loop {
             let mut fz = planner::Fused { done: None, now: None, floor: None, lifted: 0, behind: 0 };
             let taken = if fuse {
@@ -326,7 +336,8 @@ impl Committer {
                         let tw = tsc();
                         cp.core2_buffer_end(p.top_buf, nbufs);
                         po_add(PO_WAITS, tw);
-                        pos = Pos::Bufs(p.top_buf + 1);
+                        let old = std::mem::replace(&mut pos, Pos::Bufs(p.top_buf + 1));
+                        Self::drop_pos(old, lvl);
                     }
                     PieceEnd::Submission => stop = true,
                     PieceEnd::None => {
@@ -356,7 +367,8 @@ impl Committer {
                                 add(super::C_BEHIND_HARD_CMDS, p.cost as u64);
                             }
                             self.commit_piece(cp, &p, out, s0, nbufs);
-                            pos = Pos::Mid(p.clone());
+                            let old = std::mem::replace(&mut pos, Pos::Mid(p.clone()));
+                            Self::drop_pos(old, lvl);
                             if p.barrier && p.cost == 0 && !p.waits.is_empty() {
                                 // (A barrier piece that passed a wait and recorded no command, counted.)
                                 planner::note_barrier_wait();
@@ -387,6 +399,7 @@ impl Committer {
                 planner::finish(self.gn);
             }
             po_add(PO_WAITS, tw);
+            oth::drop_piece(p, lvl);
             if stop {
                 break;
             }
@@ -401,10 +414,21 @@ impl Committer {
             exec::hist_prune_front(floor);
             po_add(PO_PRUNE, tp);
         }
+        let tail = if lvl >= 1 { tsc() } else { 0 };
         exec::hist_who(prev_who);
         add(C_CM_NS, t0.elapsed().as_nanos() as u64);
         add(C_CM_WAIT_NS, wait_ns);
+        if lvl >= 1 {
+            po_add(PO_SUB, tail);
+        }
         ph_add(PH_TOTAL, tc0);
+    }
+
+    /// The position the submission left is replaced: a piece it held is dropped (lane OTH counts and times it).
+    fn drop_pos(old: Pos, lvl: u64) {
+        if let Pos::Mid(a) = old {
+            oth::drop_piece(a, lvl);
+        }
     }
 
     /// `VersionTable::absorb`, timed as the committer's "absorb" part of "other".
@@ -430,6 +454,13 @@ impl Committer {
     fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool) -> Ran {
         // (`tune core2_lean` bit 2: the agree and differ counting is skipped.)
         let stats = stats && super::super::tune::core2_lean() & 2 == 0;
+        // (Lane OTH: `tune core2_oth`, read once for the piece. Level 1 and up: the cycles of this call outside
+        // the run are `PO_RUNX`, and the committer has commands in its open batch now.)
+        let lvl = oth::level();
+        let trx = if lvl >= 1 { tsc() } else { 0 };
+        if lvl >= 1 && p.cost > 0 {
+            self.cmds_open = true;
+        }
         let serve = super::super::tune::core2_serve() != 0;
         let mine = serve && p.versions.list.iter().any(|v| v.pos >= from);
         if stats {
@@ -444,16 +475,22 @@ impl Committer {
         let tr = tsc();
         cp.core2_run(from, ((p.to - from) / 4) as u32, p.depth, p.top_buf, nbufs);
         ph_add(PH_RUN, tr);
+        let run_cyc = if lvl >= 1 { tsc().wrapping_sub(tr) } else { 0 };
         if stats {
             super::copy::set_current(None);
         }
         let wlog = if mine { super::super::forward::wlog_take() } else { Vec::new() };
         let m = if stats || mine { Self::verify_versions(p, from, super::super::forward::log_take(), stats) } else { Vec::new() };
+        if lvl >= 1 {
+            // (`po_add` adds now less its start: the start moved on by the run's cycles leaves the rest.)
+            po_add(PO_RUNX, trx.wrapping_add(run_cyc));
+        }
         Ran { wlog, m }
     }
 
     /// The piece passed its checks: push what a recorder made of it, and record the rest.
     fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, s0: u64, nbufs: usize) {
+        let lvl = oth::level();
         let serve = super::super::tune::core2_serve() != 0;
         if serve {
             // (Versions whose batches were pushed since: dated.)
@@ -478,7 +515,12 @@ impl Committer {
             add(if planner::claimable_shape(p) { super::C_SRC_UNREACHED } else { super::C_SRC_OTHER }, p.cost as u64);
             return;
         };
+        // (Lane OTH, level 1 and up: the Box of the result is freed here, timed as part of `PO_DROP_OUT`.)
+        let tbox = if lvl >= 1 { tsc() } else { 0 };
         let mut out = *out;
+        if lvl >= 1 {
+            po_add(PO_DROP_OUT, tbox);
+        }
         count(C_REC_PIECES);
         if !p.versions.list.is_empty() {
             super::copy::add(super::copy::K_NOT_CHECKED, p.versions.list.len() as u64);
@@ -520,6 +562,12 @@ impl Committer {
         // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
         if !(empty && super::super::tune::core2_lean() & 4 != 0) {
             cp.core2_submit();
+            if lvl >= 1 && !empty {
+                oth::note_submit(self.cmds_open, tsc().wrapping_sub(tsu));
+            }
+        }
+        if lvl >= 1 {
+            self.cmds_open = false;
         }
         if empty && super::super::tune::core2_pcount() != 0 {
             SUBMIT_EMPTY_CYC.fetch_add(tsc().wrapping_sub(tsu), Ordering::Relaxed);
@@ -650,6 +698,8 @@ impl Committer {
                 super::giveback_cmds(out.why, (p.cost as u64).saturating_sub(out.cmds));
             }
         }
+        // (The result, its end state and its write log are done with. Lane OTH, level 1 and up: counted and timed.)
+        oth::retire_out(lvl, out, state, rwlog);
     }
 
     /// The planner's copy versions of a piece the committer ran from packet `from` on, against the

@@ -860,8 +860,10 @@ static LAST_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// The lines for the status block (`jobidle::status`): empty with `gate_inst` 0.
 pub fn status_lines() -> String {
     let bits = crate::gpu::tune::gate_inst();
+    // (`tune run_cross`: its line, empty while it is 0.)
+    let rc = crate::gpu::cp::runcross_line();
     if bits == 0 && crate::gpu::tune::par_idle_spin() == 0 {
-        return String::new();
+        return rc;
     }
     let frames = crate::gpu::FRAMES.load(Relaxed);
     let flips = frames.saturating_sub(LAST_FRAMES.swap(frames, Relaxed));
@@ -876,5 +878,6 @@ pub fn status_lines() -> String {
         s += &crate::hle::waitcensus::titlesleep_line(flips);
     }
     s += &parwake_line(flips);
+    s += &rc;
     s
 }

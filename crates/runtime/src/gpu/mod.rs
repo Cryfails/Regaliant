@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 263] = [
+    static ALL: [Tunable; 264] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -301,6 +301,7 @@ pub mod tune {
     Tunable { name: "xq_gwait", env: "DS_XQ_GWAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "par_idle_spin", env: "DS_PAR_IDLE_SPIN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "job_wake", env: "DS_JOB_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "run_cross", env: "DS_RUN_CROSS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2189,6 +2190,16 @@ pub mod tune {
     #[inline]
     pub fn job_wake() -> u64 {
         get(262)
+    }
+
+    /// `run_cross` (test switch): the graphics queue's parallel runs cross more markers, so the CP
+    /// records less serially (`cp::cross_level`, `Cp::plan_scan`). 1: ACQUIRE_MEM, with all partial
+    /// flushes crossed (as `run_events` 2 at least) and DISPATCH_INDIRECT after a crossed event;
+    /// 2: also the context-state push and pop (a chunk starts with the stack). Indirect draws after
+    /// a crossed event still end a run. 0 as before. Live: read at each plan; graphics CP only.
+    #[inline]
+    pub fn run_cross() -> u64 {
+        get(263)
     }
 
     /// `forward_compute` is not 0.

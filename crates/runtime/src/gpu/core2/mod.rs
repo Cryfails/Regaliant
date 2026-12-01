@@ -50,6 +50,61 @@ pub(super) const C_REC_CMDS: usize = 31;
 pub(super) const C_REC_NS: usize = 32;
 const N_COUNTERS: usize = 33;
 
+/// Whether recorders may be recording ahead of the committer now: the write history is kept
+/// while it holds (`exec::hist_*`). Set by the committer at each submission (`tune core2_rec`),
+/// cleared when core2 leaves.
+static AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn recording_ahead() -> bool {
+    AHEAD.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_ahead(on: bool) {
+    if AHEAD.swap(on, Ordering::Relaxed) && !on {
+        super::exec::hist_clear();
+    }
+}
+
+/// Recorder results the committer dropped and recorded the pieces itself, by reason
+/// (`sets::Rerecord`).
+static RERECORDS: [AtomicU64; sets::RERECORDS] = [const { AtomicU64::new(0) }; sets::RERECORDS];
+
+pub(super) fn rerecord(r: sets::Rerecord) {
+    RERECORDS[r as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Commit read hits (check 4g) by writer: a recorded piece, the committer's own batch, another
+/// queue, a CP effect, a CPU write of the committer. Counts and the bytes of the write ranges.
+static HIT_N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static HIT_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Hits whose writer was a recorded piece, by its distance in pieces to the reader: 1, 2 to 3,
+/// 4 to 7, 8 and more.
+static HIT_DIST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(super) fn hit(who: super::exec::Who, reader: u64, bytes: u64) {
+    use super::exec::Who;
+    let k = match who {
+        Who::Piece(w) => {
+            let d = reader.saturating_sub(w);
+            HIT_DIST[match d {
+                0 | 1 => 0,
+                2 | 3 => 1,
+                4..=7 => 2,
+                _ => 3,
+            }]
+            .fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        Who::Committer => 1,
+        Who::Other => 2,
+        Who::CpEffect => 3,
+        Who::CpuWrite => 4,
+    };
+    HIT_N[k].fetch_add(1, Ordering::Relaxed);
+    HIT_BYTES[k].fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// Why recorders gave pieces back (in whole or in part), and how often.
 static GIVEBACKS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 
@@ -81,6 +136,9 @@ pub fn reset() {
     }
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     GIVEBACKS.lock().clear();
+    for x in RERECORDS.iter().chain(HIT_N.iter()).chain(HIT_BYTES.iter()).chain(HIT_DIST.iter()) {
+        x.store(0, Ordering::Relaxed);
+    }
     planner::reset();
     ind::reset();
     copy::reset();

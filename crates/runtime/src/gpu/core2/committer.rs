@@ -12,6 +12,8 @@
 use super::piece::*;
 use super::planner::{self, Take};
 use super::recorder::RecOut;
+use super::sets::{ReadSet, Rerecord};
+use super::super::exec::{self, Who};
 use super::{C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
 use std::sync::Arc;
@@ -51,6 +53,7 @@ impl Committer {
     /// to their slots. Recorders still recording find their piece gone and give theirs back.
     pub fn leave(&mut self) {
         super::copy::RUNNING.store(false, Ordering::Relaxed);
+        super::set_ahead(false);
         planner::leave();
         self.restart = true;
     }
@@ -68,6 +71,10 @@ impl Committer {
         if super::super::tune::core2_rec() != 0 {
             super::recorder::ensure();
         }
+        // (The write history is kept while recorders may record ahead; this thread's pushes are
+        // the committer's.)
+        super::set_ahead(super::super::tune::core2_rec() != 0);
+        let prev_who = exec::hist_who(Who::Committer);
         if self.restart {
             // (From the command processor's own state at this submission's start.)
             self.gn = planner::start(cp.walk_start(), index, bufs);
@@ -79,6 +86,10 @@ impl Committer {
         let nbufs = bufs.len();
         let mut pos = Pos::Start;
         loop {
+            if super::recording_ahead() {
+                // (Entries before the oldest claim a recorder still holds are no longer needed.)
+                exec::hist_prune(planner::history_floor(exec::next_seq()));
+            }
             let (p, out, s0) = match planner::take(self.gn, &mut wait_ns) {
                 Take::Got(p, out, s0) => (p, out, s0),
                 Take::Lost | Take::Timeout => {
@@ -121,6 +132,7 @@ impl Committer {
                 break;
             }
         }
+        exec::hist_who(prev_who);
         add(C_CM_NS, t0.elapsed().as_nanos() as u64);
         add(C_CM_WAIT_NS, wait_ns);
     }
@@ -133,7 +145,7 @@ impl Committer {
     }
 
     /// The piece passed its checks: push what a recorder made of it, and record the rest.
-    fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, _s0: u64, nbufs: usize) {
+    fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, s0: u64, nbufs: usize) {
         let dwords = |from: u64| ((p.to - from) / 4) as u32;
         // (Its timestamps are written: the planner did.)
         cp.core2_set_ts_planned(true);
@@ -161,11 +173,23 @@ impl Committer {
             add(C_CM_CMDS, p.cost as u64);
             return;
         };
-        // The committer's own open batch comes first in the stream; the recorder's batches
-        // follow it, in this order.
+        // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
+        // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
         cp.core2_submit();
-        let (_, last) = super::super::exec::push_packed(packed);
-        cp.core2_adopt(&state, last);
+        if let Some(why) = Self::result_check(p, &out.reads, s0) {
+            // (The result is dropped, no action applied: the committer records the whole piece.)
+            super::rerecord(why);
+            super::super::exec::drop_packed(packed);
+            cp.core2_run(p.from, dwords(p.from), p.depth, p.top_buf, nbufs);
+            count(C_CM_PIECES);
+            add(C_CM_CMDS, p.cost as u64);
+            return;
+        }
+        {
+            let _who = exec::who_scope(Who::Piece(p.id));
+            let (_, last) = super::super::exec::push_packed(packed);
+            cp.core2_adopt(&state, last);
+        }
         add(C_REC_CMDS, out.cmds);
         match out.stopped {
             None => count(C_REC_WHOLE),
@@ -207,6 +231,32 @@ impl Committer {
             let _ = u;
             kcount(K_EXEC_ONLY);
         }
+    }
+
+    /// The checks of draft 1c step 4 on a recorder's result that this slice has (4a tune
+    /// generation, 4b mapping generation, 4e image lookups and pending image work, 4g CPU reads,
+    /// 4h placed ranges); the first that fails. 4c, 4d and 4f come with S3b-3 and S3b-2.
+    fn result_check(p: &Piece, reads: &ReadSet, s0: u64) -> Option<Rerecord> {
+        if reads.tune_gen != super::super::tune::generation() {
+            return Some(Rerecord::TuneChanged);
+        }
+        if reads.map_gen != crate::mem::MAP_GEN.load(Ordering::Acquire) {
+            return Some(Rerecord::MapChanged);
+        }
+        if reads.lookup_gen != super::super::images::LOOKUP_GEN.load(Ordering::Acquire) {
+            return Some(Rerecord::ImageMap);
+        }
+        if !reads.image_keys.is_empty() && super::super::images::pending_hit(&reads.image_keys) {
+            return Some(Rerecord::ImagePending);
+        }
+        if let Some(h) = exec::hist_hit(&reads.cpu, s0) {
+            super::hit(h.who, p.id, h.bytes);
+            return Some(Rerecord::CardData);
+        }
+        if exec::hist_effect_hit(&reads.placed, s0) {
+            return Some(Rerecord::EffectOverlap);
+        }
+        None
     }
 
     /// The checks of a piece before it is committed. True: a miss was found (counted).

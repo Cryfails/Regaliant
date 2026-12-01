@@ -3154,7 +3154,7 @@ impl Exec {
             delta = None;
             self.delta.counts[1] = self.delta.counts[1].wrapping_sub(1);
         }
-        if delta.is_some() && self.held {
+        if delta.is_some() && (self.held || self.rec2) {
             // A held executor's reads and its own clears and reloads, as the
             // full path notes and checks them (`sync_textures`, `held_hit`).
             let used = std::mem::take(&mut self.delta.used);

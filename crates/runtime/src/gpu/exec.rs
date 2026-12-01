@@ -9172,6 +9172,11 @@ impl RangeLog {
         drop(g);
         self.bump_regions(&mask);
         self.notes.fetch_add(1, Ordering::AcqRel);
+        if super::core2::recording_ahead() && self.in_history() {
+            let mut r = super::ranges::Ranges::new();
+            r.insert(w.0, w.1);
+            hist_push(seq, true, r);
+        }
     }
 
     /// Notes the ranges written by batch `seq` (one lock).
@@ -9196,6 +9201,16 @@ impl RangeLog {
         drop(g);
         self.bump_regions(&mask);
         self.notes.fetch_add(1, Ordering::AcqRel);
+        if super::core2::recording_ahead() && self.in_history() {
+            hist_push(seq, true, writes.clone());
+        }
+    }
+
+    /// Whether this log feeds core2's write history (`hist_push`): what submitted batches write,
+    /// and the CP writes deferred to the GPU.
+    #[inline]
+    fn in_history(&self) -> bool {
+        std::ptr::eq(self, &INFLIGHT) || std::ptr::eq(self, &CP_WRITES)
     }
 
     /// Whether a check made while `notes` read `t` may be kept by a memo keyed on it: no note
@@ -9385,6 +9400,129 @@ static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();
 /// range is submitted only after that.
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
+// ---- Core2: the write history (draft 1c) ---------------------------------------------------------
+// While recorders record ahead (`core2::recording_ahead`), every write noted in `INFLIGHT` and
+// `CP_WRITES` (a batch pushed, a CP write deferred to the GPU) is also kept here with its sequence
+// and who made it, and the CPU writes the committer performs at once are noted with the next
+// sequence (`hist_note_cpu`). The committer checks a recorder's CPU reads against the entries from
+// the piece's `s0` on (`hist_hit`) and its placed ranges against the CP effects (`hist_effect_hit`).
+
+/// Who made a history entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Who {
+    /// Another queue's batch (the default of every thread).
+    Other,
+    /// A batch the committer recorded itself.
+    Committer,
+    /// A batch a recorder recorded: its piece.
+    Piece(u64),
+    /// A CP write deferred behind GPU work (`after_gpu`).
+    CpEffect,
+    /// A write the committer performed on the CPU at once.
+    CpuWrite,
+}
+
+thread_local! {
+    static HIST_WHO: std::cell::Cell<Who> = const { std::cell::Cell::new(Who::Other) };
+}
+
+/// This thread's pushes are noted as made by `w` from now on; the previous value.
+pub(super) fn hist_who(w: Who) -> Who {
+    HIST_WHO.with(|c| c.replace(w))
+}
+
+/// Sets this thread's `Who` until it drops.
+pub(super) struct WhoGuard(Who);
+
+impl Drop for WhoGuard {
+    fn drop(&mut self) {
+        hist_who(self.0);
+    }
+}
+
+pub(super) fn who_scope(w: Who) -> WhoGuard {
+    WhoGuard(hist_who(w))
+}
+
+struct HistEntry {
+    seq: u64,
+    who: Who,
+    /// Noted by a write log (`INFLIGHT`, `CP_WRITES`: its pages are marked there); else a CPU write.
+    gpu: bool,
+    ranges: super::ranges::Ranges,
+}
+
+static CORE2_HIST: Mutex<std::collections::VecDeque<HistEntry>> = Mutex::new(std::collections::VecDeque::new());
+
+fn hist_push(seq: u64, gpu: bool, ranges: super::ranges::Ranges) {
+    if ranges.is_empty() {
+        return;
+    }
+    let who = HIST_WHO.with(|c| c.get());
+    CORE2_HIST.lock().push_back(HistEntry { seq, who, gpu, ranges });
+}
+
+/// A write the committer performs on the CPU at once (a CP write with nothing to follow, a label):
+/// noted with the next batch sequence. Not noted unless recorders record ahead.
+pub(super) fn hist_note_cpu(a: u64, n: u64) {
+    if !super::core2::recording_ahead() || n == 0 {
+        return;
+    }
+    let mut r = super::ranges::Ranges::new();
+    r.insert(a, n);
+    CORE2_HIST.lock().push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, ranges: r });
+}
+
+/// Entries older than `floor` go (the oldest `s0` a recorder still holds, `planner::history_floor`).
+pub(super) fn hist_prune(floor: u64) {
+    CORE2_HIST.lock().retain(|e| e.seq >= floor);
+}
+
+/// The history empties (core2 stops or recorders are off).
+pub(super) fn hist_clear() {
+    CORE2_HIST.lock().clear();
+}
+
+/// What a history entry found: who, its sequence, and the bytes of its range that overlapped.
+pub(super) struct HistHit {
+    pub who: Who,
+    pub seq: u64,
+    pub bytes: u64,
+}
+
+/// The first entry from sequence `s0` on that `kind` (who, written through a write log) accepts and
+/// that overlaps `reads`.
+/// Entries of the write logs are looked at only when a page or 4 MiB mark of `INFLIGHT` or
+/// `CP_WRITES` is at `s0` or later over some range (`RangeLog::may_overlap`: the marks hold the
+/// highest sequence that wrote there); CPU writes are always looked at.
+fn hist_find(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool) -> bool) -> Option<HistHit> {
+    if reads.is_empty() {
+        return None;
+    }
+    let v: Vec<(u64, u64)> = reads.iter().collect();
+    let since = s0.saturating_sub(1);
+    let marked = INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since);
+    let g = CORE2_HIST.lock();
+    for e in g.iter().filter(|e| e.seq >= s0 && kind(e.who, e.gpu) && (marked || !e.gpu)) {
+        for (a, n) in e.ranges.iter() {
+            if reads.overlaps(a, n) {
+                return Some(HistHit { who: e.who, seq: e.seq, bytes: n });
+            }
+        }
+    }
+    None
+}
+
+/// Check 4g (draft 1c): a write after the piece's claim over a range it read on the CPU.
+pub(super) fn hist_hit(reads: &super::ranges::Ranges, s0: u64) -> Option<HistHit> {
+    hist_find(reads, s0, |_, _| true)
+}
+
+/// Check 4h: a CP effect or a CPU write of the committer after the claim over a range it placed.
+pub(super) fn hist_effect_hit(placed: &super::ranges::Ranges, s0: u64) -> bool {
+    hist_find(placed, s0, |w, gpu| w == Who::CpEffect || !gpu).is_some()
+}
+
 /// The crossed label writes among `CP_WRITES` (`tune rc3_label` 1, 3 and 4; noted beside it, never
 /// instead): a batch whose binding hits one may be ordered on the GPU (`Exec::cpw_after`).
 static LBL_WRITES: RangeLog = RangeLog::new(&LBL_WRITES_SPAN);
@@ -18866,6 +19004,11 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        // (Core2: a recorder keeps what it placed, `past_ranges`; the committer checks it against
+        // the CP effects and CPU writes since its claim, check 4h.)
+        if self.rec2 && size != 0 {
+            self.past_ranges.push((base, base.saturating_add(size)));
+        }
         if super::runcensus::active() {
             return self.fe2_place_rc(base, size, written);
         }
@@ -20520,8 +20663,8 @@ impl Exec {
         }
         let t2 = tsc();
         // (Read on the CPU now: checked when held work settles, as a
-        // preparation's reads are.)
-        if self.held {
+        // preparation's reads are; a core2 recorder's: at its commit.)
+        if self.held || self.rec2 {
             self.held_reads.extend_from_slice(reads);
             self.note_kinds(2, reads.len());
         }
@@ -21382,7 +21525,8 @@ impl Exec {
     pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
         let mut clk = PreClock::start();
         // Over `pre_max`: read in place.
-        let shares = self.shares_pre && !self.batch_c;
+        // (A core2 recorder shares no copy: the shared table is the committer's, `precache`.)
+        let shares = self.shares_pre && !self.batch_c && !self.rec2;
         if size == 0 || size > super::tune::pre_max() || self.pre_failed {
             return None;
         }
@@ -21404,6 +21548,9 @@ impl Exec {
         let pending = self.overlaps_pending(&r);
         if pending || CP_WRITES.latest(&r).is_some() {
             return None;
+        }
+        if self.rec2 {
+            self.held_reads.push((base, size));
         }
         let al = base & !15;
         let bias = base - al;
@@ -22330,6 +22477,7 @@ impl Exec {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             self.submit_for("effect");
             if let Some(w) = write {
+                let _who = who_scope(Who::CpEffect);
                 journal_note_one(w, &self.name);
                 if !ordered {
                     f7_fx_note(self.last_seq, w);
@@ -22364,6 +22512,7 @@ impl Exec {
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
             if let Some(w) = write {
+                let _who = who_scope(Who::CpEffect);
                 journal_note_one(w, &self.name);
                 if !ordered {
                     f7_fx_note(seq, w);
@@ -22394,6 +22543,7 @@ impl Exec {
         } else {
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
+                hist_note_cpu(w.0, w.1);
             }
             f();
             None
@@ -22496,6 +22646,7 @@ impl Exec {
             return None;
         }
         let note_all = |s: &mut Self, seq: u64| {
+            let _who = who_scope(Who::CpEffect);
             for &(a, n, ordered) in writes {
                 let w = (a, n);
                 journal_note_one(w, &s.name);
@@ -22542,6 +22693,7 @@ impl Exec {
         } else {
             for w in writes {
                 journal_note_one((w.0, w.1), &self.name);
+                hist_note_cpu(w.0, w.1);
             }
             f();
             None
@@ -22722,7 +22874,7 @@ impl Exec {
     /// work was writing, e.g. the ranges of unbounded global-pointer
     /// bindings: ~2 needless waits of 5-7 ms per frame in the courtyard).
     pub fn sync_textures(&mut self, textures: &[((u64, u64), super::desc::Tsharp)], why: usize) -> bool {
-        if self.held {
+        if self.held || self.rec2 {
             // Textures are taken from guest memory as it is now.
             self.held_reads.extend(textures.iter().map(|x| x.0));
             self.note_kinds(1, textures.len());
@@ -22870,6 +23022,22 @@ impl Exec {
                 self.stop(WAIT_WHY[why.min(5)]);
                 return true;
             }
+            // (Not the held pages' release, not a home's write-back: both change shared state, so
+            // a read that needs one is given back. A page front end 4 holds is released by a
+            // read; the lean memo `c4_reads_known` is per thread and a recorder never fills it,
+            // so the test is the page itself, `c4_any_held`.)
+            if reads.iter().any(|&(a, n)| super::fe2::c4_any_held(a, a.saturating_add(n.max(1)))) {
+                self.stop("held page");
+                return true;
+            }
+            if super::homes::any_stale(reads) {
+                self.stop("home");
+                return true;
+            }
+            // Read now, checked at the commit against everything pushed or written since the claim
+            // (`core2::committer`, check 4g). No wait, no release, no write-back.
+            self.held_reads.extend_from_slice(reads);
+            return false;
         }
         if super::tune::title_waits() != 0 {
             super::titlemap::sample_check(reads);
@@ -24780,10 +24948,12 @@ impl Exec {
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
-        if held_ok {
+        if held_ok || self.rec2 {
             self.held_reads.push((base, size));
             self.note_kinds(2, 1);
-            HELD_SNAPS[0].fetch_add(1, Ordering::Relaxed);
+            if held_ok {
+                HELD_SNAPS[0].fetch_add(1, Ordering::Relaxed);
+            }
         }
         // (Kept for later copies of the range in the batch to reuse; a copy
         // that must be taken anew each time is never looked up: front end
@@ -25860,7 +26030,7 @@ impl Exec {
     /// Guest ranges a held executor read on the CPU (`kind`: an
     /// index into `HELD_READ_KINDS`).
     pub fn note_held_reads(&mut self, reads: &[(u64, u64)], kind: u8) {
-        if self.held {
+        if self.held || self.rec2 {
             self.held_reads.extend_from_slice(reads);
             self.note_kinds(kind, reads.len());
         }
@@ -26496,7 +26666,7 @@ impl Exec {
                 super::drawtrace::note_stage(d, p.code_hash, &found.reads, &found.words, &p.sgpr_data, kind);
             }
         }
-        if self.held {
+        if self.held || self.rec2 {
             self.held_reads.extend_from_slice(&found.reads);
             self.note_kinds(2, found.reads.len());
         }

@@ -9440,6 +9440,84 @@ thread_local! {
 pub(super) fn rd_cp_ind(on: bool) {
     RD_CP_IND.with(|c| c.set(on));
 }
+/// `tune rd_name` (test instrument): a claimed write range of a batch with the writer and how its size was derived.
+#[derive(Clone, Copy)]
+struct RdClaim {
+    base: u64,
+    size: u64,
+    /// The writer's program address; 0: not a shader (`kind` says what).
+    prog: u64,
+    how: &'static str,
+    kind: &'static str,
+}
+impl RdClaim {
+    fn who(&self) -> String {
+        if self.prog != 0 { format!("{:#x}", self.prog) } else { self.kind.to_string() }
+    }
+}
+/// `tune rd_name`: the claims by batch sequence (pruned of retired batches while it is on).
+static RD_CLAIMS: Mutex<Option<HashMap<u64, Vec<RdClaim>>>> = Mutex::new(None);
+/// Logged `rdname wait` lines (reset by the status while the tunable is 0).
+static RD_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// The waited read addresses of this flip and the last one: (flip, this, previous).
+static RD_FLIPS: Mutex<(u64, Option<HashSet<u64>>, Option<HashSet<u64>>)> = Mutex::new((0, None, None));
+/// One read range's waits in the status window.
+struct RdAgg {
+    n: u64,
+    us: u64,
+    prev: u64,
+    writer: String,
+    claim: Option<(u64, u64, &'static str)>,
+}
+/// (waits, us, by read address and size) of the status window.
+static RD_WIN: Mutex<Option<(u64, u64, HashMap<(u64, u64), RdAgg>)>> = Mutex::new(None);
+/// A draw-site read wait's writer, found before the wait.
+struct RdPre {
+    r: (u64, u64),
+    seq: u64,
+    queue: String,
+    claim: Option<RdClaim>,
+}
+#[inline(always)]
+fn rdname_on() -> bool {
+    super::tune::rd_name() != 0
+}
+/// `tune rd_name`: the claims of batch `seq` noted.
+fn rd_register(seq: u64, v: &[RdClaim]) {
+    if v.is_empty() {
+        return;
+    }
+    let mut g = RD_CLAIMS.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 512 {
+        let d = done_seq();
+        m.retain(|&s, _| s + 16 > d);
+    }
+    m.entry(seq).or_default().extend_from_slice(v);
+}
+fn rd_overlap(v: &[RdClaim], r: (u64, u64)) -> Option<RdClaim> {
+    v.iter().copied().filter(|c| c.base < r.0 + r.1 && r.0 < c.base + c.size).max_by_key(|c| c.size)
+}
+/// The `rdname:` status line of the window (reset by it); empty while the tunable is 0.
+pub(super) fn rdname_status() -> String {
+    if !rdname_on() {
+        RD_LOGGED.store(0, Ordering::Relaxed);
+        *RD_WIN.lock() = None;
+        return String::new();
+    }
+    let (n, us, by) = RD_WIN.lock().take().unwrap_or_default();
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1.us.cmp(&a.1.us));
+    let top: Vec<String> = v
+        .iter()
+        .take(3)
+        .map(|((a, sz), g)| {
+            let (cb, cs, how) = g.claim.unwrap_or((0, 0, "unknown"));
+            format!("{a:#x}+{sz:#x} {} waits {:.2} ms writer {} claim {cb:#x}+{cs:#x} by {how} prev {:.0}%", g.n, g.us as f64 / 1000.0, g.writer, 100.0 * g.prev as f64 / g.n.max(1) as f64)
+        })
+        .collect();
+    format!("    rdname: draw waits over 0.5 ms {n} ({:.2} ms) | top: {}\n", us as f64 / 1000.0, if top.is_empty() { "none".to_string() } else { top.join("; ") })
+}
 /// The census counts (`run_cross` >= 3).
 #[inline(always)]
 fn rd_on() -> bool {
@@ -14793,6 +14871,11 @@ pub struct Exec {
     /// range of each narrowed binding with its other version (`tw_narrow`).
     pending_alt: super::ranges::Ranges,
     tw_map: std::collections::HashMap<(u64, u64), (u64, u64)>,
+    /// `tune rd_name`: the claimed writes of the batch being recorded, the kind the coming `note_write` is, and the
+    /// read the last draw-site wait was logged for.
+    rd_claims: Vec<RdClaim>,
+    rd_kind: &'static str,
+    pub(super) rd_culprit: Option<(u64, u64)>,
     /// Actions of the batch being recorded.
     actions: Vec<Action>,
     checks: Vec<verify::Check>,
@@ -16412,6 +16495,8 @@ struct Closed {
     writes: super::ranges::Ranges,
     /// `Exec::pending_alt` of the batch (`tune title_waits`: empty while it is 0): what `TW_ALT` notes.
     tw_alt: super::ranges::Ranges,
+    /// `Exec::rd_claims` of the batch (`tune rd_name`).
+    rd: Vec<RdClaim>,
     checks: Vec<verify::Check>,
     shaders: Vec<u64>,
     /// `Exec::watch_tags` of the batch.
@@ -16620,6 +16705,9 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         super::precache::submitted(&b.shared, seq);
         super::resident::submitted(&b.res_pages, seq);
         INFLIGHT.note_ranges(seq, &b.writes);
+        if rdname_on() {
+            rd_register(seq, &b.rd);
+        }
         if super::tune::title_waits() != 0 {
             TW_ALT.note_ranges(seq, &b.tw_alt);
             super::titlemap::note_region_bumps(&b.writes);
@@ -17102,6 +17190,9 @@ impl Exec {
                 pending_log: Vec::new(),
                 pending_alt: Default::default(),
                 tw_map: Default::default(),
+                rd_claims: Vec::new(),
+                rd_kind: "other",
+                rd_culprit: None,
                 actions: Vec::new(),
                 checks: Vec::new(),
                 inflight: Default::default(),
@@ -17992,7 +18083,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -18162,6 +18253,9 @@ impl Exec {
         let writes = std::mem::take(&mut self.pending);
         self.pending_log.clear();
         INFLIGHT.note_ranges(seq, &writes);
+        if rdname_on() {
+            rd_register(seq, &std::mem::take(&mut self.rd_claims));
+        }
         let alt = std::mem::take(&mut self.pending_alt);
         self.tw_map.clear();
         if super::tune::title_waits() != 0 {
@@ -18248,6 +18342,7 @@ impl Exec {
         self.pending_log.clear();
         self.pending_alt.clear();
         self.tw_map.clear();
+        self.rd_claims.clear();
         self.wb_class = 0;
         self.pending_promises.clear();
         self.shared_pending.clear();
@@ -18553,6 +18648,7 @@ impl Exec {
         self.barrier_wanted = false;
         self.dispatched = false;
         for (a, n) in written {
+            self.rd_kind = "copy";
             self.note_write(a, n);
         }
     }
@@ -22200,6 +22296,9 @@ impl Exec {
                     f7_fx_note(self.last_seq, w);
                 }
                 INFLIGHT.note(self.last_seq, w);
+                if rdname_on() {
+                    rd_register(self.last_seq, &[RdClaim { base: w.0, size: w.1, prog: 0, how: "other", kind: "cp_effect" }]);
+                }
                 if super::tune::title_waits() != 0 {
                     TW_ALT.note(self.last_seq, w);
                 }
@@ -22231,6 +22330,9 @@ impl Exec {
                     f7_fx_note(seq, w);
                 }
                 INFLIGHT.note(seq, w);
+                if rdname_on() {
+                    rd_register(seq, &[RdClaim { base: w.0, size: w.1, prog: 0, how: "other", kind: "cp_effect" }]);
+                }
                 if super::tune::title_waits() != 0 {
                     TW_ALT.note(seq, w);
                 }
@@ -22362,6 +22464,9 @@ impl Exec {
                     f7_fx_note(seq, w);
                 }
                 INFLIGHT.note(seq, w);
+                if rdname_on() {
+                    rd_register(seq, &[RdClaim { base: w.0, size: w.1, prog: 0, how: "other", kind: "cp_effect" }]);
+                }
                 if super::tune::title_waits() != 0 {
                     TW_ALT.note(seq, w);
                 }
@@ -22829,6 +22934,7 @@ impl Exec {
         } else {
             None
         };
+        let mut rd_pre = if rdname_on() && why == SYNC_DRAW_READS && self.would_wait(reads) { self.rd_pre(reads) } else { None };
         self.fwd_stage = why == SYNC_CS_READS;
         self.sync_why = why;
         let waited = self.sync_for_reads(reads);
@@ -22846,6 +22952,9 @@ impl Exec {
             }
         }
         if let Some(t0) = waited {
+            if let Some(pre) = rd_pre.take() {
+                self.rd_wait_note(t0.elapsed().as_micros() as u64, pre);
+            }
             WAIT_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             WAIT_NS[1].fetch_add(1, Ordering::Relaxed);
             if place_census_mode() != 0 {
@@ -23889,6 +23998,9 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if rdname_on() {
+            self.rd_note(a, n);
+        }
         if !self.lbl_union.is_empty() && self.lbl_union.overlaps(a, n) {
             self.lbl_union.remove(a, n);
         }
@@ -23904,6 +24016,87 @@ impl Exec {
         self.clean_evict(std::iter::once((a, n)));
         if verify::enabled() {
             self.pending_log.push((a, n));
+        }
+    }
+
+    /// `tune rd_name`: a claimed range of the batch being recorded (bounded).
+    fn rd_claim(&mut self, base: u64, size: u64, prog: u64, how: &'static str, kind: &'static str) {
+        if self.rd_claims.len() < 4096 {
+            self.rd_claims.push(RdClaim { base, size, prog, how, kind });
+        }
+    }
+
+    /// `tune rd_name`: `note_write` of a range no binding claimed (a copy, fill, CP write, or a replayed note).
+    fn rd_note(&mut self, a: u64, n: u64) {
+        let kind = std::mem::replace(&mut self.rd_kind, "other");
+        if self.rd_claims.iter().rev().take(64).any(|c| c.base == a && c.size == n) {
+            return;
+        }
+        let prog = self.noting;
+        self.rd_claim(a, n, prog, "other", if prog != 0 { "shader" } else { kind });
+    }
+
+    /// `tune rd_name`: the writer of the first of `reads` the batch waits for, before the wait.
+    fn rd_pre(&mut self, reads: &[(u64, u64)]) -> Option<RdPre> {
+        let done = done_seq();
+        let left = super::forward::uncovered(reads);
+        left.as_deref().unwrap_or(reads).iter().find_map(|&r| {
+            if self.pending.overlaps(r.0, r.1) {
+                return Some(RdPre { r, seq: 0, queue: self.name.clone(), claim: rd_overlap(&self.rd_claims, r) });
+            }
+            let (seq, queue) = match self.inflight.latest(&[r], done) {
+                Some(s) => (s, self.name.clone()),
+                None => (INFLIGHT.latest(&[r])?, "another queue".to_string()),
+            };
+            let claim = RD_CLAIMS.lock().as_ref().and_then(|m| m.get(&seq)).and_then(|v| rd_overlap(v, r));
+            Some(RdPre { r, seq, queue, claim })
+        })
+    }
+
+    /// `tune rd_name`: a draw-site read wait over 0.5 ms: the window's tally and, for the first 40, the line.
+    fn rd_wait_note(&mut self, us: u64, pre: RdPre) {
+        if us <= 500 {
+            return;
+        }
+        let flip = super::FRAMES.load(Ordering::Relaxed);
+        let prev = {
+            let mut g = RD_FLIPS.lock();
+            if g.0 != flip {
+                g.2 = g.1.take();
+                g.0 = flip;
+            }
+            let p = g.2.as_ref().is_some_and(|h| h.contains(&pre.r.0));
+            g.1.get_or_insert_with(HashSet::new).insert(pre.r.0);
+            p
+        };
+        let (who, claim) = match &pre.claim {
+            Some(c) => (c.who(), Some((c.base, c.size, c.how))),
+            None => ("unknown".to_string(), None),
+        };
+        {
+            let mut g = RD_WIN.lock();
+            let w = g.get_or_insert_with(Default::default);
+            w.0 += 1;
+            w.1 += us;
+            let e = w.2.entry(pre.r).or_insert_with(|| RdAgg { n: 0, us: 0, prev: 0, writer: who.clone(), claim });
+            e.n += 1;
+            e.us += us;
+            e.prev += prev as u64;
+        }
+        if RD_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+            let seq = if pre.seq == 0 { "this".to_string() } else { pre.seq.to_string() };
+            let (cb, cs, how) = claim.unwrap_or((0, 0, "unknown"));
+            crate::info!(
+                "gpu[{}]: rdname wait {us} us read {:#x}+{:#x} by shaders {:#x} {:#x} | writer batch {seq} {} prog {who} claim {cb:#x}+{cs:#x} by {how} | prev flip same addr {}",
+                self.name,
+                pre.r.0,
+                pre.r.1,
+                self.sync_readers[0],
+                self.sync_readers[1],
+                pre.queue,
+                if prev { "yes" } else { "no" }
+            );
+            self.rd_culprit = Some(pre.r);
         }
     }
 
@@ -24116,6 +24309,7 @@ impl Exec {
                 self.dispatched = false;
             }
         }
+        self.rd_kind = "cp_write";
         self.note_write(a, bytes);
         if label.is_some() && rd_on() {
             self.lbl_track((a, bytes), true);
@@ -25907,6 +26101,9 @@ impl Exec {
             super::precache::submitted(&b.shared, seq);
             super::resident::submitted(&b.res_pages, seq);
             INFLIGHT.note_ranges(seq, &b.writes);
+            if rdname_on() {
+                rd_register(seq, &b.rd);
+            }
             if super::tune::title_waits() != 0 {
                 TW_ALT.note_ranges(seq, &b.tw_alt);
                 super::titlemap::note_region_bumps(&b.writes);
@@ -26240,6 +26437,8 @@ impl Exec {
                             Some(n) => n,
                             None => mapping(base).map(|(_, e)| (e - base).min(UNBOUNDED_MAX)).unwrap_or(0),
                         };
+                        // (`tune rd_name`: how the claimed size came to be.)
+                        let mut how: &'static str = if !sized_by { "mapping_end_unsized" } else if matches!(res_i, Resolved::Buffer(_)) { "records_x_stride" } else { "declared_size" };
                         // An unbounded base pointer reads at most to the end of
                         // the engine allocation it points into: the page
                         // allocator's record holding it (`engine::record_extent`,
@@ -26253,6 +26452,7 @@ impl Exec {
                                     en::unb_count(en::UNB_REC_BEFORE, size);
                                     en::unb_count(en::UNB_REC_AFTER, e - base);
                                     size = e - base;
+                                    how = "unb_bound_record_extent";
                                 }
                                 Some(_) => {}
                                 None => en::unb_count(en::UNB_LEFT, 1),
@@ -26548,6 +26748,7 @@ impl Exec {
                             if let Some((_, end, _)) = mapping_run(base, base & !(window_bytes() - 1), (base + size).next_multiple_of(window_bytes())) {
                                 if end > base && end < base + size {
                                     size = end - base;
+                                    how = "mapping_end_clipped";
                                     span = self::span(base, size);
                                 }
                             }
@@ -26573,6 +26774,9 @@ impl Exec {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                 let noted = self.tw_narrow(base, size, sized_by, p.addr, i as u32);
                                 bound.writes.push((base, noted));
+                                if rdname_on() {
+                                    self.rd_claim(base, noted, p.addr, if noted != size { "arena_narrowed" } else { how }, "shader");
+                                }
                                 if dsw!(self, write_journal, write_journal_on()) {
                                     let marks = found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks);
                                     journal_write(base, size, &self.name, p.addr, i as u32, if from_mirror.is_some() { "mirrored" } else { "home" }, marks && from_mirror.is_some());
@@ -26625,6 +26829,9 @@ impl Exec {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                         let noted = self.tw_narrow(base, size, sized_by, p.addr, i as u32);
                                         bound.writes.push((base, noted));
+                                        if rdname_on() {
+                                            self.rd_claim(base, noted, p.addr, if noted != size { "arena_narrowed" } else { how }, "shader");
+                                        }
                                         if dsw!(self, write_journal, write_journal_on()) {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
                                         }
@@ -27786,6 +27993,9 @@ impl Exec {
             for &(b, n) in &j.writes {
                 super::forward::written(b, n);
                 self.pending.insert(b, n);
+                if rdname_on() {
+                    self.rd_claim(b, n, addr, "replayed_note", "shader");
+                }
                 if super::tune::title_waits() != 0 {
                     let (x, m) = self.tw_alt_for(b, n);
                     self.pending_alt.insert(x, m);
@@ -28544,6 +28754,7 @@ impl Exec {
                     if !zeroed.is_empty() {
                         self.clear_images_zero(&zeroed);
                     }
+                    self.rd_kind = "fill";
                     self.note_write(base, len);
                     if lazy_barriers() {
                         self.dispatched = true;
@@ -29236,6 +29447,9 @@ impl Exec {
                     self.note_open_write(b, n);
                 }
                 self.pending.insert(b, n);
+                if rdname_on() {
+                    self.rd_claim(b, n, p.addr, "replayed_note", "shader");
+                }
                 if super::tune::title_waits() != 0 {
                     let (x, m) = self.tw_alt_for(b, n);
                     self.pending_alt.insert(x, m);

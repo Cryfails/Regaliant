@@ -1587,7 +1587,9 @@ fn x3_tripped() -> bool {
 static RC_SNAP: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 /// The `tune run_guard` counters (`exec::RUN_GUARD_N`) and the level-3 read census (`exec::L3_READS`,
 /// checked and unchecked by site) at the last status line.
-static RG_SNAP: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static RG_SNAP: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// `exec::RC3_N` at the last status line.
+static RC3_SNAP: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 static L3_SNAP: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Counts a chunk dropped at its turn by its reason.
@@ -1643,7 +1645,7 @@ pub fn runcross_line() -> String {
         n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64 / f
     }).collect();
     let guard = format!(
-        " | guard mode {} | guarded {:.2} | stops {:.2} (fill {:.2} dispatch {:.2} storage {:.2} draw {:.2} meta {:.2} resolve {:.2}) | cp notes {:.2} | cancels {:.2} | would stop {:.2} would cancel {:.2}",
+        " | guard mode {} | guarded {:.2} | stops {:.2} (fill {:.2} dispatch {:.2} storage {:.2} draw {:.2} meta {:.2} resolve {:.2}) | cp notes {:.2} | cancels {:.2} | would stop {:.2} would cancel {:.2} | narrow pass storage {:.2} draw {:.2} dispatch {:.2} | ow would {:.2}",
         super::tune::run_guard(),
         rg[0],
         rg[1..7].iter().sum::<f64>(),
@@ -1656,7 +1658,11 @@ pub fn runcross_line() -> String {
         rg[7],
         rg[8],
         rg[9],
-        rg[10]
+        rg[10],
+        rg[11],
+        rg[12],
+        rg[13],
+        rg[14]
     );
     let names = ["ind", "idx", "vtx", "tex", "const", "plan", "other"];
     let reads: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{n} {:.2}/{:.2}", l3[2 * i], l3[2 * i + 1])).collect();
@@ -1664,6 +1670,36 @@ pub fn runcross_line() -> String {
         let n = c.load(Ordering::Relaxed);
         n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64 / f
     }).collect();
+    // (`tune rc3_label`'s counters, per flip; the times in ms.)
+    let r3: Vec<f64> = super::exec::RC3_N.iter().zip(RC3_SNAP.iter()).map(|(c, s)| {
+        let n = c.load(Ordering::Relaxed);
+        n.saturating_sub(s.swap(n, Ordering::Relaxed)) as f64 / f
+    }).collect();
+    use super::exec::*;
+    let rc3 = format!(
+        " | grouped {:.2} turns {:.2} lbl bnd {:.2} | dfr lbl {:.2}/{:.2}ms other {:.2}/{:.2}ms | lbl gpuwait {:.2} (desc {:.2} ind {:.2} fe2 {:.2}) fb {:.2} | bind hits {:.2} sync {:.2} waits {:.2}/{:.2}ms stops {:.2} gpu {:.2} back {:.2} | drains {:.2}/{:.2}ms",
+        r3[R3_GROUPED],
+        r3[R3_TURNS],
+        r3[R3_BND],
+        r3[R3_DFR_LBL],
+        r3[R3_DFR_LBL_NS] / 1e6,
+        r3[R3_DFR_OTH],
+        r3[R3_DFR_OTH_NS] / 1e6,
+        r3[R3_GPUWAIT],
+        r3[R3_HITS],
+        r3[R3_HITS + 1],
+        r3[R3_HITS + 2],
+        r3[R3_FALLBACK],
+        r3[R3_BIND_HITS],
+        r3[R3_BIND_SYNC],
+        r3[R3_BIND_WAITS],
+        r3[R3_BIND_WAIT_NS] / 1e6,
+        r3[R3_BIND_STOPS],
+        r3[R3_BIND_GPU],
+        r3[R3_BIND_BACK],
+        r3[R3_DRAINS],
+        r3[R3_DRAIN_NS] / 1e6
+    );
     let l3reads = format!(
         " | l3reads {} | rc3 mask {} | rc3 label {} entries {:.2} gpu {:.2} after {:.2} early {:.2}",
         reads.join(" "),
@@ -1673,7 +1709,7 @@ pub fn runcross_line() -> String {
         lbl[1],
         lbl[2],
         lbl[3]
-    );
+    ) + &rc3;
     format!(
         "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check} | cutback {:.2} ({}) | selfwait folded {:.2} | closed at selfwait {:.2} | submits at selfwait {:.2} | cpw crossed {:.2} | release crossed {:.2} | watchdog {}{guard}{l3reads}
 ",
@@ -4644,10 +4680,16 @@ impl Cp {
     /// other queues as that does); 2: written now by the CPU (a test: the GPU work before it may not have
     /// completed).
     fn apply_labels(&mut self, entries: Vec<super::par::LabelEntry>, mode: u8) {
+        if mode == 3 {
+            return self.apply_labels_grouped(entries);
+        }
+        if !entries.is_empty() {
+            super::exec::RC3_N[super::exec::R3_TURNS].fetch_add(1, Ordering::Relaxed);
+        }
         for en in entries {
             let super::par::LabelEntry { a, vals, label, eop, at, name } = en;
             let len = 4 * vals.len() as u64;
-            if mode == 2 {
+            if mode == 2 || mode == 4 {
                 super::joins::cp_event();
                 super::replay::note_cp_write(a, len);
                 super::forward::written(a, len);
@@ -4657,6 +4699,9 @@ impl Cp {
                 super::fe2::invalidate(a, len);
                 note_write(&name, a, label.map_or(vals[0] as u64, |l| l.0), at);
                 RC_LBL[3].fetch_add(1, Ordering::Relaxed);
+                if mode == 4 {
+                    self.drain_label();
+                }
                 continue;
             }
             // (A WRITE_DATA follows the GPU work only after a flush or acquire, which the crossed marker
@@ -4665,6 +4710,10 @@ impl Cp {
                 self.fence_pending = true;
             }
             let nm = name.clone();
+            // (Noted in `LBL_WRITES` too, for the counters.)
+            if let Some(e) = self.exec.as_mut() {
+                e.lbl_mark(true);
+            }
             let seq = self.effect(
                 eop,
                 Some((a, len)),
@@ -4675,10 +4724,89 @@ impl Cp {
                     note_write(&nm, a, label.map_or(vals[0] as u64, |l| l.0), at);
                 }),
             );
+            if let Some(e) = self.exec.as_mut() {
+                e.lbl_mark(false);
+            }
+            if seq.is_some() {
+                super::exec::RC3_N[super::exec::R3_BND].fetch_add(1, Ordering::Relaxed);
+            }
             if let (Some(s), Some((v, bytes))) = (seq, label) {
                 promise(s, a, v, bytes, true, self.fe2_promise_view());
             }
             RC_LBL[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `tune rc3_label` 3: the label writes of a chunk's turn (or a stretch's), all attached at once: one
+    /// batch boundary and one CPU action, run when the batch completed (`Exec::after_gpu_group`), each
+    /// label promised to the other queues as `apply_labels` does. Not busy or held: one by one, as 1.
+    fn apply_labels_grouped(&mut self, entries: Vec<super::par::LabelEntry>) {
+        use super::exec::*;
+        if entries.is_empty() {
+            return;
+        }
+        if self.held.is_some() || !self.exec.as_ref().is_some_and(|e| e.busy()) {
+            return self.apply_labels(entries, 1);
+        }
+        RC3_N[R3_TURNS].fetch_add(1, Ordering::Relaxed);
+        RC3_N[R3_GROUPED].fetch_add(entries.len() as u64, Ordering::Relaxed);
+        RC_LBL[2].fetch_add(entries.len() as u64, Ordering::Relaxed);
+        let mut writes = Vec::with_capacity(entries.len());
+        let mut promises = Vec::new();
+        let mut acts = Vec::with_capacity(entries.len());
+        for en in entries {
+            let super::par::LabelEntry { a, vals, label, eop, at, name } = en;
+            let len = 4 * vals.len() as u64;
+            // (As `effect` does for each write.)
+            super::joins::cp_event();
+            super::replay::note_cp_write(a, len);
+            super::forward::written(a, len);
+            if super::smalltrack::on() {
+                super::smalltrack::cp_write(a, len, false);
+            }
+            writes.push((a, len, !eop));
+            if let Some((v, bytes)) = label {
+                promises.push((a, v, bytes));
+            }
+            acts.push((a, vals, label, at, name));
+        }
+        let (mirror, fe2) = (super::resident::mirror_mode(), super::fe2::on());
+        let race = super::tune::race_checks().then(|| (self.name.clone(), self.cur_packet, self.cur_opcode));
+        let f: Box<dyn FnOnce() + Send> = Box::new(move || {
+            for (a, vals, label, at, name) in acts {
+                let len = 4 * vals.len() as u64;
+                for (i, v) in vals.iter().enumerate() {
+                    unsafe { wr32(a + 4 * i as u64, *v) };
+                }
+                note_write(&name, a, label.map_or(vals[0] as u64, |l| l.0), at);
+                if mirror {
+                    super::resident::cp_wrote(a, len);
+                } else if fe2 {
+                    super::fe2::invalidate(a, len);
+                }
+                if let Some((q, pk, op)) = race.as_ref() {
+                    cpw_note(q, a, len, *pk, *op);
+                }
+            }
+        });
+        self.fence_pending = false;
+        let seq = self.exec.as_mut().and_then(|e| e.after_gpu_group(f, &writes));
+        if seq.is_some() {
+            RC3_N[R3_BND].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(s) = seq {
+            for (a, v, bytes) in promises {
+                promise(s, a, v, bytes, true, self.fe2_promise_view());
+            }
+        }
+    }
+
+    /// `tune rc3_label` 4: everything submitted so far completes before this command processor goes on.
+    fn drain_label(&mut self) {
+        if self.held.is_none() {
+            if let Some(e) = self.exec.as_mut() {
+                e.drain_label();
+            }
         }
     }
 
@@ -4702,7 +4830,7 @@ impl Cp {
         let i = pr.next;
         let at = *pr.starts.get(i)?;
         let noted = self.exec.as_ref().is_some_and(|e| e.run_noted());
-        if mode == 1 {
+        if mode == 1 || mode == 3 {
             if !(noted || pr.guard_stopped) {
                 return None;
             }
@@ -5976,7 +6104,11 @@ impl Cp {
             run.x3_own = Some(std::sync::Arc::from(own));
             // (`tune rc3_label`: how the run's crossed label writes are done; a run with none keeps 0.)
             if !cp_writes.is_empty() {
-                run.label = super::tune::rc3_label().min(2) as u8;
+                run.label = match super::tune::rc3_label() {
+                    3 => 3,
+                    4 => 4,
+                    v => v.min(2) as u8,
+                };
             }
         }
         run.cp_writes = std::sync::Arc::from(cp_writes);
@@ -6050,6 +6182,7 @@ impl Cp {
             match super::tune::run_guard() {
                 1 => 1,
                 2 => 2,
+                3 => 3,
                 _ => 0,
             }
         } else {
@@ -9667,7 +9800,7 @@ impl Cp {
                 if lm.is_some() {
                     RC_LBL[0].fetch_add(1, Ordering::Relaxed);
                 }
-                if lm == Some(2) {
+                if matches!(lm, Some(2) | Some(4)) {
                     super::joins::cp_event();
                     super::replay::note_cp_write(a, len);
                     super::forward::written(a, len);
@@ -9678,6 +9811,9 @@ impl Cp {
                     note_write(&name, a, vals[0] as u64 | (vals.get(1).copied().unwrap_or(0) as u64) << 32, at);
                     RC_LBL[3].fetch_add(1, Ordering::Relaxed);
                     self.fence_pending = false;
+                    if lm == Some(4) {
+                        self.drain_label();
+                    }
                     if track {
                         self.self_lbl_note(a, s0);
                     }
@@ -9687,14 +9823,19 @@ impl Cp {
                     self.fence_pending = true;
                     RC_LBL[2].fetch_add(1, Ordering::Relaxed);
                 }
-                if matches!(lm, None | Some(0)) && self.gpu_cp_write(a, &gpu_vals, label, false) {
-                    if lm == Some(0) {
+                if matches!(lm, None | Some(0) | Some(3)) && self.gpu_cp_write(a, &gpu_vals, label, false) {
+                    if matches!(lm, Some(0) | Some(3)) {
                         RC_LBL[1].fetch_add(1, Ordering::Relaxed);
                     }
                     if track {
                         self.self_lbl_note(a, s0);
                     }
                     return;
+                }
+                if lm == Some(1) {
+                    if let Some(e) = self.exec.as_mut() {
+                        e.lbl_mark(true);
+                    }
                 }
                 let seq = self.effect(
                     false,
@@ -9709,6 +9850,14 @@ impl Cp {
                         }
                     }),
                 );
+                if lm == Some(1) {
+                    if let Some(e) = self.exec.as_mut() {
+                        e.lbl_mark(false);
+                    }
+                    if seq.is_some() {
+                        super::exec::RC3_N[super::exec::R3_BND].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 if let (Some(s), Some((v, bytes))) = (seq, label) {
                     promise(s, a, v, bytes, true, self.fe2_promise_view());
                 }
@@ -9947,7 +10096,7 @@ impl Cp {
             if lm.is_some() {
                 RC_LBL[0].fetch_add(1, Ordering::Relaxed);
             }
-            if lm == Some(2) {
+            if matches!(lm, Some(2) | Some(4)) {
                 let len = 4 * vals.len() as u64;
                 super::joins::cp_event();
                 super::replay::note_cp_write(a, len);
@@ -9959,6 +10108,9 @@ impl Cp {
                 note_write(&name, a, data, at);
                 RC_LBL[3].fetch_add(1, Ordering::Relaxed);
                 self.fence_pending = false;
+                if lm == Some(4) {
+                    self.drain_label();
+                }
                 if track {
                     self.self_lbl_note(a, s0);
                 }
@@ -9967,8 +10119,8 @@ impl Cp {
             if lm == Some(1) {
                 RC_LBL[2].fetch_add(1, Ordering::Relaxed);
             }
-            if matches!(lm, None | Some(0)) && self.gpu_cp_write(a, &vals, Some(label), true) {
-                if lm == Some(0) {
+            if matches!(lm, None | Some(0) | Some(3)) && self.gpu_cp_write(a, &vals, Some(label), true) {
+                if matches!(lm, Some(0) | Some(3)) {
                     RC_LBL[1].fetch_add(1, Ordering::Relaxed);
                 }
                 if track {

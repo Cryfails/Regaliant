@@ -8,6 +8,7 @@
 //! are decoded but not rendered yet (docs/STATUS.md).
 
 pub mod capture;
+pub mod core2;
 pub mod cp;
 pub mod desc;
 pub mod emucheck;
@@ -37,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 271] = [
+    static ALL: [Tunable; 274] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -309,6 +310,9 @@ pub mod tune {
     Tunable { name: "pipe_cp", env: "DS_PIPE_CP", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rd_name", env: "DS_RD_NAME", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "fwd_par", env: "DS_FWD_PAR", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2", env: "DS_CORE2", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_piece", env: "DS_CORE2_PIECE", default: 64, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_cap", env: "DS_CORE2_CAP", default: 48, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -339,6 +343,25 @@ pub mod tune {
         let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
+    }
+
+    /// The new recording core (`gpu::core2`). 0 off (the old core; default); 1 on, unless
+    /// `core2::refusal` names a mode it cannot run with. Read at start.
+    #[inline]
+    pub fn core2() -> u64 {
+        get(271)
+    }
+
+    /// Commands in one core2 piece (default 64).
+    #[inline]
+    pub fn core2_piece() -> u64 {
+        get(272)
+    }
+
+    /// Most core2 pieces recorded and not yet committed (default 48).
+    #[inline]
+    pub fn core2_cap() -> u64 {
+        get(273)
     }
 
     /// Label promises (`Cp::wait`).
@@ -3723,6 +3746,10 @@ fn worker(q: &'static Queue, name: &str) {
     shaders::set_compute_queue(q.id != GFX);
     if q.id != GFX {
         prio::set_compute(q.id);
+    }
+    if q.id == GFX && tune::core2() != 0 {
+        // Decides and logs once; the committer takeover comes in a later slice.
+        core2::enabled();
     }
     cp.wait_flag = Some(&q.cp_waiting);
     // (A title submission: never a replay's control entry, which a stretch

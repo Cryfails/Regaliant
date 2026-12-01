@@ -22733,16 +22733,17 @@ impl Exec {
                 // (`tune title_waits`: the words before the wait, and whether the arena bound would have spared it.)
                 let twm = super::tune::title_waits();
                 let snap = (twm != 0).then(|| super::titlemap::snap_words(reads));
-                let skip = twm != 0 && twm < 3 && tw_alt_latest(reads).is_none_or(|a| a <= done_seq());
+                let skip = twm != 0 && twm < 3 && tw_alt_latest(reads).is_none_or(|a| a < s && a <= done_seq());
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
                 let t = std::time::Instant::now();
                 wait_done(s);
-                self.c2_wait(4, t.elapsed().as_nanos() as u64);
+                let wait_ns = t.elapsed().as_nanos() as u64;
+                self.c2_wait(4, wait_ns);
                 if let Some(sn) = snap {
                     let changed = super::titlemap::words_changed(reads, &sn);
-                    super::titlemap::note_read_wait(self.c2_kind(), self.sync_why, self.sync_readers[0], reads, t.elapsed().as_nanos() as u64, skip, changed);
+                    super::titlemap::note_read_wait(self.c2_kind(), self.sync_why, self.sync_readers[0], reads, wait_ns, skip, changed);
                 }
                 tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));

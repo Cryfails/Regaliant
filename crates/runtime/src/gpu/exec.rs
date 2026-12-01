@@ -9483,7 +9483,7 @@ fn hist_push(seq: u64, gpu: bool, ranges: super::ranges::Ranges) {
         return;
     }
     let who = HIST_WHO.with(|c| c.get());
-    super::flightrec::lock_c2(&CORE2_HIST).push_back(HistEntry { seq, who, gpu, ranges });
+    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq, who, gpu, ranges });
 }
 
 /// A write the committer performs on the CPU at once (a CP write with nothing to follow, a label):
@@ -9494,13 +9494,13 @@ pub(super) fn hist_note_cpu(a: u64, n: u64) {
     }
     let mut r = super::ranges::Ranges::new();
     r.insert(a, n);
-    super::flightrec::lock_c2(&CORE2_HIST).push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, ranges: r });
+    super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST).push_back(HistEntry { seq: next_seq(), who: Who::CpuWrite, gpu: false, ranges: r });
 }
 
 /// Entries older than `floor` go (the oldest `s0` a recorder still holds, `planner::history_floor`).
 pub(super) fn hist_prune(floor: u64) {
     let len = {
-        let mut g = super::flightrec::lock_c2(&CORE2_HIST);
+        let mut g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
         g.retain(|e| e.seq >= floor);
         g.len() as u64
     };
@@ -9563,7 +9563,7 @@ fn hist_find(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool) ->
     let v: Vec<(u64, u64)> = reads.iter().collect();
     let since = s0.saturating_sub(1);
     let marked = INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since);
-    let g = super::flightrec::lock_c2(&CORE2_HIST);
+    let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
     for e in g.iter().filter(|e| e.seq >= s0 && kind(e.who, e.gpu) && (marked || !e.gpu)) {
         for (a, n) in e.ranges.iter() {
             if reads.overlaps(a, n) {
@@ -9591,7 +9591,7 @@ pub(super) fn hist_ended(reads: &[(&super::ranges::Ranges, u64)]) -> Option<usiz
             INFLIGHT.may_overlap(&v, *seq) || CP_WRITES.may_overlap(&v, *seq)
         })
         .collect();
-    let g = super::flightrec::lock_c2(&CORE2_HIST);
+    let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
     for e in g.iter() {
         for (k, (r, seq)) in reads.iter().enumerate() {
             if e.seq > *seq && (marked[k] || !e.gpu) && r.iter().any(|(a, n)| e.ranges.overlaps(a, n)) {

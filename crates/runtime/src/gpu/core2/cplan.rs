@@ -201,7 +201,7 @@ static DSTS: Mutex<Ranges> = Mutex::new(Ranges::new());
 
 /// Whether [a, a + n) lies in the destination of a copy a compute plan made a version of.
 pub(super) fn is_dst(a: u64, n: u64) -> bool {
-    super::super::flightrec::lock_c2(&DSTS).overlaps(a, n)
+    super::super::flightrec::lock_c2_k(&DSTS, super::super::flightrec::L_CPLAN).overlaps(a, n)
 }
 
 /// Check 4f for the words a piece was served from compute queues' versions (draft 1g (i), "Check at
@@ -244,7 +244,7 @@ pub(super) fn check_foreign(vreads: &[VRead]) -> Option<Rerecord> {
             FC[FC_INPUTS].fetch_add(1, Ordering::Relaxed);
             return Some(Rerecord::VersionRefused);
         }
-        if super::super::flightrec::lock_c2(&v.wr).iter().any(|&(a, n)| r.ranges.overlaps(a, n)) {
+        if super::super::flightrec::lock_c2_k(&v.wr, super::super::flightrec::L_CPLAN).iter().any(|&(a, n)| r.ranges.overlaps(a, n)) {
             FC[FC_ENDED].fetch_add(1, Ordering::Relaxed);
             return Some(Rerecord::VersionEnded);
         }

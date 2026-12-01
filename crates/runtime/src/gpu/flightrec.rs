@@ -141,7 +141,28 @@ pub fn end(t0: u64, cat: u8) {
 /// on another thread than the committer's, a plain `lock`.
 #[inline]
 pub fn lock_c2<T>(m: &parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
-    if !on() || role() != ROLE_CP {
+    lock_c2_k(m, L_OTHER)
+}
+
+/// Slots of `lock_c2_k`: the planner's `SH`, the write history, the dated batches, cplan's destinations
+/// and version write lists, any other.
+pub const L_PLANNER: usize = 0;
+pub const L_HIST: usize = 1;
+pub const L_DATED: usize = 2;
+pub const L_CPLAN: usize = 3;
+pub const L_OTHER: usize = 4;
+pub const NL: usize = 5;
+
+/// The committer's wait ns and the number of waits, per lock slot (the committer's own counter: kept
+/// with the flight recorder off too; the clock is read only when `try_lock` fails).
+static C2LOCK_NS: [AtomicU64; NL] = [const { AtomicU64::new(0) }; NL];
+static C2LOCK_N: [AtomicU64; NL] = [const { AtomicU64::new(0) }; NL];
+
+/// `lock_c2` with the slot `k` (`L_*`) the wait is counted in. The committer is the thread with role
+/// `ROLE_CP` (set whatever the flight recorder does); on any other thread a plain `lock`.
+#[inline]
+pub fn lock_c2_k<T>(m: &parking_lot::Mutex<T>, k: usize) -> parking_lot::MutexGuard<'_, T> {
+    if role() != ROLE_CP {
         return m.lock();
     }
     if let Some(g) = m.try_lock() {
@@ -149,8 +170,34 @@ pub fn lock_c2<T>(m: &parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
     }
     let t0 = now();
     let g = m.lock();
-    end(t0, W_C2LOCK);
+    let t1 = now();
+    let k = k.min(NL - 1);
+    C2LOCK_NS[k].fetch_add((t1.saturating_sub(t0) as f64 * 1e9 / freq()) as u64, R);
+    C2LOCK_N[k].fetch_add(1, R);
+    if on() {
+        end(t0, W_C2LOCK);
+    }
     g
+}
+
+/// "committer lock waits ms a flip by lock: planner X.XX (n X.X), history ..." (`core2` line).
+pub fn c2lock_report(flips: f64) -> String {
+    let f = |k: usize| format!("{:.2} (n {:.1})", C2LOCK_NS[k].load(R) as f64 / 1e6 / flips, C2LOCK_N[k].load(R) as f64 / flips);
+    format!(
+        "committer lock waits ms a flip by lock: planner {}, history {}, dated {}, cplan {}, other {}",
+        f(L_PLANNER),
+        f(L_HIST),
+        f(L_DATED),
+        f(L_CPLAN),
+        f(L_OTHER)
+    )
+}
+
+/// `profile reset`.
+pub fn c2lock_reset() {
+    for x in C2LOCK_NS.iter().chain(C2LOCK_N.iter()) {
+        x.store(0, R);
+    }
 }
 
 /// A recorder's recording time: the start tick, 0 with the flight recorder off.

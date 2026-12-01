@@ -318,8 +318,8 @@ pub mod tune {
     Tunable { name: "core2_rec_cmds", env: "DS_CORE2_REC_CMDS", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_lift", env: "DS_CORE2_LIFT", default: 1, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_serve", env: "DS_CORE2_SERVE", default: 1, value: AtomicU64::new(UNSET) },
-    Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 1, value: AtomicU64::new(UNSET) },
-    Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_cplan", env: "DS_CORE2_CPLAN", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_up", env: "DS_CORE2_UP", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -410,8 +410,8 @@ pub mod tune {
         get(278)
     }
 
-    /// Core2: 1 (default) a planner thread plans every compute queue's submissions ahead of its
-    /// command processor and makes copy versions of them (`gpu::core2::cplan`, S3b-4); 0: no
+    /// Core2: 1 a planner thread plans every compute queue's submissions ahead of its
+    /// command processor and makes copy versions of them (`gpu::core2::cplan`, S3b-4); 0 (default): no
     /// compute stream is fed or planned. Needs `core2` 1. Read when a submission is fed. Env
     /// `DS_CORE2_CPLAN`.
     #[inline]
@@ -419,8 +419,8 @@ pub mod tune {
         get(279)
     }
 
-    /// Core2 (S5): uploads in recorders. 0 (default): a recorder gives a piece back at its first front
-    /// end 2 upload ("upload (S5)"); 1: a recorder records the card-side copy from an import window
+    /// Core2 (S5): uploads in recorders. 0: a recorder gives a piece back at its first front
+    /// end 2 upload ("upload (S5)"); 1 (default): a recorder records the card-side copy from an import window
     /// (a page with no import window gives back "no import window"), and the committer re-records a
     /// piece whose uploaded pages front end 4 holds now or that an unfinished writer on the other
     /// device queue writes; 2: as 1, but the other-queue hit orders the piece's first batch after that

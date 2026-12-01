@@ -10304,7 +10304,6 @@ impl Run {
                     crate::info!("native exec: T#s at their commands so far: {} read again, {} passed over (no take copied their pages after their submission's hand-over, `DS_NATIVE_TSHARP_SKIP`)", self.stats.tsharp_checked, self.stats.tsharp_skipped);
                     let is = &self.img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
-                    crate::info!("native exec: block-compressed images not in main's cache at their first use so far: {} zeroed ({} MiB, {:.0} ms, `DS_NATIVE_BC_ZERO`)", is.bc_zeroed, is.bc_zero_bytes >> 20, is.bc_zero_us as f64 / 1e3);
                     let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
                     crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {

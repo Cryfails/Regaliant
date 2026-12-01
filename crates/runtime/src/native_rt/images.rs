@@ -104,10 +104,6 @@ pub struct IStats {
     pub views_recycled: u64,
     /// New images main's cache did not hold yet, cleared to zeros meanwhile (`fill_now`).
     pub unfilled_zeroed: u64,
-    /// Of them block-compressed, zeroed through the staging ring: count, bytes, microseconds.
-    pub bc_zeroed: u64,
-    pub bc_zero_bytes: u64,
-    pub bc_zero_us: u64,
     /// Sampled views of T#s with a MIN_LOD clamp (diagnosis, `make_view`).
     pub min_lod_views: u64,
     /// Alone mode: streamed chunks' texture bases noted (`note_streamed`), the asks they added
@@ -333,20 +329,6 @@ pub fn note_streamed(base: u64) {
 fn retex_fresh() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_RETEX_FRESH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100))
-}
-
-/// The zero fill's pieces (`fill_now`): 16 MiB of zeros, made once.
-const ZERO_PIECE: usize = 16 << 20;
-fn zero_piece() -> &'static [u8] {
-    static Z: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    Z.get_or_init(|| vec![0u8; ZERO_PIECE])
-}
-
-/// Block-compressed images main's cache does not hold at their first use zeroed (`fill_now`):
-/// `DS_NATIVE_BC_ZERO=0` leaves them as their memory was, as before 2026-12-01.
-fn bc_zero() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_BC_ZERO").ok().as_deref() != Some("0"))
 }
 
 /// `DS_NATIVE_ALONE_RETEX=0` (diagnosis): alone mode's textures asked of main's cache at their
@@ -2052,54 +2034,8 @@ impl Reg {
                 // (Zeros until main's cache holds it, as guest memory gives main's own new images:
                 // the memory a new image is given held the executor's earlier images', NaN among
                 // it, and a volume the sky's scattering program reads back and accumulates into kept
-                // that NaN for good, run -013905. Block-compressed textures cannot be cleared: they
-                // get zeros through the staging ring (`DS_NATIVE_BC_ZERO`). Left as their memory
-                // was, one read at the level load gave the fog's volume values ~20 times too large
-                // in a channel and NaN, kept for the whole run by the fog's history, in about 1 run
-                // of 3, runs -090910 and -092533; NATIVE-FINDINGS.md 2026-12-01.)
-                if first_miss && block_format(key.format) && bc_zero() {
-                    if let Some(img) = self.images.get(key) {
-                        let t1 = std::time::Instant::now();
-                        let unit = unit_of(key.format);
-                        let layers = if key.ty3d { 1 } else { key.layers.max(1) };
-                        let mut ok = true;
-                        let mut zeroed = 0u64;
-                        for level in 0..key.levels.max(1) {
-                            let per = Exec::level_bytes(&img.n, level, 1, unit);
-                            // (Layers in pieces of at most 16 MiB of zeros.)
-                            let step = (ZERO_PIECE as u64 / per.max(1)).clamp(1, layers as u64) as u32;
-                            let mut first = 0;
-                            while first < layers {
-                                let n = step.min(layers - first);
-                                let need = Exec::level_bytes(&img.n, level, n, unit) as usize;
-                                // (One shared piece of zeros; a larger level its own.)
-                                let big;
-                                let zeros: &[u8] = if need <= ZERO_PIECE {
-                                    &zero_piece()[..need]
-                                } else {
-                                    big = vec![0u8; need];
-                                    &big
-                                };
-                                if ex.upload_level(&img.n, level, first, n, zeros).is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                                zeroed += zeros.len() as u64;
-                                first += n;
-                            }
-                        }
-                        if ok {
-                            self.stats.unfilled_zeroed += 1;
-                            self.stats.bc_zeroed += 1;
-                        }
-                        let us = t1.elapsed().as_micros() as u64;
-                        self.stats.bc_zero_bytes += zeroed;
-                        self.stats.bc_zero_us += us;
-                        if self.stats.bc_zeroed <= 24 || self.stats.bc_zeroed % 200 == 0 {
-                            crate::info!("native exec: block-compressed image {:#x} {}x{}x{} {:?} ({} levels) not in main's cache at its first use: zeroed ({} KiB, {:.2} ms; {} so far)", key.base, key.width, key.height, key.layers, key.format, key.levels, zeroed >> 10, us as f64 / 1e3, self.stats.bc_zeroed);
-                        }
-                    }
-                }
+                // that NaN for good, run -013905. Block-compressed textures are left: they cannot
+                // be cleared, and main uploads them.)
                 if first_miss && !block_format(key.format) {
                     if let Some(img) = self.images.get(key) {
                         let r = if crate::gpu::images::is_depth(key.format) {

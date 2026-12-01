@@ -1054,7 +1054,7 @@ pub fn exec_test(args: Vec<String>, cwd: &std::path::Path) {
                 continue;
             }
         };
-        let pipe = match ex.pipe(&pp.insts, &pp.plan, &pp.spec) {
+        let pipe = match ex.pipe(h, &pp.insts, &pp.plan, &pp.spec) {
             Ok(p) => p,
             Err(e) => {
                 skip(&format!("pipeline: {}", e.chars().take(60).collect::<String>()));

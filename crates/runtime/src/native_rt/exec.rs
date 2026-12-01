@@ -1663,7 +1663,7 @@ impl Prebuild {
             let _ = std::thread::Builder::new().name(format!("native-prebuild{k}")).spawn(move || loop {
                 let job = rx.lock().recv();
                 let Ok((key, prog, spec)) = job else { return };
-                let r = ::native::exec::build_compute(&f, &prog.insts, &prog.plan, &spec);
+                let r = ::native::exec::build_compute(&f, prog.hash, &prog.insts, &prog.plan, &spec);
                 let (m, cv) = &*done;
                 m.lock().insert(key, r);
                 cv.notify_all();
@@ -9980,6 +9980,8 @@ impl Run {
                     crate::info!("native exec: window \"{n}\" at executor flip {}: the executor since the last mark in the next line", self.flips);
                     self.report_time();
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
+                    let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
+                    crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
                 }
@@ -10766,7 +10768,7 @@ impl Run {
                     }
                     r.and_then(|b| self.ex.pipe_from(b))
                 }
-                None => self.ex.pipe(&d.prog.insts, &d.prog.plan, &spec),
+                None => self.ex.pipe(d.prog.hash, &d.prog.insts, &d.prog.plan, &spec),
             };
             let p = match made {
                 Ok(p) => {
@@ -11033,7 +11035,7 @@ impl Run {
                 apply_classes(s, &pclasses);
                 exact_marks(s, self.ex.gpu.partitioned);
             }
-            let r = self.ex.gfx_pipe((&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc);
+            let r = self.ex.gfx_pipe(d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), (&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc);
             let pipe = match r {
                 Ok(g) => {
                     self.stats.gfx_pipes += 1;
@@ -11864,6 +11866,8 @@ fn run(rx: Receiver<Msg>) {
         // new area's first checked frame made ~125 of them in 136 s after a driver update.)
         if crate::paths().root.is_some() {
             let n = g.load_pipeline_cache(crate::paths().cache.join("native-pipelines.bin"));
+            // (Translated modules kept across runs, NATIVE-DESIGN.md 8.)
+            ::native::exec::trcache::open(crate::paths().cache.join("native-translations"));
             crate::info!("native exec: the pipeline cache: {n} bytes read");
         }
         Exec::new(g, SPAN_BASE, SPAN_END - SPAN_BASE)

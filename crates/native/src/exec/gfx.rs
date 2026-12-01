@@ -202,13 +202,14 @@ fn span_union(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)
 
 impl Exec {
     /// The graphics pipeline of a vertex and pixel stage with `d` baked.
-    pub fn gfx_pipe(&self, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
+    /// (`vh`, `ph`: the vertex and pixel programs' hashes, for `super::trcache`.)
+    pub fn gfx_pipe(&self, vh: u64, ph: u64, vs: (&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec), ps: Option<(&[rdna::Inst], &rdna::analysis::Plan, &rdna::translate::Spec)>, d: &GfxDesc) -> Result<GfxPipe, String> {
         use rdna::translate::BindingKind as K;
         let t = std::time::Instant::now();
-        let (mut vo, _) = rdna::translate::native::translate_native(vs.0, vs.1, vs.2)?;
+        let mut vo = super::trcache::translate(vh, vs.0, vs.1, vs.2)?;
         super::PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
         let mut po = match ps {
-            Some(p) => Some(rdna::translate::native::translate_native(p.0, p.1, p.2)?.0),
+            Some(p) => Some(super::trcache::translate(ph, p.0, p.1, p.2)?),
             None => None,
         };
         // (Exact write-backs: marked modules past the limit made unmarked, `super::MARKED_BLOCKS_MAX`.)
@@ -218,9 +219,9 @@ impl Exec {
         let mut heavy = 0;
         if marked && blocks > super::MARKED_BLOCKS_MAX {
             heavy = blocks;
-            vo = rdna::translate::native::translate_native(vs.0, vs.1, &super::unmarked(vs.2))?.0;
+            vo = super::trcache::translate(vh, vs.0, vs.1, &super::unmarked(vs.2))?;
             po = match ps {
-                Some(p) => Some(rdna::translate::native::translate_native(p.0, p.1, &super::unmarked(p.2))?.0),
+                Some(p) => Some(super::trcache::translate(ph, p.0, p.1, &super::unmarked(p.2))?),
                 None => None,
             };
             marked = false;

@@ -19,6 +19,7 @@ mod gfx;
 mod guard;
 mod share;
 mod images;
+pub mod trcache;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
@@ -232,15 +233,16 @@ pub struct Built {
 /// module translated (made again unmarked when its marked form is too big, `MARKED_BLOCKS_MAX`),
 /// its layouts and the pipeline made through the driver's cache. On any thread
 /// (`PipeFactory`); its descriptor set is the executor's (`Exec::pipe_from`).
-pub fn build_compute(f: &PipeFactory, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Built, String> {
+pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Built, String> {
     use rdna::translate::BindingKind as K;
     let t = Instant::now();
-    let (mut out, _) = rdna::translate::native::translate_native(insts, plan, spec)?;
+    // (Translated once ever: `trcache`.)
+    let mut out = trcache::translate(hash, insts, plan, spec)?;
     let mut marked = out.bindings.iter().any(|b| matches!(b.kind, K::Marks));
     let mut heavy = 0;
     if marked && spv_blocks(&out.spirv) > MARKED_BLOCKS_MAX {
         heavy = spv_blocks(&out.spirv);
-        out = rdna::translate::native::translate_native(insts, plan, &unmarked(spec))?.0;
+        out = trcache::translate(hash, insts, plan, &unmarked(spec))?;
         marked = false;
     }
     if let Ok(mut m) = PIPE_MODULES.lock() {
@@ -867,9 +869,9 @@ impl Exec {
     /// The pipeline of a program for these group size, RSRC2 and wave size
     /// (`spec` carries them): its native module and set 0 bound to the
     /// executor's record ring and helper buffers.
-    pub fn pipe(&self, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Pipe, String> {
+    pub fn pipe(&self, hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Pipe, String> {
         PIPE_PHASE.store(1, std::sync::atomic::Ordering::Relaxed);
-        let b = build_compute(&self.pipe_factory(), insts, plan, spec)?;
+        let b = build_compute(&self.pipe_factory(), hash, insts, plan, spec)?;
         PIPE_PHASE.store(2, std::sync::atomic::Ordering::Relaxed);
         self.pipe_from(b)
     }

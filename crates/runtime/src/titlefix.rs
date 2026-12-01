@@ -758,7 +758,7 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::jobidle::test_hook },
         kind: "diagnosis, `DS_PROFILE_GUEST=3`",
         why: "stamps a job the second condition test sees first",
-        only_with: Some("DS_PROFILE_GUEST=3"),
+        only_with: Some("DS_PROFILE_GUEST=3|DS_JOB_WAKE=1"),
     },
     // The scan callback after that test returned true: `mov rax,[rbx]; test [rax+128h],r12d`.
     Fix {

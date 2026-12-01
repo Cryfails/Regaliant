@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 262] = [
+    static ALL: [Tunable; 263] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -300,6 +300,7 @@ pub mod tune {
     Tunable { name: "gate_inst", env: "DS_GATE_INST", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "xq_gwait", env: "DS_XQ_GWAIT", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "par_idle_spin", env: "DS_PAR_IDLE_SPIN", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "job_wake", env: "DS_JOB_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2180,6 +2181,14 @@ pub mod tune {
     #[inline]
     pub fn par_idle_spin() -> u64 {
         get(261)
+    }
+
+    /// `job_wake` (test switch, no change to the title's work): 1 an idle job worker's nap
+    /// (`job_sleep`) ends early when a job is posted (`jobidle`). 0 as before. Live, but the post
+    /// hook is only installed at boot with `DS_JOB_WAKE=1` or `DS_PROFILE_GUEST=3`.
+    #[inline]
+    pub fn job_wake() -> u64 {
+        get(262)
     }
 
     /// `forward_compute` is not 0.

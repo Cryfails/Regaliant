@@ -105,7 +105,12 @@ fn record(cp: &mut Cp, p: &Piece) -> RecOut {
     super::super::images::rec_begin();
     super::super::lodstats::rec_begin();
     super::super::forward::hold_begin();
+    // (The frame is fixed for the piece. The planner's `Piece::frame` is the frame at planning, which
+    // runs ahead of flips committed: it holds in stream order only from S3b-3. A flip is a barrier
+    // piece, so none is committed between this claim and this piece's commit.)
+    super::super::set_frame_now(Some(super::super::FRAMES.load(Ordering::Relaxed)));
     let mut out = record_in(cp, p);
+    super::super::set_frame_now(None);
     let kept = cp.core2_rec_take();
     let surfaces = super::super::images::rec_end();
     let lod = super::super::lodstats::rec_end();

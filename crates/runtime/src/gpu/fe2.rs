@@ -2275,7 +2275,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
         let wl = work_laps();
         let rd = || if wl { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let w0 = rd();
-        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let frame = super::frame_now();
         for &(a, b) in bad.iter() {
             let wr = rd();
             note_arming_ended(a, b);

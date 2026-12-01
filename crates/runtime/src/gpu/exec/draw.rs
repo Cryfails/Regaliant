@@ -3233,7 +3233,7 @@ impl Exec {
         let (fixed, t_pipe) = match delta {
             Some(f) => {
                 // (The targets' use stamps, as their lookups make.)
-                let frame = crate::gpu::FRAMES.load(Ordering::Relaxed);
+                let frame = crate::gpu::frame_now();
                 for t in f.colors.iter().flatten().chain(f.depth.iter()) {
                     t.used.stamp(frame);
                 }
@@ -3420,7 +3420,7 @@ impl Exec {
                     super::push_key(h, push_mode)
                 };
                 let cached = gfx_pipe_use(hkey);
-                let frame = crate::gpu::FRAMES.load(Ordering::Relaxed);
+                let frame = crate::gpu::frame_now();
                 let Pipe { pipeline, layout, set_layout, push } = match cached {
                     Some(x) => x,
                     None => {

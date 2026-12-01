@@ -3213,6 +3213,25 @@ use std::sync::Arc;
 
 /// Flips presented so far (VideoOut).
 pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The frame a core2 recorder's piece belongs to (`set_frame_now`); `u64::MAX`: none.
+    static FRAME_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// The frame the command being recorded belongs to: `FRAMES`, or, in a core2 recorder, the frame
+/// its piece was fixed to (a flip is a committer packet, so it moves only between pieces; the
+/// recorder must not read a frame another piece's commit moves under it, draft 1b rule 5).
+#[inline]
+pub fn frame_now() -> u64 {
+    let f = FRAME_NOW.with(|c| c.get());
+    if f != u64::MAX { f } else { FRAMES.load(Ordering::Relaxed) }
+}
+
+/// Fixes this thread's `frame_now` (None: it follows `FRAMES` again).
+pub(crate) fn set_frame_now(f: Option<u64>) {
+    FRAME_NOW.with(|c| c.set(f.unwrap_or(u64::MAX)));
+}
 /// Command buffer submissions received (DCB/ACB).
 pub static SUBMITS: AtomicU64 = AtomicU64::new(0);
 /// Debug: dump GPU-visible images at the next flip (control `dump`).

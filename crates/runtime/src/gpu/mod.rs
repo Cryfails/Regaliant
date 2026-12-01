@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 264] = [
+    static ALL: [Tunable; 266] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -302,6 +302,8 @@ pub mod tune {
     Tunable { name: "par_idle_spin", env: "DS_PAR_IDLE_SPIN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "job_wake", env: "DS_JOB_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "run_cross", env: "DS_RUN_CROSS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "run_guard", env: "DS_RUN_GUARD", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "rc3_mask", env: "DS_RC3_MASK", default: 7, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2205,6 +2207,30 @@ pub mod tune {
     #[inline]
     pub fn run_cross() -> u64 {
         get(263)
+    }
+
+    /// `run_guard` (test switch, with `run_cross` >= 1): the image-cache guard for split graphics
+    /// runs. 1: a helper chunk of a run stops ("image note in a guarded run") before recording a
+    /// command that would note into the image cache (fast-clear fill, dispatch write, storage
+    /// image binding, draw storage overwrite, meta claim, a clear or overwrite pending at
+    /// resolve); the CP's own executor notes as today, and the CP cancels the run before granting
+    /// a later chunk once it noted or a chunk stopped for the guard. 2: count only (same
+    /// decisions, nothing stops or cancels). 0 as before. Live: read at each plan; graphics CP
+    /// only.
+    #[inline]
+    pub fn run_guard() -> u64 {
+        get(264)
+    }
+
+    /// `rc3_mask` (test switch, read only at `run_cross` >= 3; 7: every bit on, as without it): which
+    /// label-write idioms a split graphics run crosses. 1: WRITE_DATA label idioms; 2: RELEASE_MEM
+    /// label idioms; 4: the render-target-change form (a DB cache or DB metadata flush and invalidate
+    /// event, 0x2a or 0x2c, came after the last draw or dispatch before the label write; such idioms
+    /// follow bit 4 only, whatever their opcode). An idiom whose bit is off is not crossed: it ends
+    /// the run as at `run_cross` 2, and a wait for its label is not folded. Live: read at each plan.
+    #[inline]
+    pub fn rc3_mask() -> u64 {
+        get(265)
     }
 
     /// `forward_compute` is not 0.

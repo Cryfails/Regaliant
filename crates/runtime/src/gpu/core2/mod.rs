@@ -8,6 +8,7 @@ pub mod committer;
 pub mod copy;
 pub mod cplan;
 pub mod ind;
+pub mod oth;
 pub mod piece;
 pub mod planner;
 pub mod recorder;
@@ -77,8 +78,10 @@ static PH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// The committer's "other" by part (cycles, `PO_*`): the history prune with its floor, `absorb`,
 /// `add_run` with `set_log` and `publish`, the waits and bookkeeping around a piece (`blocking_reached`,
 /// `core2_slow_waits`, `core2_buffer_end`, `redo_after`, `finish`), the give-backs and drops of recorded
-/// batches, `apply_actions` with `core2_set_ts_planned`, and `core2_submit`. Nothing else is timed here:
-/// the rest is "other" less these.
+/// batches, `apply_actions` with `core2_set_ts_planned`, and `core2_submit`. Lane OTH (`tune core2_oth` 1 or
+/// more) adds: a submission's setup and tail (`PO_SUB`), the drops of pieces and of results
+/// (`PO_DROP_PIECE`, `PO_DROP_OUT`), `run_piece` outside the run (`PO_RUNX`), and the pushes to the reaper
+/// (`PO_REAP`, level 2 and up). Nothing else is timed here: the rest is "other" less these.
 pub(super) const PO_PRUNE: usize = 0;
 pub(super) const PO_ABSORB: usize = 1;
 pub(super) const PO_ADD_RUN: usize = 2;
@@ -86,7 +89,12 @@ pub(super) const PO_WAITS: usize = 3;
 pub(super) const PO_GIVEBACK: usize = 4;
 pub(super) const PO_ACTIONS: usize = 5;
 pub(super) const PO_SUBMIT: usize = 6;
-static PO: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(super) const PO_SUB: usize = 7;
+pub(super) const PO_DROP_PIECE: usize = 8;
+pub(super) const PO_DROP_OUT: usize = 9;
+pub(super) const PO_RUNX: usize = 10;
+pub(super) const PO_REAP: usize = 11;
+static PO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The committer's `take` by part (cycles, `PT_*`): the waits in `planner::take` while no piece is queued
 /// (for the planner) and while the front piece is being recorded (for recorders), and getting the lock.
@@ -98,6 +106,9 @@ static PT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[inline]
 pub(super) fn po_add(i: usize, t0: u64) {
+    if oth::on() {
+        oth::note_timer();
+    }
     PO[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
 }
 
@@ -114,6 +125,9 @@ pub(super) fn tsc() -> u64 {
 
 #[inline]
 pub(super) fn ph_add(i: usize, t0: u64) {
+    if oth::on() {
+        oth::note_timer();
+    }
     PH[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
 }
 
@@ -319,6 +333,7 @@ pub fn reset() {
     }
     planner::reset();
     committer::reset();
+    oth::reset();
     ind::reset();
     copy::reset();
     cplan::reset();
@@ -503,8 +518,16 @@ pub fn report() -> String {
     let cyc = |x: &AtomicU64| x.load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
     let po: Vec<f64> = PO.iter().map(cyc).collect();
     let tk: Vec<f64> = PT.iter().map(cyc).collect();
+    // (Lane OTH: its parts print after submit while `tune core2_oth` is 1 or more or a counter is not 0.)
+    let oth_on = oth::active();
+    let oth_parts = if oth_on {
+        let reap = if super::tune::core2_oth() >= 2 || po[PO_REAP] > 0.0 { format!(", reap {:.2}", po[PO_REAP]) } else { String::new() };
+        format!(", sub {:.2}, drop_piece {:.2}, drop_out {:.2}, runx {:.2}{}", po[PO_SUB], po[PO_DROP_PIECE], po[PO_DROP_OUT], po[PO_RUNX], reap)
+    } else {
+        String::new()
+    };
     extra.push_str(&format!(
-        "; committer other ms a flip by part: prune {:.2}, absorb {:.2}, add_run {:.2}, waits {:.2}, giveback {:.2}, actions {:.2}, submit {:.2}, rest {:.2}",
+        "; committer other ms a flip by part: prune {:.2}, absorb {:.2}, add_run {:.2}, waits {:.2}, giveback {:.2}, actions {:.2}, submit {:.2}{}, rest {:.2}",
         po[PO_PRUNE],
         po[PO_ABSORB],
         po[PO_ADD_RUN],
@@ -512,8 +535,12 @@ pub fn report() -> String {
         po[PO_GIVEBACK],
         po[PO_ACTIONS],
         po[PO_SUBMIT],
+        oth_parts,
         (phase_ms[5] - po.iter().sum::<f64>()).max(0.0)
     ));
+    for s in oth::report(flips, hz) {
+        extra.push_str(&format!("; {s}"));
+    }
     let abs = copy::absorb_report(flips);
     if !abs.is_empty() {
         extra.push_str(&format!("; {abs}"));

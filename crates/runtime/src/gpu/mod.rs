@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 303] = [
+    static ALL: [Tunable; 304] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -342,6 +342,7 @@ pub mod tune {
     Tunable { name: "core2_pass", env: "DS_CORE2_PASS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_x3i", env: "DS_CORE2_X3I", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rck", env: "DS_CORE2_RCK", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_oth", env: "DS_CORE2_OTH", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -643,6 +644,15 @@ pub mod tune {
     #[inline]
     pub fn core2_rck() -> u64 {
         get(302)
+    }
+
+    /// Core2 (lane OTH): the committer's "other". 0 (default): nothing. 1: counters only (the rest split
+    /// by part, the drops of pieces and results, the publish and the submit split). 2: level 1 plus the
+    /// reaper (the drops move to a thread of their own). 3: level 2 plus the lean publish (one table
+    /// lock a piece). Env `DS_CORE2_OTH`.
+    #[inline]
+    pub fn core2_oth() -> u64 {
+        get(303)
     }
 
     /// Label promises (`Cp::wait`).

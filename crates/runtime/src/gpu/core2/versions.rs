@@ -453,6 +453,10 @@ impl VersionTable {
     /// entries, dated with their batches, unless a write of the piece after them ended them: its
     /// own executor made none of them, and the committer's later reads are served from the table.
     pub(super) fn publish(&mut self, p: &Piece, upto: u64, wlog: &WLog) {
+        // (Lane OTH, `tune core2_oth` 1 or more: counting only, the cycles of the call and of `add_version`.)
+        let count = super::oth::on();
+        let tp = if count { super::tsc() } else { 0 };
+        let (mut add_cyc, mut published) = (0u64, 0u64);
         for v in p.versions.list.iter().filter(|v| v.pos < upto) {
             let Some(VState::Conf { seq, .. }) = self.map.get(&v.id) else { continue };
             let seq = *seq;
@@ -460,8 +464,18 @@ impl VersionTable {
             if wlog.iter().any(|&(pos, a, n)| pos > v.pos && dst.overlaps(a, n)) {
                 continue;
             }
-            forward::add_version(v, seq);
+            if count {
+                let ta = super::tsc();
+                forward::add_version(v, seq);
+                add_cyc += super::tsc().wrapping_sub(ta);
+                published += 1;
+            } else {
+                forward::add_version(v, seq);
+            }
             copy::count(K_PUBLISHED);
+        }
+        if count {
+            super::oth::note_publish(published, super::tsc().wrapping_sub(tp), add_cyc);
         }
     }
 }

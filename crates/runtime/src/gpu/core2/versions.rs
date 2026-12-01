@@ -253,7 +253,7 @@ impl VersionTable {
         for r in vreads {
             if r.foreign.is_some() {
                 // (A compute queue's version: not in this table, checked by `cplan::check_foreign`.)
-                return Some(Rerecord::VersionRefused);
+                continue;
             }
             if r.own {
                 let Some(v) = p.versions.list.iter().find(|v| v.id == r.vid) else { return Some(Rerecord::VersionRefused) };

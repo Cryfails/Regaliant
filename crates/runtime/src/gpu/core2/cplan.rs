@@ -17,7 +17,9 @@
 //! planner); `IDX` is a leaf taken alone.
 
 use super::super::cp::{self, CopyEval, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState};
-use super::super::exec::Exec;
+use super::super::exec::{self, Exec};
+use super::super::ranges::Ranges;
+use super::sets::{Rerecord, VRead};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::cell::{Cell, RefCell};
@@ -58,8 +60,9 @@ pub struct CVersion {
     pub earlier: Vec<Arc<Vec<u32>>>,
     /// The guest ranges it read (control block, source).
     pub inputs: Vec<(u64, u64)>,
-    /// Versions of the same queue it read through.
+    /// Versions of the same queue it read through, and the ranges it read from them.
     pub through: Vec<u64>,
+    pub through_r: Vec<(u64, u64)>,
     /// Not 0: the queue's state or command words were not as planned when its command processor
     /// reached the submission (`BAD_*`).
     pub bad: AtomicU8,
@@ -175,6 +178,82 @@ static GW: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static BUSY_NS: AtomicU64 = AtomicU64::new(0);
 /// Executor differences logged.
 static LOGGED: AtomicU64 = AtomicU64::new(0);
+/// The commit check of reads served from compute queues' versions (`check_foreign`): refused for no
+/// date, for state refused, for inputs written, for the history gone; ended by a later write; reads
+/// checked.
+static FC: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const FC_NO_DATE: usize = 0;
+const FC_STATE: usize = 1;
+const FC_INPUTS: usize = 2;
+const FC_PRUNED: usize = 3;
+const FC_ENDED: usize = 4;
+const FC_CHECKED: usize = 5;
+/// The oldest `p0` of the versions the plans keep: the write history is kept back to it
+/// (`planner::history_floor`).
+static MIN_P0: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The oldest `p0` among the versions the plans keep (`u64::MAX`: none).
+pub fn min_p0() -> u64 {
+    MIN_P0.load(Ordering::Relaxed)
+}
+
+fn refresh_min(g: &Shared) {
+    let m = g.queues.iter().flat_map(|q| q.subs.iter()).flat_map(|s| s.versions.iter()).map(|v| v.p0).min().unwrap_or(u64::MAX);
+    MIN_P0.store(m, Ordering::Relaxed);
+}
+
+/// Check 4f for the words a piece was served from compute queues' versions (draft 1g (i), "Check at
+/// the graphics reader's commit"), the first reason to re-record it (None: every one passes):
+/// - the version's queue state was not refused (`bad` 0), else VersionRefused, "state refused";
+/// - its batch sequence is known (`seq` not 0), else VersionRefused, "no date";
+/// - the write history reaches back to its `p0`, else VersionRefused, "history pruned";
+/// - its inputs (less what it read through other versions) have no history entry from `p0` on, else
+///   VersionRefused, "inputs written";
+/// - no write of its batch after the dispatch (its position log) and no history entry of a later batch
+///   (a sequence above its own, any queue, a CP effect or a CPU write of the committer) overlaps the
+///   ranges the piece was served, else VersionEnded.
+pub(super) fn check_foreign(vreads: &[VRead]) -> Option<Rerecord> {
+    let mark = exec::hist_mark();
+    let mut hist: Vec<(&Ranges, u64)> = Vec::new();
+    for r in vreads {
+        let Some(v) = &r.foreign else { continue };
+        FC[FC_CHECKED].fetch_add(1, Ordering::Relaxed);
+        if v.bad.load(Ordering::Relaxed) != 0 {
+            FC[FC_STATE].fetch_add(1, Ordering::Relaxed);
+            return Some(Rerecord::VersionRefused);
+        }
+        let seq = v.seq.load(Ordering::Acquire);
+        if seq == 0 {
+            FC[FC_NO_DATE].fetch_add(1, Ordering::Relaxed);
+            return Some(Rerecord::VersionRefused);
+        }
+        if v.p0 < mark {
+            FC[FC_PRUNED].fetch_add(1, Ordering::Relaxed);
+            return Some(Rerecord::VersionRefused);
+        }
+        let mut inp = Ranges::new();
+        for &(a, n) in &v.inputs {
+            inp.insert(a, n);
+        }
+        for &(lo, hi) in &v.through_r {
+            inp.remove(lo, hi - lo);
+        }
+        if !inp.is_empty() && exec::hist_hit(&inp, v.p0).is_some() {
+            FC[FC_INPUTS].fetch_add(1, Ordering::Relaxed);
+            return Some(Rerecord::VersionRefused);
+        }
+        if v.wr.lock().iter().any(|&(a, n)| r.ranges.overlaps(a, n)) {
+            FC[FC_ENDED].fetch_add(1, Ordering::Relaxed);
+            return Some(Rerecord::VersionEnded);
+        }
+        hist.push((&r.ranges, seq));
+    }
+    if exec::hist_ended(&hist).is_some() {
+        FC[FC_ENDED].fetch_add(1, Ordering::Relaxed);
+        return Some(Rerecord::VersionEnded);
+    }
+    None
+}
 
 thread_local! {
     /// The queue, submission and counters of the compute command processor on this thread.
@@ -306,6 +385,7 @@ pub fn reached(queue: u32, index: u64, cp: &Cp) {
                 refuse_from(q, index, if state_bad { BAD_STATE } else { BAD_BUFFER });
                 q.restart = Some((index, st));
                 q.planned_max = index.saturating_sub(1);
+                refresh_min(&g);
             }
             CV.notify_all();
         }
@@ -481,6 +561,9 @@ pub fn reset() {
         x.store(0, Ordering::Relaxed);
     }
     BUSY_NS.store(0, Ordering::Relaxed);
+    for x in FC.iter() {
+        x.store(0, Ordering::Relaxed);
+    }
     STOPS.lock().clear();
     for q in SH.lock().queues.iter() {
         for x in q.c.c.iter() {
@@ -648,6 +731,7 @@ fn plan_queue(privs: &mut HashMap<u32, Priv>, id: u32) -> bool {
             pv.w = None;
             q.need_start = true;
         }
+        refresh_min(&g);
     }
     BUSY_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     true
@@ -741,6 +825,7 @@ impl Walker<'_> {
     /// the versions over it). Not the copy kernel: other GPU work, which makes the versions unsure.
     fn eval(&mut self, w: &WalkState, at: u64, groups: [u32; 3], indirect: bool) {
         let (hit_ref, hit_unsure, through) = (Cell::new(false), Cell::new(false), RefCell::new(Vec::<u64>::new()));
+        let through_r = RefCell::new(Vec::<(u64, u64)>::new());
         let pv = &mut *self.pv;
         let r = {
             let live = &pv.live;
@@ -759,6 +844,7 @@ impl Walker<'_> {
                         hit_unsure.set(true);
                     }
                     through.borrow_mut().push(l.id);
+                    through_r.borrow_mut().push((addr.max(b), end.min(b + len)));
                     for (k, o) in out.iter_mut().enumerate() {
                         let a = addr + 4 * k as u64;
                         if a >= b && a < b + 4 * words.len() as u64 {
@@ -818,6 +904,7 @@ impl Walker<'_> {
                         earlier,
                         inputs,
                         through,
+                        through_r: through_r.into_inner(),
                         bad: AtomicU8::new(0),
                         seq: AtomicU64::new(0),
                         wr: Mutex::new(Vec::new()),
@@ -928,7 +1015,8 @@ pub fn report(flips: f64) -> String {
     let gw: Vec<u64> = GW.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     let busy = BUSY_NS.load(Ordering::Relaxed);
     let any = g.queues.iter().any(|q| q.c.c.iter().any(|x| x.load(Ordering::Relaxed) != 0));
-    if !any && stops.is_empty() && gw.iter().all(|&x| x == 0) && busy == 0 {
+    let fc: Vec<u64> = FC.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    if !any && stops.is_empty() && gw.iter().all(|&x| x == 0) && busy == 0 && fc.iter().all(|&x| x == 0) {
         return String::new();
     }
     let per = |n: u64| n as f64 / flips;
@@ -959,8 +1047,7 @@ pub fn report(flips: f64) -> String {
         .collect();
     let stops: Vec<String> = stops.iter().map(|(k, v)| format!("{k} {:.2}", per(*v))).collect();
     s.push_str(&format!(
-        "    core2 cplan: compute walk misses a flip, per queue: {}; compute plan stops a flip by packet: {}; graphics waits matched at plan time {:.1} (mean versions {:.1}) / at claim time {:.1} (mean versions {:.1}) / not matched at plan time {:.1}, at claim time {:.1}, a flip; cplan busy {:.2} ms a flip
-",\n",
+        "    core2 cplan: compute walk misses a flip, per queue: {}; compute plan stops a flip by packet: {}; graphics waits matched at plan time {:.1} (mean versions {:.1}) / at claim time {:.1} (mean versions {:.1}) / not matched at plan time {:.1}, at claim time {:.1}, a flip; cplan busy {:.2} ms a flip\n",
         if misses.is_empty() { "none".to_string() } else { misses.join(", ") },
         if stops.is_empty() { "none".to_string() } else { stops.join(", ") },
         per(gw[0]),
@@ -970,6 +1057,15 @@ pub fn report(flips: f64) -> String {
         per(gw[2]),
         per(gw[5]),
         busy as f64 / 1e6 / flips
+    ));
+    s.push_str(&format!(
+        "    core2 cplan check: foreign VersionRefused a flip by cause (no date {:.2}, state refused {:.2}, inputs written {:.2}, history pruned {:.2}); foreign VersionEnded a flip {:.2}; foreign reads checked at commit a flip {:.1}\n",
+        per(fc[FC_NO_DATE]),
+        per(fc[FC_STATE]),
+        per(fc[FC_INPUTS]),
+        per(fc[FC_PRUNED]),
+        per(fc[FC_ENDED]),
+        per(fc[FC_CHECKED])
     ));
     s
 }

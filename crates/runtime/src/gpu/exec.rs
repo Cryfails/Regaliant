@@ -9500,11 +9500,21 @@ pub(super) fn hist_note_cpu(a: u64, n: u64) {
 /// Entries older than `floor` go (the oldest `s0` a recorder still holds, `planner::history_floor`).
 pub(super) fn hist_prune(floor: u64) {
     CORE2_HIST.lock().retain(|e| e.seq >= floor);
+    HIST_MARK.fetch_max(floor, Ordering::AcqRel);
+}
+
+/// The newest `floor` the history was pruned to (or emptied at): entries before it may be gone.
+static HIST_MARK: AtomicU64 = AtomicU64::new(0);
+
+/// A check that reads the history from sequence `s` on needs `s` not below this.
+pub(super) fn hist_mark() -> u64 {
+    HIST_MARK.load(Ordering::Acquire)
 }
 
 /// The history empties (core2 stops or recorders are off).
 pub(super) fn hist_clear() {
     CORE2_HIST.lock().clear();
+    HIST_MARK.fetch_max(next_seq(), Ordering::AcqRel);
 }
 
 /// What a history entry found: who, its sequence, and the bytes of its range that overlapped.

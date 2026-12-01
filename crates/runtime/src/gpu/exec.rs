@@ -9576,6 +9576,11 @@ pub(super) struct HistHit {
 /// `CP_WRITES` is at `s0` or later over some range (`RangeLog::may_overlap`: the marks hold the
 /// highest sequence that wrote there); CPU writes are always looked at.
 fn hist_find(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool) -> bool) -> Option<HistHit> {
+    hist_find_q(reads, s0, |w, gpu, _| kind(w, gpu))
+}
+
+/// `hist_find` with the entry's queue bit too (`HistEntry::oq`) in what `kind` sees.
+fn hist_find_q(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool, bool) -> bool) -> Option<HistHit> {
     if reads.is_empty() {
         return None;
     }
@@ -9583,7 +9588,7 @@ fn hist_find(reads: &super::ranges::Ranges, s0: u64, kind: impl Fn(Who, bool) ->
     let since = s0.saturating_sub(1);
     let marked = INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since);
     let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
-    for e in g.iter().filter(|e| e.seq >= s0 && kind(e.who, e.gpu) && (marked || !e.gpu)) {
+    for e in g.iter().filter(|e| e.seq >= s0 && kind(e.who, e.gpu, e.oq) && (marked || !e.gpu)) {
         for (a, n) in e.ranges.iter() {
             if reads.overlaps(a, n) {
                 let (at, len) = reads.intersect(a, n).first().copied().unwrap_or((a, n));
@@ -9657,6 +9662,13 @@ pub(super) fn hist_gpu_hit(reads: &super::ranges::Ranges, s0: u64) -> bool {
 /// Check 4h: a CP effect or a CPU write of the committer after the claim over a range it placed.
 pub(super) fn hist_effect_hit(placed: &super::ranges::Ranges, s0: u64) -> bool {
     hist_find(placed, s0, |w, gpu| w == Who::CpEffect || !gpu).is_some()
+}
+
+/// Core2 X4H: check 4h's test split by queue. `other` true: only the entries another queue than the
+/// graphics queue made (a compute queue's CP effects and CPU writes); false: only the committer's own
+/// (`Who::CpuWrite` and `Who::CpEffect` made on the graphics queue).
+pub(super) fn hist_effect_hit_q(placed: &super::ranges::Ranges, s0: u64, other: bool) -> bool {
+    hist_find_q(placed, s0, |w, gpu, oq| (w == Who::CpEffect || !gpu) && oq == other).is_some()
 }
 
 /// The crossed label writes among `CP_WRITES` (`tune rc3_label` 1, 3 and 4; noted beside it, never

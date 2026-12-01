@@ -47,6 +47,7 @@ pub(crate) fn reset() {
             x.store(0, Ordering::Relaxed);
         }
     }
+    COVER_FLIPS.store(0, Ordering::Relaxed);
 }
 
 fn c(i: usize) -> u64 {
@@ -85,6 +86,22 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// Whether the cover counter counts now: the switch is set and the core2 committer runs.
+#[inline]
+pub(crate) fn cover_active() -> bool {
+    cover_on() && RUNNING.load(Ordering::Relaxed)
+}
+
+/// Flips the cover counts rest on (the committer ran).
+static COVER_FLIPS: AtomicU64 = AtomicU64::new(0);
+
+/// A flip passed (`flipw::flip`).
+pub(crate) fn note_flip() {
+    if cover_active() {
+        COVER_FLIPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The committer is running pieces (set by it).
 pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -173,7 +190,9 @@ pub fn cover_report(flips: f64) -> String {
     if COVER.iter().all(|c| c.iter().all(|x| x.load(Ordering::Relaxed) == 0)) {
         return format!("    core2 cover: no counts ({})\n", if RUNNING.load(Ordering::Relaxed) { "none met a same-flip copy write; needs DS_FLIP_WRITES=1" } else { "core2 off" });
     }
-    let mut s = String::from("    core2 cover:");
+    let nf = COVER_FLIPS.load(Ordering::Relaxed);
+    let flips = nf.max(1) as f64;
+    let mut s = format!("    core2 cover: ({nf} flips)");
     for (i, name) in ["draw stage", "dispatch stage"].iter().enumerate() {
         let v: Vec<f64> = COVER[i].iter().map(|x| x.load(Ordering::Relaxed) as f64 / flips).collect();
         s.push_str(&format!(

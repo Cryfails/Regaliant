@@ -186,18 +186,33 @@ pub fn read_q(kind: usize, a: u64, n: u64, waited: bool, unfinished: Option<&dyn
     }
     let k = kind.min(NK - 1);
     C[k][0].fetch_add(1, Ordering::Relaxed);
-    if (k == 1 || k == 3) && super::core2::copy::cover_on() {
-        cover_read(k, a, n, q);
-    }
+    // (`DS_CORE2_COVER`: only while the core2 committer runs, only for stage reads.)
+    let cov = (k == 1 || k == 3) && super::core2::copy::cover_active();
     let end = a.saturating_add(n);
+    let mut copies: Vec<Range> = Vec::new();
     let hit = {
         let g = W.lock();
         let Some(w) = g.as_ref() else { return };
         let (p0, p1) = (a >> 12, (end - 1) >> 12);
-        // (The latest write noted that the read meets.)
-        (p0..=p1.min(p0 + MAX_PAGES_PER_READ)).filter_map(|p| w.pages.get(&p)).flat_map(|v| v.iter()).filter(|&&(s, e, ..)| s < end && a < e).max_by_key(|r| r.4).copied()
+        // (The latest write noted that the read meets; with the cover counter on, the writes of
+        // the copy kernel it meets too, from the same scan.)
+        let mut best: Option<Range> = None;
+        for r in (p0..=p1.min(p0 + MAX_PAGES_PER_READ)).filter_map(|p| w.pages.get(&p)).flat_map(|v| v.iter()) {
+            if r.0 < end && a < r.1 {
+                if best.is_none_or(|b| r.4 > b.4) {
+                    best = Some(*r);
+                }
+                if cov && is_copy_tag(r.2) {
+                    copies.push(*r);
+                }
+            }
+        }
+        best
     };
     let Some((hs, he, htag, hq, _, _)) = hit else { return };
+    if cov && is_copy_tag(htag) {
+        cover_read(k, a, n, q, copies);
+    }
     {
         let h = &HT[k][((htag & 0x7F) as usize).min(NT - 1)];
         h[0].fetch_add(1, Ordering::Relaxed);
@@ -225,14 +240,9 @@ pub fn read_q(kind: usize, a: u64, n: u64, waited: bool, unfinished: Option<&dyn
 /// stage 1) that overlaps a same-flip write of the copy kernel. The copy writes are the noted
 /// ranges with a copy tag; each carries the version of the piece's list matched to it at its
 /// note (`core2::copy::match_version`). Nothing is served.
-fn cover_read(k: usize, a: u64, n: u64, q: u16) {
+fn cover_read(k: usize, a: u64, n: u64, q: u16, hits: Vec<Range>) {
     use super::core2::copy as cv;
     let end = a.saturating_add(n);
-    let g = W.lock();
-    let Some(w) = g.as_ref() else { return };
-    let (p0, p1) = (a >> 12, (end - 1) >> 12);
-    let hits: Vec<Range> = (p0..=p1.min(p0 + MAX_PAGES_PER_READ)).filter_map(|p| w.pages.get(&p)).flat_map(|v| v.iter()).filter(|r| is_copy_tag(r.2) && r.0 < end && a < r.1).copied().collect();
-    drop(g);
     if hits.is_empty() {
         return;
     }
@@ -280,6 +290,7 @@ pub fn flip() {
         w.ranges = 0;
     }
     N[0].fetch_add(1, Ordering::Relaxed);
+    super::core2::copy::note_flip();
 }
 
 pub fn report() -> String {

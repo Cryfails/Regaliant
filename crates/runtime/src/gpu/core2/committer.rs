@@ -156,26 +156,65 @@ impl Committer {
         self.after_hard = false;
         // (`tune core2_prune` N above 0: the pieces since the last prune.)
         let mut since_prune = 0u64;
+        // (`tune core2_fuse` 1, read once for the submission: one planner lock a piece. The piece done is
+        // handed to the next take, which redoes, pops, finds the floor and takes the front in that lock.)
+        let fuse = super::super::tune::core2_fuse() != 0;
+        let mut done: Option<planner::Done> = None;
+        let mut end_floor: Option<u64> = None;
         loop {
-            if super::recording_ahead() {
-                // (Entries before the oldest claim a recorder still holds are no longer needed.)
-                let tp = tsc();
-                let every = super::super::tune::core2_prune();
-                if every == 0 {
-                    exec::hist_prune(planner::history_floor(exec::next_seq()));
-                } else {
-                    since_prune += 1;
-                    if since_prune >= every {
-                        since_prune = 0;
-                        exec::hist_prune_front(planner::history_floor(exec::next_seq()));
+            let mut fz = planner::Fused { done: None, now: None, floor: None, lifted: 0, behind: 0 };
+            let taken = if fuse {
+                // (The floor is found only when the prune below would run, as the other way finds it.)
+                let mut every0 = false;
+                if super::recording_ahead() {
+                    let every = super::super::tune::core2_prune();
+                    if every == 0 {
+                        every0 = true;
+                        fz.now = Some(exec::next_seq());
+                    } else {
+                        since_prune += 1;
+                        if since_prune >= every {
+                            since_prune = 0;
+                            fz.now = Some(exec::next_seq());
+                        }
                     }
                 }
-                po_add(PO_PRUNE, tp);
-            }
-            let tt = tsc();
-            let taken = planner::take(self.gn, index, restarted, &mut wait_ns);
+                fz.done = done.take();
+                let tt = tsc();
+                let taken = planner::take_fused(self.gn, index, restarted, &mut wait_ns, &mut fz);
+                ph_add(PH_TAKE, tt);
+                if let Some(f) = fz.floor.take() {
+                    let tp = tsc();
+                    if every0 {
+                        exec::hist_prune(f);
+                    } else {
+                        exec::hist_prune_front(f);
+                    }
+                    po_add(PO_PRUNE, tp);
+                }
+                taken
+            } else {
+                if super::recording_ahead() {
+                    // (Entries before the oldest claim a recorder still holds are no longer needed.)
+                    let tp = tsc();
+                    let every = super::super::tune::core2_prune();
+                    if every == 0 {
+                        exec::hist_prune(planner::history_floor(exec::next_seq()));
+                    } else {
+                        since_prune += 1;
+                        if since_prune >= every {
+                            since_prune = 0;
+                            exec::hist_prune_front(planner::history_floor(exec::next_seq()));
+                        }
+                    }
+                    po_add(PO_PRUNE, tp);
+                }
+                let tt = tsc();
+                let taken = planner::take(self.gn, index, restarted, &mut wait_ns);
+                ph_add(PH_TAKE, tt);
+                taken
+            };
             restarted = false;
-            ph_add(PH_TAKE, tt);
             let (p, out, s0) = match taken {
                 Take::Got(p, out, s0) => (p, out, s0),
                 Take::Lost | Take::Timeout => {
@@ -188,7 +227,12 @@ impl Committer {
             // A blocking piece with waits a label can lift (draft 1j, counter a): what its waits are
             // now, and whether a scan lifted its hold.
             let tw = tsc();
-            let lifted = if p.block && p.end == PieceEnd::None && p.waits.iter().any(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5)) { planner::blocking_reached(self.gn, &p) } else { 0 };
+            let lifted = if planner::lift_info_wanted(&p) {
+                // (`tune core2_fuse` 1: the queue's side was read under the take's lock.)
+                if fuse { planner::blocking_reached_fused(&p, fz.lifted, fz.behind) } else { planner::blocking_reached(self.gn, &p) }
+            } else {
+                0
+            };
             let slow0 = cp.core2_slow_waits();
             po_add(PO_WAITS, tw);
             if p.sub != index {
@@ -245,10 +289,23 @@ impl Committer {
             // took after it rested on a label that may not have been as it was then (draft 1i, support 4).
             let tw = tsc();
             let slow1 = cp.core2_slow_waits();
-            if let Some(cause) = (0..3).find(|&k| slow1[k] > slow0[k]) {
-                planner::redo_after(self.gn, p.id, cause, lifted);
+            let cause = (0..3).find(|&k| slow1[k] > slow0[k]);
+            if fuse {
+                // (The redo and the pop come with the next take; at a stop, here, with the floor for the
+                // prune at the submission's end.)
+                done = Some(planner::Done { id: p.id, cause, lifted });
+                if stop {
+                    if let Some(d) = done.take() {
+                        let now = (super::recording_ahead() && super::super::tune::core2_prune() != 0).then(exec::next_seq);
+                        end_floor = planner::finish_done(self.gn, d, now);
+                    }
+                }
+            } else {
+                if let Some(cause) = cause {
+                    planner::redo_after(self.gn, p.id, cause, lifted);
+                }
+                planner::finish(self.gn);
             }
-            planner::finish(self.gn);
             po_add(PO_WAITS, tw);
             if stop {
                 break;
@@ -257,7 +314,11 @@ impl Committer {
         if super::recording_ahead() && super::super::tune::core2_prune() != 0 {
             // (`tune core2_prune`: the end of the submission.)
             let tp = tsc();
-            exec::hist_prune_front(planner::history_floor(exec::next_seq()));
+            let floor = match end_floor.take() {
+                Some(f) => f,
+                None => planner::history_floor(exec::next_seq()),
+            };
+            exec::hist_prune_front(floor);
             po_add(PO_PRUNE, tp);
         }
         exec::hist_who(prev_who);

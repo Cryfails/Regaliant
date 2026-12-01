@@ -31,6 +31,8 @@ static SUBMIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Pieces where the two state comparisons disagreed (`tune core2_scheck` 3).
 static SC_DISAGREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUBMIT_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// TSC cycles spent in `core2_submit` calls on an empty open batch (K6, `tune core2_pcount` 1).
+static SUBMIT_EMPTY_CYC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn sc_add(i: usize, t0: u64) {
     SC_CYCLES[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
@@ -38,9 +40,23 @@ fn sc_add(i: usize, t0: u64) {
 
 /// `profile reset`.
 pub fn reset() {
-    for c in SC_CYCLES.iter().chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE]) {
+    for c in SC_CYCLES.iter().chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE, &SUBMIT_EMPTY_CYC]) {
         c.store(0, Ordering::Relaxed);
     }
+}
+
+/// K6 for the `core2` line: the time of the submits on an empty open batch (their count is in
+/// `check_report`). Empty while `core2_pcount` is 0 and nothing counted.
+pub fn pcount_report(flips: f64, hz: f64) -> String {
+    let cyc = SUBMIT_EMPTY_CYC.load(Ordering::Relaxed);
+    if super::super::tune::core2_pcount() == 0 && cyc == 0 {
+        return String::new();
+    }
+    format!(
+        "pcount core2_submit calls on an empty open batch a flip {:.1}, their ms a flip {:.3}",
+        SUBMIT_EMPTY.load(Ordering::Relaxed) as f64 / flips,
+        cyc as f64 * 1e3 / hz / flips
+    )
 }
 
 /// The Y.4 counters of the committer for the `core2` line. `hz`: TSC cycles a second.
@@ -358,6 +374,9 @@ impl Committer {
         // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
         if !(empty && super::super::tune::core2_lean() & 4 != 0) {
             cp.core2_submit();
+        }
+        if empty && super::super::tune::core2_pcount() != 0 {
+            SUBMIT_EMPTY_CYC.fetch_add(tsc().wrapping_sub(tsu), Ordering::Relaxed);
         }
         po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)

@@ -156,7 +156,7 @@ pub fn report(flips: f64) -> String {
     let refused: u64 = (0..VR_NAMES.len()).map(|k| c(K_VR + k)).sum();
     let by: Vec<String> = (0..VR_NAMES.len()).map(|k| format!("{} {:.2}", VR_NAMES[k], per(K_VR + k))).collect();
     format!(
-        "    core2 copy: a flip: copies evaluated by the planner {:.1}, versions made {:.1} (read through another version {:.1}), refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}; against the committer's own entries: agree {:.1}, differ {}, none made by the executor {:.1}, made by the executor only {:.1}, not checked (a recorder ran part) {:.1}; stage reads served by a planner version {:.1} (in the piece {:.1}, from the start list {:.1}, from the global table 0: recorders do not take it in S3b-2); served misses: guard refused {:.1}, view inactive {:.1}, skipped by read_lean {:.1}; stage syncs that wanted a version that had left the live list of {} {:.1} (versions that left it {:.1}; counted in recorders at their stage syncs, no DS_FLIP_WRITES needed); served syncs that still gave back {:.1}; versions confirmed at commit and dated {:.1} (of them run by the committer {:.1}) / refused {:.2} by reason: {}; served reads checked at commit {:.1}; versions published {:.1}; planner copy evaluation {:.2} ms\n",
+        "    core2 copy: a flip: copies evaluated by the planner {:.1}, versions made {:.1} (read through another version {:.1}), refused: shape {:.1}, inputs still written {:.1}, read through a refused version {:.1}, read through after other GPU work {:.1}; against the committer's own entries: agree {:.1}, differ {}, none made by the executor {:.1}, made by the executor only {:.1}, not checked (a recorder ran part) {:.1}; stage reads served by a planner version {:.1} (in the piece {:.1}, from the start list {:.1}, from the global table 0: recorders do not take it in S3b-2); served misses: guard refused {:.1}, view inactive {:.1}, skipped by read_lean {:.1}; stage syncs that wanted a version that had left the live list of {} {:.1} (versions that left it {:.1}; counted in recorders at their stage syncs, no DS_FLIP_WRITES needed); served syncs that still gave back {:.1}; versions confirmed at commit and dated {:.1} (of them run by the committer {:.1}) / refused {:.2} by reason: {}; served reads checked at commit {:.1}; versions published {:.1}; planner copy evaluation {:.2} ms; tune core2_serve {}\n",
         per(K_EVAL),
         per(K_MADE),
         per(K_THROUGH),
@@ -185,7 +185,8 @@ pub fn report(flips: f64) -> String {
         by.join(", "),
         per(K_READS_CHECKED),
         per(K_PUBLISHED),
-        c(K_NS) as f64 / 1e6 / flips
+        c(K_NS) as f64 / 1e6 / flips,
+        super::super::tune::core2_serve()
     )
 }
 

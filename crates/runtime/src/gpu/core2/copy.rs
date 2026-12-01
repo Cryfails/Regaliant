@@ -81,7 +81,15 @@ pub(crate) const K_ABS_WALK: usize = 46;
 /// because a differing word equals an old or earlier word.
 pub(crate) const K_VEND_DEAD: usize = 47;
 pub(crate) const K_VEND_HOLDOLD: usize = 48;
-const N: usize = 49;
+/// `core2_rdw` 1: versions the planner ended while an unfinished batch still writes their destination
+/// (by reason: held, dead, refused; three cells), read-wait give-backs whose reads overlap an ended
+/// destination, and of those the ones whose latest unfinished writer is later than the ended version's
+/// batch, and the others.
+pub(crate) const K_RDW_ENDED_UNF: usize = 49;
+pub(crate) const K_RDW_WAIT_ENDED: usize = 52;
+pub(crate) const K_RDW_WAIT_LATER: usize = 53;
+pub(crate) const K_RDW_WAIT_SAME_OR_EARLIER: usize = 54;
+const N: usize = 55;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -132,6 +140,65 @@ pub(super) fn note_evicted(a: u64, n: u64) {
         }
     }
     GRAVE_N.store(g.0.len() as u64, Ordering::Relaxed);
+}
+
+/// Versions the planner ended (`tune core2_rdw` 1 and up), by destination: base -> (end, the ended
+/// version's batch sequence, reason 0 held / 1 dead / 2 refused, the flip it ended at). Bounded.
+static ENDED: parking_lot::RwLock<(std::collections::BTreeMap<u64, (u64, u64, u8, u64)>, std::collections::VecDeque<u64>)> = parking_lot::RwLock::new((std::collections::BTreeMap::new(), std::collections::VecDeque::new()));
+static ENDED_N: AtomicU64 = AtomicU64::new(0);
+
+/// The planner ended a version over [a, a + n) (its batch sequence `seq`; `reason` as `ENDED`).
+pub(super) fn note_ended(a: u64, n: u64, seq: u64, reason: u8) {
+    let flip = super::super::FRAMES.load(Ordering::Relaxed);
+    let mut g = ENDED.write();
+    g.0.insert(a, (a + n, seq, reason, flip));
+    g.1.push_back(a);
+    if g.1.len() > 4096 {
+        if let Some(k) = g.1.pop_front() {
+            g.0.remove(&k);
+        }
+    }
+    ENDED_N.store(g.0.len() as u64, Ordering::Relaxed);
+}
+
+/// A recorder gives back with a read wait over `reads`: counted once if the reads overlap an ended
+/// destination, split by whether the latest unfinished writer over them is later than that version's batch.
+pub(crate) fn note_wait_ended(reads: &[(u64, u64)]) {
+    if ENDED_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let seq = {
+        let g = ENDED.read();
+        reads.iter().find_map(|&(a, n)| g.0.range(..a + n).rev().take(4).find(|&(&b, &(e, _, _, _))| b < a + n && a < e).map(|(_, &(_, s, _, _))| s))
+    };
+    let Some(seq) = seq else { return };
+    count(K_RDW_WAIT_ENDED);
+    if super::super::exec::inflight_latest(reads).is_some_and(|l| l > seq) {
+        count(K_RDW_WAIT_LATER);
+    } else {
+        count(K_RDW_WAIT_SAME_OR_EARLIER);
+    }
+}
+
+/// The `core2_rdw` text for the `core2` line: empty while the tune is 0 and no counter moved.
+pub fn rdw_report(flips: f64) -> String {
+    let t = super::super::tune::core2_rdw();
+    if t == 0 && (K_RDW_ENDED_UNF..=K_RDW_WAIT_SAME_OR_EARLIER).all(|i| c(i) == 0) {
+        return String::new();
+    }
+    let f = |i: usize| c(i) as f64 / flips;
+    let x = f(K_RDW_ENDED_UNF) + f(K_RDW_ENDED_UNF + 1) + f(K_RDW_ENDED_UNF + 2);
+    format!(
+        "core2 rdw: ended with an unfinished write over it a flip {:.2} (held {:.2}, dead {:.2}, refused {:.2}); read-wait give-backs over an ended destination {:.2} (latest writer later than its batch {:.2}, at or before {:.2}); tune core2_rdw {}",
+        x,
+        f(K_RDW_ENDED_UNF),
+        f(K_RDW_ENDED_UNF + 1),
+        f(K_RDW_ENDED_UNF + 2),
+        f(K_RDW_WAIT_ENDED),
+        f(K_RDW_WAIT_LATER),
+        f(K_RDW_WAIT_SAME_OR_EARLIER),
+        t
+    )
 }
 
 /// A newer copy (a version or a refusal) now covers [a, a + n): what left the live list over it is

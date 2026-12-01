@@ -100,12 +100,20 @@ fn record(cp: &mut Cp, p: &Piece) -> RecOut {
     cp.fe2_set_view(p.want as u32);
     cp.chunk_start();
     cp.core2_rec_begin();
+    // (The shared tables a recorder must not change out of order take its piece's changes for the
+    // commit: the image cache's target binds, the LOD banks, the forward table's view.)
+    super::super::images::rec_begin();
+    super::super::lodstats::rec_begin();
+    super::super::forward::hold_begin();
     let mut out = record_in(cp, p);
     let kept = cp.core2_rec_take();
+    let surfaces = super::super::images::rec_end();
+    let lod = super::super::lodstats::rec_end();
+    let fwd = super::super::forward::chunk_take();
     if out.packed.is_some() {
-        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.ranges), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen };
-        out.actions.clears = kept.clears;
-        out.actions.over = kept.over;
+        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas };
+        out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod };
+        out.fwd = fwd;
     }
     out
 }

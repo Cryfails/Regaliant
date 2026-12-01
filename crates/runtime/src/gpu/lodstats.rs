@@ -155,11 +155,40 @@ fn rotate_n(res: &[super::shaders::Resolved], n: u64) -> bool {
     false
 }
 
+thread_local! {
+    /// Core2: while a recorder records a piece, the bank stores it makes are kept here, (bank,
+    /// texture, carried), for the committer to apply in order (`rec_end`, `apply_rec`).
+    static REC: std::cell::RefCell<Option<Vec<(u8, u64, bool)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A core2 recorder begins a piece on this thread: bank stores are kept, not made.
+pub fn rec_begin() {
+    REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
+}
+
+/// The piece ends: the bank stores it kept.
+pub fn rec_end() -> Vec<(u8, u64, bool)> {
+    REC.with(|r| r.borrow_mut().take()).unwrap_or_default()
+}
+
+/// The bank stores a recorder kept, made now, in order (the committer, after pushing the piece).
+pub fn apply_rec(list: &[(u8, u64, bool)]) {
+    for &(b, t, carried) in list {
+        BANK_TEX[b as usize].store(t, Ordering::Relaxed);
+        if carried {
+            CARRIED[b as usize].store(t, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A rotated draw without statistics bound `res`: its counted textures'
 /// banks report their recent measurements.
 pub fn carry(res: &[super::shaders::Resolved]) {
     each_counted(res, |raw| {
         let (b, t) = ((raw[6] & 0xFF) as usize, texture(raw));
+        if REC.with(|r| r.borrow_mut().as_mut().map(|v| v.push((b as u8, t, true))).is_some()) {
+            return;
+        }
         BANK_TEX[b].store(t, Ordering::Relaxed);
         CARRIED[b].store(t, Ordering::Relaxed);
     });
@@ -168,7 +197,13 @@ pub fn carry(res: &[super::shaders::Resolved]) {
 /// A rotated draw measuring with resources `res`: its banks' measurements
 /// are kept for the textures.
 pub fn bound(res: &[super::shaders::Resolved]) {
-    each_counted(res, |raw| BANK_TEX[(raw[6] & 0xFF) as usize].store(texture(raw), Ordering::Relaxed));
+    each_counted(res, |raw| {
+        let (b, t) = ((raw[6] & 0xFF) as usize, texture(raw));
+        if REC.with(|r| r.borrow_mut().as_mut().map(|v| v.push((b as u8, t, false))).is_some()) {
+            return;
+        }
+        BANK_TEX[b].store(t, Ordering::Relaxed);
+    });
 }
 
 /// What a GetLodStats packet found of the rotation (`end_report`).

@@ -1938,6 +1938,12 @@ impl Exec {
         // Real upscaling's stage B (`gpu::upcomp`): the title's composite drawn again at the
         // upscaler's size after its own draw, and the output pass reading that.
         let stage_b = (ps_now == super::super::upcomp::SCENE_COMPOSITE_PS || ps_now == super::super::uiscale::COMPOSITE_PS) && super::super::upcomp::size_for(crate::dispmode::render_size()).is_some();
+        // (A core2 recorder gives back the composite and the output pass whatever the upscaler:
+        // they take the plan and the finished frame the committer owns.)
+        if self.rec2 && (ps_now == super::super::upcomp::SCENE_COMPOSITE_PS || ps_now == super::super::uiscale::COMPOSITE_PS) {
+            self.stop("upscaler");
+            return "stopped (core2 recorder)".into();
+        }
         if stage_b && self.deferred {
             // (A worker stops here: the command processor records the composite and the output
             // pass after the chunks before them, so the handovers follow program order.)
@@ -2786,6 +2792,11 @@ impl Exec {
         })?;
         if let Some(slot) = base_slot {
             if if self.dsnap_mode >= 2 { shaders::uses_user_word_cached(&vs, slot) } else { shaders::uses_user_word(&vs, slot) } {
+                // (A core2 recorder gives the draw back: the CPU path reads the arguments.)
+                if self.rec2 {
+                    self.stop("indirect arguments needed on the CPU");
+                    return Err(STOPPED.into());
+                }
                 shaders::note_cpu_args_program(vs.addr);
                 return Err(NEEDS_CPU_ARGS.into());
             }
@@ -3280,7 +3291,7 @@ impl Exec {
                     for i in 0..MAX_RT as u32 {
                         let m = (target_mask >> (4 * i)) & 0xF;
                         let Some(s) = surfs[i as usize] else { continue };
-                        let t = images::target(&s)?;
+                        let t = images::target(&s).map_err(|e| self.images_err(e))?;
                         if colors.iter().flatten().any(|c| c.view == t.view) {
                             self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
                             continue;
@@ -3351,7 +3362,7 @@ impl Exec {
                         images::with(|im| im.grow_depth(old, s.layers))?;
                     }
                 }
-                let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap())?) } else { None };
+                let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap()).map_err(|e| self.images_err(e))?) } else { None };
                 if draw_traces() {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
@@ -3452,6 +3463,11 @@ impl Exec {
                                     inline_mark(true);
                                 }
                                 None => {
+                                    // (A core2 recorder leaves no draw out for a pipeline: the committer decides.)
+                                    if self.rec2 {
+                                        self.stop("pipeline missing (async)");
+                                        return Err(super::STOPPED.into());
+                                    }
                                     if async_gfx_submit(&key, hkey, &vs, ps.as_ref(), push_mode) {
                                         // A draw that was to measure LOD statistics: its
                                         // textures report their recent measurements instead,
@@ -4313,8 +4329,8 @@ impl Exec {
         }
         for b in bounds.drain(..) {
             if !b.sized_writes.is_empty() {
-                // A held executor notes them for itself.
-                if self.held {
+                // A held executor notes them for itself, and a core2 recorder.
+                if self.held || self.rec2 {
                     self.held_note(&[], &b.sized_writes, None);
                 } else {
                     crate::gpu::images::with(|im| im.note_overwrites(&b.sized_writes));

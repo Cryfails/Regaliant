@@ -79,6 +79,9 @@ pub struct ReadSet {
     pub tune_gen: u64,
     pub map_gen: u64,
     pub lookup_gen: u64,
+    /// The targets it bound with metadata: (image, metadata address, clear words). The committer
+    /// claims them as `Exec::claim_meta` does, after finding no fast clear pending elsewhere.
+    pub metas: Vec<(ImageKey, u64, [u32; 2])>,
 }
 
 /// What its batches write.

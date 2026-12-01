@@ -812,12 +812,81 @@ pub fn block_copies_possible_lean(keys: &[ImageKey]) -> bool {
     }
 }
 
-/// `Images::target`, from this thread's memo when it holds.
+/// What a core2 recorder keeps from the image cache's slow paths while it records a piece: the
+/// surfaces whose binding it found in place (their bookkeeping is the committer's, `Images::
+/// bind_note`) and why it must give the piece back (a target or texture to create, an upload).
+#[derive(Default)]
+struct RecImages {
+    surfaces: Vec<Surface>,
+    giveback: Option<&'static str>,
+}
+
+thread_local! {
+    static REC: std::cell::RefCell<Option<RecImages>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A core2 recorder begins a piece on this thread: the cache's slow paths keep their effects
+/// for the commit, or ask for the piece to be given back.
+pub fn rec_begin() {
+    REC.with(|r| *r.borrow_mut() = Some(RecImages::default()));
+}
+
+/// The piece ends: the surfaces bound through the slow path.
+pub fn rec_end() -> Vec<Surface> {
+    REC.with(|r| r.borrow_mut().take()).map(|r| r.surfaces).unwrap_or_default()
+}
+
+/// Whether this thread records for a core2 recorder.
+#[inline]
+fn rec_active() -> bool {
+    REC.with(|r| r.borrow().is_some())
+}
+
+/// The piece must be given back for `why` (the first one counts).
+fn rec_giveback(why: &'static str) {
+    REC.with(|r| {
+        if let Some(x) = r.borrow_mut().as_mut() {
+            x.giveback.get_or_insert(why);
+        }
+    });
+}
+
+/// Why the recorder's last image-cache call asked to give the piece back, once.
+pub fn take_giveback() -> Option<&'static str> {
+    REC.with(|r| r.borrow_mut().as_mut().and_then(|x| x.giveback.take()))
+}
+
+/// `Images::target`, from this thread's memo when it holds. A core2 recorder takes only a target
+/// that exists as the surface asks (no image made, no owner changed): its bookkeeping is kept for
+/// the commit; else the piece is given back (`take_giveback`).
 pub fn target(s: &Surface) -> Result<Target, String> {
     let k = surface_key(s);
     if let Some(t) = tls(|m| m.targets.get(&k).copied()) {
         t.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         return Ok(t);
+    }
+    if rec_active() {
+        let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        return match with(|im| im.target_existing(s)) {
+            Some(r) => {
+                let t = r?;
+                REC.with(|r| {
+                    if let Some(x) = r.borrow_mut().as_mut() {
+                        x.surfaces.push(*s);
+                    }
+                });
+                tls(|m| {
+                    if m.lookup_gen == g {
+                        m.targets.insert(k, t);
+                    }
+                });
+                Ok(t)
+            }
+            None => {
+                rec_giveback("target creation");
+                Err("core2: a target to make is the committer's".into())
+            }
+        };
     }
     let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let t = with(|im| im.target(s))?;
@@ -6167,6 +6236,11 @@ impl Images {
             }
             return Ok(k);
         }
+        // (A core2 recorder makes no texture: its upload is the committer's.)
+        if rec_active() {
+            rec_giveback("texture upload");
+            return Err("core2: a texture to make is the committer's".into());
+        }
         let ts = timed();
         let t_first = std::time::Instant::now();
         let (image, mem, bytes) = self.create_texture(key, storage)?;
@@ -6698,6 +6772,20 @@ impl Images {
         }
         let (image, Some(region)) = (img.image, img.source) else { return Ok(()) };
         let (b, n) = super::track::range(region).unwrap_or((0, 0));
+        // A core2 recorder re-uploads nothing and takes no mark: a sign that the texture changed
+        // (a GPU write, a dirty region, a CPU write seen by the frame's hash slice) gives the piece
+        // back, and the committer then takes them in order.
+        if rec_active() {
+            let slice_changed = !super::track::protected() && !scrubbing() && self.map[&key].checked_frame != frame && {
+                let s = (frame as usize) % SLICES;
+                slice_hash(b, n, s) != self.map[&key].hashes[s]
+            };
+            if self.refreshing.contains_key(&key) || super::track::pending_overlaps(region, b, n) || super::track::is_dirty(region) || slice_changed {
+                rec_giveback("texture upload");
+                return Err("core2: a texture to upload is the committer's".into());
+            }
+            return Ok(());
+        }
         // A re-upload of it left for after the lock (`RefreshJob`): waited
         // for there; its marks are not taken again meanwhile.
         if let Some(w) = self.refreshing.get(&key) {
@@ -7108,6 +7196,52 @@ impl Images {
     /// Attachment for a color or depth/stencil surface (one mip level, one layer).
     pub fn target(&mut self, s: &Surface) -> Result<Target, String> {
         let k = self.surface_image(s)?;
+        self.target_of(k, s)
+    }
+
+    /// The image `surface_image` would give for `s` when it makes none and changes no owner: the
+    /// exact surface or an alias of it that is GPU-written already, its stencil plane linked to it.
+    fn surface_existing(&self, s: &Surface) -> Option<ImageKey> {
+        let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
+        let k = if self.map.contains_key(&key) { key } else { self.alias(&key, false)? };
+        if !self.map.get(&k)?.gpu_written {
+            return None;
+        }
+        if s.stencil_base != 0 && has_stencil(k.format) && self.stencil_of.get(&s.stencil_base) != Some(&k) {
+            return None;
+        }
+        Some(k)
+    }
+
+    /// `target` for a core2 recorder: None when the surface needs an image made or an owner
+    /// changed (the piece is given back); else the attachment, with nothing noted.
+    pub fn target_existing(&mut self, s: &Surface) -> Option<Result<Target, String>> {
+        let k = self.surface_existing(s)?;
+        Some(self.target_of(k, s))
+    }
+
+    /// What `surface_image` notes for a surface found in place (its metadata bound to the image,
+    /// the image used), applied at the commit of the piece that bound it (`target_existing`).
+    pub fn bind_note(&mut self, s: &Surface) {
+        let Some(k) = self.surface_existing(s) else { return };
+        self.gpu_bases.insert(k.base);
+        if s.meta != 0 {
+            mark_note_pages(s.meta, 4);
+        }
+        self.meta_now.insert(k, (s.meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+        if s.meta != 0 && self.meta_of.insert(s.meta, (k, s.clear)) != Some((k, s.clear)) {
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(img) = self.map.get_mut(&k) {
+            img.source = None;
+            img.source_gen = None;
+        }
+        self.index_owned(k);
+    }
+
+    /// The attachment of image `k` for surface `s`.
+    fn target_of(&mut self, k: ImageKey, s: &Surface) -> Result<Target, String> {
         let img = self.map.get_mut(&k).unwrap();
         img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let mip = s.mip.min(img.key.levels - 1);

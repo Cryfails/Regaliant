@@ -331,6 +331,60 @@ fn retex_fresh() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_RETEX_FRESH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100))
 }
 
+/// `DS_NATIVE_FILL_SCAN=1` (diagnosis): fills from main's cache scanned for NaN, infinities and
+/// huge values in float formats (`sync_with`).
+fn fill_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_SCAN").ok().as_deref() == Some("1"))
+}
+
+/// NaN, infinite and huge (magnitude 4096 or more) values in a float format's bytes; zeros for
+/// other formats.
+fn float_scan(format: vk::Format, data: &[u8]) -> (u64, u64, u64) {
+    let (mut nan, mut inf, mut huge) = (0u64, 0u64, 0u64);
+    let half = |h: u16, nan: &mut u64, inf: &mut u64, huge: &mut u64| {
+        let e = (h >> 10) & 0x1F;
+        if e == 0x1F {
+            if h & 0x3FF != 0 { *nan += 1 } else { *inf += 1 }
+        } else if e >= 27 {
+            *huge += 1;
+        }
+    };
+    match format {
+        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16_SFLOAT => {
+            for c in data.chunks_exact(2) {
+                half(u16::from_le_bytes([c[0], c[1]]), &mut nan, &mut inf, &mut huge);
+            }
+        }
+        vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32_SFLOAT => {
+            for c in data.chunks_exact(4) {
+                let x = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if x & 0x7F80_0000 == 0x7F80_0000 {
+                    if x & 0x7F_FFFF != 0 { nan += 1 } else { inf += 1 }
+                } else if f32::from_bits(x).abs() >= 4096.0 {
+                    huge += 1;
+                }
+            }
+        }
+        vk::Format::B10G11R11_UFLOAT_PACK32 => {
+            for c in data.chunks_exact(4) {
+                let x = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                // (Red and green 11 bits, blue 10, each a 5-bit exponent over its mantissa.)
+                for (v, m) in [(x & 0x7FF, 6), ((x >> 11) & 0x7FF, 6), ((x >> 22) & 0x3FF, 5)] {
+                    let e = v >> m;
+                    if e == 0x1F {
+                        if v & ((1 << m) - 1) != 0 { nan += 1 } else { inf += 1 }
+                    } else if e >= 27 {
+                        huge += 1;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (nan, inf, huge)
+}
+
 /// `DS_NATIVE_ALONE_RETEX=0` (diagnosis): alone mode's textures asked of main's cache at their
 /// first use only (`Reg::refresh_inner`).
 fn alone_retex() -> bool {
@@ -1990,6 +2044,18 @@ impl Reg {
                     self.stats.sync_failed += 1;
                     *self.why.entry(format!("fill: main's image differs ({:?} {}x{}x{} for {:?} {}x{}x{})", main_key.format, main_key.width, main_key.height, main_key.layers, key.format, key.width, key.height, key.layers)).or_insert(0) += 1;
                     return Err(format!("main holds {:?} as {main_key:?} ({} bytes for {want})", key, data.len()));
+                }
+                // (`DS_NATIVE_FILL_SCAN=1`, diagnosis: a float image's fill from main's cache that
+                // brings NaN, infinities or huge values (4096 or more) logged: in alone mode main's
+                // cache holds guest memory's bytes for the images only the GPU writes.)
+                if fill_scan() {
+                    let (nan, inf, huge) = float_scan(key.format, &data);
+                    if nan + inf + huge > 0 {
+                        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                            crate::info!("native exec: fill scan: image {:#x} {}x{}x{} {:?} level {level} layers {layer}..{} from main's cache ({}) holds {nan} NaN, {inf} infinite and {huge} huge values; written by the executor before: {}, drawn: {}", key.base, key.width, key.height, key.layers, key.format, layer + n, if img.synced { "a refill" } else { "its first fill" }, self.written.contains_key(key), self.drawn.contains(key));
+                        }
+                    }
                 }
                 if let Err(e) = ex.upload_level(&img.n, level, layer, n, &data) {
                     self.stats.sync_failed += 1;

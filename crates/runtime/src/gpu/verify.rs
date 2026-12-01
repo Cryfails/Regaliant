@@ -42,6 +42,9 @@ enum Kind {
     /// compared with guest memory once the draw's batch completed (its write-backs and every
     /// earlier batch's landed), so a read made before a write it should have waited for shows.
     Args,
+    /// A card-side indirect draw's record, copied to a readback ring before its draw
+    /// (`tune core2_ind` 2): checked against its index buffer when the batch completes.
+    Ind,
 }
 
 /// `DS_ARGS_CHECK=1` (diagnosis): indirect draws' arguments checked after their batch.
@@ -57,6 +60,27 @@ pub static ARGS_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// recorded on `thread`).
 pub fn args_check(addr: u64, words: &[u32], vs: u64, flip: u64) -> Check {
     Check { kind: Kind::Args, addr, threads: vs, user: words.to_vec(), expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None }
+}
+
+/// A check of the record copied to host memory at `ptr` (`index_count`: INDEX_BUFFER_SIZE).
+pub fn ind_check(ptr: usize, index_count: u32, flip: u64) -> Check {
+    Check { kind: Kind::Ind, addr: ptr as u64, threads: index_count as u64, user: Vec::new(), expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None }
+}
+
+/// A sampled record past its index buffer: the card path is latched off (`tune core2_ind` 0).
+fn ind(name: &str, c: &Check) {
+    use super::core2::ind::{I_CHECKED, I_LATCHES, I_PAST_INDEX, count};
+    count(I_CHECKED);
+    let w: [u32; 5] = unsafe { std::array::from_fn(|i| std::ptr::read_volatile((c.addr as *const u32).add(i))) };
+    if c.threads != 0 && w[2] as u64 + w[0] as u64 > c.threads {
+        count(I_PAST_INDEX);
+        if super::tune::core2_ind() != 0 {
+            super::tune::set("core2_ind", 0);
+            count(I_LATCHES);
+            let flip = c.expected.as_ref().map_or(0, |e| e.0);
+            crate::warn!("gpu[{name}] core2 ind: a card-side draw record {w:?} (flip {flip}) runs past its index buffer ({} indices): core2_ind latched to 0", c.threads);
+        }
+    }
 }
 
 fn args(name: &str, c: &Check) {
@@ -295,7 +319,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
         Kind::Fill => Vsharp::decode(&c.user[0..4]),
         Kind::Copy => Vsharp::decode(&c.user[4..8]),
         // Compared where the GPU copied both: later writes do not matter.
-        Kind::Shared => return (0, 0),
+        Kind::Shared | Kind::Ind => return (0, 0),
         Kind::Args => return (c.addr, 4 * c.user.len() as u64),
     };
     (v.base, v.num_records as u64 * v.stride.max(1) as u64)
@@ -305,7 +329,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
 /// constant buffer).
 pub fn source_ranges(c: &Check) -> Vec<(u64, u64)> {
     match c.kind {
-        Kind::Fill | Kind::Shared | Kind::Args => Vec::new(),
+        Kind::Fill | Kind::Shared | Kind::Args | Kind::Ind => Vec::new(),
         Kind::Copy => {
             let src = Vsharp::decode(&c.user[0..4]);
             let cb = Vsharp::decode(&c.user[8..12]);
@@ -397,11 +421,15 @@ pub fn run(name: &str, c: &Check) {
         args(name, c);
         return;
     }
+    if matches!(c.kind, Kind::Ind) {
+        ind(name, c);
+        return;
+    }
     let r = match c.kind {
         Kind::Fill => fill(c),
         Kind::Copy => copy(c),
         Kind::Shared => shared(c),
-        Kind::Args => unreachable!(),
+        Kind::Args | Kind::Ind => unreachable!(),
     };
     outcome(name, c, r);
 }

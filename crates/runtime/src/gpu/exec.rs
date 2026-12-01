@@ -15300,6 +15300,10 @@ pub struct Exec {
     /// Core2 (`tune core2_ind`): a card-side indirect draw of this batch reads records on pages
     /// the GPU writes: the batch is not pure (its leading full barrier stays).
     card_impure: bool,
+    /// Core2 mode 2: the host readback ring of sampled records (buffer, mapped address) and the
+    /// samples taken.
+    ind_ring: Option<(vk::Buffer, usize)>,
+    ind_n: u64,
     /// Since that barrier: the guest ranges dispatches read (None: more
     /// than SINCE_MAX), the images they sampled and stored to, whether
     /// they used the global data share, whether a rendering instance began
@@ -17367,6 +17371,8 @@ impl Exec {
                 batch_c: false,
                 since_barrier: Some(Vec::new()),
                 card_impure: false,
+                ind_ring: None,
+                ind_n: 0,
                 since_reads: Some(Vec::new()),
                 cpw_open: Vec::new(),
                 since_img_r: Vec::new(),

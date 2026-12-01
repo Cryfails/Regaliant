@@ -767,7 +767,61 @@ pub fn history_floor(now: u64) -> u64 {
     // carries to the pieces it cuts next. Not the plans' other versions: a read of one is refused for the history, `check_foreign`.)
     let foreign = g.pieces.iter().map(|e| e.fmin).min().unwrap_or(u64::MAX);
     let planner_foreign = if super::cplan::wanted() { FOREIGN_MIN_P0.load(Ordering::Relaxed) } else { u64::MAX };
-    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed)).min(foreign).min(planner_foreign)
+    // (Y.2, counting: which term is the lowest, the first on a tie, and how far behind `now` it is.)
+    let terms = [claimed, versions, LIVE_MIN_P0.load(Ordering::Relaxed), foreign, planner_foreign];
+    let mut low = 0;
+    for k in 1..terms.len() {
+        if terms[k] < terms[low] {
+            low = k;
+        }
+    }
+    FL_BY[low].fetch_add(1, Ordering::Relaxed);
+    FL_AGE.fetch_add(now.saturating_sub(terms[low]), Ordering::Relaxed);
+    FL_N.fetch_add(1, Ordering::Relaxed);
+    terms[low]
+}
+
+// Write history floor counters (Y.2): the term of `history_floor` that was the lowest (claimed `s0`,
+// queued pieces' `min_p0`, the live versions, queued entries' `fmin`, the planner's foreign set), the
+// sum of `now` less the floor, and the calls.
+const FL_TERMS: usize = 5;
+static FL_BY: [AtomicU64; FL_TERMS] = [const { AtomicU64::new(0) }; FL_TERMS];
+static FL_AGE: AtomicU64 = AtomicU64::new(0);
+static FL_N: AtomicU64 = AtomicU64::new(0);
+// The oldest live version when the planner rebuilds its snapshot (Y.2): its age in sequence numbers
+// (sum), its destination (last), the live list length (sum), the rebuilds counted. Then, for the 8
+// oldest live versions of a rebuild: versions looked at, those whose words guest memory holds now, and
+// those with `done_seq` at or past their `p0`.
+static OLDV_AGE: AtomicU64 = AtomicU64::new(0);
+static OLDV_DST: AtomicU64 = AtomicU64::new(0);
+static OLDV_LEN: AtomicU64 = AtomicU64::new(0);
+static OLDV_N: AtomicU64 = AtomicU64::new(0);
+static OLD8_N: AtomicU64 = AtomicU64::new(0);
+static OLD8_HELD: AtomicU64 = AtomicU64::new(0);
+static OLD8_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// The Y.2 counters' text for the `core2` line (what holds the write history floor back, and how old
+/// the oldest live versions are).
+pub fn floor_report() -> String {
+    let c = |x: &AtomicU64| x.load(Ordering::Relaxed);
+    let n = c(&FL_N).max(1) as f64;
+    let pc = |i: usize| c(&FL_BY[i]) as f64 * 100.0 / n;
+    let m = c(&OLDV_N).max(1) as f64;
+    let k = c(&OLD8_N).max(1) as f64;
+    format!(
+        "write history floor held by: claimed {:.1}%, piece versions {:.1}%, live versions {:.1}%, foreign {:.1}%, planner foreign {:.1}%; mean age of the floor {:.1} seqs; oldest live version: age {:.1} seqs (mean), destination {:#x} (last), live list length {:.1} (mean); oldest live versions: memory holds their words {:.1}%, done_seq past p0 {:.1}%",
+        pc(0),
+        pc(1),
+        pc(2),
+        pc(3),
+        pc(4),
+        c(&FL_AGE) as f64 / n,
+        c(&OLDV_AGE) as f64 / m,
+        c(&OLDV_DST),
+        c(&OLDV_LEN) as f64 / m,
+        c(&OLD8_HELD) as f64 * 100.0 / k,
+        c(&OLD8_DONE) as f64 * 100.0 / k
+    )
 }
 
 /// A recorder is done with piece `id` of generation `gn`.
@@ -813,6 +867,9 @@ pub fn reset() {
         c.store(0, Ordering::Relaxed);
     }
     CLAIMED.store(0, Ordering::Relaxed);
+    for c in FL_BY.iter().chain([&FL_AGE, &FL_N, &OLDV_AGE, &OLDV_DST, &OLDV_LEN, &OLDV_N, &OLD8_N, &OLD8_HELD, &OLD8_DONE]) {
+        c.store(0, Ordering::Relaxed);
+    }
 }
 
 /// The horizon causes, for the status line.
@@ -1266,6 +1323,32 @@ impl Planner {
             let mut v: Vec<Arc<Version>> = self.live.iter().filter_map(|l| l.ver.clone()).collect();
             v.sort_by_key(|x| x.dst.0);
             self.snap_min = v.iter().map(|x| x.p0).filter(|&p| p != 0).min().unwrap_or(u64::MAX);
+            // (Y.2, counting: the oldest live version's age and destination, and for the 8 oldest whether
+            // guest memory already holds their words and `done_seq` is at or past their `p0`.)
+            if self.snap_min != u64::MAX {
+                let now = super::super::exec::next_seq();
+                let mut old: Vec<&Arc<Version>> = v.iter().filter(|x| x.p0 != 0).collect();
+                if old.len() > 8 {
+                    old.select_nth_unstable_by_key(7, |x| x.p0);
+                    old.truncate(8);
+                }
+                if let Some(o) = old.iter().min_by_key(|x| x.p0) {
+                    OLDV_AGE.fetch_add(now.saturating_sub(o.p0), Ordering::Relaxed);
+                    OLDV_DST.store(o.dst.0, Ordering::Relaxed);
+                    OLDV_LEN.fetch_add(self.live.len() as u64, Ordering::Relaxed);
+                    OLDV_N.fetch_add(1, Ordering::Relaxed);
+                }
+                let done = super::super::exec::done_seq();
+                for x in old {
+                    OLD8_N.fetch_add(1, Ordering::Relaxed);
+                    if super::super::forward::read_guest_words(x.dst.0, x.words.len())[..] == x.words[..] {
+                        OLD8_HELD.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if done >= x.p0 {
+                        OLD8_DONE.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             self.snap = v.into();
             self.snap_dirty = false;
             // (A piece the planner cuts later may take any of these: the write history is kept back to

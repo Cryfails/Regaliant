@@ -1004,7 +1004,7 @@ pub fn floor_report() -> String {
 }
 
 /// A recorder is done with piece `id` of generation `gn`.
-pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
+pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
     let mut g = SH.lock();
     if g.gn == gn {
         if let Some(e) = g.pieces.iter_mut().find(|e| e.piece.id == id) {
@@ -1028,6 +1028,11 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
         }
     }
     drop(g);
+    // (K5, `core2_pcount` 1: the recorder time a restart threw away.)
+    if super::super::tune::core2_pcount() != 0 {
+        DROP_NS.fetch_add(rec_ns, Ordering::Relaxed);
+        DROP_N.fetch_add(1, Ordering::Relaxed);
+    }
     // (Cleared meanwhile: its batches go back to their slots.)
     if let Some(p) = out.packed {
         super::super::exec::drop_packed(p);
@@ -1050,9 +1055,76 @@ pub fn reset() {
     for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {
         c.store(0, Ordering::Relaxed);
     }
+    for c in SH_PIECES.iter().chain(SH_RUNS.iter()).chain([&SH_CLOSE_VER, &SH_CLOSE_CAP, &DROP_NS, &DROP_N]) {
+        c.store(0, Ordering::Relaxed);
+    }
     for c in FL_BY.iter().chain([&FL_AGE, &FL_N, &OLDV_AGE, &OLDV_DST, &OLDV_LEN, &OLDV_N, &OLD8_N, &OLD8_HELD, &OLD8_DONE]) {
         c.store(0, Ordering::Relaxed);
     }
+}
+
+/// `tune core2_pcount` (K1, K5): a shadow of how part A would cut the pieces. Counting only.
+/// Pieces the shadow cut at 32 and at 64 commands.
+static SH_PIECES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Committer-packet runs by kind (counted in the shadow at 32): wait W1 or W2, memory write, other, unclassified.
+static SH_RUNS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Shadow closes before a committer packet at 32: the open piece had versions, or six runs.
+static SH_CLOSE_VER: AtomicU64 = AtomicU64::new(0);
+static SH_CLOSE_CAP: AtomicU64 = AtomicU64::new(0);
+/// Recorder time and count of the pieces a restart dropped (K5).
+static DROP_NS: AtomicU64 = AtomicU64::new(0);
+static DROP_N: AtomicU64 = AtomicU64::new(0);
+/// The shadow's piece size limits.
+const SH_LIMIT: [u32; 2] = [32, 64];
+/// Most committer-packet runs a piece holds under part A.
+const SH_RUN_MAX: u32 = 6;
+
+/// How the shadow sees a packet (part A's `route`).
+#[derive(Clone, Copy)]
+enum ShKind {
+    /// Recorded in the piece.
+    Through,
+    /// Left to the committer inside the piece: the kind (index into `SH_RUNS`).
+    Committer(usize),
+    /// A piece of its own.
+    Block,
+}
+
+/// The shadow's open piece (one per size limit).
+#[derive(Clone, Copy, Default)]
+struct Sh {
+    open: bool,
+    cmds: u32,
+    /// Committer-packet runs in it.
+    cpk: u32,
+    /// The last packet was a committer packet.
+    in_run: bool,
+    /// It holds a copy version.
+    vers: bool,
+}
+
+/// The `core2_pcount` text of the `core2` line: K1 and K5. Empty while it is 0 and nothing counted.
+pub fn pcount_report(flips: f64) -> String {
+    let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let any = g(&SH_PIECES[0]) + g(&SH_PIECES[1]) + g(&DROP_N) + SH_RUNS.iter().map(g).sum::<u64>();
+    if super::super::tune::core2_pcount() == 0 && any == 0 {
+        return String::new();
+    }
+    let per = |n: u64| n as f64 / flips;
+    format!(
+        "pcount pieces a flip: real {:.1}, shadow at 32 {:.1}, shadow at 64 {:.1}; committer-packet runs a flip: wait {:.1}, memory write {:.1}, other {:.1}, unclassified {:.1}; shadow closes a flip at 32: version {:.1}, run cap {:.1}; pcount recorder ms a flip on dropped pieces {:.2} ({:.1} pieces a flip)",
+        per(super::CNT[C_PIECES].load(Ordering::Relaxed)),
+        per(g(&SH_PIECES[0])),
+        per(g(&SH_PIECES[1])),
+        per(g(&SH_RUNS[0])),
+        per(g(&SH_RUNS[1])),
+        per(g(&SH_RUNS[2])),
+        per(g(&SH_RUNS[3])),
+        per(g(&SH_CLOSE_VER)),
+        per(g(&SH_CLOSE_CAP)),
+        g(&DROP_NS) as f64 / 1e6 / flips,
+        per(g(&DROP_N))
+    )
 }
 
 /// The horizon causes, for the status line.
@@ -1149,6 +1221,9 @@ struct Planner {
     req: Option<Ib>,
     halt: bool,
     piece_size: u32,
+    /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
+    pcount: bool,
+    sh: [Sh; 2],
     frame: u64,
     /// Stalled at the cap (counted once per stall).
     stalled: bool,
@@ -1283,6 +1358,8 @@ impl Planner {
             req: None,
             halt: false,
             piece_size: 64,
+            pcount: false,
+            sh: [Sh::default(); 2],
             frame: 0,
             stalled: false,
             memo: std::collections::HashMap::new(),
@@ -1307,6 +1384,8 @@ impl Planner {
         self.req = None;
         self.halt = false;
         self.piece_size = super::super::tune::core2_piece().clamp(1, 1 << 16) as u32;
+        self.pcount = super::super::tune::core2_pcount() != 0;
+        self.sh = [Sh::default(); 2];
         // A title submission starts an epoch: the title wrote before it submitted (8.3).
         super::super::precache::end_scope(0);
         count(C_EPOCH_SUB);
@@ -1345,10 +1424,12 @@ impl Planner {
             self.depth = d as u32;
             match Cp::core2_walk(w, addr, size, from, self) {
                 WalkEnd::End => {
+                    self.sh_close_all();
                     self.close_open(addr + 4 * size as u64);
                     return Ok(());
                 }
                 WalkEnd::Bad(why, at) => {
+                    self.sh_close_all();
                     self.close_open(at);
                     self.horizon_at(at, w, why);
                     return Err(());
@@ -1416,6 +1497,79 @@ impl Planner {
         }
         o.hard |= hard;
         o.block = true;
+    }
+
+    /// The shadow's piece `i` ends (K1).
+    fn sh_close(&mut self, i: usize) {
+        if self.sh[i].open {
+            SH_PIECES[i].fetch_add(1, Ordering::Relaxed);
+            self.sh[i] = Sh::default();
+        }
+    }
+
+    /// An indirect buffer, a buffer end or a horizon ends every shadow piece.
+    fn sh_close_all(&mut self) {
+        if self.pcount {
+            self.sh_close(0);
+            self.sh_close(1);
+        }
+    }
+
+    /// The shadow takes a packet (K1; part A's cuts, design 1.3).
+    fn sh_packet(&mut self, k: ShKind) {
+        if !self.pcount {
+            return;
+        }
+        for i in 0..2 {
+            match k {
+                ShKind::Block => {
+                    // (Closed before and after: a piece of its own.)
+                    self.sh_close(i);
+                    SH_PIECES[i].fetch_add(1, Ordering::Relaxed);
+                }
+                ShKind::Committer(kind) => {
+                    let s = self.sh[i];
+                    if s.open && s.vers {
+                        if i == 0 {
+                            SH_CLOSE_VER.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.sh_close(i);
+                    } else if s.open && !s.in_run && s.cpk >= SH_RUN_MAX {
+                        if i == 0 {
+                            SH_CLOSE_CAP.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.sh_close(i);
+                    }
+                    let s = &mut self.sh[i];
+                    s.open = true;
+                    if !s.in_run {
+                        s.cpk += 1;
+                        s.in_run = true;
+                        if i == 0 {
+                            SH_RUNS[kind].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                ShKind::Through => {
+                    let s = &mut self.sh[i];
+                    s.open = true;
+                    s.in_run = false;
+                }
+            }
+        }
+    }
+
+    /// The shadow takes a copy version made at the packet being walked: no committer packet in a
+    /// piece with versions (design I5c).
+    fn sh_version(&mut self) {
+        for i in 0..2 {
+            if self.sh[i].open && self.sh[i].cpk > 0 {
+                self.sh_close(i);
+            }
+            let s = &mut self.sh[i];
+            s.open = true;
+            s.vers = true;
+        }
     }
 
     /// The open piece ends at `to` (exclusive).
@@ -1732,6 +1886,7 @@ impl Planner {
     }
 
     fn horizon(&mut self, pkt: &WalkPkt, w: &WalkState, why: &'static str) -> Step {
+        self.sh_close_all();
         self.close_open(pkt.at);
         self.horizon_at(pkt.at, w, why);
         Step::Stop
@@ -1761,6 +1916,7 @@ impl WalkSink for Planner {
             op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
                 pop::FLIP => {
                     // A flip is a piece of its own.
+                    self.sh_packet(ShKind::Block);
                     self.close_open(at);
                     self.open_for(at, w, true, false);
                     if let Some(o) = self.open.as_mut() {
@@ -1774,6 +1930,7 @@ impl WalkSink for Planner {
                 pop::BRANCH => return self.horizon(pkt, w, "BRANCH"),
                 pop::CONTEXT_STATE if n >= 3 && p(2) == 2 && w.stack.is_empty() => {
                     // (A pop without a push: nothing to restore.)
+                    self.sh_packet(ShKind::Through);
                     self.open_for(at, w, false, false);
                     return Step::Done;
                 }
@@ -1789,6 +1946,7 @@ impl WalkSink for Planner {
                 if size > 0 && !Cp::core2_readable(target, 4 * size as u64) {
                     return self.horizon(pkt, w, "indirect buffer not mapped");
                 }
+                self.sh_close_all();
                 self.close_open(at);
                 // (The packet itself is checked with the first piece after it; the buffer it
                 // calls by that buffer's own pieces.)
@@ -1800,6 +1958,7 @@ impl WalkSink for Planner {
             op::REWIND => return self.horizon(pkt, w, "REWIND"),
             op::COPY_DATA if (p(0) >> 8) & 0xF == 0 => return self.horizon(pkt, w, "COPY_DATA to a register"),
             op::WRITE_DATA if (p(0) >> 8) & 0xF == 0 => {
+                self.sh_packet(ShKind::Through);
                 self.open_for(at, w, true, false);
                 Cp::core2_walk_write_regs(w, n, p);
                 return Step::Done;
@@ -1821,6 +1980,34 @@ impl WalkSink for Planner {
         let bar = Cp::core2_is_barrier(opc, n, p);
         let cmd = cp::is_command(opc) || matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         self.open_for(at, w, bar, cmd);
+        // (K1: how part A would route this packet.)
+        let mut sk = if bar { ShKind::Committer(2) } else { ShKind::Through };
+        match opc {
+            op::EVENT_WRITE | op::ACQUIRE_MEM => sk = ShKind::Through,
+            op::WRITE_DATA => sk = ShKind::Committer(1),
+            op::RELEASE_MEM => {
+                let c = p(1);
+                let (int_sel, data_sel) = ((c >> 24) & 7, (c >> 29) & 7);
+                sk = if matches!(int_sel, 0 | 3) {
+                    // (A title timestamp is skipped; other data is a memory write. No data at all
+                    // is in no row of the design's table: counted as other.)
+                    match data_sel {
+                        3 | 4 => ShKind::Through,
+                        0 => ShKind::Committer(2),
+                        _ => ShKind::Committer(1),
+                    }
+                } else {
+                    ShKind::Committer(2)
+                };
+            }
+            op::NOP if n >= 2 && p(0) == DS_MAGIC => {
+                sk = match p(1) {
+                    pop::CONTEXT_STATE | pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER => ShKind::Through,
+                    _ => ShKind::Block,
+                };
+            }
+            _ => {}
+        }
         // (Port private ops block the scan, except the markers and the context state: the
         // committer records them, so a recorder must not run ahead of them.)
         if opc == op::NOP && n >= 2 && p(0) == DS_MAGIC {
@@ -1832,7 +2019,11 @@ impl WalkSink for Planner {
             }
         }
         if opc == op::DISPATCH_DIRECT {
+            let nv = self.open.as_ref().map_or(0, |o| o.versions.len());
             self.eval_copy(w, at, [p(0), p(1), p(2)]);
+            if self.pcount && self.open.as_ref().map_or(0, |o| o.versions.len()) > nv {
+                self.sh_version();
+            }
         } else if cmd {
             // (Other GPU work: a version may no longer hold what it was.)
             for l in self.live.iter_mut() {
@@ -1881,6 +2072,7 @@ impl WalkSink for Planner {
                         if let Some(o) = self.open.as_mut() {
                             o.waits.push(PieceWait { at, addr: c.addr, tag: c.tag, wide: c.wide, func: c.func, mask: c.mask, reference: c.reference });
                         }
+                        sk = if matches!(c.tag, WaitTag::W1 | WaitTag::W2) { ShKind::Committer(0) } else { ShKind::Block };
                         match c.tag {
                             WaitTag::W3 => self.mark_block(BK_W3),
                             WaitTag::W4 => self.mark_block(BK_W4),
@@ -1902,11 +2094,15 @@ impl WalkSink for Planner {
                         }
                     }
                     // (A wait on a register: nothing a label can lift.)
-                    None => self.mark_block(BK_REG),
+                    None => {
+                        sk = ShKind::Block;
+                        self.mark_block(BK_REG);
+                    }
                 }
             }
             _ => {}
         }
+        self.sh_packet(sk);
         Step::Go
     }
 
@@ -1925,6 +2121,19 @@ impl WalkSink for Planner {
         }
         if cut {
             self.close_open(pkt.next);
+        }
+        if self.pcount {
+            // (K1: the shadow's size cut, at 32 and at 64 commands.)
+            for i in 0..2 {
+                if self.sh[i].open {
+                    if cp::is_command(pkt.opcode) {
+                        self.sh[i].cmds += 1;
+                    }
+                    if self.sh[i].cmds >= SH_LIMIT[i] {
+                        self.sh_close(i);
+                    }
+                }
+            }
         }
     }
 }

@@ -511,6 +511,11 @@ pub fn report() -> String {
     extra.push_str(&format!("; {}", committer::check_report(flips, hz)));
     extra.push_str(&format!("; {}", super::exec::hist_walk_report(flips)));
     extra.push_str(&format!("; {}", copy::aged_report(flips)));
+    for line in [planner::pcount_report(flips), committer::pcount_report(flips, hz)] {
+        if !line.is_empty() {
+            extra.push_str(&format!("; {line}"));
+        }
+    }
     format!(
         "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); walk re-reads on unmapped memory a flip {:.2}; walk re-read passes a flip: from the table {:.1}, by the system query {:.1}; label reads a flip: from the table {:.1}, by the system query {:.1}; waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; committer ms a flip by phase: take {:.2}, state check {:.2}, result check {:.2}, push {:.2}, run {:.2}, other {:.2}{}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
         if enabled() { "on" } else { "off" },

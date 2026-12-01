@@ -90,8 +90,9 @@ fn thread_main(i: usize, name: &str) {
         let fr = super::super::flightrec::rec_start();
         let out = record(&mut cp, &piece, claim.view, claim.foreign);
         super::super::flightrec::rec_done(fr);
-        add(C_REC_NS, t.elapsed().as_nanos() as u64);
-        planner::complete(gn, piece.id, Box::new(out));
+        let ns = t.elapsed().as_nanos() as u64;
+        add(C_REC_NS, ns);
+        planner::complete(gn, piece.id, Box::new(out), ns);
     }
 }
 

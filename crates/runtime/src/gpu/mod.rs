@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 292] = [
+    static ALL: [Tunable; 293] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -331,6 +331,7 @@ pub mod tune {
     Tunable { name: "core2_simg", env: "DS_CORE2_SIMG", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_aclr", env: "DS_CORE2_ACLR", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_aclm", env: "DS_CORE2_ACLM", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_pcount", env: "DS_CORE2_PCOUNT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -545,6 +546,14 @@ pub mod tune {
     #[inline]
     pub fn core2_aclm() -> u64 {
         get(291)
+    }
+
+    /// Core2 (lane pass, S3b-3 A0): counters only, the planner's shadow count of the pieces a flip if
+    /// pieces were mixed (no close at a barrier), and the recorder time spent on pieces a restart drops.
+    /// 0 (default): off. 1: on. Needs `core2` 1. Env `DS_CORE2_PCOUNT`.
+    #[inline]
+    pub fn core2_pcount() -> u64 {
+        get(292)
     }
 
     /// Label promises (`Cp::wait`).

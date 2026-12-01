@@ -258,6 +258,8 @@ pub fn report() -> String {
     let idle = if super::tune::core2_rec() != 0 && super::tune::core2_ind() == 0 { "recorders idle: core2_ind 0; " } else { "" };
     let claims = planner::claim_report(flips);
     let claims = if claims.is_empty() { claims } else { format!("; {claims}") };
+    let lift = planner::lift_report(flips);
+    let claims = if lift.is_empty() { claims } else { format!("{claims}; {lift}") };
     let rec = format!(
         "{idle}recorders {} (tune core2_rec): pieces recorded in a recorder a flip {:.1} (whole {:.1}, in part {:.1}, none {:.1}); commands recorded by recorders a flip {:.0} ({:.1}% of commands in pieces), by the committer {:.0} ({:.1}%); recorders busy {:.2} ms a flip; give-backs a flip by reason: {}; {}{}",
         super::tune::core2_rec(),
@@ -270,7 +272,7 @@ pub fn report() -> String {
         per(cm_cmds),
         cm_cmds as f64 * 100.0 / planned as f64,
         ms(c(C_REC_NS)),
-        if gb.is_empty() { "none".to_string() } else { gb.join(", ") },
+        format!("{}; claims where the view was raised above Piece::want a flip {:.1}", if gb.is_empty() { "none".to_string() } else { gb.join(", ") }, planner::view_raised(flips)),
         rerecord_report(flips),
         claims
     );

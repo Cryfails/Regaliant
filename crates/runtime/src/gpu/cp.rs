@@ -465,6 +465,10 @@ pub struct Cp {
     core2_ts_planned: bool,
     /// Core2: a recorder's command processor (`gpu::core2::recorder`).
     core2_rec: bool,
+    /// Core2: waits this command processor passed without finding the label met or promised at
+    /// once: [blocked, passed on a missed write ('M'), passed on a counter that moved on ('K')].
+    /// The committer redoes the results recorded ahead when it rises (`planner::redo_after`).
+    core2_slow: [u64; 3],
     /// Scout: the timestamp addresses its scan passed, and where its scan broke.
     scout_ts: Vec<u64>,
     scan_brk: u64,
@@ -2895,6 +2899,16 @@ pub(super) fn promise(seq: u64, addr: u64, value: u64, bytes: u8, by_cpu: bool, 
     drop(g);
     PROMISE_GEN.fetch_add(1, Ordering::Release);
     wake_label(addr, bytes);
+    // (Core2: a recorder scan may lift a hold the promise meets, `planner::claim`.)
+    if super::tune::core2() != 0 {
+        super::core2::planner::poke();
+    }
+}
+
+/// Moves with every promise made (`promise`): core2's claim scan looks at the promises again only
+/// when it has moved.
+pub(super) fn core2_promise_gen() -> u64 {
+    PROMISE_GEN.load(Ordering::Acquire)
 }
 
 /// The batch whose promised write to `addr` satisfies the comparison,
@@ -3705,6 +3719,7 @@ impl Cp {
             core2: false,
             core2_ts_planned: false,
             core2_rec: false,
+            core2_slow: [0; 3],
             scout_ts: Vec::new(),
             scan_brk: 0,
             scout_trim: Vec::new(),
@@ -10579,6 +10594,7 @@ impl Cp {
         if self.submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) {
             MISSED.fetch_add(1, Ordering::Relaxed);
             self.last_wait_kind = b'M';
+            self.core2_slow[1] += 1;
             label_event(&self.name, b'M', a, v0, reference, at);
             if let Some(e) = self.exec.as_mut() {
                 e.xq_label(a, wide, v0);
@@ -10616,6 +10632,7 @@ impl Cp {
             // (b'K': passed because its counter moved on; treated as b'M' and b'E' are, named
             // apart in the wait reports since 2026-11-24.)
             self.last_wait_kind = b'K';
+            self.core2_slow[2] += 1;
             label_event(&self.name, b'K', a, v0, reference, at);
             if let Some(e) = self.exec.as_mut() {
                 e.xq_label(a, wide, v0);
@@ -10815,6 +10832,7 @@ impl Cp {
             }
         }
         self.last_wait_kind = kind;
+        self.core2_slow[if kind == b'K' { 2 } else { 0 }] += 1;
         label_event(&self.name, kind, a, read(), reference, at);
         if kind != b'P' {
             if let Some(e) = self.exec.as_mut() {
@@ -11770,6 +11788,14 @@ pub(super) enum WalkEnd {
     Bad(&'static str, u64),
 }
 
+/// How a hold's wait could pass at once (`Cp::core2_wait_ready`).
+pub(super) enum Lift {
+    /// Memory meets it: (the view of the GPU queue that wrote the label last, whether the CPU wrote it).
+    Memory(Option<u32>, bool),
+    /// A promised value meets it: (the batch, its writer's view).
+    Promise(u64, u32),
+}
+
 /// Walk re-reads (the planner's words read again by the committer and the scout's check) that found
 /// their page unmapped: counted as differing.
 pub static WALK_UNMAPPED: AtomicU64 = AtomicU64::new(0);
@@ -11937,28 +11963,89 @@ impl Cp {
     /// The class of a WAIT_REG_MEM packet at plan time (`own`: the labels this queue's walk wrote
     /// earlier): its label, the tag, and whether the CPU (not a GPU queue) released it. None: not
     /// a wait on memory.
-    pub(super) fn core2_classify_wait(opcode: u32, own: &HashSet<u64>, p: &dyn Fn(u64) -> u32) -> Option<(u64, super::core2::piece::WaitTag, bool)> {
+    pub(super) fn core2_classify_wait(opcode: u32, own: &HashMap<u64, (u64, u8)>, p: &dyn Fn(u64) -> u32) -> Option<super::core2::planner::WaitClass> {
         use super::core2::piece::WaitTag;
+        use super::core2::planner::WaitClass;
         let (c, a, wide) = (p(0), addr64(p(1), p(2)), opcode == op::WAIT_REG_MEM64);
         if (c >> 4) & 3 != 1 {
             return None;
         }
-        let gpu_writer = last_write(a).is_some_and(|(q, _, _)| q.starts_with("gpu-"));
-        if own.contains(&(a & !7)) {
-            return Some((a, WaitTag::W1, !gpu_writer));
-        }
-        if !guest_readable(a, 8) {
-            return Some((a, WaitTag::W5, true));
-        }
+        let writer = last_write(a).filter(|(q, _, _)| q.starts_with("gpu-")).map(|w| w.0);
+        let gpu_writer = writer.is_some();
         let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-        let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+        let mk = |tag, cpu, view| Some(WaitClass { addr: a, tag, cpu, view, unreadable: false, wide, func: c & 7, mask, reference });
+        // (W1: this queue's walk wrote the label earlier and that value meets the wait; a value not
+        // known, or one that does not meet it, is classed as it would be without the write.)
+        if let Some(&(v, bytes)) = own.get(&a) {
+            let known = if wide { (bytes == 8).then_some(v) } else if bytes != 0 { Some(v & 0xFFFF_FFFF) } else { None };
+            if known.is_some_and(|v| compare(c & 7, v & mask, reference & mask)) {
+                return mk(WaitTag::W1, !gpu_writer, None);
+            }
+        }
+        // (Read only under the readers lock and only if the page is readable now.)
+        let v = {
+            let _readers = crate::mem::GUEST_READERS.read_recursive();
+            if crate::mem::os_readable(a, 8) { Some(if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }) } else { None }
+        };
+        let Some(v) = v else {
+            return Some(WaitClass { addr: a, tag: WaitTag::W5, cpu: true, view: None, unreadable: true, wide, func: c & 7, mask, reference });
+        };
         if compare(c & 7, v & mask, reference & mask) {
-            return Some((a, WaitTag::W2, !gpu_writer));
+            let view = writer.and_then(|q| super::fe2::view_of(&q));
+            return mk(WaitTag::W2, !gpu_writer, view);
         }
         if promised(a, wide, c & 7, mask, reference).is_some() {
-            return Some((a, WaitTag::W3, false));
+            return mk(WaitTag::W3, false, None);
         }
-        Some((a, if gpu_writer { WaitTag::W4 } else { WaitTag::W5 }, !gpu_writer))
+        mk(if gpu_writer { WaitTag::W4 } else { WaitTag::W5 }, !gpu_writer, None)
+    }
+
+    /// Whether the label of a wait already meets it in memory (draft 1j): (its writer's view when a
+    /// GPU queue wrote it last, whether the CPU wrote it). Read under the readers lock, only if the
+    /// page is readable.
+    pub(super) fn core2_wait_memory(a: u64, wide: bool, func: u32, mask: u64, reference: u64) -> Option<(Option<u32>, bool)> {
+        let v = {
+            let _readers = crate::mem::GUEST_READERS.read_recursive();
+            if !crate::mem::os_readable(a, if wide { 8 } else { 4 }) {
+                return None;
+            }
+            if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 }
+        };
+        if !compare(func, v & mask, reference & mask) {
+            return None;
+        }
+        let writer = last_write(a).filter(|(q, _, _)| q.starts_with("gpu-")).map(|w| w.0);
+        Some((writer.as_deref().and_then(super::fe2::view_of), writer.is_none()))
+    }
+
+    /// The batch whose promised write meets the wait and its writer's view (draft 1j).
+    pub(super) fn core2_wait_promise(a: u64, wide: bool, func: u32, mask: u64, reference: u64) -> Option<(u64, u32)> {
+        promised(a, wide, func, mask, reference).map(|(seq, _, view)| (seq, view))
+    }
+
+    /// Whether a wait could pass at once: memory meets it, or a promised value does (draft 1j).
+    pub(super) fn core2_wait_ready(a: u64, wide: bool, func: u32, mask: u64, reference: u64) -> Option<Lift> {
+        if let Some((view, cpu)) = Self::core2_wait_memory(a, wide, func, mask, reference) {
+            return Some(Lift::Memory(view, cpu));
+        }
+        Self::core2_wait_promise(a, wide, func, mask, reference).map(|(seq, view)| Lift::Promise(seq, view))
+    }
+
+    /// Slow waits this command processor has passed (`core2_slow`), summed by kind.
+    pub(super) fn core2_slow_waits(&self) -> [u64; 3] {
+        self.core2_slow
+    }
+
+    /// The sequence of this executor's latest CP effect with a write that the CPU performs after
+    /// its batch completes, when that batch is not done (the cpu_fx rule); else 0.
+    pub(super) fn core2_cpu_fx(&self) -> u64 {
+        self.exec.as_ref().map_or(0, |e| e.core2_cpu_fx())
+    }
+
+    /// The ordering left on this executor by waits it passed, taken to move onto the next batch a
+    /// recorder made (`Exec::core2_take_deps`).
+    pub(super) fn core2_take_deps(&mut self) -> super::exec::Deps {
+        self.exec.as_mut().map(|e| e.core2_take_deps()).unwrap_or_default()
     }
 
     /// The title's timestamp a RELEASE_MEM packet asks for, written now by the CPU (the planner

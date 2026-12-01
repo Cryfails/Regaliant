@@ -19,7 +19,7 @@ use super::recorder::RecOut;
 use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::{Condvar, Mutex};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -47,9 +47,28 @@ struct Shared {
 struct Entry {
     piece: Arc<Piece>,
     st: St,
+    /// When it was planned (the lift's delay, draft 1j).
+    planned_at: Instant,
+    /// A wait the committer passed did not pass at once after a recorder took it: its result is
+    /// dropped when the recorder completes (`redo_after`).
+    stale: bool,
+    /// How scans lifted its hold (a blocking piece).
+    lift: LiftSlot,
     /// `exec::next_seq()` less one when a recorder claimed it (0: not claimed): every write
     /// pushed from this sequence on is after what the recorder may have read (draft 1c).
     s0: u64,
+}
+
+/// What the claim scans keep of a blocking entry: how its hold lifted, the promises seen for its
+/// waits, and the epoch a lift on a CPU-written label began.
+#[derive(Default)]
+struct LiftSlot {
+    /// 0 not lifted yet, 1 by memory, 2 by a promise.
+    src: u8,
+    epoch: u64,
+    /// `PROMISE_GEN` when the promises of its waits were last looked at, and what they said.
+    pgen: u64,
+    pcache: Vec<Option<(u64, u32)>>,
 }
 
 enum St {
@@ -203,46 +222,194 @@ pub fn finish(gn: u64) {
     wake();
 }
 
-/// Whether a recorder may take the entry at `i`, and whether it blocks the ones after it.
-fn claimable(e: &Entry) -> (bool, bool) {
+/// Whether a recorder may take the entry now (the scan has already passed what is ahead of it).
+fn claimable_ok(e: &Entry) -> bool {
     let p = &e.piece;
-    let blocks = p.barrier || p.kind == PieceKind::Horizon;
-    let ok = matches!(e.st, St::Planned) && !blocks && p.kind == PieceKind::Record && p.end == PieceEnd::None && p.cost > 0 && p.start.walk.unknown.is_empty();
-    (ok, blocks)
+    matches!(e.st, St::Planned) && !p.barrier && p.kind == PieceKind::Record && p.end == PieceEnd::None && p.cost > 0 && p.start.walk.unknown.is_empty()
 }
 
-/// Terms of `claimable`, for the claim counter: which one stopped the first Planned piece of a
-/// scan that found nothing.
+/// Terms that stop a scan that found nothing, for the claim counter: the blocking piece that
+/// stopped it (by what blocks, draft 1i), or the term of `claimable_ok` that stopped the first
+/// Planned piece. Blocking kinds are `BK_W3` to `BK_HORIZON` shifted by one.
 const CS_EMPTY: usize = 0;
 const CS_NOT_PLANNED: usize = 1;
-const CS_BARRIER: usize = 2;
-const CS_KIND: usize = 3;
-const CS_END: usize = 4;
-const CS_COST: usize = 5;
-const CS_UNKNOWN: usize = 6;
-const CS_NAMES: [&str; 7] = ["no pieces", "not Planned", "barrier or horizon piece ahead", "kind", "end", "cost 0", "unknown registers"];
+const CS_BLOCK: usize = 1;
+const CS_KIND: usize = 11;
+const CS_END: usize = 12;
+const CS_COST: usize = 13;
+const CS_UNKNOWN: usize = 14;
+const CS_BARRIER: usize = 15;
+const CS_NAMES: [&str; 16] = [
+    "no pieces",
+    "not Planned",
+    "blocking piece ahead: wait W3",
+    "blocking piece ahead: wait W4",
+    "blocking piece ahead: wait W5",
+    "blocking piece ahead: wait on a register or an unreadable label",
+    "blocking piece ahead: FLIP",
+    "blocking piece ahead: WAIT_SAFE_FOR_RENDERING",
+    "blocking piece ahead: LOD_STATS",
+    "blocking piece ahead: other private op",
+    "blocking piece ahead: horizon",
+    "kind",
+    "end",
+    "cost 0",
+    "unknown registers",
+    "barrier piece (the committer's)",
+];
 
-/// Scans that found nothing, by the term that stopped the first Planned piece (`CS_*`).
-static CLAIM_NONE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+use std::sync::atomic::AtomicU64;
+
+/// Scans that found nothing, by the term that stopped them (`CS_*`).
+static CLAIM_NONE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// Pieces recorders claimed.
-static CLAIMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLAIMED: AtomicU64 = AtomicU64::new(0);
 
-/// The term of `claimable` that stops the first Planned piece in `pieces` (a scan found nothing):
-/// a barrier or horizon piece met first, or that piece's own failing term, in the order
-/// `claimable` tests them; `CS_NOT_PLANNED` when every piece is taken already.
+// Lift and wait counters (`LC_*`).
+/// Holds lifted by a scan: by memory, by a promise; holds the committer reached unlifted; ms from a
+/// piece's planning to its lift (sum) and the lifts timed.
+const LC_LIFT_MEM: usize = 0;
+const LC_LIFT_PROMISE: usize = 1;
+const LC_LIFT_COMMITTER: usize = 2;
+const LC_LIFT_MS: usize = 3;
+const LC_LIFT_N: usize = 4;
+/// Claims behind a lifted hold the committer had not passed.
+const LC_BEHIND_LIFTED: usize = 5;
+/// Epochs ended by a lift on a label the CPU wrote.
+const LC_LIFT_EPOCH: usize = 6;
+/// Blocking waits the committer reached, by state: met, promised, neither (three counters), and the
+/// claimable pieces behind the met and promised ones still unclaimed then (two sums), with the
+/// pieces counted (two).
+const LC_BW: usize = 7;
+const LC_BW_BEHIND: usize = 10;
+const LC_BW_PIECES: usize = 12;
+/// Redo-after events with an effect, and results dropped, by cause (block, 'M', 'K') and by how the
+/// hold behind was lifted (none, memory, promise): nine counters each.
+const LC_REDO_EV: usize = 14;
+const LC_REDO_DROPPED: usize = 23;
+/// Deps moved onto a pushed batch; barrier pieces that passed a wait and recorded no command;
+/// claims where the view rose above `Piece::want`.
+const LC_DEPS: usize = 32;
+const LC_BARRIER_WAIT: usize = 33;
+const LC_VIEW_RAISED: usize = 34;
+const LC_N: usize = 35;
+static LC: [AtomicU64; LC_N] = [const { AtomicU64::new(0) }; LC_N];
+
+fn lc(i: usize) {
+    LC[i].fetch_add(1, Ordering::Relaxed);
+}
+
+fn lc_add(i: usize, v: u64) {
+    LC[i].fetch_add(v, Ordering::Relaxed);
+}
+
+/// A claim: the generation, the piece, the sequence its reads are checked from, and the view the
+/// holds lifted before it raise (0: none; draft 1j).
+pub struct Claim {
+    pub gn: u64,
+    pub piece: Arc<Piece>,
+    pub s0: u64,
+    pub view: u64,
+}
+
+/// One more claim where the recorder's view rose above `Piece::want` (draft 1i continued).
+pub fn note_view_raised() {
+    lc(LC_VIEW_RAISED);
+}
+
+/// Claims where the view was raised above `Piece::want`, a flip.
+pub fn view_raised(flips: f64) -> f64 {
+    LC[LC_VIEW_RAISED].load(Ordering::Relaxed) as f64 / flips
+}
+
+/// One more push that moved a non-empty dep onto the first batch.
+pub fn note_deps_moved() {
+    lc(LC_DEPS);
+}
+
+/// The committer passed a wait in a barrier piece that recorded no command.
+pub fn note_barrier_wait() {
+    lc(LC_BARRIER_WAIT);
+}
+
+/// A promise was made: recorders look at the holds again (core2 on).
+pub fn poke() {
+    CV.notify_all();
+}
+
+/// Whether the holds of a blocking entry can lift now (draft 1j): every W3, W4 and W5 wait of its
+/// piece is met in memory, or a promised value meets it. Memory is read on every call, the
+/// promises only when `pgen` moved. Some(the view the lift raises).
+fn entry_ready(e: &mut Entry, pgen: u64) -> Option<u64> {
+    let p = e.piece.clone();
+    if e.lift.pcache.len() != p.waits.len() {
+        e.lift.pcache = vec![None; p.waits.len()];
+        e.lift.pgen = u64::MAX;
+    }
+    let moved = e.lift.pgen != pgen;
+    let (mut ok, mut src, mut view, mut cpu_mem) = (true, 1u8, 0u64, false);
+    for (k, w) in p.waits.iter().enumerate() {
+        if !matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5) {
+            continue;
+        }
+        if let Some((v, cpu)) = Cp::core2_wait_memory(w.addr, w.wide, w.func, w.mask, w.reference) {
+            view = view.max(v.map_or(0, |v| v as u64));
+            cpu_mem |= cpu;
+            continue;
+        }
+        if moved {
+            e.lift.pcache[k] = Cp::core2_wait_promise(w.addr, w.wide, w.func, w.mask, w.reference);
+        }
+        match e.lift.pcache[k] {
+            Some((_, v)) => {
+                src = 2;
+                view = view.max(v as u64);
+            }
+            None => ok = false,
+        }
+    }
+    e.lift.pgen = pgen;
+    if !ok {
+        return None;
+    }
+    if e.lift.src == 0 {
+        e.lift.src = src;
+        lc(if src == 1 { LC_LIFT_MEM } else { LC_LIFT_PROMISE });
+        lc(LC_LIFT_N);
+        lc_add(LC_LIFT_MS, e.planned_at.elapsed().as_millis() as u64);
+    }
+    if cpu_mem {
+        // (The CPU released the label and memory shows it: the CPU's writes before it are visible; a
+        // new epoch begins, once for this hold, 8.3.)
+        if e.lift.epoch == 0 {
+            super::super::precache::end_scope(1);
+            e.lift.epoch = super::super::precache::epoch();
+            lc(LC_LIFT_EPOCH);
+        }
+        view = view.max(e.lift.epoch);
+    }
+    Some(view)
+}
+
+/// The index of the claim counter's term for a blocking kind.
+fn cs_of_block(k: u8) -> usize {
+    CS_BLOCK + k as usize
+}
+
+/// The term of `claimable_ok` that stops the first Planned piece in `pieces` (a scan found nothing
+/// and met no blocking piece); `CS_NOT_PLANNED` when every piece is taken already.
 fn claim_stop(pieces: &VecDeque<Entry>) -> usize {
     if pieces.is_empty() {
         return CS_EMPTY;
     }
     for e in pieces.iter() {
         let p = &e.piece;
-        if p.barrier || p.kind == PieceKind::Horizon {
-            return CS_BARRIER;
-        }
         if !matches!(e.st, St::Planned) {
             continue;
         }
-        return if p.kind != PieceKind::Record {
+        return if p.barrier {
+            CS_BARRIER
+        } else if p.kind != PieceKind::Record {
             CS_KIND
         } else if p.end != PieceEnd::None {
             CS_END
@@ -264,19 +431,58 @@ pub fn claim_report(flips: f64) -> String {
     }
     let by: Vec<String> = CS_NAMES.iter().zip(n.iter()).filter(|(_, v)| **v != 0).map(|(k, v)| format!("{k} {:.1}", *v as f64 / flips)).collect();
     format!(
-        "claims: pieces claimed a flip {:.1}; recorder scans that found nothing a flip {:.1}, by the term that stopped the first Planned piece: {}",
+        "claims: pieces claimed a flip {:.1}; recorder scans that found nothing a flip {:.1}, by the term that stopped them: {}",
         claimed as f64 / flips,
         n.iter().sum::<u64>() as f64 / flips,
         if by.is_empty() { "none".to_string() } else { by.join(", ") }
     )
 }
 
-/// A recorder waits for a piece it may record: one that no barrier piece before it in the queue
-/// orders it after (the GPU orders work only at the title's synchronization packets, so a piece
-/// before the first of them cannot be read by an earlier uncommitted one). Returns the
-/// generation, the piece and the sequence `s0` its reads are checked from; None after `give_up`
-/// returned true.
-pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>, u64)> {
+/// The lift counters' text for the status line (empty while nothing was counted): holds lifted,
+/// blocking waits by state when the committer reached them, redo-after by cause, deps moved.
+pub fn lift_report(flips: f64) -> String {
+    let c = |i: usize| LC[i].load(Ordering::Relaxed);
+    if (0..LC_N).all(|i| c(i) == 0) {
+        return String::new();
+    }
+    let per = |n: u64| n as f64 / flips;
+    let ms = if c(LC_LIFT_N) == 0 { 0.0 } else { c(LC_LIFT_MS) as f64 / c(LC_LIFT_N) as f64 };
+    let behind = |k: usize| if c(LC_BW_PIECES + k) == 0 { 0.0 } else { c(LC_BW_BEHIND + k) as f64 / c(LC_BW_PIECES + k) as f64 };
+    const CAUSE: [&str; 3] = ["a block", "'M'", "'K'"];
+    const HOW: [&str; 3] = ["not lifted", "lifted by memory", "lifted by promise"];
+    let mut redo: Vec<String> = Vec::new();
+    for k in 0..3 {
+        for h in 0..3 {
+            let (ev, dr) = (c(LC_REDO_EV + 3 * k + h), c(LC_REDO_DROPPED + 3 * k + h));
+            if ev != 0 {
+                redo.push(format!("{} {}: {:.2} events, {:.2} results dropped", CAUSE[k], HOW[h], per(ev), per(dr)));
+            }
+        }
+    }
+    format!(
+        "holds a flip lifted by memory {:.2} / by promise {:.2} / by the committer {:.2}; ms from the piece's planning to its lift (mean) {:.1}; pieces claimed behind a lifted hold before the committer passed it, a flip {:.1}; epochs ended by a lift {:.2} a flip; blocking waits a flip when the committer reached them: already met {:.2} (unclaimed pieces behind, mean {:.1}) / promised by a submitted stream {:.2} (mean {:.1}) / neither {:.2}; redo-after a flip: {}; deps transferred a flip {:.2}; barrier pieces that passed a wait and recorded no commands a flip {:.2}",
+        per(c(LC_LIFT_MEM)),
+        per(c(LC_LIFT_PROMISE)),
+        per(c(LC_LIFT_COMMITTER)),
+        ms,
+        per(c(LC_BEHIND_LIFTED)),
+        per(c(LC_LIFT_EPOCH)),
+        per(c(LC_BW)),
+        behind(0),
+        per(c(LC_BW + 1)),
+        behind(1),
+        per(c(LC_BW + 2)),
+        if redo.is_empty() { "none".to_string() } else { redo.join("; ") },
+        per(c(LC_DEPS)),
+        per(c(LC_BARRIER_WAIT))
+    )
+}
+
+/// A recorder waits for a piece it may record. The scan passes barrier pieces (the committer
+/// records them) and stops only at a blocking piece (draft 1i): a hold its waits can lift (memory
+/// meets them or a promise does, draft 1j, `tune core2_lift` 1) is passed too. Returns the claim;
+/// None after `give_up` returned true.
+pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
     let mut g = SH.lock();
     loop {
         if give_up() {
@@ -284,14 +490,36 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>, u64)> {
         }
         if g.active && super::super::tune::core2_rec() != 0 {
             let gn = g.gn;
+            let lift_on = super::super::tune::core2_lift() != 0;
+            let pgen = cp::core2_promise_gen();
             let mut found = None;
-            for (i, e) in g.pieces.iter().enumerate() {
-                let (ok, blocks) = claimable(e);
-                if ok {
-                    found = Some(i);
+            let mut stopped_at: Option<usize> = None;
+            let (mut view, mut behind) = (0u64, false);
+            for i in 0..g.pieces.len() {
+                let e = &mut g.pieces[i];
+                if e.piece.kind == PieceKind::Horizon {
+                    stopped_at = Some(cs_of_block(BK_HORIZON));
                     break;
                 }
-                if blocks {
+                if e.piece.block {
+                    if !lift_on || e.piece.hard_block {
+                        stopped_at = Some(cs_of_block(e.piece.block_kind));
+                        break;
+                    }
+                    match entry_ready(e, pgen) {
+                        Some(v) => {
+                            view = view.max(v);
+                            behind = true;
+                        }
+                        None => {
+                            stopped_at = Some(cs_of_block(e.piece.block_kind));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if claimable_ok(e) {
+                    found = Some(i);
                     break;
                 }
             }
@@ -303,12 +531,100 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>, u64)> {
                 e.st = St::Recording;
                 e.s0 = s0;
                 CLAIMED.fetch_add(1, Ordering::Relaxed);
-                return Some((gn, e.piece.clone(), s0));
+                if behind {
+                    lc(LC_BEHIND_LIFTED);
+                }
+                return Some(Claim { gn, piece: e.piece.clone(), s0, view });
             }
-            CLAIM_NONE[claim_stop(&g.pieces)].fetch_add(1, Ordering::Relaxed);
+            let term = stopped_at.unwrap_or_else(|| claim_stop(&g.pieces));
+            CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);
         }
         CV.wait_for(&mut g, Duration::from_millis(2));
     }
+}
+
+/// The committer reached the blocking piece `p` with waits a label can lift (draft 1j, counter a):
+/// each wait's state now (met, promised, neither), and, when all could pass, the claimable pieces
+/// behind it still unclaimed. Returns how a scan lifted its hold (0 not, 1 memory, 2 promise).
+pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
+    let (mut all_ready, mut all_mem) = (true, true);
+    for w in p.waits.iter().filter(|w| matches!(w.tag, WaitTag::W3 | WaitTag::W4 | WaitTag::W5)) {
+        match Cp::core2_wait_ready(w.addr, w.wide, w.func, w.mask, w.reference) {
+            Some(cp::Lift::Memory(..)) => lc(LC_BW),
+            Some(cp::Lift::Promise(..)) => {
+                lc(LC_BW + 1);
+                all_mem = false;
+            }
+            None => {
+                lc(LC_BW + 2);
+                all_ready = false;
+            }
+        }
+    }
+    let g = SH.lock();
+    if g.gn != gn {
+        return 0;
+    }
+    let Some(at) = g.pieces.iter().position(|e| e.piece.id == p.id) else { return 0 };
+    let lifted = g.pieces[at].lift.src;
+    if lifted == 0 && !p.hard_block {
+        lc(LC_LIFT_COMMITTER);
+    }
+    if all_ready {
+        let mut n = 0u64;
+        for e in g.pieces.iter().skip(at + 1) {
+            if e.piece.kind == PieceKind::Horizon || (e.piece.block && e.piece.hard_block) {
+                break;
+            }
+            if matches!(e.st, St::Planned) && !e.piece.barrier && e.piece.kind == PieceKind::Record && e.piece.cost > 0 {
+                n += 1;
+            }
+        }
+        let k = if all_mem { 0 } else { 1 };
+        lc_add(LC_BW_BEHIND + k, n);
+        lc(LC_BW_PIECES + k);
+    }
+    lifted
+}
+
+/// The committer passed a wait that did not pass at once (a block, 'M' or 'K', `cause` 0 to 2) in
+/// piece `id` whose hold was lifted as `lifted` (0 to 2): what was recorded ahead after it may rest
+/// on a label that was not as it was taken (draft 1i, support 4). Results of the pieces after it
+/// are dropped and they are claimed again; a recorder still recording one finds its result
+/// dropped when it completes. Returns the entries redone.
+pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
+    let mut n = 0u64;
+    {
+        let mut g = SH.lock();
+        if g.gn != gn {
+            return 0;
+        }
+        for e in g.pieces.iter_mut().filter(|e| e.piece.id > id) {
+            match std::mem::replace(&mut e.st, St::Planned) {
+                St::Done(out) => {
+                    if let Some(p) = out.packed {
+                        super::super::exec::drop_packed(p);
+                    }
+                    e.s0 = 0;
+                    n += 1;
+                }
+                St::Recording => {
+                    e.st = St::Recording;
+                    e.stale = true;
+                    n += 1;
+                }
+                St::Committing => e.st = St::Committing,
+                St::Planned => {}
+            }
+        }
+    }
+    if n > 0 {
+        let k = 3 * cause.min(2) + lifted.min(2) as usize;
+        lc(LC_REDO_EV + k);
+        lc_add(LC_REDO_DROPPED + k, n);
+        CV.notify_all();
+    }
+    n
 }
 
 /// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none:
@@ -323,6 +639,18 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>) {
     let mut g = SH.lock();
     if g.gn == gn {
         if let Some(e) = g.pieces.iter_mut().find(|e| e.piece.id == id) {
+            if std::mem::take(&mut e.stale) {
+                // (A wait the committer passed did not pass at once after this piece was taken:
+                // `redo_after`. The result is dropped and the piece is claimed again.)
+                e.st = St::Planned;
+                e.s0 = 0;
+                drop(g);
+                if let Some(p) = out.packed {
+                    super::super::exec::drop_packed(p);
+                }
+                CV.notify_all();
+                return;
+            }
             e.st = St::Done(out);
             drop(g);
             CV.notify_all();
@@ -345,7 +673,7 @@ pub fn planned(gn: u64, index: u64) -> bool {
 /// `profile reset`.
 pub fn reset() {
     CAUSES.lock().clear();
-    for c in CLAIM_NONE.iter() {
+    for c in CLAIM_NONE.iter().chain(LC.iter()) {
         c.store(0, Ordering::Relaxed);
     }
     CLAIMED.store(0, Ordering::Relaxed);
@@ -382,6 +710,11 @@ struct Open {
     sync: bool,
     /// It holds a packet that orders the GPU's work (`Cp::core2_is_barrier`).
     barrier: bool,
+    /// It holds a packet that blocks the claim scan (draft 1i): what (`BK_*`), and whether some
+    /// cause is not a wait a label can lift.
+    block: bool,
+    block_kind: u8,
+    hard: bool,
     /// The copy versions made at its dispatches, in stream order.
     versions: Vec<Arc<Version>>,
 }
@@ -410,8 +743,9 @@ struct Planner {
     next_id: u64,
     part: u64,
     want: u64,
-    /// Labels this queue's walk wrote since the last flip (W1).
-    own: HashSet<u64>,
+    /// Labels this queue's walk wrote since the last flip (W1): address -> (value, bytes; 0 bytes: a
+    /// timestamp, value unknown).
+    own: HashMap<u64, (u64, u8)>,
     // The submission being planned.
     sub: u64,
     out: Vec<Arc<Piece>>,
@@ -494,7 +828,7 @@ pub fn cycle() -> bool {
     {
         let mut g = SH.lock();
         if g.gn == pl.gn {
-            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { piece, st: St::Planned, s0: 0 }));
+            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { piece, st: St::Planned, planned_at: Instant::now(), stale: false, lift: LiftSlot::default(), s0: 0 }));
             g.planned = g.planned.max(sub);
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {
@@ -515,7 +849,7 @@ impl Planner {
             next_id: 0,
             part: 0,
             want: 0,
-            own: HashSet::new(),
+            own: HashMap::new(),
             sub: 0,
             out: Vec::new(),
             open: None,
@@ -638,8 +972,20 @@ impl Planner {
             let mut ws = w.clone();
             ws.labels.clear();
             ws.flip = None;
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, versions: Vec::new() });
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new() });
         }
+    }
+
+    /// The open piece holds a packet that blocks the claim scan: `kind` (`BK_*`). A cause no label
+    /// can lift wins over a wait.
+    fn mark_block(&mut self, kind: u8) {
+        let Some(o) = self.open.as_mut() else { return };
+        let hard = !bk_liftable(kind);
+        if o.block_kind == BK_NONE || (hard && !o.hard) {
+            o.block_kind = kind;
+        }
+        o.hard |= hard;
+        o.block = true;
     }
 
     /// The open piece ends at `to` (exclusive).
@@ -694,6 +1040,9 @@ impl Planner {
             walk_reads: o.reads,
             part,
             barrier: o.barrier,
+            block: o.block || kind == PieceKind::Horizon,
+            block_kind: if kind == PieceKind::Horizon { BK_HORIZON } else { o.block_kind },
+            hard_block: o.hard || kind == PieceKind::Horizon,
             end,
             hash: Cp::core2_hash_range(o.from, dwords),
             chk: std::mem::take(&mut self.pending_chk),
@@ -792,7 +1141,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, versions: Vec::new() };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new() };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -808,7 +1157,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, versions: Vec::new() };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new() };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.out.push(p);
     }
@@ -818,6 +1167,22 @@ impl Planner {
         self.horizon_at(pkt.at, w, why);
         Step::Stop
     }
+}
+
+/// What `Cp::core2_classify_wait` found of a wait on memory.
+pub struct WaitClass {
+    pub addr: u64,
+    pub tag: WaitTag,
+    /// The CPU, not a GPU queue, wrote the label last.
+    pub cpu: bool,
+    /// For a W2 wait on a label a GPU queue wrote: that queue's fe2 view.
+    pub view: Option<u32>,
+    /// The label could not be read (class W5, never lifted).
+    pub unreadable: bool,
+    pub wide: bool,
+    pub func: u32,
+    pub mask: u64,
+    pub reference: u64,
 }
 
 impl WalkSink for Planner {
@@ -832,6 +1197,7 @@ impl WalkSink for Planner {
                     if let Some(o) = self.open.as_mut() {
                         o.sync = true;
                     }
+                    self.mark_block(BK_FLIP);
                     self.close_open(pkt.next);
                     self.own.clear();
                     return Step::Done;
@@ -886,6 +1252,16 @@ impl WalkSink for Planner {
         let bar = Cp::core2_is_barrier(opc, n, p);
         let cmd = cp::is_command(opc) || matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         self.open_for(at, w, bar, cmd);
+        // (Port private ops block the scan, except the markers and the context state: the
+        // committer records them, so a recorder must not run ahead of them.)
+        if opc == op::NOP && n >= 2 && p(0) == DS_MAGIC {
+            match p(1) {
+                pop::WAIT_SAFE_FOR_RENDERING => self.mark_block(BK_SAFE),
+                pop::LOD_STATS => self.mark_block(BK_LOD),
+                pop::CONTEXT_STATE | pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER => {}
+                _ => self.mark_block(BK_OTHER),
+            }
+        }
         if opc == op::DISPATCH_DIRECT {
             self.eval_copy(w, at, [p(0), p(1), p(2)]);
         } else if cmd {
@@ -912,18 +1288,34 @@ impl WalkSink for Planner {
                 if let Some(o) = self.open.as_mut() {
                     o.sync = true;
                 }
-                if let Some((addr, tag, cpu)) = Cp::core2_classify_wait(opc, &self.own, p) {
-                    count(C_WAIT + tag.index());
-                    if let Some(o) = self.open.as_mut() {
-                        o.waits.push(PieceWait { at, addr, tag });
+                match Cp::core2_classify_wait(opc, &self.own, p) {
+                    Some(c) => {
+                        count(C_WAIT + c.tag.index());
+                        if let Some(o) = self.open.as_mut() {
+                            o.waits.push(PieceWait { at, addr: c.addr, tag: c.tag, wide: c.wide, func: c.func, mask: c.mask, reference: c.reference });
+                        }
+                        match c.tag {
+                            WaitTag::W3 => self.mark_block(BK_W3),
+                            WaitTag::W4 => self.mark_block(BK_W4),
+                            WaitTag::W5 => self.mark_block(if c.unreadable { BK_REG } else { BK_W5 }),
+                            _ => {}
+                        }
+                        if c.tag == WaitTag::W2 {
+                            if c.cpu {
+                                // A wait the CPU released and the label meets now: the CPU's writes
+                                // before it are visible; a new epoch begins (8.3).
+                                super::super::precache::end_scope(1);
+                                count(C_EPOCH_W2);
+                                self.want = super::super::precache::epoch();
+                            } else if let Some(v) = c.view {
+                                // A GPU queue wrote the label and it is met: later pieces need the
+                                // view that queue had then (draft 1i, support 3).
+                                self.want = self.want.max(v as u64);
+                            }
+                        }
                     }
-                    if tag == WaitTag::W2 && cpu {
-                        // A wait the CPU released and the label meets now: the CPU's writes
-                        // before it are visible; a new epoch begins (8.3).
-                        super::super::precache::end_scope(1);
-                        count(C_EPOCH_W2);
-                        self.want = super::super::precache::epoch();
-                    }
+                    // (A wait on a register: nothing a label can lift.)
+                    None => self.mark_block(BK_REG),
                 }
             }
             _ => {}
@@ -932,8 +1324,8 @@ impl WalkSink for Planner {
     }
 
     fn after(&mut self, pkt: &WalkPkt, w: &mut WalkState, reads: Vec<(u64, u32)>) {
-        for (a, _, _) in w.labels.drain(..) {
-            self.own.insert(a & !7);
+        for (a, v, n) in w.labels.drain(..) {
+            self.own.insert(a, (v, n));
         }
         let piece_size = self.piece_size;
         let mut cut = false;

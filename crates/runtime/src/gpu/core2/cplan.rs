@@ -97,6 +97,9 @@ struct SubInfo {
     bufs: Vec<(u64, u32)>,
     chk: Vec<(u64, u32, u64)>,
     versions: Vec<Arc<CVersion>>,
+    /// When it was published, and the oldest `p0` of its versions (`u64::MAX`: none).
+    at: Instant,
+    min_p0: u64,
 }
 
 // Per queue counters (`Q_*`).

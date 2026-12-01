@@ -108,12 +108,15 @@ fn copy_prefix(dst: &mut [u32], src: &[u32], hi: usize) {
     }
 }
 
+/// `tune plan_check`: [chunk start states checked, those that differed] (the status line of
+/// `tune run_cross` prints the second).
+static PLAN_CHECK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// `tune plan_check`: logs the first registers where a chunk start state made
 /// with `put_regs` differs from the one made a register at a time.
 fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
-    static CHECKED: AtomicU64 = AtomicU64::new(0);
-    static BAD: AtomicU64 = AtomicU64::new(0);
-    let n = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let (checked, bad) = (&PLAN_CHECK[0], &PLAN_CHECK[1]);
+    let n = checked.fetch_add(1, Ordering::Relaxed) + 1;
     let mut diff = Vec::new();
     for (name, x, y) in [("ctx", &a.regs.ctx, &b.regs.ctx), ("sh", &a.regs.sh, &b.regs.sh), ("uc", &a.regs.uc, &b.regs.uc)] {
         for i in 0..x.len().max(y.len()) {
@@ -123,13 +126,13 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
             }
         }
     }
-    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base);
+    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base) || a.stack != b.stack;
     if !diff.is_empty() || other {
-        if BAD.fetch_add(1, Ordering::Relaxed) < 20 {
+        if bad.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::warn!("gpu: plan_check: chunk start at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
         }
     } else if n % 10000 == 0 {
-        crate::info!("gpu: plan_check: {n} chunk start states checked, {} differed", BAD.load(Ordering::Relaxed));
+        crate::info!("gpu: plan_check: {n} chunk start states checked, {} differed", bad.load(Ordering::Relaxed));
     }
 }
 
@@ -277,6 +280,9 @@ pub struct Cp {
     dispatch_indirect_base: u64,
     markers: Vec<String>,
     ctx_stack: Vec<Vec<u32>>,
+    /// A worker whose chunk began with a context stack (`ChunkState::stack`): its state at the
+    /// chunk's end carries the stack too.
+    stack_run: bool,
     /// Address of the packet being executed / address being polled.
     cur_packet: u64,
     /// Opcode of the packet being executed (private packets: 0x100 + op).
@@ -644,6 +650,25 @@ fn context_defaults() -> &'static [(u32, u32)] {
 }
 
 /// `clear_context` on a walked state.
+/// One context-state operation (`pop::CONTEXT_STATE`) on a chunk walk's state and stack, as
+/// `Cp::walk_packet` follows it (`tune run_cross` 2; `plan_scan` kept a pop from emptiness).
+fn walk_ctx_op(st: &mut ChunkState, stack: &mut Vec<Vec<u32>>, o: u32) {
+    match o {
+        0 => walk_clear(st),
+        1 => stack.push(st.regs.ctx.clone()),
+        2 => {
+            if let Some(c) = stack.pop() {
+                st.regs.ctx = c;
+            }
+        }
+        3 => {
+            stack.push(st.regs.ctx.clone());
+            walk_clear(st);
+        }
+        _ => {}
+    }
+}
+
 fn walk_clear(st: &mut ChunkState) {
     st.regs.ctx.fill(0);
     for &(i, val) in context_defaults() {
@@ -703,6 +728,9 @@ pub struct ChunkState {
     num_instances: u32,
     draw_indirect_base: u64,
     dispatch_indirect_base: u64,
+    /// The context-state stack (`pop::CONTEXT_STATE`), for the runs that cross context pushes and
+    /// pops (`tune run_cross` 2); None: the command processor's own stays as it is.
+    stack: Option<Vec<Vec<u32>>>,
 }
 
 /// A parallel run in progress: chunk i + 1 starts at `starts[i]` and is
@@ -819,6 +847,9 @@ struct PlanScan {
     /// The first event it goes across (its packet; u64::MAX: none): CPU reads after it are
     /// checked against the GPU writes of the run's earlier parts (`par::RunWrites`).
     first_ev: u64,
+    /// What `tune run_cross` let it cross: [ACQUIRE_MEM, PS partial flush, VS partial flush,
+    /// context push or pop, DISPATCH_INDIRECT after a crossed event] (counted once it is split).
+    xc: [u32; 5],
 }
 
 /// A split run's chunks (`Cp::plan_chunks`): the main command processor's command count,
@@ -1346,6 +1377,10 @@ fn chunk_states_equal(a: &ChunkState, b: &ChunkState, sh_skip: &[u32]) -> bool {
         && a.num_instances == b.num_instances
         && a.draw_indirect_base == b.draw_indirect_base
         && a.dispatch_indirect_base == b.dispatch_indirect_base
+        && match (&a.stack, &b.stack) {
+            (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(u, v)),
+            _ => true,
+        }
 }
 
 /// Commands per chunk at least (a third of `tune par_min`, the commands a
@@ -1423,7 +1458,74 @@ const RUN_EVENT_TYPES: [(u32, u64, &str); 9] = [
     (0x2E, 3, "CB metadata flush and invalidate"),
     (0x31, 3, "CB pixel data flush and invalidate"),
 ];
-const RUN_EVENT_KINDS: usize = RUN_EVENT_TYPES.len();
+/// One kind more than the EVENT_WRITE types: ACQUIRE_MEM (`tune run_cross`).
+const RUN_EVENT_KINDS: usize = RUN_EVENT_TYPES.len() + 1;
+const RUN_KIND_ACQ: usize = RUN_EVENT_TYPES.len();
+
+/// The level `tune run_events` crosses at, at least 2 while `tune run_cross` is on (live).
+#[inline]
+fn cross_level() -> u64 {
+    let l = super::tune::run_events();
+    if super::tune::run_cross() != 0 { l.max(2) } else { l }
+}
+
+/// `tune run_cross`' counters (relaxed; the status line `runcross_line`): markers the split
+/// graphics runs crossed thanks to it [ACQUIRE_MEM, PS partial flush, VS partial flush, context
+/// push or pop, DISPATCH_INDIRECT after a crossed event]; chunks dropped at their turn [read an
+/// earlier part's GPU writes after an event, a share of a split chunk stopped, read the run
+/// before].
+static RC_CROSSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static RC_DROPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The totals at the last status line, and the frame count then.
+static RC_SNAP: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Counts a chunk dropped at its turn by its reason.
+fn rc_drop(why: &str) {
+    let k = if why == super::par::EV_DROP {
+        0
+    } else if why == super::par::STEAL_DROP {
+        1
+    } else if why == super::par::GATED_DROP {
+        2
+    } else {
+        return;
+    };
+    RC_DROPS[k].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `tune run_cross`' status line (empty while it is 0): per flip since the last call.
+pub fn runcross_line() -> String {
+    let mode = super::tune::run_cross();
+    if mode == 0 {
+        return String::new();
+    }
+    let ld = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let now: Vec<u64> = RC_CROSSED
+        .iter()
+        .chain(RC_DROPS.iter())
+        .map(ld)
+        .chain([ld(&super::par::CANCELLED), ld(&PLAN_CHECK[1]), super::FRAMES.load(Ordering::Relaxed)])
+        .collect();
+    let d: Vec<u64> = now.iter().zip(RC_SNAP.iter()).map(|(&n, s)| n.saturating_sub(s.swap(n, Ordering::Relaxed))).collect();
+    let flips = d[10];
+    let f = flips.max(1) as f64;
+    let r = |i: usize| d[i] as f64 / f;
+    let reasons = ["read earlier GPU writes", "split share stopped", "read the run before"];
+    let drops: Vec<String> = reasons.iter().enumerate().map(|(i, n)| format!("{n} {:.2}", r(5 + i))).collect();
+    let check = if super::tune::plan_check() { format!(" | plancheck mismatches {:.2}", r(9)) } else { String::new() };
+    format!(
+        "    runcross flips {flips} | mode {mode} | crossed acq {:.2} psflush {:.2} vsflush {:.2} ctx {:.2} dind {:.2} | drops {:.2} ({}) | cancelled {:.2}{check}
+",
+        r(0),
+        r(1),
+        r(2),
+        r(3),
+        r(4),
+        (d[5] + d[6] + d[7]) as f64 / f,
+        drops.join("; "),
+        r(8)
+    )
+}
 
 /// What ended a graphics run in `par::note_run`'s statistics: an indirect command after an event
 /// it went across (`tune run_events`).
@@ -1460,7 +1562,7 @@ fn run_event_kind_at(level: u64, n: u64, dw0: u32) -> Option<usize> {
 
 /// `run_event_kind_at` now (front end 2 only, as `par_event`).
 fn run_event_kind(n: u64, dw0: u32) -> Option<usize> {
-    match super::tune::run_events() {
+    match cross_level() {
         0 => None,
         level if super::fe2::on() => run_event_kind_at(level, n, dw0),
         _ => None,
@@ -2930,6 +3032,7 @@ impl Cp {
             dispatch_indirect_base: 0,
             markers: Vec::new(),
             ctx_stack: Vec::new(),
+            stack_run: false,
             cur_packet: 0,
             cur_opcode: 0,
             waiting_on: 0,
@@ -3054,6 +3157,7 @@ impl Cp {
             num_instances: self.num_instances,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
+            stack: self.stack_run.then(|| self.ctx_stack.clone()),
         }
     }
 
@@ -3069,6 +3173,24 @@ impl Cp {
         self.num_instances = s.num_instances;
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
+        // (`tune run_cross` 2: a worker's chunk of a run that crosses context pushes and pops
+        // begins with the stack the walk of the run made; entries full length, as pushed here.)
+        match &s.stack {
+            Some(st) => {
+                self.ctx_stack = st
+                    .iter()
+                    .map(|v| {
+                        let mut v = v.clone();
+                        if v.len() < CTX_DWORDS {
+                            v.resize(CTX_DWORDS, 0);
+                        }
+                        v
+                    })
+                    .collect();
+                self.stack_run = !self.main_gfx;
+            }
+            None => self.stack_run = false,
+        }
     }
 
     /// Gives this (worker) command processor a deferred executor.
@@ -3279,7 +3401,9 @@ impl Cp {
             let multi = matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && !self.compute;
             // (A graphics run's events it goes across, `tune run_events`: `packet` asks for
             // their barrier, `Exec::note_sync_seam`.)
-            let crossed = !self.compute && opcode == op::EVENT_WRITE && n == 1 && next <= to && valid(cur, 8) && run_event_kind(n, f.rd(cur + 4)).is_some();
+            let crossed = !self.compute
+                && ((opcode == op::EVENT_WRITE && n == 1 && next <= to && valid(cur, 8) && run_event_kind(n, f.rd(cur + 4)).is_some())
+                    || (opcode == op::ACQUIRE_MEM && super::tune::run_cross() != 0 && super::fe2::on()));
             if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || crossed) {
                 return Some(cur);
             }
@@ -4128,7 +4252,13 @@ impl Cp {
         // command follows. After one, a command whose arguments are read on the CPU ends the
         // run: an earlier chunk may write them, unsubmitted. `seg`: commands since the last
         // event; `serial`: those of stretches shorter than `seg_min`.)
-        let cross = !self.compute && self.main_gfx && self.past_wait.is_none() && super::tune::run_events() != 0;
+        let cross = !self.compute && self.main_gfx && self.past_wait.is_none() && cross_level() != 0;
+        // (`tune run_cross`: also ACQUIRE_MEM (1), DISPATCH_INDIRECT after a crossed event (1),
+        // context pushes and pops (2; `depth`: the stack's, so a pop of none ends the run).)
+        let xl = if cross { super::tune::run_cross() } else { 0 };
+        let xctx = xl >= 2 && super::tune::ingest_scout() == 0;
+        let mut xc = [0u32; 5];
+        let mut depth = self.ctx_stack.len() as i64;
         let mut ev = [0u32; RUN_EVENT_KINDS];
         let mut crossed = false;
         let mut pend: Option<(u64, [u32; RUN_EVENT_KINDS])> = None;
@@ -4172,13 +4302,24 @@ impl Cp {
             let at = c;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
             if is_command(opc) || self.run_multi(opc) {
-                if cross && (crossed || pend.is_some()) && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI | op::DISPATCH_INDIRECT) {
+                let after = cross && (crossed || pend.is_some());
+                if after && (matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) || (opc == op::DISPATCH_INDIRECT && !(xl >= 1 && gpu_dispatch_args))) {
                     why = RUN_END_INDIRECT;
                     break c;
+                }
+                if after && opc == op::DISPATCH_INDIRECT && xl >= 1 {
+                    xc[4] += 1;
                 }
                 if let Some((e_at, k)) = pend.take() {
                     for (a, b) in ev.iter_mut().zip(k) {
                         *a += b;
+                    }
+                    if xl >= 1 {
+                        xc[0] += k[RUN_KIND_ACQ];
+                        if super::tune::run_events() < 2 {
+                            xc[1] += k[2];
+                            xc[2] += k[1];
+                        }
                     }
                     first_ev = first_ev.min(e_at);
                     crossed = true;
@@ -4220,8 +4361,27 @@ impl Cp {
                 }
             } else if opc == op::NOP {
                 if n >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) {
-                    why = 0x100 + (p(1) as usize).min(0x2F);
-                    break c;
+                    let ctx_ok = xctx
+                        && p(1) == pop::CONTEXT_STATE
+                        && n >= 3
+                        && match p(2) {
+                            0 => true,
+                            1 | 3 => {
+                                depth += 1;
+                                true
+                            }
+                            2 if depth > 0 => {
+                                depth -= 1;
+                                true
+                            }
+                            _ => false,
+                        };
+                    if ctx_ok {
+                        xc[3] += 1;
+                    } else {
+                        why = 0x100 + (p(1) as usize).min(0x2F);
+                        break c;
+                    }
                 }
             } else if opc == op::SET_BASE {
                 if p(0) == 2 {
@@ -4233,6 +4393,8 @@ impl Cp {
                 sync = true;
             } else if let Some(k) = (cross && opc == op::EVENT_WRITE).then(|| run_event_kind(n, p(0))).flatten() {
                 pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[k] += 1;
+            } else if xl >= 1 && opc == op::ACQUIRE_MEM && super::fe2::on() {
+                pend.get_or_insert((at, [0; RUN_EVENT_KINDS])).1[RUN_KIND_ACQ] += 1;
             } else if let Some(k) = self.scan_pass(opc, &p) {
                 if k == RUN_PASS_WAIT {
                     passed.push((at, addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64));
@@ -4282,21 +4444,21 @@ impl Cp {
         if ends.len() >= 64 {
             SCAN_HINT.with(|h| h.set((ends.len().min(4096), args.len().min(4096))));
         }
-        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev }
+        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
     /// their start states and the run's end state (`tune past_runs`; not for a held run).
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
-    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool) -> PlanChunks {
-        self.plan_chunks_at::<false>(f, from, ends, run_end, n, chunks, chunk_min, sig, held_run, timing, None)
+    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, ctx: bool) -> PlanChunks {
+        self.plan_chunks_at::<false>(f, from, ends, run_end, n, chunks, chunk_min, sig, held_run, timing, None, ctx)
     }
 
     /// `plan_chunks` with the chunks' first commands given (`forced`: the scout's check mode
     /// walks the states at its starts) and the walk's memory reads kept for the scout (`REC`).
     #[allow(clippy::too_many_arguments)]
-    fn plan_chunks_at<const REC: bool>(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, forced: Option<&[usize]>) -> PlanChunks {
+    fn plan_chunks_at<const REC: bool>(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, forced: Option<&[usize]>, ctx: bool) -> PlanChunks {
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
         let m = chunks - 1;
@@ -4384,6 +4546,9 @@ impl Cp {
         let mut c = from;
         // (`tune plan_check`: the same a register at a time.)
         let mut check = super::tune::plan_check().then(|| self.chunk_state());
+        // (`tune run_cross` 2: the run holds context pushes and pops: the stack at each start.)
+        let mut stack: Vec<Vec<u32>> = if ctx { self.ctx_stack.clone() } else { Vec::new() };
+        let mut cstack = if ctx && check.is_some() { stack.clone() } else { Vec::new() };
         for &s in &starts {
             while c < s {
                 let h = f.rd(c);
@@ -4399,6 +4564,13 @@ impl Cp {
                 let n = count as u64 + 1;
                 let at = c;
                 let opc = (h >> 8) & 0xFF;
+                if ctx && opc == op::NOP && n >= 3 && f.rd(at + 4) == DS_MAGIC && f.rd(at + 8) == pop::CONTEXT_STATE {
+                    let o = f.rd(at + 12);
+                    walk_ctx_op(&mut st, &mut stack, o);
+                    if let Some(c) = check.as_mut() {
+                        walk_ctx_op(c, &mut cstack, o);
+                    }
+                }
                 // Register ranges in one copy (most of a run's packets).
                 let regs = match opc {
                     op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some((Space::Ctx, CTX_DWORDS)),
@@ -4433,7 +4605,13 @@ impl Cp {
                 }
                 c += 4 * (n + 1);
             }
-            if let Some(st2) = check.as_ref() {
+            if ctx {
+                st.stack = Some(stack.clone());
+            }
+            if let Some(st2) = check.as_mut() {
+                if ctx {
+                    st2.stack = Some(cstack.clone());
+                }
                 plan_check_states(&st, st2, s);
             }
             if timing {
@@ -4450,6 +4628,7 @@ impl Cp {
         let end_state = (super::tune::past_runs() && self.main_gfx && !held_run).then(|| {
             let tc = timing.then(Instant::now);
             let mut st = st.clone();
+            let mut stack = stack.clone();
             if let Some(tc) = tc {
                 PLAN_CLONE_NS.fetch_add(tc.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -4469,6 +4648,9 @@ impl Cp {
                 let at = c;
                 let opc = (h >> 8) & 0xFF;
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
+                if ctx && opc == op::NOP && n >= 3 && p(0) == DS_MAGIC && p(1) == pop::CONTEXT_STATE {
+                    walk_ctx_op(&mut st, &mut stack, p(2));
+                }
                 if matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
                     let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
                     let inst_loc = if inst_loc != 0 {
@@ -4499,6 +4681,9 @@ impl Cp {
                 }
                 Self::apply_state::<REC>(&mut st, opc, n, &p);
                 c += 4 * (n + 1);
+            }
+            if ctx {
+                st.stack = Some(stack);
             }
             st
         });
@@ -4586,7 +4771,7 @@ impl Cp {
         let start = self.chunk_state();
         let nchunks = chunks;
         let t_own = cen.is_some().then(Instant::now);
-        let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig, false, false);
+        let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig, false, false, scan.xc[3] > 0);
         if let Some(p) = &cen {
             super::scout::cp_ns(super::scout::NS_REPLACEABLE, t_own.map_or(Duration::ZERO, |t| t.elapsed()));
             self.scout_cmp_chunks(p, &chunks, f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig);
@@ -4703,7 +4888,7 @@ impl Cp {
             None if super::tune::ingest_scout() != 0 && self.main_gfx && !self.compute => self.scout_scan(f, from, end, held_run, &mut cen),
             None => (self.plan_scan(f, from, end), None),
         };
-        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev } = scan;
+        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end, ev, serial, first_ev, xc } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         // (`tune run_events`: its events counted once it is split, below.)
@@ -4879,7 +5064,7 @@ impl Cp {
             Some(pc) => pc,
             None => {
                 let t_own = cen.is_some().then(Instant::now);
-                let pc = self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some());
+                let pc = self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), xc[3] > 0);
                 if let Some(p) = &cen {
                     super::scout::cp_ns(super::scout::NS_REPLACEABLE, t_own.map_or(Duration::ZERO, |t| t.elapsed()));
                     self.scout_cmp_chunks(p, &pc, f, from, &ends, run_end, n, chunks, chunk_min, sig);
@@ -5029,6 +5214,12 @@ impl Cp {
                 }
             }
         }
+        // (`tune run_cross`: what it let this split run cross.)
+        for (c, &k) in RC_CROSSED.iter().zip(&xc) {
+            if k > 0 {
+                c.fetch_add(k as u64, Ordering::Relaxed);
+            }
+        }
         let buf = self.cur_buf;
         // (`tune ingest`: a census row for every graphics run, 0 unheld, 2 held, 3 gated.)
         self.cen_ser_flush();
@@ -5097,6 +5288,7 @@ impl Cp {
             // A gated run's chunk dropped at its turn (`tune pipe_runs`): recorded here from its
             // start; the rest of its run goes (later parts may have left pages to its claims).
             super::par::note_stop(done.why);
+            rc_drop(done.why);
             super::par::STOPS.fetch_add(1, Ordering::Relaxed);
             super::par::PIPE[10].fetch_add(1, Ordering::Relaxed);
             self.par_cancel();
@@ -5139,6 +5331,7 @@ impl Cp {
             // (`tune run_events`: dropped at its turn. Later chunks may have left pages to its
             // uploads' claims: the rest of the run goes too, recorded here from the chunk's
             // start after the earlier parts, submitted.)
+            rc_drop(done.why);
             self.par_cancel();
         } else if done.stopped.is_some() {
             if let Some(pr) = self.par.as_mut().filter(|p| p.run.ev.is_some()) {
@@ -5858,6 +6051,7 @@ impl Cp {
                 // (`tune run_events`: a chunk dropped at its turn ends the run, `par_collect`; a
                 // stopped one's writes before its stop are its part's with the rest recorded here.)
                 if done.why == super::par::EV_DROP || done.why == super::par::STEAL_DROP {
+                    rc_drop(done.why);
                     ev_drop = true;
                 } else if pr.run.ev.is_some() {
                     pr.ev_prefix = Some(done.writes.clone());
@@ -6247,7 +6441,7 @@ impl Cp {
         let mut streak = (0u64, 0u32);
         // (`tune run_events`: the events the planner's runs go across leave the run open here
         // too, and an indirect command after one starts a new run, as `plan_scan` decides.)
-        let cross = !self.compute && self.main_gfx && self.past_wait.is_none() && super::tune::run_events() != 0;
+        let cross = !self.compute && self.main_gfx && self.past_wait.is_none() && cross_level() != 0;
         let mut crossed = false;
         let mut cur = from;
         while cur < end {
@@ -6367,6 +6561,7 @@ impl Cp {
                 op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64 if self.run_pass_here(opcode, &p).is_some() => {}
                 op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI if self.run_multi(opcode) => {}
                 op::EVENT_WRITE if cross && run_event_kind(n, p(0)).is_some() => crossed = true,
+                op::ACQUIRE_MEM if cross && super::tune::run_cross() != 0 && super::fe2::on() => crossed = true,
                 op::EVENT_WRITE | op::ACQUIRE_MEM | op::RELEASE_MEM | op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => sync = true,
                 op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => {
                     // (VGT_PRIMITIVE_TYPE: the draws' baked state, `want_gfx`.)
@@ -7996,7 +8191,7 @@ impl Cp {
                 if let Some(e) = self.exec.as_mut() {
                     // (`tune run_events`: an event inside a graphics run may fall on a chunk's
                     // or batch's start, where the leading barrier must stay.)
-                    if opcode == op::EVENT_WRITE && !self.compute && super::tune::run_events() != 0 {
+                    if !self.compute && ((opcode == op::EVENT_WRITE && cross_level() != 0) || (opcode == op::ACQUIRE_MEM && super::tune::run_cross() != 0)) {
                         e.note_sync_seam();
                     } else {
                         e.note_sync();
@@ -9566,7 +9761,7 @@ impl Cp {
                 }
             }
             WALK_READS.with(|r| *r.borrow_mut() = Some(Vec::new()));
-            let pc = self.plan_chunks_at::<true>(f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig, false, false, None);
+            let pc = self.plan_chunks_at::<true>(f, from, &scan.ends, scan.run_end, n, nchunks, chunk_min, scan.sig, false, false, None, false);
             let reads = WALK_READS.with(|r| r.borrow_mut().take()).unwrap_or_default();
             (Some(pc), Some(start), reads)
         };
@@ -9887,7 +10082,7 @@ impl Cp {
         let cp_states: &[Box<ChunkState>] = if same_split {
             &pc.states
         } else {
-            alt = self.plan_chunks_at::<false>(f, from, ends, run_end, n, chunks, chunk_min, sig, false, false, Some(&sch.firsts));
+            alt = self.plan_chunks_at::<false>(f, from, ends, run_end, n, chunks, chunk_min, sig, false, false, Some(&sch.firsts), false);
             &alt.states
         };
         if sch.states.len() != cp_states.len() {

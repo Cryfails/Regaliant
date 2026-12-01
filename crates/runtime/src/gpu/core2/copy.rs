@@ -72,7 +72,12 @@ pub(crate) const K_VEND_DIFFERS: usize = 40;
 pub(crate) const K_VEND_NOTDONE: usize = 41;
 pub(crate) const K_VEND_REFUSED: usize = 42;
 pub(crate) const K_VEND_NS: usize = 43;
-const N: usize = 44;
+/// `VersionTable::absorb` (always counting): dated entries taken, those that matched no pending
+/// version, and pending entries walked.
+pub(crate) const K_ABS_DATED: usize = 44;
+pub(crate) const K_ABS_MISS: usize = 45;
+pub(crate) const K_ABS_WALK: usize = 46;
+const N: usize = 47;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -167,6 +172,14 @@ pub(super) fn note_aged(a: u64, n: u64) {
 /// "live versions aged out a flip X; reads that wanted an aged-out version a flip X" (the `core2` line).
 pub fn aged_report(flips: f64) -> String {
     format!("live versions aged out a flip {:.2} (tune core2_vage {}); reads that wanted an aged-out version a flip {:.2}", c(K_AGED) as f64 / flips, super::super::tune::core2_vage(), c(K_WANT_AGED) as f64 / flips)
+}
+
+/// The `absorb` counters for the committer "other" part line: empty while all are 0.
+pub fn absorb_report(flips: f64) -> String {
+    if (K_ABS_DATED..=K_ABS_WALK).all(|i| c(i) == 0) {
+        return String::new();
+    }
+    format!("absorb a flip: dated {:.1}, misses {:.1}, pending walked {:.0}", c(K_ABS_DATED) as f64 / flips, c(K_ABS_MISS) as f64 / flips, c(K_ABS_WALK) as f64 / flips)
 }
 
 /// The `core2_vend` text for the `core2` line: empty while the tune is 0 and no counter moved.

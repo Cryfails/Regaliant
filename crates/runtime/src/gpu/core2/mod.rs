@@ -514,6 +514,10 @@ pub fn report() -> String {
         po[PO_SUBMIT],
         (phase_ms[5] - po.iter().sum::<f64>()).max(0.0)
     ));
+    let abs = copy::absorb_report(flips);
+    if !abs.is_empty() {
+        extra.push_str(&format!("; {abs}"));
+    }
     extra.push_str(&format!(
         "; committer take ms a flip by part: wait planner {:.2}, wait recorders {:.2}, lock {:.2}, rest {:.2}",
         tk[PT_PLANNER],

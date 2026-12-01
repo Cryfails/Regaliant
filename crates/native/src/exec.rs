@@ -1522,7 +1522,7 @@ impl Exec {
         let at = self.ring_alloc(4 * rec.len() as u64)?;
         unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
         self.mirror.claim(&self.gpu, a, 12)?;
-        let (buf, off, job) = self.guard_alloc(a, 1, 12, 3, 1 << 24, guard::GUARD_DISPATCH)?;
+        let (buf, off, job) = self.guard_alloc(a, 1, 12, 3, 1 << 24, guard::GUARD_DISPATCH, false)?;
         let mut copies: Vec<vk::BufferCopy> = Vec::new();
         let mut reads: Vec<(u64, u64)> = vec![(a, 12)];
         for &(d, x, n) in &self.rec_loads[0] {

@@ -33,6 +33,8 @@ pub(super) struct Guard {
     scratch: Buffer,
     counts: Buffer,
     head: u64,
+    /// The last allocation's records' end and stride (`guard_alloc`'s `follow`).
+    last: Option<(u64, u32)>,
 }
 
 /// A guard pass not yet recorded (`Exec::guard_alloc`): its push constants and groups.
@@ -228,14 +230,14 @@ impl Exec {
         let scratch = self.gpu.buffer_usage(GUARD_SCRATCH_BYTES, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
         let counts = self.gpu.buffer(64, true)?;
         unsafe { std::ptr::write_bytes(counts.ptr, 0, 64) };
-        Ok(Guard { pipeline, layout, scratch, counts, head: 0 })
+        Ok(Guard { pipeline, layout, scratch, counts, head: 0, last: None })
     }
 
     /// The guard pass over `n` records of `stride` bytes at guest address
     /// `src` (`words` dwords of each read), recorded before the next command:
     /// the copy's buffer and offset, for the indirect command to read.
     pub(crate) fn guard_args(&mut self, src: u64, n: u32, stride: u32, words: u32, limit: u64, counter: u32) -> Result<(vk::Buffer, u64), String> {
-        let (buf, off, job) = self.guard_alloc(src, n, stride, words, limit, counter)?;
+        let (buf, off, job) = self.guard_alloc(src, n, stride, words, limit, counter, false)?;
         let cb = self.cb()?;
         self.record_guards(cb, &[job]);
         self.gmark(cb, super::GK_GUARD, 0);
@@ -247,26 +249,33 @@ impl Exec {
     /// The scratch for a guard pass over `n` records of `stride` bytes at guest address `src` and
     /// the pass's job, not yet recorded (`record_guards`): the copy's buffer and offset. May wait
     /// for all the work so far (the scratch ring wrapping), which records an open batch first.
-    pub(crate) fn guard_alloc(&mut self, src: u64, n: u32, stride: u32, words: u32, limit: u64, counter: u32) -> Result<(vk::Buffer, u64, GuardJob), String> {
+    /// `follow`: the records go right after the last allocation's when it had the same stride (a
+    /// draw of the same run as the open batch's last: a run's records end to end, for one
+    /// multi-draw, NATIVE-DESIGN.md 8.3; indirect records need 4-byte alignment only).
+    pub(crate) fn guard_alloc(&mut self, src: u64, n: u32, stride: u32, words: u32, limit: u64, counter: u32, follow: bool) -> Result<(vk::Buffer, u64, GuardJob), String> {
         if self.guard.is_none() {
             let g = self.make_guard()?;
             self.guard = Some(g);
         }
-        let bytes = (n as u64 * stride as u64).max(4 * words as u64).next_multiple_of(64);
+        let exact = n as u64 * stride as u64;
+        let at = if follow && stride % 4 == 0 && exact >= 4 * words as u64 { self.guard.as_ref().and_then(|g| g.last.filter(|&(e, s)| s == stride && e + exact <= GUARD_SCRATCH_BYTES).map(|(e, _)| e)) } else { None };
+        let bytes = if at.is_some() { exact } else { exact.max(4 * words as u64).next_multiple_of(64) };
         if bytes > GUARD_SCRATCH_BYTES {
             return Err(format!("indirect records of {bytes} bytes for the guard"));
         }
         // (The ring wraps once every copy in it has been read: all the work first.)
-        if self.guard.as_ref().is_some_and(|g| g.head + bytes > GUARD_SCRATCH_BYTES) {
+        if at.is_none() && self.guard.as_ref().is_some_and(|g| g.head.next_multiple_of(64) + bytes > GUARD_SCRATCH_BYTES) {
             self.wait_idle()?;
             if let Some(g) = self.guard.as_mut() {
                 g.head = 0;
+                g.last = None;
             }
         }
         let src_a = self.mirror.device_address(src);
         let Some(g) = self.guard.as_mut() else { return Err("no guard".into()) };
-        let off = g.head;
-        g.head += bytes;
+        let off = at.unwrap_or(g.head.next_multiple_of(64));
+        g.head = g.head.max(off + bytes);
+        g.last = Some((off + exact, stride));
         let dst_a = g.scratch.address + off;
         let cnt_a = g.counts.address + 4 * counter as u64;
         let pc: [u32; PC_DWORDS as usize] = [src_a as u32, (src_a >> 32) as u32, dst_a as u32, (dst_a >> 32) as u32, n, stride / 4, words, limit as u32, (limit >> 32) as u32, cnt_a as u32, (cnt_a >> 32) as u32];

@@ -476,8 +476,11 @@ impl Exec {
             DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => (Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance }, None),
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
+                // (After the open batch's last draw of the same pipeline and shape: its records end
+                // to end with that one's, `guard_alloc`'s `follow`.)
+                let follow = count.is_none() && self.batch.as_ref().and_then(|b| b.draws.last()).is_some_and(|q| q.pipeline == p.pipeline && q.set == p.set && matches!(q.call, Call::Indirect { stride: qs, count: None, index: qi, .. } if qs == stride && qi.map(|x| x.1) == index.map(|x| x.1)));
                 let (rb, ro, job) = if max > 0 {
-                    let (b, o, j) = self.guard_alloc(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?;
+                    let (b, o, j) = self.guard_alloc(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW, follow)?;
                     (b, o, Some(j))
                 } else {
                     (self.mirror.buffer, a - m, None)

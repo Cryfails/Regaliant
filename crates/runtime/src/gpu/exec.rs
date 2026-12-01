@@ -15538,6 +15538,9 @@ pub struct Exec {
     rec2_metas: Vec<(super::images::ImageKey, u64, [u32; 2])>,
     /// Core2: the seamless part id of the piece being recorded (0: none).
     core2_part: u64,
+    /// Core2 S5 (`tune core2_up`, read once per piece by the recorder): 0 gives a piece back at its
+    /// first front end 2 upload; 1 and 2 record the uploads.
+    rec2_up: u64,
     /// Core2 mode 2: the host readback ring of sampled records (buffer, mapped address) and the
     /// samples taken.
     ind_ring: Option<(vk::Buffer, usize)>,
@@ -17700,6 +17703,7 @@ impl Exec {
                 card_impure: false,
                 rec2: false,
                 core2_part: 0,
+                rec2_up: 0,
                 ind_ring: None,
                 ind_n: 0,
                 since_reads: Some(Vec::new()),
@@ -21046,11 +21050,17 @@ impl Exec {
     /// for this batch only: CPU writes after it are not in it; nor shared with
     /// the run's later parts, `fe2_share`).
     fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
-        // (A core2 recorder uploads nothing: the pages it lacks are the committer's, until S5.)
-        if self.rec2 {
+        // (A core2 recorder uploads nothing at `tune core2_up` 0: the pages it lacks are the committer's.)
+        if self.rec2 && self.rec2_up == 0 {
             self.stop("upload (S5)");
             return false;
         }
+        // (`upload_lacking` calls on after a failed run: a stopped recorder records no more copies.)
+        if self.rec2 && self.stopped {
+            return false;
+        }
+        // (A recorder claims no run: its pages are not shared with parts of a parallel run.)
+        debug_assert!(!(self.rec2 && self.fe2_run.0 != 0), "a core2 recorder holds a run claim");
         if place_census_mode() == 2 || super::runcensus::on() {
             C2_UP.with(|c| c.set(c.get() + (b - a) / PAGE));
         }
@@ -21067,6 +21077,10 @@ impl Exec {
         use super::resident::{MIRROR_BASE, PAGE};
         // (Only into a batch being recorded: `fe2_place` begins one.)
         if !self.recording {
+            if self.rec2 {
+                // (Counted as a give-back; the caller logs no error for a stopped recorder.)
+                self.stop("upload, no batch");
+            }
             return false;
         }
         if upload_hazard_on() {
@@ -21140,6 +21154,13 @@ impl Exec {
                     x = e;
                 }
                 None => {
+                    if self.rec2 {
+                        // (A recorder stages no page: its CPU copy would be as old as the recording and
+                        // could land over newer GPU writes in the mirror, `fe2.rs` module doc. Nothing
+                        // is staged; windows uploaded earlier in this call keep their card-side copies.)
+                        self.stop("no import window");
+                        return false;
+                    }
                     // (The rest of this window page by page through the CPU, its import not asked
                     // for again: until 2026-11-22 every page asked anew, and once imports failed
                     // for want of memory each page past the failed window's 250 ms hold tried
@@ -21640,6 +21661,7 @@ impl Exec {
         if self.rec2 {
             // (Core2 S5: a recorder stages nothing, its copy would be as old as the recording; counted,
             // it must stay 0.)
+            debug_assert!(false, "a core2 recorder stages a page");
             super::core2::up_add(super::core2::UP_STAGED, 1);
         }
         if self.stage_used + res::PAGE <= STAGE_SEG {
@@ -25577,6 +25599,11 @@ impl Exec {
     /// Makes this a deferred executor (`gpu::par` workers).
     pub fn set_rec2(&mut self, on: bool) {
         self.rec2 = on;
+    }
+
+    /// Core2 S5: `tune core2_up` as the recorder read it for the piece it records now.
+    pub fn set_core2_up(&mut self, up: u64) {
+        self.rec2_up = up;
     }
 
     /// The seamless part id of the next piece's batches (core2; 0: none).

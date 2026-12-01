@@ -780,6 +780,22 @@ const FIXES: &[Fix] = &[
         why: "stamps when a job passed the second test in the release",
         only_with: Some("DS_PROFILE_GUEST=3"),
     },
+    // The counter change (eboot+0x83ab40: rdi the system, rsi the counter, rdx the new
+    // value; `push rbp; mov rbp,rsp; push r15`). 4 callers: 0x83b5cf (a job taken, +0x90
+    // raised), 0x83c4c7 (a job ended, +0x98 lowered), 0x83c4e6 (+0xa0) and 0x83686d (the
+    // global counter 0x2ee6ed0 += 10). It clears the waiters that match at system+0xf18
+    // (match 0x83a9b0, clear 0x83aa75) and moves jobs whose conditions are all clear into
+    // their queue's +0x85e0 list (0x83ad60-0x83adcf). About 30k calls a second: the handler
+    // takes no lock and allocates nothing.
+    Fix {
+        name: "starve classifier: counter released",
+        offset: 0x83ab40,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::jobidle::counter_hook },
+        kind: "diagnosis, `DS_PROFILE_GUEST=3`",
+        why: "stamps when a counter change releases the job that ends a starved graphics wait",
+        only_with: Some("DS_PROFILE_GUEST=3"),
+    },
 ];
 
 /// Whether the fix of this name was applied.

@@ -2212,7 +2212,7 @@ impl Reg {
             // 1-1's level load whole texture arrays refilled at once held flips 100-200 ms, the
             // shadow atlas's 320 MiB 106 ms, run -040858. An image's other refills wait for the
             // next flip once the budget is spent.)
-            if flip_bytes >= REFILL_FLIP_BYTES {
+            if flip_bytes >= refill_flip_bytes() {
                 self.refill_retry.insert(*k);
                 continue;
             }
@@ -2220,7 +2220,7 @@ impl Reg {
                 Some(&(target, level, layer)) if target == seq => (level, layer),
                 _ => (0, 0),
             };
-            match self.sync_range(ex, k, read_main_unlocked, from, REFILL_FLIP_BYTES - flip_bytes) {
+            match self.sync_range(ex, k, read_main_unlocked, from, refill_flip_bytes().saturating_sub(flip_bytes)) {
                 Ok((b, Some((level, layer)))) => {
                     flip_bytes += b;
                     self.refilling.insert(*k, (seq, level, layer));
@@ -2592,5 +2592,13 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
 }
 
 /// The most bytes a flip refills from main's cache (`Reg::refresh_inner`): a larger image goes on
-/// at the next flips (~20 ms a flip at ~3 GB/s).
-const REFILL_FLIP_BYTES: u64 = 64 << 20;
+/// at the next flips (~20 ms a flip at ~3 GB/s). Off unless `DS_NATIVE_REFILL_PIECES=1`
+/// (2026-12-01 ~06:30): two short tests in a row drew garbage over the courtyard's walls (runs
+/// -045704, -050226), likely layers a refill never reached: when main's sequence changes before a
+/// refill's last piece the refill starts again at layer 0 (`refilling`), so a large array main
+/// keeps writing may never be whole; to be fixed (a pass always finished, its sequence the one at
+/// its start) and seen right before it is on again.
+fn refill_flip_bytes() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| if std::env::var("DS_NATIVE_REFILL_PIECES").ok().as_deref() == Some("1") { 64 << 20 } else { u64::MAX })
+}

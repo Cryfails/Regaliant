@@ -19,6 +19,7 @@ mod gfx;
 mod guard;
 mod share;
 mod images;
+// (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
@@ -351,6 +352,15 @@ pub(crate) struct IItem {
 
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
+
+/// `DS_NATIVE_GUARD_FOLLOW=1`: a run's indirect records laid end to end by the guard pass
+/// (`guard_alloc`'s `follow`). Off by default since 2026-12-01 ~06:25: after it came in, 3 of 6
+/// short tests drew large flat-coloured shapes over the courtyard's walls (runs -045704, -050226,
+/// -051629; none of ~25 before), as draws reading wrong records would; not yet explained.
+pub(crate) fn guard_follow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GUARD_FOLLOW").ok().as_deref() == Some("1"))
+}
 
 /// `DS_NATIVE_MDI_CENSUS=1` (diagnosis): `Stats::mdi_draws` and the rest counted.
 pub(crate) fn mdi_census() -> bool {

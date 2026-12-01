@@ -4,10 +4,12 @@
 //! run took 20-42 ms each at their first use with the driver's cache warm, nearly all of it
 //! translating, on the executor's thread at the level load and the arrivals, 2026-12-01).
 //!
-//! Keyed by the program's hash, the spec's every field (its `Debug` form) and the executable's
-//! identity (its size and time), so a new build never reads an older translator's modules; the
-//! other builds' folders are removed when the cache is opened. A module carrying a geometry
-//! stage's barycentric outputs (`Output::bary_gs`) is not kept.
+//! Keyed by the program's hash, the spec's every field (its `Debug` form) and the translation's
+//! loop limit, in a folder of the translator's source hash (`rdna::SOURCE_HASH`, crates/rdna's
+//! build script), so a translator change never reads an older translator's modules while builds
+//! that leave the translator as it was keep them (keyed by the executable at first, every build
+//! began cold); the other folders are removed when the cache is opened. A module carrying a
+//! geometry stage's barycentric outputs (`Output::bary_gs`) is not kept.
 
 use rdna::translate::{Binding, BindingKind, Output};
 use std::path::PathBuf;
@@ -24,15 +26,6 @@ static MISS_US: AtomicU64 = AtomicU64::new(0);
 
 const MAGIC: u32 = u32::from_le_bytes(*b"NTC1");
 
-/// The executable's identity: a translator change is a new build, and its modules a new folder.
-fn build_id() -> u64 {
-    static ID: OnceLock<u64> = OnceLock::new();
-    *ID.get_or_init(|| {
-        let m = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok());
-        let (len, t) = m.map_or((0, 0), |m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)));
-        fnv(&[len.to_le_bytes(), t.to_le_bytes()].concat())
-    })
-}
 
 fn fnv(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -44,9 +37,16 @@ fn fnv(b: &[u8]) -> u64 {
 }
 
 /// Opens the cache under `root` (the runtime's cache folder): this build's folder, the other
-/// builds' removed. Before it, translations are not kept.
+/// builds' removed. Before it, translations are not kept. `DS_NATIVE_TRCACHE=0`: off. (Turned
+/// off for a while on 2026-12-01 when a run reading another build's modules drew garbage over the
+/// courtyard, run -045704; the garbage came with the refills in pieces, with the cache off too,
+/// run -050226, and the cache reading another build's modules drew right without them, run
+/// -051225.)
 pub fn open(root: PathBuf) {
-    let dir = root.join(format!("{:016x}", build_id()));
+    if std::env::var("DS_NATIVE_TRCACHE").ok().as_deref() == Some("0") {
+        return;
+    }
+    let dir = root.join(rdna::SOURCE_HASH);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -72,7 +72,7 @@ pub fn translate(hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, s
     let Some(dir) = DIR.get() else {
         return rdna::translate::native::translate_native(insts, plan, spec).map(|x| x.0);
     };
-    let key = fnv(format!("{hash:016x} {spec:?}").as_bytes());
+    let key = fnv(format!("{hash:016x} {spec:?} {}", rdna::translate::loop_limit()).as_bytes());
     let path = dir.join(format!("{hash:016x}-{key:016x}.tr"));
     if let Some(out) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
         HITS.fetch_add(1, Ordering::Relaxed);

@@ -2196,7 +2196,7 @@ fn exact_all() -> bool {
     (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_wb()
 }
 
-/// `native set arm 0|1` (A/B; off by default, `DS_NATIVE_ARM=1` on): quiet take windows of the GPU-private allocators
+/// `native set arm 0|1` (A/B; on by default, `DS_NATIVE_ARM=0` off): quiet take windows of the GPU-private allocators
 /// (the engine map's GPU-type `PageAllocator`, `HeapAllocator` and `BucketAllocator`; not textures,
 /// render targets or the frame arena) armed through the host against CPU writes (`Run::arm_round`),
 /// and a take passes over the look of a window whose pages are all still armed: a CPU write there
@@ -2207,10 +2207,11 @@ fn exact_all() -> bool {
 pub static AB_ARM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn arm_on() -> bool {
-    // (Off by default since 2026-12-01 ~02:40: with the executor's trims beside it the courtyard's
-    // floor tiles went missing at Sec01's start (9.3/255 from a good shot, run -013831), each alone
-    // right (runs -013418, -010150): a race a faster executor shows, NATIVE-FINDINGS.md.)
-    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() == Some("1"))
+    // (On by default since 2026-12-01 ~03:35: the executor -1.2 ms a flip standing at Sec01's start,
+    // +1% flips, run -022711. Off for a while that night: beside the trims the courtyard's floor
+    // tiles went missing, the takes' copies putting the CP's labels' old values back over the
+    // mirror's, fixed by `pending_labels`; NATIVE-FINDINGS.md.)
+    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() != Some("0"))
 }
 
 /// Flips a window must go unwritten before it is armed, doubled for it each time a CPU write ended

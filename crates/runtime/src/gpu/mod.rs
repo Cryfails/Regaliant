@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 284] = [
+    static ALL: [Tunable; 285] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -323,6 +323,7 @@ pub mod tune {
     Tunable { name: "core2_vage", env: "DS_CORE2_VAGE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_wake", env: "DS_CORE2_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_prune", env: "DS_CORE2_PRUNE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_scheck", env: "DS_CORE2_SCHECK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -464,6 +465,19 @@ pub mod tune {
     #[inline]
     pub fn core2_prune() -> u64 {
         get(283)
+    }
+
+    /// Core2 (Y.7): the committer's check of a piece's planned start state against its own. 0 (default):
+    /// the state is copied and the registers compared one by one (`Cp::core2_state_diff`). 1: compared in
+    /// place without the copy (`Cp::core2_state_matches`); the old comparison runs only on a miss, for
+    /// the verdict and the log. 2: as 1, and the check is made only for a piece with a recorder's result
+    /// to push (a piece the committer records itself runs from its own state); the hash, chain and
+    /// walk-read checks stay for every piece. 3: a check mode: both comparisons run for every piece, the
+    /// old verdict wins, and the pieces where they disagree are counted. Read at every piece. Needs
+    /// `core2` 1. Env `DS_CORE2_SCHECK`.
+    #[inline]
+    pub fn core2_scheck() -> u64 {
+        get(284)
     }
 
     /// Label promises (`Cp::wait`).

@@ -279,24 +279,31 @@ static CPW_FRESH: AtomicU64 = AtomicU64::new(0);
 static CPW_AGE: AtomicU64 = AtomicU64::new(0);
 static CPW_DONE: AtomicU64 = AtomicU64::new(0);
 static CPW_DONE_N: AtomicU64 = AtomicU64::new(0);
+// `tune core2_cpw` 1 and up: the commands of the waited front pieces. At 2 (lane CPX): the cuts the small
+// cap made, for the first and the second piece behind a hold.
+static CPW_CMDS: AtomicU64 = AtomicU64::new(0);
+static CPX_CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// "front Recording episodes a flip ..." (`core2` line); None while `core2_cpw` is not 1 and nothing counted.
+/// "front Recording episodes a flip ..." (`core2` line); None while `core2_cpw` is 0 and nothing counted.
 pub fn cpw_report(flips: f64, hz: f64) -> Option<String> {
     let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
     let n: u64 = CPW_EP.iter().map(c).sum();
-    if super::super::tune::core2_cpw() != 1 && n == 0 && c(&CPW_DONE_N) == 0 {
+    if super::super::tune::core2_cpw() == 0 && n == 0 && c(&CPW_DONE_N) == 0 {
         return None;
     }
     let us = |cyc: u64, k: u64| if k == 0 { 0.0 } else { cyc as f64 * 1e6 / hz / k as f64 };
     Some(format!(
-        "front Recording episodes a flip {:.1} (claim distance 0-3 {:.1}, 4-15 {:.1}, 16+ {:.1}), behind a fresh lift {:.1}; claim age at arrival (mean) {:.1} us; arrival to done (mean) {:.1} us",
+        "front Recording episodes a flip {:.1} (claim distance 0-3 {:.1}, 4-15 {:.1}, 16+ {:.1}), behind a fresh lift {:.1}; claim age at arrival (mean) {:.1} us; arrival to done (mean) {:.1} us; waited front piece commands (mean) {:.1}; capped cuts behind a hold a flip (tune core2_cpw 2): first {:.2}, second {:.2}",
         n as f64 / flips,
         c(&CPW_EP[0]) as f64 / flips,
         c(&CPW_EP[1]) as f64 / flips,
         c(&CPW_EP[2]) as f64 / flips,
         c(&CPW_FRESH) as f64 / flips,
         us(c(&CPW_AGE), n),
-        us(c(&CPW_DONE), c(&CPW_DONE_N))
+        us(c(&CPW_DONE), c(&CPW_DONE_N)),
+        if n == 0 { 0.0 } else { c(&CPW_CMDS) as f64 / n as f64 },
+        c(&CPX_CUT[0]) as f64 / flips,
+        c(&CPX_CUT[1]) as f64 / flips
     ))
 }
 
@@ -568,7 +575,7 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                 St::Recording => {
                     // (A front entry a recorder is recording: the old core's "parallel workers".)
                     e.st = St::Recording;
-                    if e.ep == 0 && e.ctsc != 0 && super::super::tune::core2_cpw() == 1 {
+                    if e.ep == 0 && e.ctsc != 0 && super::super::tune::core2_cpw() >= 1 {
                         // (`tune core2_cpw` 1: the first wait for this front piece is one episode.)
                         let now = super::tsc();
                         e.ep = now;
@@ -577,6 +584,7 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                             CPW_FRESH.fetch_add(1, Ordering::Relaxed);
                         }
                         CPW_AGE.fetch_add(now.wrapping_sub(e.ctsc), Ordering::Relaxed);
+                        CPW_CMDS.fetch_add(e.piece.cost as u64, Ordering::Relaxed);
                     }
                     flightrec_span(span, flightrec::W_WORKERS);
                 }
@@ -1048,7 +1056,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 let e = &mut g.pieces[i];
                 e.st = St::Recording;
                 e.s0 = s0;
-                if super::super::tune::core2_cpw() == 1 {
+                if super::super::tune::core2_cpw() >= 1 {
                     e.ctsc = super::tsc();
                     e.cdist = i as u32;
                     e.cfresh = behind && i - last_hold < 16;
@@ -1331,7 +1339,7 @@ pub fn reset() {
     for c in [&CLAIM_DIST, &LEAD_SKIPS, &FLUSHES, &FLUSHED] {
         c.store(0, Ordering::Relaxed);
     }
-    for c in CPW_EP.iter().chain([&CPW_FRESH, &CPW_AGE, &CPW_DONE, &CPW_DONE_N]) {
+    for c in CPW_EP.iter().chain(CPX_CUT.iter()).chain([&CPW_FRESH, &CPW_AGE, &CPW_DONE, &CPW_DONE_N, &CPW_CMDS]) {
         c.store(0, Ordering::Relaxed);
     }
     for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {
@@ -2537,6 +2545,9 @@ impl WalkSink for Planner {
             cut = o.cmds >= cap;
         }
         if cut {
+            if self.cpx && self.after_hold > 0 && cap < piece_size {
+                CPX_CUT[(2 - self.after_hold) as usize].fetch_add(1, Ordering::Relaxed);
+            }
             self.close_open(pkt.next);
         }
         if self.pcount {

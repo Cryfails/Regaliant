@@ -61,6 +61,13 @@ struct Entry {
     /// `exec::next_seq()` less one when a recorder claimed it (0: not claimed): every write
     /// pushed from this sequence on is after what the recorder may have read (draft 1c).
     s0: u64,
+    /// `tune core2_cpw` 1: the tsc of the claim, the scan index it was claimed at, whether a hold passed
+    /// in that scan was lifted fewer than 16 entries ahead of it, and the tsc the committer first
+    /// waited for it as the front (0: not yet). Counting only.
+    ctsc: u64,
+    cdist: u32,
+    cfresh: bool,
+    ep: u64,
     /// The compute queues' versions its readers may be served (S3b-4): the plan's at the time the
     /// piece was planned, and those the claim-time lookup added when a hold before it lifted.
     foreign: Arc<[Arc<super::cplan::CVersion>]>,
@@ -95,6 +102,10 @@ fn new_entry(piece: Arc<Piece>) -> Entry {
         stale: false,
         lift: LiftSlot::default(),
         s0: 0,
+        ctsc: 0,
+        cdist: 0,
+        cfresh: false,
+        ep: 0,
     }
 }
 
@@ -259,6 +270,35 @@ static TW_COUNT: [std::sync::atomic::AtomicU64; TW_N] = [const { std::sync::atom
 static TW_CYCLES: [std::sync::atomic::AtomicU64; TW_N] = [const { std::sync::atomic::AtomicU64::new(0) }; TW_N];
 /// The submission the planner is planning (its number plus one; 0: none).
 static PLANNING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// `tune core2_cpw` 1: front Recording episodes by claim distance (0 to 3, 4 to 15, 16 and more), those
+// behind a hold lifted fewer than 16 entries ahead, the claim age at arrival (cycles), and the cycles
+// from arrival to Done with the pieces counted.
+static CPW_EP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static CPW_FRESH: AtomicU64 = AtomicU64::new(0);
+static CPW_AGE: AtomicU64 = AtomicU64::new(0);
+static CPW_DONE: AtomicU64 = AtomicU64::new(0);
+static CPW_DONE_N: AtomicU64 = AtomicU64::new(0);
+
+/// "front Recording episodes a flip ..." (`core2` line); None while `core2_cpw` is not 1 and nothing counted.
+pub fn cpw_report(flips: f64, hz: f64) -> Option<String> {
+    let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let n: u64 = CPW_EP.iter().map(c).sum();
+    if super::super::tune::core2_cpw() != 1 && n == 0 && c(&CPW_DONE_N) == 0 {
+        return None;
+    }
+    let us = |cyc: u64, k: u64| if k == 0 { 0.0 } else { cyc as f64 * 1e6 / hz / k as f64 };
+    Some(format!(
+        "front Recording episodes a flip {:.1} (claim distance 0-3 {:.1}, 4-15 {:.1}, 16+ {:.1}), behind a fresh lift {:.1}; claim age at arrival (mean) {:.1} us; arrival to done (mean) {:.1} us",
+        n as f64 / flips,
+        c(&CPW_EP[0]) as f64 / flips,
+        c(&CPW_EP[1]) as f64 / flips,
+        c(&CPW_EP[2]) as f64 / flips,
+        c(&CPW_FRESH) as f64 / flips,
+        us(c(&CPW_AGE), n),
+        us(c(&CPW_DONE), c(&CPW_DONE_N))
+    ))
+}
 
 /// Z.1 counter: how often the committer took `SH` (a take, each wake loop of a take, a finish, a floor,
 /// a blocking piece's look, a redo, an offer, a start, a "planned" question). It counts at `tune
@@ -528,6 +568,16 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                 St::Recording => {
                     // (A front entry a recorder is recording: the old core's "parallel workers".)
                     e.st = St::Recording;
+                    if e.ep == 0 && e.ctsc != 0 && super::super::tune::core2_cpw() == 1 {
+                        // (`tune core2_cpw` 1: the first wait for this front piece is one episode.)
+                        let now = super::tsc();
+                        e.ep = now;
+                        CPW_EP[(e.cdist >= 4) as usize + (e.cdist >= 16) as usize].fetch_add(1, Ordering::Relaxed);
+                        if e.cfresh {
+                            CPW_FRESH.fetch_add(1, Ordering::Relaxed);
+                        }
+                        CPW_AGE.fetch_add(now.wrapping_sub(e.ctsc), Ordering::Relaxed);
+                    }
                     flightrec_span(span, flightrec::W_WORKERS);
                 }
                 St::Committing => {
@@ -919,6 +969,8 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             let mut found = None;
             let mut stopped_at: Option<usize> = None;
             let (mut view, mut behind) = (0u64, false);
+            // (`tune core2_cpw` 1: the scan index of the last hold passed.)
+            let mut last_hold = 0usize;
             // (S3b-4: the versions the compute plans have for the waits of a hold that lifted in this scan.)
             let mut lifted_found: Vec<(usize, Vec<Arc<super::cplan::CVersion>>)> = Vec::new();
             for i in 0..g.pieces.len() {
@@ -948,6 +1000,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                         Some(v) => {
                             view = view.max(v);
                             behind = true;
+                            last_hold = i;
                             if !was_lifted && super::cplan::wanted() {
                                 // (The claim-time lookup, once per lift: the label write its wait wants is
                                 // promised or met by now, so a compute plan fed after this piece was
@@ -995,6 +1048,12 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 let e = &mut g.pieces[i];
                 e.st = St::Recording;
                 e.s0 = s0;
+                if super::super::tune::core2_cpw() == 1 {
+                    e.ctsc = super::tsc();
+                    e.cdist = i as u32;
+                    e.cfresh = behind && i - last_hold < 16;
+                    e.ep = 0;
+                }
                 CLAIMED.fetch_add(1, Ordering::Relaxed);
                 CLAIM_DIST.fetch_add(i as u64, Ordering::Relaxed);
                 if behind {
@@ -1230,6 +1289,11 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
                 wake_all(WK_COMPLETE);
                 return;
             }
+            if e.ep != 0 {
+                CPW_DONE.fetch_add(super::tsc().wrapping_sub(e.ep), Ordering::Relaxed);
+                CPW_DONE_N.fetch_add(1, Ordering::Relaxed);
+                e.ep = 0;
+            }
             e.st = St::Done(out);
             drop(g);
             // (`tune core2_wake` 1: a result matters to the committer only.)
@@ -1265,6 +1329,9 @@ pub fn reset() {
     CLAIMED.store(0, Ordering::Relaxed);
     SH_ACQ.store(0, Ordering::Relaxed);
     for c in [&CLAIM_DIST, &LEAD_SKIPS, &FLUSHES, &FLUSHED] {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in CPW_EP.iter().chain([&CPW_FRESH, &CPW_AGE, &CPW_DONE, &CPW_DONE_N]) {
         c.store(0, Ordering::Relaxed);
     }
     for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {

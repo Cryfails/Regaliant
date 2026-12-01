@@ -39,6 +39,9 @@ const INBOX_MAX: usize = 1024;
 /// Why a version was refused after it was made (`CVersion::bad`).
 pub const BAD_STATE: u8 = 1;
 pub const BAD_BUFFER: u8 = 2;
+/// The compute executor's own evaluation of the dispatch differs from the version (`note_exec`).
+/// Counted with the state refusals in the check line ("state refused").
+pub const BAD_DIFFER: u8 = 3;
 
 /// A copy version a compute queue's plan made.
 pub struct CVersion {
@@ -497,6 +500,10 @@ pub fn note_exec(v: &CVersion, c: &QC, got: Option<(u64, Vec<u32>)>) {
         }
         Some((base, words)) => {
             c.add(Q_DIFFER);
+            // (Never served from now on, and the reader's commit refuses it: the title wrote an
+            // input after the plan evaluated it, which the write history does not hold. This runs
+            // before the batch is dated, so the commit check sees it.)
+            let _ = v.bad.compare_exchange(0, BAD_DIFFER, Ordering::Relaxed, Ordering::Relaxed);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
                 let d = words.iter().zip(v.words.iter()).position(|(a, b)| a != b).unwrap_or(0);
                 crate::info!(

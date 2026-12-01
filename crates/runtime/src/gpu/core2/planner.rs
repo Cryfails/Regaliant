@@ -1948,7 +1948,7 @@ impl Planner {
             if vend == 2 || done != self.vend_done {
                 let t0 = Instant::now();
                 self.vend_done = done;
-                let k_max = if vend == 2 { 32 } else { 8 };
+                let k_max = if vend == 2 { 32 } else if vend == 4 { 16 } else { 8 };
                 let mut reads = 0;
                 let mut ended: Vec<u64> = Vec::new();
                 for l in self.live.iter_mut() {
@@ -1959,6 +1959,10 @@ impl Planner {
                     let s = v.seq.load(Ordering::Acquire);
                     if s == u64::MAX {
                         copy::count(copy::K_VEND_REFUSED);
+                        if vend == 4 {
+                            // (Level 4: refused at commit, nothing needs it; it ends, counted once.)
+                            ended.push(l.id);
+                        }
                         continue;
                     }
                     if s == 0 || s > done {
@@ -1977,7 +1981,19 @@ impl Planner {
                         } else {
                             ended.push(l.id);
                         }
+                    } else if vend == 4 && !mem.is_empty() && mem.len() == v.words.len() && {
+                        // (Level 4: every word that differs is neither old nor an earlier word: the guard refuses it.)
+                        (0..mem.len()).all(|k| {
+                            let m = mem[k];
+                            m == v.words[k] || (v.old.get(k) != Some(&m) && !v.earlier.iter().any(|e| e.get(k) == Some(&m)))
+                        })
+                    } {
+                        copy::count(copy::K_VEND_DEAD);
+                        ended.push(l.id);
                     } else {
+                        if vend == 4 && !mem.is_empty() {
+                            copy::count(copy::K_VEND_HOLDOLD);
+                        }
                         copy::count(copy::K_VEND_DIFFERS);
                         l.retry = done + 64;
                     }

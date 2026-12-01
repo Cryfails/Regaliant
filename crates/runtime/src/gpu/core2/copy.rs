@@ -77,7 +77,11 @@ pub(crate) const K_VEND_NS: usize = 43;
 pub(crate) const K_ABS_DATED: usize = 44;
 pub(crate) const K_ABS_MISS: usize = 45;
 pub(crate) const K_ABS_WALK: usize = 46;
-const N: usize = 47;
+/// `core2_vend` 4: versions ended because memory differs only in words the guard refuses, those kept
+/// because a differing word equals an old or earlier word.
+pub(crate) const K_VEND_DEAD: usize = 47;
+pub(crate) const K_VEND_HOLDOLD: usize = 48;
+const N: usize = 49;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).
@@ -185,18 +189,24 @@ pub fn absorb_report(flips: f64) -> String {
 /// The `core2_vend` text for the `core2` line: empty while the tune is 0 and no counter moved.
 pub fn vend_report(flips: f64) -> String {
     let t = super::super::tune::core2_vend();
-    if t == 0 && (K_VEND_ENDED..=K_VEND_NS).all(|i| c(i) == 0) {
+    if t == 0 && (K_VEND_ENDED..=K_VEND_NS).all(|i| c(i) == 0) && c(K_VEND_DEAD) == 0 && c(K_VEND_HOLDOLD) == 0 {
         return String::new();
     }
     let f = |i: usize| c(i) as f64 / flips;
+    let extra = if t == 4 || c(K_VEND_DEAD) != 0 || c(K_VEND_HOLDOLD) != 0 {
+        format!("; ended dead {:.2}, kept because a word equals an old word {:.2}, ended refused {:.2}", f(K_VEND_DEAD), f(K_VEND_HOLDOLD), f(K_VEND_REFUSED))
+    } else {
+        String::new()
+    };
     format!(
-        "live versions ended a flip {:.2}, tested {:.2}, kept because memory differs {:.2}, kept because the copy is not done {:.2} (refused at commit {:.2}); vend ms a flip {:.3}; tune core2_vend {}",
+        "live versions ended a flip {:.2}, tested {:.2}, kept because memory differs {:.2}, kept because the copy is not done {:.2} (refused at commit {:.2}); vend ms a flip {:.3}{}; tune core2_vend {}",
         f(K_VEND_ENDED),
         f(K_VEND_TESTED),
         f(K_VEND_DIFFERS),
         f(K_VEND_NOTDONE),
         f(K_VEND_REFUSED),
         c(K_VEND_NS) as f64 / 1e6 / flips,
+        extra,
         t
     )
 }

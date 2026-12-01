@@ -1025,6 +1025,9 @@ unsafe extern "system" fn clear_attachments(cb: vk::CommandBuffer, n: u32, att: 
 #[allow(clippy::too_many_arguments)]
 /// Barriers merged into the barrier before them (`pipeline_barrier`).
 pub static MERGED_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Full barriers (all commands to all commands, one global memory barrier) recorded right after another barrier
+/// in the same list, nothing between (`barsite` status line's b2b; counted before the merge below).
+pub static B2B: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 unsafe extern "system" fn pipeline_barrier(
     cb: vk::CommandBuffer,
@@ -1039,6 +1042,9 @@ unsafe extern "system" fn pipeline_barrier(
     ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
     if !record(cb, |l| {
+        if mn == 1 && bn == 0 && inn == 0 && src == vk::PipelineStageFlags::ALL_COMMANDS && dst == vk::PipelineStageFlags::ALL_COMMANDS && matches!(l.ops.last(), Some(Op::Barrier(..))) {
+            B2B.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Right after another barrier (nothing recorded between), both of
         // global memory barriers only and the same dependency flags: one
         // barrier with both scopes, as strong as the two (+0.3-1.2% at 1-1's

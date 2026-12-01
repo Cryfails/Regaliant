@@ -2261,6 +2261,11 @@ impl Exec {
             self.ops[super::OP_PASS_ENDS] += 1;
             super::note_pass_end();
             if super::super::tune::skip_barriers() & 1 == 0 {
+                match super::PASS_END_CAUSE.with(|c| c.get()) {
+                    1 => super::bar_site(super::BS_CLOSE),
+                    2 => super::bar_site(super::BS_SWITCH),
+                    _ => {}
+                }
                 self.barrier();
             }
             self.barrier_wanted = false;
@@ -2305,6 +2310,14 @@ impl Exec {
         self.barrier();
     }
 
+    /// `end_rendering_then_barrier`, its barrier counted at site `site` (`BS_*`).
+    #[track_caller]
+    pub(super) fn end_rendering_then_barrier_at(&mut self, site: u8) {
+        super::bar_site(site);
+        self.end_rendering_before_barrier();
+        self.barrier_at(site);
+    }
+
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
@@ -2330,6 +2343,9 @@ impl Exec {
         }
         super::note_vk(super::VK_RENDER_PASSES);
         super::PASSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if super::super::tune::xq_exact() != 0 {
+            self.xg_note_targets(&colors, depth.as_ref());
+        }
         unsafe { ctx().device.cmd_begin_rendering(self.cmd(), &ri) };
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
@@ -3045,6 +3061,9 @@ impl Exec {
             if let Some(p) = &ps {
                 super::texture_ranges_into(p, &mut textures);
             }
+            if super::super::tune::xq_exact() != 0 {
+                self.xg_note_textures(&textures);
+            }
             let waited = self.sync_textures(&textures, SYNC_DRAW_TEXTURES);
             self.tex_scratch = textures;
             if waited && expect.is_some() {
@@ -3212,6 +3231,9 @@ impl Exec {
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap())?) } else { None };
+                if depth.is_some() && super::super::tune::xq_exact() != 0 {
+                    self.xg_note_stencil(dsurf.as_ref().unwrap());
+                }
                 if draw_traces() {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
@@ -3596,9 +3618,10 @@ impl Exec {
             let hit = self.cpw_hazard(bounds.iter().flat_map(|b| b.reads.iter().chain(b.writes.iter())).chain(index.iter()));
             if hit {
                 if self.rendering.is_some() {
+                    super::bar_site(super::BS_CPW);
                     self.end_rendering();
                 } else {
-                    self.barrier();
+                    self.barrier_at(super::BS_CPW);
                 }
             }
         }

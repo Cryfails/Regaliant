@@ -37,7 +37,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 264] = [
+    static ALL: [Tunable; 265] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -302,6 +302,7 @@ pub mod tune {
     Tunable { name: "par_idle_spin", env: "DS_PAR_IDLE_SPIN", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "job_wake", env: "DS_JOB_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "pass_lazy", env: "DS_PASS_LAZY", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "xq_exact", env: "DS_XQ_EXACT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2198,6 +2199,16 @@ pub mod tune {
     #[inline]
     pub fn pass_lazy() -> u64 {
         get(263)
+    }
+
+    /// `xq_exact` (test switch, may draw wrong pictures): a compute-queue batch's wait for the main queue
+    /// names the main batches it depends on (what they write that it reads or writes, what they read that it
+    /// writes, its promises, its own queue's last main batch) and the main queue's non-batch submissions
+    /// (page table, uploads) instead of everything submitted so far; anything unknown waits as before. 0 as
+    /// before; 1 exact waits; 2 today's waits, the exact value counted and checked late. Live.
+    #[inline]
+    pub fn xq_exact() -> u64 {
+        get(264)
     }
 
     /// `forward_compute` is not 0.

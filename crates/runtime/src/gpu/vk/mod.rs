@@ -106,6 +106,9 @@ pub struct Ctx {
     /// submitted, after all earlier work of the main queue.
     pub g_progress: vk::Semaphore,
     g_count: AtomicU64,
+    /// The latest `g_count` value of a main queue submission that signals no batch (page table updates,
+    /// uploads, prologues, one-shots; `tune xq_exact`).
+    g_aux: AtomicU64,
     /// The distinct queue families buffers are used by (the main queue's,
     /// the copy queue's, the compute queue's).
     pub families: Vec<u32>,
@@ -171,6 +174,8 @@ pub struct CopyQueue {
     pub copied: vk::Semaphore,
 }
 
+/// Actual vkQueueSubmit2 calls on the main queue and the compute queue (one per API call; `vksubmit` status line).
+pub static VK_SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
 /// The chosen device is one the translation's subgroup modes were checked on
@@ -1147,6 +1152,7 @@ fn init_inner() -> Result<(), String> {
             compute,
             g_progress,
             g_count: AtomicU64::new(0),
+            g_aux: AtomicU64::new(0),
             entry,
             instance,
             pdev,
@@ -2338,6 +2344,7 @@ impl Ctx {
             let q = self.compute.as_ref().ok_or("no compute queue")?.queue.lock();
             let t1 = std::time::Instant::now();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
+            VK_SUBMITS[1].fetch_add(1, Ordering::Relaxed);
             let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2 (compute queue): {e}"));
             drop(q);
             note_submit("vkQueueSubmit2 (compute queue)", t0, t1);
@@ -2367,6 +2374,7 @@ impl Ctx {
         let sig_seq = signals.iter().find(|s| s.0 == self.batches).map_or(0, |s| s.1);
         ss.extend(self.progress_signal(sig_seq));
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
+        VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
         let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         drop(q);
         note_submit("vkQueueSubmit2", t0, t1);
@@ -2384,6 +2392,9 @@ impl Ctx {
         let v = self.g_count.fetch_add(1, Ordering::AcqRel) + 1;
         // (`tune xq_gwait` and `gate_inst`: this value's kind and batch.)
         crate::ginst::progress_signaled(v, seq);
+        if seq == 0 {
+            self.g_aux.fetch_max(v, Ordering::AcqRel);
+        }
         Some(vk::SemaphoreSubmitInfo::default().semaphore(self.g_progress).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS))
     }
 
@@ -2391,6 +2402,12 @@ impl Ctx {
     /// on the compute family's queue waits for it).
     pub fn g_progress_value(&self) -> u64 {
         self.g_count.load(Ordering::Acquire)
+    }
+
+    /// The progress value of the latest main queue submission that signalled no batch (`tune xq_exact`;
+    /// its signal covers every earlier submission to the queue). 0: none yet.
+    pub fn g_aux_value(&self) -> u64 {
+        self.g_aux.load(Ordering::Acquire)
     }
 
     /// Submits batches to the main queue in one call, in order: each its
@@ -2431,6 +2448,7 @@ impl Ctx {
             })
             .collect();
         let infos: Vec<vk::SubmitInfo2> = (0..batches.len()).map(|k| vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(&ws[k]).signal_semaphore_infos(&ss[k])).collect();
+        VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
         let r = unsafe { self.device.queue_submit2(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit2 ({} batches): {e}", batches.len()));
         drop(q);
         note_submit("vkQueueSubmit2 (batches)", t0, t1);
@@ -2483,6 +2501,7 @@ impl Ctx {
         let q = self.queue.lock();
         ss.extend(self.progress_signal(0));
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
+        VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
         unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"))
     }
 }

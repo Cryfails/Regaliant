@@ -5700,6 +5700,8 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
     let pipeline = s.pipeline;
     unsafe {
         let all = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        // (The write-back's two barriers, counted for the `barsite` status line.)
+        super::exec::bar_count(super::exec::BS_WB, 2);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT, vk::DependencyFlags::empty(), &[all], &[], &[]);
         // (`DS_WB_SAME=2`: the skipping write-back while `wbs on`.)
         let pipeline = match SAME_SKIP.get() {

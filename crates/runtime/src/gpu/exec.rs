@@ -18338,14 +18338,14 @@ impl Exec {
         }
     }
 
-    /// Submits the recorded batch without waiting for it (its actions run
-    /// when it completes).
-    /// Submits the recorded batch; `why` (profiling): what ended it.
     /// Whether `submit_for` would do nothing: no open batch, no late placement, no open label (Y.4).
     pub(super) fn core2_open_empty(&self) -> bool {
         !self.recording && self.late.is_empty() && !self.label_open
     }
 
+    /// Submits the recorded batch without waiting for it (its actions run
+    /// when it completes).
+    /// Submits the recorded batch; `why` (profiling): what ended it.
     pub fn submit_for(&mut self, why: &'static str) {
         // (Late placement: the bindings it left are placed first, into this batch's prologue.)
         if !self.late.is_empty() {

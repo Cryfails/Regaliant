@@ -1501,7 +1501,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "stretch" => &::native::exec::AB_STRETCH,
         "loadfilter" => &AB_LOAD_FILTER,
         "recworker" => &::native::exec::AB_REC_WORKER,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, recworker)")),
+        "arm" => &AB_ARM,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, recworker, arm)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2141,6 +2142,23 @@ fn exact_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     (*ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref() == Some("1")) || COHERENT.load(Ordering::Relaxed)) && exact_wb()
 }
+
+/// `native set arm 0|1` (A/B; on by default, `DS_NATIVE_ARM=0` off): quiet take windows of the GPU-private allocators
+/// (the engine map's GPU-type `PageAllocator`, `HeapAllocator` and `BucketAllocator`; not textures,
+/// render targets or the frame arena) armed through the host against CPU writes (`Run::arm_round`),
+/// and a take passes over the look of a window whose pages are all still armed: a CPU write there
+/// faults first, the host answers it and clears the page's armed bit, so the window is looked at
+/// again. The takes' looks of the write watch were ~10% of the executor's thread standing at Sec01's
+/// start, most of their ranges those allocators' (NATIVE-FINDINGS.md 2026-11-30). Also C4's first
+/// step (a held page is an armed one, FRONTEND4.md).
+pub static AB_ARM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn arm_on() -> bool {
+    alone() && crate::hosted::on() && ::native::exec::ab(&AB_ARM, || std::env::var("DS_NATIVE_ARM").ok().as_deref() != Some("0"))
+}
+
+/// Looks in a row that found a window unwritten before it is armed.
+const ARM_QUIET: u8 = 8;
 
 /// Exact write-backs: a translation's store marks, in front end 2's form: a store tests its page's
 /// touched bit before setting it, and the lanes marking one map word combine their bits through
@@ -7056,6 +7074,15 @@ struct XStats {
     /// distinct ones summed.
     gath_sum: u64,
     gath_union: u64,
+    /// Armed windows (`arm_on`): looks passed over, windows armed, arms that failed, armed windows
+    /// found no longer all armed (a CPU write or a disarm), windows disarmed at a switch-off, pages
+    /// a look right after arming found written.
+    looks_passed: u64,
+    arms: u64,
+    arm_fails: u64,
+    arms_lost: u64,
+    disarms: u64,
+    arm_late_pages: u64,
     /// Records' loads read again from guest memory, and those passed over (`loads_changed`).
     loads_kept: u64,
     loads_skipped: u64,
@@ -7178,6 +7205,14 @@ struct Run {
     label_due: crate::gpu::fx::Map<u64, u64>,
     /// The pages this flip's gathers wrote back (`gath_union`).
     gath_flip: Pages,
+    /// Armed windows (`arm_on`): each take window's looks in a row that found it unwritten (from the
+    /// map's window, saturating), the windows armed through the host by us (a bit each), the owners
+    /// armed (refreshed every 8 rounds), the rounds so far, whether it was on at the last flip.
+    win_quiet: Vec<u8>,
+    win_armed: Vec<u64>,
+    arm_targets: [bool; 256],
+    arm_rounds: u64,
+    arm_was_on: bool,
     /// Each page of the window the takes copied: the look clock of its last copy (`loads_changed`),
     /// in chunks of `COPY_CHUNK` pages made as copies reach them (a map lookup a load cost more than
     /// the reads it saved, run -224248).
@@ -8569,6 +8604,26 @@ impl Run {
         }
         due.sort_unstable();
         due.dedup();
+        // (Armed windows: a window whose pages are all still armed was not written since it was
+        // armed and looked at once more, `arm_on`.)
+        if self.arm_was_on && !due.is_empty() {
+            let mut kept = Vec::with_capacity(due.len());
+            for &win in &due {
+                if self.win_is_armed(win) {
+                    if crate::hosted::all_armed(win << sh << 12, 1u64 << sh << 12) {
+                        self.stats.looks_passed += 1;
+                        continue;
+                    }
+                    self.win_set_armed(win, false);
+                    if let Some(i) = Self::arm_index(win) {
+                        self.win_quiet[i] = 0;
+                    }
+                    self.stats.arms_lost += 1;
+                }
+                kept.push(win);
+            }
+            due = kept;
+        }
         let run_max = if look_runs() { LOOK_RUN_MAX } else { 1 };
         // (`look_gap`: windows due a few apart looked at in one query, those between them with them.)
         let gap = if look_runs() { look_gap() } else { 0 };
@@ -8589,6 +8644,9 @@ impl Run {
             i = j;
             let mut w = Vec::new();
             if super::ww::dirty(w0, w1, &mut w) {
+                if self.arm_was_on {
+                    self.note_look(w0, w1, &w);
+                }
                 if take_owners() {
                     let b = frame_bucket(self.stats.subs_in_frame);
                     let e = self.stats.take_by_owner.entry((crate::engine::owner(w0 << 12), b)).or_insert([0; 5]);
@@ -8881,6 +8939,160 @@ impl Run {
         }
     }
 
+    /// Armed windows: the window index of take window `win` (absolute, `look_shift` pages) in the
+    /// map's window, or None.
+    fn arm_index(win: u64) -> Option<usize> {
+        let sh = look_shift();
+        let (b, e) = ((MARKS_BASE >> 12) >> sh, ((MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES) >> 12) >> sh);
+        (win >= b && win < e).then(|| (win - b) as usize)
+    }
+
+    fn win_is_armed(&self, win: u64) -> bool {
+        Self::arm_index(win).is_some_and(|i| self.win_armed.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0))
+    }
+
+    fn win_set_armed(&mut self, win: u64, on: bool) {
+        if let Some(i) = Self::arm_index(win) {
+            if let Some(w) = self.win_armed.get_mut(i / 64) {
+                if on {
+                    *w |= 1 << (i % 64);
+                } else {
+                    *w &= !(1 << (i % 64));
+                }
+            }
+        }
+    }
+
+    /// Armed windows: a look over pages [w0, w1) found `written` (sorted pages): each window's quiet
+    /// count kept.
+    fn note_look(&mut self, w0: u64, w1: u64, written: &[u64]) {
+        if self.win_quiet.is_empty() {
+            return;
+        }
+        let sh = look_shift();
+        for win in (w0 >> sh)..=((w1.max(w0 + 1) - 1) >> sh) {
+            let Some(i) = Self::arm_index(win) else { continue };
+            let (p0, p1) = (win << sh, (win + 1) << sh);
+            let k = written.partition_point(|&p| p < p0);
+            let hit = k < written.len() && written[k] < p1;
+            if let Some(q) = self.win_quiet.get_mut(i) {
+                *q = if hit { 0 } else { q.saturating_add(1) };
+            }
+        }
+    }
+
+    /// Armed windows at each flip (`arm_on`): every 16 flips the quiet windows of the targets armed
+    /// through the host (runs of neighbours together), then looked at once more (a write between
+    /// their last look and the arming is taken then); switched off, every window armed disarmed.
+    fn arm_flip(&mut self) {
+        if !arm_on() {
+            if self.arm_was_on {
+                self.arm_was_on = false;
+                let sh = look_shift();
+                let base_win = (MARKS_BASE >> 12) >> sh;
+                for (wi, w) in self.win_armed.clone().iter().enumerate() {
+                    let mut m = *w;
+                    while m != 0 {
+                        let b = m.trailing_zeros() as u64;
+                        m &= m - 1;
+                        let win = base_win + wi as u64 * 64 + b;
+                        crate::hosted::disarm(win << sh << 12, 1u64 << sh << 12);
+                        self.stats.disarms += 1;
+                    }
+                }
+                self.win_armed.iter_mut().for_each(|w| *w = 0);
+                self.win_quiet.iter_mut().for_each(|q| *q = 0);
+                crate::info!("native exec: armed windows off: {} disarmed", self.stats.disarms);
+            }
+            return;
+        }
+        let sh = look_shift();
+        let nwin = ((rdna::kernels::MARK_SPAN_BYTES >> 12) >> sh) as usize;
+        if !self.arm_was_on {
+            self.arm_was_on = true;
+            if self.win_quiet.len() != nwin {
+                self.win_quiet = vec![0u8; nwin];
+                self.win_armed = vec![0u64; nwin.div_ceil(64)];
+            }
+            crate::info!("native exec: armed windows on");
+        }
+        if self.flips % 16 != 0 {
+            return;
+        }
+        self.arm_rounds += 1;
+        if self.arm_rounds % 8 == 1 {
+            self.arm_targets = [false; 256];
+            for a in crate::engine::allocators() {
+                if a.mtype == 2 && (a.name.starts_with("PageAllocator") || a.name.starts_with("HeapAllocator") || a.name.starts_with("BucketAllocator")) {
+                    self.arm_targets[a.id as usize] = true;
+                }
+            }
+        }
+        let base_win = (MARKS_BASE >> 12) >> sh;
+        // (Runs of neighbouring quiet windows of the targets, not armed, 64 windows at most a run.)
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for i in 0..nwin {
+            if self.win_quiet[i] < ARM_QUIET || self.win_armed[i / 64] >> (i % 64) & 1 != 0 {
+                continue;
+            }
+            let win = base_win + i as u64;
+            if !self.arm_targets[crate::engine::owner(win << sh << 12) as usize] {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(l) if l.1 == win && l.1 - l.0 < 64 => l.1 = win + 1,
+                _ => runs.push((win, win + 1)),
+            }
+        }
+        for (w0, w1) in runs {
+            let (a, n) = (w0 << sh << 12, (w1 - w0) << sh << 12);
+            if !readable(a, n) {
+                for win in w0..w1 {
+                    if let Some(i) = Self::arm_index(win) {
+                        self.win_quiet[i] = 0;
+                    }
+                }
+                continue;
+            }
+            match crate::hosted::arm(a, n) {
+                Ok(()) => {
+                    for win in w0..w1 {
+                        self.win_set_armed(win, true);
+                    }
+                    self.stats.arms += w1 - w0;
+                    // (Looked at once more: a write between the last look and the arming is taken
+                    // as a take's would be.)
+                    let (p0, p1) = (w0 << sh, w1 << sh);
+                    let mut w = Vec::new();
+                    let told = super::ww::dirty(p0, p1, &mut w);
+                    let base = MARKS_BASE >> 12;
+                    let words = ((rdna::kernels::MARK_SPAN_BYTES >> 12) / 64) as usize;
+                    if self.wdirty.len() == words {
+                        let list: Vec<u64> = if told { w } else { (p0..p1).collect() };
+                        for p in list {
+                            if p >= base && p < base + 64 * words as u64 {
+                                let i = (p - base) as usize;
+                                self.wdirty[i / 64] |= 1 << (i % 64);
+                                self.stats.arm_late_pages += 1;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.stats.arm_fails += 1;
+                    for win in w0..w1 {
+                        if let Some(i) = Self::arm_index(win) {
+                            self.win_quiet[i] = 0;
+                        }
+                    }
+                    if self.stats.arm_fails <= 8 {
+                        crate::warn!("native exec: armed windows: [{a:#x}, +{n:#x}) not armed: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: Vec<(u32, u64, u32)>) -> (Vec<(u32, u64, u32)>, Vec<(u32, u64, u32)>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
         // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
@@ -9033,6 +9245,7 @@ impl Run {
 
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
+        self.ex.gq = q;
         let t0 = Tick::now();
         // (`DS_NATIVE_EXEC_WATCH`: what this op is, when it can write memory.)
         let watched = watch_at().and_then(|_| match &o {
@@ -9284,6 +9497,11 @@ impl Run {
                         crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64);
                     }
                     self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy);
+                }
+                self.arm_flip();
+                if self.flips % 600 == 0 && self.stats.arms > 0 {
+                    let armed: u32 = self.win_armed.iter().map(|w| w.count_ones()).sum();
+                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed at switch-offs, {} pages found written right after arming", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_late_pages);
                 }
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();
@@ -10785,7 +11003,17 @@ impl Run {
         let total: u64 = v.iter().map(|x| x.3).sum();
         let mut kinds = [(0u64, 0u64); 8];
         let mut progs: HashMap<(u8, u64), (u64, u64)> = HashMap::new();
-        for &(k, h, _, ns) in &v {
+        // (The title's queues' dispatches and draws, and everything of theirs: what work of the
+        // title's async compute queues could run beside the graphics queue's.)
+        let mut queues: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for &(k, _, _, ns, q) in &v {
+            let e = queues.entry(q).or_default();
+            e.1 += ns;
+            if k == ::native::exec::GK_DISPATCH || k == ::native::exec::GK_DRAW {
+                e.0 += ns;
+            }
+        }
+        for &(k, h, _, ns, _) in &v {
             if let Some(e) = kinds.get_mut(k as usize) {
                 e.0 += ns;
                 e.1 += 1;
@@ -10798,9 +11026,9 @@ impl Run {
         }
         // (Every mark in order, to the run folder: kind, program, groups, ns since the mark before.)
         if let Some(dir) = crate::run_dir() {
-            let mut t = String::from("kind\tprogram\tgroups\tns\n");
-            for &(k, h, g, ns) in &v {
-                t.push_str(&format!("{}\t{h:016x}\t{g}\t{ns}\n", ::native::exec::GK_NAMES[k as usize].split(' ').next().unwrap_or("?")));
+            let mut t = String::from("kind\tprogram\tgroups\tns\tqueue\n");
+            for &(k, h, g, ns, q) in &v {
+                t.push_str(&format!("{}\t{h:016x}\t{g}\t{ns}\t{q:#x}\n", ::native::exec::GK_NAMES[k as usize].split(' ').next().unwrap_or("?")));
             }
             let _ = std::fs::write(dir.join(format!("gpu-profile-{}.tsv", self.flips)), t);
         }
@@ -10808,7 +11036,8 @@ impl Run {
         let mut top: Vec<((u8, u64), (u64, u64))> = progs.into_iter().collect();
         top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         let ps: Vec<String> = top.iter().take(40).map(|((k, h), (ns, n))| format!("{} {h:016x} {:.2} ms ({n})", if *k == ::native::exec::GK_DRAW { "draw" } else { "dispatch" }, *ns as f64 / 1e6)).collect();
-        crate::info!("native exec: GPU profile of executor flip {}: {:.1} ms from its first command buffer's start to its last command ({} marks): {}; the programs that took the most: {}", self.flips, total as f64 / 1e6, v.len(), ks.join(", "), ps.join(", "));
+        let qs: Vec<String> = queues.iter().map(|(q, (w, a))| format!("{q:#x} {:.2} ms ({:.2} in all)", *w as f64 / 1e6, *a as f64 / 1e6)).collect();
+        crate::info!("native exec: GPU profile of executor flip {}: {:.1} ms from its first command buffer's start to its last command ({} marks): {}; by the title's queue, its dispatches and draws: {}; the programs that took the most: {}", self.flips, total as f64 / 1e6, v.len(), ks.join(", "), qs.join(", "), ps.join(", "));
     }
 
     fn blocked_at(&self) -> String {
@@ -11413,7 +11642,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false };
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {

@@ -549,6 +549,47 @@ pub(crate) fn fclr_reset() {
     for x in &FCLR {
         x.store(0, Ordering::Relaxed);
     }
+    for x in &DCL {
+        x.store(0, Ordering::Relaxed);
+    }
+}
+
+// Lane DCL counters (`tune core2_aclr` 2 and `core2_x3i` 1), printed on the core2 line by `dcl_report`.
+/// First uses of images in a recorder's piece, and those recorded in the first-use record (at a resolving
+/// site, the image clean: no own clear or overwrite noted, not stored).
+pub(crate) const D_FIRST_ALL: usize = 0;
+pub(crate) const D_FIRST_REC: usize = 1;
+/// Clears deferred at a resolve (keys), and at a claim (groups).
+pub(crate) const D_DEF_RESOLVE: usize = 2;
+pub(crate) const D_DEF_CLAIM: usize = 3;
+/// Adoptions kept on the old path (keys, or claim groups): first use not resolving or not clean, surface
+/// metadata the piece did not claim, metadata claimed earlier.
+pub(crate) const D_REF_FIRST: usize = 4;
+pub(crate) const D_REF_SURF: usize = 5;
+pub(crate) const D_REF_CLAIMED: usize = 6;
+/// At the commit: pieces with deferred clears or S4 keys taken, clears taken (for the pre-resolve), pending
+/// entries found gone, and ClearChanged by the claimed-elsewhere test.
+pub(crate) const D_COMMIT_PIECES: usize = 7;
+pub(crate) const D_COMMIT_TAKEN: usize = 8;
+pub(crate) const D_COMMIT_GONE: usize = 9;
+pub(crate) const D_COMMIT_CLAIMED: usize = 10;
+/// S4 (`core2_x3i` 1): pieces resolved at commit instead of ImagePending, their keys, refusals by reason
+/// (first use not resolving or not clean, value unknown, overwrite, image or metadata missing, recorded
+/// without the first-use record), and failures at the final lock.
+pub(crate) const D_S4_PIECES: usize = 11;
+pub(crate) const D_S4_KEYS: usize = 12;
+pub(crate) const D_S4_REF_FIRST: usize = 13;
+pub(crate) const D_S4_REF_UNKNOWN: usize = 14;
+pub(crate) const D_S4_REF_OVER: usize = 15;
+pub(crate) const D_S4_REF_MISSING: usize = 16;
+pub(crate) const D_S4_REF_NOREC: usize = 17;
+pub(crate) const D_S4_FAIL: usize = 18;
+/// Pre-resolves the committer ran (`Exec::core2_pre_resolve`).
+pub(crate) const D_PRE_RUNS: usize = 19;
+static DCL: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+
+pub(crate) fn dcl_add(i: usize, n: u64) {
+    DCL[i].fetch_add(n, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -12667,6 +12708,8 @@ pub(super) struct Rec2Kept {
     /// those whose metadata it did not bind itself.
     pub adopted: Vec<(super::images::ImageKey, super::images::PendingClear)>,
     pub words: Vec<(u64, [u32; 2])>,
+    /// Lane DCL: the first-use record (image, metadata claims made before its first use).
+    pub first: Vec<(super::images::ImageKey, u32)>,
     /// Core2 X3S: the snapshot copies of the piece and its CPU reads that are not snapshots; `x3s` says
     /// they are complete (the tune was on when the piece began and the read list was not cut).
     pub x3s: bool,
@@ -16160,6 +16203,13 @@ pub struct Exec {
     /// adopted clear whose metadata the piece did not bind (metadata address, words).
     rec2_adopted: Vec<(super::images::ImageKey, super::images::PendingClear)>,
     rec2_words: Vec<(u64, [u32; 2])>,
+    /// Core2 (lane DCL, `tune core2_aclr` 2 or `core2_x3i` 1, read once a piece): the first-use record is kept. For
+    /// each image whose first use in the piece came at a resolving site with nothing of its own noted, the
+    /// number of metadata claims (`rec2_metas`) made before that use. `rec2_resolving` is set while `held_hit`
+    /// runs for a resolving site.
+    rec2_first_on: bool,
+    rec2_first: HashMap<super::images::ImageKey, u32>,
+    rec2_resolving: bool,
     /// Core2: the seamless part id of the piece being recorded (0: none).
     core2_part: u64,
     /// Core2 S5 (`tune core2_up`, read once per piece by the recorder): 0 gives a piece back at its
@@ -18287,6 +18337,9 @@ impl Exec {
                 rec2_metas: Vec::new(),
                 rec2_adopted: Vec::new(),
                 rec2_words: Vec::new(),
+                rec2_first_on: false,
+                rec2_first: HashMap::new(),
+                rec2_resolving: false,
                 held_claimed: HashMap::new(),
                 held_base: 0,
                 stopped: false,
@@ -26866,6 +26919,10 @@ impl Exec {
         self.rec2_metas.clear();
         self.rec2_adopted.clear();
         self.rec2_words.clear();
+        // (Lane DCL: the first-use record is kept only while `core2_aclr` is 2 or `core2_x3i` is 1.)
+        self.rec2_first_on = super::tune::core2_aclr() == 2 || super::tune::core2_x3i() != 0;
+        self.rec2_first.clear();
+        self.rec2_resolving = false;
         self.copy_pos.clear();
         self.past_ranges.clear();
         self.past_want_min = u32::MAX;
@@ -26944,6 +27001,7 @@ impl Exec {
             raw_placed,
             adopted: std::mem::take(&mut self.rec2_adopted),
             words: std::mem::take(&mut self.rec2_words),
+            first: self.rec2_first.drain().collect(),
             x3s,
             x3s_snaps,
             cpu_ns,
@@ -27224,7 +27282,27 @@ impl Exec {
             self.stop(if kind == 0 { "an image the held work before its run clears" } else { "an image the held work before its run overwrote" });
             return true;
         }
-        self.held_keys.extend(keys.iter().copied());
+        if self.rec2 && self.rec2_first_on {
+            // (Lane DCL: an image's first use in the piece, at a resolving site with nothing of its own noted
+            // and no store, is recorded with the number of metadata claims made before it.)
+            let at = self.rec2_metas.len() as u32;
+            let (mut all, mut rec) = (0u64, 0u64);
+            for &k in keys {
+                if self.held_keys.insert(k) {
+                    all += 1;
+                    if self.rec2_resolving && !self.held_clears.contains_key(&k) && !self.held_over.contains(&k) && !super::images::rec_stored(&k) {
+                        self.rec2_first.insert(k, at);
+                        rec += 1;
+                    }
+                }
+            }
+            if all != 0 {
+                dcl_add(D_FIRST_ALL, all);
+                dcl_add(D_FIRST_REC, rec);
+            }
+        } else {
+            self.held_keys.extend(keys.iter().copied());
+        }
         keys.iter().any(|k| self.held_clears.contains_key(k) || self.held_over.contains(k))
     }
 
@@ -30238,7 +30316,11 @@ impl Exec {
         let mut keys = std::mem::take(&mut self.keys_scratch);
         keys.clear();
         let hz = image_hazards(&[&p], &mut keys);
-        if self.held_hit(&keys) || hz {
+        // (Lane DCL: a resolving site, for the first-use record.)
+        self.rec2_resolving = true;
+        let rhit = self.held_hit(&keys);
+        self.rec2_resolving = false;
+        if rhit || hz {
             RESOLVE_SITE.with(|s| s.set("dispatch"));
             self.resolve_fast_clears(&keys);
             self.resolve_overwrites(&keys);

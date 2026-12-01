@@ -930,6 +930,15 @@ fn rec_giveback(why: &'static str) {
     });
 }
 
+/// Whether the piece stored an image at the base of `k` so far (lane DCL: such an image is not clean for a first-use record;
+/// the base is compared, so every view of the same memory counts).
+pub fn rec_stored(k: &ImageKey) -> bool {
+    if !rec_active() {
+        return false;
+    }
+    REC.with(|r| r.borrow().as_ref().is_some_and(|x| x.stores.iter().any(|s| s.key.base == k.base)))
+}
+
 /// The piece's store notes, in the order recorded (taken before `rec_end`).
 pub fn rec_take_stores() -> Vec<StoreNote> {
     if !rec_active() {

@@ -8,7 +8,7 @@
 
 use super::piece::*;
 use super::planner;
-use super::sets::{Actions, ReadSet, WriteSet};
+use super::sets::{Actions, ReadSet, VRead, WriteSet};
 use super::{C_REC_NS, add};
 use super::super::ranges::Ranges;
 use super::super::forward::ChunkView;
@@ -118,18 +118,34 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64) -> RecOut {
     super::super::images::rec_begin();
     super::super::lodstats::rec_begin();
     super::super::forward::hold_begin();
+    // (S3b-2, `tune core2_serve` 1: the planner's versions serve the piece's stage reads, and a piece
+    // that made versions keeps a position write log, draft 1g.)
+    let serve = super::super::tune::core2_serve() != 0;
+    // (The view is installed for every piece while serving, an empty one too: with it the global table
+    // is not consulted on this thread, whose entries have no check at the commit.)
+    let view = serve;
+    if view {
+        super::super::forward::view_begin(p.start_versions.clone(), &p.versions.list);
+    }
+    if serve && !p.versions.list.is_empty() {
+        super::super::forward::wlog_begin();
+    }
     // (The frame is fixed for the piece. The planner's `Piece::frame` is the frame at planning, which
     // runs ahead of flips committed: it holds in stream order only from S3b-3. A flip is a barrier
     // piece, so none is committed between this claim and this piece's commit.)
     super::super::set_frame_now(Some(super::super::FRAMES.load(Ordering::Relaxed)));
     let mut out = record_in(cp, p);
     super::super::set_frame_now(None);
+    let vused = if view { super::super::forward::view_end() } else { Vec::new() };
+    let wlog = if serve && !p.versions.list.is_empty() { super::super::forward::wlog_take() } else { Vec::new() };
     let kept = cp.core2_rec_take();
     let surfaces = super::super::images::rec_end();
     let lod = super::super::lodstats::rec_end();
     let fwd = super::super::forward::chunk_take();
     if out.packed.is_some() {
-        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas };
+        let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid, piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own }).collect();
+        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions };
+        out.writes.wlog = wlog;
         out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod };
         out.fwd = fwd;
     }
@@ -164,7 +180,7 @@ fn record_in(cp: &mut Cp, p: &Piece) -> RecOut {
     let state = cp.chunk_state();
     match cp.worker_pack() {
         Some(packed) => {
-            let writes = WriteSet { gpu: packed.writes() };
+            let writes = WriteSet { gpu: packed.writes(), wlog: Vec::new() };
             RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default() }
         }
         None => {

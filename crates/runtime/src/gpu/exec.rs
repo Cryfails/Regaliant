@@ -23098,7 +23098,21 @@ impl Exec {
             // (Core2: a recorder never waits for the card or its own batch; it gives back, by
             // the kind of read, `flipw`'s kinds.)
             const WAIT_WHY: [&str; 6] = ["read wait: CP read", "read wait: dispatch stage", "read wait: dispatch texture", "read wait: draw stage", "read wait: draw texture", "read wait: draw indices"];
+            // (S3b-2: the words served from planner versions leave the read first: no read wait, no
+            // CPU read to check; the committer checks each version it was served, `versions_read`.)
+            let left = super::forward::uncovered_served(reads);
+            let had_served = left.is_some();
+            let reads: &[(u64, u64)] = left.as_deref().unwrap_or(reads);
+            if matches!(why, SYNC_CS_READS | SYNC_DRAW_READS) {
+                super::core2::copy::note_wanted(reads);
+            }
+            if reads.is_empty() {
+                return false;
+            }
             if self.would_wait(reads) {
+                if had_served {
+                    super::core2::copy::count(super::core2::copy::K_GAVE_BACK);
+                }
                 self.stop(WAIT_WHY[why.min(5)]);
                 return true;
             }

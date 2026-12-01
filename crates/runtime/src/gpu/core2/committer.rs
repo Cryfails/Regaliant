@@ -542,7 +542,8 @@ impl Committer {
             }
             return Some(Rerecord::CardData);
         }
-        if exec::hist_effect_hit(&reads.placed, s0) && Self::effect_hit_stands(&reads.placed, s0, packed, reads.x4h) {
+        if exec::hist_effect_hit(&reads.placed, s0) {
+            Self::effect_hit_count(&reads.placed, s0, packed);
             return Some(Rerecord::EffectOverlap);
         }
         let level = super::super::tune::core2_up();
@@ -569,10 +570,9 @@ impl Committer {
     /// Core2 X4H, counting: a check 4h hit is counted by where it lies. Outside: a write of the
     /// committer's own over the placed ranges less the piece's own uploads (rounded to pages); else
     /// other queue: a write of another queue over the placed ranges; else inside: only over the pages
-    /// the piece uploaded itself. Only on a hit. With `excl` (`tune core2_4h` 1) a hit only inside the
-    /// piece's own uploads does not stand: the upload is a copy on the card that runs after the
-    /// committer's own writes. The result says whether the hit stands.
-    fn effect_hit_stands(placed: &super::super::ranges::Ranges, s0: u64, packed: &exec::Packed, excl: bool) -> bool {
+    /// the piece uploaded itself. Only on a hit, which always stands (the own-upload exclusion was tried
+    /// and dropped: its pass line missed).
+    fn effect_hit_count(placed: &super::super::ranges::Ranges, s0: u64, packed: &exec::Packed) {
         let page = super::super::resident::PAGE;
         let mut rest = placed.clone();
         for (_, a, e) in packed.uploads() {
@@ -587,7 +587,6 @@ impl Committer {
             super::EFX_INSIDE
         };
         super::efx_add(k);
-        !excl || k != super::EFX_INSIDE
     }
 
     /// The checks of a piece before it is committed. True: a miss was found (counted).

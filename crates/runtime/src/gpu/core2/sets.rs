@@ -94,8 +94,6 @@ pub struct ReadSet {
     pub tune_gen: u64,
     pub map_gen: u64,
     pub lookup_gen: u64,
-    /// `tune core2_4h` as the recorder read it for the piece (check 4h's own-upload exclusion).
-    pub x4h: bool,
     /// The targets it bound with metadata: (image, metadata address, clear words). The committer
     /// claims them as `Exec::claim_meta` does, after finding no fast clear pending elsewhere.
     pub metas: Vec<(ImageKey, u64, [u32; 2])>,

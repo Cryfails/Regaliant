@@ -102,8 +102,6 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     // (S5: read once per piece, beside it: a change moves the generation, check 4a re-records a piece
     // recorded under the old value.)
     let up = super::super::tune::core2_up();
-    // (X4H: read once per piece, beside it, and kept in the read set for the committer's check 4h.)
-    let x4h = super::super::tune::core2_4h() != 0;
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let lookup_gen = super::super::images::LOOKUP_GEN.load(Ordering::Acquire);
     cp.core2_load(&p.start.walk, p.part + 1);
@@ -162,7 +160,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     let fwd = super::super::forward::chunk_take();
     if out.packed.is_some() {
         let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid: u.foreign.as_ref().map_or(vid, |f| f.id), piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own, foreign: u.foreign }).collect();
-        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, x4h, metas: kept.metas, versions };
+        out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions };
         out.writes.wlog = wlog;
         out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod };
         out.fwd = fwd;

@@ -47,6 +47,9 @@ struct Shared {
 struct Entry {
     piece: Arc<Piece>,
     st: St,
+    /// `exec::next_seq()` less one when a recorder claimed it (0: not claimed): every write
+    /// pushed from this sequence on is after what the recorder may have read (draft 1c).
+    s0: u64,
 }
 
 enum St {
@@ -136,8 +139,9 @@ pub fn leave() {
 
 /// What `take` found.
 pub enum Take {
-    /// The next piece, and what a recorder made of it (None: the committer records it).
-    Got(Arc<Piece>, Option<Box<RecOut>>),
+    /// The next piece, what a recorder made of it (None: the committer records it), and the
+    /// sequence its reads are checked from (`claim`; 0 when no recorder had it).
+    Got(Arc<Piece>, Option<Box<RecOut>>, u64),
     /// The planner was started again or stopped.
     Lost,
     /// No piece for a long time.
@@ -160,13 +164,14 @@ pub fn take(gn: u64, wait_ns: &mut u64) -> Take {
                     let p = e.piece.clone();
                     drop(g);
                     *wait_ns += t0.elapsed().as_nanos() as u64;
-                    return Take::Got(p, None);
+                    return Take::Got(p, None, 0);
                 }
                 St::Done(out) => {
                     let p = e.piece.clone();
+                    let s0 = e.s0;
                     drop(g);
                     *wait_ns += t0.elapsed().as_nanos() as u64;
-                    return Take::Got(p, Some(out));
+                    return Take::Got(p, Some(out), s0);
                 }
                 St::Recording => e.st = St::Recording,
                 St::Committing => {
@@ -206,11 +211,72 @@ fn claimable(e: &Entry) -> (bool, bool) {
     (ok, blocks)
 }
 
+/// Terms of `claimable`, for the claim counter: which one stopped the first Planned piece of a
+/// scan that found nothing.
+const CS_EMPTY: usize = 0;
+const CS_NOT_PLANNED: usize = 1;
+const CS_BARRIER: usize = 2;
+const CS_KIND: usize = 3;
+const CS_END: usize = 4;
+const CS_COST: usize = 5;
+const CS_UNKNOWN: usize = 6;
+const CS_NAMES: [&str; 7] = ["no pieces", "not Planned", "barrier or horizon piece ahead", "kind", "end", "cost 0", "unknown registers"];
+
+/// Scans that found nothing, by the term that stopped the first Planned piece (`CS_*`).
+static CLAIM_NONE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// Pieces recorders claimed.
+static CLAIMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The term of `claimable` that stops the first Planned piece in `pieces` (a scan found nothing):
+/// a barrier or horizon piece met first, or that piece's own failing term, in the order
+/// `claimable` tests them; `CS_NOT_PLANNED` when every piece is taken already.
+fn claim_stop(pieces: &VecDeque<Entry>) -> usize {
+    if pieces.is_empty() {
+        return CS_EMPTY;
+    }
+    for e in pieces.iter() {
+        let p = &e.piece;
+        if p.barrier || p.kind == PieceKind::Horizon {
+            return CS_BARRIER;
+        }
+        if !matches!(e.st, St::Planned) {
+            continue;
+        }
+        return if p.kind != PieceKind::Record {
+            CS_KIND
+        } else if p.end != PieceEnd::None {
+            CS_END
+        } else if p.cost == 0 {
+            CS_COST
+        } else {
+            CS_UNKNOWN
+        };
+    }
+    CS_NOT_PLANNED
+}
+
+/// The claim counter's text for the status line (empty while nothing was counted).
+pub fn claim_report(flips: f64) -> String {
+    let n: Vec<u64> = CLAIM_NONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let claimed = CLAIMED.load(Ordering::Relaxed);
+    if claimed == 0 && n.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let by: Vec<String> = CS_NAMES.iter().zip(n.iter()).filter(|(_, &v)| v != 0).map(|(k, &v)| format!("{k} {:.1}", v as f64 / flips)).collect();
+    format!(
+        "claims: pieces claimed a flip {:.1}; recorder scans that found nothing a flip {:.1}, by the term that stopped the first Planned piece: {}",
+        claimed as f64 / flips,
+        n.iter().sum::<u64>() as f64 / flips,
+        if by.is_empty() { "none".to_string() } else { by.join(", ") }
+    )
+}
+
 /// A recorder waits for a piece it may record: one that no barrier piece before it in the queue
 /// orders it after (the GPU orders work only at the title's synchronization packets, so a piece
 /// before the first of them cannot be read by an earlier uncommitted one). Returns the
-/// generation and the piece; None after `give_up` returned true.
-pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>)> {
+/// generation, the piece and the sequence `s0` its reads are checked from; None after `give_up`
+/// returned true.
+pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>, u64)> {
     let mut g = SH.lock();
     loop {
         if give_up() {
@@ -230,13 +296,26 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<(u64, Arc<Piece>)> {
                 }
             }
             if let Some(i) = found {
+                // (One less than the next sequence: a batch handed its sequence but not yet noted in
+                // the write logs, as its push goes on, still counts as after the claim.)
+                let s0 = super::super::exec::next_seq().saturating_sub(1);
                 let e = &mut g.pieces[i];
                 e.st = St::Recording;
-                return Some((gn, e.piece.clone()));
+                e.s0 = s0;
+                CLAIMED.fetch_add(1, Ordering::Relaxed);
+                return Some((gn, e.piece.clone(), s0));
             }
+            CLAIM_NONE[claim_stop(&g.pieces)].fetch_add(1, Ordering::Relaxed);
         }
         CV.wait_for(&mut g, Duration::from_millis(2));
     }
+}
+
+/// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none:
+/// the write history before it is no longer needed.
+pub fn history_floor(now: u64) -> u64 {
+    let g = SH.lock();
+    g.pieces.iter().filter(|e| e.s0 != 0 && matches!(e.st, St::Recording | St::Done(_) | St::Committing)).map(|e| e.s0).min().unwrap_or(now)
 }
 
 /// A recorder is done with piece `id` of generation `gn`.
@@ -266,6 +345,10 @@ pub fn planned(gn: u64, index: u64) -> bool {
 /// `profile reset`.
 pub fn reset() {
     CAUSES.lock().clear();
+    for c in CLAIM_NONE.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
+    CLAIMED.store(0, Ordering::Relaxed);
 }
 
 /// The horizon causes, for the status line.
@@ -411,7 +494,7 @@ pub fn cycle() -> bool {
     {
         let mut g = SH.lock();
         if g.gn == pl.gn {
-            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { piece, st: St::Planned }));
+            g.pieces.extend(pl.out.drain(..).map(|piece| Entry { piece, st: St::Planned, s0: 0 }));
             g.planned = g.planned.max(sub);
             super::CNT[C_DEPTH_MAX].fetch_max(g.pieces.len() as u64, Ordering::Relaxed);
         } else {

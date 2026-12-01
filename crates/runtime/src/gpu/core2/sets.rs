@@ -1,5 +1,11 @@
-//! Read sets, write sets, actions and give-back reasons of a recorded piece.
+//! Read sets, write sets, actions and re-record reasons of a recorded piece (draft 1c).
+//!
+//! A recorder fills them while it records; the committer checks the read set and applies the
+//! actions when it takes the piece.
 
+use super::super::images::{ImageKey, PendingClear, Surface};
+use super::super::ranges::Ranges;
+use std::collections::{HashMap, HashSet};
 
 /// Why a piece was given back to the committer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,70 +31,77 @@ pub enum Reason {
     WalkMiss,
 }
 
-/// A range with the word generations of its pages.
-#[derive(Clone, Debug, Default)]
-pub struct CpuRead {
-    pub addr: u64,
-    pub len: u64,
-    pub gens: Vec<u64>,
+/// Why the committer dropped a recorder's result and recorded the piece itself (draft 1c, step
+/// 4; the order is the order of the checks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rerecord {
+    /// `tune::generation()` moved since the piece started.
+    TuneChanged,
+    /// `mem::MAP_GEN` moved.
+    MapChanged,
+    /// `images::LOOKUP_GEN` moved.
+    ImageMap,
+    /// An image the piece used has a fast clear or an overwrite pending in the image cache.
+    ImagePending,
+    /// Something pushed or written after the claim overlaps a range the piece read on the CPU.
+    CardData,
+    /// A CP effect or a CPU write of the committer after the claim overlaps a placed range.
+    EffectOverlap,
 }
 
-#[derive(Clone, Debug, Default)]
+pub const RERECORDS: usize = 6;
+
+impl Rerecord {
+    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::CardData, Rerecord::EffectOverlap];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Rerecord::TuneChanged => "TuneChanged",
+            Rerecord::MapChanged => "MapChanged",
+            Rerecord::ImageMap => "ImageMap",
+            Rerecord::ImagePending => "ImagePending",
+            Rerecord::CardData => "CardData",
+            Rerecord::EffectOverlap => "EffectOverlap",
+        }
+    }
+}
+
+/// What a recorder read, and the generations it recorded under.
+#[derive(Default)]
 pub struct ReadSet {
-    pub cpu: Vec<CpuRead>,
-    /// Ranges placed as valid with no upload.
-    pub mirror_valid: Vec<(u64, u64)>,
-    /// (version id, range).
-    pub versions_read: Vec<(u64, (u64, u64))>,
-    pub image_keys: Vec<u64>,
-    pub note_gen: u64,
-    pub lookup_gen: u64,
-    pub pending_gen: u64,
+    /// The guest ranges it read on the CPU (stage reads, textures, snapshots, chain words, ...).
+    pub cpu: Ranges,
+    /// The front end 2 ranges it placed without an upload.
+    pub placed: Ranges,
+    /// The images its commands used.
+    pub image_keys: Vec<ImageKey>,
+    /// `tune::generation()`, `mem::MAP_GEN` and `images::LOOKUP_GEN` at its start.
+    pub tune_gen: u64,
     pub map_gen: u64,
-    /// (range, hash).
-    pub cmd_words: Vec<((u64, u64), u64)>,
+    pub lookup_gen: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+/// What its batches write.
+#[derive(Default)]
 pub struct WriteSet {
-    pub gpu: Vec<(u64, u64)>,
-    pub cpu_effects: Vec<(u64, u64)>,
-    pub fe2_inval: Vec<(u64, u64)>,
+    /// The union of the batches' `Closed.writes`.
+    pub gpu: Ranges,
 }
 
-/// What the committer applies for a recorded segment. Payloads are added
-/// with the slices that fill them.
-pub enum Action {
-    ImageNotes,
-    ForwardWritten,
-    PrecacheInvalidate,
-    LabelPromise,
-    LastWrite,
-    ReplayNote,
-    LodBound,
-    LodReport,
-    CpEffect { write: Option<(u64, u64)>, end_of_pipe: bool },
-    BatchableMark,
-    MetaBind,
-    Flip,
-    SubmissionEnd(u64),
-    TrackNotes,
-    /// Resolved at push.
-    OrderAfterCpu,
+/// What the committer applies for a recorded piece, in this order, once its batches are pushed.
+#[derive(Default)]
+pub struct Actions {
+    /// Its own image-cache notes: fast clears pending and images overwritten (`apply_held`).
+    pub clears: HashMap<ImageKey, PendingClear>,
+    pub over: HashSet<ImageKey>,
+    /// The render targets it bound through the image cache's slow path (`Images::bind_note`).
+    pub targets: Vec<Surface>,
+    /// The LOD banks it lent to textures: (bank, texture, carried).
+    pub lod: Vec<(u8, u64, bool)>,
 }
 
-/// One closed batch in one slot with its actions. The batch itself
-/// (`Packed`) is added by the recorder slice.
-pub struct Segment {
-    pub actions: Vec<Action>,
-}
-
-/// What a recorder hands to the committer.
-pub struct PieceResult {
-    pub segments: Vec<Segment>,
-    pub reads: ReadSet,
-    pub writes: WriteSet,
-    /// The last committed piece id when the recorder started.
-    pub base: u64,
-    pub gave_back: Option<Reason>,
+impl Actions {
+    pub fn is_empty(&self) -> bool {
+        self.clears.is_empty() && self.over.is_empty() && self.targets.is_empty() && self.lod.is_empty()
+    }
 }

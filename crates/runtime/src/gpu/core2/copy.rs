@@ -253,13 +253,21 @@ pub(super) fn note_refused(dst: u64, reason: u8, flip: u64) {
 /// A write of the copy kernel [a, a + n) noted while the committer runs a piece: the first
 /// version of the piece, not matched yet, whose destination starts in it (address, bytes).
 pub fn match_version(a: u64, n: u64) -> Option<(u64, u64)> {
-    CUR.with(|c| {
+    let r = CUR.with(|c| {
         let mut g = c.borrow_mut();
-        let (p, used) = g.as_mut()?;
-        let k = (0..used.len()).find(|&k| !used[k] && p.versions.list[k].dst.0 >= a && p.versions.list[k].dst.0 < a + n)?;
-        used[k] = true;
-        Some(p.versions.list[k].dst)
-    })
+        let Some((p, used)) = g.as_mut() else { return Err(()) };
+        let k = (0..used.len()).find(|&k| !used[k] && p.versions.list[k].dst.0 >= a && p.versions.list[k].dst.0 < a + n);
+        Ok(k.map(|k| {
+            used[k] = true;
+            p.versions.list[k].dst
+        }))
+    });
+    match r {
+        Ok(v) => v,
+        // (Not the committer: a compute queue's command processor, the version `core2::cplan` made of
+        // the dispatch it is at.)
+        Err(()) => super::cplan::match_here(a, n),
+    }
 }
 
 /// Per reader kind (0 draw stage, 1 dispatch stage): reads, full, part, none, and none by reason

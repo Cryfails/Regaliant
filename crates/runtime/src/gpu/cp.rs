@@ -9611,6 +9611,11 @@ impl Cp {
         if self.core2_rec || self.core2 {
             super::forward::set_pos(at);
         }
+        // (Core2, `tune core2_cplan`: a compute queue's packet address, for the copy version
+        // `core2::cplan` made of this dispatch.)
+        if self.compute && super::tune::core2() != 0 && super::tune::core2_cplan() != 0 {
+            super::core2::cplan::set_packet(at);
+        }
         // (Core2: `tune core2_rec_cmds` 0 is a kill switch: a recorder then gives a draw or
         // dispatch back before it reads or places anything.)
         if self.core2_rec && super::tune::core2_rec_cmds() == 0 && (is_command(opcode) || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)) {
@@ -12117,6 +12122,42 @@ impl Cp {
             return Some(Lift::Memory(view, cpu));
         }
         Self::core2_wait_promise(a, wide, func, mask, reference).map(|(seq, view)| Lift::Promise(seq, view))
+    }
+
+    /// ACB_RESET in a walk: the SH registers are cleared, as `private` clears them.
+    pub(super) fn core2_walk_acb_reset(w: &mut WalkState) {
+        w.st.regs.sh.fill(0);
+    }
+
+    /// The group counts of a DISPATCH_DIRECT packet in a walk, as the executor gets them (sizes in
+    /// threads when the initiator says so); None: a zero count, nothing runs.
+    pub(super) fn core2_dispatch_groups(w: &WalkState, p: &dyn Fn(u64) -> u32) -> Option<[u32; 3]> {
+        let mut groups = [p(0), p(1), p(2)];
+        if p(3) & (1 << 5) != 0 {
+            let sh = &w.st.regs.sh;
+            let g = |i: usize| sh.get(i).copied().unwrap_or(0);
+            let local = [g(0x207) & 0xFFFF, g(0x208) & 0xFFFF, g(0x209) & 0xFFFF];
+            for k in 0..3 {
+                groups[k] = groups[k].div_ceil(local[k].max(1));
+            }
+        }
+        (!groups.contains(&0)).then_some(groups)
+    }
+
+    /// Whether a wait with this compare is met by `value` (a label write of the plan): `wide` waits
+    /// compare 64 bits, the others the low 32.
+    pub(super) fn core2_meets(wide: bool, func: u32, value: u64, mask: u64, reference: u64) -> bool {
+        let v = if wide { value } else { value & 0xFFFF_FFFF };
+        compare(func, v & mask, reference & mask)
+    }
+
+    /// The guest words [a, a + 4 n) as they are now (volatile, a word at a time); None when not
+    /// readable.
+    pub(super) fn core2_read_words(a: u64, n: usize) -> Option<Vec<u32>> {
+        if n == 0 || !guest_readable(a, 4 * n as u64) {
+            return None;
+        }
+        Some((0..n).map(|i| unsafe { std::ptr::read_volatile((a + 4 * i as u64) as *const u32) }).collect())
     }
 
     /// Slow waits this command processor has passed (`core2_slow`), summed by kind.

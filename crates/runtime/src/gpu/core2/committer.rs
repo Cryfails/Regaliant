@@ -404,6 +404,13 @@ impl Committer {
                 if let Some(why) = self.vt.check_reads(p, &reads.versions, wlog) {
                     return Some(why);
                 }
+                // (S3b-4: the words served from compute queues' versions, whatever `tune core2_cplan` is
+                // now: a switch turned off with such reads in flight still checks them.)
+                if reads.versions.iter().any(|r| r.foreign.is_some()) {
+                    if let Some(why) = super::cplan::check_foreign(&reads.versions) {
+                        return Some(why);
+                    }
+                }
             }
         } else if !reads.versions.is_empty() {
             return Some(Rerecord::VersionRefused);

@@ -690,7 +690,7 @@ pub fn history_floor(now: u64) -> u64 {
     // (S3b-2: back to the oldest version a queued piece may take or make: its inputs are checked
     // against the writes since it was planned, and a served read against those since its batch.)
     let versions = g.pieces.iter().map(|e| e.piece.min_p0).min().unwrap_or(u64::MAX);
-    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed))
+    claimed.min(versions).min(LIVE_MIN_P0.load(Ordering::Relaxed)).min(super::cplan::min_p0())
 }
 
 /// A recorder is done with piece `id` of generation `gn`.

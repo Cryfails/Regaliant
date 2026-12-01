@@ -823,23 +823,27 @@ struct RecImages {
 
 thread_local! {
     static REC: std::cell::RefCell<Option<RecImages>> = const { std::cell::RefCell::new(None) };
+    /// `REC` is some (read by every texture refresh of every thread: a plain flag).
+    static REC_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A core2 recorder begins a piece on this thread: the cache's slow paths keep their effects
 /// for the commit, or ask for the piece to be given back.
 pub fn rec_begin() {
     REC.with(|r| *r.borrow_mut() = Some(RecImages::default()));
+    REC_ON.with(|c| c.set(true));
 }
 
 /// The piece ends: the surfaces bound through the slow path.
 pub fn rec_end() -> Vec<Surface> {
+    REC_ON.with(|c| c.set(false));
     REC.with(|r| r.borrow_mut().take()).map(|r| r.surfaces).unwrap_or_default()
 }
 
 /// Whether this thread records for a core2 recorder.
 #[inline]
 fn rec_active() -> bool {
-    REC.with(|r| r.borrow().is_some())
+    REC_ON.with(|c| c.get())
 }
 
 /// The piece must be given back for `why` (the first one counts).
@@ -853,6 +857,9 @@ fn rec_giveback(why: &'static str) {
 
 /// Why the recorder's last image-cache call asked to give the piece back, once.
 pub fn take_giveback() -> Option<&'static str> {
+    if !rec_active() {
+        return None;
+    }
     REC.with(|r| r.borrow_mut().as_mut().and_then(|x| x.giveback.take()))
 }
 

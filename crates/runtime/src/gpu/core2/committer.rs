@@ -15,7 +15,7 @@ use super::recorder::RecOut;
 use super::sets::{Actions, ReadSet, Rerecord};
 use super::versions::{Match, VersionTable, WLog};
 use super::super::exec::{self, Who};
-use super::{C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
+use super::{PH_CHECK, PH_PUSH, PH_RESULT, PH_RUN, PH_TAKE, PH_TOTAL, ph_add, tsc, C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -72,6 +72,7 @@ impl Committer {
     /// Runs title submission `index` from the planner's pieces.
     pub fn run_submission(&mut self, cp: &mut Cp, index: u64, bufs: &[(u64, u32)], at: Instant) {
         let t0 = Instant::now();
+        let tc0 = tsc();
         let mut wait_ns = 0u64;
         cp.submitted_at = Some(at);
         cp.sub_index = index;
@@ -101,7 +102,10 @@ impl Committer {
                 // (Entries before the oldest claim a recorder still holds are no longer needed.)
                 exec::hist_prune(planner::history_floor(exec::next_seq()));
             }
-            let (p, out, s0) = match planner::take(self.gn, &mut wait_ns) {
+            let tt = tsc();
+            let taken = planner::take(self.gn, &mut wait_ns);
+            ph_add(PH_TAKE, tt);
+            let (p, out, s0) = match taken {
                 Take::Got(p, out, s0) => (p, out, s0),
                 Take::Lost | Take::Timeout => {
                     count(C_MISS_LOST);
@@ -131,7 +135,12 @@ impl Committer {
                             Self::drop_out(out);
                             self.horizon(cp, bufs, &p.rest, p.top_buf);
                             stop = true;
-                        } else if self.check(cp, &p) {
+                        } else if {
+                            let tk = tsc();
+                            let miss = self.check(cp, &p);
+                            ph_add(PH_CHECK, tk);
+                            miss
+                        } {
                             Self::drop_out(out);
                             self.horizon(cp, bufs, &p.rest, p.top_buf);
                             stop = true;
@@ -160,6 +169,7 @@ impl Committer {
         exec::hist_who(prev_who);
         add(C_CM_NS, t0.elapsed().as_nanos() as u64);
         add(C_CM_WAIT_NS, wait_ns);
+        ph_add(PH_TOTAL, tc0);
     }
 
     /// A recorder's result nobody will use: its batches go back to their slots.
@@ -185,7 +195,9 @@ impl Committer {
         if mine {
             super::super::forward::wlog_begin();
         }
+        let tr = tsc();
         cp.core2_run(from, ((p.to - from) / 4) as u32, p.depth, p.top_buf, nbufs);
+        ph_add(PH_RUN, tr);
         if stats {
             super::copy::set_current(None);
         }
@@ -238,7 +250,10 @@ impl Committer {
         if serve {
             self.vt.absorb();
         }
-        if let Some(why) = self.result_check(p, &out.reads, &rwlog, s0, upto, serve) {
+        let trc = tsc();
+        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve);
+        ph_add(PH_RESULT, trc);
+        if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
             super::rerecord(why);
             super::super::exec::drop_packed(packed);
@@ -254,6 +269,7 @@ impl Committer {
         // pushed (a barrier piece that recorded no command left no open batch to carry it), and, while
         // the latest CP effect with a write is not done, that batch waits for it on the GPU (the cpu_fx
         // rule): the recorded batches are not ordered after it otherwise.
+        let tpu = tsc();
         if packed.has_batches() {
             if packed.add_deps(cp.core2_take_deps()) {
                 planner::note_deps_moved();
@@ -271,6 +287,7 @@ impl Committer {
             let (_, last) = super::super::exec::push_packed(packed);
             cp.core2_adopt(&state, last);
         }
+        ph_add(PH_PUSH, tpu);
         if serve {
             // (The batches just pushed date the versions the piece made.)
             self.vt.absorb();

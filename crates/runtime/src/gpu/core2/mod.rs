@@ -52,6 +52,28 @@ pub(super) const C_REC_CMDS: usize = 31;
 pub(super) const C_REC_NS: usize = 32;
 const N_COUNTERS: usize = 33;
 
+/// The committer's cycles by phase (`tsc`, TSC ticks; `PH_*`): taking pieces (with the wait for the
+/// planner and recorders), the state check, the result checks, pushing a result's batches,
+/// recording itself (`core2_run`), and the whole of every submission (the rest is "other").
+pub(super) const PH_TAKE: usize = 0;
+pub(super) const PH_CHECK: usize = 1;
+pub(super) const PH_RESULT: usize = 2;
+pub(super) const PH_PUSH: usize = 3;
+pub(super) const PH_RUN: usize = 4;
+pub(super) const PH_TOTAL: usize = 5;
+static PH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The cycle counter (a few ns; only the committer's phases read it).
+#[inline]
+pub(super) fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[inline]
+pub(super) fn ph_add(i: usize, t0: u64) {
+    PH[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+}
+
 /// Whether recorders may be recording ahead of the committer now: the write history is kept
 /// while it holds (`exec::hist_*`). Set by the committer at each submission (`tune core2_rec`),
 /// cleared when core2 leaves.
@@ -153,7 +175,7 @@ fn c(i: usize) -> u64 {
 
 /// `profile reset`: the counters start again.
 pub fn reset() {
-    for x in CNT.iter() {
+    for x in CNT.iter().chain(PH.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     BASE_FRAMES.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -310,8 +332,13 @@ pub fn report() -> String {
         rerecord_report(flips),
         claims
     );
+    // (Cycles to ms a flip: take, check, result_check, push, run, then the total less those.)
+    let hz = super::threadcpu::tsc_hz();
+    let pt = |i: usize| PH[i].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips;
+    let parts = [pt(PH_TAKE), pt(PH_CHECK), pt(PH_RESULT), pt(PH_PUSH), pt(PH_RUN)];
+    let phase_ms = [parts[0], parts[1], parts[2], parts[3], parts[4], (pt(PH_TOTAL) - parts.iter().sum::<f64>()).max(0.0)];
     format!(
-        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); walk re-reads on unmapped memory a flip {:.2}; walk re-read passes a flip: from the table {:.1}, by the system query {:.1}; label reads a flip: from the table {:.1}, by the system query {:.1}; waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
+        "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); walk re-reads on unmapped memory a flip {:.2}; walk re-read passes a flip: from the table {:.1}, by the system query {:.1}; label reads a flip: from the table {:.1}, by the system query {:.1}; waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; committer ms a flip by phase: take {:.2}, state check {:.2}, result check {:.2}, push {:.2}, run {:.2}, other {:.2}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",
         if enabled() { "on" } else { "off" },
         flips,
         per(c(C_PIECES)),
@@ -347,6 +374,12 @@ pub fn report() -> String {
         ms(c(C_CM_NS)),
         ms(c(C_CM_WAIT_NS)),
         ms(c(C_PLAN_NS)),
+        phase_ms[0],
+        phase_ms[1],
+        phase_ms[2],
+        phase_ms[3],
+        phase_ms[4],
+        phase_ms[5],
         c(C_CAP_STALLS),
         c(C_RESTARTS),
         c(C_DEPTH_MAX),

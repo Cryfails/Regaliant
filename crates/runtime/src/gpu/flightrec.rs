@@ -93,7 +93,12 @@ pub const W_LABEL: u8 = 6;
 pub const W_DISPLAY: u8 = 7;
 pub const W_FLIPQ: u8 = 8;
 pub const W_STARVED: u8 = 9;
-const NW: usize = 10;
+/// Under core2: the committer waits for the planner (a submission not yet planned).
+pub const W_C2PLAN: u8 = 10;
+/// Under core2: the committer waits for a lock recorders or pushing threads hold (timed only when
+/// `try_lock` fails).
+pub const W_C2LOCK: u8 = 11;
+const NW: usize = 12;
 const W_NAMES: [&str; NW] = [
     "CP wait: parallel workers",
     "CP wait: batch slot (GPU behind)",
@@ -105,8 +110,10 @@ const W_NAMES: [&str; NW] = [
     "CP wait: display buffer",
     "CP wait: flip queue full",
     "title late (CP starved)",
+    "CP wait: core2 planner",
+    "CP wait: core2 locks, other",
 ];
-const W_SHORT: [&str; NW] = ["w_workers", "w_slot", "w_own", "w_read", "w_foreign", "w_deferred", "w_label", "w_display", "w_flipq", "w_starved"];
+const W_SHORT: [&str; NW] = ["w_workers", "w_slot", "w_own", "w_read", "w_foreign", "w_deferred", "w_label", "w_display", "w_flipq", "w_starved", "w_c2plan", "w_c2lock"];
 
 /// Cumulative wait ticks of the graphics command processor by kind.
 static CPW: [AtomicU64; NW] = [const { AtomicU64::new(0) }; NW];
@@ -128,6 +135,52 @@ pub fn end(t0: u64, cat: u8) {
         }
     }
 }
+
+/// Locks a recorder or a pushing thread may hold, taken by the committer (core2): the lock at once
+/// when it is free; when it is not, the wait is a `W_C2LOCK` span. With the flight recorder off, or
+/// on another thread than the committer's, a plain `lock`.
+#[inline]
+pub fn lock_c2<T>(m: &parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    if !on() || role() != ROLE_CP {
+        return m.lock();
+    }
+    if let Some(g) = m.try_lock() {
+        return g;
+    }
+    let t0 = now();
+    let g = m.lock();
+    end(t0, W_C2LOCK);
+    g
+}
+
+/// A recorder's recording time: the start tick, 0 with the flight recorder off.
+#[inline]
+pub fn rec_start() -> u64 {
+    if on() { now() } else { 0 }
+}
+
+/// A core2 recorder recorded a piece from `t0` (`rec_start`) to now: the "workers" recording total.
+#[inline]
+pub fn rec_done(t0: u64) {
+    if t0 != 0 {
+        WK_REC.fetch_add(now().saturating_sub(t0), R);
+    }
+}
+
+/// The planner thread's time by what it was doing, from `t0` (`rec_start`) to now: busy, parked with
+/// no submission, parked at the cap, halted or inactive (`PL_BUSY` ..).
+#[inline]
+pub fn planner_span(kind: usize, t0: u64) {
+    if t0 != 0 {
+        PL_T[kind.min(3)].fetch_add(now().saturating_sub(t0), R);
+    }
+}
+
+pub const PL_WORK: usize = 0;
+pub const PL_NOSUB: usize = 1;
+pub const PL_CAP: usize = 2;
+pub const PL_HALT: usize = 3;
+static PL_T: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// When the graphics command processor's last label wait ended (`tune ingest`: data a run needed
 /// may have been there only then).
@@ -704,7 +757,9 @@ const F_PC: usize = F_PH + NPH;
 /// submission to Vulkan, then the queue time of the frame's first title submission (the one after
 /// the previous flip's; 0: not known) (`tune ingest`).
 const F_CEN: usize = F_PC + NPC_COUNTS;
-const F_W: usize = F_CEN + 8;
+/// The planner thread's busy, parked-without-submission, parked-at-the-cap and halted ticks so far.
+const F_PL: usize = F_CEN + 8;
+const F_W: usize = F_PL + 4;
 static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
@@ -773,6 +828,9 @@ pub fn cp_flip(n: u64, sub: u64) {
     f.at(n, F_CEN + 5).store(first_gr, R);
     f.at(n, F_CEN + 6).store(RB_LEN.swap(0, R), R);
     f.at(n, F_CEN + 7).store(RB_IDX.swap(0, R), R);
+    for k in 0..4 {
+        f.at(n, F_PL + k).store(PL_T[k].load(R), R);
+    }
     CUR_FLIP.store(n, R);
     f.at(n, F_CP_NUM).store(n, Ordering::Release);
 }
@@ -973,6 +1031,9 @@ struct Flip {
     steals: u64,
     moved_ms: f64,
     sub_busy: u64,
+    /// The core2 planner thread's ticks in the interval: busy, parked with no submission, parked at the
+    /// cap, halted.
+    pl: [u64; 4],
     gpu_busy: u64,
     q_to_p: i64,
     r_to_p: i64,
@@ -1357,6 +1418,7 @@ pub fn report(at_flip: u64) -> String {
             steals: dl(F_STEALS),
             moved_ms: cms(dl(F_MOVED)),
             sub_busy: dl(F_SUB_BUSY),
+            pl: [dl(F_PL), dl(F_PL + 1), dl(F_PL + 2), dl(F_PL + 3)],
             gpu_busy: busy_in(&gu, f, p),
             q_to_p: if q_ok { d(p, load(r, n, F_Q_T)) } else { 0 },
             r_to_p: if q_ok { d(p, load(r, n, F_R_T)) } else { 0 },
@@ -1444,6 +1506,12 @@ pub fn report(at_flip: u64) -> String {
         row(&mut s, "workers: chunk steals, ms recorded by idle recorders", &|x| x.moved_ms);
     }
     row(&mut s, "submit thread: busy", &|x| ms(x.sub_busy));
+    if slow.iter().chain(normal.iter()).any(|x| x.pl.iter().any(|&t| t > 0)) {
+        row(&mut s, "core2 planner: busy", &|x| ms(x.pl[0]));
+        row(&mut s, "core2 planner: parked, no submission", &|x| ms(x.pl[1]));
+        row(&mut s, "core2 planner: parked at the cap", &|x| ms(x.pl[2]));
+        row(&mut s, "core2 planner: halted or inactive", &|x| ms(x.pl[3]));
+    }
     row(&mut s, "GPU: busy within the flip's interval", &|x| ms(x.gpu_busy));
     row(&mut s, "GPU: idle within the flip's interval", &|x| ms(x.interval.saturating_sub(x.gpu_busy)));
     row(&mut s, "flip batch: closed after the flip packet", &|x| msi(x.cp_to_close));
@@ -1840,7 +1908,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     for n in G_SHORT {
         let _ = write!(out, ",{n}");
     }
-    out.push_str(",wl_cmds,wl_first,wl_slow_op,wl_kind,wl_slow_ms,wl_expect_ms,steals,steal_moved_ms");
+    out.push_str(",wl_cmds,wl_first,wl_slow_op,wl_kind,wl_slow_ms,wl_expect_ms,steals,steal_moved_ms,pl_busy,pl_no_sub,pl_cap,pl_halt");
     for n in PH_SHORT {
         let _ = write!(out, ",ph_{n}");
     }
@@ -1892,6 +1960,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
             let _ = write!(out, ",{:.3}", ms(w));
         }
         let _ = write!(out, ",{},{:#x},{:#x},{},{:.3},{:.3},{},{:.3}", x.wl_cmds, x.wl_first, x.wl_op, x.wl_kind, x.wl_slow_ms, x.wl_expect_ms, x.steals, x.moved_ms);
+        let _ = write!(out, ",{:.3},{:.3},{:.3},{:.3}", ms(x.pl[0]), ms(x.pl[1]), ms(x.pl[2]), ms(x.pl[3]));
         for t in x.ph {
             let _ = write!(out, ",{:.3}", ms(t));
         }

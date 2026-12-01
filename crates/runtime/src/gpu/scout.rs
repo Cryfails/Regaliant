@@ -660,8 +660,12 @@ fn run() {
         super::prio::apply();
         if super::core2::enabled() {
             INBOX.lock().clear();
-            if !super::core2::planner::cycle() {
+            let fr = super::flightrec::rec_start();
+            if super::core2::planner::cycle() {
+                super::flightrec::planner_span(super::flightrec::PL_WORK, fr);
+            } else {
                 park(Duration::from_millis(1), s.seen_seq);
+                super::flightrec::planner_span(super::core2::planner::idle_why(), fr);
             }
             continue;
         }

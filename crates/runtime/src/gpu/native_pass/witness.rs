@@ -10,7 +10,8 @@ use super::cost::{Group, TickPair};
 use super::members::Stage;
 use super::span::{self, Invocation, Issue, Submitted, WalkId};
 
-pub(super) const MAX_MEMBERS: u64 = 32_768;
+// Room for 256 sampled member receipts per flip of the longest window.
+pub(super) const MAX_MEMBERS: u64 = 256 * super::report::LONG_INTERVALS as u64;
 const SLOT_BUDGET: usize = MAX_MEMBERS as usize;
 static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);

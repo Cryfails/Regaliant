@@ -16,7 +16,42 @@ const SITE_WORDS: usize = 8;
 const PHASE_WORDS: usize = 4;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
-const WORDS: usize = LOSS_BASE + Loss::ALL.len();
+const THREADS: usize = 128;
+const THREAD_WORDS: usize = 3;
+const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
+const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
+const WORDS: usize = THREAD_LOSS + 1;
+static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
+    [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
+static THREAD_NEXT: AtomicU64 = AtomicU64::new(0);
+static THREAD_DROPS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn thread() -> Option<&'static [AtomicU64; THREAD_WORDS]> {
+    THREAD_SLOT.with(|cell| {
+        let index = cell.get().unwrap_or_else(|| {
+            let index = THREAD_NEXT.fetch_add(1, Relaxed) as usize;
+            cell.set(Some(index));
+            index
+        });
+        THREAD_TOTALS.get(index)
+    }).or_else(|| {
+        THREAD_DROPS.fetch_add(1, Relaxed);
+        None
+    })
+}
+
+// Return the executing thread's TSC cell to the trampoline. It adds the
+// vector-save-through-restore delta after both timing reads.
+pub(in crate::gpu::native_pass) fn thread_diversion(counter_ticks: u64) -> *const u64 {
+    thread().map_or(std::ptr::null(), |totals| {
+        totals[2].fetch_add(counter_ticks, Relaxed);
+        totals[0].as_ptr() as *const u64
+    })
+}
 static CUTS: OnceLock<Box<[MeasurementSlot<WORDS>]>> = OnceLock::new();
 static CUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LOSSES: [AtomicU64; Loss::ALL.len()] = [const { AtomicU64::new(0) }; Loss::ALL.len()];
@@ -29,16 +64,23 @@ pub(in crate::gpu::native_pass) enum Phase {
     MemberVersion,
     Projection,
     Submission,
+    ShaderInsert,
+    ShaderBindMiss,
 }
 
 impl Phase {
-    const ALL: [Self; 4] = [Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission];
+    const ALL: [Self; 6] = [
+        Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
+        Self::ShaderInsert, Self::ShaderBindMiss,
+    ];
     fn name(self) -> &'static str {
         match self {
             Self::EntrySnapshot => "reader_entry_snapshot",
             Self::MemberVersion => "reader_member_version",
             Self::Projection => "reader_projection",
             Self::Submission => "reader_submission",
+            Self::ShaderInsert => "reader_shader_insert",
+            Self::ShaderBindMiss => "reader_shader_bind_miss",
         }
     }
 }
@@ -54,11 +96,8 @@ pub(in crate::gpu::native_pass) fn diversion_addresses(site: usize) -> (u64, u64
 
 pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize) {
     CUTS.get_or_init(|| (0..slots).map(|_| MeasurementSlot::new()).collect());
-    for site in &DIVERSION {
-        site[2].store(0, Relaxed);
-    }
-    for phase in &PHASES {
-        phase[3].store(0, Relaxed);
+    for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flatten()) {
+        cell.store(0, Relaxed);
     }
     for (loss, site) in LOSSES.iter().zip(&LOSS_SITES) {
         loss.store(epoch << 32, Relaxed);
@@ -95,10 +134,17 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
             *target = value.load(Relaxed);
         }
     }
-    for (target, value) in fields[LOSS_BASE..].iter_mut().zip(&LOSSES) {
+    for (target, value) in fields[LOSS_BASE..THREAD_BASE].iter_mut().zip(&LOSSES) {
         let word = value.load(Relaxed);
         *target = if word >> 32 == epoch { u64::from(word as u32) } else { 0 };
     }
+    for (i, totals) in THREAD_TOTALS.iter().take(THREAD_NEXT.load(Relaxed) as usize).enumerate() {
+        let start = THREAD_BASE + i * THREAD_WORDS;
+        for (target, value) in fields[start..start + THREAD_WORDS].iter_mut().zip(totals) {
+            *target = value.load(Relaxed);
+        }
+    }
+    fields[THREAD_LOSS] = THREAD_DROPS.load(Relaxed);
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
 }
 
@@ -139,6 +185,9 @@ impl Drop for PhaseTimer {
             return;
         }
         let totals = &PHASES[self.phase as usize];
+        if !matches!(self.phase, Phase::ShaderInsert | Phase::ShaderBindMiss) && let Some(thread) = thread() {
+            thread[1].fetch_add(ticks, Relaxed);
+        }
         totals[2].fetch_add(ticks, Relaxed);
         totals[3].fetch_max(ticks, Relaxed);
         totals[1].fetch_add(1, Relaxed);
@@ -245,7 +294,6 @@ pub(super) struct CostResult {
 
 pub(super) fn render(
     out: &mut String, label: &str, window: &Window, flips: usize, pair_ticks: f64,
-    predict_ticks: Option<u64>,
 ) -> CostResult {
     let cuts = window.edges.and_then(|(first, last)| {
         let cuts = CUTS.get()?;
@@ -253,6 +301,7 @@ pub(super) fn render(
     });
     let delta = |i: usize| cuts.as_ref().and_then(|(a, b)| b[i].checked_sub(a[i]));
     let valid = window.complete && flips != 0 && cuts.is_some();
+    let balanced = |start, end| cuts.as_ref().is_some_and(|(a, b)| a[start] == a[end] && b[start] == b[end]);
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
     let us = |ticks: u64, hz: u64| ticks as f64 * 1_000_000.0 / hz as f64;
@@ -260,7 +309,7 @@ pub(super) fn render(
     for phase in Phase::ALL {
         let i = phase as usize;
         let base = PHASE_BASE + i * PHASE_WORDS;
-        let measured = valid && hz != 0 && delta(base).is_some() && delta(base) == delta(base + 1);
+        let measured = valid && hz != 0 && balanced(base, base + 1) && delta(base).is_some();
         phase_ticks[i] = measured.then(|| delta(base + 2)).flatten();
         let name = phase.name();
         if let Some(ticks) = phase_ticks[i] {
@@ -272,7 +321,7 @@ pub(super) fn render(
             unavailable(out, label, name, "unavailable", "incomplete_cut");
         }
     }
-    let mut setters_ms = Some(0.0);
+    let mut setters = Some((0u64, 0u64));
     if let Some(registry) = readers::registry() {
         for refused in &registry.refused {
             if refused.optional {
@@ -292,7 +341,7 @@ pub(super) fn render(
             Err((rva, reason)) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva={rva:#x} status=refused reason={reason:?}"); }
         }
         if registry.refused.iter().any(|site| !site.optional || !window.disables.contains(&site.rva)) {
-            setters_ms = None;
+            setters = None;
         }
         for (site, rva, has_reader, optional) in registry.sites() {
             let name = format!("reader_{rva:x}");
@@ -303,20 +352,23 @@ pub(super) fn render(
                 }
                 unavailable(out, label, &name, "disabled", reason);
                 if has_reader && !optional {
-                    setters_ms = None;
+                    setters = None;
                 }
                 continue;
+            }
+            for group in registry.subscribers(site) {
+                let _ = writeln!(out, "NPASS READER_INSTALL label={label} group={group} rva={rva:#x} status=installed reason=none");
             }
             let base = site * SITE_WORDS;
             let hit_counts = delta(base).zip(delta(base + 1)).zip(delta(base + 3));
             let Some(((started, hits), handled)) = hit_counts.filter(|_| valid && tsc_hz != 0 && hz != 0) else {
                 unavailable(out, label, &name, "unavailable", "incomplete_cut");
-                setters_ms = None;
+                setters = None;
                 continue;
             };
-            if started != hits || hits != handled {
+            if started != hits || hits != handled || !balanced(base, base + 1) || !balanced(base + 1, base + 3) {
                 unavailable(out, label, &name, "unavailable", "cross_cut_hit");
-                setters_ms = None;
+                setters = None;
                 continue;
             }
             let ticks = delta(base + 2).unwrap();
@@ -329,17 +381,13 @@ pub(super) fn render(
             let hits_per_flip = hits as f64 / flips as f64;
             let tsc_pair = window.tsc_pair_ticks;
             let _ = writeln!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={tsc_pair:.3} cut=1 hits_per_flip={hits_per_flip:.3} clock=tsc hz={tsc_hz} coverage=vector_save_to_restore status=measured handler_ticks={handler_ticks} handler_hz={hz} counter_ticks={counter_ticks} reads={reads} read_bytes={read_bytes}");
-            if let Some(total) = &mut setters_ms {
-                let net_us = us(ticks, tsc_hz) - us(counter_ticks, hz);
-                if net_us >= 0.0 {
-                    *total += net_us / 1000.0;
-                } else {
-                    setters_ms = None;
-                }
+            if let Some((tsc, counter)) = &mut setters {
+                *tsc += ticks;
+                *counter += counter_ticks;
             }
         }
     } else {
-        setters_ms = None;
+        setters = None;
     }
     let mut drops = false;
     for why in Loss::ALL {
@@ -353,31 +401,57 @@ pub(super) fn render(
     }
     let entry = phase_ticks[Phase::EntrySnapshot as usize];
     let member = phase_ticks[Phase::MemberVersion as usize];
-    let nested = phase_ticks[Phase::Projection as usize].zip(phase_ticks[Phase::Submission as usize])
-        .and_then(|(a, b)| a.checked_add(b));
-    let full = (|| {
+    let accounting = (|| {
         if !valid { return Err("incomplete_window"); }
         if !readers::all_groups_registered() { return Err("reader_groups_unregistered"); }
         if drops { return Err("reader_observation_lost"); }
-        if window.native_gaps { return Err("reader_values_unresolved"); }
-        let setters = setters_ms.ok_or("reader_site_unavailable")?;
         if delta(PHASE_BASE + 1) != Some(window.eligible) {
             return Err("entry_denominator_mismatch");
         }
-        let (entry, member) = entry.zip(member).ok_or("phase_unavailable")?;
-        let predict = predict_ticks.ok_or("prediction_cut_unavailable")?;
-        if nested.is_none_or(|nested| nested > predict) {
-            return Err("nested_prediction_cut_unavailable");
+        let (tsc, counters) = setters.ok_or("reader_site_unavailable")?;
+        let entry = entry.ok_or("phase_unavailable")?;
+        let sampled = member.and_then(|m| Some(m + phase_ticks[Phase::Projection as usize]? + phase_ticks[Phase::Submission as usize]?))
+            .ok_or("phase_unavailable")?;
+        if delta(THREAD_LOSS) != Some(0) {
+            return Err("thread_capacity");
         }
-        let always_ms = setters + us(entry, hz) / 1000.0;
-        let sampled_ms = (us(member, hz) + us(predict, hz)) / 1000.0;
-        sample_cost(always_ms, sampled_ms, window.eligible, window.sampled, flips).ok_or("zero_denominator")
+        let mut check = [0u64; THREAD_WORDS];
+        let mut largest = 0.0f64;
+        for i in 0..THREADS {
+            let base = THREAD_BASE + i * THREAD_WORDS;
+            let ticks = [delta(base), delta(base + 1), delta(base + 2)];
+            let [Some(site), Some(phase), Some(counter)] = ticks else { return Err("thread_cut_unavailable"); };
+            for (sum, ticks) in check.iter_mut().zip([site, phase, counter]) {
+                *sum += ticks;
+            }
+            let net = us(site, tsc_hz) + us(phase, hz) - us(counter, hz);
+            if !net.is_finite() || net < 0.0 { return Err("thread_cut_unavailable"); }
+            largest = largest.max(net);
+        }
+        if check != [tsc, entry + sampled, counters] { return Err("thread_cut_mismatch"); }
+        let always_us = us(tsc, tsc_hz) + us(entry, hz) - us(counters, hz);
+        let sampled_us = us(sampled, hz);
+        let measured = always_us + sampled_us;
+        Ok((always_us, sampled_us, measured, largest))
     })();
+    let full = accounting.and_then(|(always, sampled, _, _)| {
+        if window.native_gaps { return Err("reader_values_unresolved"); }
+        sample_cost(always / 1000.0, sampled / 1000.0, window.eligible, window.sampled, flips)
+            .ok_or("zero_denominator")
+    });
+    let (measured, largest, share) = match accounting {
+        Ok((_, _, total, largest)) => (
+            format!("{:.3}", total / flips as f64),
+            format!("{:.3}", largest / flips as f64),
+            if total > 0.0 { format!("{:.3}", 100.0 * largest / total) } else { "unavailable".into() },
+        ),
+        _ => ("unavailable".into(), "unavailable".into(), "unavailable".into()),
+    };
     let (display, status, reason) = match full {
         Ok((ms, status)) => (format!("{ms:.6}"), status, if ms < 1.0 { "none" } else { "budget_exceeded" }),
         Err(reason) => ("unavailable".into(), "unavailable", reason),
     };
-    let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason}");
+    let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason} measured_us_per_flip={measured} largest_thread_us={largest} largest_thread_share={share}");
     CostResult {
         full_ms: full.ok().map(|(ms, _)| ms),
         member_ticks: member.unwrap_or_default(),

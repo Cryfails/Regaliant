@@ -3,6 +3,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::super::cost::reader::{Phase, PhaseTimer};
 use super::super::game::TraceId;
 use super::sites::{Abi, Fingerprint, HookArgs};
 use super::state::{Loss, UNKNOWN_SINCE_ENABLE};
@@ -552,7 +553,9 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
     let origin = ProgramOrigin {
         header: ticket.header, from: creation.start, through: crate::gpu::flightrec::now(),
     };
-    REGISTRY.publish(ticket, checked().map(|declaration| (declaration, origin)).ok_or(HEADER_READ))?;
+    let decoded = checked().map(|declaration| (declaration, origin)).ok_or(HEADER_READ);
+    let _insert = PhaseTimer::start(Phase::ShaderInsert, args.epoch);
+    REGISTRY.publish(ticket, decoded)?;
     Ok(())
 }
 
@@ -618,7 +621,10 @@ fn load_stage(capture: &Capture<State>, epoch: u64, wrapper: u64, stage: u8) -> 
         if header == 0 {
             return Ok(None);
         }
-        let (ticket, declaration, origin) = REGISTRY.lookup(header, Some(wrapper), epoch)?;
+        let (ticket, declaration, origin) = {
+            let _lookup = PhaseTimer::start(Phase::ShaderBindMiss, epoch);
+            REGISTRY.lookup(header, Some(wrapper), epoch)?
+        };
         let data = capture.read(header).ok_or(HEADER_READ)?;
         let layout = Layout::decode(header, &data).ok_or(HEADER_READ)?;
         if layout.stage != stage {

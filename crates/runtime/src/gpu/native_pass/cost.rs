@@ -310,7 +310,7 @@ pub(super) fn render(
     let predict_ticks = group_ticks(Group::Predict);
     let mut reader_rows = String::new();
     let reader_cost = reader.as_ref().map(|window| reader::render(
-        &mut reader_rows, label, window, flips, pair_ticks, delta(2 * Group::Predict as usize + 1),
+        &mut reader_rows, label, window, flips, pair_ticks,
     ));
     let witness_ticks = [
         Group::WitnessSeal, Group::WitnessExit, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,

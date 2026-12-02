@@ -107,7 +107,7 @@ enum HookGate {
 pub(crate) enum GatedHandler {
     Registers(extern "sysv64" fn(*const u64, u32)),
     Arguments {
-        call: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]),
+        call: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]) -> *const u64,
         xmm: u8,
         timing_mask: u32,
     },
@@ -452,6 +452,9 @@ impl<'a> Patcher<'a> {
             }
             a.mov(rax, handler)?;
             a.call(rax)?;
+            if arguments.is_some() && timing.is_some() {
+                a.mov(r15, rax)?;
+            }
             if arguments.is_some_and(|(mask, _)| mask != 0) {
                 a.add(rsp, 8 * 16)?;
             }
@@ -477,6 +480,13 @@ impl<'a> Patcher<'a> {
                     a.lock().inc(qword_ptr(r11))?;
                 }
                 a.lock().add(qword_ptr(r11 + 8), rax)?;
+                if arguments.is_some() {
+                    let mut no_thread = a.create_label();
+                    a.test(r15, r15)?;
+                    a.jz(no_thread)?;
+                    a.lock().add(qword_ptr(r15), rax)?;
+                    a.set_label(&mut no_thread)?;
+                }
                 a.mov(rdx, rax)?;
                 a.mov(rax, qword_ptr(r11 + 16))?;
                 a.set_label(&mut maximum)?;

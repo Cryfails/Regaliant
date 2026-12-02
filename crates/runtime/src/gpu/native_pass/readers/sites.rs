@@ -120,6 +120,10 @@ impl Registry {
         !self.refused.iter().any(|failed| failed.group == group && !failed.optional)
     }
 
+    pub(in crate::gpu::native_pass) fn subscribers(&self, index: usize) -> impl Iterator<Item = &'static str> + '_ {
+        self.physical[index].subscribers.iter().map(|(group, _)| *group)
+    }
+
     pub(in crate::gpu::native_pass) fn optional_owner(&self, rva: u64) -> Option<&'static str> {
         self.physical.iter().find(|site| site.optional && site.code.rva == rva)?
             .subscribers.first().map(|(group, _)| *group)
@@ -361,11 +365,12 @@ pub(in crate::gpu::native_pass) fn stop() {
     }
 }
 
-extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) {
-    let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return };
+extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
+    let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return std::ptr::null() };
     let tag = u64::from(gate >> FLAGS);
     let timed = gate & CAPTURE != 0 && reader::timed_site(tag);
     let counter_ticks = std::cell::Cell::new(0);
+    let mut totals = std::ptr::null();
     dispatch_enabled(gate, site.counter, |counter| {
         let start = timed.then(crate::gpu::flightrec::now);
         statefn::hit(regs, counter);
@@ -376,7 +381,10 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         if epoch() != tag {
             return;
         }
-        let _timer = timed.then(|| reader::HandlerTimer::start(tag, index as usize, counter_ticks.get()));
+        let _timer = timed.then(|| {
+            totals = reader::thread_diversion(counter_ticks.get());
+            reader::HandlerTimer::start(tag, index as usize, counter_ticks.get())
+        });
         // The trampoline keeps the bank and vector copies live until return.
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
@@ -395,6 +403,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
             }
         }
     });
+    totals
 }
 
 fn dispatch_enabled(gate: u32, counter: Option<u32>, count: impl FnOnce(u32), capture: impl FnOnce(u64)) {
@@ -443,7 +452,7 @@ mod tests {
         static TIMING: AtomicU64 = AtomicU64::new(7);
         static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-        extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) {
+        extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
             dispatch_enabled(gate, Some(0), |_| {
                 COUNTS.fetch_add(1, Ordering::Relaxed);
                 if !vectors.is_null() {
@@ -462,6 +471,7 @@ mod tests {
                 READS.fetch_add(1, Ordering::Relaxed);
                 unsafe { std::arch::asm!("pxor xmm0, xmm0", out("xmm0") _); }
             });
+            std::ptr::null()
         }
 
         struct Code(*mut core::ffi::c_void);

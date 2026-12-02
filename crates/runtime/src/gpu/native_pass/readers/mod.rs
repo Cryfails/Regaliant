@@ -156,11 +156,13 @@ impl WalkVersions {
     pub(super) fn project_members(walk: Option<&Self>) -> impl FnMut(u16) -> Option<Projection> + '_ {
         let mut versions = walk.map(|walk| walk.members.iter()).into_iter().flatten().peekable();
         move |bit| {
+            let walk = walk?;
+            let _cost = PhaseTimer::start(Phase::Projection, walk.epoch);
             while versions.peek().is_some_and(|row| row.0 < bit) {
                 versions.next();
             }
             let matching = versions.next_if(|row| row.0 == bit).map(|row| (&row.1, row.2));
-            walk.and_then(|walk| project(walk, bit, matching))
+            project(walk, bit, matching)
         }
     }
 
@@ -226,8 +228,9 @@ struct Deferred {
 
 impl Projection {
     pub(super) fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
-        let Some(deferred) = self.deferred.take() else { return };
-        let _cost = PhaseTimer::start(Phase::Submission, deferred.epoch);
+        let Some(epoch) = self.deferred.as_ref().map(|deferred| deferred.epoch) else { return };
+        let _cost = PhaseTimer::start(Phase::Submission, epoch);
+        let deferred = self.deferred.take().unwrap();
         let member = FrozenMember {
             walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, shader_modifier: None,
         };
@@ -243,7 +246,6 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<(&MemberStat
     if GROUPS.is_empty() {
         return None;
     }
-    let _cost = PhaseTimer::start(Phase::Projection, walk.epoch);
     let frozen = match (member, &walk.entry) {
         (Some((Ok(state), shader_modifier)), Ok(entry)) => Ok(FrozenMember { walk: walk.title, bit, state, entry, shader_modifier }),
         (Some((Err(trace), _)), _) | (_, Err(trace)) => Err(*trace),

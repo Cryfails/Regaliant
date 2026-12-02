@@ -14,9 +14,9 @@ use super::span::{Mailbox, Submitted};
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, GfxState, target_write_mask};
 use super::witness::{self, JoinGap, Member, PixelFallback, SettledWalk, WitnessField, WitnessGap};
 
-const COMPLETIONS: usize = 4096;
+const COMPLETIONS: usize = super::members::CAPACITY;
 const COMPLETION_PROBES: usize = 16;
-const PARTIAL_CAP: usize = 4096;
+const PARTIAL_CAP: usize = witness::MAX_MEMBERS as usize;
 const ARGUMENT_RECORD_FIELDS: std::ops::Range<usize> = 3..8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +183,7 @@ pub(super) struct Counts {
     walks: [Total; FIELDS.len()],
     trace: [Option<TraceId>; FIELDS.len()],
     diff: [Option<Example>; FIELDS.len()],
-    partial: Vec<Member>,
+    partial: usize,
     issued: u64,
     executed: u64,
     zero_records: u64,
@@ -208,7 +208,7 @@ impl Counts {
             walks: [Total::default(); FIELDS.len()],
             trace: [None; FIELDS.len()],
             diff: std::array::from_fn(|_| None),
-            partial: Vec::new(),
+            partial: 0,
             issued: 0,
             executed: 0,
             zero_records: 0,
@@ -333,15 +333,10 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     for (total, gap) in out.unmatched.iter_mut().zip(join.gaps) {
         *total += gap;
     }
-    // The game attachment key is unavailable. Preserve actual lower evidence
-    // in the tracing bucket without assigning a repetition/key identity.
-    for witness in settled.members() {
-        if out.partial.len() < PARTIAL_CAP {
-            out.partial.push(*witness);
-        } else {
-            out.partial_drop += 1;
-        }
-    }
+    // The game attachment key is unavailable. This row only uses counts.
+    let retained = settled.members().len().min(PARTIAL_CAP - out.partial);
+    out.partial += retained;
+    out.partial_drop += (settled.members().len() - retained) as u64;
     let Ok(members) = predicted.members().get() else {
         out.lower_unmatched += settled.issued();
         return;

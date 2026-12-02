@@ -7,7 +7,8 @@ use super::span::Reject;
 
 // Keep one slot per sampled ordinal. The epoch prevents a late receipt
 // from affecting the window that reused that slot.
-const CAPACITY: usize = 4096;
+// Allow up to 32 sampled walk rows per flip in the longest window.
+pub(super) const CAPACITY: usize = 32 * super::report::LONG_INTERVALS;
 struct Row {
     status: AtomicU64,
     counts: AtomicU64,

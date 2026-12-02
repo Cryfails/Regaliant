@@ -11,9 +11,10 @@ use super::members::{self, Sample};
 use super::price;
 use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
 
-const INTERVALS: usize = 8;
-const BOUNDARIES: usize = INTERVALS + 3;
-const CUT_SLOTS: usize = 16;
+const SHORT_INTERVALS: usize = 8;
+pub(super) const LONG_INTERVALS: usize = 128;
+const MAX_BOUNDARIES: usize = LONG_INTERVALS + 3;
+const CUT_SLOTS: usize = MAX_BOUNDARIES.next_power_of_two();
 const UPLOADS: usize = 8;
 const PIPELINES: usize = 9;
 const FAMILY_DRAW: usize = 10;
@@ -117,7 +118,7 @@ fn render_late(out: &mut String, label: &str, epoch: u64) {
     out.push('\n');
 }
 
-static CUTS: OnceLock<[flightrec::MeasurementSlot<CUT_FIELDS>; CUT_SLOTS]> = OnceLock::new();
+static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock::new();
 
 struct Window {
     label: &'static str,
@@ -125,6 +126,7 @@ struct Window {
     level: u64,
     rcs: u64,
     sample: u64,
+    intervals: usize,
     pair_ticks: f64,
     price: Option<&'static price::Bank>,
     origin: Option<(u64, u64)>,
@@ -173,12 +175,18 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64)> {
     })
 }
 
+fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
+    match intervals {
+        "8" => Ok(SHORT_INTERVALS),
+        "128" => Ok(LONG_INTERVALS),
+        _ => Err(USAGE),
+    }
+}
+
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+    let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample) = arm_settings(label).ok_or(USAGE)?;
-    if intervals != "8" {
-        return Err(USAGE);
-    }
     if [
         tune::native_pass(),
         tune::core2_rcs(),
@@ -193,7 +201,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
     }
-    CUTS.get_or_init(|| std::array::from_fn(|_| flightrec::MeasurementSlot::new()));
+    CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
     if level != 0 && sample != 0 {
         members::prepare();
         super::compare::prepare();
@@ -214,6 +222,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         level,
         rcs,
         sample,
+        intervals,
         pair_ticks: cost::pair_ticks_per_hit(),
         price: if rcs == 2 { price::arm(epoch) } else { None },
         origin: None,
@@ -226,7 +235,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3> 8 | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3> <8|128> | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -249,13 +258,13 @@ pub(crate) fn profile_reset() -> bool {
         window.origin = flightrec::measurement_origin();
         if let Some((after, _)) = window.origin {
             FIRST.store(after + 2, Ordering::Relaxed);
-            LAST.store(after + BOUNDARIES as u64 - 1, Ordering::Release);
+            LAST.store(after + 2 + window.intervals as u64, Ordering::Release);
         }
     }
     true
 }
 
-/// The admitting epoch for work after b0 and before b8. A caller keeps this
+/// The admitting epoch from the first boundary up to the last. A caller keeps this
 /// value on the attempt when it settles after the admission window closes.
 pub(super) fn scored_epoch() -> Option<u64> {
     let epoch = EPOCH.load(Ordering::Acquire);
@@ -396,17 +405,30 @@ fn share_value(value: Option<f64>) -> String {
 
 impl Window {
     fn render(&self, eligible: u64, entered: u64, closed: u64) -> String {
+        self.render_with_edges(eligible, entered, closed, flightrec::accepted, flightrec::presentation, cut)
+    }
+
+    fn render_with_edges(
+        &self,
+        eligible: u64,
+        entered: u64,
+        closed: u64,
+        accepted_flip: impl Fn(u64) -> Option<flightrec::AcceptedFlip>,
+        presentation: impl Fn(u64) -> Option<flightrec::PresentedFlip>,
+        cut: impl Fn(u64) -> Option<[u64; CUT_FIELDS]>,
+    ) -> String {
         let mut rows = String::new();
         let (after, origin_tick) = self.origin.unwrap_or((0, 0));
         let first = after + 2;
-        let last = first + INTERVALS as u64;
-        let accepted: [_; BOUNDARIES] = std::array::from_fn(|i| {
-            self.origin?;
-            flightrec::accepted(after + 1 + i as u64).filter(|edge| edge.tick >= origin_tick)
+        let last = first + self.intervals as u64;
+        let boundaries = self.intervals + 3;
+        let accepted: [_; MAX_BOUNDARIES] = std::array::from_fn(|i| {
+            self.origin.filter(|_| i < boundaries)?;
+            accepted_flip(after + 1 + i as u64).filter(|edge| edge.tick >= origin_tick)
         });
         let shown = accepted.map(|edge| {
             let edge = edge?;
-            flightrec::presentation(edge.receipt.display_ordinal).filter(|presentation| {
+            presentation(edge.receipt.display_ordinal).filter(|presentation| {
                 edge.receipt.generation != 0
                     && presentation.generation == edge.receipt.generation
                     && presentation.tick >= edge.tick
@@ -416,12 +438,15 @@ impl Window {
         let left_guard = shown[0]
             .zip(shown[1])
             .is_some_and(|(a, b)| consecutive_display(a, b));
-        let right_guard = shown[BOUNDARIES - 2]
-            .zip(shown[BOUNDARIES - 1])
+        let right_guard = shown[boundaries - 2]
+            .zip(shown[boundaries - 1])
             .is_some_and(|(a, b)| consecutive_display(a, b));
         let mut intervals = 0;
         let mut frame_ticks = 0;
-        for j in 1..=INTERVALS {
+        // Completeness is for the flip interval trace. Settlement evidence
+        // still has its own availability and coherence fields below.
+        let mut complete = left_guard && right_guard;
+        for j in 1..=self.intervals {
             let accept = accepted[j + 1].map_or(0, |edge| edge.sequence);
             let display = shown[j + 1].map_or(0, |edge| edge.ordinal);
             let cp_ticks = accepted[j]
@@ -443,6 +468,7 @@ impl Window {
                 let expected = [self.level, self.rcs, 0, self.sample];
                 a[4..UPLOADS] == expected && b[4..UPLOADS] == expected
             });
+            complete &= settings_match && cp_ticks.is_some() && ticks.is_some();
             let [
                 decoded_draw,
                 decoded_dispatch,
@@ -463,11 +489,11 @@ impl Window {
                 u8::from(settings_match)
             );
         }
-        let shown_count = shown[1..=INTERVALS + 1].iter().flatten().count();
+        let shown_count = shown[1..=self.intervals + 1].iter().flatten().count();
         let cuts = self.origin.and_then(|_| cut(first).zip(cut(last)));
         let per_flip = |i: usize| {
             cuts.and_then(|(a, b)| b[i].checked_sub(a[i]))
-                .map_or_else(|| "unavailable".to_owned(), |n| format!("{:.3}", n as f64 / INTERVALS as f64))
+                .map_or_else(|| "unavailable".to_owned(), |n| format!("{:.3}", n as f64 / self.intervals as f64))
         };
         let decoded_draws = per_flip(0);
         let decoded_dispatches = per_flip(1);
@@ -479,7 +505,7 @@ impl Window {
         let uploads = per_flip(UPLOADS);
         let pipelines = per_flip(PIPELINES);
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete={} uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,
             self.epoch,
             self.level,
@@ -488,7 +514,8 @@ impl Window {
             sampled_count(eligible, self.sample),
             if self.origin.is_some() { first } else { 0 },
             if self.origin.is_some() { last } else { 0 },
-            flightrec::frequency_hz()
+            flightrec::frequency_hz(),
+            u8::from(complete)
         );
         let _ = writeln!(
             out,
@@ -503,13 +530,13 @@ impl Window {
         out.push_str(&rows);
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
-        super::statefn::render(self.label, self.epoch, INTERVALS, self.level, &mut out);
+        super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let report_ticks = super::compare::render(self.epoch, self.label, &mut comparison);
         cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,
-            flips: INTERVALS,
+            flips: self.intervals,
             sampled,
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { report_ticks },
@@ -517,7 +544,7 @@ impl Window {
         let delta = |index: usize| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
         let (predict_ticks, sample_members) = cost::prediction_totals(|field| delta(COST_CUT + field));
         let scale = cuts.and_then(|_| scale_sample(eligible, sampled));
-        let scored = INTERVALS as f64;
+        let scored = self.intervals as f64;
         let visible = delta(FIXED_CUT + super::span::VISIBLE)
             .filter(|_| self.level != 0).map(|n| n as f64 / scored);
         let full_members = scale.map(|scale| sample_members as f64 * scale / scored);
@@ -526,8 +553,8 @@ impl Window {
         });
         let share = full_members.zip(delta(0)).filter(|(_, decoded)| *decoded != 0)
             .map(|(members, decoded)| members * scored / decoded as f64);
-        let price_scale = scale.filter(|_| intervals == INTERVALS && left_guard && right_guard);
-        let price = price::render(self.price, &mut out, self.label, price_scale, INTERVALS);
+        let price_scale = scale.filter(|_| intervals == self.intervals && left_guard && right_guard);
+        let price = price::render(self.price, &mut out, self.label, price_scale, self.intervals);
         let price_status = if self.rcs == 2 && self.price.is_none() { "bank_full" } else { price.status };
         let class = |i: u8| share_value((price_status == "ok").then_some(price.classes[i as usize]));
         use super::super::core2::rcsc::*;
@@ -621,6 +648,57 @@ mod tests {
             assert!(USAGE.contains(label));
         }
         assert!(arm_settings("A5").is_none());
+    }
+
+    #[test]
+    fn long_arm_keeps_128_flip_cuts_and_both_guards() {
+        use crate::hle::libs::videoout::FlipReceipt;
+
+        let owner = flightrec::MeasurementOwner::NativePass;
+        flightrec::measurement_enable(owner, true);
+        arm("A", "128").unwrap();
+        let mut window = CONTROL.lock().active.take().unwrap();
+        reset().unwrap();
+        flightrec::measurement_enable(owner, false);
+        assert_eq!(window.intervals, 128);
+
+        // Start near the ring end so the scored interval crosses a wrap.
+        let after = CUT_SLOTS as u64 - 3;
+        window.origin = Some((after, after * 10));
+        let edges = |sequence| Some(flightrec::AcceptedFlip {
+            sequence, submission: sequence,
+            receipt: FlipReceipt { display_ordinal: sequence, generation: 1, ticket: None },
+            tick: sequence * 10,
+        });
+        let shown = |ordinal| Some(flightrec::PresentedFlip {
+            ordinal, generation: 1, tick: ordinal * 10, shown: ordinal * 10 + 1,
+        });
+        let cuts: Vec<_> = (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect();
+        for sequence in after + 1..=after + 131 {
+            let mut fields = [0; CUT_FIELDS];
+            fields[0] = sequence;
+            fields[7] = 8;
+            cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
+        }
+        let read = |sequence| cuts[sequence as usize % CUT_SLOTS].read(sequence);
+        let report = window.render_with_edges(0, 0, 0, edges, shown, read);
+        let header = report.lines().next().unwrap();
+        assert!(header.contains("shown=129 intervals=128 frame_ticks=1280"));
+        assert!(header.contains("complete=1"));
+        assert_eq!(report.lines().filter(|line| line.starts_with("NPASS FLIP ")).count(), 128);
+
+        let missing_guard = |ordinal| (ordinal != after + 131).then(|| shown(ordinal)).flatten();
+        let report = window.render_with_edges(0, 0, 0, edges, missing_guard, read);
+        assert!(report.lines().next().unwrap().contains("complete=0"));
+    }
+
+    #[test]
+    fn arm_refuses_every_other_interval_length() {
+        assert_eq!(arm_intervals("8"), Ok(8));
+        assert_eq!(arm_intervals("128"), Ok(128));
+        for invalid in ["", "0", "7", "9", "16", "127", "129", "0128", "eight"] {
+            assert_eq!(arm("A", invalid), Err(USAGE));
+        }
     }
 
     #[test]

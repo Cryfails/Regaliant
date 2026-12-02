@@ -5,7 +5,7 @@
 //! `core2_pass` 0 nothing in this file is entered but the counters' report and `route`, which the
 //! planner's shadow count (`core2_pcount`) calls.
 
-use super::committer::{C42_REST, C42_RERECORD, Committer};
+use super::committer::{C42_REST, C42_RERECORD, C42_SEG_PUSH, C42_SEG_RUN, Committer, c42_add, c42_mark};
 use super::piece::{Piece, WaitTag};
 use super::planner;
 use super::recorder::{RecOut, to_ranges};
@@ -547,7 +547,9 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
             let slow0 = cp.core2_slow_waits();
             // (Level 2: a run must leave the command processor's recorded state as it was.)
             let before = (p.pass >= 2).then(|| cp.chunk_state());
+            let c42 = c42_mark();
             cp.core2_run(at, ((next - at) / 4) as u32, p.depth, p.top_buf, nbufs);
+            c42_add(C42_SEG_RUN, c42);
             if let Some(b) = before {
                 if !cp.core2_chunk_same(&b) {
                     sc_add(SC_STATE, 1);
@@ -612,7 +614,9 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
             let _who = exec::who_scope(Who::Piece(p.id));
             forward::publish_chunk(seg.fwd.take(), || std::borrow::Cow::Borrowed(&seg.writes), |_| 0);
             if let Some(pk) = seg.packed.take() {
+                let c42 = c42_mark();
                 let (_, last) = exec::push_packed(pk);
+                c42_add(C42_SEG_PUSH, c42);
                 if let Some(seq) = last {
                     // (This queue's later work follows these batches; the state is adopted at the end.)
                     cp.core2_depend(seq);

@@ -15,6 +15,7 @@
 use super::piece::*;
 use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
 use super::copy::{self, K_EVAL, K_MADE, K_NS, K_REF_BUSY, K_REF_SHAPE, K_REF_THROUGH_REF, K_REF_THROUGH_UNSURE, K_THROUGH, K_EVICTED};
+use super::rcs;
 use super::recorder::RecOut;
 use super::segment::{self, Route, SEG_MAX};
 use super::super::flightrec;
@@ -1494,7 +1495,22 @@ pub fn lift_report(flips: f64) -> String {
 /// meets them or a promise does, draft 1j, `tune core2_lift` 1) is passed too. Returns the claim;
 /// None after `give_up` returned true.
 pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
-    let mut g = SH.lock();
+    // (Lane RCS, `tune core2_rcs` 1: the waits for the shared lock and in the condition variable are timed
+    // into the recorder's totals. Counting only.)
+    let rc = super::super::tune::core2_rcs() == 1;
+    let mut g = if rc {
+        match SH.try_lock() {
+            Some(g) => g,
+            None => {
+                let t0 = super::tsc();
+                let g = SH.lock();
+                rcs::outside(rcs::O_SHW, super::tsc().wrapping_sub(t0));
+                g
+            }
+        }
+    } else {
+        SH.lock()
+    };
     let mut th = hold(HD_SCAN);
     let mut woke = WK_OTHER;
     loop {
@@ -1634,7 +1650,11 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             EMPTY_BY[woke as usize].fetch_add(1, Ordering::Relaxed);
             held(HS_EMPTY, th);
         }
+        let w0 = if rc { super::tsc() } else { 0 };
         let r = if super::super::tune::core2_wake() == 0 { CV.wait_for(&mut g, Duration::from_millis(2)) } else { CV_R.wait_for(&mut g, Duration::from_millis(2)) };
+        if rc {
+            rcs::outside(rcs::O_IDLE, super::tsc().wrapping_sub(w0));
+        }
         woke = if r.timed_out() { WK_TIMEOUT } else { WAKE_LAST.load(Ordering::Relaxed) };
         th = hold(HD_SCAN);
     }
@@ -1841,7 +1861,20 @@ pub fn floor_report() -> String {
 
 /// A recorder is done with piece `id` of generation `gn`.
 pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
-    let mut g = SH.lock();
+    // (Lane RCS, `tune core2_rcs` 1: a wait for the shared lock is timed into the recorder's totals.)
+    let mut g = if super::super::tune::core2_rcs() == 1 {
+        match SH.try_lock() {
+            Some(g) => g,
+            None => {
+                let t0 = super::tsc();
+                let g = SH.lock();
+                rcs::outside(rcs::O_DONEW, super::tsc().wrapping_sub(t0));
+                g
+            }
+        }
+    } else {
+        SH.lock()
+    };
     let th = hold(HD_COMPLETE);
     if g.gn == gn {
         // (`tune core2_take` 2: the entry is `id` less the front's id from the front, when ids run in steps of one.)

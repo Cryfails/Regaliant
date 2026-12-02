@@ -90,6 +90,108 @@ pub(super) const CALLERS: &[Fingerprint] = &[
     },
 ];
 
+// Register this separately once the shared planner accepts optional sites.
+// In the current registry, disabling a physical site disables its whole group.
+#[allow(dead_code)]
+pub(super) mod diagnostic {
+    use super::*;
+
+    const SLOTS: usize = 4096;
+
+    #[derive(Clone, Copy)]
+    pub(in crate::gpu::native_pass) struct Record {
+        pub(in crate::gpu::native_pass) epoch: u64,
+        pub(in crate::gpu::native_pass) address: u64,
+        pub(in crate::gpu::native_pass) scratch: u64,
+        pub(in crate::gpu::native_pass) bytes: [u8; RECORD_BYTES],
+    }
+
+    static EVENTS: OnceLock<Box<[Mailbox<Option<Record>>]>> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(in crate::gpu::native_pass) static SITE: LazyLock<ReaderSite<State>> =
+        LazyLock::new(|| {
+            EVENTS.get_or_init(|| (0..SLOTS).map(|_| occupied_slot(None)).collect());
+            ReaderSite {
+                code: Fingerprint {
+                    rva: 0xa23f00,
+                    len: 8,
+                    hash: 0xccff0fe660f8637f,
+                },
+                abi: SCALAR_ABI,
+                handler: completed,
+            }
+        });
+
+    pub(in crate::gpu::native_pass) const CALLERS: &[Fingerprint] = &[
+        // Both the ordinary writer and the alternate-slice path reach the hook.
+        Fingerprint {
+            rva: 0xa23f11,
+            len: 138,
+            hash: 0x6e80260170d8d7ab,
+        },
+    ];
+
+    fn record(slot: &mut Option<Record>, event: Record) -> Result<(), Loss> {
+        if let Some(prior) = slot {
+            if prior.epoch == event.epoch {
+                return Err(Loss::Full);
+            }
+            if prior.epoch > event.epoch {
+                return Err(Loss::Generation);
+            }
+        }
+        *slot = Some(event);
+        Ok(())
+    }
+
+    fn completed(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
+        let result = (|| {
+            let rows = EVENTS.get().ok_or(Loss::Generation)?;
+            let address = args.gpr(14);
+            let bytes = reader.read(address).ok_or(Loss::Mapping)?;
+            let event = Record {
+                epoch: args.epoch,
+                address,
+                scratch: args.gpr(15),
+                bytes,
+            };
+            let index = NEXT.fetch_add(1, Ordering::Relaxed) % rows.len();
+            rows[index]
+                .try_update(|slot| record(slot, event))
+                .ok_or(Loss::Busy)?
+        })();
+        // These observations are independent of the frozen encoder state.
+        result.map_err(|reason| CaptureFailure {
+            reason,
+            state_invalidated: true,
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn separate_site_retains_one_epoch_without_overwrite() {
+        assert!(SITES.iter().all(|site| site.code.rva != SITE.code.rva));
+        let mut slot = None;
+        let first = Record {
+            epoch: 1,
+            address: 0x4000,
+            scratch: 0x2000,
+            bytes: [0; RECORD_BYTES],
+        };
+        let later = Record {
+            epoch: 2,
+            address: 0x4014,
+            ..first
+        };
+        assert_eq!(record(&mut slot, first), Ok(()));
+        assert_eq!(record(&mut slot, first), Err(Loss::Full));
+        assert_eq!(record(&mut slot, later), Ok(()));
+        assert_eq!(record(&mut slot, first), Err(Loss::Generation));
+        assert_eq!(slot.unwrap().address, later.address);
+    }
+}
+
 const REACHING_RECORD: TraceId = TraceId {
     reason: "reaching_device_record",
     next_rva: 0xada53d,

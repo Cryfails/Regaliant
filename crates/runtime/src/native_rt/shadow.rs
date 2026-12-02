@@ -598,13 +598,15 @@ pub(super) fn gpu_loads_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS").ok().as_deref() != Some("0"))
 }
 
-/// `DS_NATIVE_DOM_NEST=1`: each translated block nested in its dominator's guarded region and
-/// joins unguarded (`rdna::translate::Spec::dom_nest`, main's `tune block_chain` 3 default: its
-/// swamp's GPU time a frame -18%) instead of a flat chain of guarded blocks (`make_prog`). Off by
-/// default: standing at Sec01's start it took the GPU 34.4 -> 30.4 ms a flip, but the level load's
-/// fog fault (the fog volume of 0e79003bb1da88ac computed NaN and below zero, kept by its history)
-/// came in 4 of 5 runs with it against about 1 in 5 without, maximal reconvergence
-/// (`DS_NATIVE_MAX_RECONV=1`) or not (NATIVE-FINDINGS.md 2026-12-02). For a search (diagnosis):
+/// Each translated block nested in its dominator's guarded region and joins unguarded
+/// (`rdna::translate::Spec::dom_nest`, main's `tune block_chain` 3 default: its swamp's GPU time a
+/// frame -18%) instead of a flat chain of guarded blocks (`make_prog`); `DS_NATIVE_DOM_NEST=0` the
+/// flat chain. On by default since 2026-12-03 (three boots each at the level load): the GPU 29.3
+/// -> 26.3 ms a flip there, the turn after it 28.7 -> 31.4 flips a second (NATIVE-FINDINGS.md
+/// 2026-12-03). It had stayed off for the level load's fog fault (the fog volume of
+/// 0e79003bb1da88ac computed NaN and below zero, kept by its history), 4 of 5 runs with it on
+/// 2026-12-02 morning; in the A/B that made it the default the fault came in 1 of 3 boots with it
+/// and 2 of 3 without, so the fault is not the nesting's. For a search (diagnosis):
 /// `DS_NATIVE_DOM_NEST_KINDS` the stages nested (`c`, `p`, `v`; all by default),
 /// `DS_NATIVE_DOM_NEST_SKIP=<hash>[,<hash>...]` programs left flat, and
 /// `DS_NATIVE_DOM_NEST_HALF=<bit>:<0|1>` only programs whose hash has that bit so.
@@ -617,7 +619,7 @@ pub(super) fn dom_nest_for(kind: u8, hash: u64) -> bool {
     }
     static SEL: std::sync::OnceLock<Sel> = std::sync::OnceLock::new();
     let s = SEL.get_or_init(|| Sel {
-        on: std::env::var("DS_NATIVE_DOM_NEST").ok().as_deref() == Some("1"),
+        on: std::env::var("DS_NATIVE_DOM_NEST").ok().as_deref() != Some("0"),
         kinds: std::env::var("DS_NATIVE_DOM_NEST_KINDS").unwrap_or_else(|_| "cpv".to_string()),
         skip: std::env::var("DS_NATIVE_DOM_NEST_SKIP").unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
         half: std::env::var("DS_NATIVE_DOM_NEST_HALF").ok().and_then(|v| {
@@ -1377,7 +1379,7 @@ fn flip(st: &mut State) {
     }
     if prewalk_mode() != 0 && st.flips % 100 == 0 {
         let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
-        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6);
+        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     }
     if reuse_mode() == 2 && st.flips % 100 == 0 {
         let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);
@@ -1569,6 +1571,9 @@ fn prewalk_split() -> bool {
 fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges: bool, records: bool) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
+    if records {
+        PREWALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    }
     let mut ps = PreState { ranges, records, list_on: records && walk_list_on(), ..Default::default() };
     if ps.list_on {
         crate::info!("native shadow: alone mode: the records' pre-walk hands the walk each submission's decoded commands (DS_NATIVE_WALK_LIST)");
@@ -1965,6 +1970,9 @@ static WALK_TX: OnceLock<std::sync::mpsc::SyncSender<(u32, Vec<(u64, u32)>, u64)
 pub(crate) static CUR_H: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The walk's thread's id (the guest profiler's `DS_PROFILE_EXEC=1`).
 pub static WALK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The records' pre-walk thread's id (the guest profiler's `DS_PROFILE_EXEC=1`): ~20-30 ms a flip at
+/// the level load (its "so far" times, run -224027), as much as the walk, which waits for it.
+pub static PREWALK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Submissions handed to the walk's thread, and those it has walked.
 static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The title's time blocked handing submissions over (the walk `WALK_QUEUE` behind), ns.

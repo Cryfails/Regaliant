@@ -2405,6 +2405,24 @@ fn lanes_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1"))
 }
 
+/// The lane of title queue `q`'s ops with the lanes on: `DS_NATIVE_LANES_QUEUES=<hex>[,<hex>...]`
+/// the title queues on lane 1 (the compute-family queue), the rest on lane 0 beside the graphics
+/// ring; every compute queue by default. Queue 0x50's one heavy submission a frame (the particles'
+/// bundle, ~450 dispatches, ~8 ms of the GPU's ~37 at the level load, run -224859) is the work the
+/// console runs beside graphics; the other compute queues alternate with graphics ~40 times a
+/// flip, and each change of lane is a submission (NATIVE-FINDINGS.md 2026-12-01 ~06:28).
+fn lane_of(q: u32) -> usize {
+    static QS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    let qs = QS.get_or_init(|| {
+        std::env::var("DS_NATIVE_LANES_QUEUES").ok().map(|v| v.split(',').filter_map(|h| u32::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect())
+    });
+    match qs {
+        _ if q == u32::MAX => 0,
+        Some(v) => v.contains(&q) as usize,
+        None => 1,
+    }
+}
+
 /// `DS_NATIVE_LABEL_OVERLAY=0`: a take's copy of a page from guest memory leaves the CP's labels in
 /// it as guest memory holds them, also those whose GPU write has not reached guest memory yet (as
 /// before 2026-12-01: the copy put a label's old value back over the mirror's, see `Run::
@@ -10537,7 +10555,7 @@ impl Run {
         // (`DS_NATIVE_LANES=1`: the title's compute queues' ops recorded for the compute-family queue,
         // the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m; serial for now.)
         if lanes_on() {
-            if let Err(e) = self.ex.set_lane(if q == u32::MAX { 0 } else { 1 }) {
+            if let Err(e) = self.ex.set_lane(lane_of(q)) {
                 crate::warn!("native exec: lanes: {e}");
             }
         }

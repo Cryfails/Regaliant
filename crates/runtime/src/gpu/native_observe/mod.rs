@@ -113,11 +113,11 @@ pub(crate) mod code {
         pub(crate) const BOUND_SET: u64 = 7;
         pub(crate) const SAMPLER: u64 = 8;
         pub(crate) const INLINE: u64 = 9;
-        pub(crate) const SITE_STACK: u64 = 0x200;
-        pub(crate) const CALLER_COLLECTION: u64 = 0x201;
-        pub(crate) const CALLER_FRAMES: u64 = 0x202;
-        pub(crate) const PATCH_BEFORE: u64 = 0x203;
-        pub(crate) const PATCH_AFTER: u64 = 0x204;
+        pub(crate) const SITE_STACK: u64 = 0x200; // interior site RSP
+        pub(crate) const CALLER_COLLECTION: u64 = 0x201; // ticks, host steps, frames, saved guest RSP
+        pub(crate) const CALLER_FRAMES: u64 = 0x202; // pairs of slot VA and return RVA
+        pub(crate) const PATCH_BEFORE: u64 = 0x203; // dwords before the store, U if unreadable
+        pub(crate) const PATCH_AFTER: u64 = 0x204; // dwords stored
     }
 
     pub(crate) mod disposition {
@@ -148,6 +148,12 @@ pub(crate) mod code {
     }
 
     pub(crate) mod upper {
+        // SITE definitions by Upper RVA:
+        // DRAW_WALK: draw kind, draw index, cull descriptor, view kind, view index.
+        // HANDOFF: program, program kind, disposition, site RSP, missing fields.
+        // COLLECTOR: collector, vector begin, vector end, site RSP, missing fields.
+        // LISTED: pass kind, disposition. LOD/WHOLE/ADDED: LOD, disposition.
+        // FRAME_SUBMIT: display index, caller submit object.
         pub(crate) const DRAW_WALK: u64 = 0xa1f290;
         pub(crate) const HANDOFF: u64 = 0xa21e6c;
         pub(crate) const COLLECTOR: u64 = 0xa222a8;
@@ -169,6 +175,9 @@ pub(crate) mod code {
 
     pub(crate) mod buffer {
         pub(crate) const INIT: u64 = 1;
+        // Span children. ALLOC carries the post-reservation cursor. POST_GROW
+        // carries the allocation start if successful, otherwise the read cursor.
+        // Epoch U requires independent proof that an INIT is still live.
         pub(crate) const ALLOC: u64 = 2;
         pub(crate) const POST_GROW: u64 = 3;
     }
@@ -182,6 +191,7 @@ pub(crate) mod code {
     }
 
     pub(crate) mod span {
+        // ARGUMENTS starts with the requested byte width, then up to 10 packet dwords.
         pub(crate) const WRITTEN: u64 = 1;
         pub(crate) const CALLER_VERIFIED: u64 = 2;
         pub(crate) const ALLOC_FAILED: u64 = 4;

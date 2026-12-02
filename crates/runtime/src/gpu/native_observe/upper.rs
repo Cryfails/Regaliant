@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::hle::libs::fiber::{ObserveStack, observe_stack};
 
-use super::{Tag, U, code, emit, emit_history, words};
+use super::{Row, Tag, U, code, emit, emit_history, words};
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -106,7 +106,7 @@ pub(crate) fn pair32(addr: u64, offset: i64) -> (u64, u64) {
 
 pub(crate) fn stack_row(parent: u64, stack: &ObserveStack) {
     emit(Tag::Fiber, parent, [stack.fiber, stack.generation, stack.low, stack.high,
-        code::fiber::CONTEXT, stack.worker, U, stack.saved_guest_rsp]);
+        code::fiber::CONTEXT, stack.worker, U, U]);
 }
 
 pub(crate) fn buffer_init(cb: u64, begin: u64, end: u64) {
@@ -281,9 +281,19 @@ pub(crate) struct CallerWitness {
 }
 
 impl CallerWitness {
+    pub(crate) fn span(&self, cb: u64, begin: u64, end: u64, kind: u64, written: bool) -> (u64, [u64; 8]) {
+        let mut flags = if written { code::span::WRITTEN } else { code::span::ALLOC_FAILED };
+        if self.writer_rva != U {
+            flags |= code::span::CALLER_VERIFIED;
+        }
+        // A verified import call is only writer evidence. None of these slots
+        // proves a live engine activation with an item or pass owner.
+        (0, [cb, U, begin, end, self.writer_rva, kind, U, flags])
+    }
+
     pub(crate) fn record(&self, parent: u64) {
         stack_row(parent, &self.stack);
-        words(parent, code::words::CALLER_COLLECTION, &[self.ticks, self.steps, self.count as u64]);
+        words(parent, code::words::CALLER_COLLECTION, &[self.ticks, self.steps, self.count as u64, self.stack.saved_guest_rsp]);
         if self.count != 0 {
             let mut fields = [U; CALLER_SLOTS * 2];
             for (slot, pair) in self.slots[..self.count].iter().zip(fields.chunks_exact_mut(2)) {
@@ -371,5 +381,95 @@ fn collect_callers(image: &TitleCalls, expected_hle: Option<u64>, out: &mut Call
             break;
         }
         bp = next;
+    }
+}
+
+/// The writer disposition L3 can derive from a Span without matching packets.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SpanDisposition {
+    AllocationFailed,
+    WriterOnly,
+    Unmatched,
+    OwnerCandidate,
+}
+
+pub(crate) fn span_disposition(parent: u64, span: &[u64; 8]) -> SpanDisposition {
+    let [_, _, begin, end, writer, _, invocation, flags] = *span;
+    if flags == U || flags & code::span::WRITTEN != 0 && flags & code::span::ALLOC_FAILED != 0 {
+        return SpanDisposition::Unmatched;
+    }
+    if flags & code::span::ALLOC_FAILED != 0 {
+        return SpanDisposition::AllocationFailed;
+    }
+    if flags & code::span::WRITTEN == 0 || end == U || end <= begin {
+        return SpanDisposition::Unmatched;
+    }
+    if parent != 0 && invocation != 0 && invocation != U {
+        return SpanDisposition::OwnerCandidate;
+    }
+    if writer != U && flags & code::span::CALLER_VERIFIED != 0 {
+        return SpanDisposition::WriterOnly;
+    }
+    SpanDisposition::Unmatched
+}
+
+/// Translate a complete destination interval through one verified Copy row.
+/// L3 must first check lifetime, order, and uniqueness of the edge.
+pub(crate) fn copy_origin(row: &Row, epoch: u64, begin: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let [source, from_epoch, destination, to_epoch, bytes, op, _, _] = row.w;
+    if row.tag != Tag::Copy as u16 || op != code::copy::TRANSLATE
+        || [source, from_epoch, destination, to_epoch, bytes, begin, end].contains(&U)
+        || from_epoch == 0 || to_epoch == 0 || to_epoch != epoch || begin >= end
+    {
+        return None;
+    }
+    let source_end = source.checked_add(bytes)?;
+    let destination_end = destination.checked_add(bytes)?;
+    if source_end == U || destination_end == U || begin < destination || end > destination_end {
+        return None;
+    }
+    Some((from_epoch, source.checked_add(begin - destination)?, source.checked_add(end - destination)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn different_invocation_reusing_worker_and_slot_keeps_no_owner() {
+        let stack = ObserveStack { fiber: 0, generation: U, low: 0x8000, high: 0xb000, worker: 12, saved_guest_rsp: U };
+        let slot = 0x9000;
+        let walk = 0xa1f290;
+        let import = 0x7000;
+        let calls = [
+            CallSite { ret: 0x105, target: walk, code: CodeBytes::new(0x100, &[0; 5]), slot: None, thunk: None },
+            CallSite { ret: 0x205, target: import, code: CodeBytes::new(0x200, &[0; 5]), slot: None, thunk: None },
+        ];
+        let old = [walk, stack.token(), 5, slot, slot, 0x100, U, U];
+        assert!(call_site(&calls, 0x105, Some(old[0])).is_some());
+        assert!(call_site(&calls, 0x205, Some(old[0])).is_none());
+        let call = call_site(&calls, 0x205, Some(import)).unwrap();
+        let later = CallerWitness {
+            stack, writer_rva: call.code.start,
+            slots: [ReturnSlot { slot, rva: 0x205 }, UNKNOWN_SLOT, UNKNOWN_SLOT],
+            count: 1, steps: 1, ticks: 1,
+        };
+        assert_eq!(later.stack.token(), old[1]);
+        assert_eq!(later.slots[0].slot, old[4]);
+        let (parent, span) = later.span(0xc000, 0xd000, 0xd010, code::kind::DRAW, true);
+        assert_eq!(parent, 0);
+        assert_eq!(span[6], U);
+        assert_eq!(span_disposition(parent, &span), SpanDisposition::WriterOnly);
+    }
+
+    #[test]
+    fn copy_translation_requires_matching_epoch_and_full_range() {
+        let mut edge = Row { tick: 0, id: 1, parent: 0, w: [0x100, 10, 0x800, 11, 0x40, code::copy::TRANSLATE, U, U],
+            epoch: 1, tag: Tag::Copy as u16, writer: 0 };
+        assert_eq!(copy_origin(&edge, 11, 0x810, 0x840), Some((10, 0x110, 0x140)));
+        assert_eq!(copy_origin(&edge, 10, 0x810, 0x840), None);
+        assert_eq!(copy_origin(&edge, 11, 0x810, 0x844), None);
+        edge.w[1] = U;
+        assert_eq!(copy_origin(&edge, 11, 0x810, 0x840), None);
     }
 }

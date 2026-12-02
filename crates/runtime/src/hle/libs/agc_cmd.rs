@@ -170,17 +170,9 @@ fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
     }
     let width = (dw.len() as u64).checked_mul(4).unwrap_or(U);
-    let (begin, end, mut flags) = if p != 0 {
-        (p, p.checked_add(width).unwrap_or(U), code::span::WRITTEN)
-    } else {
-        (U, U, code::span::ALLOC_FAILED)
-    };
-    if witness.writer_rva != U {
-        flags |= code::span::CALLER_VERIFIED;
-    }
-    // Only a live engine activation can be a Span parent. The caller slots
-    // are kept as evidence for a trace of that activation's lifetime.
-    let id = obs::emit(Tag::Span, 0, [cb, U, begin, end, witness.writer_rva, kind, U, flags]);
+    let (begin, end) = if p != 0 { (p, p.checked_add(width).unwrap_or(U)) } else { (U, U) };
+    let (parent, fields) = witness.span(cb, begin, end, kind, p != 0);
+    let id = obs::emit(Tag::Span, parent, fields);
     if id == 0 {
         return p;
     }

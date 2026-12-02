@@ -7196,7 +7196,7 @@ fn c4_release_sync_inner(base: u64, len: u64, never: bool, port_reader: bool) {
         crate::error!("fe2: C4: the release thread asked to release {base:#x}+{len:#x} itself (skipped)");
         return;
     }
-    let observe = obs::level() != 0 && obs::detail();
+    let observe = obs::capture(obs::group::VISIBILITY);
     let done = std::sync::Arc::new(AtomicBool::new(false));
     C4_SYNC.lock().push((base, hi, never, done.clone()));
     let t = std::time::Instant::now();
@@ -7651,7 +7651,7 @@ fn c4_release_thread() {
         }
         let frame = super::FRAMES.load(Ordering::Relaxed);
         let (b, e) = crate::exception::host_image();
-        let observe_faults = !reqs.is_empty() && obs::level() != 0 && obs::detail();
+        let observe_faults = obs::capture(obs::group::VISIBILITY) && !reqs.is_empty();
         for r in &reqs {
             let origin = if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&r.rip) {
                 0

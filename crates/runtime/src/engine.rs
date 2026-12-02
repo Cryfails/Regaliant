@@ -429,7 +429,7 @@ fn observe_tex_chunk(chunk: Result<TextureChunk, u64>) {
 }
 
 pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
-    let observe = publish_obs::level() != 0;
+    let observe = publish_obs::history(publish_obs::group::RESOURCES);
     let chunk = decode_tex_chunk(regs, |object, field| rd64(object + field), |chunks, offset| {
         let entry = chunks + offset;
         rd32(entry + 4).zip(rd64(entry + 8))
@@ -459,6 +459,9 @@ fn read_tex_chunk_field<const N: usize>(addr: u64) -> Option<[u8; N]> {
 
 // The observer-only trampoline checks the level before saving registers.
 pub extern "sysv64" fn tex_chunk_observe(regs: *const u64, _arg: u32) {
+    if !publish_obs::history(publish_obs::group::RESOURCES) {
+        return;
+    }
     let chunk = decode_tex_chunk(regs, |object, field| {
         read_tex_chunk_field(object.checked_add(field)?).map(u64::from_le_bytes)
     }, |chunks, offset| {
@@ -2004,7 +2007,7 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
 pub(crate) extern "sysv64" fn rb_observe_hook(regs: *const u64, _arg: u32) {
     use crate::gpu::native_observe::{self as obs, Tag, U, code::{disposition, kind}, upper, visibility as vis};
 
-    if !obs::detail() {
+    if !obs::capture(obs::group::VISIBILITY) {
         return;
     }
     let r = |i: usize| unsafe { *regs.add(i) };

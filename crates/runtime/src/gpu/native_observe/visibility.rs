@@ -85,5 +85,8 @@ pub(crate) const RETURN_UNKNOWN: u64 = 0x403;
 
 // Exact writer and version require a join with the committed writer ranges.
 pub(crate) fn range(parent: u64, site: u64, evidence: u64, address: u64, bytes: u64, disposition: u64) -> u64 {
+    if !super::capture(super::group::VISIBILITY) {
+        return 0;
+    }
     emit(Tag::Visibility, parent, [site, evidence, address, bytes, U, U, U, disposition])
 }

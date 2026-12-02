@@ -40,7 +40,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 312] = [
+    static ALL: [Tunable; 313] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -353,6 +353,7 @@ pub mod tune {
     Tunable { name: "core2_push", env: "DS_CORE2_PUSH", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rcs", env: "DS_CORE2_RCS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_observe", env: "DS_NATIVE_OBSERVE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "native_observe_mask", env: "DS_NATIVE_OBSERVE_MASK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -375,13 +376,21 @@ pub mod tune {
         ALL.iter().find(|t| t.name == name).is_some_and(|t| t.value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| if v != UNSET && v > 0 { Some(v - 1) } else { None }).is_ok())
     }
 
+    fn observer_value_valid(name: &str, value: u64) -> bool {
+        match name {
+            "native_observe" => value <= 2,
+            "native_observe_mask" => super::native_observe::group::valid(value),
+            _ => true,
+        }
+    }
+
     /// The first read of a switch: its environment variable or default.
     #[cold]
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
         let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse::<u64>().ok())
-            .filter(|&v| t.name != "native_observe" || v <= 2).unwrap_or(t.default);
+            .filter(|&v| observer_value_valid(t.name, v)).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
     }
@@ -756,6 +765,15 @@ pub mod tune {
     #[inline(always)]
     pub(crate) fn native_observe_word() -> *const AtomicU64 {
         &ALL[311].value
+    }
+
+    #[inline]
+    pub fn native_observe_mask() -> u64 {
+        get(312)
+    }
+
+    pub(super) fn store_native_observe_mask(value: u64) {
+        ALL[312].value.store(value, Ordering::Relaxed);
     }
 
     /// Label promises (`Cp::wait`).
@@ -3401,8 +3419,10 @@ pub mod tune {
 
     /// Sets a switch by name; false if unknown.
     pub fn set(name: &str, v: u64) -> bool {
-        if name == "native_observe" {
-            return super::native_observe::set_level(v);
+        match name {
+            "native_observe" => return super::native_observe::set_level(v),
+            "native_observe_mask" => return super::native_observe::set_mask(v),
+            _ => {}
         }
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
@@ -3420,8 +3440,14 @@ pub mod tune {
     pub fn set_default(name: &str, v: u64) -> bool {
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
-                if name == "native_observe" {
-                    return v <= 2 && (std::env::var_os(t.env).is_some() || super::native_observe::set_level(v));
+                if matches!(name, "native_observe" | "native_observe_mask") {
+                    if !observer_value_valid(name, v) {
+                        return false;
+                    }
+                    let override_value = std::env::var(t.env).ok()
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .filter(|&value| observer_value_valid(name, value));
+                    return set(name, override_value.unwrap_or(v));
                 }
                 if std::env::var_os(t.env).is_none() {
                     t.value.store(v, Ordering::Relaxed);
@@ -3658,7 +3684,7 @@ pub(crate) enum Ctl {
 /// Queues work for a queue's command processor outside the title's
 /// submission path (no throttling, no replay hold).
 pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
-    let observed = (obs::level() != 0 && obs::detail()).then(|| {
+    let observed = (obs::capture(obs::group::LOWER)).then(|| {
         let mut entries = obs::lower::SubmitEntries::new();
         for (ordinal, &(base, dw)) in bufs.iter().enumerate() {
             entries.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal as u64 });
@@ -4457,7 +4483,7 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
 }
 
 fn run_buffer(cp: &mut cp::Cp, queue: u32, submit: u64, graphics_sequence: u64, ordinal: usize, base: u64, size: u32, start: u64) {
-    let _origin = if obs::level() != 0 {
+    let _origin = if obs::enabled(obs::group::LOWER) {
         Some(obs::lower::Origin::submission(queue, submit, graphics_sequence, ordinal, base, size, start))
     } else {
         None

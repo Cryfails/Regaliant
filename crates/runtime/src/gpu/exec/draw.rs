@@ -2328,7 +2328,7 @@ impl Exec {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         }
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
         }
         restore(bounds, &swapped);
@@ -2386,7 +2386,7 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
             let member = self.observe_execution(obs::code::kind::DRAW, implementation, 1, &args, None, r.observed.member);
@@ -2394,7 +2394,7 @@ impl Exec {
                 let slot = obs::packed_slot(obs::code::stage::INDEX, 0, 0, 0).unwrap_or(obs::U);
                 obs::emit(obs::Tag::Slot, member, [obs::code::resource::BUFFER, slot, obs::U, index.0, 0, bytes, obs::U, obs::code::slot_access::READ]);
             }
-            if obs::level() == 2 {
+            if obs::signatures() {
                 let program = obs::signature::inherited(member, r.observed);
                 obs::signature::member(member, implementation, program, r.observed.member, obs::U, false);
             }
@@ -2521,11 +2521,11 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
-            if obs::level() != 0 {
+            if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
                 let implementation = obs::code::implementation::INDIRECT;
                 let member = self.observe_draw(&args, 0, implementation, 1, r.observed.member);
-                if obs::level() == 2 {
+                if obs::signatures() {
                     let program = obs::signature::inherited(member, r.observed);
                     obs::signature::member(member, implementation, program, r.observed.member, obs::U, false);
                 }
@@ -3652,7 +3652,7 @@ impl Exec {
                             ps = Some(p2);
                             key = key2;
                             hkey = hkey2;
-                            if obs::level() != 0 {
+                            if obs::history(obs::group::LOWER) {
                                 observe_lod_fallback = true;
                             }
                             ASYNC_GFX_WAITED[6].fetch_add(1, Ordering::Relaxed);
@@ -3759,7 +3759,7 @@ impl Exec {
                 }
                 self.keys_scratch = used;
                 lap.mark(8);
-                let observe_key_owner = if obs::level() == 2 {
+                let observe_key_owner = if obs::signatures() {
                     if obs::current() == 0 { 0 } else {
                         // A multi-draw packet can contain more than one full selection.
                         let owner = self.delta.observe_key.as_ref().map_or(1, |(id, _)| id.saturating_add(1));
@@ -4134,7 +4134,7 @@ impl Exec {
                     };
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
-                        if obs::level() != 0 {
+                        if obs::history(obs::group::LOWER) {
                             let implementation = obs::code::implementation::CLEAR;
                             let member = self.observe_draw(a, a.base_vertex.unwrap_or(0), implementation, 0, obs::U);
                             if let Some(target) = &depth {
@@ -4142,7 +4142,7 @@ impl Exec {
                                     Self::observe_target(member, MAX_RT, target);
                                 }
                             }
-                            if obs::level() == 2 {
+                            if obs::signatures() {
                                 let program = obs::signature::program(member, &[], Some(&[obs::code::signature::REPLACEMENT, implementation]));
                                 obs::signature::member(member, implementation, program, 0, obs::U, false);
                             }
@@ -4442,7 +4442,7 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
-            if obs::level() != 0 {
+            if obs::history(obs::group::LOWER) {
                 let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
                     else if a.card.is_some() { obs::code::implementation::INDIRECT }
                     else if fixed.observe_lod_fallback { obs::code::implementation::FALLBACK }
@@ -4465,7 +4465,7 @@ impl Exec {
                         Self::observe_target(member, MAX_RT, target);
                         slots += 1;
                     }
-                    let program = if obs::level() == 2 {
+                    let program = if obs::signatures() {
                         let key = self.delta.observe_key.filter(|(owner, _)| *owner == fixed.observe_key_owner)
                             .map(|(_, key)| key);
                         let program = Self::observe_program(member, key, push, &vs, ps.as_ref());
@@ -4986,7 +4986,7 @@ impl Exec {
         let mut t = super::laps().then(std::time::Instant::now);
         let mut laps = [0u64; 5];
         let mut mark = |k: usize| {
-            if obs::level() != 0 {
+            if obs::history(obs::group::LOWER) {
                 use super::super::core2::rcsc::{C_DESC, C_HAZARD, C_INDEX, C_MEM};
                 let class = [u8::MAX, C_MEM, C_HAZARD, C_INDEX, C_DESC][k];
                 obs::timing::mark(class);
@@ -5160,10 +5160,10 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_draw(a, base_vertex, implementation, 0, r.observe_first.member);
-            if obs::level() == 2 {
+            if obs::signatures() {
                 let program = obs::signature::inherited(member, r.observe_first);
                 for (k, values) in users.iter().enumerate() {
                     obs::signature::inline(member, k as u64, &values[..values.len().min(g.templates[k].len())]);

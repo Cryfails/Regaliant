@@ -6,6 +6,7 @@
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
 //! underlying problem).
 
+use crate::gpu::native_observe::{self as obs, group};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type HookHandler = extern "sysv64" fn(*const u64, u32);
@@ -27,9 +28,9 @@ enum Change {
     Hook { at: usize, handler: HookHandler },
     /// An observation handler with its own selection, typically @native_observe.
     /// A pre-existing hook keeps its original handler and predicate in legacy.
-    Observe { at: usize, handler: HookHandler, legacy: Option<LegacyHook> },
+    Observe { at: usize, group: u32, handler: HookHandler, legacy: Option<LegacyHook> },
     /// The legacy callback gates its own observation and shares the decoded data.
-    ObserveShared { at: usize, handler: HookHandler, legacy: Option<LegacyHook> },
+    ObserveShared { at: usize, group: u32, handler: HookHandler, legacy: Option<LegacyHook> },
 }
 
 struct Fix {
@@ -582,6 +583,7 @@ const FIXES: &[Fix] = &[
         from: (7, 0xe317909174e15e3b),
         change: Change::ObserveShared {
             at: 0,
+            group: group::RESOURCES,
             handler: crate::engine::tex_chunk_observe,
             legacy: Some(LegacyHook {
                 handler: crate::engine::tex_chunk_hook,
@@ -627,6 +629,7 @@ const FIXES: &[Fix] = &[
         from: (6, 0x46dff7a8af79963b),
         change: Change::Observe {
             at: 0,
+            group: group::VISIBILITY,
             handler: crate::engine::rb_observe_hook,
             legacy: Some(LegacyHook { handler: crate::engine::rb_census_hook, only_with: Some("DS_RB_CENSUS") }),
         },
@@ -645,6 +648,7 @@ const FIXES: &[Fix] = &[
         from: (11, 0xd65451942f7c6b6b),
         change: Change::Observe {
             at: 0,
+            group: group::HISTORY,
             handler: crate::cpudraw::observe_handoff,
             legacy: Some(LegacyHook { handler: crate::cpudraw::handoff_hook, only_with: Some("DS_CPU_DRAW_PATH|DS_CPUDRAW_CENSUS") }),
         },
@@ -661,6 +665,7 @@ const FIXES: &[Fix] = &[
         from: (5, 0xf107f2dab9ac2fc1),
         change: Change::Observe {
             at: 0,
+            group: group::HISTORY,
             handler: crate::cpudraw::observe_collector,
             legacy: Some(LegacyHook { handler: crate::cpudraw::epilogue_hook, only_with: Some("DS_CPU_DRAW_PATH") }),
         },
@@ -677,6 +682,7 @@ const FIXES: &[Fix] = &[
         from: (7, 0xea3ec3f71d77b206),
         change: Change::Observe {
             at: 0,
+            group: group::HISTORY,
             handler: crate::engine::observe_cb_init,
             legacy: Some(LegacyHook { handler: crate::engine::cb_init_hook, only_with: Some("DS_KCO") }),
         },
@@ -694,6 +700,7 @@ const FIXES: &[Fix] = &[
         from: (6, 0x82d75a35aabe38aa),
         change: Change::Observe {
             at: 0,
+            group: group::UPPER,
             handler: crate::cpudraw::observe_lod,
             legacy: Some(LegacyHook { handler: crate::cpudraw::lod_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
@@ -707,6 +714,7 @@ const FIXES: &[Fix] = &[
         from: (6, 0x82d75b35aabe3a5d),
         change: Change::Observe {
             at: 0,
+            group: group::UPPER,
             handler: crate::cpudraw::observe_added,
             legacy: Some(LegacyHook { handler: crate::cpudraw::added_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
@@ -720,6 +728,7 @@ const FIXES: &[Fix] = &[
         from: (8, 0xf726edfbb3111c5b),
         change: Change::Observe {
             at: 0,
+            group: group::UPPER,
             handler: crate::cpudraw::observe_listed,
             legacy: Some(LegacyHook { handler: crate::cpudraw::listed_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
@@ -733,6 +742,7 @@ const FIXES: &[Fix] = &[
         from: (6, 0x82d75a35aabe38aa),
         change: Change::Observe {
             at: 0,
+            group: group::UPPER,
             handler: crate::cpudraw::observe_whole,
             legacy: Some(LegacyHook { handler: crate::cpudraw::whole_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
@@ -763,6 +773,7 @@ const FIXES: &[Fix] = &[
         from: (6, 0x82d75b35aabe3a5d),
         change: Change::Observe {
             at: 0,
+            group: group::UPPER,
             handler: crate::gamestep::observe_frame_submit,
             legacy: Some(LegacyHook { handler: crate::gamestep::submit_hook, only_with: Some("DS_PACE_PAIR|DS_FLIGHTREC") }),
         },
@@ -922,8 +933,13 @@ fn native_site(p: &crate::patch::Patcher, f: &Fix, at: usize, legacy_selected: b
 // Used only when both handlers were selected at load. The original callback
 // remains live at zero and gets the same saved register bank as before.
 extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
-    if let Change::Observe { handler, legacy: Some(legacy), .. } = &FIXES[arg as usize].change {
-        if crate::gpu::native_observe::level() != 0 {
+    if let Change::Observe { group, handler, legacy: Some(legacy), .. } = &FIXES[arg as usize].change {
+        let active = if *group & (group::HISTORY | group::RESOURCES) != 0 {
+            obs::history(*group)
+        } else {
+            obs::capture(*group)
+        };
+        if active {
             handler(regs, arg);
         }
         (legacy.handler)(regs, arg);
@@ -1019,11 +1035,11 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
             Change::Hook { at, handler } if observe => p.hook_native_shared((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
-            Change::Observe { at, handler, legacy: original }
-            | Change::ObserveShared { at, handler, legacy: original } => {
+            Change::Observe { at, group, handler, legacy: original }
+            | Change::ObserveShared { at, group, handler, legacy: original } => {
                 let rva = (f.offset + at) as u64;
                 match (observe, original.as_ref().filter(|_| legacy)) {
-                    (true, None) => p.hook_native_observe(rva, ranges, *handler as usize as u64, i as u32),
+                    (true, None) => p.hook_native_observe(rva, ranges, *handler as usize as u64, i as u32, *group),
                     (true, Some(original)) if matches!(&f.change, Change::ObserveShared { .. }) => {
                         p.hook_native_shared(rva, ranges, original.handler as usize as u64, i as u32)
                     }

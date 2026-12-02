@@ -176,7 +176,7 @@ fn counter_kind(h: Hot) -> Option<usize> {
 #[inline]
 fn counter_update(h: Hot, local: u64) -> Option<obs::execution::CounterUpdate> {
     let kind = counter_kind(h)?;
-    if obs::level() != 0 {
+    if obs::history(obs::group::LOWER) {
         obs::execution::counter_update(kind, local)
     } else {
         None
@@ -185,7 +185,7 @@ fn counter_update(h: Hot, local: u64) -> Option<obs::execution::CounterUpdate> {
 
 #[inline]
 fn direct_exec_increment(h: Hot, n: u64) {
-    let audit = if obs::level() != 0 {
+    let audit = if obs::history(obs::group::LOWER) {
         let local = HOT_LOCAL.with(|c| c[h as usize].get());
         counter_kind(h).and_then(|kind| obs::execution::counter_update(kind, local)).map(|audit| (audit, local))
     } else {
@@ -7960,7 +7960,7 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
     if let Some((offset, value)) = bound.sgpr_base {
         obs::words(row, words::INLINE, &[offset.into(), value.into()]);
     }
-    if obs::level() == 2 {
+    if obs::signatures() {
         obs::signature::inline(row, stage, &p.sgpr_data);
     }
     slots
@@ -9103,7 +9103,7 @@ fn releaser_thread(q: usize) {
             let tf = std::time::Instant::now();
             let (ok, why) = wait_release_done(q, &r);
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if obs::level() != 0 {
+            if obs::history(obs::group::LOWER) {
                 if let Some(batch) = r.observe {
                     let disposition = if ok { obs::code::disposition::COMPLETE } else { obs::code::disposition::FAILED };
                     batch.emit(r.seq, disposition, u64::from(ok));
@@ -12811,7 +12811,7 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
 }
 
 fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
-    if obs::level() != 0 {
+    if obs::history(obs::group::LOWER) {
         for (seq, spec) in specs {
             if let Some(batch) = spec.observe {
                 batch.submitted(*seq, ok);
@@ -15847,7 +15847,7 @@ impl Laps {
     }
     /// Adds the time since the last mark to step `k`.
     pub(super) fn mark(&mut self, k: usize) {
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             if let Some(&class) = self.observed_classes.get(k) {
                 obs::timing::mark(class);
             }
@@ -23549,7 +23549,7 @@ impl Exec {
         // The touched-page list (its header is the dispatch's arguments).
         push(c, [0, cap, 0, 1]);
         unsafe { c.device.cmd_dispatch_indirect(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4) };
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
         }
         // Ranges an earlier gather left marks in, by range (after the list:
@@ -23566,7 +23566,7 @@ impl Exec {
                     let first = (a - res::MIRROR_BASE) / res::PAGE + at;
                     push(c, [n as u32, cap, first as u32, 0]);
                     unsafe { c.device.cmd_dispatch(cmd, n as u32, 1, 1) };
-                    if obs::level() != 0 {
+                    if obs::history(obs::group::LOWER) {
                         self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[n, 1, 1], None, obs::U);
                     }
                     at += n;
@@ -24673,7 +24673,7 @@ impl Exec {
             self.barrier();
             FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
             self.ops[OP_FAST_CLEARS] += 1;
-            if obs::level() != 0 && obs::detail() {
+            if obs::capture(obs::group::LOWER) {
                 let _excluded = obs::timing::exclude();
                 // The pending clear does not carry the packet that wrote its metadata.
                 obs::emit(obs::Tag::Gap, 0, [obs::code::gap::CLEAR_PRODUCER, obs::U, obs::code::kind::SIDE_EFFECT, obs::U, obs::code::resource::IMAGE, k.base, obs::U, obs::U]);
@@ -25294,7 +25294,7 @@ impl Exec {
             if gpu_ok && super::tune::rc3_label() == 3 {
                 if (self.held || !self.deferred) && s < next_seq() && !DEVICE_LOST.load(Ordering::Relaxed) && !super::shutting_down() {
                     self.cpu_wait = self.cpu_wait.max(s);
-                    if obs::level() != 0 {
+                    if obs::history(obs::group::LOWER) {
                         obs::sync::path(r, s, obs::code::sync::GPU_ORDER, group as u64);
                     }
                     RC3_N[R3_GPUWAIT].fetch_add(1, Ordering::Relaxed);
@@ -25305,7 +25305,7 @@ impl Exec {
             self.submit_after_lbl = self.submit_after_lbl.max(s);
         }
         self.submit_after = self.submit_after.max(s);
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             obs::sync::path(r, s, obs::code::sync::DEFERRED_CP, group as u64);
         }
     }
@@ -25574,7 +25574,7 @@ impl Exec {
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         let w = self.sync_for_inner(reads, why);
-        if obs::level() != 0 && !w && !reads.is_empty() {
+        if obs::history(obs::group::LOWER) && !w && !reads.is_empty() {
             obs::sync::path(reads, obs::U, obs::code::sync::NO_WAIT, why as u64);
         }
         if super::flipw::on() {
@@ -26890,7 +26890,7 @@ impl Exec {
     /// A guest range the batch being recorded writes.
     #[track_caller]
     pub(super) fn note_write(&mut self, a: u64, n: u64) {
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             let parent = obs::current();
             if let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) {
                 let _excluded = obs::timing::exclude();
@@ -27498,7 +27498,7 @@ impl Exec {
                             c.device.cmd_push_constants(cmd, m.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                             c.device.cmd_dispatch(cmd, end.saturating_sub(first).div_ceil(rdna::kernels::MERGE_LOCAL_SIZE).max(1), 1, 1);
                         }
-                        if obs::level() != 0 {
+                        if obs::history(obs::group::LOWER) {
                             self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[sh.guest, own], None, obs::U);
                         }
                     }
@@ -30742,7 +30742,7 @@ impl Exec {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
         if let Err(e) = r {
-            if obs::level() != 0 {
+            if obs::history(obs::group::LOWER) {
                 let disposition = if e == STOPPED { obs::code::disposition::SKIPPED } else { obs::code::disposition::REJECTED };
                 obs::execution::disposition(obs::code::kind::DISPATCH, disposition);
             }
@@ -31415,10 +31415,10 @@ impl Exec {
         hot_add(Hot::Batched, 1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(addr);
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_dispatch(groups, [0; 3], None, implementation, 0, r.observe_first.member);
-            if obs::level() == 2 {
+            if obs::signatures() {
                 let program = obs::signature::inherited(member, r.observe_first);
                 obs::signature::inline(member, obs::code::stage::COMPUTE, &self.join_block);
                 obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
@@ -31506,10 +31506,10 @@ impl Exec {
         hot_add(Hot::Batched, 1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(g.addr);
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_dispatch(groups, [0; 3], None, implementation, 0, r.observe_first.member);
-            if obs::level() == 2 {
+            if obs::signatures() {
                 let program = obs::signature::inherited(member, r.observe_first);
                 obs::signature::inline(member, obs::code::stage::COMPUTE, &user[..g.users.min(16)]);
                 obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
@@ -31582,7 +31582,7 @@ impl Exec {
             prog_note(self.prog_class(), cs_addr(cp), 1, t.elapsed().as_nanos() as u64);
         }
         if let Err(e) = r {
-            if obs::level() != 0 {
+            if obs::history(obs::group::LOWER) {
                 let disposition = if e == STOPPED { obs::code::disposition::SKIPPED } else { obs::code::disposition::REJECTED };
                 obs::execution::disposition(obs::code::kind::DISPATCH, disposition);
             }
@@ -32201,10 +32201,10 @@ impl Exec {
                     if lazy_barriers() {
                         self.dispatched = true;
                     }
-                    if obs::level() != 0 {
+                    if obs::history(obs::group::LOWER) {
                         let implementation = obs::code::implementation::FILL;
                         let member = self.observe_execution(obs::code::kind::DISPATCH, implementation, 0, &[base, len, v.into(), u64::from(skip)], None, obs::U);
-                        if obs::level() == 2 {
+                        if obs::signatures() {
                             let program = obs::signature::program(member, &[], Some(&[obs::code::signature::REPLACEMENT, implementation]));
                             obs::signature::member(member, implementation, program, 0, obs::U, false);
                         }
@@ -32788,7 +32788,7 @@ impl Exec {
                         let first = join_census_on().then(|| p.found.clone());
                         let first_user = if join_census_on() { p.sgpr_data.to_vec() } else { Vec::new() };
                         self.cs_run = Some(CsRun { observe_first: obs::signature::Selection::UNKNOWN, batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
-                        if obs::level() != 0 {
+                        if obs::history(obs::group::LOWER) {
                             observed_run_open = true;
                         }
                         BATCHED[1].fetch_add(1, Ordering::Relaxed);
@@ -32848,7 +32848,7 @@ impl Exec {
             }
         }
         }
-        if obs::level() != 0 {
+        if obs::history(obs::group::LOWER) {
             let (implementation, calls, group) = if appended {
                 (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first.member))
             } else if observed_run_open {
@@ -32861,7 +32861,7 @@ impl Exec {
             let member = self.observe_dispatch(groups, start, indirect, implementation, calls, group);
             let stage = obs::code::stage::COMPUTE;
             let slots = observe_stage(member, stage, &p, &bound, implementation);
-            let program = if obs::level() == 2 {
+            let program = if obs::signatures() {
                 let program = obs::signature::program(member, &[(stage, obs::signature::Stage::Guest(&p))], Some(&[obs::code::signature::COMPUTE_PIPE, p.tr.key, push_key(p.tr.key, push), u64::from(push)]));
                 let cpu_args = obs::execution::Record::current().args != obs::U;
                 let slots = slots + u64::from(indirect.is_some() || cpu_args);

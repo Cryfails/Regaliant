@@ -116,6 +116,9 @@ pub(crate) fn stack_row(parent: u64, stack: &ObserveStack) {
 }
 
 pub(crate) fn buffer_init(cb: u64, begin: u64, end: u64) {
+    if !super::history(super::group::HISTORY) {
+        return;
+    }
     let stack = observe_stack(false);
     let cursor = read64(cb, crate::hle::libs::agc::cb::CURSOR_UP as i64);
     let id = emit(Tag::Buffer, 0, [cb, begin, end, cursor, serial(), code::buffer::INIT, stack.token(), U]);
@@ -288,6 +291,17 @@ pub(crate) struct CallerWitness {
 }
 
 impl CallerWitness {
+    pub(crate) fn unknown() -> Self {
+        Self {
+            stack: ObserveStack { fiber: U, generation: U, low: 0, high: 0, worker: U, saved_guest_rsp: U },
+            writer_rva: U, slots: [UNKNOWN_SLOT; CALLER_SLOTS], count: 0, steps: 0, ticks: 0,
+        }
+    }
+
+    pub(crate) fn totals(&self) -> [u64; 3] {
+        [self.ticks, self.steps, self.count as u64]
+    }
+
     pub(crate) fn span(&self, cb: u64, begin: u64, end: u64, kind: u64, written: bool) -> (u64, [u64; 8]) {
         let mut flags = if written { code::span::WRITTEN } else { code::span::ALLOC_FAILED };
         if self.writer_rva != U {
@@ -299,6 +313,9 @@ impl CallerWitness {
     }
 
     pub(crate) fn record(&self, parent: u64) {
+        if self.stack.worker == U {
+            return;
+        }
         stack_row(parent, &self.stack);
         words(parent, code::words::CALLER_COLLECTION, &[self.ticks, self.steps, self.count as u64, self.stack.saved_guest_rsp]);
         if self.count != 0 {

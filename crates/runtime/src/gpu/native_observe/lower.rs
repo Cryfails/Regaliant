@@ -1,4 +1,4 @@
-use super::{code, detail, emit, level, scope, words, Scope, Tag, U};
+use super::{code, detail, emit, scope, words, Scope, Tag, U};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -46,14 +46,14 @@ pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>, 
 }
 
 pub(crate) fn empty_submit(queue: u32, api: u64, disposition: u64) {
-    if level() != 0 && detail() {
+    if super::history(super::group::LOWER) && detail() {
         emit(Tag::Submit, 0, [queue.into(), U, U, U, U, U, api, disposition]);
     }
 }
 
 #[inline]
 pub(in crate::gpu) fn graphics_sequence_at_enqueue() -> u64 {
-    if level() != 0 && crate::gpu::flightrec::measurement_on() {
+    if super::history(super::group::LOWER) && crate::gpu::flightrec::measurement_on() {
         crate::gpu::flightrec::accepted_sequence()
     } else {
         U

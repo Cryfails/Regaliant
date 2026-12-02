@@ -1,4 +1,4 @@
-use super::{code, emit, level, Tag, U};
+use super::{code, emit, Tag, U};
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -83,7 +83,7 @@ impl BatchEvidence {
     }
 
     pub(in crate::gpu) fn note(batch: Option<Self>, seq: u64, disposition: u64, result: u64) {
-        if level() != 0 {
+        if super::history(super::group::LOWER) {
             if let Some(batch) = batch {
                 batch.emit(seq, disposition, result);
             }
@@ -91,7 +91,7 @@ impl BatchEvidence {
     }
 
     pub(in crate::gpu) fn committed_ranges(batch: Option<Self>, seq: u64, ranges: impl Iterator<Item = (u64, u64)>) {
-        if level() != 0 {
+        if super::history(super::group::LOWER) {
             let Some(batch) = batch.filter(|b| b.parent != 0) else { return };
             let _excluded = super::timing::exclude();
             for (base, bytes) in ranges {
@@ -107,7 +107,7 @@ impl BatchEvidence {
 }
 
 pub(in crate::gpu) fn note_disposition(kind: u64, result: u64) {
-    if level() != 0 {
+    if super::history(super::group::LOWER) {
         disposition(kind, result);
     }
 }
@@ -261,7 +261,7 @@ impl CounterUpdate {
 }
 
 pub(in crate::gpu) fn logical(kind: u64, implementation: u64, calls: u64) {
-    if kind > code::kind::DISPATCH || level() == 0 {
+    if kind > code::kind::DISPATCH || !super::history(super::group::LOWER) {
         return;
     }
     let Some(writer) = writer() else { return };
@@ -330,7 +330,7 @@ pub(super) fn take_status() -> [Option<CounterSnapshot>; 2] {
 }
 
 pub(in crate::gpu) fn status_counter(kind: usize, counter: &AtomicU64) -> u64 {
-    if level() == 0 {
+    if !super::history(super::group::LOWER) {
         return counter.load(Relaxed);
     }
     STATUS.with(|slot| {

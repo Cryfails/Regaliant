@@ -344,7 +344,7 @@ fn bump_gen(start: u64, end: u64) -> Option<u64> {
     }
     c.push_back((generation, start, end));
     drop(c);
-    let observed = (obs::level() != 0).then(|| {
+    let observed = (obs::history(obs::group::RESOURCES)).then(|| {
         observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);
         generation
     });
@@ -3313,7 +3313,7 @@ impl MemState {
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
         }
-        if obs::level() != 0 {
+        if obs::history(obs::group::RESOURCES) {
             observe_memory_lifetime(publication::DIRECT_ALLOCATED, obs::U, obs::U, len, cand);
         }
         Some(cand)
@@ -3321,7 +3321,7 @@ impl MemState {
 
     pub fn dmem_release(&mut self, start: u64, len: u64) {
         let end = start + len;
-        let observe = obs::level() != 0;
+        let observe = obs::history(obs::group::RESOURCES);
         let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
         for s in keys {
             let b = self.dmem.remove(&s).unwrap();

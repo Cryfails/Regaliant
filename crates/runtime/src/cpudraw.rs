@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
 
 pub(crate) extern "sysv64" fn observe_handoff(regs: *const u64, _arg: u32) {
+    if !obs::history(obs::group::HISTORY) { return; }
     let r = |i: usize| unsafe { *regs.add(i) };
     let site = code::upper::HANDOFF;
     let id = upper::invocation(site, r(4), false, U, U, true);
@@ -58,6 +59,7 @@ pub(crate) extern "sysv64" fn observe_handoff(regs: *const u64, _arg: u32) {
 }
 
 pub(crate) extern "sysv64" fn observe_collector(regs: *const u64, _arg: u32) {
+    if !obs::history(obs::group::HISTORY) { return; }
     let r = |i: usize| unsafe { *regs.add(i) };
     let site = code::upper::COLLECTOR;
     let id = upper::invocation(site, r(4), false, U, U, true);
@@ -74,7 +76,7 @@ pub(crate) extern "sysv64" fn observe_collector(regs: *const u64, _arg: u32) {
 }
 
 pub(crate) extern "sysv64" fn observe_listed(regs: *const u64, _arg: u32) {
-    if !obs::detail() {
+    if !obs::capture(obs::group::UPPER) {
         return;
     }
     let r = |i: usize| unsafe { *regs.add(i) };
@@ -91,21 +93,21 @@ pub(crate) extern "sysv64" fn observe_listed(regs: *const u64, _arg: u32) {
 }
 
 pub(crate) extern "sysv64" fn observe_lod(regs: *const u64, _arg: u32) {
-    if obs::detail() {
+    if obs::capture(obs::group::UPPER) {
         let r = |i: usize| unsafe { *regs.add(i) };
         observe_list_input(code::upper::LOD, r(4), r(6), U, u64::from(r(2) as u32));
     }
 }
 
 pub(crate) extern "sysv64" fn observe_whole(regs: *const u64, _arg: u32) {
-    if obs::detail() {
+    if obs::capture(obs::group::UPPER) {
         let r = |i: usize| unsafe { *regs.add(i) };
         observe_list_input(code::upper::WHOLE, r(4), r(7), U, 0);
     }
 }
 
 pub(crate) extern "sysv64" fn observe_added(regs: *const u64, _arg: u32) {
-    if obs::detail() {
+    if obs::capture(obs::group::UPPER) {
         let r = |i: usize| unsafe { *regs.add(i) };
         observe_list_input(code::upper::ADDED, r(4), U, r(7), U);
     }

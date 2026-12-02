@@ -70,7 +70,7 @@ pub fn resource_at(addr: u64) -> Option<Resource> {
 
 fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
     let entry;
-    let observed = if obs::level() != 0 && obs::detail() {
+    let observed = if obs::capture(obs::group::LOWER) {
         entry = [obs::lower::SubmitEntry { base: addr, dw: size, accepted: 0 }];
         Some(obs::lower::SubmitInfo { api, entries: &entry })
     } else {
@@ -89,7 +89,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
-    if obs::level() != 0 && obs::detail() {
+    if obs::capture(obs::group::LOWER) {
         let mut observed = obs::lower::SubmitEntries::new();
         let mut accepted = Vec::new();
         for (base, dw) in entries {
@@ -122,7 +122,7 @@ sysv! {
     fn sceAgcDriverRegisterOwner(out: *mut u32, name: *const u8) -> i32 {
         let h = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         OWNERS.lock().insert(h, cstr(name).to_string());
-        if publish_obs::level() != 0 {
+        if publish_obs::history(publish_obs::group::RESOURCES) {
             publish_obs::emit(publish_obs::Tag::Lifetime, 0, [
                 publication::OWNER_REGISTERED, u64::from(h), publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U,
             ]);
@@ -135,7 +135,7 @@ sysv! {
         let h = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         let r = Resource { owner, addr, size, name: cstr(name).to_string(), kind };
         crate::debug!("agc: resource {h} '{}' type {kind:#x} {addr:#x}+{size:#x} owner {owner}", r.name);
-        let observe = publish_obs::level() != 0;
+        let observe = publish_obs::history(publish_obs::group::RESOURCES);
         let mut resources = RESOURCES.lock();
         resources.insert(h, r);
         let sequence = observe.then(resource_observation_sequence);
@@ -147,7 +147,7 @@ sysv! {
         0
     }
     fn sceAgcDriverUnregisterResource(h: u32) -> i32 {
-        if publish_obs::level() != 0 {
+        if publish_obs::history(publish_obs::group::RESOURCES) {
             let mut resources = RESOURCES.lock();
             let removed = resources.remove(&h);
             let sequence = resource_observation_sequence();
@@ -166,7 +166,7 @@ sysv! {
     }
     fn sceAgcDriverUnregisterOwnerAndResources(owner: u32) -> i32 {
         OWNERS.lock().remove(&owner);
-        let observe = publish_obs::level() != 0;
+        let observe = publish_obs::history(publish_obs::group::RESOURCES);
         let mut resources = RESOURCES.lock();
         resources.retain(|_, r| r.owner != owner);
         let sequence = observe.then(resource_observation_sequence);

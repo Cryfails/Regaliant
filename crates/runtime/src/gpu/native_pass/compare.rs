@@ -795,7 +795,7 @@ mod tests {
         let memory = GameMemory::new(&read);
         let scope =
             GameScope::single_mask_kind_zero(0x20000, 0x30000, 0x10000, 0x40000, &memory).unwrap();
-        predict_with_cache(&read_walk(&scope, &memory), &GameMaps, None, locations)
+        predict_with_cache(&read_walk(&scope, &memory), &GameMaps, None, locations, None)
     }
 
     fn lower(offset: u32) -> Member {

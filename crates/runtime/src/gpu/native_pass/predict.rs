@@ -1,6 +1,7 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
+use super::readers::{MemberState, WalkVersions};
 use super::game::{
     ARGUMENT_RECORD, AttachmentInputs, BlendInputs, BlendRun, GameField, GameMemory, INDEXED_INDIRECT_BYTES, IndexCache, TraceId, WalkInputs,
     INSTANCE_BINDING, read_argument_record,
@@ -126,6 +127,7 @@ pub(super) struct PredictedMember {
     source_index: GameField<IndexSource>,
     index: Index,
     instance_location: GameField<u32>,
+    pub(super) reader: Option<MemberState>,
 }
 
 impl PredictedMember {
@@ -293,7 +295,7 @@ fn argument(input: &GameField<Option<u64>>, maps: &GameMaps, bit: u16) -> Argume
 }
 
 pub(super) fn predict(input: &WalkInputs, maps: &GameMaps) -> PredictedWalk {
-    predict_with_cache(input, maps, None, &[])
+    predict_with_cache(input, maps, None, &[], None)
 }
 
 pub(super) fn predict_with_cache(
@@ -301,8 +303,10 @@ pub(super) fn predict_with_cache(
     maps: &GameMaps,
     cache: Option<IndexCache>,
     instance_locations: &[(u16, GameField<u32>)],
+    versions: Option<&WalkVersions>,
 ) -> PredictedWalk {
     let mut instance_locations = instance_locations.iter().peekable();
+    let mut reader_versions = versions.map(|walk| walk.members.iter()).into_iter().flatten().peekable();
     let mut index_history = IndexHistory {
         cache,
         current_run: None,
@@ -338,6 +342,10 @@ pub(super) fn predict_with_cache(
                     }
                     let instance_location = instance_locations.next_if(|row| row.0 == bit)
                         .map_or(GameField::Unreadable(INSTANCE_BINDING), |row| row.1);
+                    while reader_versions.peek().is_some_and(|row| row.0 < bit) {
+                        reader_versions.next();
+                    }
+                    let reader = reader_versions.next_if(|row| row.0 == bit).map(|row| row.1.clone());
                     PredictedMember {
                         bit,
                         visible_ordinal: member.visible.ordinal,
@@ -346,6 +354,7 @@ pub(super) fn predict_with_cache(
                         source_index,
                         index,
                         instance_location,
+                        reader,
                     }
                 })
                 .collect::<Vec<_>>(),

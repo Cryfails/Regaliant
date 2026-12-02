@@ -510,6 +510,7 @@ struct Open {
     reset: u64,
     cursor: Cursor,
     index_cache: Option<IndexCache>,
+    reader_versions: Option<super::readers::WalkVersions>,
     mapping: u64,
     writer_start: u64,
     inputs: Option<WalkInputs>,
@@ -1197,6 +1198,9 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
             if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top {
                 if open.issues.len() < open.issues.capacity() {
                     open.issues.push(Issue { bit, packet });
+                    if let Some(versions) = &mut open.reader_versions {
+                        versions.issue(open.id.epoch, open.cursor.encoder, cb, open.mapping, producer, bit);
+                    }
                     let _reader_cost = TickPair::start(Group::InstanceIssue);
                     let meter = _reader_cost.is_some().then(|| ReadMeter::new(Group::InstanceIssue));
                     let reader = WalkMemory::new(book, open.mapping, meter);
@@ -1278,6 +1282,11 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     } else {
         false
     };
+    let reader_versions = if eligible {
+        super::readers::WalkVersions::enter(epoch, cursor.encoder, cursor.object, mapping, producer)
+    } else {
+        None
+    };
     let (sampled, sample) = report::select_walk(epoch, eligible);
     let id = WalkId {
         epoch,
@@ -1325,6 +1334,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         reset,
         cursor,
         index_cache,
+        reader_versions,
         mapping,
         writer_start,
         inputs,
@@ -1485,7 +1495,9 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             }
         });
         reader.prediction(false, || {
-            let mut predicted = predict_with_cache(inputs, &GameMaps, verified_cache, &open.instance_locations)
+            let mut predicted = predict_with_cache(
+                inputs, &GameMaps, verified_cache, &open.instance_locations, open.reader_versions.as_ref(),
+            )
                 .with_blend_runs(blend_runs);
             predicted.attachments = open.attachments;
             predicted

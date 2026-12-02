@@ -304,6 +304,31 @@ mod tests {
     }
 
     #[test]
+    fn two_member_snapshots_capture_the_setter_between_them() {
+        let book = Book::<u32>::new();
+        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        let entry = snapshot(&book, AT).unwrap();
+        let first = snapshot(&book, AT).unwrap();
+        book.apply(AT, |_| true, |value| *value = 5).unwrap();
+        let second = snapshot(&book, AT).unwrap();
+        assert!(Arc::ptr_eq(entry.data.as_ref().unwrap(), first.data.as_ref().unwrap()));
+        assert_eq!(first.generation, second.generation);
+        assert!(first.sequence < second.sequence);
+        assert_eq!(first.values(), Some(&3));
+        assert_eq!(second.values(), Some(&5));
+    }
+
+    #[test]
+    fn a_setter_after_exit_cannot_change_the_frozen_walk() {
+        let book = Book::<u32>::new();
+        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        let frozen = vec![(2, snapshot(&book, AT).unwrap())];
+        book.apply(AT, |_| true, |value| *value = 5).unwrap();
+        assert_eq!(frozen[0].1.values(), Some(&3));
+        assert_eq!(snapshot(&book, AT).unwrap().values(), Some(&5));
+    }
+
+    #[test]
     fn a_capture_gap_starts_unknown_until_a_reaching_setter() {
         let book = Book::<u32>::new();
         book.apply(AT, |_| true, |value| *value = 3).unwrap();

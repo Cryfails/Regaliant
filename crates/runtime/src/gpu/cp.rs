@@ -6451,7 +6451,7 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
         if obs::level() != 0 {
-            run.observe_origin = obs::lower::Origin::current();
+            run.observe_origin = obs::lower::Origin::current().map(obs::lower::Origin::for_share);
         }
         run.timed = true;
         run.expect = expect.into_boxed_slice();

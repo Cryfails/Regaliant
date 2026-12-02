@@ -131,7 +131,7 @@ impl Metadata {
         {
             faults.insert("revision");
         }
-        if queue_rows.len() != queues.len() || queues.iter().any(|(&q, &f)| q == U || f == 0 || f & !31 != 0) {
+        if queue_rows.len() != queues.len() || queues.iter().any(|(&q, &f)| q == U || f == 0 || f & !63 != 0) {
             faults.insert("queue_manifest");
         }
         let mut history_epoch = 0u64;

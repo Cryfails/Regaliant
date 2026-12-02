@@ -164,14 +164,58 @@ fn hot_counter(h: Hot) -> &'static AtomicU64 {
     }
 }
 
+#[inline]
+fn counter_kind(h: Hot) -> Option<usize> {
+    match h {
+        Hot::Drawn => Some(0),
+        Hot::Executed => Some(1),
+        _ => None,
+    }
+}
+
+#[inline]
+fn counter_update(h: Hot, local: u64) -> Option<obs::execution::CounterUpdate> {
+    let kind = counter_kind(h)?;
+    if obs::level() != 0 {
+        obs::execution::counter_update(kind, local)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn direct_exec_increment(h: Hot, n: u64) {
+    let audit = if obs::level() != 0 {
+        let local = HOT_LOCAL.with(|c| c[h as usize].get());
+        counter_kind(h).and_then(|kind| obs::execution::counter_update(kind, local)).map(|audit| (audit, local))
+    } else {
+        None
+    };
+    hot_counter(h).fetch_add(n, Ordering::Relaxed);
+    if let Some((audit, local)) = audit {
+        audit.finish(n, local, n);
+    }
+}
+
 /// Adds `n` to the shared counter `h` (`tune cmd_trim`: summed on this thread first).
 #[inline]
 pub(super) fn hot_add(h: Hot, n: u64) {
     if !super::tune::cmd_trim() {
-        hot_counter(h).fetch_add(n, Ordering::Relaxed);
+        if counter_kind(h).is_some() {
+            direct_exec_increment(h, n);
+        } else {
+            hot_counter(h).fetch_add(n, Ordering::Relaxed);
+        }
         return;
     }
-    HOT_LOCAL.with(|c| c[h as usize].set(c[h as usize].get() + n));
+    HOT_LOCAL.with(|c| {
+        let prior = c[h as usize].get();
+        let audit = counter_update(h, prior);
+        c[h as usize].set(prior + n);
+        if let Some(audit) = audit {
+            audit.finish(n, prior + n, 0);
+        }
+    });
     let e = HOT_EVENTS.with(|c| {
         let e = c.get() + 1;
         c.set(e);
@@ -192,7 +236,11 @@ fn hot_flush() {
         for (h, c) in HOTS.iter().zip(l.iter()) {
             let v = c.replace(0);
             if v != 0 {
+                let audit = counter_update(*h, v);
                 hot_counter(*h).fetch_add(v, Ordering::Relaxed);
+                if let Some(audit) = audit {
+                    audit.finish(0, 0, 0);
+                }
             }
         }
     });
@@ -20150,6 +20198,7 @@ impl Exec {
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
     pub(super) fn observe_execution(&mut self, kind: u64, implementation: u64, calls: u64, args: &[u64], override_record: Option<obs::execution::Record>, group: u64) -> u64 {
+        obs::execution::logical(kind, implementation, calls);
         let parent = obs::current();
         let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) else { return 0 };
         let _excluded = obs::timing::exclude();
@@ -32160,7 +32209,7 @@ impl Exec {
                             obs::signature::member(member, implementation, program, 0, obs::U, false);
                         }
                     }
-                    EXECUTED.fetch_add(1, Ordering::Relaxed);
+                    direct_exec_increment(Hot::Executed, 1);
                     FILLS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
                     // `DS_GPU_VERIFY=1` compares the result as for the kernel.
                     if let Some(mut ch) = verify::check_for(&p, groups, local) {
@@ -33145,7 +33194,7 @@ fn clear_pass_line() -> String {
 pub fn status() -> String {
     format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own; {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
-        EXECUTED.load(Ordering::Relaxed),
+        obs::execution::status_counter(1, &EXECUTED),
         GPU_INDIRECT.load(Ordering::Relaxed),
         SHADOW_ARGS.load(Ordering::Relaxed),
         INDIRECT_BARRIERS[0].load(Ordering::Relaxed),
@@ -33168,7 +33217,7 @@ pub fn status() -> String {
         MERGES.load(Ordering::Relaxed),
         EARLY_MERGES.load(Ordering::Relaxed),
         SKIPPED.load(Ordering::Relaxed),
-        draw::DRAWN.load(Ordering::Relaxed),
+        obs::execution::status_counter(0, &draw::DRAWN),
         draw::GPU_ARG_DRAWS.load(Ordering::Relaxed),
         draw::REPEAT_DRAWS.load(Ordering::Relaxed),
         super::cp::repeat_ends_line(),

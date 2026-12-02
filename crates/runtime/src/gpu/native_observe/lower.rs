@@ -51,11 +51,22 @@ pub(crate) fn empty_submit(queue: u32, api: u64, disposition: u64) {
     }
 }
 
+#[inline]
+pub(in crate::gpu) fn graphics_sequence_at_enqueue() -> u64 {
+    if level() != 0 && crate::gpu::flightrec::measurement_on() {
+        crate::gpu::flightrec::accepted_sequence()
+    } else {
+        U
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct Origin {
     queue: u64,
     submit: u64,
     ordinal: u64,
+    graphics_sequence: u64,
+    shared_packet_sequence: Option<u64>,
     original: u64,
     base: u64,
     root: u64,
@@ -89,13 +100,29 @@ impl Origin {
         ORIGIN.with(Cell::get)
     }
 
-    pub(in crate::gpu) fn submission(queue: u32, submit: u64, ordinal: usize, base: u64, dwords: u32, start: u64) -> Invocation {
-        Self { queue: queue.into(), submit, ordinal: ordinal as u64, original: base, base, root: 0, parent_packet: 0 }
+    pub(in crate::gpu) fn submission(queue: u32, submit: u64, graphics_sequence: u64, ordinal: usize, base: u64, dwords: u32, start: u64) -> Invocation {
+        Self {
+            queue: queue.into(), submit, ordinal: ordinal as u64, graphics_sequence,
+            shared_packet_sequence: None, original: base, base, root: 0, parent_packet: 0,
+        }
             .invoke(base, u64::from(dwords) * 4, start, 0, 0)
     }
 
     pub(in crate::gpu) fn indirect(self, base: u64, dwords: u32, packet: u64) -> Invocation {
         self.invoke(base, u64::from(dwords) * 4, base, packet, packet)
+    }
+
+    fn packet_sequence(self) -> u64 {
+        if self.queue == u64::from(crate::gpu::GFX) && crate::gpu::flightrec::measurement_on() {
+            self.shared_packet_sequence.unwrap_or_else(crate::gpu::flightrec::accepted_sequence)
+        } else {
+            U
+        }
+    }
+
+    pub(in crate::gpu) fn for_share(mut self) -> Self {
+        self.shared_packet_sequence = Some(self.packet_sequence());
+        self
     }
 
     pub(in crate::gpu) fn share(self, from: u64, to: u64, run: u64, part: usize) -> Invocation {
@@ -115,7 +142,7 @@ impl Origin {
             let invocation = INVOCATIONS.fetch_add(1, Relaxed);
             self.root = emit(Tag::Root, parent, [self.queue, self.submit, self.ordinal, base, bytes, invocation, U, parent_packet]);
             if self.root != 0 {
-                words(self.root, code::words::ORIGIN, &[self.original, start]);
+                words(self.root, code::words::ORIGIN, &[self.original, start, self.graphics_sequence]);
             }
         }
         Invocation {
@@ -137,7 +164,8 @@ pub(in crate::gpu) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
         s.set(next);
         next
     });
-    let packet = emit(Tag::Packet, root, [va, offset, dw, header, U, sequence, kind, sequence]);
+    let packet_sequence = origin.map_or(U, Origin::packet_sequence);
+    let packet = emit(Tag::Packet, root, [va, offset, dw, header, U, packet_sequence, kind, sequence]);
     if root == 0 && packet != 0 {
         emit(Tag::Gap, packet, [code::gap::ROOT, va, kind, U, U, va, dw.saturating_mul(4), U]);
     }

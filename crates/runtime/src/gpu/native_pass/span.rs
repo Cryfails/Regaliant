@@ -1102,7 +1102,7 @@ impl Invocation {
                         if let Some(sample) = span.walk.sample { sample.mark(Stage::PendingSettlement); }
                     }
                 }
-                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal))
+                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal, start))
             });
         Some(Self {
             submitted: submitted.clone(),

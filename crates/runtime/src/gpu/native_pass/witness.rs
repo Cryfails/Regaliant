@@ -170,16 +170,18 @@ struct ExecutionReceipts {
 pub(in crate::gpu) struct Execution {
     submitted: Arc<Submitted>,
     ordinal: u32,
+    start: u64,
     receipts: Mutex<ExecutionReceipts>,
     incomplete: AtomicBool,
 }
 
 impl Execution {
-    pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32) -> Self {
+    pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32, start: u64) -> Self {
         LIVE_EXECUTIONS.fetch_add(1, Relaxed);
         Self {
             submitted,
             ordinal,
+            start,
             receipts: Mutex::new(ExecutionReceipts::default()),
             incomplete: AtomicBool::new(false),
         }
@@ -224,7 +226,9 @@ impl Drop for Execution {
             .members
             .sort_unstable_by_key(|(span, member)| (*span, member.occurrence));
         for (index, span) in self.submitted.spans.iter().enumerate() {
-            if span.accepted_ordinal != self.ordinal || span.walk.id.epoch == 0 {
+            if span.accepted_ordinal != self.ordinal || span.walk.id.epoch == 0
+                || self.start > span.walk.bytes.start
+            {
                 continue;
             }
             let Some(predicted) = &span.walk.predicted else { continue };

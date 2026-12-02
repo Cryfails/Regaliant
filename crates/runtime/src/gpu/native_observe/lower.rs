@@ -279,6 +279,7 @@ pub(in crate::gpu) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
 }
 
 pub(in crate::gpu) fn packet_disposition(parent: u64, kind: u64, disposition: u64) {
+    super::timing::disposition(kind, disposition);
     if parent != 0 {
         emit(Tag::Outcome, parent, [kind, disposition, U, U, U, U, U, U]);
     }

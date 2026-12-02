@@ -326,7 +326,7 @@ impl CounterSections {
                 use obs::population as p;
                 let members = row[5 + p::MEMBERS];
                 (row[1] != U && row[1] > u64::from(u32::MAX)) || row[2] > 4 || row[3] > p::IB_EXTENT_UNVERIFIED
-                    || row[4] > obs::code::kind::SIDE_EFFECT
+                    || (row[4] > obs::code::kind::SIDE_EFFECT && row[4] != U)
                     || [p::UNKNOWN_CARDINALITY, p::SUBSTITUTIONS, p::GROUPED].into_iter().any(|i| row[5 + i] > members)
                     || row[5 + p::DISPOSITIONS..].chunks_exact(5).any(|c| c[0] > members || c[2] > c[1] || c[4] > c[3])
             }) {

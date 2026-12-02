@@ -121,6 +121,10 @@ impl Timer {
         if !matches!(kind, code::kind::DRAW | code::kind::DISPATCH | code::kind::SIDE_EFFECT) {
             return None;
         }
+        Self::begin_packet(packet, kind, shared, va, bytes)
+    }
+
+    pub(in crate::gpu) fn begin_packet(packet: u64, kind: u64, shared: bool, va: u64, bytes: u64) -> Option<Self> {
         use super::lower::Origin;
         let origin = Origin::current();
         let (_, queue, flip, epoch) = origin.map_or_else(Origin::missing_source, Origin::member_source);
@@ -130,7 +134,7 @@ impl Timer {
         let queue = if queue == U - 1 { U } else { queue };
         let (family, reason) = origin.map_or((0, population::CARRY_IN_UNKNOWN), |o| o.resolve_member(va, bytes));
         let mut counts = [0; population::DISPOSITIONS];
-        counts[population::PACKETS] = 1;
+        counts[population::PACKETS] = u64::from(bytes != 0);
         let state = Population { epoch, key: population::Key { flip, queue, family, reason, kind }, counts };
         Self::begin_inner(packet, kind, if shared { U } else { 0 }, shared, Some(state))
     }

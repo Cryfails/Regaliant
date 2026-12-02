@@ -1644,6 +1644,13 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 // Measurements: `tune <switch> <value>` (`gpu::tune`)
                 // changes a GPU switch for the rest of the run.
                 match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    (Some("native_pass"), Some(v)) => match gpu::native_pass::set_level(v) {
+                        Ok(()) => {
+                            info!("control: tune native_pass = {v} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
                     (Some(name), Some(v)) if gpu::tune::set(name, v) => {
                         info!("control: tune {name} = {v} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
                         if name == "guest_cpus" {
@@ -2585,6 +2592,7 @@ This happens when other software takes that range. Restart the PC and try again.
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
     }
+    let _ = gpu::tune::native_pass();
     RUN_DIR.set(cfg.run_dir.clone()).ok();
     log::set_thread_name("host");
     if !diagnostics.is_empty() {

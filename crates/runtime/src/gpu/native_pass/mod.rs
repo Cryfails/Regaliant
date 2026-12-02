@@ -1,0 +1,77 @@
+//! Control for the strict, diagnostic-only native pass.
+
+use std::fmt;
+use std::sync::OnceLock;
+
+struct BootRequest {
+    level: Option<u64>,
+    prepare: bool,
+}
+
+static BOOT_REQUEST: OnceLock<BootRequest> = OnceLock::new();
+
+pub(super) const fn valid_level(level: u64) -> bool {
+    level <= 1
+}
+
+fn parse_level(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&level| valid_level(level))
+}
+
+fn boot_request() -> &'static BootRequest {
+    BOOT_REQUEST.get_or_init(|| {
+        let level = match std::env::var("DS_NATIVE_PASS") {
+            Err(std::env::VarError::NotPresent) => None,
+            raw => Some(raw.ok().and_then(|raw| parse_level(&raw)).unwrap_or_else(|| {
+                crate::warn!("native_pass: invalid DS_NATIVE_PASS (expected 0 or 1). Starting off.");
+                0
+            })),
+        };
+        let prepare = level == Some(1) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+        BootRequest { level, prepare }
+    })
+}
+
+/// Read the startup request once. Only the loader can make it effective.
+pub(super) fn initial_value() -> u64 {
+    boot_request();
+    0
+}
+
+pub(super) fn default_value(level: u64) -> u64 {
+    boot_request().level.unwrap_or(level)
+}
+
+pub(crate) fn requested_at_boot() -> bool {
+    boot_request().prepare
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LevelError {
+    Reserved,
+    Invalid,
+    Unprepared,
+    CheckUnavailable,
+}
+
+impl fmt::Display for LevelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Reserved => "native_pass level 2 is reserved",
+            Self::Invalid => "native_pass accepts 0 or 1",
+            Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1 or DS_NATIVE_PASS=1 at startup",
+            Self::CheckUnavailable => "native_pass check is unavailable because the required hooks are not installed",
+        })
+    }
+}
+
+pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
+    if !valid_level(level) {
+        return Err(if level == 2 { LevelError::Reserved } else { LevelError::Invalid });
+    }
+    if level == 1 {
+        return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
+    }
+    super::tune::store_native_pass(level);
+    Ok(())
+}

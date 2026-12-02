@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 307] = [
+    static ALL: [Tunable; 308] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,7 @@ pub mod tune {
     Tunable { name: "core2_nbs", env: "DS_CORE2_NBS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_c42", env: "DS_CORE2_C42", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rdw", env: "DS_CORE2_RDW", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_take", env: "DS_CORE2_TAKE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -693,6 +694,15 @@ pub mod tune {
     #[inline]
     pub fn core2_rdw() -> u64 {
         get(306)
+    }
+
+    /// Core2 (lane TAKE): the committer's take outside the waits. 0 (default): off. 1: count (take rest by
+    /// part, `SH` waits by holder, `SH` held by site). 2: also several pieces under one lock (committer).
+    /// 3: also one recorder woken a wake, and a recorder that claims wakes the next. Needs `core2_fuse` 1
+    /// and `core2_wake` 1 for 2 and 3. Env `DS_CORE2_TAKE`. (Entry 307.)
+    #[inline]
+    pub fn core2_take() -> u64 {
+        get(307)
     }
 
     /// Label promises (`Cp::wait`).

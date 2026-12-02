@@ -963,17 +963,15 @@ sysv! {
         if range.is_null() || cmd == 0 { return ERR_INVALID; }
         let h = *dw(cmd, 0);
         let count4 = (((h >> 16) & 0x3FFF) * 4) as u64;
-        if kind != 0 {
-            *range = cmd + 8;
-            *range.add(1) = count4;
+        let (exposed, bytes) = if kind != 0 {
+            (cmd + 8, count4)
         } else if (h >> 16) & 0x3FFF == 0x3FFF {
-            *range = 0;
-            *range.add(1) = 0;
+            (0, 0)
         } else {
-            *range = cmd + 4;
-            *range.add(1) = count4 + 4;
-        }
-        let (exposed, bytes) = (*range, *range.add(1));
+            (cmd + 4, count4 + 4)
+        };
+        *range = exposed;
+        *range.add(1) = bytes;
         crate::gpu::native_pass::exposed(exposed, Some(bytes));
         if obs::capture(obs::group::PACKETS) {
             if kind != 0 {

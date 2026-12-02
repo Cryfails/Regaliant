@@ -9114,6 +9114,15 @@ impl Cp {
         super::desc::index_element_width(self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE))
     }
 
+    fn native_index_operands(&self, offset: u32) {
+        use super::native_pass::witness as np;
+        np::operands(np::IndirectOperands {
+            base: self.draw_indirect_base, offset, index_base: self.index_base,
+            index_count: self.index_count, index_width: self.index_size(), instance_location: None,
+            words: None,
+        });
+    }
+
     fn note(&mut self, what: &'static str) {
         if self.notes_seen.insert(what) {
             crate::info!("gpu[{}]: {what}", self.name);
@@ -9993,20 +10002,13 @@ impl Cp {
                 let mut indirect: Option<String> = None;
                 use super::native_pass::witness as np;
                 let native_operands = opcode == op::DRAW_INDEX_INDIRECT && np::wants_operands();
-                if native_operands {
-                    np::operands(np::IndirectOperands {
-                        base: self.draw_indirect_base, offset: p(0), index_base: self.index_base,
-                        index_count: self.index_count, index_width: self.index_size(), instance_location: None,
-                        words: None,
-                    });
-                }
                 // (Core2, `tune core2_ind`: the card reads the record; nothing is read here.)
                 let (card_single, card_drawn) = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
                     // (Lane RCS2: the arm's front closes before the indirect arguments begin.)
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
                     }
-                    let r = self.ind_card_single(opcode, p);
+                    let r = self.ind_card_single(opcode, p, native_operands);
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_IND);
                     }
@@ -10033,7 +10035,11 @@ impl Cp {
                     op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
                         // Arguments may have been written by earlier GPU work.
-                        let a = self.draw_indirect_base + p(0) as u64;
+                        let offset = p(0);
+                        let a = self.draw_indirect_base + u64::from(offset);
+                        if native_operands {
+                            self.native_index_operands(offset);
+                        }
                         if obs::history(obs::group::LOWER) {
                             let arg_bytes = if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 };
                             _indirect_record = Some(obs::execution::Record { args: a, arg_bytes, ..obs::execution::Record::SINGLE }.scope());
@@ -12796,16 +12802,20 @@ impl Cp {
 
     /// A single indirect draw (0x24, 0x25) the card reads: its arguments, with no record read.
     /// The count and instances are placeholders (1); the card takes them from the record.
-    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
+    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32, native_operands: bool) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
         let indexed = opcode == op::DRAW_INDEX_INDIRECT;
         let rec = if indexed { 20 } else { 16 };
-        let a = self.draw_indirect_base + p(0) as u64;
+        let offset = p(0);
+        let a = self.draw_indirect_base + u64::from(offset);
         let (vtx_loc, mut inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
         if inst_loc == 0 {
             inst_loc = self.instance_offset_loc();
         }
         match self.ind_card_check(indexed, vtx_loc, inst_loc, a, rec) {
             Ok(sz) => {
+                if native_operands {
+                    self.native_index_operands(offset);
+                }
                 super::core2::ind::count(super::core2::ind::I_CARD);
                 let args = super::exec::DrawArgs {
                     count: 1,

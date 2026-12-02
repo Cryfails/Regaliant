@@ -379,7 +379,7 @@ impl<'a> Patcher<'a> {
                 a.mov(rax, epoch)?;
                 a.mov(r13, qword_ptr(rax))?;
                 a.test(r13, r13)?;
-                a.jz(inactive)?;
+                a.jle(inactive)?;
                 a.lfence()?;
                 a.rdtsc()?;
                 a.lfence()?;
@@ -398,7 +398,7 @@ impl<'a> Patcher<'a> {
                 let mut inactive = a.create_label();
                 let mut maximum = a.create_label();
                 a.test(r13, r13)?;
-                a.jz(inactive)?;
+                a.jle(inactive)?;
                 a.lfence()?;
                 a.rdtsc()?;
                 a.lfence()?;

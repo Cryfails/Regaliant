@@ -461,6 +461,7 @@ struct Open {
     inputs: Option<WalkInputs>,
     stamp: TitleStamp,
     issues: Vec<Issue>,
+    issues_full: bool,
     sample: Option<Sample>,
     _active: Active,
 }
@@ -471,6 +472,7 @@ pub(in crate::gpu) struct Closed {
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
+    pub(super) issues_full: bool,
     members: u64,
     edited: bool,
     data: DataRanges,
@@ -1018,10 +1020,12 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
             if open.id.producer != producer || open.cursor.object != cb {
                 return false;
             }
-            if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top
-                && open.issues.len() < open.issues.capacity()
-            {
-                open.issues.push(Issue { bit, packet });
+            if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top {
+                if open.issues.len() < open.issues.capacity() {
+                    open.issues.push(Issue { bit, packet });
+                } else {
+                    open.issues_full = true;
+                }
             }
             true
         }) {
@@ -1131,6 +1135,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         inputs,
         stamp,
         issues,
+        issues_full: false,
         sample,
         _active: active,
     };
@@ -1221,11 +1226,10 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let (members, empty) = match &open.inputs {
         Some(inputs) => {
             let _predict = TickPair::start(Group::Predict);
-            if game.draw_index != inputs.draw_index || if open.stamp.complete {
-                !open.stamp.unchanged(&read)
-            } else {
-                *inputs != live_inputs(&game, &memory, section)
-            } {
+            let unchanged = open.stamp.complete && open.stamp.unchanged(&read);
+            if game.draw_index != inputs.draw_index
+                || (!unchanged && *inputs != live_inputs(&game, &memory, section))
+            {
                 return Err(Reject::ReadChanged);
             }
             (
@@ -1250,6 +1254,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let mut writer_start = open.writer_start;
     if inputs.is_some() {
         let _writers = ExitMeter::start(ExitPhase::Writers, timed);
+        let _witness = TickPair::start(Group::WitnessExit);
         let end = book.writer_next.load(Acquire);
         edited = book.scan_writers(writer_start, end, &bytes, Some(&mut data))
             .result(open.id.epoch, WriterSite::Exit)?;
@@ -1273,6 +1278,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         predicted,
         sample: open.sample,
         issues: std::mem::take(&mut open.issues),
+        issues_full: open.issues_full,
         members,
         edited,
         data,
@@ -1556,6 +1562,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
         predicted: Some(predicted),
         sample: None,
         issues: vec![Issue { bit: 0, packet: bytes.start }],
+        issues_full: false,
         members: 1,
         edited: false,
         data: DataRanges::default(),

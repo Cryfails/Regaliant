@@ -4,7 +4,7 @@ use std::fmt::{Debug, Write};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use super::game::{GameField, TraceId};
+use super::game::TraceId;
 use super::predict::PredictedWalk;
 use super::span::{Mailbox, Submitted};
 use super::witness::{self, JoinGap, Member, SettledWalk, WitnessField, WitnessGap};
@@ -227,27 +227,31 @@ fn drain(epoch: u64) -> Counts {
         slot.take_if(|completion| completion.settled.id().epoch <= epoch)
             .filter(|completion| completion.settled.id().epoch == epoch)
     }).collect();
-    // A failed or discarded replay cannot replace a committed invocation.
-    // Count the additional invocations separately from the walk's field rows.
     completed.sort_unstable_by_key(|record| {
         let settled = &record.settled;
-        (
-            settled.id().activation,
-            std::cmp::Reverse(settled.join().pairs.len()),
-            std::cmp::Reverse(settled.members().len()),
-            std::cmp::Reverse(settled.issued()),
-            settled.members().first().map(|member| member.occurrence.invocation),
-        )
+        (settled.id().activation, settled.members().is_empty())
     });
-    let mut previous = None;
-    for record in completed {
+    let mut completed = completed.into_iter().peekable();
+    while let Some(mut record) = completed.next() {
         let id = record.settled.id();
-        if previous == Some(id) {
+        while completed.peek().is_some_and(|next| next.settled.id() == id) {
+            let Some(replay) = completed.next() else { break };
             counts.repeated_invocations += 1;
-            continue;
+            counts.issued += replay.settled.issued();
+            counts.executed += replay.settled.members().len() as u64;
+            counts.zero_records += replay.settled.zero_records();
+            counts.lower_unmatched += replay.settled.issued().max(replay.settled.members().len() as u64);
+            if !replay.settled.members().is_empty() {
+                // Two submitted draws claim the same upper walk. Preserve all
+                // lower counts and withhold the disputed upper matches.
+                record.settled.reject_repeated_invocation();
+            }
         }
-        previous = Some(id);
-        if let Some(predicted) = &record.submitted.spans[record.span].walk.predicted {
+        let walk = &record.submitted.spans[record.span].walk;
+        if let Some(sample) = walk.sample {
+            sample.record_counts(record.settled.issued(), record.settled.join().pairs.len() as u64);
+        }
+        if let Some(predicted) = &walk.predicted {
             compare(predicted, &record.settled, &mut counts);
         }
     }
@@ -371,7 +375,7 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
     let report_ticks = crate::gpu::flightrec::now().saturating_sub(start);
     let _ = write!(
         rows,
-        "NPASS LOWER epoch={epoch} issued={} zero_record={} executed={} with_issued={} upper_unmatched={} lower_unmatched={} incomplete={} pending={} drops={} discarded={} failed={} report_full={} extra_invocations={}",
+        "NPASS LOWER epoch={epoch} issued={} zero_record={} executed={} with_issued={} upper_unmatched={} lower_unmatched={} incomplete={} pending={} drops={} discarded={} failed={} report_full={} extra_invocations={} packet_full={} member_full={} pending_full={}",
         counts.issued,
         counts.zero_records,
         counts.executed,
@@ -385,6 +389,9 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
         witness::FAILED.load(Relaxed),
         FULL.load(Relaxed),
         counts.repeated_invocations,
+        witness::PACKET_FULL.load(Relaxed),
+        witness::MEMBER_FULL.load(Relaxed),
+        witness::PENDING_FULL.load(Relaxed),
     );
     for (name, count) in JoinGap::NAMES.into_iter().zip(counts.unmatched) {
         let _ = write!(rows, " unmatched_{name}={count}");

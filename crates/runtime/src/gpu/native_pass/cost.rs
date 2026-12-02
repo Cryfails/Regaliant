@@ -22,6 +22,7 @@ pub(crate) enum Group {
     Comparison,
     Predict,
     WitnessSeal,
+    WitnessExit,
     FamilyDecode,
     FlipAccept,
     FlipCut,
@@ -32,7 +33,7 @@ pub(crate) enum Group {
 const NAMES: [&str; Group::FlipShown as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "binding_receipt", "batch_receipt",
-    "comparison", "predict", "witness_seal", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
+    "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 6;
@@ -59,17 +60,12 @@ fn update_max(prior: u64, epoch: u64, ticks: u64) -> Option<u64> {
 pub(crate) struct TickPair {
     group: Group,
     start: u64,
-    epoch: u64,
 }
 
 impl TickPair {
     #[inline]
     pub(crate) fn start(group: Group) -> Option<Self> {
-        timing_armed().then(|| Self {
-            group,
-            epoch: scored_epoch().unwrap_or(0),
-            start: now(),
-        })
+        timing_armed().then(|| Self { group, start: now() })
     }
 }
 
@@ -80,12 +76,12 @@ impl Drop for TickPair {
         TOTALS[field].fetch_add(1, Relaxed);
         TOTALS[field + 1].fetch_add(elapsed, Relaxed);
         let maximum = &MAXIMA[self.group as usize];
-        if update_max(maximum.load(Relaxed), self.epoch, elapsed).is_some()
-            && scored_epoch() == Some(self.epoch)
-        {
-            let _ = maximum.fetch_update(Relaxed, Relaxed, |prior| {
-                update_max(prior, self.epoch, elapsed)
-            });
+        let previous = maximum.load(Relaxed);
+        let epoch = previous >> 32;
+        // Like the summed ticks, charge a hit when it completes. A callback
+        // that started before b0 can still be the longest hit in the cut.
+        if update_max(previous, epoch, elapsed).is_some() && scored_epoch() == Some(epoch) {
+            let _ = maximum.fetch_update(Relaxed, Relaxed, |prior| update_max(prior, epoch, elapsed));
         }
     }
 }
@@ -213,7 +209,7 @@ pub(super) fn render(
     let group_ticks = |group| delta(2 * group as usize + 1).unwrap_or(0);
     let predict_ticks = group_ticks(Group::Predict);
     let witness_ticks = [
-        Group::WitnessSeal, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
+        Group::WitnessSeal, Group::WitnessExit, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
         Group::BindingReceipt, Group::BatchReceipt, Group::Comparison,
     ].into_iter().map(group_ticks).sum::<u64>();
     let (predict_us, witness_us, members) = sample_means(

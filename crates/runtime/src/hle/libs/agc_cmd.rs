@@ -1008,6 +1008,7 @@ sysv! {
     }
 }
 
+#[inline(always)]
 fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
     if SEEN.lock().get_or_insert_with(Default::default).insert(modifier) {

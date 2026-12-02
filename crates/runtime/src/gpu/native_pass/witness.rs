@@ -27,6 +27,9 @@ pub(super) fn recording_packets() -> bool {
 
 pub(super) static PENDING: AtomicU64 = AtomicU64::new(0);
 pub(super) static DROPS: AtomicU64 = AtomicU64::new(0);
+pub(super) static PACKET_FULL: AtomicU64 = AtomicU64::new(0);
+pub(super) static MEMBER_FULL: AtomicU64 = AtomicU64::new(0);
+pub(super) static PENDING_FULL: AtomicU64 = AtomicU64::new(0);
 pub(super) static DISCARDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -127,12 +130,13 @@ pub(super) enum JoinGap {
     AmbiguousPosition,
     WriterHistory,
     ReceiptFull,
+    RepeatedInvocation,
 }
 
 impl JoinGap {
-    pub(super) const NAMES: [&'static str; 7] = [
+    pub(super) const NAMES: [&'static str; 8] = [
         "no_title_issue", "no_lower_packet", "no_committed_draw", "zero_record",
-        "ambiguous_position", "writer_history", "receipt_full",
+        "ambiguous_position", "writer_history", "receipt_full", "repeated_invocation",
     ];
 }
 
@@ -192,6 +196,11 @@ impl SettledWalk {
     pub(super) fn join(&self) -> &Join {
         &self.join
     }
+
+    pub(super) fn reject_repeated_invocation(&mut self) {
+        self.join.gaps[JoinGap::RepeatedInvocation as usize] += self.join.pairs.len() as u64;
+        self.join.pairs.clear();
+    }
 }
 
 // All inputs are ordered by this invocation's packet positions. Each HLE
@@ -206,7 +215,7 @@ fn join_positions(
 ) -> Join {
     let mut joined = Join::new();
     let mut at = 0usize;
-    let ordered = issues.windows(2).all(|p| p[0].bit <= p[1].bit);
+    let ordered = issues.windows(2).all(|p| p[0].bit < p[1].bit && p[0].packet < p[1].packet);
     for (upper, bit) in bits.enumerate() {
         let result = (|| {
             if let Some(reason) = failure {
@@ -219,29 +228,28 @@ fn join_positions(
                 at += 1;
             }
             let issue = issues.get(at).filter(|issue| issue.bit == bit).ok_or(JoinGap::NoTitleIssue)?;
-            if at.checked_sub(1).and_then(|i| issues.get(i)).is_some_and(|prev| prev.packet >= issue.packet)
-                || issues.get(at + 1).is_some_and(|next| next.bit == bit || next.packet <= issue.packet)
-            {
-                return Err(JoinGap::AmbiguousPosition);
-            }
             let offset = issue.packet.checked_sub(accepted_base).ok_or(JoinGap::AmbiguousPosition)?;
-            let packet = packets.partition_point(|receipt| receipt.start < issue.packet);
-            let receipt = packets.get(packet).filter(|p| p.start == issue.packet).ok_or(JoinGap::NoLowerPacket)?;
-            if packets.get(packet + 1).is_some_and(|p| p.start == issue.packet) {
-                return Err(JoinGap::AmbiguousPosition);
-            }
             let lower = members.partition_point(|m| m.occurrence.packet_offset < offset);
-            let receipt_member = members.get(lower).filter(|m| m.occurrence.packet_offset == offset);
-            if receipt.zero_record && receipt_member.is_none() {
-                return Err(JoinGap::ZeroRecord);
+            if let Some(member) = members.get(lower).filter(|m| m.occurrence.packet_offset == offset) {
+                if member.occurrence.expanded_ordinal != 0 || member.draw.clear_substitution
+                    || members.get(lower + 1).is_some_and(|m| m.occurrence.packet_offset == offset)
+                {
+                    return Err(JoinGap::AmbiguousPosition);
+                }
+                // This receipt proves that the exact indexed packet executed
+                // and committed. Speculative footprints cannot disqualify it.
+                return Ok(lower);
             }
-            let member = receipt_member.ok_or(JoinGap::NoCommittedDraw)?;
-            if receipt.zero_record || member.occurrence.expanded_ordinal != 0 || member.draw.clear_substitution
-                || members.get(lower + 1).is_some_and(|m| m.occurrence.packet_offset == offset)
-            {
-                return Err(JoinGap::AmbiguousPosition);
-            }
-            Ok(lower)
+            let packet = packets.partition_point(|receipt| receipt.start < issue.packet);
+            let tail = &packets[packet..];
+            let count = tail.partition_point(|p| p.start == issue.packet);
+            return Err(if count == 0 {
+                JoinGap::NoLowerPacket
+            } else if tail[..count].iter().all(|receipt| receipt.zero_record) {
+                JoinGap::ZeroRecord
+            } else {
+                JoinGap::NoCommittedDraw
+            });
         })();
         match result {
             Ok(lower) => joined.pairs.push((upper, lower)),
@@ -277,8 +285,8 @@ impl<T: Copy> Receipts<T> {
     }
 
     fn finish(&mut self) -> Vec<T> {
-        self.slots[..(*self.next.get_mut()).min(self.slots.len())]
-            .iter_mut()
+        let len = (*self.next.get_mut()).min(self.slots.len());
+        self.slots[..len].iter_mut()
             .map(|slot| unsafe { *slot.get_mut().assume_init_ref() })
             .collect()
     }
@@ -312,12 +320,14 @@ impl Execution {
 
     fn packet(&self, packet: PacketFootprint) {
         if !self.packets.push(packet) {
-            self.drop_receipt();
+            PACKET_FULL.fetch_add(1, Relaxed);
+            DROPS.fetch_add(1, Relaxed);
         }
     }
 
     fn member(&self, span: usize, member: Member) {
         if !self.members.push((span, member)) {
+            MEMBER_FULL.fetch_add(1, Relaxed);
             self.drop_receipt();
         }
     }
@@ -350,8 +360,12 @@ impl Drop for Execution {
             let lo = packets.partition_point(|p| p.span < index);
             let hi = packets.partition_point(|p| p.span <= index);
             let packets = &packets[lo..hi];
-            let issued = packets.len() as u64;
-            let zero_records = packets.iter().filter(|p| p.zero_record).count() as u64;
+            let mut issued = 0;
+            let mut zero_records = 0;
+            for same_position in packets.chunk_by(|a, b| a.start == b.start) {
+                issued += 1;
+                zero_records += u64::from(same_position.iter().all(|p| p.zero_record));
+            }
             let lo = members.partition_point(|(i, _)| *i < index);
             let hi = members.partition_point(|(i, _)| *i <= index);
             let members: Vec<_> = members[lo..hi].iter().map(|(_, receipt)| *receipt).collect();
@@ -360,7 +374,7 @@ impl Drop for Execution {
                     sample.reject(reason);
                 }
                 Some(JoinGap::WriterHistory)
-            } else if self.incomplete.load(Relaxed) {
+            } else if span.walk.issues_full || self.incomplete.load(Relaxed) {
                 Some(JoinGap::ReceiptFull)
             } else {
                 None
@@ -381,7 +395,6 @@ impl Drop for Execution {
                         Stage::NoCommittedMember
                     });
                 }
-                sample.record_counts(issued, join.pairs.len() as u64);
             }
             let settled = SettledWalk { id: span.walk.id, issued, zero_records, members, join };
             super::compare::publish(self.submitted.clone(), index, settled);
@@ -501,6 +514,7 @@ impl Batch {
             if PENDING.fetch_update(Relaxed, Relaxed, |pending| {
                 (pending < MAX_MEMBERS).then_some(pending + 1)
             }).is_err() {
+                PENDING_FULL.fetch_add(1, Relaxed);
                 execution.drop_receipt();
                 return;
             }
@@ -606,6 +620,23 @@ mod tests {
         let blocked = join_positions(0..=5, &issues, &packets, &lower, 100, Some(JoinGap::WriterHistory));
         assert!(blocked.pairs.is_empty());
         assert_eq!(blocked.gaps[JoinGap::WriterHistory as usize], 6);
+
+        let alias = [issues[0], issues[1], Issue { bit: 3, packet: 80 }, Issue { bit: 4, packet: 100 }];
+        let blocked = join_positions(0..=5, &alias, &packets, &lower, 100, None);
+        assert!(blocked.pairs.is_empty());
+        assert_eq!(blocked.gaps[JoinGap::AmbiguousPosition as usize], 6);
+    }
+
+    #[test]
+    fn speculative_packet_receipts_do_not_hide_one_submitted_draw() {
+        let issues = [Issue { bit: 0, packet: 100 }];
+        let packets = [
+            PacketFootprint { span: 0, start: 100, zero_record: true },
+            PacketFootprint { span: 0, start: 100, zero_record: false },
+        ];
+        let join = join_positions(0..=0, &issues, &packets, &[member(0)], 100, None);
+        assert_eq!(join.pairs, [(0, 0)]);
+        assert_eq!(join.gaps, [0; JoinGap::NAMES.len()]);
     }
 
     #[test]

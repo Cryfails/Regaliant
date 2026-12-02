@@ -46,7 +46,7 @@ pub(in crate::gpu) fn witnesses_active() -> bool {
     GATE.load(Relaxed) & WITNESSES != 0
 }
 
-pub(super) fn set_sample_rate(rate: u64) {
+pub(in crate::gpu) fn set_sample_rate(rate: u64) {
     if lifetimes_active() {
         if rate == 0 {
             GATE.fetch_and(!WITNESSES, AcqRel);

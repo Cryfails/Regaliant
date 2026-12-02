@@ -223,7 +223,7 @@ pub(super) fn predict_with_cache(
                         index,
                     }
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         ),
         GameField::Unreadable(trace) => GameField::Unreadable(*trace),
     };

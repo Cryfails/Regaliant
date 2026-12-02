@@ -531,6 +531,12 @@ impl Window {
             class(C_LOOP), class(C_STATE), class(C_FRONT));
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
+        if self.level != 0 {
+            super::span::fam2::render(
+                &mut out, self.label, self.epoch, INTERVALS as u64,
+                |field| delta(FIXED_CUT + super::span::FAM2_BASE + field), delta(0),
+            );
+        }
         out
     }
 

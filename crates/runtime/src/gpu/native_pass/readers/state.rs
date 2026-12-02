@@ -1,10 +1,8 @@
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
-use parking_lot::Mutex;
-
 use super::super::game::TraceId;
-use super::super::span;
+use super::super::span::{self, Mailbox};
 use super::{GroupStates, sites};
 use crate::mem::{MAP_GEN, copy_checked_walk};
 
@@ -30,11 +28,12 @@ pub(in crate::gpu::native_pass) enum Loss {
     Encoder,
     Writer,
     Generation,
+    MissedObservation,
 }
 
 impl Loss {
-    pub(in crate::gpu::native_pass) const ALL: [Self; 6] = [
-        Self::Busy, Self::Full, Self::Mapping, Self::Encoder, Self::Writer, Self::Generation,
+    pub(in crate::gpu::native_pass) const ALL: [Self; 7] = [
+        Self::Busy, Self::Full, Self::Mapping, Self::Encoder, Self::Writer, Self::Generation, Self::MissedObservation,
     ];
     pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
         match self {
@@ -44,6 +43,7 @@ impl Loss {
             Self::Encoder => "encoder_command_object",
             Self::Writer => "ambiguous_writer_order",
             Self::Generation => "encoder_generation_changed",
+            Self::MissedObservation => "missed_observation",
         }
     }
 }
@@ -113,15 +113,15 @@ struct Encoder<T> {
 }
 
 struct Book<T> {
-    slots: Box<[Mutex<[Option<Encoder<T>>; WAYS]>]>,
+    slots: Box<[Mailbox<[Option<Encoder<T>>; WAYS]>]>,
     sequence: AtomicU64,
     loss: AtomicU64,
 }
 
-impl<T: Clone + Default> Book<T> {
+impl<T: Clone + Default + PartialEq> Book<T> {
     fn new() -> Self {
         Self {
-            slots: (0..ENCODER_BUCKETS).map(|_| Mutex::new(std::array::from_fn(|_| None))).collect(),
+            slots: (0..ENCODER_BUCKETS).map(|_| occupied_slot(std::array::from_fn(|_| None))).collect(),
             sequence: AtomicU64::new(1),
             loss: AtomicU64::new(0),
         }
@@ -139,12 +139,13 @@ impl<T: Clone + Default> Book<T> {
     ) -> Result<R, Loss> {
         let key = (now.encoder >> 3).wrapping_mul(0x9e3779b97f4a7c15);
         let index = (key >> (64 - ENCODER_BUCKETS.ilog2())) as usize;
-        let mut slots = self.slots[index].try_lock().ok_or_else(|| self.note_loss(Loss::Busy))?;
-        let found = slots.iter().position(|slot| slot.as_ref().is_some_and(|e| e.seen.encoder == now.encoder));
-        let slot = found.or_else(|| slots.iter().position(|slot| {
-            slot.as_ref().is_none_or(|e| e.seen.epoch < now.epoch)
-        })).ok_or_else(|| self.note_loss(Loss::Full))?;
-        f(&mut slots[slot])
+        self.slots[index].try_update(|slots| {
+            let found = slots.iter().position(|slot| slot.as_ref().is_some_and(|e| e.seen.encoder == now.encoder));
+            let slot = found.or_else(|| slots.iter().position(|slot| {
+                slot.as_ref().is_none_or(|e| e.seen.epoch < now.epoch)
+            })).ok_or_else(|| self.note_loss(Loss::Full))?;
+            f(&mut slots[slot])
+        }).unwrap_or_else(|| Err(self.note_loss(Loss::Busy)))
     }
 
     fn begin_generation(&self, now: Observation) -> Result<(), Loss> {
@@ -182,7 +183,7 @@ impl<T: Clone + Default> Book<T> {
             }
             let invalid = entry.invalid.or_else(|| {
                 if entry.loss_serial != loss_serial {
-                    Some(Loss::Busy)
+                    Some(Loss::MissedObservation)
                 } else if !mapping_valid(entry.seen.mapping) {
                     Some(Loss::Mapping)
                 } else if now.cb == 0 || (entry.seen.cb != 0 && entry.seen.cb != now.cb) {
@@ -214,16 +215,32 @@ impl<T: Clone + Default> Book<T> {
         &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool, event: impl FnOnce(&mut T, u64),
     ) -> Result<(), Loss> {
         self.observe(now, mapping_valid, |snapshot| {
-            if snapshot.data.as_mut().and_then(Arc::get_mut).is_none() {
-                snapshot.data = Some(Version::reserve(|| {
-                    snapshot.values().cloned().unwrap_or_default()
-                }).ok_or(Loss::Full)?);
-            }
             let sequence = self.sequence.fetch_add(1, Relaxed);
-            event(&mut Arc::get_mut(snapshot.data.as_mut().unwrap()).unwrap().0, sequence);
+            if let Some(data) = snapshot.data.as_mut().and_then(Arc::get_mut) {
+                event(&mut data.0, sequence);
+            } else {
+                let mut data = snapshot.values().cloned().unwrap_or_default();
+                event(&mut data, sequence);
+                if snapshot.values() != Some(&data) {
+                    snapshot.data = Some(Version::reserve(|| data).ok_or(Loss::Full)?);
+                }
+            }
             snapshot.sequence = sequence;
             Ok(())
         })
+    }
+}
+
+pub(super) fn occupied_slot<T>(value: T) -> Mailbox<T> {
+    let slot = Mailbox::new();
+    let stored = slot.put(value);
+    debug_assert!(stored.is_ok());
+    slot
+}
+
+pub(super) fn invalidate_on_missed_observation(epoch: u64) {
+    if sites::epoch() == epoch && let Some(book) = BOOK.get() {
+        book.loss.fetch_add(1, AcqRel);
     }
 }
 

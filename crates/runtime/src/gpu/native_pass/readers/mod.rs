@@ -40,7 +40,7 @@ macro_rules! reader_groups {
     ($($group:ident,)*) => {
         $(mod $group;)*
 
-        #[derive(Clone, Default)]
+        #[derive(Clone, Default, PartialEq)]
         pub(super) struct GroupStates {
             $($group: Option<$group::State>,)*
         }
@@ -97,6 +97,7 @@ fn encoder_generation(args: &HookArgs<'_>) -> Result<(), Loss> {
 pub(super) type MemberState = Result<state::Snapshot<GroupStates>, TraceId>;
 
 pub(super) struct WalkVersions {
+    epoch: u64,
     title: WalkTitle,
     pub(super) entry: MemberState,
     pub(super) members: Vec<(u16, MemberState)>,
@@ -113,13 +114,24 @@ impl WalkVersions {
         if sites::epoch() != epoch || epoch == 0 {
             return None;
         }
-        let _cost = PhaseTimer::start(Phase::EntrySnapshot);
+        let _cost = PhaseTimer::start(Phase::EntrySnapshot, epoch);
         let entry = snapshot(epoch, title.encoder, title.cb, mapping, producer, 0xad8bc0);
-        Some(Self { title, entry, members: Vec::new() })
+        Some(Self { epoch, title, entry, members: Vec::new() })
+    }
+
+    pub(super) fn project_members(walk: Option<&Self>) -> impl FnMut(u16) -> Option<Projection> + '_ {
+        let mut versions = walk.map(|walk| walk.members.iter()).into_iter().flatten().peekable();
+        move |bit| {
+            while versions.peek().is_some_and(|row| row.0 < bit) {
+                versions.next();
+            }
+            let matching = versions.next_if(|row| row.0 == bit).map(|row| &row.1);
+            walk.and_then(|walk| project(walk, bit, matching))
+        }
     }
 
     pub(super) fn issue(&mut self, epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64, bit: u16) {
-        let _cost = PhaseTimer::start(Phase::MemberVersion);
+        let _cost = PhaseTimer::start(Phase::MemberVersion, epoch);
         let result = if !state::verify_cb(encoder, cb, mapping) {
             metrics::note_loss(epoch, Loss::Encoder, 0xad8f11);
             Err(unavailable(state::Loss::Encoder))
@@ -138,7 +150,9 @@ impl WalkVersions {
 }
 
 fn snapshot(epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64, site: u64) -> MemberState {
-    let result = if sites::registry().is_some_and(|registry| !registry.group_installed(LIFETIME_GROUP)) {
+    let result = if sites::registry().is_none_or(|registry| {
+        !registry.group_installed(LIFETIME_GROUP) || !registry.group_enabled(LIFETIME_GROUP)
+    }) {
         Err(state::Loss::Generation)
     } else {
         state::snapshot(encoder, cb, mapping, producer, epoch)
@@ -167,6 +181,7 @@ pub(super) struct Projection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Deferred {
+    epoch: u64,
     title: WalkTitle,
     bit: u16,
     state: state::Snapshot<GroupStates>,
@@ -177,7 +192,7 @@ struct Deferred {
 impl Projection {
     pub(super) fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
         let Some(deferred) = self.deferred.take() else { return };
-        let _cost = PhaseTimer::start(Phase::Submission);
+        let _cost = PhaseTimer::start(Phase::Submission, deferred.epoch);
         let member = FrozenMember {
             walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry,
         };
@@ -193,7 +208,7 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState
     if GROUPS.is_empty() {
         return None;
     }
-    let _cost = PhaseTimer::start(Phase::Projection);
+    let _cost = PhaseTimer::start(Phase::Projection, walk.epoch);
     let frozen = match (member, &walk.entry) {
         (Some(Ok(state)), Ok(entry)) => Ok(FrozenMember { walk: walk.title, bit, state, entry }),
         (Some(Err(trace)), _) | (_, Err(trace)) => Err(*trace),
@@ -225,8 +240,17 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState
     }
     let generation = frozen.as_ref().ok().map(|member| member.state.generation);
     let deferred = frozen.ok().filter(|_| !deferred.is_empty()).map(|member| Deferred {
-        title: member.walk, bit: member.bit, state: member.state.clone(),
+        epoch: walk.epoch, title: member.walk, bit: member.bit, state: member.state.clone(),
         entry: member.entry.clone(), fields: deferred,
     });
     Some(Projection { values, generation, deferred })
+}
+
+
+impl super::predict::SubmissionInput for Option<Projection> {
+    fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
+        if let Some(projection) = self {
+            projection.resolve(memory);
+        }
+    }
 }

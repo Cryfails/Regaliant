@@ -507,7 +507,7 @@ impl Drop for Execution {
                     });
                 }
             }
-            let runs = span.walk.run_members.as_deref().map_or_else(super::runs::Runs::default, |title| {
+            let runs = predicted.run_members.as_deref().map_or_else(super::runs::Runs::default, |title| {
                 // Issue positions link title material identity to the actual
                 // indirect operands, including CPU-read records skipped for no work.
                 let mut issues = span.walk.issues.iter().peekable();

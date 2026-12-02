@@ -50,7 +50,7 @@ impl HookArgs<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Loss>),
-    Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::state::Loss> },
+    Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::types::CaptureFailure> },
 }
 
 
@@ -329,7 +329,12 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         for (_, handler) in &site.subscribers {
             let result = match *handler {
                 Handler::Lifetime(call) => call(&args),
-                Handler::Group { index, call } => call(index, &args),
+                Handler::Group { index, call } => call(index, &args).map_err(|failure| {
+                    if !failure.state_invalidated {
+                        super::state::invalidate_on_missed_observation(tag);
+                    }
+                    failure.reason
+                }),
             };
             if let Err(why) = result {
                 reader::note_loss(tag, why, site.code.rva);
@@ -365,6 +370,93 @@ mod tests {
         });
         dispatch_enabled(0, Some(3), |_| panic!("counter off"), |_| panic!("reader off"));
         assert_eq!(hits.get(), 2);
+    }
+
+    #[test]
+    fn installed_gate_preserves_stack_vector_and_flags_with_either_subscriber() {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const INPUT: u32 = 0xa112feed;
+        static READS: AtomicU32 = AtomicU32::new(0);
+        static COUNTS: AtomicU32 = AtomicU32::new(0);
+        static WRONG_VIEW: AtomicU32 = AtomicU32::new(0);
+        static GATE: AtomicU32 = AtomicU32::new(0);
+        static TIMING: AtomicU64 = AtomicU64::new(7);
+        static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+        extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) {
+            dispatch_enabled(gate, Some(0), |_| {
+                COUNTS.fetch_add(1, Ordering::Relaxed);
+                if !vectors.is_null() {
+                    WRONG_VIEW.store(1, Ordering::Relaxed);
+                }
+            }, |epoch| {
+                let args = HookArgs {
+                    regs: unsafe { &*regs.cast::<[u64; 16]>() }, vectors,
+                    abi: Abi { xmm: 1, prologue_stack_bytes: 0 }, epoch, site: 8,
+                };
+                if args.entry_rsp() != Some(args.gpr(8)) || args.gpr(7) != u64::from(INPUT)
+                    || args.xmm(0).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())) != Some(INPUT)
+                {
+                    WRONG_VIEW.store(1, Ordering::Relaxed);
+                }
+                READS.fetch_add(1, Ordering::Relaxed);
+                unsafe { std::arch::asm!("pxor xmm0, xmm0", out("xmm0") _); }
+            });
+        }
+
+        struct Code(*mut core::ffi::c_void);
+        impl Drop for Code {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+            }
+        }
+        let code = Code(unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+        assert!(!code.0.is_null());
+        // Save entry RSP in R8, copy EDI to XMM0 and set carry before the hook.
+        // Return the XMM0 value and carry so both restoration paths are checked.
+        let guest = [
+            0x49, 0x89, 0xe0, 0x66, 0x0f, 0x6e, 0xc7, 0xf9,
+            0x90, 0x90, 0x90, 0x90, 0x90,
+            0x66, 0x0f, 0x7e, 0xc0, 0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2,
+            0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3,
+        ];
+        let memory = unsafe { std::slice::from_raw_parts_mut(code.0.cast::<u8>(), 4096) };
+        let (image, tramp) = memory.split_at_mut(64);
+        image[..guest.len()].copy_from_slice(&guest);
+        let mut patcher = Patcher {
+            image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
+            tramp, tramp_used: 0,
+        };
+        patcher.hook_group(&[(0, guest.len() as u64)], &[GatedHook {
+            rva: 8, len: 5, arg: 0,
+            handler: GatedHandler::Arguments { call: check, xmm: 1, timing_mask: CAPTURE },
+            gate: Some((GATE.as_ptr() as u64, ENABLES)),
+            timing: Some((TIMING.as_ptr() as u64, TOTAL[0].as_ptr() as u64)),
+        }]).unwrap();
+        let mut protection = 0;
+        assert_ne!(unsafe { VirtualProtect(code.0, 4096, PAGE_EXECUTE_READ, &mut protection) }, 0);
+        assert_ne!(unsafe { FlushInstructionCache(GetCurrentProcess(), code.0, 4096) }, 0);
+        let call: extern "sysv64" fn(u32) -> u64 = unsafe { std::mem::transmute(code.0) };
+        let expected = u64::from(INPUT) | 1 << 32;
+        assert_eq!(call(INPUT), expected);
+        GATE.store((7 << FLAGS) | COUNTER, Ordering::Relaxed);
+        assert_eq!(call(INPUT), expected);
+        assert_eq!(COUNTS.load(Ordering::Relaxed), 1);
+        assert_eq!(READS.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL[3].load(Ordering::Relaxed), 0);
+        GATE.store((7 << FLAGS) | CAPTURE, Ordering::Relaxed);
+        assert_eq!(call(INPUT), expected);
+        assert_eq!(COUNTS.load(Ordering::Relaxed), 1);
+        assert_eq!(READS.load(Ordering::Relaxed), 1);
+        assert_eq!(WRONG_VIEW.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL[0].load(Ordering::Relaxed), 1);
+        assert_eq!(TOTAL[3].load(Ordering::Relaxed), 1);
     }
 
     #[test]

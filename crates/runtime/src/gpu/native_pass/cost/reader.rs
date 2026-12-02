@@ -123,8 +123,10 @@ pub(in crate::gpu::native_pass) struct PhaseTimer {
 }
 
 impl PhaseTimer {
-    pub(in crate::gpu::native_pass) fn start(phase: Phase) -> Option<Self> {
-        let epoch = active_epoch()?;
+    pub(in crate::gpu::native_pass) fn start(phase: Phase, epoch: u64) -> Option<Self> {
+        if active_epoch() != Some(epoch) {
+            return None;
+        }
         PHASES[phase as usize][0].fetch_add(1, Relaxed);
         Some(Self { epoch, phase, start: now() })
     }
@@ -340,7 +342,7 @@ pub(super) fn render(
     let member = phase_ticks[Phase::MemberVersion as usize];
     let nested = phase_ticks[Phase::Projection as usize].zip(phase_ticks[Phase::Submission as usize])
         .and_then(|(a, b)| a.checked_add(b));
-    let full = || {
+    let full = (|| {
         if !valid { return Err("incomplete_window"); }
         if !readers::all_groups_registered() { return Err("reader_groups_unregistered"); }
         if drops { return Err("reader_observation_lost"); }
@@ -357,7 +359,7 @@ pub(super) fn render(
         let always_ms = setters + us(entry, hz) / 1000.0;
         let sampled_ms = (us(member, hz) + us(predict, hz)) / 1000.0;
         sample_cost(always_ms, sampled_ms, window.eligible, window.sampled, flips).ok_or("zero_denominator")
-    }();
+    })();
     let (display, status, reason) = match full {
         Ok((ms, status)) => (format!("{ms:.6}"), status, if ms < 1.0 { "none" } else { "budget_exceeded" }),
         Err(reason) => ("unavailable".into(), "unavailable", reason),

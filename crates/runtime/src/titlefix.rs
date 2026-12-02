@@ -1018,12 +1018,15 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             timing: Some(np::cost::diversion_addresses(i)),
         }
     });
+    let attachments = NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
+        p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
+    });
     let counters = native_state_functions_match(p.image_view());
     let read_plan = np::readers::plan_sites(p.image_view(), &reader_reserved_sites());
     match p.hook_group(ranges, &hooks) {
         Ok(()) => {
             // A reader-specific mismatch leaves the existing walk hooks usable.
-            let instance = match [
+            let instance = if [
                 (0xa84de0, 79, 0xc0ba30eccd8c0ff6),
                 (0x914200, 72, 0x9188b5248397f560),
                 (0x1d10b70, 43, 0x533e5cf584083f6e),
@@ -1042,9 +1045,7 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 Err((0xa84e1f, "instance input fingerprint mismatch".into()))
             };
             np::readers::install_sites(p, ranges, read_plan, counters, instance);
-            if NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
-                p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
-            }) {
+            if attachments {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
             install_native_pass_fam2(p, ranges);

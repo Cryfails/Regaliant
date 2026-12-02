@@ -385,7 +385,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
     fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled));
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
-    reader_cost::capture_cut(epoch, sequence);
+    if fam2_enabled {
+        reader_cost::capture_cut(epoch, sequence);
+    }
     if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
         cost::start_diversions(EPOCH.load(Ordering::Relaxed));
     }

@@ -1,6 +1,6 @@
-mod readers;
-
 //! One-way comparison of frozen title predictions with terminal old-core receipts.
+
+mod readers;
 
 use std::fmt::{Debug, Write};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -329,13 +329,13 @@ fn drain(
             }
         }
         if let Some(predicted) = &walk.predicted {
-            compare(predicted, &record.settled, &mut counts);
+            compare(&predicted.walk, &record.settled, &mut counts);
         }
     }
     counts
 }
 
-fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
+fn compare(predicted: &PredictedWalk<Option<super::readers::Projection>>, settled: &SettledWalk, out: &mut Counts) {
     out.issued += settled.issued();
     out.executed += settled.executed();
     out.partial_seen += settled.executed();
@@ -741,7 +741,8 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use crate::gpu::native_pass::game::{ConfiguredAttachments, GameField, GameMemory, GameScope, InstanceBinding, read_attachments, read_walk};
-    use crate::gpu::native_pass::predict::{GameMaps, predict_with_cache};
+    use crate::gpu::native_pass::predict::{GameMaps, predict_with_projection};
+    use crate::gpu::native_pass::readers::Projection;
     use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
 
     #[test]
@@ -799,11 +800,11 @@ mod tests {
         assert_eq!(FIELDS[PIPELINE_KEY_CHECK].class.label(), "check");
     }
 
-    fn prediction(base_available: bool) -> PredictedWalk {
+    fn prediction(base_available: bool) -> PredictedWalk<Option<Projection>> {
         prediction_with_members(base_available, 1)
     }
 
-    fn prediction_with_members(base_available: bool, count: u16) -> PredictedWalk {
+    fn prediction_with_members(base_available: bool, count: u16) -> PredictedWalk<Option<Projection>> {
         prediction_with_locations(base_available, count, &[])
     }
 
@@ -811,7 +812,7 @@ mod tests {
         base_available: bool,
         count: u16,
         locations: &[(u16, GameField<u32>)],
-    ) -> PredictedWalk {
+    ) -> PredictedWalk<Option<Projection>> {
         let read = |address, dest: &mut [u8]| {
             match address {
                 0x10020 => dest.copy_from_slice(&[0; 8]),
@@ -832,7 +833,7 @@ mod tests {
         let memory = GameMemory::new(&read);
         let scope =
             GameScope::single_mask_kind_zero(0x20000, 0x30000, 0x10000, 0x40000, &memory).unwrap();
-        predict_with_cache(&read_walk(&scope, &memory), &GameMaps, None, locations, None)
+        predict_with_projection(&read_walk(&scope, &memory), &GameMaps, None, locations, |_| None)
     }
 
     fn lower(offset: u32) -> Member {

@@ -433,18 +433,21 @@ impl<'a> Patcher<'a> {
             crate::cullread::save_vector(&mut a, state)?;
             a.lea(rdi, ptr(rbx + 8))?;
             a.mov(esi, arg)?;
-            if let Some((mask, _)) = arguments {
+            if let Some((mask, capture)) = arguments {
                 a.mov(edx, r12d)?;
-                if mask == 0 {
-                    a.xor(ecx, ecx)?;
-                } else {
+                a.xor(ecx, ecx)?;
+                if mask != 0 {
+                    let mut call = a.create_label();
                     a.sub(rsp, 8 * 16)?;
+                    a.test(r12d, capture)?;
+                    a.jz(call)?;
                     for (i, reg) in [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7].into_iter().enumerate() {
                         if mask & (1 << i) != 0 {
                             a.movdqu(ptr(rsp + (i * 16) as i32), reg)?;
                         }
                     }
                     a.mov(rcx, rsp)?;
+                    a.set_label(&mut call)?;
                 }
             }
             a.mov(rax, handler)?;
@@ -478,11 +481,15 @@ impl<'a> Patcher<'a> {
                 a.mov(rax, qword_ptr(r11 + 16))?;
                 a.set_label(&mut maximum)?;
                 a.cmp(rdx, rax)?;
-                a.jbe(recorded)?;
+                if arguments.is_some() {
+                    a.jbe(recorded)?;
+                } else {
+                    a.jbe(inactive)?;
+                }
                 a.lock().cmpxchg(qword_ptr(r11 + 16), rdx)?;
                 a.jne(maximum)?;
-                a.set_label(&mut recorded)?;
                 if arguments.is_some() {
+                    a.set_label(&mut recorded)?;
                     a.lock().inc(qword_ptr(r11))?;
                 }
                 a.set_label(&mut inactive)?;

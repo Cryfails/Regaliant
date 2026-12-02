@@ -4,7 +4,7 @@ use std::fmt::Write;
 use super::{FIELDS, Outcome, Total, stronger};
 use crate::gpu::native_pass::game::{GameField, TraceId};
 use crate::gpu::native_pass::predict::PredictedMember;
-use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, Value};
+use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, Projection, Value};
 use crate::gpu::native_pass::span::WalkId;
 use crate::gpu::native_pass::witness::{Member, Occurrence};
 
@@ -51,7 +51,7 @@ impl Rows {
 
     pub(super) fn member(
         &mut self, rollup: &mut [Option<Outcome>], walk: WalkId,
-        expected: &PredictedMember, actual: Option<&Member>,
+        expected: &PredictedMember<Option<Projection>>, actual: Option<&Member>,
     ) {
         for (i, row) in self.rows.iter_mut().enumerate() {
             let next_rva = row.field.next_rva;

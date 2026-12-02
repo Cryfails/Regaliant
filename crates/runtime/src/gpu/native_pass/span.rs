@@ -11,7 +11,8 @@ use super::game::{
     read_attachments, read_blend_runs, read_index_cache, read_live_walk, visible_at_entry,
 };
 use super::members::{Sample, Stage};
-use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
+use super::predict::{GameMaps, PredictedMember, PredictedWalk, predict_with_projection};
+use super::readers::{Projection, WalkVersions};
 use super::report;
 use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 
@@ -167,13 +168,17 @@ impl<T> Mailbox<T> {
     }
 
     fn update(&self, update: impl FnOnce(&mut T) -> bool) -> bool {
+        self.try_update(update).unwrap_or(false)
+    }
+
+    pub(super) fn try_update<R>(&self, update: impl FnOnce(&mut T) -> R) -> Option<R> {
         if self.state.load(Relaxed) != 2
             || self.state.compare_exchange(2, 1, Acquire, Relaxed).is_err()
         {
-            return false;
+            return None;
         }
         // The claim excludes all other accesses to the value.
-        let updated = unsafe { &mut *self.value.get() }.as_mut().is_some_and(update);
+        let updated = unsafe { &mut *self.value.get() }.as_mut().map(update);
         self.state.store(2, Release);
         updated
     }
@@ -510,7 +515,7 @@ struct Open {
     reset: u64,
     cursor: Cursor,
     index_cache: Option<IndexCache>,
-    reader_versions: Option<super::readers::WalkVersions>,
+    reader_versions: Option<WalkVersions>,
     mapping: u64,
     writer_start: u64,
     inputs: Option<WalkInputs>,
@@ -529,10 +534,9 @@ struct Open {
 pub(in crate::gpu) struct Closed {
     pub(super) id: WalkId,
     pub(super) bytes: Range<u64>,
-    pub(super) predicted: Option<PredictedWalk>,
+    pub(super) predicted: Option<ClosedPrediction>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
-    pub(super) run_members: Option<Vec<super::runs::TitleMember>>,
     pub(super) issues_full: bool,
     members: u64,
     edited: bool,
@@ -542,6 +546,21 @@ pub(in crate::gpu) struct Closed {
     reset: u64,
     // Set only on a second-family span. The first family leaves it empty.
     fam2: Option<std::sync::Arc<fam2::Span>>,
+}
+
+pub(super) struct ClosedPrediction {
+    pub(super) walk: PredictedWalk<Option<Projection>>,
+    pub(super) run_members: Option<Vec<super::runs::TitleMember>>,
+}
+
+impl ClosedPrediction {
+    pub(super) fn members(&self) -> &GameField<Vec<PredictedMember<Option<Projection>>>> {
+        self.walk.members()
+    }
+
+    fn read_submitted_arguments(&mut self, memory: &GameMemory<'_>) {
+        self.walk.read_submitted_arguments(memory);
+    }
 }
 
 pub(in crate::gpu) struct Sealed {
@@ -1498,8 +1517,9 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             }
         });
         reader.prediction(false, || {
-            let mut predicted = predict_with_cache(
-                inputs, &GameMaps, verified_cache, &open.instance_locations, open.reader_versions.as_ref(),
+            let mut predicted = predict_with_projection(
+                inputs, &GameMaps, verified_cache, &open.instance_locations,
+                WalkVersions::project_members(open.reader_versions.as_ref()),
             )
                 .with_blend_runs(blend_runs);
             predicted.attachments = open.attachments;
@@ -1516,10 +1536,9 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     Ok(Some(Closed {
         id: open.id,
         bytes,
-        predicted,
+        predicted: predicted.map(|walk| ClosedPrediction { walk, run_members }),
         sample: open.sample,
         issues: std::mem::take(&mut open.issues),
-        run_members,
         issues_full: open.issues_full,
         members,
         edited,
@@ -1833,17 +1852,16 @@ impl Invocation {
 }
 
 #[cfg(test)]
-pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
+pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>) -> Invocation {
     let book = Book::new();
     let bytes = 0x1000..0x1014;
     let writer_end = book.writer_next.load(Relaxed);
     let walk = Closed {
         id: WalkId { epoch: 0, producer: 2, activation: 3 },
         bytes: bytes.clone(),
-        predicted: Some(predicted),
+        predicted: Some(ClosedPrediction { walk: predicted, run_members: None }),
         sample: None,
         issues: vec![Issue { bit: 0, packet: bytes.start }],
-        run_members: None,
         issues_full: false,
         members: 1,
         edited: false,

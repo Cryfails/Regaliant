@@ -348,6 +348,9 @@ fn open_slots(table: &[Mailbox<Open>], producer: u64) -> impl Iterator<Item = &M
 
 /// A fiber ended or moved. Its open spans cannot close.
 pub(super) fn cancel(producer: u64) {
+    if OPEN_COUNT.load(Relaxed) == 0 {
+        return;
+    }
     let Some(table) = OPEN.get() else { return };
     for slot in open_slots(table, producer) {
         if slot.take_if(|open| open.producer == producer).is_some() {

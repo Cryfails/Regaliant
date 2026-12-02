@@ -15567,7 +15567,9 @@ pub(crate) fn c42_slot() -> (u64, u64) {
 /// Lane SLT (`tune core2_c42` 2 and up, counting): the committer's batch-slot waits by who holds the waited
 /// batch. Indices: see the `X_` constants; the last four (levels 3 and 4) are free slots picked, slots made,
 /// slots now and the cap.
-static C42X: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// After those: the slot limit, and the committer's own batches in flight at a close (sum, count, most;
+/// levels 3 and 4).
+static C42X: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 const X_NOSUB_NS: usize = 0;
 const X_NOSUB_N: usize = 1;
 const X_DONE_NS: usize = 2;
@@ -15589,6 +15591,10 @@ const X_FREE_PICK: usize = 17;
 const X_MADE: usize = 18;
 const X_SLOTS_NOW: usize = 19;
 const X_CAP: usize = 20;
+const X_LIMIT: usize = 21;
+const X_INFL_SUM: usize = 22;
+const X_INFL_N: usize = 23;
+const X_INFL_MAX: usize = 24;
 /// Lane SLT: slots the committer made at levels 3 and 4 since the start (not reset: they stay).
 static C42_MADE_ALL: AtomicU64 = AtomicU64::new(0);
 /// The latest main-queue batch (sequence, value) that waits on the compute timeline, and the latest that
@@ -15640,12 +15646,15 @@ fn c42x_ring_report(flips: f64, lvl: u64) -> String {
     }
     let x = |i: usize| C42X[i].load(Ordering::Relaxed);
     format!(
-        "; committer ring (tune core2_c42 3/4): slots now {} (cap {}), free slots picked a flip {:.1}, slots made a flip {:.2}, slots made in all {}",
+        "; committer ring (tune core2_c42 3/4): slots now {} (cap {}, slot limit {}), free slots picked a flip {:.1}, slots made a flip {:.2}, slots made in all {}, committer batches in flight at a close (mean {:.1}, most {})",
         x(X_SLOTS_NOW),
         x(X_CAP),
+        x(X_LIMIT),
         x(X_FREE_PICK) as f64 / flips,
         x(X_MADE) as f64 / flips,
-        C42_MADE_ALL.load(Ordering::Relaxed)
+        C42_MADE_ALL.load(Ordering::Relaxed),
+        if x(X_INFL_N) == 0 { 0.0 } else { x(X_INFL_SUM) as f64 / x(X_INFL_N) as f64 },
+        x(X_INFL_MAX)
     )
 }
 
@@ -19429,6 +19438,7 @@ impl Exec {
             }
             C42X[X_SLOTS_NOW].store(self.slots.len() as u64, Ordering::Relaxed);
             C42X[X_CAP].store(cap as u64, Ordering::Relaxed);
+            C42X[X_LIMIT].store(self.slot_limit as u64, Ordering::Relaxed);
         }
         // The slot's previous batch must have been released before reuse: its
         // GPU work completed and the slot reset by its queue's releaser
@@ -20191,6 +20201,12 @@ impl Exec {
         }
         (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
         self.slots[i].seq = seq;
+        if super::tune::core2_c42() >= 3 && self.c42_committer() {
+            let k = self.slots.iter().filter(|s| s.seq != 0 && !slot_free(s)).count() as u64;
+            C42X[X_INFL_SUM].fetch_add(k, Ordering::Relaxed);
+            C42X[X_INFL_N].fetch_add(1, Ordering::Relaxed);
+            C42X[X_INFL_MAX].fetch_max(k, Ordering::Relaxed);
+        }
         self.open_gen.store(u64::MAX, Ordering::SeqCst);
         if !self.fe2_up.is_empty() {
             if !pre_on_c {

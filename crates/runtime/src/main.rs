@@ -411,6 +411,49 @@ pub fn keep_run(reason: &str) {
     }
 }
 
+#[derive(Default)]
+struct ControlPoll {
+    offset: u64,
+    dump: Option<gpu::native_observe::DumpRequest>,
+    unread: String,
+    capture_failed: bool,
+}
+
+impl ControlPoll {
+    fn service_dump(&mut self) -> Option<bool> {
+        use gpu::native_observe::{try_dump, DumpProgress};
+        let Some(request) = self.dump.as_ref() else { return Some(true) };
+        let published = match try_dump(run_dir(), request) {
+            DumpProgress::Closing => return None,
+            DumpProgress::Published(path) => {
+                info!("control: native capture {}", path.display());
+                true
+            }
+            DumpProgress::Failed(reason) => {
+                warn!("control: native dump {} epoch {} failed: {reason}", request.label, request.epoch);
+                self.capture_failed = true;
+                false
+            }
+        };
+        self.dump = None;
+        Some(published)
+    }
+
+    fn blocked_after_dump_failure(&self, line: &str) -> bool {
+        if !self.capture_failed {
+            return false;
+        }
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some("native"), Some("arm")) | (Some("profile"), _) => true,
+            (Some("native"), Some("reference")) => words.next() == Some("on"),
+            (Some("tune"), Some("native_observe")) => words.next().is_some_and(|value| value != "0"),
+            (Some("note"), Some("ak")) => words.next() == Some("done"),
+            _ => false,
+        }
+    }
+}
+
 /// Development control channel (`--control <file>`): executes complete lines
 /// appended to the file since the last poll.
 ///   press <buttons> [hold]   e.g. `press down`, `press cross 10`, `press ls_up+r1 30`; the hold
@@ -444,29 +487,27 @@ pub fn keep_run(reason: &str) {
 ///   poke <addr> <u64> [<mask>]  write guest memory (experiments; logged)
 ///   note <text>              log the text (a marker for scripted runs)
 ///   quit                     orderly shutdown
-fn poll_control(path: &Path, offset: &mut u64) {
+fn poll_control(path: &Path, state: &mut ControlPoll) {
     use gpu::native_observe as obs;
     use std::io::{Read, Seek, SeekFrom};
-    if obs::boot_level() != 0 {
-        if let Some(dir) = run_dir() {
-            match obs::poll_dump(dir) {
-                Ok(Some(file)) => info!("control: native capture {}", file.display()),
-                Ok(None) => {}
-                Err(e) => warn!("control: native dump: {e}"),
-            }
-        }
+    if state.service_dump().is_none() {
+        return;
     }
-    // Lines the title's automation asked for first (`INJECTED`).
-    let mut buf: String = std::mem::take(&mut *INJECTED.lock()).into_iter().map(|l| l + "\n").collect();
+    let mut buf = std::mem::take(&mut state.unread);
+    // Keep any saved suffix before title automation and control-file input.
+    for line in std::mem::take(&mut *INJECTED.lock()) {
+        buf.push_str(&line);
+        buf.push('\n');
+    }
     if let Ok(mut f) = std::fs::File::open(path) {
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < *offset {
-            *offset = 0; // truncated: start over
+        if len < state.offset {
+            state.offset = 0; // truncated: start over
         }
         let mut file = String::new();
-        if len > *offset && f.seek(SeekFrom::Start(*offset)).is_ok() && f.read_to_string(&mut file).is_ok() {
+        if len > state.offset && f.seek(SeekFrom::Start(state.offset)).is_ok() && f.read_to_string(&mut file).is_ok() {
             if let Some(end) = file.rfind('\n') {
-                *offset += end as u64 + 1;
+                state.offset += end as u64 + 1;
                 buf.push_str(&file[..=end]);
             }
         }
@@ -474,7 +515,16 @@ fn poll_control(path: &Path, offset: &mut u64) {
     if buf.is_empty() {
         return;
     }
-    for line in buf.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    let mut lines = buf.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if state.blocked_after_dump_failure(line) {
+            warn!("control: '{line}': capture sequence failed after native dump");
+            continue;
+        }
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -1041,7 +1091,23 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         Ok(())
                     }
                     Some("stop") => Err("native stop requires an observation boot and no extra arguments".into()),
-                    Some("dump") if parts.next().is_none() => obs::request_dump(),
+                    Some("dump") if parts.next().is_none() => match obs::request_dump() {
+                        Ok(request) => {
+                            state.dump = request;
+                            match state.service_dump() {
+                                Some(true) => Ok(()),
+                                Some(false) => continue,
+                                None => {
+                                    state.unread = lines.collect();
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            state.capture_failed |= obs::boot_level() != 0;
+                            Err(e)
+                        }
+                    },
                     _ => Err(USAGE.into()),
                 }
             }
@@ -2895,7 +2961,7 @@ This happens when other software takes that range. Restart the PC and try again.
     .expect("spawn main thread");
 
     let start = Instant::now();
-    let mut control = cfg.control.clone().map(|p| (p, 0u64));
+    let mut control = cfg.control.clone().map(|p| (p, ControlPoll::default()));
     let mut ticks = 0u64;
     // Boot watch (`DS_BOOT_WATCH=<s>`, default 15, 0 off): a boot that has
     // flipped no frame by then dumps the guest thread stacks once (some
@@ -2943,8 +3009,8 @@ This happens when other software takes that range. Restart the PC and try again.
             titlemem::tick(start.elapsed().as_secs());
         }
         crate::log::try_flush();
-        if let Some((path, offset)) = control.as_mut() {
-            poll_control(path, offset);
+        if let Some((path, state)) = control.as_mut() {
+            poll_control(path, state);
         }
         if gpu::vk::window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("window closed by user");

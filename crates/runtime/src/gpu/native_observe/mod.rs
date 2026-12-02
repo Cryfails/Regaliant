@@ -921,7 +921,6 @@ struct Window {
     pre_status: Option<StatusSample>,
     post_status: Option<StatusSample>,
     invalid_level: bool,
-    dump_requested: bool,
 }
 
 struct Control {
@@ -937,6 +936,7 @@ struct Control {
     dropped_changes: u64,
     sampler: Option<JoinHandle<()>>,
     window: Option<Window>,
+    published_epoch: Option<u32>,
 }
 
 fn build_revision() -> (String, u64) {
@@ -976,6 +976,7 @@ fn start_boot(boot_level: u64) {
         dropped_changes: 0,
         sampler: None,
         window: None,
+        published_epoch: None,
     }));
     signature::price();
 }
@@ -1052,7 +1053,7 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
         reset_tick: 0, report_tick: 0, stop_tick: 0,
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
         pre_status: None, post_status: None,
-        invalid_level: false, dump_requested: false,
+        invalid_level: false,
     });
     Ok(())
 }
@@ -1611,35 +1612,52 @@ fn publish(
     Ok(path)
 }
 
-pub(crate) fn request_dump() -> Result<(), String> {
-    let mut c = test_boot()?;
-    let win = c.window.as_mut().filter(|w| w.stop_tick != 0).ok_or_else(|| "native stop is required before dump".to_owned())?;
-    win.dump_requested = true;
-    Ok(())
+pub(crate) struct DumpRequest {
+    pub(crate) label: &'static str,
+    pub(crate) epoch: u32,
+    requested: std::time::Instant,
 }
 
-pub(crate) fn dump(dir: &Path) -> Result<PathBuf, String> {
-    try_dump(dir, false)?.ok_or_else(|| "native capture is still closing".into())
+pub(crate) enum DumpProgress {
+    Closing,
+    Published(PathBuf),
+    Failed(String),
 }
 
-pub(crate) fn poll_dump(dir: &Path) -> Result<Option<PathBuf>, String> {
-    if CONTROL.get().is_none() {
-        return Ok(None);
+// None is a receipt for the last armed epoch, which already published.
+pub(crate) fn request_dump() -> Result<Option<DumpRequest>, String> {
+    let c = test_boot()?;
+    match c.window.as_ref() {
+        Some(win) if win.stop_tick != 0 => Ok(Some(DumpRequest {
+            label: win.label,
+            epoch: win.epoch,
+            requested: std::time::Instant::now(),
+        })),
+        None if c.published_epoch == Some(c.epoch) => Ok(None),
+        _ => Err("native stop is required before dump".into()),
     }
-    try_dump(dir, true)
 }
 
-fn try_dump(dir: &Path, requested_only: bool) -> Result<Option<PathBuf>, String> {
-    let mut c = test_boot()?;
-    let Some(win) = c.window.as_ref().filter(|w| w.stop_tick != 0 && (!requested_only || w.dump_requested)) else { return Ok(None) };
+pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgress {
+    let Some(dir) = dir else { return DumpProgress::Failed("run directory is unavailable".into()) };
+    let mut c = match test_boot() {
+        Ok(c) => c,
+        Err(e) => return DumpProgress::Failed(e),
+    };
+    let Some(win) = c.window.as_ref().filter(|w| w.stop_tick != 0 && w.epoch == request.epoch) else {
+        return DumpProgress::Failed("the requested stopped epoch is unavailable".into());
+    };
+    if request.requested.elapsed() >= std::time::Duration::from_secs(5) {
+        return DumpProgress::Failed("timed out waiting for capture producers to close".into());
+    }
     let storage = STORAGE.get().unwrap();
     if !quiescent(storage, win) {
-        return Ok(None);
+        return DumpProgress::Closing;
     }
     let reference_state = REFERENCE.get().unwrap();
     let mut r = reference_state.lock().unwrap();
     if r.capturing {
-        return Ok(None);
+        return DumpProgress::Closing;
     }
     // The sampler is no longer saving this window. Let it keep sampling
     // without holding its mutex while the file is serialized.
@@ -1655,12 +1673,10 @@ fn try_dump(dir: &Path, requested_only: bool) -> Result<Option<PathBuf>, String>
     match result {
         Ok(path) => {
             storage.banks[DETAIL].clear();
+            c.published_epoch = Some(request.epoch);
             c.window = None;
-            Ok(Some(path))
+            DumpProgress::Published(path)
         }
-        Err(e) => {
-            c.window.as_mut().unwrap().dump_requested = false;
-            Err(e)
-        }
+        Err(e) => DumpProgress::Failed(e),
     }
 }

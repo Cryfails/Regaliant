@@ -295,6 +295,9 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
     }
     if !segs.iter().any(|s| s.packed.is_some()) {
         release_segs(segs);
+        if why.is_empty() {
+            why = "mixed piece: no segment recorded (committer packets only)";
+        }
         return RecOut::nothing(p.from, why);
     }
     if stopped.is_none() {

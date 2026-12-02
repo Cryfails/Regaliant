@@ -10,6 +10,18 @@ use super::span::{self, Invocation, Submitted, WalkId};
 
 pub(super) const MAX_MEMBERS: u64 = 32_768;
 const MAX_PACKETS: usize = 32_768;
+static LIVE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub(in crate::gpu) fn executions_active() -> bool {
+    LIVE_EXECUTIONS.load(Relaxed) != 0
+}
+
+#[inline(always)]
+pub(super) fn recording_packets() -> bool {
+    executions_active() && span::witnesses_active()
+}
+
 pub(super) static PENDING: AtomicU64 = AtomicU64::new(0);
 pub(super) static DROPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static DISCARDS: AtomicU64 = AtomicU64::new(0);
@@ -162,6 +174,7 @@ pub(in crate::gpu) struct Execution {
 
 impl Execution {
     pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32) -> Self {
+        LIVE_EXECUTIONS.fetch_add(1, Relaxed);
         Self {
             submitted,
             ordinal,
@@ -198,6 +211,7 @@ impl Execution {
 
 impl Drop for Execution {
     fn drop(&mut self) {
+        LIVE_EXECUTIONS.fetch_sub(1, Relaxed);
         if !span::witnesses_active() {
             return;
         }
@@ -305,7 +319,7 @@ impl Drop for Scope {
 
 #[inline(always)]
 pub(in crate::gpu) fn wants_operands() -> bool {
-    span::witnesses_active()
+    recording_packets()
         && PACKET.with(|p| {
             p.borrow()
                 .as_ref()
@@ -364,7 +378,7 @@ pub(in crate::gpu) struct Batch {
 
 impl Batch {
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
-        if !span::witnesses_active() {
+        if !recording_packets() {
             return;
         }
         PACKET.with(|current| {

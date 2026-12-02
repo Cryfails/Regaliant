@@ -244,8 +244,10 @@ const WK_REDO: u8 = 3;
 const WK_POKE: u8 = 4;
 const WK_TIMEOUT: u8 = 5;
 const WK_OTHER: u8 = 6;
-const WK_N: usize = 7;
-const WK_NAMES: [&str; WK_N] = ["finish", "complete", "cycle", "redo_after", "poke", "timeout", "other"];
+/// `tune core2_take` 3: a recorder that claimed woke the next one.
+const WK_CHAIN: u8 = 7;
+const WK_N: usize = 8;
+const WK_NAMES: [&str; WK_N] = ["finish", "complete", "cycle", "redo_after", "poke", "timeout", "other", "chain"];
 static WAKE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(WK_OTHER);
 /// Recorder scans that found nothing, by what woke them.
 static EMPTY_BY: [std::sync::atomic::AtomicU64; WK_N] = [const { std::sync::atomic::AtomicU64::new(0) }; WK_N];
@@ -258,6 +260,33 @@ fn wake_all(cause: u8) {
     } else {
         CV_C.notify_all();
         CV_R.notify_all();
+    }
+}
+
+/// `tune core2_take` 3 with `core2_fuse` 1 and `core2_wake` 1 or more: one recorder is woken a wake, and a
+/// recorder that claims wakes the next.
+#[inline]
+fn one_on() -> bool {
+    take_lvl() >= 3 && super::super::tune::core2_fuse() != 0 && super::super::tune::core2_wake() >= 1
+}
+
+/// Wakes one recorder (`one_on`), tagged with its cause.
+fn wake_one_recorder(cause: u8) {
+    WAKE_LAST.store(cause, Ordering::Relaxed);
+    TB_ONE.fetch_add(1, Ordering::Relaxed);
+    if cause == WK_CHAIN {
+        TB_CHAIN.fetch_add(1, Ordering::Relaxed);
+    }
+    CV_R.notify_one();
+}
+
+/// The wake after the planner published pieces: the committer, and the recorders (`one_on`: one of them).
+fn wake_cycle() {
+    if one_on() {
+        wake_committer(WK_CYCLE);
+        wake_one_recorder(WK_CYCLE);
+    } else {
+        wake_all(WK_CYCLE);
     }
 }
 
@@ -524,7 +553,8 @@ pub fn take_report(flips: f64, hz: f64, rest_ms: f64) -> Option<String> {
     let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
     let counted = HW_N.iter().chain(HELD_N.iter()).chain(TK.iter()).any(|a| c(a) != 0);
     let batched = [&TB_TAKES, &TB_PIECES, &TB_BACK, &TB_WAKES, &TB_FLOORS].iter().any(|a| c(*a) != 0);
-    if lvl == 0 && !counted {
+    let one = c(&TB_ONE) != 0 || c(&TB_CHAIN) != 0;
+    if lvl == 0 && !counted && !batched && !one {
         return None;
     }
     let ms = |cyc: u64| cyc as f64 * 1e3 / hz / flips;
@@ -565,6 +595,13 @@ pub fn take_report(flips: f64, hz: f64, rest_ms: f64) -> Option<String> {
             c(&TB_FLOORS) as f64 / flips
         ));
     }
+    if lvl >= 3 || one {
+        out.push_str(&format!(
+            "; recorder wakes a flip (tune core2_take 3): one recorder {:.1}, chain {:.1}",
+            c(&TB_ONE) as f64 / flips,
+            c(&TB_CHAIN) as f64 / flips
+        ));
+    }
     Some(out)
 }
 
@@ -575,7 +612,11 @@ pub fn fuse_report(flips: f64) -> String {
 
 /// The wake and take-wait counters of Y.4 for the `core2` line. `hz`: TSC cycles a second.
 pub fn wake_report(flips: f64, hz: f64) -> String {
-    let e: Vec<String> = (0..WK_N).map(|k| format!("{} {:.1}", WK_NAMES[k], EMPTY_BY[k].load(Ordering::Relaxed) as f64 / flips)).collect();
+    // (The "chain" field only when a scan was woken by a chain wake: the line is as before at `tune core2_take` below 3.)
+    let e: Vec<String> = (0..WK_N)
+        .filter(|&k| k != WK_CHAIN as usize || EMPTY_BY[k].load(Ordering::Relaxed) != 0)
+        .map(|k| format!("{} {:.1}", WK_NAMES[k], EMPTY_BY[k].load(Ordering::Relaxed) as f64 / flips))
+        .collect();
     let t: Vec<String> = (0..TW_N)
         .map(|k| format!("{} {:.1} ({:.2} ms)", TW_NAMES[k], TW_COUNT[k].load(Ordering::Relaxed) as f64 / flips, TW_CYCLES[k].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips))
         .collect();
@@ -756,7 +797,11 @@ fn finish_wake(recorders: bool, left: usize) {
         return;
     }
     if recorders {
-        wake_recorders(WK_FINISH);
+        if one_on() {
+            wake_one_recorder(WK_FINISH);
+        } else {
+            wake_recorders(WK_FINISH);
+        }
     }
     // (The planner waits only at the cap.)
     if left < super::super::tune::core2_cap().max(1) as usize {
@@ -933,6 +978,9 @@ static TB_PIECES: AtomicU64 = AtomicU64::new(0);
 static TB_BACK: AtomicU64 = AtomicU64::new(0);
 static TB_WAKES: AtomicU64 = AtomicU64::new(0);
 static TB_FLOORS: AtomicU64 = AtomicU64::new(0);
+// `tune core2_take` 3: the recorder wakes made as a single wake, and those made by a claiming recorder (chain).
+static TB_ONE: AtomicU64 = AtomicU64::new(0);
+static TB_CHAIN: AtomicU64 = AtomicU64::new(0);
 
 /// The committer took a piece from its batch (no lock).
 pub fn note_batch_piece() {
@@ -947,7 +995,11 @@ pub fn note_floor_deferred() {
 /// The committer woke the recorders for a finished barrier piece, outside the lock (its pop will not).
 pub fn finish_wake_now() {
     TB_WAKES.fetch_add(1, Ordering::Relaxed);
-    wake_recorders(WK_FINISH);
+    if one_on() {
+        wake_one_recorder(WK_FINISH);
+    } else {
+        wake_recorders(WK_FINISH);
+    }
 }
 
 /// Moves the committer's wait span to column `col` (`u8::MAX`: none): the span going on ends when the
@@ -1279,7 +1331,13 @@ pub fn note_barrier_wait() {
 pub fn poke() {
     match super::super::tune::core2_wake() {
         0 => wake_all(WK_POKE),
-        1 => wake_recorders(WK_POKE),
+        1 => {
+            if one_on() {
+                wake_one_recorder(WK_POKE);
+            } else {
+                wake_recorders(WK_POKE);
+            }
+        }
         // (A promise matters to a scan only while a hold waits for one.)
         _ => {
             if UNLIFTED.load(Ordering::Relaxed) > 0 {
@@ -1561,6 +1619,11 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                     lc(LC_BEHIND_LIFTED);
                 }
                 held(HS_CLAIMED, th);
+                if one_on() {
+                    // (`tune core2_take` 3: the pieces behind this one may be claimable too: the next recorder
+                    // is woken, not all of them.)
+                    wake_one_recorder(WK_CHAIN);
+                }
                 return Some(Claim { gn, piece: e.piece.clone(), s0, view, foreign: e.foreign.clone() });
             }
             if lead_skipped {
@@ -1861,7 +1924,7 @@ pub fn reset() {
     for c in FL_BY.iter().chain([&FL_AGE, &FL_N, &OLDV_AGE, &OLDV_DST, &OLDV_LEN, &OLDV_N, &OLD8_N, &OLD8_HELD, &OLD8_DONE]) {
         c.store(0, Ordering::Relaxed);
     }
-    for c in HW_NS.iter().chain(HW_N.iter()).chain(HELD_NS.iter()).chain(HELD_N.iter()).chain(TK.iter()).chain([&TB_TAKES, &TB_PIECES, &TB_BACK, &TB_WAKES, &TB_FLOORS]) {
+    for c in HW_NS.iter().chain(HW_N.iter()).chain(HELD_NS.iter()).chain(HELD_N.iter()).chain(TK.iter()).chain([&TB_TAKES, &TB_PIECES, &TB_BACK, &TB_WAKES, &TB_FLOORS, &TB_ONE, &TB_CHAIN]) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -2158,7 +2221,7 @@ pub fn cycle() -> bool {
             pl.out.clear();
         }
     }
-    wake_all(WK_CYCLE);
+    wake_cycle();
     true
 }
 
@@ -2502,7 +2565,7 @@ impl Planner {
         if published {
             FLUSHES.fetch_add(1, Ordering::Relaxed);
             FLUSHED.fetch_add(n, Ordering::Relaxed);
-            wake_all(WK_CYCLE);
+            wake_cycle();
         }
     }
 

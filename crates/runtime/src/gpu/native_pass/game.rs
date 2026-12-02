@@ -410,6 +410,154 @@ fn state_run(
     GameField::sampled(run, STATE)
 }
 
+const BLEND_TECHNIQUE: TraceId = TraceId::new("technique_blend_record", 0xa84e3b);
+const BLEND_PRESET: TraceId = TraceId::new("renderer_blend_preset", 0xa84e66);
+const BLEND_FIVE: TraceId = TraceId::new("five_target_blend_record", 0xa84e8e);
+const BLEND_MATERIAL: TraceId = TraceId::new("published_material_blend_record", 0xa83964);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BlendRecord {
+    Broadcast(u32),
+    Five([u32; 5]),
+}
+
+impl BlendRecord {
+    pub(super) fn control(self, target: usize) -> Option<u32> {
+        match self {
+            Self::Broadcast(word) => Some(word),
+            // The five-target setter leaves the remaining slots inherited.
+            Self::Five(words) => words.get(target).copied(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlendInputs {
+    pub(super) record: GameField<BlendRecord>,
+    pub(super) write_masks: GameField<u32>,
+}
+
+impl BlendInputs {
+    pub(super) fn unreadable(trace: TraceId) -> Self {
+        Self {
+            record: GameField::Unreadable(trace),
+            write_masks: GameField::Unreadable(trace),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlendRun {
+    pub(super) first: usize,
+    pub(super) inputs: BlendInputs,
+}
+
+fn read_blend_record(memory: &GameMemory<'_>, source: u64, trace: TraceId) -> BlendInputs {
+    // The title stores controls in the upper dwords of its setter records.
+    // No register identifiers, packets or indirect register arrays are used.
+    let value = if trace == BLEND_FIVE {
+        memory.scalar::<40>(source, 4).map(|bytes| {
+            let blend = std::array::from_fn(|target| {
+                let offset = target * 8;
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+            });
+            let masks = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+            (BlendRecord::Five(blend), masks)
+        })
+    } else {
+        memory.scalar::<8>(source, 4).map(|bytes| {
+            let blend = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let masks = u32::from_le_bytes(bytes[4..].try_into().unwrap());
+            (BlendRecord::Broadcast(blend), masks)
+        })
+    };
+    match value {
+        Some((record, write_masks)) => BlendInputs {
+            record: GameField::Read(record),
+            write_masks: GameField::Read(write_masks),
+        },
+        None => BlendInputs::unreadable(trace),
+    }
+}
+
+fn material_blend(
+    memory: &GameMemory<'_>,
+    material: u64,
+    technique: i32,
+    renderer: &mut Option<Option<u64>>,
+    image_base: impl FnOnce() -> u64,
+) -> BlendInputs {
+    let Some(kinds) = memory.scalar::<16>(material, 0x3d8) else {
+        return BlendInputs::unreadable(TraceId::new("material_blend_kind", 0xa84e44));
+    };
+    let (trace, offset) = if u32::from_le_bytes(kinds[12..16].try_into().unwrap()) == 7 {
+        (BLEND_PRESET, if matches!(technique, 4 | 7) { 0x40 } else { 0x28 })
+    } else if u32::from_le_bytes(kinds[..4].try_into().unwrap()) == 7 {
+        (BLEND_FIVE, 0xfc)
+    } else {
+        return material.checked_add(0x4b8).map_or(
+            BlendInputs::unreadable(BLEND_MATERIAL),
+            |source| read_blend_record(memory, source, BLEND_MATERIAL),
+        );
+    };
+    let renderer = *renderer.get_or_insert_with(|| {
+        memory.scalar(image_base(), 0x2f0a5f8).map(u64::from_le_bytes).filter(|&p| p != 0)
+    });
+    renderer.and_then(|p| p.checked_add(offset)).map_or(
+        BlendInputs::unreadable(trace),
+        |source| read_blend_record(memory, source, trace),
+    )
+}
+
+pub(super) fn read_blend_runs(
+    scope: &GameScope,
+    memory: &GameMemory<'_>,
+    members: &GameField<Vec<Member>>,
+    metadata: u64,
+    material_count: u16,
+    image_base: impl Fn() -> u64,
+) -> GameField<Vec<BlendRun>> {
+    let read = || -> Result<Vec<BlendRun>, TraceId> {
+        let members = members.get()?;
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let technique = memory.scalar(scope.ctx, 0x138).map(i32::from_le_bytes).ok_or(TECHNIQUE)?;
+        if technique == 10 {
+            let inputs = memory.scalar(scope.ctx, 0x128).map(u64::from_le_bytes).map_or(
+                BlendInputs::unreadable(BLEND_TECHNIQUE),
+                |source| read_blend_record(memory, source, BLEND_TECHNIQUE),
+            );
+            return Ok(vec![BlendRun { first: 0, inputs }]);
+        }
+
+        let tables = memory.scalar::<24>(metadata, 0).ok_or(MATERIAL)?;
+        let starts = u64::from_le_bytes(tables[..8].try_into().unwrap());
+        let pointers = u64::from_le_bytes(tables[16..24].try_into().unwrap());
+        let starts = read_starts(memory, Some(starts), Some(material_count), MATERIAL)?;
+        let (mut next, mut previous) = (0, None);
+        let mut renderer = None;
+        let mut runs = Vec::new();
+        for (first, member) in members.iter().enumerate() {
+            let ordinal = advance_run(&starts, &mut next, member.visible.bit);
+            if first != 0 && ordinal == previous {
+                continue;
+            }
+            previous = ordinal;
+            let material = ordinal
+                .and_then(|run| memory.scalar(pointers, 8 * run as u64))
+                .map(u64::from_le_bytes);
+            let inputs = material.filter(|&p| p != 0).map_or(
+                BlendInputs::unreadable(MATERIAL),
+                |material| material_blend(memory, material, technique, &mut renderer, &image_base),
+            );
+            runs.push(BlendRun { first, inputs });
+        }
+        Ok(runs)
+    };
+    read().map_or_else(GameField::Unreadable, GameField::Read)
+}
+
 fn advance_run(starts: &[u16], next: &mut usize, bit: u16) -> Option<usize> {
     while starts.get(*next).is_some_and(|&start| start <= bit) {
         *next += 1;
@@ -716,6 +864,36 @@ pub(super) fn count_candidates(
 #[cfg(test)]
 mod native_pass_visibility_tests {
     use super::*;
+
+    #[test]
+    fn five_target_blend_leaves_other_controls_unreadable() {
+        let controls = [0x2000_0040u32, 0x2010_0100, 0x4000_0320, 0x8000_0040, 0x2000_0300];
+        let mask = 0x1234_5678u32;
+        let src = 0x4000 + 0xfc;
+        let read = |address, out: &mut [u8]| {
+            match address {
+                0x33d8 => {
+                    out.fill(0);
+                    out[..4].copy_from_slice(&7u32.to_le_bytes());
+                }
+                0x2f0b5f8 => out.copy_from_slice(&0x4000u64.to_le_bytes()),
+                at if at == src + 4 => {
+                    // Register identifiers are deliberately unrelated to target slots.
+                    out.fill(0xff);
+                    for (i, control) in controls.iter().enumerate() {
+                        out[i * 8..i * 8 + 4].copy_from_slice(&control.to_le_bytes());
+                    }
+                    out[36..40].copy_from_slice(&mask.to_le_bytes());
+                }
+                _ => return None,
+            }
+            Some(())
+        };
+        let input = material_blend(&GameMemory::new(&read), 0x3000, 2, &mut None, || 0x1000);
+        assert_eq!(input.record, GameField::Read(BlendRecord::Five(controls)));
+        assert_eq!(input.write_masks, GameField::Read(mask));
+        assert_eq!(input.record.get().unwrap().control(5), None);
+    }
 
     #[test]
     fn visible_sample_ignores_empty_masks_and_padding() {

@@ -1,13 +1,17 @@
 //! One-way comparison of frozen title predictions with terminal old-core receipts.
 
 use std::fmt::{Debug, Write};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use super::game::{TraceId, INSTANCE_BINDING};
-use super::predict::PredictedWalk;
+use super::game::{BlendInputs, TraceId, INSTANCE_BINDING};
+use super::predict::{
+    DEPTH_CLAMP_TRACE, PIPELINE_INPUTS, PS_TRANSLATION_TRACE, PipelineInputs, PredictedWalk,
+    TOPOLOGY_TRACE, VS_TRANSLATION_TRACE,
+};
 use super::span::{Mailbox, Submitted};
-use super::witness::{self, JoinGap, Member, SettledWalk, WitnessField, WitnessGap};
+use super::witness::{self, JoinGap, Member, PixelFallback, SettledWalk, WitnessField, WitnessGap};
 
 const COMPLETIONS: usize = 4096;
 const COMPLETION_PROBES: usize = 16;
@@ -15,11 +19,22 @@ const PARTIAL_CAP: usize = 4096;
 const ARGUMENT_RECORD_FIELDS: std::ops::Range<usize> = 3..8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 enum SourceClass {
-    Title = 1,
-    CardData = 2,
-    Command = 3,
+    Title,
+    CardData,
+    Command,
+    Derived,
+}
+
+impl SourceClass {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Title => "1",
+            Self::CardData => "2",
+            Self::Command => "3",
+            Self::Derived => "derived",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -46,8 +61,13 @@ const fn command(name: &'static str, next_rva: u32) -> Field {
 }
 
 const INSTANCE_LOCATION: usize = 8;
+const PIPELINE_KEY: usize = 14;
+const EXIT_STATE: usize = 23;
+const BLEND_RECORD: usize = 24;
+const WRITE_MASKS: usize = 25;
+const PIPELINE_UNTRACED: std::ops::Range<usize> = 26..30;
 
-const FIELDS: [Field; 24] = [
+const FIELDS: [Field; 30] = [
     field("argument.base", "indirect_descriptor_base", 0xad8c77),
     field("argument.offset", "mask_or_pass_order", 0xad8ef4),
     field("argument.modifier", "selected_stage_version", 0x1d10b70),
@@ -77,7 +97,10 @@ const FIELDS: [Field; 24] = [
         "complete_user_registers_and_formats",
         0x914237,
     ),
-    command("pipeline.key", 0x1d182f0),
+    Field {
+        class: SourceClass::Derived,
+        ..field("pipeline.key", "pipeline_inputs", 0xa84e2f)
+    },
     command("pass.attachments", 0x9113a0),
     command("dynamic.state", 0x911900),
     field("slot.layout", "independent_shader_load_plan", 0xa8248c),
@@ -96,6 +119,12 @@ const FIELDS: [Field; 24] = [
     field("index.count", "prior_effective_index_count", 0xad8e75),
     field("index.width", "prior_effective_index_type", 0xad8e91),
     command("exit.state", 0xad8f19),
+    field("blend.record", "selected_blend_record", 0xa84e2f),
+    field("write.masks", "selected_target_write_mask", 0x91165a),
+    command("pipeline.topology", TOPOLOGY_TRACE.next_rva),
+    command("pipeline.depth_clamp", DEPTH_CLAMP_TRACE.next_rva),
+    Field { name: "pipeline.vertex_translation", trace: VS_TRANSLATION_TRACE, class: SourceClass::Derived },
+    Field { name: "pipeline.pixel_translation", trace: PS_TRANSLATION_TRACE, class: SourceClass::Derived },
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -153,6 +182,10 @@ pub(super) struct Counts {
     incomplete: u64,
     unmatched: [u64; JoinGap::NAMES.len()],
     repeated_invocations: u64,
+    pipeline_readable: [u64; PIPELINE_INPUTS + 1],
+    pipeline_fired: u64,
+    pipeline_inherited: u64,
+    pipeline_known: u64,
 }
 
 impl Counts {
@@ -174,6 +207,10 @@ impl Counts {
             incomplete: 0,
             unmatched: [0; JoinGap::NAMES.len()],
             repeated_invocations: 0,
+            pipeline_readable: [0; PIPELINE_INPUTS + 1],
+            pipeline_fired: 0,
+            pipeline_inherited: 0,
+            pipeline_known: 0,
         }
     }
 }
@@ -295,8 +332,14 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     out.lower_unmatched += lower.saturating_sub(join.pairs.len() as u64);
     let mut pairs = join.pairs.iter().peekable();
     let mut rollup = [None; FIELDS.len()];
+    let pipeline = predicted.pipeline();
+    let missing_blend = BlendInputs::unreadable(
+        pipeline.blend_runs.get().err().unwrap_or(FIELDS[BLEND_RECORD].trace),
+    );
+    let mut blend = missing_blend;
+    let mut blend_runs = pipeline.blend_runs.get().map(|runs| runs.iter()).unwrap_or_default().peekable();
     // Fields without a reader contribute the same outcome for every member.
-    for i in 2..20 {
+    for i in (2..PIPELINE_KEY).chain(PIPELINE_KEY + 1..20).chain(PIPELINE_UNTRACED) {
         if ARGUMENT_RECORD_FIELDS.contains(&i) || i == INSTANCE_LOCATION {
             continue;
         }
@@ -311,6 +354,10 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         } else {
             None
         };
+        if blend_runs.peek().is_some_and(|run| run.first == ordinal) {
+            blend = blend_runs.next().unwrap().inputs;
+        }
+        compare_pipeline(pipeline, blend, paired, settled, &mut rollup, out);
         let arg = member.argument();
         let base = arg.base().get().copied();
         let offset = Ok(u64::from(arg.byte_offset()));
@@ -381,10 +428,85 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
             rollup[index] = Some(rollup[index].map_or(result, |previous| stronger(previous, result)));
         }
     }
-    rollup[FIELDS.len() - 1] = Some(Outcome::NotReadable);
+    rollup[EXIT_STATE] = Some(Outcome::NotReadable);
     for (i, result) in rollup.into_iter().enumerate() {
         if let Some(result) = result {
             out.walks[i].count(result);
+        }
+    }
+}
+
+fn compare_pipeline(
+    pipeline: &PipelineInputs,
+    blend: BlendInputs,
+    paired: Option<&Member>,
+    settled: &SettledWalk,
+    rollup: &mut [Option<Outcome>; FIELDS.len()],
+    out: &mut Counts,
+) {
+    let lower = paired.and_then(|member| member.draw.pipeline.as_ref());
+    if let Some(actual) = lower {
+        out.pipeline_known += 1;
+        out.pipeline_fired += u64::from(actual.fallback == PixelFallback::Fired);
+        out.pipeline_inherited += u64::from(actual.fallback == PixelFallback::Inherited);
+    }
+    out.pipeline_readable[pipeline.readable(blend)] += 1;
+    let controls = blend.record.get().map(|record| {
+        std::array::from_fn::<_, 8, _>(|slot| record.control(slot))
+    });
+    let actual_controls = lower.zip(controls.ok()).map(|(actual, controls)| {
+        std::array::from_fn(|slot| controls[slot].map(|_| actual.blend[slot]))
+    });
+    let leaves = &mut out.leaves;
+    let mut note = |index: usize, outcome: Outcome| {
+        leaves[index].count(outcome);
+        let walk = &mut rollup[index];
+        *walk = Some(walk.map_or(outcome, |previous| stronger(previous, outcome)));
+    };
+    note(BLEND_RECORD, compare_pipeline_field(
+        controls, actual_controls, paired, settled, &mut out.trace[BLEND_RECORD],
+        &mut out.diff[BLEND_RECORD], value_hash,
+    ));
+    note(WRITE_MASKS, compare_pipeline_field(
+        blend.write_masks.get().copied(), lower.map(|actual| actual.write_masks), paired, settled,
+        &mut out.trace[WRITE_MASKS], &mut out.diff[WRITE_MASKS], |&word| u64::from(word),
+    ));
+    note(PIPELINE_KEY, compare_pipeline_field(
+        pipeline.key(blend), lower.map(|actual| actual.key), paired, settled,
+        &mut out.trace[PIPELINE_KEY], &mut out.diff[PIPELINE_KEY], value_hash,
+    ));
+}
+
+fn value_hash(value: &impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
+fn compare_pipeline_field<T: Eq>(
+    game: Result<T, TraceId>,
+    witness: Option<T>,
+    paired: Option<&Member>,
+    settled: &SettledWalk,
+    field_trace: &mut Option<TraceId>,
+    example: &mut Option<Example>,
+    diagnostic: fn(&T) -> u64,
+) -> Outcome {
+    match (game, witness) {
+        (Err(trace), _) => {
+            field_trace.get_or_insert(trace);
+            Outcome::NotReadable
+        }
+        (Ok(_), None) => Outcome::Gap,
+        (Ok(game), Some(witness)) if game == witness => Outcome::Equal,
+        (Ok(game), Some(witness)) => {
+            example.get_or_insert_with(|| Example {
+                key: settled.id(),
+                occurrence: paired.unwrap().occurrence,
+                game: diagnostic(&game),
+                witness: diagnostic(&witness),
+            });
+            Outcome::Different
         }
     }
 }
@@ -431,6 +553,13 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
         "NPASS KEY complete=0 partial={} first=0 repeat=0 stable_repeat=0 changed_repeat=0 stability_unknown={} full_drop={}",
         counts.partial_seen, counts.partial_seen, counts.partial_drop
     );
+    let pipeline_members: u64 = counts.pipeline_readable.iter().sum();
+    let _ = writeln!(
+        rows,
+        "NPASS PIPELINE_FALLBACK sampled={pipeline_members} known={} fired={} inherited={} unknown={}",
+        counts.pipeline_known, counts.pipeline_fired, counts.pipeline_inherited,
+        pipeline_members - counts.pipeline_known,
+    );
     for (i, field) in FIELDS.iter().enumerate() {
         let trace = counts.trace[i].unwrap_or(field.trace);
         for (unit, value) in [("member", counts.leaves[i]), ("walk", counts.walks[i])] {
@@ -439,11 +568,11 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
             } else {
                 "none"
             };
-            let _ = writeln!(
+            let _ = write!(
                 rows,
                 "NPASS FIELD unit={unit} field={} class={} reason={reason} next_rva={:#x} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0",
                 field.name,
-                field.class as u8,
+                field.class.label(),
                 trace.next_rva,
                 value.required(),
                 value.equal,
@@ -451,6 +580,13 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
                 value.not_readable,
                 value.coverage_gap
             );
+            if i == PIPELINE_KEY && unit == "member" {
+                let _ = write!(rows, " inputs_total={PIPELINE_INPUTS}");
+                for (readable, count) in counts.pipeline_readable.iter().enumerate() {
+                    let _ = write!(rows, " inputs_readable_{readable}={count}");
+                }
+            }
+            rows.push('\n');
         }
         let _ = writeln!(
             rows,
@@ -545,6 +681,57 @@ mod tests {
             },
             draw: DrawEvidence::cached(Some((0x80000, 2))),
         }
+    }
+
+    #[test]
+    fn sampled_blend_and_mask_match_but_the_key_stays_unreadable() {
+        use crate::gpu::gfx_key::{GfxKey, GfxStageKey, GfxState};
+        use crate::gpu::native_pass::game::{GameField, Member as GameMember, Visible, read_blend_runs};
+        use crate::gpu::native_pass::witness::PipelineEvidence;
+
+        let control = 0x2000_0100u32;
+        let mask = 0xfedc_ba98u32;
+        let read = |at, out: &mut [u8]| {
+            match at {
+                0x1020 => out.fill(0),
+                0x4138 => out.copy_from_slice(&10i32.to_le_bytes()),
+                0x4128 => out.copy_from_slice(&0x5000u64.to_le_bytes()),
+                0x5004 => {
+                    out[..4].copy_from_slice(&control.to_le_bytes());
+                    out[4..].copy_from_slice(&mask.to_le_bytes());
+                }
+                _ => return None,
+            }
+            Some(())
+        };
+        let memory = GameMemory::new(&read);
+        let scope = GameScope::single_mask_kind_zero(0x2000, 0x3000, 0x1000, 0x4000, &memory).unwrap();
+        let members = GameField::Read(vec![GameMember {
+            visible: Visible { bit: 0, ordinal: 0 },
+            qualified: 0,
+            run: 0,
+        }]);
+        let runs = read_blend_runs(&scope, &memory, &members, 0, 0, || 0);
+        let predicted = prediction(true).with_blend_runs(Some(runs));
+        let key = GfxKey::from_state(GfxStageKey { translation: 3, io_mask: 0 }, None, &GfxState {
+            rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0,
+            topology_class: 2, depth_clamp: false,
+        });
+        let mut witness = lower(0);
+        witness.draw.pipeline = Some(PipelineEvidence {
+            key,
+            blend: [control; 8],
+            write_masks: mask,
+            fallback: PixelFallback::Fired,
+        });
+        let mut counts = Counts::new();
+        compare(&predicted, &SettledWalk::fixture(true, vec![witness]), &mut counts);
+        assert_eq!(counts.leaves[BLEND_RECORD].equal, 1);
+        assert_eq!(counts.leaves[WRITE_MASKS].equal, 1);
+        assert_eq!(counts.leaves[PIPELINE_KEY].not_readable, 1);
+        assert_eq!(counts.leaves[PIPELINE_KEY].different, 0);
+        assert_eq!(counts.pipeline_readable[2], 1);
+        assert_eq!((counts.pipeline_fired, counts.pipeline_known), (1, 1));
     }
 
     #[test]

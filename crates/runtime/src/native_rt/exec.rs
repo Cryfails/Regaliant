@@ -3613,7 +3613,7 @@ fn variant_entries(prog: &Prog, w: &Writer, rec: &[u32], fmts: &[(u32, u32)], lo
     if fmt_variants_on() {
         for &(r, w3) in fmts {
             // (Format 0, FORMAT_INVALID, reads zero: left to the run-time decode, which does so.)
-            let rt = matches!(prog.spec.resources.get(r as usize), Some(rdna::translate::ResSpec::Buffer { format, .. }) if *format == rdna::translate::FORMAT_RT);
+            let rt = if r < 64 { prog.fmt_rt >> r & 1 != 0 } else { matches!(prog.spec.resources.get(r as usize), Some(rdna::translate::ResSpec::Buffer { format, .. }) if *format == rdna::translate::FORMAT_RT) };
             if rt && (w3 >> 12) & 0x7F != 0 && r < 1 << 20 {
                 classes.push((FMT_TAG | (r as usize) << 20 | (w3 & 0x7FFFF) as usize, rdna::translate::NumClass::Uint));
             }
@@ -7965,6 +7965,7 @@ struct XStats {
     /// Programs reported with a T# of no known format (`note_null_tsharps`).
     null_reported: HashSet<u64>,
     tsharp_walk: u64,
+    tsharp_same: u64,
     tsharp_redone: u64,
     tsharp_bad: u64,
     tsharp_full: u64,
@@ -9175,7 +9176,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (in pages GPU work wrote that guest memory does not hold yet, or unreadable), changed {} (to one main's cache holds no image for {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -9231,6 +9232,7 @@ impl Run {
                     if s.is_empty() { "none".to_string() } else { s.join(", ") }
                 },
                 self.stats.tsharp_checked,
+                self.stats.tsharp_same,
                 self.stats.tsharp_walk,
                 self.stats.tsharp_redone,
                 self.stats.tsharp_bad,
@@ -11359,14 +11361,17 @@ impl Run {
     /// gameplay (run -170807). A T# changed since the walk gets an index of the executor's own
     /// (`Reg::local_index`), the record that index.
     fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>, walk: &[(u32, u64, u8)]) {
-        // (Alone mode with the takes: the T#s read again where the walk found them, their pointer
-        // chains not walked again: those were ~4% of the executor's thread in heavy views and in
-        // ~34 million T#s read again none had changed, run -033612. The title writes T#s after
-        // submitting, not the tables' pointers.)
-        let nows: Vec<(u32, u8, Option<[u32; 8]>)> = if snap.is_none() && exec_takes() {
-            let mut m = SnapMem { snap: None };
-            walk.iter().map(|&(at, a, kind)| (at, kind, m.tsharp(a))).collect()
-        } else {
+        // (Alone mode with the takes: the T#s read again from guest memory where the walk found
+        // them, their pointer chains not walked again (those were ~4% of the executor's thread in
+        // heavy views, run -033612; the title writes T#s after submitting, not the tables'
+        // pointers). From 2026-11-30 (2702e872) to 2026-12-03 this path asked a snapshot's page,
+        // and the takes make none: nothing was read again, every T# stayed as the walk read it,
+        // and "as at the walk" counted those.)
+        if snap.is_none() && exec_takes() {
+            self.redo_tsharps_guest(rec, walk);
+            return;
+        }
+        let nows: Vec<(u32, u8, Option<[u32; 8]>)> = {
             let g = SNAPS.lock();
             let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
             let srcs = w.image_sources(&src.0, src.1, &mut m);
@@ -11410,28 +11415,78 @@ impl Run {
                 let Some(&idx) = rec.get(i) else { continue };
                 let Some((walk, view)) = self.img.registered(idx, storage) else { continue };
                 if ::native::record::image_identity(&walk) == ::native::record::image_identity(&now) {
+                    self.stats.tsharp_same += 1;
                     continue;
                 }
-                // (A T# main's cache holds no image at the base of is no T# main drew with.)
-                let Some(key) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&now)).filter(|k| crate::gpu::images::with(|im| !im.keys_at(k.base).is_empty())) else {
-                    self.stats.tsharp_bad += 1;
-                    continue;
-                };
-                let mut v = view;
-                v.class = super::images::natural_class(key.format);
-                match self.img.local_index(now, v) {
-                    Some(n) => {
-                        rec[i] = n;
-                        self.stats.tsharp_redone += 1;
-                        if self.stats.tsharp_redone <= 12 {
-                            let wt = crate::gpu::desc::Tsharp::decode(&walk);
-                            crate::info!("native exec: a T# changed since the walk at flip {} (handle at {i}): format {} at {:#x} {}x{} then, format {:?} at {:#x} {}x{} now (index {idx} -> {n})", self.flips, wt.format, wt.base, wt.width, wt.height, key.format, key.base, key.width, key.height);
-                        }
-                    }
-                    None => self.stats.tsharp_full += 1,
-                }
+                self.tsharp_changed(rec, i, idx, walk, view, now);
             }
         }
+    }
+
+    /// `redo_tsharps` with the takes (alone mode): each T# read from guest memory where the walk
+    /// found it. One in a page GPU work wrote that guest memory does not hold yet keeps the walk's
+    /// index, as does one not readable (`tsharp_walk`); one whose image is the walk's keeps it too
+    /// (`tsharp_same`); a changed one gets an index of the executor's own (`tsharp_changed`).
+    fn redo_tsharps_guest(&mut self, rec: &mut [u32], walk: &[(u32, u64, u8)]) {
+        let mut guest = super::shadow::Guest;
+        for &(at, a, kind) in walk {
+            self.stats.tsharp_checked += 1;
+            let mut now = [0u32; 8];
+            if self.gpu_unlanded(a, 32) || !::native::record::Memory::read(&mut guest, a, &mut now) {
+                self.stats.tsharp_walk += 1;
+                continue;
+            }
+            let storage = kind == 1 || kind == 2;
+            for k in 0..if kind == 3 { 2 } else { 1 } {
+                let i = at as usize + k;
+                let Some(&idx) = rec.get(i) else { continue };
+                let Some((walk_raw, view)) = self.img.registered(idx, storage) else { continue };
+                if walk_raw == now || ::native::record::image_identity(&walk_raw) == ::native::record::image_identity(&now) {
+                    self.stats.tsharp_same += 1;
+                    continue;
+                }
+                self.tsharp_changed(rec, i, idx, walk_raw, view, now);
+            }
+        }
+    }
+
+    /// A T# changed since the walk (`redo_tsharps`): an index of the executor's own for it
+    /// (`Reg::local_index`) into the record, unless main's cache holds no image at its base (no
+    /// T# main drew with) or the local heap is full.
+    fn tsharp_changed(&mut self, rec: &mut [u32], i: usize, idx: u32, walk: [u32; 8], view: View, now: [u32; 8]) {
+        let Some(key) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&now)).filter(|k| crate::gpu::images::with(|im| !im.keys_at(k.base).is_empty())) else {
+            self.stats.tsharp_bad += 1;
+            if self.stats.tsharp_bad <= 12 {
+                let (wt, nt) = (crate::gpu::desc::Tsharp::decode(&walk), crate::gpu::desc::Tsharp::decode(&now));
+                crate::info!("native exec: a T# changed since the walk at flip {} (handle at {i}) to one main's cache holds no image for: format {} at {:#x} {}x{} then, format {} at {:#x} {}x{} now (index {idx} kept)", self.flips, wt.format, wt.base, wt.width, wt.height, nt.format, nt.base, nt.width, nt.height);
+            }
+            return;
+        };
+        let mut v = view;
+        v.class = super::images::natural_class(key.format);
+        match self.img.local_index(now, v) {
+            Some(n) => {
+                rec[i] = n;
+                self.stats.tsharp_redone += 1;
+                if self.stats.tsharp_redone <= 12 {
+                    let wt = crate::gpu::desc::Tsharp::decode(&walk);
+                    crate::info!("native exec: a T# changed since the walk at flip {} (handle at {i}): format {} at {:#x} {}x{} then, format {:?} at {:#x} {}x{} now (index {idx} -> {n})", self.flips, wt.format, wt.base, wt.width, wt.height, key.format, key.base, key.width, key.height);
+                }
+            }
+            None => self.stats.tsharp_full += 1,
+        }
+    }
+
+    /// Whether guest [a, a+n) lies in pages GPU work wrote whose results guest memory does not
+    /// hold yet (`mirror_split`'s sets: written since the last gather, by a gather not done yet, or
+    /// by DMA).
+    fn gpu_unlanded(&self, a: u64, n: u64) -> bool {
+        if !in_window(a, n) {
+            return false;
+        }
+        let (p0, p1) = (a >> 12, ((a + n.max(1) - 1) >> 12) + 1);
+        let near = |s: Option<(u64, u64)>| s.is_some_and(|(lo, hi)| p0 < hi && lo < p1);
+        (near(self.dirty_gather.span()) && self.dirty_gather.overlaps(p0, p1)) || (near(self.pending_union.span()) && self.pending_union.overlaps(p0, p1)) || (near(self.dma_dirty.span()) && self.dma_dirty.overlaps(p0, p1))
     }
 
     /// The classes of a program's image resources as the views its record names

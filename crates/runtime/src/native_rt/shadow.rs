@@ -296,6 +296,10 @@ pub(super) struct Prog {
     /// program's instructions a draw (~2% of the walk's thread in heavy views, run -151221).
     pub(super) mrt: u32,
     pub(super) writes: bool,
+    /// Its typed buffers (resources below 64) that its spec decodes at run time (`FORMAT_RT`), found
+    /// once: `exec::variant_entries` asked the spec's resources for every draw's typed buffers
+    /// (~0.9% of the executor's thread at the level load, run -221505).
+    pub(super) fmt_rt: u64,
 }
 
 #[derive(Default)]
@@ -683,7 +687,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
     let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
     let id = prog_id(hash, kind, user_sgprs);
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes }, end))
+    let fmt_rt = spec.resources.iter().take(64).enumerate().fold(0u64, |m, (i, r)| if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) { m | 1 << i } else { m });
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt }, end))
 }
 
 /// The program at `addr` for this stage, decoded and laid out once.

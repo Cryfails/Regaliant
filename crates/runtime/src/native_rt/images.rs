@@ -124,6 +124,63 @@ pub struct IStats {
     pub evicted_bytes: u64,
 }
 
+/// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
+/// (index, 0 sampled / 1 storage / 2 sampler); the made ones also flagged in dense tables by
+/// index, which every handle of every draw and dispatch asks (`ensure_view`, `ensure_sampler`)
+/// instead of the map.
+#[derive(Default)]
+struct Made {
+    map: HashMap<(u32, u32), Result<(), String>>,
+    ok: [Vec<bool>; 3],
+}
+
+impl Made {
+    #[inline]
+    fn is_ok(&self, i: u32, kind: u32) -> bool {
+        self.ok[kind as usize].get(i as usize).copied().unwrap_or(false)
+    }
+
+    fn get(&self, k: &(u32, u32)) -> Option<&Result<(), String>> {
+        self.map.get(k)
+    }
+
+    fn flag(ok: &mut [Vec<bool>; 3], k: (u32, u32), v: bool) {
+        let d = &mut ok[k.1 as usize];
+        if d.len() <= k.0 as usize {
+            if !v {
+                return;
+            }
+            d.resize((k.0 as usize + 1).next_power_of_two(), false);
+        }
+        d[k.0 as usize] = v;
+    }
+
+    fn insert(&mut self, k: (u32, u32), r: Result<(), String>) -> Option<Result<(), String>> {
+        Self::flag(&mut self.ok, k, r.is_ok());
+        self.map.insert(k, r)
+    }
+
+    fn remove(&mut self, k: &(u32, u32)) -> Option<Result<(), String>> {
+        Self::flag(&mut self.ok, *k, false);
+        self.map.remove(k)
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&(u32, u32), &mut Result<(), String>) -> bool) {
+        let ok = &mut self.ok;
+        self.map.retain(|k, v| {
+            let keep = f(k, v);
+            if !keep {
+                Self::flag(ok, *k, false);
+            }
+            keep
+        });
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 #[derive(Default)]
 pub struct Reg {
     /// `refresh_inner`'s parts this flip (diagnosis: a refresh over 50 ms logs them): the
@@ -145,8 +202,20 @@ pub struct Reg {
     sampled: HashMap<u32, ([u32; 8], View)>,
     storage: HashMap<u32, ([u32; 8], View)>,
     samplers: HashMap<u32, ([u32; 4], bool)>,
+    /// The same T#s and views by heap index in dense tables (the sampled heap's, the storage
+    /// heap's), and the storage heap's image keys (`Images::key_of` of their T#s): the draws and
+    /// dispatches read them for every handle (`registered`, `view_class`, `prepare`), where the
+    /// maps' lookups and the storage handles' decodes were ~3% of the executor's thread at the
+    /// level load (run -221505). The maps stay for the scans over every index.
+    dense: [Vec<Option<([u32; 8], View)>>; 2],
+    dense_key: Vec<Option<ImageKey>>,
     /// Indices made (true) or that could not be (false, with why).
-    made: HashMap<(u32, u32), Result<(), String>>,
+    made: Made,
+    /// Changes to the images, their aliases and bases, their sharing and the depth feeds' state
+    /// (`feed_depth`'s gate).
+    layout_gen: u64,
+    /// `feed_depth`'s last full answer: the key asked, and `stores`, `layout_gen` and `now` then.
+    feed_seen: Option<(ImageKey, u64, u64, u64)>,
     /// Indices whose view was left null for memory not readable when made: not kept in `made`.
     unreadable_view: HashSet<(u32, u32)>,
     pub images: HashMap<ImageKey, Img>,
@@ -616,6 +685,7 @@ impl Reg {
     pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], bool)>) {
         for (i, t, v) in views {
             let prev = if v.storage { self.storage.insert(i, (t, v)) } else { self.sampled.insert(i, (t, v)) };
+            self.dense_set(i, t, v);
             // (An index the title's registry gave back and gave again, `shadow::IdRegistry::recycle`:
             // its view made again at its next use. The old view stays with its image's views, given
             // up with the image.)
@@ -664,6 +734,7 @@ impl Reg {
             None => self.new_image(ex, key)?,
         };
         self.alias.insert(*key, k);
+        self.layout_gen += 1;
         if let Some(img) = self.images.get_mut(&k) {
             img.last = tf;
         }
@@ -711,6 +782,7 @@ impl Reg {
             self.dummy_at.clear();
         }
         for (_, img) in self.images.drain() {
+            self.layout_gen += 1;
             ex.destroy_image_now(&img.n);
         }
         for img in self.retired.drain(..) {
@@ -730,6 +802,7 @@ impl Reg {
         self.written.clear();
         self.write_gen.clear();
         self.fed.clear();
+        self.layout_gen += 1;
         self.stats.released += released;
         let (mut n, mut bytes, mut failed) = (0u64, 0u64, 0u64);
         for k in keep {
@@ -748,6 +821,7 @@ impl Reg {
         self.written.clear();
         self.write_gen.clear();
         self.fed.clear();
+        self.layout_gen += 1;
         (n, bytes, failed)
     }
 
@@ -758,6 +832,20 @@ impl Reg {
     /// the view's texels copied into the depth plane first, once a binding,
     /// as main's `depth_copies` does (images here do not share memory).
     pub fn feed_depth(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<(), String> {
+        // (Asked again in the same flip with no image stored and no image made, retired, shared or
+        // fed since, the answer stands: ~5 lookups by image key every draw were ~6% of the draws'
+        // time at the level load, run -221505.)
+        if self.feed_seen == Some((*key, self.stores, self.layout_gen, self.now)) {
+            return Ok(());
+        }
+        let r = self.feed_depth_inner(ex, key);
+        if r.is_ok() {
+            self.feed_seen = Some((*key, self.stores, self.layout_gen, self.now));
+        }
+        r
+    }
+
+    fn feed_depth_inner(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<(), String> {
         let k = self.resolved(key);
         let k = if self.shared.contains_key(&k) { self.writable(ex, &k)? } else { k };
         let (feed, texel) = match k.format {
@@ -917,6 +1005,7 @@ impl Reg {
             self.alias.retain(|_, v| v.base != base);
         }
         self.images.insert(grown, Img { n, synced: false, last: self.title_flip, first: self.title_flip });
+        self.layout_gen += 1;
         self.at_base.entry(base).or_default().push(grown);
         if let Some(at) = share_at {
             self.shared_insert(grown, at);
@@ -1002,6 +1091,7 @@ impl Reg {
                 Ok((n, at)) => {
                     self.retire_one(ex, k);
                     self.images.insert(k, Img { n, synced: true, last: self.title_flip, first: self.title_flip });
+                    self.layout_gen += 1;
                     self.at_base.entry(k.base).or_default().push(k);
                     self.shared_insert(k, at);
                     self.unfilled.remove(&k);
@@ -1066,12 +1156,14 @@ impl Reg {
     fn shared_insert(&mut self, k: ImageKey, at: (u64, u64)) {
         crate::gpu::images::native_pin(at.0, at.1);
         if let Some(old) = self.shared.insert(k, at) {
+            self.layout_gen += 1;
             crate::gpu::images::native_unpin(old.0, old.1);
         }
     }
 
     fn shared_remove(&mut self, k: &ImageKey) {
         if let Some(at) = self.shared.remove(k) {
+            self.layout_gen += 1;
             crate::gpu::images::native_unpin(at.0, at.1);
         }
     }
@@ -1101,6 +1193,7 @@ impl Reg {
     /// indices and attachment views over it made again at their next use. Its bytes, if any.
     fn retire_one(&mut self, ex: &mut Exec, k: ImageKey) -> Option<u64> {
         let img = self.images.remove(&k)?;
+        self.layout_gen += 1;
         self.shared_remove(&k);
         let mut views = Vec::new();
         for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
@@ -1416,6 +1509,7 @@ impl Reg {
                 self.written.remove(&k);
                 self.drawn.remove(&k);
                 self.fed.remove(&k);
+                self.layout_gen += 1;
                 self.write_gen.remove(&k);
                 self.last_drawn.remove(&k);
                 n += 1;
@@ -1428,7 +1522,29 @@ impl Reg {
     }
     /// The T# and view registered at heap index `i` (`storage`: the storage heap's).
     pub fn registered(&self, i: u32, storage: bool) -> Option<([u32; 8], View)> {
-        if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.copied()
+        self.dense_get(i, storage).copied()
+    }
+
+    /// `registered`'s dense table.
+    #[inline]
+    fn dense_get(&self, i: u32, storage: bool) -> Option<&([u32; 8], View)> {
+        self.dense[storage as usize].get(i as usize).and_then(|x| x.as_ref())
+    }
+
+    /// A T# and view registered at heap index `i` into the dense tables (`register`,
+    /// `local_index`), with a storage view's image key.
+    fn dense_set(&mut self, i: u32, raw: [u32; 8], v: View) {
+        let d = &mut self.dense[v.storage as usize];
+        if d.len() <= i as usize {
+            d.resize((i as usize + 1).next_power_of_two(), None);
+        }
+        d[i as usize] = Some((raw, v));
+        if v.storage {
+            if self.dense_key.len() <= i as usize {
+                self.dense_key.resize((i as usize + 1).next_power_of_two(), None);
+            }
+            self.dense_key[i as usize] = Images::key_of(&Tsharp::decode(&raw));
+        }
     }
 
     /// An index of the executor's own for a T# the title wrote after submitting
@@ -1455,6 +1571,7 @@ impl Reg {
         } else {
             self.sampled.insert(i, (raw, view));
         }
+        self.dense_set(i, raw, view);
         self.local.insert(key, i);
         Some(i)
     }
@@ -1464,7 +1581,7 @@ impl Reg {
         if i == 0 {
             return None;
         }
-        if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.map(|(_, v)| v.class)
+        self.dense_get(i, storage).map(|(_, v)| v.class)
     }
 
     fn ensure_view(&mut self, ex: &mut Exec, i: u32, storage: bool) -> Result<(), String> {
@@ -1477,6 +1594,9 @@ impl Reg {
             slots.resize((i as usize + 1).next_power_of_two(), 0);
         }
         slots[i as usize] = self.now;
+        if self.made.is_ok(i, k.1) {
+            return Ok(());
+        }
         if let Some(r) = self.made.get(&k) {
             return r.clone();
         }
@@ -1498,6 +1618,9 @@ impl Reg {
 
     fn ensure_sampler(&mut self, ex: &mut Exec, i: u32) -> Result<(), String> {
         let k = (i, 2);
+        if self.made.is_ok(i, 2) {
+            return Ok(());
+        }
         if let Some(r) = self.made.get(&k) {
             return r.clone();
         }
@@ -1693,7 +1816,7 @@ impl Reg {
                     }
                     // (The other order: a block-compressed image sampled where a program stored an
                     // uncompressed view before.)
-                    if let Some(key) = self.sampled.get(&get(0)).filter(|_| bc_log()).and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))).filter(|k| block_format(k.format)) {
+                    if let Some(key) = bc_log().then(|| self.sampled.get(&get(0))).flatten().and_then(|(raw, _)| Images::key_of(&Tsharp::decode(raw))).filter(|k| block_format(k.format)) {
                         let stored: Vec<(ImageKey, u64)> = self.written.iter().filter(|(o, _)| o.base == key.base && !block_format(o.format)).map(|(o, w)| (*o, *w)).collect();
                         if !stored.is_empty() && self.bc_over_seen.insert((key.base, writer ^ 0x5A)) && self.bc_over_seen.len() <= 200 {
                             crate::info!("native exec: program {writer:016x} samples {:?} {}x{}x{} ({} levels) at {:#x} where uncompressed views were stored: {}", key.format, key.width, key.height, key.layers, key.levels, key.base, stored.iter().map(|(o, w)| format!("{:?} {}x{}x{} by {w:016x}", o.format, o.width, o.height, o.layers)).collect::<Vec<_>>().join(", "));
@@ -1726,32 +1849,30 @@ impl Reg {
                 HandleKind::Storage { .. } | HandleKind::StorageMips { .. } => {
                     let i = get(0);
                     self.ensure_view(ex, i, true)?;
-                    if let Some((raw, _)) = self.storage.get(&i) {
-                        if let Some(key) = Images::key_of(&Tsharp::decode(raw)) {
-                            // (A program storing an uncompressed view over memory a block-compressed
-                            // image holds: GPU block compression, each texel a 4x4 block. The two
-                            // are separate images here, so the compressed one never gets the
-                            // blocks: logged once a base and program, 200 at most.)
-                            if bc_log() && !block_format(key.format) {
-                                let over: Vec<ImageKey> = self.images.keys().filter(|o| o.base == key.base && block_format(o.format)).copied().collect();
-                                if !over.is_empty() && self.bc_over_seen.insert((key.base, writer)) && self.bc_over_seen.len() <= 200 {
-                                    crate::info!("native exec: program {writer:016x} stores {:?} {}x{}x{} over block-compressed image(s) at {:#x}: {}", key.format, key.width, key.height, key.layers, key.base, over.iter().map(|o| format!("{:?} {}x{}x{} ({} levels)", o.format, o.width, o.height, o.layers, o.levels)).collect::<Vec<_>>().join(", "));
-                                }
+                    if let Some(key) = self.dense_key.get(i as usize).copied().flatten().filter(|_| i != 0) {
+                        // (A program storing an uncompressed view over memory a block-compressed
+                        // image holds: GPU block compression, each texel a 4x4 block. The two
+                        // are separate images here, so the compressed one never gets the
+                        // blocks: logged once a base and program, 200 at most.)
+                        if bc_log() && !block_format(key.format) {
+                            let over: Vec<ImageKey> = self.images.keys().filter(|o| o.base == key.base && block_format(o.format)).copied().collect();
+                            if !over.is_empty() && self.bc_over_seen.insert((key.base, writer)) && self.bc_over_seen.len() <= 200 {
+                                crate::info!("native exec: program {writer:016x} stores {:?} {}x{}x{} over block-compressed image(s) at {:#x}: {}", key.format, key.width, key.height, key.layers, key.base, over.iter().map(|o| format!("{:?} {}x{}x{} ({} levels)", o.format, o.width, o.height, o.layers, o.levels)).collect::<Vec<_>>().join(", "));
                             }
-                            let k = self.resolved(&key);
-                            self.written.insert(k, writer);
-                            self.stores += 1;
-                            self.write_gen.insert(k, self.stores);
-                            if !block_format(k.format) && !k.ty3d && matches!(texel_size(k.format), 8 | 16) {
-                                let v = self.block_srcs.entry(k.base).or_default();
-                                if !v.contains(&k) {
-                                    v.push(k);
-                                }
+                        }
+                        let k = self.resolved(&key);
+                        self.written.insert(k, writer);
+                        self.stores += 1;
+                        self.write_gen.insert(k, self.stores);
+                        if !block_format(k.format) && !k.ty3d && matches!(texel_size(k.format), 8 | 16) {
+                            let v = self.block_srcs.entry(k.base).or_default();
+                            if !v.contains(&k) {
+                                v.push(k);
                             }
-                            if let Some((order, by)) = self.frame_touched.as_mut() {
-                                if by.insert(k, writer).is_none() {
-                                    order.push(k);
-                                }
+                        }
+                        if let Some((order, by)) = self.frame_touched.as_mut() {
+                            if by.insert(k, writer).is_none() {
+                                order.push(k);
                             }
                         }
                     }
@@ -2418,6 +2539,7 @@ impl Reg {
         // (Every image as main has it: none is newer than another.)
         self.write_gen.clear();
         self.fed.clear();
+        self.layout_gen += 1;
         (n, bytes, failed)
     }
 

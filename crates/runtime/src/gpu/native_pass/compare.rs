@@ -366,3 +366,102 @@ pub(super) fn render(epoch: u64, rows: &mut String) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_pass::game::{GameMemory, GameScope, read_walk};
+    use crate::gpu::native_pass::predict::{GameMaps, predict};
+    use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
+
+    fn prediction(base_available: bool) -> PredictedWalk {
+        let read = |address, dest: &mut [u8]| {
+            match address {
+                0x10020 => dest.copy_from_slice(&[0; 8]),
+                0x20064 => dest.copy_from_slice(&1u16.to_le_bytes()),
+                0x30000 => dest.copy_from_slice(&1u64.to_le_bytes()),
+                0x20040 if base_available => dest.copy_from_slice(&0x70000u64.to_le_bytes()),
+                0x20050 => dest.copy_from_slice(&0x80000u64.to_le_bytes()),
+                0x80000 => {
+                    dest.fill(0);
+                    dest[32..40].copy_from_slice(&0x90000u64.to_le_bytes());
+                }
+                0x90000 => dest.copy_from_slice(&1u32.to_le_bytes()),
+                0x20060 => dest.copy_from_slice(&[0; 4]),
+                _ => return None,
+            }
+            Some(())
+        };
+        let memory = GameMemory::new(&read);
+        let scope =
+            GameScope::single_mask_kind_zero(0x20000, 0x30000, 0x10000, 0x40000, &memory).unwrap();
+        predict(&read_walk(&scope, &memory), &GameMaps)
+    }
+
+    fn lower(offset: u32) -> Member {
+        Member {
+            occurrence: Occurrence {
+                queue: u32::MAX,
+                submit: 1,
+                original_ordinal: 1,
+                accepted_ordinal: 0,
+                invocation: 1,
+                replay: 0,
+                packet_offset: 0,
+                expanded_ordinal: 0,
+            },
+            operands: IndirectOperands {
+                base: 0x70000,
+                offset,
+                index_base: 0x80000,
+                index_count: 9,
+                index_width: Some(2),
+                instance_location: None,
+                words: Some([9, 1, 0, (-2i32) as u32, 5]),
+            },
+            draw: DrawEvidence::cached(Some((0x80000, 2))),
+        }
+    }
+
+    #[test]
+    fn poisoned_operand_cannot_change_prediction_or_hide_the_difference() {
+        let predicted = prediction(true);
+        let mut counts = Counts::new();
+        compare(
+            &predicted,
+            &SettledWalk::fixture(true, vec![lower(0)]),
+            &mut counts,
+        );
+        compare(
+            &predicted,
+            &SettledWalk::fixture(true, vec![lower(20)]),
+            &mut counts,
+        );
+        compare(
+            &predicted,
+            &SettledWalk::fixture(false, Vec::new()),
+            &mut counts,
+        );
+        assert_eq!(predicted, prediction(true));
+        assert_eq!(counts.leaves[0].equal, 2);
+        assert_eq!(counts.leaves[1].equal, 1);
+        assert_eq!(counts.leaves[1].different, 1);
+        assert_eq!(counts.leaves[1].coverage_gap, 1);
+        assert_eq!(counts.leaves[1].required(), 3);
+        assert_eq!(counts.walks[1].required(), 3);
+    }
+
+    #[test]
+    fn a_witness_cannot_supply_a_missing_game_field() {
+        let mut counts = Counts::new();
+        compare(
+            &prediction(false),
+            &SettledWalk::fixture(true, vec![lower(0)]),
+            &mut counts,
+        );
+        assert_eq!(counts.leaves[0].not_readable, 1);
+        assert_eq!(counts.leaves[0].equal, 0);
+        assert_eq!(counts.leaves[1].equal, 1);
+        assert_eq!(counts.partial_seen, 1);
+    }
+}

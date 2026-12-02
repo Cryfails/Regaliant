@@ -595,9 +595,16 @@ pub fn host_image() -> (u64, u64) {
     })
 }
 
+static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn handler_installed() -> bool {
+    HANDLER_INSTALLED.load(Ordering::Acquire)
+}
+
 pub fn install() {
     host_image();
     let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
+    HANDLER_INSTALLED.store(!h.is_null(), Ordering::Release);
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(unhandled)) };
     crate::info!("vectored exception handler installed: {:?}", h);
 }
@@ -1401,6 +1408,17 @@ fn race_fault(addr: u64, ctx: &CONTEXT) -> bool {
 }
 
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
+    unsafe {
+        let rec = &*(*info).ExceptionRecord;
+        if rec.NumberParameters >= 2
+            && let Some(abort) = crate::mem::walk_copy_abort_ip(
+                rec.ExceptionCode as u32, rec.ExceptionInformation[0] as u64, rec.ExceptionAddress as u64,
+            )
+        {
+            (*(*info).ContextRecord).Rip = abort;
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
     // On a fiber's own stack (sized by the title), the kernel's exception
     // frame is already there; the handler itself runs on the fiber's host stack.
     crate::hle::stack_check("exception handler");

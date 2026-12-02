@@ -1,6 +1,6 @@
 //! Checked upper walk capture. The old CP still owns every packet.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
@@ -11,7 +11,7 @@ use super::game::{
 };
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
 use super::report;
-use crate::mem::{MAP_GEN, copy_checked_diagnostic};
+use crate::mem::{MAP_GEN, copy_checked_walk};
 
 pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
@@ -258,8 +258,8 @@ struct SectionWords {
 }
 
 impl SectionWords {
-    fn read(address: u64, mapping: u64) -> Option<Self> {
-        let words = read::<22>(address.checked_add(0x50)?, mapping)?;
+    fn read(address: u64, reader: &WalkMemory<'_>) -> Option<Self> {
+        let words = reader.read::<22>(address.checked_add(0x50)?)?;
         let mut counts = [0; 8];
         counts[..6].copy_from_slice(&words[16..22]);
         Some(Self {
@@ -426,7 +426,14 @@ pub(super) const LIFECYCLE: usize = 4;
 pub(super) const WRONG_KIND: usize = 5;
 pub(super) const SEALED: usize = 6;
 const REJECT_BASE: usize = 7;
-pub(super) const COUNTERS: usize = REJECT_BASE + 3 * Reject::ALL.len();
+const READ_FAILURE_BASE: usize = REJECT_BASE + 3 * Reject::ALL.len();
+const READ_FAILURES: [&str; 4] = [
+    "range_not_readable_in_guest_table",
+    "mapping_generation_changed",
+    "hosted_page_armed",
+    "copy_fault_or_unavailable",
+];
+pub(super) const COUNTERS: usize = READ_FAILURE_BASE + READ_FAILURES.len();
 
 struct Book {
     sections: Versions<4>,
@@ -593,25 +600,48 @@ pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
     }
 }
 
-fn read<const N: usize>(address: u64, mapping: u64) -> Option<[u8; N]> {
-    let mut data = [0; N];
-    copy_checked_diagnostic(address, &mut data, mapping)?;
-    Some(data)
+struct WalkMemory<'a> {
+    book: &'a Book,
+    mapping: u64,
+    failed: Cell<bool>,
 }
 
-fn read64(address: u64, mapping: u64) -> Option<u64> {
-    read(address, mapping).map(u64::from_le_bytes)
+impl<'a> WalkMemory<'a> {
+    fn new(book: &'a Book, mapping: u64) -> Self {
+        Self { book, mapping, failed: Cell::new(false) }
+    }
+
+    fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+        match copy_checked_walk(address, bytes, self.mapping) {
+            Ok(()) => Some(()),
+            Err(error) => {
+                self.failed.set(true);
+                self.book.count(READ_FAILURE_BASE + error as usize, 1);
+                None
+            }
+        }
+    }
+
+    fn read<const N: usize>(&self, address: u64) -> Option<[u8; N]> {
+        let mut data = [0; N];
+        self.copy(address, &mut data)?;
+        Some(data)
+    }
 }
 
-fn cursor(ctx: u64, mapping: u64) -> Option<Cursor> {
-    let encoder = read64(ctx, mapping)?;
-    let object = read64(encoder, mapping)?;
-    let words = read::<32>(object, mapping)?;
+fn cursor(ctx: u64, reader: &WalkMemory<'_>) -> Option<Cursor> {
+    let encoder = u64::from_le_bytes(reader.read(ctx)?);
+    let object = u64::from_le_bytes(reader.read(encoder)?);
+    let words = reader.read::<32>(object)?;
     Cursor::checked(
         encoder,
         object,
         std::array::from_fn(|i| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap())),
     )
+}
+
+pub(super) fn read_failure_rows() -> impl Iterator<Item = (&'static str, usize)> {
+    READ_FAILURES.into_iter().enumerate().map(|(index, name)| (name, READ_FAILURE_BASE + index))
 }
 
 fn saved(regs: *const u64, index: usize) -> u64 {
@@ -675,13 +705,16 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         saved(regs, 1),
     );
     let mapping = MAP_GEN.load(Acquire);
-    let reader = |at, bytes: &mut [u8]| copy_checked_diagnostic(at, bytes, mapping);
-    let memory = GameMemory::new(&reader);
+    let reader = WalkMemory::new(book, mapping);
+    let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+    let memory = GameMemory::new(&read);
     let Some(game) = GameScope::single_mask_kind_zero(section, mask, draw, ctx, &memory) else {
-        book.count(WRONG_KIND, 1);
+        if !reader.failed.get() {
+            book.count(WRONG_KIND, 1);
+        }
         return;
     };
-    let Some(section) = SectionWords::read(section, mapping) else {
+    let Some(section) = SectionWords::read(section, &reader) else {
         book.reject(Reject::Section, 0, 0);
         return;
     };
@@ -695,7 +728,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let Some(producer) = producer() else { return };
     let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else { return };
     let writer_start = book.writer_next.load(Acquire);
-    let Some(cursor) = cursor(ctx, mapping) else {
+    let Some(cursor) = cursor(ctx, &reader) else {
         book.reject(Reject::Cursor, 0, 0);
         return;
     };
@@ -787,13 +820,14 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
     if mapping != open.mapping {
         return Err(Reject::Mapping);
     }
-    let end = cursor(open.ctx, mapping).ok_or(Reject::Cursor)?;
+    let reader = WalkMemory::new(book, mapping);
+    let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
     let address = open.section.address;
-    let section = SectionWords::read(address, mapping).ok_or(Reject::Section)?;
+    let section = SectionWords::read(address, &reader).ok_or(Reject::Section)?;
     open.section.agrees(section)?;
-    let reader = |at, bytes: &mut [u8]| copy_checked_diagnostic(at, bytes, mapping);
-    let memory = GameMemory::new(&reader);
+    let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+    let memory = GameMemory::new(&read);
     let game =
         GameScope::single_mask_kind_zero(address, open.mask, open.draw, open.ctx, &memory)
             .ok_or(Reject::ReadChanged)?;

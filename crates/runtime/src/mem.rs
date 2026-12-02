@@ -604,9 +604,14 @@ fn rg_clear(start: u64, end: u64) {
 /// `readable_span` decides).
 #[inline]
 pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
-    use std::sync::atomic::Ordering;
     let end = a.checked_add(len.max(1))?;
-    if a < GUEST_BASE || end > GUEST_END {
+    rg_table(a, end).and_then(|readable| rg_checked(a, len, end, readable))
+}
+
+#[inline]
+fn rg_table(a: u64, end: u64) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    if a < GUEST_BASE || end > GUEST_END || end <= a {
         return None;
     }
     let (g0, g1) = (a >> RG_SHIFT, (end - 1) >> RG_SHIFT);
@@ -616,14 +621,14 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
     while g <= g1 {
         let p = RG[(g / per) as usize].load(Ordering::Acquire);
         if p.is_null() {
-            return rg_checked(a, len, end, false);
+            return Some(false);
         }
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
         if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
             if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
-                return rg_checked(a, len, end, false);
+                return Some(false);
             }
             mixed = true;
         }
@@ -632,7 +637,7 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
     if mixed {
         None
     } else {
-        rg_checked(a, len, end, true)
+        Some(true)
     }
 }
 
@@ -2489,6 +2494,157 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
         return false;
     }
     !c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)
+}
+
+/// Exact source instruction of the Native Pass copy. Registered only on a
+/// prepared boot so unrelated faults take their existing paths.
+static WALK_COPY_IP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+core::arch::global_asm!(
+    ".text",
+    ".globl ds_walk_copy",
+    ".globl ds_walk_copy_load",
+    ".globl ds_walk_copy_abort",
+    "ds_walk_copy:",
+    "mov rcx, rdx",
+    "mov eax, 1",
+    "ds_walk_copy_load:",
+    "rep movsb",
+    "ret",
+    "ds_walk_copy_abort:",
+    "xor eax, eax",
+    "ret",
+);
+
+unsafe extern "sysv64" {
+    fn ds_walk_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn ds_walk_copy_load();
+    fn ds_walk_copy_abort();
+}
+
+pub(crate) fn enable_walk_copy() {
+    use std::sync::atomic::Ordering::Release;
+    if crate::exception::handler_installed() {
+        let ip = ds_walk_copy_load as *const () as u64;
+        if crate::hosted::register_walk_copy(ip) {
+            WALK_COPY_IP.store(ip, Release);
+        }
+    }
+}
+
+pub(crate) fn walk_copy_abort_ip(code: u32, access: u64, ip: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let load = WALK_COPY_IP.load(Relaxed);
+    (load != 0 && ip == load && walk_read_fault(code, access))
+        .then_some(ds_walk_copy_abort as *const () as u64)
+}
+
+pub(crate) fn walk_read_fault(code: u32, access: u64) -> bool {
+    access == 0 && matches!(code, 0xc000_0005 | 0xc000_0006)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum GuestCopyError {
+    Table,
+    Generation,
+    Armed,
+    Fault,
+}
+
+/// Copy only from the MEM table's proven readable granules. The probe can
+/// abort a race with an unmap or no-access transition without servicing it.
+pub(crate) fn copy_checked_walk(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+) -> Result<(), GuestCopyError> {
+    use std::sync::atomic::Ordering::Acquire;
+    if WALK_COPY_IP.load(Acquire) == 0 {
+        return Err(GuestCopyError::Fault);
+    }
+    let len = bytes.len();
+    checked_walk_copy(
+        start,
+        len,
+        expected_mapping,
+        || MAP_GEN.load(Acquire),
+        |start, end| rg_table(start, end) == Some(true),
+        crate::hosted::range_armed,
+        // SAFETY: the destination is our live slice. A source read fault
+        // at the copy instruction resumes at its abort return.
+        || unsafe { ds_walk_copy(bytes.as_mut_ptr(), start as *const u8, len) == 1 },
+    )
+}
+
+fn checked_walk_copy(
+    start: u64,
+    len: usize,
+    expected: u64,
+    generation: impl Fn() -> u64,
+    table: impl FnOnce(u64, u64) -> bool,
+    armed: impl Fn(u64, u64) -> bool,
+    copy: impl FnOnce() -> bool,
+) -> Result<(), GuestCopyError> {
+    let end = start.checked_add(len as u64).ok_or(GuestCopyError::Table)?;
+    if len == 0 || len > 2 * 1024 * 1024 {
+        return Err(GuestCopyError::Table);
+    }
+    if generation() != expected {
+        return Err(GuestCopyError::Generation);
+    }
+    let readable = table(start, end);
+    let protected = readable && armed(start, end);
+    if generation() != expected {
+        return Err(GuestCopyError::Generation);
+    }
+    if !readable {
+        return Err(GuestCopyError::Table);
+    }
+    if protected {
+        return Err(GuestCopyError::Armed);
+    }
+    let copied = copy();
+    let protected = copied && armed(start, end);
+    if generation() != expected {
+        return Err(GuestCopyError::Generation);
+    }
+    if !copied {
+        return Err(GuestCopyError::Fault);
+    }
+    if protected {
+        return Err(GuestCopyError::Armed);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod native_pass_walk_copy_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn reads_in_table_and_rejects_outside_or_changed_mapping() {
+        let source = [0xa5u8, 0x5a, 0x30, 0x11];
+        let start = source.as_ptr() as u64;
+        let current = Cell::new(4);
+        let run = |address, expected, change, protected| {
+            let mut result = [0u8; 2];
+            checked_walk_copy(
+                address, result.len(), expected, || current.get(),
+                |a, b| start <= a && b <= start + source.len() as u64,
+                |_, _| protected,
+                || {
+                    let ok = unsafe { ds_walk_copy(result.as_mut_ptr(), address as *const u8, result.len()) };
+                    if change { current.set(5); }
+                    ok == 1
+                },
+            ).map(|_| result)
+        };
+        assert_eq!(run(start + 1, 4, false, false), Ok([0x5a, 0x30]));
+        assert_eq!(run(start + 3, 4, false, false), Err(GuestCopyError::Table));
+        assert_eq!(run(start, 4, false, true), Err(GuestCopyError::Armed));
+        assert_eq!(run(start, 3, false, false), Err(GuestCopyError::Generation));
+        assert_eq!(run(start, 4, true, false), Err(GuestCopyError::Generation));
+    }
 }
 
 /// Copies a bounded diagnostic range without directly dereferencing guest memory.

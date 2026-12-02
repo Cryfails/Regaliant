@@ -425,6 +425,9 @@ impl Window {
             delta(s::LIFECYCLE),
             u8::from(cut.is_some())
         );
+        for (reason, index) in s::read_failure_rows() {
+            let _ = writeln!(out, "NPASS READ label={} reason={reason} count={}", self.label, delta(index));
+        }
         for (reason, index) in s::rejected_rows() {
             let _ = writeln!(
                 out,

@@ -28,6 +28,8 @@ enum Change {
     /// An observation handler with its own selection, typically @native_observe.
     /// A pre-existing hook keeps its original handler and predicate in legacy.
     Observe { at: usize, handler: HookHandler, legacy: Option<LegacyHook> },
+    /// The legacy callback gates its own observation and shares the decoded data.
+    ObserveShared { at: usize, handler: HookHandler, legacy: Option<LegacyHook> },
 }
 
 struct Fix {
@@ -580,12 +582,19 @@ const FIXES: &[Fix] = &[
     // eboot+0x9013c5 goes past it to eboot+0x90146c).
     Fix {
         name: "engine map (texture streaming)",
-        offset: 0x901465,
+        offset: crate::gpu::native_observe::code::publication::TEX_CHUNK_SITE as usize,
         from: (7, 0xe317909174e15e3b),
-        change: Change::Hook { at: 0, handler: crate::engine::tex_chunk_hook },
+        change: Change::ObserveShared {
+            at: 0,
+            handler: crate::engine::tex_chunk_observe,
+            legacy: Some(LegacyHook {
+                handler: crate::engine::tex_chunk_hook,
+                only_with: Some("DS_TEX_STREAM|@tex_chunk_mark"),
+            }),
+        },
         kind: "engine map (read only)",
         why: "the port learns when a streamed texture chunk's data is complete (census)",
-        only_with: Some("DS_TEX_STREAM|@tex_chunk_mark"),
+        only_with: Some("@native_observe"),
     },
     // RAD's sound system: a voice's speaker-gain setter (eboot+0x1e4b340, `cmp edx,8; mov
     // ecx,8`: rdi the voice, rsi a speaker-by-channel gain matrix, edx the speaker count).
@@ -937,7 +946,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
-                Change::Observe { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
+                Change::Observe { at, .. } | Change::ObserveShared { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
                 Change::Hook { at, .. } if vis::walk_site(f.offset as u64) => Some(native_site(p, f, *at, false)),
                 _ => None,
             }).collect();
@@ -961,7 +970,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
                 (observe_boot && legacy, legacy, site)
             }
-            Change::Observe { at, legacy, .. } => {
+            Change::Observe { at, legacy, .. } | Change::ObserveShared { at, legacy, .. } => {
                 let observe = observe_boot && selected(f.only_with);
                 let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
@@ -1013,10 +1022,14 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
-            Change::Observe { at, handler, legacy: original } => {
+            Change::Observe { at, handler, legacy: original }
+            | Change::ObserveShared { at, handler, legacy: original } => {
                 let rva = (f.offset + at) as u64;
                 match (observe, original.as_ref().filter(|_| legacy)) {
                     (true, None) => p.hook_native_observe(rva, ranges, *handler as usize as u64, i as u32),
+                    (true, Some(original)) if matches!(&f.change, Change::ObserveShared { .. }) => {
+                        p.hook(rva, ranges, original.handler as usize as u64, i as u32)
+                    }
                     (true, Some(_)) => p.hook(rva, ranges, native_and_legacy as *const () as u64, i as u32),
                     (false, Some(original)) => p.hook(rva, ranges, original.handler as usize as u64, i as u32),
                     (false, None) => unreachable!(),

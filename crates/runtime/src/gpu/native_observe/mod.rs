@@ -103,6 +103,49 @@ impl Row {
 
 /// Version 1 wire codes. Code values are local to their field.
 pub(crate) mod code {
+    pub(crate) mod publication {
+        // Publish publishers.
+        pub(crate) const SHADER: u64 = 1;
+        // A chunk's Publish row ID is its version. Its generation word is U.
+        pub(crate) const TEXTURE_CHUNK: u64 = 2;
+        pub(crate) const TEX_CHUNK_SITE: u64 = 0x901465;
+
+        // Lifetime operations. Mapping generation is the range invalidation
+        // sequence. For direct mappings the backing token is a physical offset.
+        // Direct allocations and frees have guest base U and a physical offset.
+        pub(crate) const MAPPING_CHANGE: u64 = 1;
+        pub(crate) const MAPPED: u64 = 2;
+        pub(crate) const UNMAPPED: u64 = 3;
+        pub(crate) const UNMAPPED_FOR_REPLACEMENT: u64 = 4;
+        pub(crate) const DIRECT_ALLOCATED: u64 = 5;
+        pub(crate) const DIRECT_FREED: u64 = 6;
+
+        // Driver rows record the registration table, which can change without
+        // a storage operation. Resource and owner-wide removals share the
+        // resource table's sequence with resource insertions.
+        pub(crate) const OWNER_REGISTERED: u64 = 7;
+        pub(crate) const RESOURCE_REGISTERED: u64 = 8;
+        pub(crate) const RESOURCE_UNREGISTERED: u64 = 9;
+        pub(crate) const OWNER_UNREGISTERED: u64 = 10;
+        pub(crate) const RESOURCE_UNREGISTER_MISS: u64 = 11;
+
+        // Words children. SHADER_INSERT: committed order, disposition, prior
+        // registration (0 for none). SHADER_CREATE: object, raw stage,
+        // registration, committed order, disposition. Invalid inserts add
+        // the supplied code base, prior registration, and relocated address.
+        pub(crate) const SHADER_INSERT: u64 = 0x0501;
+        pub(crate) const SHADER_CREATE: u64 = 0x0502;
+        // RESOURCE_KIND: the raw AGC driver registration kind.
+        pub(crate) const RESOURCE_KIND: u64 = 0x0503;
+
+        // Gap reasons. A failed or unregistered create supplies no ready range.
+        pub(crate) const SHADER_CREATE_FAILED: u64 = 0x0501;
+        pub(crate) const SHADER_STAGE_UNREGISTERED: u64 = 0x0502;
+        pub(crate) const SHADER_RANGE_INVALID: u64 = 0x0503;
+        pub(crate) const TEX_CHUNK_FIELDS_MISSING: u64 = 0x0504;
+        pub(crate) const TEX_CHUNK_RANGE_INVALID: u64 = 0x0505;
+    }
+
     pub(crate) mod kind {
         pub(crate) const DRAW: u64 = 0;
         pub(crate) const DISPATCH: u64 = 1;

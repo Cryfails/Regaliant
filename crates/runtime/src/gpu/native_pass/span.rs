@@ -15,6 +15,8 @@ use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
 use super::report;
 use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 
+pub(super) mod fam2;
+
 pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
 pub(crate) const WITNESSES: u32 = 4;
@@ -75,6 +77,7 @@ fn serial() -> u64 {
 
 pub(super) fn install() {
     BOOK.get_or_init(Book::new);
+    fam2::install();
     GATE.fetch_or(LIFETIMES, Release);
     set_sample_rate(crate::gpu::tune::native_pass_sample());
 }
@@ -536,6 +539,8 @@ pub(in crate::gpu) struct Closed {
     writer_start: u64,
     mapping: u64,
     reset: u64,
+    // Set only on a second-family span. The first family leaves it empty.
+    fam2: Option<std::sync::Arc<fam2::Span>>,
 }
 
 pub(in crate::gpu) struct Sealed {
@@ -616,7 +621,9 @@ const READ_FAILURES: [&str; 4] = [
     "copy_fault_or_unavailable",
 ];
 pub(super) const VISIBLE: usize = READ_FAILURE_BASE + READ_FAILURES.len();
-pub(super) const COUNTERS: usize = VISIBLE + 1;
+// The second family's counters follow. They are cut with the others.
+pub(super) const FAM2_BASE: usize = VISIBLE + 1;
+pub(super) const COUNTERS: usize = FAM2_BASE + fam2::FIELDS;
 
 struct OpenSlot {
     mailbox: Mailbox<Open>,
@@ -1029,6 +1036,7 @@ pub(crate) fn cancel_fiber(producer: u64) {
         if let Some(book) = BOOK.get() {
             let _cost = TickPair::start(Group::Lifecycle);
             book.cancel(producer, Reject::Cancelled);
+            fam2::cancel(producer);
         }
     }
 }
@@ -1496,6 +1504,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         writer_start,
         mapping,
         reset: open.reset,
+        fam2: None,
     }))
 }
 
@@ -1562,6 +1571,11 @@ pub(in crate::gpu) fn seal_submission(
         let members = walk.members;
         let bytes = walk.bytes.end - walk.bytes.start;
         let reject = |reason| {
+            // The second family keeps its own counts and leaves these rows alone.
+            if let Some(record) = &walk.fam2 {
+                record.rejected();
+                return;
+            }
             if let Some(sample) = walk.sample { sample.reject(reason); }
             book.reject(reason, members, bytes);
         };
@@ -1586,10 +1600,15 @@ pub(in crate::gpu) fn seal_submission(
         }
         let sampled = walk.predicted.is_some();
         let _witness_cost = sampled.then(|| TickPair::start(Group::WitnessSeal)).flatten();
-        let edited = match book.scan_writers(
-            walk.writer_start, writer_end, &walk.bytes, sampled.then_some(&mut walk.data),
-        ).result(walk.id.epoch, WriterSite::Seal)
-        {
+        let scan = if walk.fam2.is_some() {
+            // Decoded draws need only the byte range, not the writer history.
+            Ok(false)
+        } else {
+            book.scan_writers(
+                walk.writer_start, writer_end, &walk.bytes, sampled.then_some(&mut walk.data),
+            ).result(walk.id.epoch, WriterSite::Seal)
+        };
+        let edited = match scan {
             Ok(edited) => walk.edited || edited,
             Err(reason) => {
                 reject(reason);
@@ -1625,11 +1644,18 @@ pub(in crate::gpu) fn seal_submission(
     }
     if reset != OPEN_RESET.load(Acquire) {
         for span in spans {
+            if let Some(record) = &span.walk.fam2 {
+                record.rejected();
+                continue;
+            }
             if let Some(sample) = span.walk.sample { sample.reject(Reject::Cancelled); }
             book.reject(Reject::Cancelled, span.walk.members, span.walk.bytes.end - span.walk.bytes.start);
         }
         return Vec::new();
     }
+    // The first family settles alone, so its outcome is the same as before
+    // the second family existed. The second family joins the list afterwards.
+    let (extra, mut spans): (Vec<_>, Vec<_>) = spans.into_iter().partition(|span| span.walk.fam2.is_some());
     spans.sort_unstable_by_key(|span| (span.accepted_ordinal, span.walk.bytes.start));
     let mut start = 0;
     let mut exclusive = vec![true; spans.len()];
@@ -1667,6 +1693,7 @@ pub(in crate::gpu) fn seal_submission(
     let field_scopes = spans.iter().filter(|span| span.edited).count();
     book.count(SEALED, spans.len() as u64);
     book.count(FIELD_SCOPES, field_scopes as u64);
+    fam2::merge(&mut spans, extra);
     spans
 }
 
@@ -1687,9 +1714,17 @@ fn check_settled_writers_in(book: &Book, span: &Sealed) -> Result<(), Reject> {
     Ok(())
 }
 
-pub(super) fn capture_counts() -> [u64; COUNTERS] {
+pub(super) fn capture_counts(fam2_enabled: bool) -> [u64; COUNTERS] {
     BOOK.get().map_or([0; COUNTERS], |book| {
-        std::array::from_fn(|i| book.counts[i].load(Relaxed))
+        std::array::from_fn(|i| {
+            if i < FAM2_BASE {
+                book.counts[i].load(Relaxed)
+            } else if fam2_enabled {
+                fam2::load(i - FAM2_BASE)
+            } else {
+                0
+            }
+        })
     })
 }
 
@@ -1725,6 +1760,11 @@ impl Invocation {
             return None;
         }
         let number = serial();
+        for span in spans {
+            if let Some(record) = &span.walk.fam2 && start <= span.walk.bytes.start {
+                record.seen(number);
+            }
+        }
         let evidence = (witnesses_active() && spans.iter().any(|span| span.walk.predicted.is_some()))
             .then(|| {
                 let _cost = TickPair::start(Group::OriginReceipt);
@@ -1788,6 +1828,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
         writer_start: writer_end,
         mapping: MAP_GEN.load(Acquire),
         reset: OPEN_RESET.load(Acquire),
+        fam2: None,
     };
     let span = Sealed {
         original_ordinal: 1,
@@ -1829,7 +1870,14 @@ pub(in crate::gpu) fn count_decoded(at: u64, words: u64, draw: bool) {
         let Some(invocation) = current.as_ref() else { return };
         let _cost = TickPair::start(Group::FamilyDecode);
         let Some(index) = invocation.span_index(at, words) else { return };
-        let epoch = invocation.submitted.spans[index].walk.id.epoch;
+        let walk = &invocation.submitted.spans[index].walk;
+        let epoch = walk.id.epoch;
+        if let Some(record) = &walk.fam2 {
+            if draw {
+                fam2::note_draw(record, invocation.number, report::scored_epoch() == Some(epoch));
+            }
+            return;
+        }
         if report::scored_epoch() == Some(epoch) {
             report::note_family_decode(draw);
         }

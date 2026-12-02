@@ -355,11 +355,12 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         FAMILY_DECODED[0].load(Ordering::Relaxed),
         FAMILY_DECODED[1].load(Ordering::Relaxed),
     ];
-    let upper = super::span::capture_counts();
+    let fam2_enabled = legacy[4] != 0;
+    let upper = super::span::capture_counts(fam2_enabled);
     let mut fields = [0; CUT_FIELDS];
     fields[..FIXED_CUT].copy_from_slice(&legacy);
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
-    fields[COST_CUT..].copy_from_slice(&cost::capture());
+    fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled));
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
     if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
         cost::start_diversions(EPOCH.load(Ordering::Relaxed));
@@ -445,7 +446,9 @@ impl Window {
         let mut frame_ticks = 0;
         // Completeness is for the flip interval trace. Settlement evidence
         // still has its own availability and coherence fields below.
-        let mut complete = left_guard && right_guard;
+        // Keep the level-0 short-window report's original completeness value.
+        let mut complete = (self.level != 0 || self.intervals != SHORT_INTERVALS)
+            && left_guard && right_guard;
         for j in 1..=self.intervals {
             let accept = accepted[j + 1].map_or(0, |edge| edge.sequence);
             let display = shown[j + 1].map_or(0, |edge| edge.ordinal);
@@ -533,10 +536,11 @@ impl Window {
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
-        let report_ticks = super::compare::render(self.epoch, self.label, &mut comparison);
+        let report_ticks = super::compare::render(self.epoch, self.label, self.level != 0, &mut comparison);
         cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,
             flips: self.intervals,
+            fam2_enabled: self.level != 0,
             sampled,
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { report_ticks },
@@ -564,6 +568,12 @@ impl Window {
             class(C_LOOP), class(C_STATE), class(C_FRONT));
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
+        if self.level != 0 {
+            super::span::fam2::render(
+                &mut out, self.label, self.epoch, self.intervals as u64,
+                |field| delta(FIXED_CUT + super::span::FAM2_BASE + field), delta(0),
+            );
+        }
         out
     }
 

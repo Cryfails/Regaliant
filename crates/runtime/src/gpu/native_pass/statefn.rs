@@ -132,9 +132,12 @@ impl<const N: usize> Hits<N> {
 }
 
 pub(super) fn render(label: &str, epoch: u64, flips: usize, level: u64, out: &mut String) {
+    if level == 0 {
+        return;
+    }
     for (rva, hits) in OFFSETS.into_iter().zip(&HITS) {
         hits.render(label, rva, epoch, flips, out);
-        if level != 0 && !INSTALLED.load(Relaxed) {
+        if !INSTALLED.load(Relaxed) {
             let _ = writeln!(out, "NPASS STATEFN_GAP label={label} fn={rva:#x} reason=hook_unavailable dropped=0");
         }
     }

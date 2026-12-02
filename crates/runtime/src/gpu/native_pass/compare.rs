@@ -276,7 +276,10 @@ pub(super) fn publish(submitted: Arc<Submitted>, span: usize, mut settled: Settl
     witness::DROPS.fetch_add(1, Relaxed);
 }
 
-fn drain(epoch: u64, ranking: &mut super::rank::Ranking, runs: &mut super::runs::Runs) -> Counts {
+fn drain(
+    epoch: u64,
+    mut witness_counts: Option<&mut (super::rank::Ranking, super::runs::Runs)>,
+) -> Counts {
     let mut counts = Counts::new();
     let Some(inbox) = INBOX.get() else { return counts };
     let mut completed: Vec<_> = inbox.iter().filter_map(|slot| {
@@ -309,7 +312,7 @@ fn drain(epoch: u64, ranking: &mut super::rank::Ranking, runs: &mut super::runs:
         let walk = &record.submitted.spans[record.span].walk;
         if let Some(sample) = walk.sample {
             sample.record_counts(record.settled.issued(), record.settled.join().pairs.len() as u64);
-            if !ambiguous {
+            if !ambiguous && let Some((ranking, runs)) = witness_counts.as_deref_mut() {
                 ranking.walk(sample.ordinal(), record.settled.members());
                 *runs += &record.settled.runs;
             }
@@ -595,13 +598,14 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
     }
 }
 
-pub(super) fn render(epoch: u64, label: &str, rows: &mut String) -> u64 {
+pub(super) fn render(epoch: u64, label: &str, enabled: bool, rows: &mut String) -> u64 {
     let start = crate::gpu::flightrec::now();
-    let mut ranking = super::rank::Ranking::new();
-    let mut runs = super::runs::Runs::default();
-    let counts = drain(epoch, &mut ranking, &mut runs);
-    ranking.render(label, rows);
-    runs.render(label, rows);
+    let mut witness_counts = enabled.then(|| (super::rank::Ranking::new(), super::runs::Runs::default()));
+    let counts = drain(epoch, witness_counts.as_mut());
+    if let Some((ranking, runs)) = witness_counts {
+        ranking.render(label, rows);
+        runs.render(label, rows);
+    }
     let report_ticks = crate::gpu::flightrec::now().saturating_sub(start);
     let _ = write!(
         rows,

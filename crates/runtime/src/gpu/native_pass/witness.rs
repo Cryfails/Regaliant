@@ -158,6 +158,7 @@ pub(super) struct SettledWalk {
     zero_records: u64,
     executed: u64,
     members: Vec<Member>,
+    prices: Vec<Option<Arc<super::price::Attempt>>>,
     join: Join,
 }
 
@@ -176,6 +177,7 @@ impl SettledWalk {
             zero_records: 0,
             executed: members.len() as u64,
             members,
+            prices: Vec::new(),
             join,
         }
     }
@@ -212,6 +214,15 @@ impl SettledWalk {
     pub(super) fn release_report_members(&mut self) {
         self.withhold_pairs(JoinGap::ReportMemberFull);
         self.members = Vec::new();
+        self.prices = Vec::new();
+    }
+
+    pub(super) fn price_matched(&self) {
+        for &(_, lower) in &self.join.pairs {
+            if let Some(Some(price)) = self.prices.get(lower) {
+                price.settle(true);
+            }
+        }
     }
 }
 
@@ -278,9 +289,9 @@ struct Receipts<T> {
     slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
 }
 
-unsafe impl<T: Copy + Send> Sync for Receipts<T> {}
+unsafe impl<T: Send> Sync for Receipts<T> {}
 
-impl<T: Copy> Receipts<T> {
+impl<T> Receipts<T> {
     fn new(capacity: usize) -> Self {
         Self {
             next: AtomicUsize::new(0),
@@ -297,12 +308,22 @@ impl<T: Copy> Receipts<T> {
     }
 
     fn finish(&mut self) -> Vec<T> {
-        let len = (*self.next.get_mut()).min(self.slots.len());
-        self.slots[..len].iter_mut()
-            .map(|slot| unsafe { *slot.get_mut().assume_init_ref() })
-            .collect()
+        let len = std::mem::take(self.next.get_mut()).min(self.slots.len());
+        self.slots[..len].iter_mut().map(|slot| unsafe { slot.get_mut().assume_init_read() }).collect()
     }
 }
+
+impl<T> Drop for Receipts<T> {
+    fn drop(&mut self) {
+        let len = (*self.next.get_mut()).min(self.slots.len());
+        for slot in &mut self.slots[..len] {
+            // The final owner sees exactly the initialized prefix.
+            unsafe { slot.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+type MemberReceipt = (usize, Member, Option<Arc<super::price::Attempt>>);
 
 pub(in crate::gpu) struct Execution {
     submitted: Arc<Submitted>,
@@ -310,7 +331,7 @@ pub(in crate::gpu) struct Execution {
     start: u64,
     capacity: usize,
     packets: Receipts<PacketFootprint>,
-    members: Receipts<(usize, Member)>,
+    members: Receipts<MemberReceipt>,
     incomplete: AtomicBool,
 }
 
@@ -337,8 +358,8 @@ impl Execution {
         }
     }
 
-    fn member(&self, span: usize, member: Member) {
-        if !self.members.push((span, member)) {
+    fn member(&self, span: usize, member: Member, price: Option<Arc<super::price::Attempt>>) {
+        if !self.members.push((span, member, price)) {
             MEMBER_FULL.fetch_add(1, Relaxed);
             self.drop_receipt();
         }
@@ -381,7 +402,7 @@ impl Drop for Execution {
         let mut packets = self.packets.finish();
         packets.sort_unstable_by_key(|p| (p.span, p.start));
         let mut members = self.members.finish();
-        members.sort_unstable_by_key(|(span, member)| (*span, member.occurrence.packet_offset));
+        members.sort_unstable_by_key(|(span, member, _)| (*span, member.occurrence.packet_offset));
         for (index, span) in self.submitted.spans.iter().enumerate() {
             if span.accepted_ordinal != self.ordinal || span.walk.id.epoch == 0
                 || self.start > span.walk.bytes.start
@@ -392,9 +413,13 @@ impl Drop for Execution {
             let lo = packets.partition_point(|p| p.span < index);
             let hi = packets.partition_point(|p| p.span <= index);
             let packets = &packets[lo..hi];
-            let lo = members.partition_point(|(i, _)| *i < index);
-            let hi = members.partition_point(|(i, _)| *i <= index);
-            let members: Vec<_> = members[lo..hi].iter().map(|(_, receipt)| *receipt).collect();
+            let lo = members.partition_point(|(i, _, _)| *i < index);
+            let hi = members.partition_point(|(i, _, _)| *i <= index);
+            let receipts = &mut members[lo..hi];
+            let prices = if receipts.iter().any(|(_, _, price)| price.is_some()) {
+                receipts.iter_mut().map(|(_, _, price)| price.take()).collect()
+            } else { Vec::new() };
+            let members: Vec<_> = receipts.iter().map(|(_, receipt, _)| *receipt).collect();
             let (issued, zero_records) = issued_counts(packets, &members, span.accepted.start);
             let failure = if let Err(reason) = span::check_settled_writers(span) {
                 if let Some(sample) = span.walk.sample {
@@ -424,7 +449,7 @@ impl Drop for Execution {
                 }
             }
             let settled = SettledWalk {
-                id: span.walk.id, issued, zero_records, executed: members.len() as u64, members, join,
+                id: span.walk.id, issued, zero_records, executed: members.len() as u64, members, prices, join,
             };
             super::compare::publish(self.submitted.clone(), index, settled);
         }
@@ -592,13 +617,15 @@ impl Batch {
         let _cost = TickPair::start(Group::BatchReceipt);
         for pending in &self.members {
             if let Some(price) = &pending.price {
-                price.settle(matches!(result, BatchDisposition::Submitted) && span::witnesses_active());
+                if !matches!(result, BatchDisposition::Submitted) || !span::witnesses_active() {
+                    price.settle(false);
+                }
             }
         }
         match result {
             BatchDisposition::Submitted if span::witnesses_active() => {
                 for pending in &self.members {
-                    pending.execution.member(pending.span, pending.value);
+                    pending.execution.member(pending.span, pending.value, pending.price.clone());
                 }
             }
             BatchDisposition::Failed => {

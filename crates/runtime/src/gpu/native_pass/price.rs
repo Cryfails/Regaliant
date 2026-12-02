@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use super::{report, span};
 use crate::gpu::core2::{rcsc, tsc};
@@ -88,7 +88,9 @@ struct Packet {
     ticks: Ticks,
     last: u64,
     nested: u64,
+    nested_total: u64,
     excluded: u64,
+    excluded_total: u64,
     timed: bool,
 }
 
@@ -216,7 +218,7 @@ pub(in crate::gpu) fn packet_begin(at: u64, words: u64, opcode: u32, header: u32
                     return None;
                 }
             } else if at.checked_add(words.checked_mul(4)?)? > issue
-                || rcsc::is_draw(opcode) || matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT | op::COND_EXEC | op::INDIRECT_BUFFER)
+                || !crate::gpu::cp::is_state(opcode)
                 || header & 1 != 0
             {
                 return None;
@@ -242,11 +244,12 @@ pub(in crate::gpu) fn packet_begin(at: u64, words: u64, opcode: u32, header: u32
             Arc::new(Attempt {
                 bank: state.bank, recorder: state.recorder, later: !state.first,
                 calibration: state.calibration, timed, result: AtomicU8::new(0), ticks: OnceLock::new(),
-                reported: AtomicBool::new(false),
+
             })
         });
         state.packet = Some(Packet {
-            stamp, price, ticks, last: start, nested: 0, excluded: 0, timed,
+            stamp, price, ticks, last: start, nested: 0, nested_total: 0,
+            excluded: 0, excluded_total: 0, timed,
         });
     });
 }
@@ -300,7 +303,7 @@ pub(in crate::gpu) fn packet_end(opcode: u32, command: bool) {
                 }
                 if state.in_window() {
                     let _ = price.ticks.set(packet.ticks);
-                    price.publish();
+                    price.resolve(CLOSED);
                 } else {
                     state.bank.residual.fetch_add(packet.ticks.raw.iter().sum(), Relaxed);
                 }
@@ -327,7 +330,6 @@ pub(super) struct Attempt {
     timed: bool,
     result: AtomicU8,
     ticks: OnceLock<Ticks>,
-    reported: AtomicBool,
 }
 
 pub(super) fn attempt() -> Option<Arc<Attempt>> {
@@ -335,40 +337,45 @@ pub(super) fn attempt() -> Option<Arc<Attempt>> {
     STATE.with(|slot| slot.borrow().as_ref()?.packet.as_ref()?.price.clone())
 }
 
+const CLOSED: u8 = 1;
+const RESOLVED: u8 = 2;
+const SUBMITTED: u8 = 4;
+
 impl Attempt {
     pub(super) fn settle(&self, submitted: bool) {
-        self.result.store(if submitted { 1 } else { 2 }, Release);
-        self.publish();
+        self.resolve(RESOLVED | if submitted { SUBMITTED } else { 0 });
     }
 
-    fn publish(&self) {
-        if let Some(ticks) = self.ticks.get() {
-            let result = self.result.load(Acquire);
-            if result == 0 || self.reported.swap(true, Acquire) {
-                return;
-            }
-            if result == 1 {
-                let row = &self.bank.strata[self.recorder][usize::from(self.later)];
-                row.family.fetch_add(1, Relaxed);
-                if self.timed {
-                    row.family_timed.fetch_add(1, Relaxed);
-                    for i in 0..rcsc::NC {
-                        row.raw[i].fetch_add(ticks.raw[i], Relaxed);
-                        row.read_cost[i].fetch_add(ticks.reads[i] * self.calibration, Relaxed);
-                    }
-                    self.bank.excluded.fetch_add(ticks.excluded, Relaxed);
-                }
-            } else {
-                self.bank.discarded.fetch_add(ticks.raw.iter().sum(), Relaxed);
-            }
-            self.bank.pending.fetch_sub(1, Release);
+    fn resolve(&self, flags: u8) {
+        let before = self.result.fetch_or(flags, std::sync::atomic::Ordering::AcqRel);
+        let after = before | flags;
+        let ready = CLOSED | RESOLVED;
+        if before & ready == ready || after & ready != ready {
+            return;
         }
+        let Some(ticks) = self.ticks.get() else { return };
+        if after & SUBMITTED != 0 {
+            let row = &self.bank.strata[self.recorder][usize::from(self.later)];
+            row.family.fetch_add(1, Relaxed);
+            if self.timed {
+                row.family_timed.fetch_add(1, Relaxed);
+                for i in 0..rcsc::NC {
+                    row.raw[i].fetch_add(ticks.raw[i], Relaxed);
+                    row.read_cost[i].fetch_add(ticks.reads[i] * self.calibration, Relaxed);
+                }
+                self.bank.excluded.fetch_add(ticks.excluded, Relaxed);
+            }
+        } else {
+            self.bank.discarded.fetch_add(ticks.raw.iter().sum(), Relaxed);
+        }
+        self.bank.pending.fetch_sub(1, Release);
     }
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if !self.reported.load(Relaxed) {
+        let ready = CLOSED | RESOLVED;
+        if *self.result.get_mut() & ready != ready {
             if let Some(ticks) = self.ticks.get() {
                 self.bank.discarded.fetch_add(ticks.raw.iter().sum(), Relaxed);
             }
@@ -377,7 +384,16 @@ impl Drop for Attempt {
     }
 }
 
-pub(in crate::gpu) struct Nest(u64, u64, u8);
+pub(in crate::gpu) struct Nest {
+    start: u64,
+    nested: u64,
+    paused: u64,
+    class: u8,
+}
+
+fn exclusive(elapsed: u64, children: u64, paused: u64) -> u64 {
+    elapsed.saturating_sub(children.saturating_add(paused))
+}
 
 impl Nest {
     pub(in crate::gpu) fn begin(class: u8) -> Option<Self> {
@@ -385,7 +401,9 @@ impl Nest {
         STATE.with(|slot| {
             let state = slot.borrow();
             let packet = state.as_ref()?.packet.as_ref()?;
-            packet.timed.then(|| Self(clock(), packet.nested, class))
+            packet.timed.then(|| Self {
+                start: clock(), nested: packet.nested_total, paused: packet.excluded_total, class,
+            })
         })
     }
 }
@@ -395,10 +413,15 @@ impl Drop for Nest {
         let end = clock();
         STATE.with(|slot| {
             if let Some(packet) = slot.borrow_mut().as_mut().and_then(|s| s.packet.as_mut()) {
-                let d = end.saturating_sub(self.0).saturating_sub(packet.nested.saturating_sub(self.1));
-                packet.ticks.raw[self.2 as usize] += d;
-                packet.ticks.reads[self.2 as usize] += 2;
+                let d = exclusive(
+                    end.saturating_sub(self.start),
+                    packet.nested_total.saturating_sub(self.nested),
+                    packet.excluded_total.saturating_sub(self.paused),
+                );
+                packet.ticks.raw[self.class as usize] += d;
+                packet.ticks.reads[self.class as usize] += 2;
                 packet.nested += d;
+                packet.nested_total += d;
             }
         });
     }
@@ -412,7 +435,7 @@ impl Pause {
         STATE.with(|slot| {
             let state = slot.borrow();
             let packet = state.as_ref()?.packet.as_ref()?;
-            packet.timed.then(|| Self(clock(), packet.excluded))
+            packet.timed.then(|| Self(clock(), packet.excluded_total))
         })
     }
 }
@@ -422,8 +445,10 @@ impl Drop for Pause {
         let end = clock();
         STATE.with(|slot| {
             if let Some(packet) = slot.borrow_mut().as_mut().and_then(|s| s.packet.as_mut()) {
-                packet.excluded += end.saturating_sub(self.0)
-                    .saturating_sub(packet.excluded.saturating_sub(self.1));
+                let d = end.saturating_sub(self.0)
+                    .saturating_sub(packet.excluded_total.saturating_sub(self.1));
+                packet.excluded += d;
+                packet.excluded_total += d;
             }
         });
     }
@@ -444,7 +469,8 @@ pub(super) fn render(
 ) -> Estimate {
     let Some(bank) = bank else { return Estimate { status: "off", ..Estimate::default() } };
     let hz = crate::gpu::threadcpu::tsc_hz();
-    let mut result = Estimate { status: "ok", ..Estimate::default() };
+    let mut result = Estimate { status: "unexercised", ..Estimate::default() };
+    let pending = bank.pending.load(Acquire);
     for (recorder, strata) in ["main_cp", "workers"].into_iter().zip(&bank.strata) {
         let [first, later] = strata;
         let first_groups = first.groups.load(Relaxed);
@@ -453,14 +479,17 @@ pub(super) fn render(
         let family_first = first.family.load(Relaxed);
         let family_later = later.family.load(Relaxed);
         let family_later_timed = later.family_timed.load(Relaxed);
-        let status = if scale.is_none() || flips == 0 || bank.pending.load(Relaxed) != 0 {
+        let status = if scale.is_none() || flips == 0 || pending != 0 {
             "incomplete"
         } else if family_later != 0 && (later_timed == 0 || family_later_timed == 0) {
             "insufficient_samples"
         } else if family_first == 0 && family_later == 0 {
             "unexercised"
         } else { "ok" };
-        if matches!(status, "incomplete" | "insufficient_samples") {
+        if status == "incomplete"
+            || (status == "insufficient_samples" && result.status != "incomplete")
+            || (status == "ok" && result.status == "unexercised")
+        {
             result.status = status;
         }
         for (i, class) in PRICE_CLASSES.into_iter().enumerate() {
@@ -485,6 +514,13 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nested_pause_is_excluded_from_both_parent_and_child_classes() {
+        let child = exclusive(50, 0, 10);
+        let parent = exclusive(100, child, 10);
+        assert_eq!((child, parent), (40, 50));
+    }
 
     #[test]
     fn weighted_classes_keep_first_and_signed_later_ticks() {

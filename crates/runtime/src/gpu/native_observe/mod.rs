@@ -776,6 +776,7 @@ const LEVEL_CHANGES: usize = 1_024;
 static FLIP_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static FLIP_COUNT: AtomicU32 = AtomicU32::new(0);
 static REQUESTED: AtomicU32 = AtomicU32::new(0);
+static DETAIL_FROM: AtomicU64 = AtomicU64::new(U);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static FIRST_FLIP: AtomicU64 = AtomicU64::new(U);
 static LAST_FLIP: AtomicU64 = AtomicU64::new(U);
@@ -880,17 +881,23 @@ fn sampler() {
 pub(crate) fn reference(on: bool) -> Result<(), String> {
     let mut control = test_boot()?;
     if on && control.sampler.is_none() {
+        if !super::flightrec::on() {
+            return Err("native reference requires DS_FLIGHTREC=1".into());
+        }
+        super::flightrec::measurement_enable(true);
         SAMPLING.store(true, Release);
         match thread::Builder::new().name("native-reference".into()).spawn(sampler) {
             Ok(handle) => control.sampler = Some(handle),
             Err(e) => {
                 SAMPLING.store(false, Release);
+                super::flightrec::measurement_enable(false);
                 return Err(e.to_string());
             }
         }
     } else if !on {
         if let Some(handle) = control.sampler.take() {
             SAMPLING.store(false, Release);
+            super::flightrec::measurement_enable(false);
             handle.join().map_err(|_| "native reference sampler failed".to_owned())?;
             let mut r = REFERENCE.get().unwrap().lock().unwrap();
             r.previous = None;
@@ -914,6 +921,7 @@ struct Window {
     level: u64,
     flips: u32,
     reset_tick: u64,
+    reset_sequence: Option<u64>,
     report_tick: u64,
     stop_tick: u64,
     queues_at_reset: Vec<u32>,
@@ -1050,7 +1058,7 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     c.epoch += 1;
     c.window = Some(Window {
         label, level: expected_level, epoch: c.epoch, flips,
-        reset_tick: 0, report_tick: 0, stop_tick: 0,
+        reset_tick: 0, reset_sequence: None, report_tick: 0, stop_tick: 0,
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
         pre_status: None, post_status: None,
         invalid_level: false,
@@ -1058,14 +1066,16 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn profile_reset() {
-    let Ok(mut c) = test_boot() else { return };
-    let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return };
+pub(crate) fn profile_reset() -> bool {
+    let Ok(mut c) = test_boot() else { return false };
+    let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return false };
     if win.level != 0 {
         win.queues_at_reset = super::queue_ids();
     }
     win.invalid_level = win.level != level();
-    win.reset_tick = now();
+    let origin = super::flightrec::measurement_origin();
+    win.reset_tick = origin.map_or_else(now, |(_, tick)| tick);
+    win.reset_sequence = origin.map(|(sequence, _)| sequence);
 
     let mut reference = REFERENCE.get().unwrap().lock().unwrap();
     reference.samples.clear();
@@ -1081,6 +1091,7 @@ pub(crate) fn profile_reset() {
     if win.level != 0 && !win.invalid_level {
         FLIP_COUNT.store(0, Relaxed);
         REQUESTED.store(win.flips, Relaxed);
+        DETAIL_FROM.store(win.reset_sequence.unwrap_or(U), Relaxed);
         for flip in [&FIRST_FLIP, &LAST_FLIP, &TRAIL_FLIP] {
             flip.store(U, Relaxed);
         }
@@ -1090,6 +1101,7 @@ pub(crate) fn profile_reset() {
         DETAIL_RECORD.store(win.epoch, Relaxed);
         DETAIL_EPOCH.store(win.epoch, SeqCst);
     }
+    origin.is_some()
 }
 
 pub(crate) fn profile_report() {
@@ -1131,6 +1143,18 @@ pub(crate) fn flip(n: u64, submit: u64) {
 
 /// Use when the existing flip path supplies a proven ticket for this packet.
 pub(crate) fn flip_with_ticket(n: u64, submit: u64, ticket: u64) {
+    record_flip(n, submit, ticket, U, U, None);
+}
+
+pub(crate) fn accepted_flip(accepted: super::flightrec::AcceptedFlip) {
+    let receipt = accepted.receipt;
+    record_flip(
+        accepted.sequence, accepted.submission, receipt.ticket.unwrap_or(U),
+        receipt.display_ordinal, receipt.generation, Some(accepted.tick),
+    );
+}
+
+fn record_flip(n: u64, submit: u64, ticket: u64, display: u64, generation: u64, boundary_tick: Option<u64>) {
     if level() == 0 {
         return;
     }
@@ -1148,11 +1172,23 @@ pub(crate) fn flip_with_ticket(n: u64, submit: u64, ticket: u64) {
         return;
     }
 
-    let tick = now();
-    let _ = emit_inner(Tag::Flip, 0, [n, submit, ticket, U, U, U, U, U], false, Some((epoch, tick)));
-    let seen = FLIP_COUNT.load(Relaxed);
-    FLIP_COUNT.store(seen + 1, Relaxed);
     let requested = REQUESTED.load(Relaxed);
+    let seen = if boundary_tick.is_some() {
+        let Some(index) = n.checked_sub(DETAIL_FROM.load(Relaxed)).and_then(|d| d.checked_sub(1)) else { return };
+        if index > u64::from(requested) + 1 {
+            DETAIL_RECORD.store(0, Relaxed);
+            return;
+        }
+        index as u32
+    } else {
+        if DETAIL_FROM.load(Relaxed) != U {
+            return;
+        }
+        FLIP_COUNT.load(Relaxed)
+    };
+    let tick = boundary_tick.unwrap_or_else(now);
+    let _ = emit_inner(Tag::Flip, 0, [n, submit, ticket, display, generation, U, U, U], false, Some((epoch, tick)));
+    FLIP_COUNT.store(seen + 1, Relaxed);
     if seen == 0 {
         FIRST_FLIP.store(n, Relaxed);
         FIRST_TICK.store(tick, Relaxed);

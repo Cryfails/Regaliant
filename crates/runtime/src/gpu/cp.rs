@@ -11316,6 +11316,17 @@ impl Cp {
         }
     }
 
+    fn record_flip_acceptance(&self, receipt: crate::hle::libs::videoout::FlipReceipt) -> Option<super::flightrec::AcceptedFlip> {
+        if self.compute || !super::flightrec::on() {
+            return None;
+        }
+        if super::flightrec::measurement_on() {
+            return (self.main_gfx && !self.scout).then(|| super::flightrec::cp_accepted(self.sub_index, receipt));
+        }
+        super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
+        None
+    }
+
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         if operation == pop::FLIP && self.main_gfx && !self.compute && DUMP_STATE.load(Ordering::Relaxed) != 0 {
             dump_at_flip(self.sub_index);
@@ -11336,7 +11347,7 @@ impl Cp {
                 let index = a(1) as i32;
                 let arg = addr64(a(3), a(4)) as i64;
                 let len = 4 * (n + 3);
-                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                let mut r = crate::hle::libs::videoout::reserve_flip_receipt(handle, index, arg);
                 if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
                     // (The open batch submitted first: the flips filling the queue commit once
                     // the batches holding them complete, and one may be this one: see below.)
@@ -11347,26 +11358,30 @@ impl Cp {
                     let fr = super::flightrec::begin();
                     while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
                         crate::thread::std_sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                        r = crate::hle::libs::videoout::reserve_flip_receipt(handle, index, arg);
                     }
                     super::flightrec::end(fr, super::flightrec::W_FLIPQ);
                     set_state(&self.name, "running".into());
                 }
-                match r {
-                    Ok(ticket) => {
+                let accepted = match r {
+                    Ok(receipt) => {
                         self.cen_ser_flush();
-                        if !self.compute && super::flightrec::on() {
-                            super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
-                        }
+                        let accepted = self.record_flip_acceptance(receipt);
+                        let ticket = receipt.ticket.unwrap();
                         self.effect(true, None, Box::new(move || crate::hle::libs::videoout::commit_flip(ticket)));
+                        accepted
                     }
-                    Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
-                }
+                    Err(e) => {
+                        crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name);
+                        None
+                    }
+                };
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if obs::level() != 0 && self.name == "gpu-gfx" && !self.compute {
-                    match r {
-                        Ok(ticket) => obs::flip_with_ticket(n, self.sub_index, ticket),
-                        Err(error) => Self::observe_flip_failure(n, error),
+                    match (accepted, r) {
+                        (Some(boundary), _) => obs::accepted_flip(boundary),
+                        (None, Ok(receipt)) => obs::flip_with_ticket(n, self.sub_index, receipt.ticket.unwrap()),
+                        (None, Err(error)) => Self::observe_flip_failure(n, error),
                     }
                 }
                 super::capture::on_flip(n);
@@ -11398,34 +11413,32 @@ impl Cp {
                 let arg = addr64(a(3), a(4)) as i64;
                 // A full flip queue stalls the queue (as on hardware), which
                 // paces the title through its label waits.
-                let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
-                if r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL {
+                let mut r = crate::hle::libs::videoout::submit_flip_receipt(handle, index, arg);
+                if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     let fr = super::flightrec::begin();
-                    while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
+                    while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
                         crate::thread::std_sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+                        r = crate::hle::libs::videoout::submit_flip_receipt(handle, index, arg);
                     }
                     super::flightrec::end(fr, super::flightrec::W_FLIPQ);
                     set_state(&self.name, "running".into());
                 }
                 self.cen_ser_flush();
-                if r == 0 && !self.compute && super::flightrec::on() {
-                    super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
-                }
-                if r != 0 {
+                let accepted = r.ok().and_then(|receipt| self.record_flip_acceptance(receipt));
+                if let Err(error) = r {
                     // The packet as executed and as it is in memory now (a
                     // command buffer reused before execution shows here).
                     let words: Vec<String> = (0..n.min(9)).map(|k| format!("{:08x}", a(k))).collect();
                     let now: Vec<String> = (0..n.min(9) + 3).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
-                    crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
+                    crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({error:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if obs::level() != 0 && self.name == "gpu-gfx" && !self.compute {
-                    if r == 0 {
-                        obs::flip(n, self.sub_index);
-                    } else {
-                        Self::observe_flip_failure(n, r);
+                    match (accepted, r) {
+                        (Some(boundary), _) => obs::accepted_flip(boundary),
+                        (None, Ok(_)) => obs::flip(n, self.sub_index),
+                        (None, Err(error)) => Self::observe_flip_failure(n, error),
                     }
                 }
                 super::capture::on_flip(n);

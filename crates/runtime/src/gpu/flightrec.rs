@@ -811,11 +811,141 @@ static LAST_P: AtomicU64 = AtomicU64::new(0);
 /// The window's first flip (`reset`, each dump).
 static WIN_FROM: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AcceptedFlip {
+    pub(crate) sequence: u64,
+    pub(crate) submission: u64,
+    pub(crate) receipt: crate::hle::libs::videoout::FlipReceipt,
+    pub(crate) tick: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentedFlip {
+    pub(crate) ordinal: u64,
+    pub(crate) generation: u64,
+    pub(crate) tick: u64,
+    pub(crate) shown: u64,
+}
+
+// Zero is an uncommitted/reused slot. The release fence before the payload
+// pairs with a reader's acquire fence if it sees any field from a reuse.
+struct MeasurementSlot<const N: usize> {
+    sequence: AtomicU64,
+    fields: [AtomicU64; N],
+}
+
+impl<const N: usize> MeasurementSlot<N> {
+    fn new() -> Self {
+        Self { sequence: AtomicU64::new(0), fields: std::array::from_fn(|_| AtomicU64::new(0)) }
+    }
+
+    fn write(&self, sequence: u64, fields: [u64; N]) {
+        self.sequence.store(0, R);
+        std::sync::atomic::fence(Ordering::Release);
+        for (cell, value) in self.fields.iter().zip(fields) {
+            cell.store(value, R);
+        }
+        self.sequence.store(sequence, Ordering::Release);
+    }
+
+    fn read(&self, expected: u64) -> Option<[u64; N]> {
+        if expected == 0 || self.sequence.load(Ordering::Acquire) != expected {
+            return None;
+        }
+        let fields = std::array::from_fn(|i| self.fields[i].load(R));
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.sequence.load(R) == expected).then_some(fields)
+    }
+}
+
+struct Measurement {
+    accepted: Box<[MeasurementSlot<5>]>,
+    presented: Box<[MeasurementSlot<3>]>,
+    sequence: AtomicU64,
+    reset_after: AtomicU64,
+    reset_tick: AtomicU64,
+}
+
+static MEASUREMENT: OnceLock<Measurement> = OnceLock::new();
+static MEASUREMENT_ON: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn measurement_enable(enabled: bool) {
+    if enabled {
+        MEASUREMENT.get_or_init(|| Measurement {
+            accepted: (0..FLIPS).map(|_| MeasurementSlot::new()).collect(),
+            presented: (0..FLIPS).map(|_| MeasurementSlot::new()).collect(),
+            sequence: AtomicU64::new(0),
+            reset_after: AtomicU64::new(0),
+            reset_tick: AtomicU64::new(0),
+        });
+    }
+    MEASUREMENT_ON.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn measurement_on() -> bool {
+    MEASUREMENT_ON.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn accepted_sequence() -> u64 {
+    MEASUREMENT.get().map_or(0, |m| m.sequence.load(Ordering::Acquire))
+}
+
+pub(crate) fn accepted(sequence: u64) -> Option<AcceptedFlip> {
+    use crate::hle::libs::videoout::FlipReceipt;
+    let m = MEASUREMENT.get()?;
+    let [submission, ticket, display_ordinal, generation, tick] =
+        m.accepted[sequence as usize % FLIPS].read(sequence)?;
+    Some(AcceptedFlip {
+        sequence, submission, receipt: FlipReceipt {
+            display_ordinal, generation, ticket: (ticket != 0).then_some(ticket),
+        }, tick,
+    })
+}
+
+pub(crate) fn presentation(ordinal: u64) -> Option<PresentedFlip> {
+    let m = MEASUREMENT.get()?;
+    let slot = &m.presented[ordinal as usize % FLIPS];
+    let tick = slot.sequence.load(Ordering::Acquire);
+    let [recorded, generation, shown] = slot.read(tick)?;
+    (recorded == ordinal).then_some(PresentedFlip { ordinal, generation, tick, shown })
+}
+
+pub(crate) fn measurement_origin() -> Option<(u64, u64)> {
+    if !measurement_on() {
+        return None;
+    }
+    let m = MEASUREMENT.get()?;
+    Some((m.reset_after.load(R), m.reset_tick.load(R)))
+}
+
+/// Called by the owning graphics CP only, after VideoOut accepted the packet.
+pub(crate) fn cp_accepted(submission: u64, receipt: crate::hle::libs::videoout::FlipReceipt) -> AcceptedFlip {
+    let m = MEASUREMENT.get().unwrap();
+    let sequence = m.sequence.load(R) + 1;
+    let tick = now();
+    m.accepted[sequence as usize % FLIPS].write(sequence, [
+        submission, receipt.ticket.unwrap_or(0), receipt.display_ordinal, receipt.generation, tick,
+    ]);
+    m.sequence.store(sequence, Ordering::Release);
+    cp_flip_at(receipt.display_ordinal, submission, Some(tick));
+    AcceptedFlip { sequence, submission, receipt, tick }
+}
+
 /// The graphics command processor reached flip `n`'s packet in title submission `sub`.
 pub fn cp_flip(n: u64, sub: u64) {
+    cp_flip_at(n, sub, None);
+}
+
+fn cp_flip_at(n: u64, sub: u64, measurement_tick: Option<u64>) {
     let r = rings();
     let f = &r.flips;
-    f.at(n, F_CP_T).store(now(), R);
+    if measurement_tick.is_some() {
+        f.at(n, F_CP_NUM).store(0, R);
+        std::sync::atomic::fence(Ordering::Release);
+    }
+    f.at(n, F_CP_T).store(measurement_tick.unwrap_or_else(now), R);
     f.at(n, F_CP_SUB).store(sub, R);
     f.at(n, F_CP_CYC).store(if role() == ROLE_CP { super::threadcpu::own_cycles() } else { 0 }, R);
     f.at(n, F_SUB_BUSY).store(SUB_BUSY.load(R), R);
@@ -902,19 +1032,34 @@ pub fn flip_ready(n: u64, seq: u64) {
 }
 
 /// Flip `n` was taken for display (the vblank thread).
-pub fn flip_presented(n: u64) {
+pub fn flip_presented(n: u64, generation: u64) {
     let f = &rings().flips;
-    f.at(n, F_P_T).store(now(), R);
+    let tick = now();
+    f.at(n, F_P_T).store(tick, R);
+    if measurement_on() {
+        let m = MEASUREMENT.get().unwrap();
+        m.presented[n as usize % FLIPS].write(tick, [n, generation, 0]);
+    }
     f.at(n, F_P_DONE).store(0, R);
     f.at(n, F_P_NUM).store(n, Ordering::Release);
     LAST_P.fetch_max(n, R);
 }
 
 /// Flip `n`'s present call returned.
-pub fn flip_shown(n: u64) {
+pub fn flip_shown(n: u64, generation: u64, image_presented: bool) {
     let f = &rings().flips;
     if f.at(n, F_P_NUM).load(Ordering::Acquire) == n {
-        f.at(n, F_P_DONE).store(now(), R);
+        let tick = now();
+        f.at(n, F_P_DONE).store(tick, R);
+        if image_presented && measurement_on() {
+            let m = MEASUREMENT.get().unwrap();
+            let slot = &m.presented[n as usize % FLIPS];
+            if presentation(n).is_some_and(|p| p.generation == generation) {
+                // The display thread owns the slot and the completion
+                // field is published only once for this presentation.
+                slot.fields[2].store(tick, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -964,6 +1109,11 @@ fn runs_ring() -> &'static Ring {
 pub fn reset_window() {
     if on() {
         WIN_FROM.store(LAST_P.load(R), R);
+        if measurement_on() {
+            let m = MEASUREMENT.get().unwrap();
+            m.reset_tick.store(now(), R);
+            m.reset_after.store(m.sequence.load(Ordering::Acquire), R);
+        }
     }
 }
 
@@ -1054,6 +1204,8 @@ struct Flip {
     n: u64,
     p: u64,
     interval: u64,
+    // Measurement rows carry exact evidence for both ends of the interval.
+    edges: Option<[[u64; 6]; 2]>,
     path: [u64; NPC],
     /// Path pieces in the order walked (merged), the command processor part as totals.
     chain: Vec<(usize, u64)>,
@@ -1408,6 +1560,7 @@ pub fn report(at_flip: u64) -> String {
     let tsc = super::threadcpu::tsc_hz();
     let ginst = crate::ginst::on1();
     let mut flips: Vec<Flip> = Vec::new();
+    let measured = measurement_on();
     for n in from..=last {
         if load(r, n, F_P_NUM) != n || load(r, n - 1, F_P_NUM) != n - 1 {
             continue;
@@ -1417,7 +1570,8 @@ pub fn report(at_flip: u64) -> String {
             continue;
         }
         let (path, chain) = walk(n, f, p, r, &bt, &spans);
-        let cp_ok = load(r, n, F_CP_NUM) == n && load(r, n - 1, F_CP_NUM) == n - 1;
+        let cp_ok = r.flips.at(n, F_CP_NUM).load(Ordering::Acquire) == n
+            && r.flips.at(n - 1, F_CP_NUM).load(Ordering::Acquire) == n - 1;
         let dl = |k: usize| if cp_ok { load(r, n, k).saturating_sub(load(r, n - 1, k)) } else { 0 };
         let mut cp_waits = [0u64; NW];
         for (k, w) in cp_waits.iter_mut().enumerate() {
@@ -1442,10 +1596,11 @@ pub fn report(at_flip: u64) -> String {
         let cyc = dl(F_CP_CYC);
         let lop = if cp_ok { load(r, n, F_L + 2) } else { 0 };
         let cms = |c: u64| c as f64 * 1e3 / tsc;
-        flips.push(Flip {
+        let mut row = Flip {
             n,
             p,
             interval: p - f,
+            edges: None,
             path,
             chain,
             cp_frame,
@@ -1491,7 +1646,25 @@ pub fn report(at_flip: u64) -> String {
             gpu_k: if cen { [busy_in(&gk[0], f, p), busy_in(&gk[1], f, p), busy_in(&gk[2], f, p)] } else { [0; 3] },
             gpu_unstarted: if cen { busy_in(&gun, f, p) } else { 0 },
             gcols: if ginst && cp_ok { ginst_cols(r, &bt, n, fb) } else if ginst { ginst_empty() } else { String::new() },
-        });
+        };
+        if measured {
+            let edge = |ordinal, tick| {
+                let presented = presentation(ordinal).filter(|edge| edge.tick == tick);
+                let sub = if cp_ok { load(r, ordinal, F_CP_SUB) } else { 0 };
+                let cp_tick = if cp_ok { load(r, ordinal, F_CP_T) } else { 0 };
+                [ordinal, presented.map_or(0, |p| p.generation), sub, cp_tick, tick, presented.map_or(0, |p| p.shown)]
+            };
+            let mut edges = [edge(n - 1, f), edge(n, p)];
+            std::sync::atomic::fence(Ordering::Acquire);
+            if r.flips.at(n, F_CP_NUM).load(R) != n || r.flips.at(n - 1, F_CP_NUM).load(R) != n - 1 {
+                for edge in &mut edges {
+                    edge[2] = 0;
+                    edge[3] = 0;
+                }
+            }
+            row.edges = Some(edges);
+        }
+        flips.push(row);
     }
     if flips.len() < 8 {
         return format!("    flight recorder (`DS_FLIGHTREC`): {} complete flip records in {from}-{last}\n", flips.len());
@@ -1974,6 +2147,14 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     if ginst {
         out.push_str(",g_sub1_take,g_wait_beg,g_wait_end,g_wait_kind,g_wait_sub,g_wait_seq,g_wait_q,g_b_close,g_b_submit,g_b_gbeg,g_b_gend,g_true,g_writer,g_pv,g_pv_seq,g_pv_gend,g_flipb_gend");
     }
+    let measured = flips.iter().any(|x| x.edges.is_some());
+    if measured {
+        for edge in ["native_prev", "native_end"] {
+            for field in ["ordinal", "generation", "submission", "cp_tick", "present_tick", "shown_tick"] {
+                let _ = write!(out, ",{edge}_{field}");
+            }
+        }
+    }
     out.push('\n');
     for x in flips {
         let _ = write!(out, "{},{:.3},{:.3},{}", x.n, ms(x.p - t0), ms(x.interval), (x.interval > slow_cut) as u8);
@@ -2019,6 +2200,11 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         }
         if ginst {
             out.push_str(if x.gcols.is_empty() { GINST_EMPTY } else { x.gcols.as_str() });
+        }
+        if measured {
+            for field in x.edges.unwrap_or_default().into_iter().flatten() {
+                let _ = write!(out, ",{field}");
+            }
         }
         out.push('\n');
     }

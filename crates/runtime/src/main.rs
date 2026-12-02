@@ -417,6 +417,7 @@ struct ControlPoll {
     dump: Option<gpu::native_observe::DumpRequest>,
     unread: String,
     capture_failed: bool,
+    recorder_reset_ack: bool,
 }
 
 impl ControlPoll {
@@ -527,6 +528,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
         }
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
+        let recorder_reset_ack = std::mem::take(&mut state.recorder_reset_ack);
         let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         let result = match cmd {
             "press" => {
@@ -1118,7 +1120,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     Some("reset") => {
                         gpu::reset_profile();
                         if obs::boot_level() != 0 {
-                            obs::profile_reset();
+                            state.recorder_reset_ack = obs::profile_reset();
                         }
                         Ok(())
                     }
@@ -1202,7 +1204,9 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                         Ok(())
                     }
                     Some("reset") => {
-                        gpu::flightrec::reset_window();
+                        if !recorder_reset_ack || parts.next().is_some() {
+                            gpu::flightrec::reset_window();
+                        }
                         Ok(())
                     }
                     _ => Err("usage: flightrec dump|reset".into()),

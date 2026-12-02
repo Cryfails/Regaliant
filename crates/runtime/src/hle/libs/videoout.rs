@@ -109,6 +109,7 @@ struct Flip {
 }
 
 pub struct Port {
+    generation: u64,
     pub buffers: [Option<DisplayBuffer>; 16],
     pub sets: [Option<BufferAttr>; 16],
     flip_rate: u32,
@@ -429,33 +430,36 @@ fn vblank_thread() {
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
                 if crate::gpu::flightrec::on() {
-                    crate::gpu::flightrec::flip_presented(p.count as u64);
+                    crate::gpu::flightrec::flip_presented(p.count as u64, p.generation);
                 }
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
-                flipped = Some(p.count);
+                flipped = Some((p.count, p.generation));
                 FLIP_CV.notify_all();
             }
             if tick {
                 VBLANK_CV.notify_all();
             }
         }
-        if let Some(n) = flipped {
+        if let Some((n, _)) = flipped {
             crate::gpu::timeline::flipped(n as u64);
             // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
             // outside the display's lock, which the completion thread needs.)
             crate::gpu::upscale::free_retired();
         }
         if let Some(b) = show {
-            let (n, attr) = PORT.lock().as_ref().map(|p| (p.count, p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
+            let (n, generation, attr) = PORT.lock().as_ref()
+                .map(|p| (p.count, p.generation, p.sets.get(b.set as usize).copied().flatten()))
+                .unwrap_or((0, 0, None));
             if let Some(a) = attr {
                 crate::gpu::capture::note_display_size(a.width, a.height);
             }
             maybe_screenshot(&b, n);
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             crate::displayclock::note_present();
-            present_buffer(&b);
+            let shown = present_buffer(&b);
             if crate::gpu::flightrec::on() {
-                crate::gpu::flightrec::flip_shown(n as u64);
+                let matched = shown && flipped == Some((n, generation));
+                crate::gpu::flightrec::flip_shown(n as u64, generation, matched);
             }
         }
     }
@@ -487,26 +491,37 @@ fn note_ready(p: &Port) {
     READY_FLIP.fetch_max(p.count as u64 + k as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlipReceipt {
+    pub(crate) display_ordinal: u64,
+    pub(crate) generation: u64,
+    pub(crate) ticket: Option<u64>,
+}
+
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
 pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
+    submit_flip_receipt(handle, index, arg).map_or_else(|error| error, |_| 0)
+}
+
+pub(crate) fn submit_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<FlipReceipt, i32> {
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
-            return ERR_INVALID_INDEX;
+            return Err(ERR_INVALID_INDEX);
         }
         if p.pending.len() >= 16 {
-            return ERR_FLIP_QUEUE_FULL;
+            return Err(ERR_FLIP_QUEUE_FULL);
         }
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
-        QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let display_ordinal = p.count as u64 + p.pending.len() as u64;
+        QUEUED_FLIP.store(display_ordinal, std::sync::atomic::Ordering::Relaxed);
         note_ready(p);
         if crate::gpu::flightrec::on() {
-            crate::gpu::flightrec::flip_queued(p.count as u64 + p.pending.len() as u64, true);
+            crate::gpu::flightrec::flip_queued(display_ordinal, true);
         }
         FLIP_READY.wake();
-        0
-    })
-    .unwrap_or_else(|e| e)
+        Ok(FlipReceipt { display_ordinal, generation: p.generation, ticket: None })
+    })?
 }
 
 /// A flip queued now and shown only once `commit_flip` marks it ready (a
@@ -514,6 +529,10 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
 /// still running). It counts towards the queue's limit and keeps its buffer
 /// busy at once. Ok(ticket), or the error `submit_flip` would give.
 pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
+    reserve_flip_receipt(handle, index, arg).map(|receipt| receipt.ticket.unwrap())
+}
+
+pub(crate) fn reserve_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<FlipReceipt, i32> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
@@ -524,13 +543,13 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
-        QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let display_ordinal = p.count as u64 + p.pending.len() as u64;
+        QUEUED_FLIP.store(display_ordinal, std::sync::atomic::Ordering::Relaxed);
         if crate::gpu::flightrec::on() {
-            crate::gpu::flightrec::flip_queued(p.count as u64 + p.pending.len() as u64, false);
+            crate::gpu::flightrec::flip_queued(display_ordinal, false);
         }
-        Ok(ticket)
-    })
-    .unwrap_or_else(Err)
+        Ok(FlipReceipt { display_ordinal, generation: p.generation, ticket: Some(ticket) })
+    })?
 }
 
 /// The GPU work before a reserved flip completed: it may be shown.
@@ -584,7 +603,9 @@ sysv! {
         if bus != 0 { return ERR_INVALID_VALUE; }
         let mut g = PORT.lock();
         if g.is_some() { return ERR_RESOURCE_BUSY; }
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         *g = Some(Port {
+            generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffers: [None; 16],
             sets: [None; 16],
             flip_rate: 0,
@@ -759,9 +780,9 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// Presents a flipped display buffer: the GPU image the title rendered at
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
-fn present_buffer(b: &DisplayBuffer) {
+fn present_buffer(b: &DisplayBuffer) -> bool {
     if crate::gpu::vk::try_ctx().is_none() {
-        return;
+        return false;
     }
     if crate::gpu::exec::enabled() {
         let size = registered_size(b);
@@ -790,8 +811,7 @@ fn present_buffer(b: &DisplayBuffer) {
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
             let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr });
-            return;
+            return crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr });
         }
     }
     let (w, h) = PORT
@@ -802,6 +822,7 @@ fn present_buffer(b: &DisplayBuffer) {
         .unwrap_or((1920, 1080));
     let data = vec![0u8; (w * h * 4) as usize];
     crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Pixels { data, width: w, height: h });
+    false
 }
 
 /// Screenshot requested through the control channel (file name stem).

@@ -215,6 +215,12 @@ pub struct Piece {
     /// is not a wait a label can lift.
     pub block_kind: u8,
     pub hard_block: bool,
+    /// `tune core2_cpw` 3 and up (lane CPX2), counting only: the nearest blocking piece cut before it in
+    /// its generation (`u64::MAX`: none), its `BK_*`, and the command pieces cut between that piece and
+    /// this one (0: the first command piece behind it; saturating). `u64::MAX`, `BK_NONE`, 0 below 3.
+    pub hold_id: u64,
+    pub hold_kind: u8,
+    pub hold_pos: u16,
     /// A hash of its command dwords as the planner read them.
     pub hash: u64,
     /// Indirect buffer packets before it: (address, dwords, hash).

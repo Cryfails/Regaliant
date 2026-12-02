@@ -476,8 +476,8 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
                 if m.mask == 0 { "generation_required" } else { "isolated_calls_counted" },
             ));
             detail(info, view, label, "storage", &format!(
-                "counter_bytes={counter_bytes},counter_writers={},source_slots_per_writer={},submission_bytes={submission_bytes},submission_slots={submission_slots},submission_drops={submission_drops},control_bytes={control_bytes}",
-                m.callers.len(), m.source_slots,
+                "counter_bytes={counter_bytes},counter_writers={},source_slots_per_writer={},queue_mark_slots={},submission_bytes={submission_bytes},submission_slots={submission_slots},submission_drops={submission_drops},control_bytes={control_bytes}",
+                m.callers.len(), m.source_slots, super::QUEUE_MARK_SLOTS,
             ));
             if m.producers & super::group::CALLERS != 0 {
                 for (index, kind) in ["draw", "dispatch", "side_effect"].into_iter().enumerate() {

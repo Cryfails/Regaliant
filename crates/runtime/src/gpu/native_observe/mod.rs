@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -647,7 +647,11 @@ impl Writer {
     }
 }
 
+const QUEUE_MARK_SLOTS: usize = 256;
+
 struct Storage {
+    queues: [AtomicPtr<super::Queue>; QUEUE_MARK_SLOTS],
+    queue_overflow: AtomicBool,
     next_writer: AtomicUsize,
     writers: [Writer; WRITERS],
     banks: [Bank; 2],
@@ -656,11 +660,32 @@ struct Storage {
 impl Storage {
     fn new() -> Self {
         Self {
+            queues: [const { AtomicPtr::new(std::ptr::null_mut()) }; QUEUE_MARK_SLOTS],
+            queue_overflow: AtomicBool::new(false),
             next_writer: AtomicUsize::new(0),
             writers: [const { Writer::new() }; WRITERS],
             banks: [Bank::new(DETAIL_PAGES), Bank::new(HISTORY_PAGES)],
         }
     }
+}
+
+// The renderer already serializes queue creation and keeps each queue for the process lifetime.
+pub(super) fn register_queue(index: usize, queue: &'static super::Queue) {
+    let Some(storage) = STORAGE.get() else { return };
+    if let Some(slot) = storage.queues.get(index) {
+        slot.store(std::ptr::from_ref(queue).cast_mut(), Release);
+    } else {
+        storage.queue_overflow.store(true, Release);
+    }
+}
+
+fn observe_queue_marks() -> Vec<(u32, u64, u64)> {
+    let storage = STORAGE.get().unwrap();
+    storage.queues.iter().map_while(|slot| {
+        // Only register_queue publishes here. These shared references never expire.
+        let q = unsafe { slot.load(Acquire).as_ref() }?;
+        Some((q.id, q.submitted.load(Acquire), q.done.load(Acquire)))
+    }).collect()
 }
 
 fn claim(next: &AtomicUsize, end: usize) -> Option<usize> {
@@ -1271,6 +1296,9 @@ struct Window {
     stop_tick: u64,
     queues_at_reset: Vec<(u32, u64, u64)>,
     queues_at_stop: Vec<(u32, u64, u64)>,
+    submission_drops_at_reset: u64,
+    submission_drops: u64,
+    queue_marks_full: bool,
     pre_status: Option<StatusSample>,
     post_status: Option<StatusSample>,
     invalid_level: bool,
@@ -1417,6 +1445,7 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
         quiet: condition.quiet, epoch: c.epoch, flips,
         reset_tick: 0, reset_sequence: None, report_tick: 0, stop_tick: 0,
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
+        submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false,
         pre_status: None, post_status: None,
         invalid_level: false,
     });
@@ -1429,7 +1458,8 @@ pub(crate) fn profile_reset() -> bool {
     let sampler = c.sampler.as_ref().map(|h| h.thread().clone());
     let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return false };
     if enabled(group::LOWER) {
-        win.queues_at_reset = super::observe_queue_marks();
+        win.queues_at_reset = observe_queue_marks();
+        win.submission_drops_at_reset = lower::submission_footprint()[2];
     }
     win.invalid_level = win.level != level() || win.mask != super::tune::native_observe_mask();
     let origin = super::flightrec::measurement_origin();
@@ -1584,7 +1614,9 @@ pub(crate) fn stop() {
     // snapshot. History keeps accepting rows for the next window.
     std::sync::atomic::fence(SeqCst);
     if enabled(group::LOWER) {
-        win.queues_at_stop = super::observe_queue_marks();
+        win.queues_at_stop = observe_queue_marks();
+        win.submission_drops = lower::submission_footprint()[2].saturating_sub(win.submission_drops_at_reset);
+        win.queue_marks_full = STORAGE.get().unwrap().queue_overflow.load(Acquire);
     }
     let mut r = REFERENCE.get().unwrap().lock().unwrap();
     r.stop_tick = win.stop_tick;
@@ -1914,7 +1946,15 @@ fn metadata(
     let history_drops = if win.level == 0 { [0; 5] } else { history.bank.drops.fields() };
     let sites = crate::titlefix::native_sites().unwrap_or(&[]);
     let candidate_count = reference.brackets[..9].iter().filter(|b| b.reason == 0).count() as u64;
+    let storage = STORAGE.get().unwrap();
+    let [submission_slots, submission_bytes, _] = lower::submission_footprint();
     let mut flags = queues.incomplete;
+    if win.queue_marks_full {
+        flags |= incomplete::QUEUE | incomplete::DROPS;
+    }
+    if win.submission_drops != 0 {
+        flags |= incomplete::DROPS;
+    }
     if win.reset_sequence.is_none() {
         flags |= incomplete::SHARED_FRAMES;
     }
@@ -2027,15 +2067,13 @@ fn metadata(
             }
         }
     }
-    let storage = STORAGE.get().unwrap();
-    let [submission_slots, submission_bytes, submission_drops] = lower::submission_footprint();
     let counter_bytes = execution::account_bytes() as u64 + std::mem::size_of_val(&storage.writers) as u64;
     let storage_control = (std::mem::size_of::<Storage>() - std::mem::size_of_val(&storage.writers)
         + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
         + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>()) as u64;
     write_words(&mut data, &[
         control.series as u64, win.mask, group::effective(win.level, win.mask).into(), win.quiet as u64,
-        counter_bytes, submission_slots, submission_bytes, submission_drops, storage_control,
+        counter_bytes, submission_slots, submission_bytes, win.submission_drops, storage_control,
     ])?;
     write_words(&mut data, &[WRITERS as u64, execution::SOURCE_SLOTS as u64])?;
     for writer in &storage.writers {
@@ -2204,7 +2242,8 @@ mod control_tests {
     fn closed_window(epoch: u32) -> Window {
         Window {
             label: "A", epoch, level: 0, mask: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
-            stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(), pre_status: None,
+            stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
+            submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false, pre_status: None,
             post_status: None, invalid_level: false,
         }
     }

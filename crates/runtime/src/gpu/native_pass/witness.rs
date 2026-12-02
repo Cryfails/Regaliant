@@ -21,7 +21,7 @@ pub(in crate::gpu) fn executions_active() -> bool {
 
 #[inline(always)]
 pub(super) fn recording_packets() -> bool {
-    executions_active() && span::witnesses_active()
+    span::witnesses_active() && executions_active()
 }
 
 pub(super) static PENDING: AtomicU64 = AtomicU64::new(0);

@@ -12010,6 +12010,7 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
 
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
+    push_give_owed();
     let until = std::time::Instant::now() + max;
     let mut d = DONE.lock();
     while *d < seq {
@@ -12075,6 +12076,7 @@ pub fn spans_guard() -> SpansGuard {
 /// (A wait of more than 3 s is logged once, with its caller.)
 #[track_caller]
 pub fn wait_done(seq: u64) {
+    push_give_owed();
     let t = std::time::Instant::now();
     let mut logged = false;
     let mut d = DONE.lock();
@@ -12131,7 +12133,11 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     if super::tune::submit_thread() || !sq.is_empty() || lanes_on() {
         sq.push_back((seq, Box::new(submit), std::time::Instant::now()));
         drop(sq);
-        SUBMIT_CV.notify_one();
+        if push_held(PH_SUBMIT) {
+            ps_add(PS_HELD, 1);
+        } else {
+            SUBMIT_CV.notify_one();
+        }
     } else {
         drop(sq);
         if let Some(s) = submit(seq) {
@@ -12148,11 +12154,85 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     if fence != vk::Fence::null() {
         let k = on_c as usize;
         RELEASES[k].lock().push_back(Release { seq, queries, bq, shaders, submitted: std::time::Instant::now(), name: name.to_string(), ops, segs, reset });
-        RELEASE_CV[k].notify_one();
+        if push_held(PH_RELEASE0 << k) {
+            ps_add(PS_HELD, 1);
+        } else {
+            RELEASE_CV[k].notify_one();
+        }
     }
     q.push_back(Batch { seq, fence, on_c, actions, checks, name: name.to_string(), gpu_labels });
-    BATCHES_CV.notify_one();
+    if push_held(PH_BATCHES) {
+        ps_add(PS_HELD, 1);
+    } else {
+        BATCHES_CV.notify_one();
+    }
     seq
+}
+
+// Lane PUSH (`tune core2_push` 3 and 4): while the committer pushes one piece (`push_hold`), `push_batch` does not
+// wake the submit, release and completion threads; it notes that a wake is owed and the wakes come once, when the
+// piece's batches are all queued (`push_hold(false)`), or earlier when this thread is about to wait for the GPU.
+const PH_ON: u8 = 1;
+const PH_SUBMIT: u8 = 2;
+const PH_RELEASE0: u8 = 4;
+const PH_BATCHES: u8 = 16;
+thread_local! {
+    static PUSH_HOLD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds its queue wakes: then the wake `bit` is owed instead of given.
+#[inline]
+fn push_held(bit: u8) -> bool {
+    PUSH_HOLD.with(|h| {
+        let v = h.get();
+        if v & PH_ON != 0 {
+            h.set(v | bit);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Gives the owed wakes once each (the hold stays as it was).
+#[inline]
+fn push_give_owed() {
+    let v = PUSH_HOLD.with(|h| h.get());
+    if v & !PH_ON == 0 {
+        return;
+    }
+    PUSH_HOLD.with(|h| h.set(v & PH_ON));
+    let mut given = 0;
+    if v & PH_SUBMIT != 0 {
+        SUBMIT_CV.notify_one();
+        given += 1;
+    }
+    for k in 0..2 {
+        if v & (PH_RELEASE0 << k) != 0 {
+            RELEASE_CV[k].notify_one();
+            given += 1;
+        }
+    }
+    if v & PH_BATCHES != 0 {
+        BATCHES_CV.notify_one();
+        given += 1;
+    }
+    ps_add(PS_GIVEN, given);
+}
+
+/// Lane PUSH: `on` holds this thread's queue wakes; off gives the owed ones, once each.
+pub(super) fn push_hold(on: bool) {
+    if on {
+        PUSH_HOLD.with(|h| h.set(PH_ON));
+    } else {
+        push_give_owed();
+        PUSH_HOLD.with(|h| h.set(0));
+    }
+}
+
+/// Lane PUSH: whether the check mode of the clears or the GPU verifier is on (the batches are drained then).
+pub(super) fn check_mode() -> bool {
+    verify::enabled() || clear_check()
 }
 
 thread_local! {
@@ -19372,6 +19452,7 @@ impl Exec {
         let slot = &self.slots[self.cur];
         if slot.seq != 0 {
             if !slot_free(slot) {
+                push_give_owed();
                 let t = std::time::Instant::now();
                 // (Whether the GPU had completed the batch already: the wait
                 // is then the releaser's bookkeeping, `SLOT_LAG`.)

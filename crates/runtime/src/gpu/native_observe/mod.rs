@@ -1074,12 +1074,16 @@ struct Control {
     published_epoch: Option<u32>,
 }
 
+pub(super) fn full_revision(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn build_revision() -> (String, u64) {
-    let is_revision = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if let Some(revision) = option_env!("DS_NATIVE_OBSERVE_REVISION").filter(|s| is_revision(s)) {
+    if let Some(revision) = option_env!("DS_NATIVE_OBSERVE_REVISION").filter(|s| full_revision(s)) {
         return (revision.to_owned(), 1);
     }
-    // The integration runner freezes its build as dsport-<git HEAD>.exe.
+    // Older files can still carry a diagnostic executable-name hint.
+    let is_revision = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
     if let Ok(exe) = std::env::current_exe() {
         if let Some(revision) = exe.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("dsport-")).filter(|s| is_revision(s)) {
             return (revision.to_owned(), 2);

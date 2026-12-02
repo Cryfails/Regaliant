@@ -189,11 +189,23 @@ impl Metadata {
         {
             faults.insert("window_level_or_epoch");
         }
-        if !matches!(revision_kind, 1 | 2)
-            || !(7..=64).contains(&revision.len())
-            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
-            || build.is_empty()
-        {
+        // The offline reader runs from the frozen executable. Match its
+        // build-time checkout stamp and RSDS before trusting a measurement.
+        // The report also compares RSDS independently with the boot log.
+        let valid_stamp = if version == 2 {
+            revision_kind == 1
+                && obs::full_revision(&revision)
+                && option_env!("DS_NATIVE_OBSERVE_REVISION").is_some_and(|head| head.eq_ignore_ascii_case(&revision))
+                && build == crate::build_id()
+                && build.len() == 32
+                && build.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            matches!(revision_kind, 1 | 2)
+                && (7..=64).contains(&revision.len())
+                && revision.bytes().all(|b| b.is_ascii_hexdigit())
+                && !build.is_empty()
+        };
+        if !valid_stamp {
             faults.insert("revision");
         }
         if queue_rows.len() != queues.len() || queues.iter().any(|(&q, &f)| q == U || f == 0 || f & !63 != 0) {

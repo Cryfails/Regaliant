@@ -598,7 +598,7 @@ pub(in crate::gpu) fn bounded_submit_event(queue: u32, n: u64) {
     }
 }
 
-pub(super) const NO_DEMAND: usize = ABSENT;
+pub(in crate::gpu) const NO_DEMAND: usize = ABSENT;
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct AttemptToken(usize);
@@ -619,21 +619,21 @@ impl AttemptToken {
 
     pub(in crate::gpu) fn member(self, demand: usize, queue: u64, sequence: u64, epoch: u32) {
         let s = STORE.get().unwrap();
-        let Some(w) = window(s, epoch) else { return };
+        let window = window(s, epoch);
+        if window.is_none() && (epoch != 0 || demand == ABSENT) { return; }
         let q = if demand != ABSENT {
             unsafe { s.demands.at(demand).q }
         } else {
             let Some(q) = qidx(s, queue) else { return };
             q
         };
-        let start = w.seq.load(Relaxed);
-        let role = if sequence == U || start == U {
-            11
-        } else {
-            // The first accepted flip after reset supplies b0.
-            sequence.saturating_sub(start).min(10) as usize
-        };
-        w.queues[q].roles[role][0].fetch_add(1, Relaxed);
+        // Before reset this group holds only the demand lease through settlement.
+        let role = window.map_or(11, |w| {
+            let start = w.seq.load(Relaxed);
+            let role = if sequence == U || start == U { 11 } else { sequence.saturating_sub(start).min(10) as usize };
+            w.queues[q].roles[role][0].fetch_add(1, Relaxed);
+            role
+        });
         let a = unsafe { s.attempts.at(self.0) };
         let head = a.head.load(Relaxed);
         let mut i = head;
@@ -666,7 +666,9 @@ impl AttemptToken {
             )
         };
         a.head.store(i, Release);
-        w.queues[q].roles[role][1].fetch_add(1, Relaxed);
+        if let Some(w) = window {
+            w.queues[q].roles[role][1].fetch_add(1, Relaxed);
+        }
     }
 
     pub(in crate::gpu) fn submitted(self, attempt: u64) {

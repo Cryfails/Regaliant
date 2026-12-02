@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 mod lifetime;
-pub(in crate::gpu) use lifetime::{AttemptToken, SubmissionLease, bounded_submit_event, capacity_rows, init_submissions, packet_event, provision, queue_rows, snapshot_stop, submission_footprint};
+pub(in crate::gpu) use lifetime::{AttemptToken, SubmissionLease, NO_DEMAND, bounded_submit_event, capacity_rows, init_submissions, packet_event, provision, queue_rows, snapshot_stop, submission_footprint};
 const INPUT_LIMIT: usize = 64;
 pub(super) const DESCRIPTOR_CAPACITY: usize = lifetime::DESCRIPTORS;
 

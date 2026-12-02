@@ -20203,7 +20203,7 @@ impl Exec {
         let record = override_record.unwrap_or_else(obs::execution::Record::current);
         obs::timing::executed(kind, implementation, calls, record.cardinality);
         let source = obs::lower::Origin::current().map_or_else(obs::lower::Origin::missing_source, obs::lower::Origin::member_source);
-        if source.3 != 0 {
+        if source.3 != 0 || source.0 != obs::lower::NO_DEMAND {
             let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(source.1));
             batch.logical_member(source);
         }

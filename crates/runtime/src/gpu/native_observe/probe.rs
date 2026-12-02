@@ -256,12 +256,17 @@ impl Packet {
     }
 
     pub(crate) fn finish(self, written: bool) {
-        if ACTIVE.load(Acquire) == Kind::Packets as u32 && writer_id() == Some(self.owner) {
+        if writer_id() == Some(self.owner) {
+            // Begin owns this bin even if the write finishes across the guard.
             self.writer.increment(self.bin, self.first + if written { 1 } else { 2 });
             fence(Acquire);
-            if self.raw & 1 != 0 || self.raw != crate::gpu::flightrec::accepted_clock() {
-                self.writer.boundary.store(self.writer.boundary.load(Relaxed) + 1, Relaxed);
+            if self.raw & 1 != 0 || self.raw != crate::gpu::flightrec::accepted_clock()
+                || ACTIVE.load(Acquire) != Kind::Packets as u32
+            {
+                self.writer.boundary.fetch_add(1, Relaxed);
             }
+        } else {
+            self.writer.boundary.fetch_add(1, Relaxed);
         }
         self.writer.live.fetch_sub(1, Release);
     }

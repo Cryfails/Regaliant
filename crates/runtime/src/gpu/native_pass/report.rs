@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use crate::gpu::{cp, exec, flightrec, tune};
 
 use super::cost::{self, Group, TickPair};
+use super::members::{self, Sample};
 
 const INTERVALS: usize = 8;
 const BOUNDARIES: usize = INTERVALS + 3;
@@ -126,6 +127,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         return Err("npass arm requires the previous window to be reported or reset");
     }
     CUTS.get_or_init(|| std::array::from_fn(|_| flightrec::MeasurementSlot::new()));
+    if level != 0 && sample != 0 {
+        members::prepare();
+    }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     if epoch > u64::from(u32::MAX) {
         return Err("npass window epoch exhausted");
@@ -201,12 +205,13 @@ fn sampled_count(walks: u64, rate: u64) -> u64 {
     if rate == 0 { 0 } else { walks.div_ceil(rate) }
 }
 
-fn next_walk(order: &AtomicU64, epoch: u64) -> bool {
-    order
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
-            (word >> 32 == epoch && word & ORDINAL_MASK != ORDINAL_MASK).then(|| word + 1)
-        })
-        .is_ok_and(|word| sampled(word & ORDINAL_MASK, (word >> ORDINAL_BITS) & RATE_MASK))
+fn next_walk(order: &AtomicU64, epoch: u64) -> Option<u64> {
+    let word = order.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+        (word >> 32 == epoch && word & ORDINAL_MASK != ORDINAL_MASK).then(|| word + 1)
+    }).ok()?;
+    let ordinal = word & ORDINAL_MASK;
+    let rate = (word >> ORDINAL_BITS) & RATE_MASK;
+    sampled(ordinal, rate).then(|| ordinal / rate)
 }
 
 fn add_walk_balance(tally: &AtomicU64, epoch: u64, closed: bool) {
@@ -221,8 +226,12 @@ pub(super) fn note_walk(epoch: u64, closed: bool) {
     add_walk_balance(&WALK_BALANCE, epoch, closed);
 }
 
-pub(super) fn select_walk(epoch: u64) -> bool {
-    epoch != 0 && next_walk(&WALK_ORDER, epoch)
+pub(super) fn select_walk(epoch: u64) -> Option<Sample> {
+    let index = next_walk(&WALK_ORDER, epoch)?;
+    if !super::span::witnesses_active() {
+        return None;
+    }
+    Sample::start(epoch, index)
 }
 
 /// The CP publishes four diagnostic counters and the current settings at the
@@ -400,6 +409,7 @@ impl Window {
         cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
             cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
         });
+        members::render(&mut out, self.label, self.epoch, sampled_count(walks, self.sample));
         super::compare::render(self.epoch, &mut out);
         out
     }
@@ -473,8 +483,12 @@ mod tests {
         let epoch = 3;
         for (rate, expected) in [(0, vec![]), (1, (0..17).collect()), (8, vec![0, 8, 16])] {
             let order = AtomicU64::new((epoch << 32) | (rate << ORDINAL_BITS));
-            assert!(!next_walk(&order, epoch - 1));
-            let selected: Vec<_> = (0..17).filter(|_| next_walk(&order, epoch)).collect();
+            assert!(next_walk(&order, epoch - 1).is_none());
+            let selected: Vec<_> = (0..17).filter_map(|ordinal| {
+                let index = next_walk(&order, epoch)?;
+                assert_eq!(index, ordinal as u64 / rate);
+                Some(ordinal)
+            }).collect();
             assert_eq!(selected, expected);
             let walks = order.load(Ordering::Relaxed) & ORDINAL_MASK;
             assert_eq!(walks, 17);

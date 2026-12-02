@@ -277,7 +277,7 @@ fn validate_layout(mask: u32, read_word: impl FnOnce(u64) -> Option<u64>) -> Res
     if mask & !OPTIONAL_MASK != STATIC_MASK {
         return Err(ROOT_MASK);
     }
-    if slot_offset(mask, 0).and_then(read_word) != Some(0) {
+    if read_word(0).is_none_or(|pointer| pointer == 0) {
         return Err(ROOT_ZERO);
     }
     Ok(mask)
@@ -630,12 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn root_layout_requires_the_static_shape_and_zero_word() {
+    fn root_layout_requires_the_static_shape_and_stream_pointer() {
         assert_eq!(
-            validate_layout(0x15b, |offset| (offset == 0).then_some(0)),
+            validate_layout(0x15b, |offset| (offset == 0).then_some(0x1000)),
             Ok(0x15b)
         );
-        assert_eq!(validate_layout(0x15b, |_| Some(1)), Err(ROOT_ZERO));
+        assert_eq!(validate_layout(0x15b, |_| Some(0)), Err(ROOT_ZERO));
         assert_eq!(validate_layout(0x15b, |_| None), Err(ROOT_ZERO));
         assert_eq!(
             validate_layout(0x15f, |_| panic!("neighboring layout")),

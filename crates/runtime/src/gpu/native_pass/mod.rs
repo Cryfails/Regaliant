@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::desc;
+mod compare;
 mod game;
+pub(super) mod witness;
 mod predict;
 pub(super) mod span;
 

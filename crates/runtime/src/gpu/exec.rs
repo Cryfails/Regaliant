@@ -6154,6 +6154,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
 /// name.
 pub(super) struct SubmitSpec {
     observe: Option<super::native_observe::execution::BatchEvidence>,
+    native: Option<super::native_pass::witness::Batch>,
     xpre: Option<vk::CommandBuffer>,
     pre: Option<vk::CommandBuffer>,
     cmd: vk::CommandBuffer,
@@ -12371,7 +12372,7 @@ pub fn wait_done(seq: u64) {
 /// Queues a batch: `submit` runs (the vkQueueSubmit) under the queue lock so
 /// sequence order is submission order.
 #[allow(clippy::too_many_arguments)]
-fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, observed: Option<obs::execution::BatchEvidence>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
+fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, observed: Option<obs::execution::BatchEvidence>, native: Option<super::native_pass::witness::Batch>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
@@ -12402,9 +12403,13 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
             Some(mut s) => {
                 s.xwait = xwait;
                 s.observe = observed;
+                s.native = native;
                 Some(s)
             }
             None => {
+                if let Some(native) = native {
+                    native.settle(super::native_pass::witness::BatchDisposition::Failed);
+                }
                 obs::execution::BatchEvidence::note(observed, seq, obs::code::disposition::FAILED, obs::U);
                 None
             }
@@ -12811,6 +12816,15 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
 }
 
 fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
+    use super::native_pass::witness::BatchDisposition;
+    if super::native_pass::lifetimes_active() {
+        let state = if ok { BatchDisposition::Submitted } else { BatchDisposition::Failed };
+        for (_, spec) in specs {
+            if let Some(batch) = &spec.native {
+                batch.settle(state);
+            }
+        }
+    }
     if obs::history(obs::group::LOWER) {
         for (seq, spec) in specs {
             if let Some(batch) = spec.observe {
@@ -16583,6 +16597,7 @@ pub fn shader_profile() -> String {
 
 pub struct Exec {
     observe_batch: Option<super::native_observe::execution::BatchEvidence>,
+    native_batch: Option<super::native_pass::witness::Batch>,
     /// The queue families of the slots' command pools (`Slot::new`): this
     /// queue's, the copy queue's (none without one).
     family: u32,
@@ -18445,6 +18460,7 @@ unsafe impl Send for Exec {}
 /// A batch a deferred executor closed (see `Exec::deferred`).
 struct Closed {
     observe: Option<super::native_observe::execution::BatchEvidence>,
+    native: Option<super::native_pass::witness::Batch>,
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
@@ -18711,12 +18727,12 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
         let bind = b.bind;
         let ps_t_pb = if ps_on { super::core2::tsc() } else { 0 };
-        let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, b.observe, move |_| {
+        let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, b.observe, b.native, move |_| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
-            Some(SubmitSpec { observe: None, xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { observe: None, native: None, xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
         if ps_on {
             ps_pb += super::core2::tsc().wrapping_sub(ps_t_pb);
@@ -19265,6 +19281,7 @@ impl Exec {
                 ring_align: c.limits.min_storage_buffer_offset_alignment.max(16),
                 ubo_align: c.limits.min_uniform_buffer_offset_alignment.max(c.limits.min_storage_buffer_offset_alignment).max(16),
                 observe_batch: None,
+                native_batch: None,
                 recording: false,
                 begun_at: std::time::Instant::now(),
                 clock_tick: std::sync::atomic::AtomicU32::new(0),
@@ -20462,7 +20479,7 @@ impl Exec {
             self.x3s_log.clear();
             let observed = self.observe_batch.take();
             obs::execution::BatchEvidence::note(observed, obs::U, obs::code::disposition::KEPT, obs::U);
-            self.closed.push(Closed { observe: observed, slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { observe: observed, native: self.native_batch.take(), slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -20552,13 +20569,14 @@ impl Exec {
         let bind = std::mem::take(&mut self.batch_bind);
         let sub_p0 = if sub { super::core2::tsc() } else { 0 };
         let observed = self.observe_batch.take();
-        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, observed, move |seq| {
+        let native = self.native_batch.take();
+        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, observed, native, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { observe: None, xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { observe: None, native: None, xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
         let sub_n0 = if sub {
             let t = super::core2::tsc();
@@ -20737,6 +20755,7 @@ impl Exec {
     /// Drops the recorded batch (process shutdown: label waits were released,
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
+        drop(self.native_batch.take());
         obs::execution::BatchEvidence::note(self.observe_batch.take(), obs::U, obs::code::disposition::DISCARDED, obs::U);
         self.late_clear();
         self.label_close();
@@ -25062,7 +25081,7 @@ impl Exec {
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, None, |_| None);
+            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, None, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
@@ -25238,7 +25257,7 @@ impl Exec {
             Some(seq)
         } else if self.last_seq > done_seq() {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, None, |_| None);
+            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, None, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
@@ -29332,12 +29351,12 @@ impl Exec {
             let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
             let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
             let bind = b.bind;
-            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, b.observe, move |_| {
+            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, b.observe, b.native, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { observe: None, xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+                Some(SubmitSpec { observe: None, native: None, xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
             });
             let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             if !b.watch_tags.is_empty() {

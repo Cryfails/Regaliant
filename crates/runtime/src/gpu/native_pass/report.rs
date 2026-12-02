@@ -9,12 +9,14 @@ use crate::gpu::{cp, exec, flightrec, tune};
 const INTERVALS: usize = 8;
 const BOUNDARIES: usize = INTERVALS + 3;
 const CUT_SLOTS: usize = 16;
+const FIXED_CUT: usize = 7;
+const CUT_FIELDS: usize = FIXED_CUT + super::span::COUNTERS;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
-static CUTS: OnceLock<[flightrec::MeasurementSlot<7>; CUT_SLOTS]> = OnceLock::new();
+static CUTS: OnceLock<[flightrec::MeasurementSlot<CUT_FIELDS>; CUT_SLOTS]> = OnceLock::new();
 
 struct Window {
     label: &'static str,
@@ -30,7 +32,10 @@ struct Control {
     result: Option<String>,
 }
 
-static CONTROL: Mutex<Control> = Mutex::new(Control { active: None, result: None });
+static CONTROL: Mutex<Control> = Mutex::new(Control {
+    active: None,
+    result: None,
+});
 
 // The runner's control commands run outside the CP and display threads.
 pub(crate) fn reset() -> Result<(), &'static str> {
@@ -56,7 +61,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         return Err(USAGE);
     }
     if (tune::native_pass(), tune::core2_rcs(), tune::core2()) != (level, rcs, 0) {
-        return Err("npass arm requires the label's native_pass and core2_rcs settings and core2=0");
+        return Err(
+            "npass arm requires the label's native_pass and core2_rcs settings and core2=0",
+        );
     }
     let mut control = CONTROL.lock();
     if control.active.is_some() {
@@ -64,7 +71,13 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     }
     CUTS.get_or_init(|| std::array::from_fn(|_| flightrec::MeasurementSlot::new()));
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    control.active = Some(Window { label, epoch, level, rcs, origin: None });
+    control.active = Some(Window {
+        label,
+        epoch,
+        level,
+        rcs,
+        origin: None,
+    });
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
     EPOCH.store(epoch, Ordering::Release);
@@ -85,7 +98,12 @@ pub(crate) fn profile_reset() -> bool {
     if require_measurement().is_err() {
         return false;
     }
-    if let Some(window) = CONTROL.lock().active.as_mut().filter(|window| window.origin.is_none()) {
+    if let Some(window) = CONTROL
+        .lock()
+        .active
+        .as_mut()
+        .filter(|window| window.origin.is_none())
+    {
         window.origin = flightrec::measurement_origin();
         if let Some((after, _)) = window.origin {
             FIRST.store(after + 2, Ordering::Relaxed);
@@ -104,8 +122,11 @@ pub(crate) fn scored_epoch() -> Option<u64> {
     }
     let last = LAST.load(Ordering::Acquire);
     let completed = flightrec::accepted_sequence();
-    (last != 0 && completed >= FIRST.load(Ordering::Relaxed) && completed < last
-        && EPOCH.load(Ordering::Acquire) == epoch).then_some(epoch)
+    (last != 0
+        && completed >= FIRST.load(Ordering::Relaxed)
+        && completed < last
+        && EPOCH.load(Ordering::Acquire) == epoch)
+        .then_some(epoch)
 }
 
 /// The CP publishes four diagnostic counters and the current settings at the
@@ -119,7 +140,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         return;
     }
     let cuts = CUTS.get().unwrap();
-    cuts[sequence as usize % CUT_SLOTS].write(sequence, [
+    let legacy = [
         cp::DRAWS.load(Ordering::Relaxed),
         cp::DISPATCHES.load(Ordering::Relaxed),
         exec::draw::DRAWN.load(Ordering::Relaxed),
@@ -127,10 +148,15 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         tune::native_pass(),
         tune::core2_rcs(),
         tune::core2(),
-    ]);
+    ];
+    let upper = super::span::capture_counts();
+    let mut fields = [0; CUT_FIELDS];
+    fields[..FIXED_CUT].copy_from_slice(&legacy);
+    fields[FIXED_CUT..].copy_from_slice(&upper);
+    cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
 }
 
-fn cut(sequence: u64) -> Option<[u64; 7]> {
+fn cut(sequence: u64) -> Option<[u64; CUT_FIELDS]> {
     CUTS.get()?[sequence as usize % CUT_SLOTS].read(sequence)
 }
 
@@ -165,50 +191,123 @@ impl Window {
         let shown = accepted.map(|edge| {
             let edge = edge?;
             flightrec::presentation(edge.receipt.display_ordinal).filter(|presentation| {
-                edge.receipt.generation != 0 && presentation.generation == edge.receipt.generation
-                    && presentation.tick >= edge.tick && presentation.shown >= presentation.tick
+                edge.receipt.generation != 0
+                    && presentation.generation == edge.receipt.generation
+                    && presentation.tick >= edge.tick
+                    && presentation.shown >= presentation.tick
             })
         });
-        let left_guard = shown[0].zip(shown[1]).is_some_and(|(a, b)| consecutive_display(a, b));
-        let right_guard = shown[BOUNDARIES - 2].zip(shown[BOUNDARIES - 1])
+        let left_guard = shown[0]
+            .zip(shown[1])
+            .is_some_and(|(a, b)| consecutive_display(a, b));
+        let right_guard = shown[BOUNDARIES - 2]
+            .zip(shown[BOUNDARIES - 1])
             .is_some_and(|(a, b)| consecutive_display(a, b));
         let mut intervals = 0;
         let mut frame_ticks = 0;
         for j in 1..=INTERVALS {
             let accept = accepted[j + 1].map_or(0, |edge| edge.sequence);
             let display = shown[j + 1].map_or(0, |edge| edge.ordinal);
-            let cp_ticks = accepted[j].zip(accepted[j + 1]).and_then(|(a, b)| b.tick.checked_sub(a.tick));
-            let ticks = shown[j].zip(shown[j + 1]).and_then(|(a, b)| {
-                consecutive_display(a, b).then(|| b.shown - a.shown)
-            });
+            let cp_ticks = accepted[j]
+                .zip(accepted[j + 1])
+                .and_then(|(a, b)| b.tick.checked_sub(a.tick));
+            let ticks = shown[j]
+                .zip(shown[j + 1])
+                .and_then(|(a, b)| consecutive_display(a, b).then(|| b.shown - a.shown));
             if let Some(dt) = ticks {
                 intervals += 1;
                 frame_ticks += dt;
             }
-            let cuts = accepted[j].zip(accepted[j + 1]).and_then(|(a, b)| cut(a.sequence).zip(cut(b.sequence)));
-            let deltas: [Option<u64>; 4] = std::array::from_fn(|i| cuts.and_then(|(a, b)| b[i].checked_sub(a[i])));
+            let cuts = accepted[j]
+                .zip(accepted[j + 1])
+                .and_then(|(a, b)| cut(a.sequence).zip(cut(b.sequence)));
+            let deltas: [Option<u64>; 4] =
+                std::array::from_fn(|i| cuts.and_then(|(a, b)| b[i].checked_sub(a[i])));
             let settings_match = cuts.is_some_and(|(a, b)| {
-                a[4] == self.level && b[4] == self.level && a[5] == self.rcs && b[5] == self.rcs
-                    && a[6] == 0 && b[6] == 0
+                a[4] == self.level
+                    && b[4] == self.level
+                    && a[5] == self.rcs
+                    && b[5] == self.rcs
+                    && a[6] == 0
+                    && b[6] == 0
             });
-            let [decoded_draw, decoded_dispatch, published_draw, published_dispatch] =
-                deltas.map(|v| v.map_or_else(|| "unavailable".into(), |value| value.to_string()));
-            let _ = writeln!(rows,
+            let [
+                decoded_draw,
+                decoded_dispatch,
+                published_draw,
+                published_dispatch,
+            ] = deltas.map(|v| v.map_or_else(|| "unavailable".into(), |value| value.to_string()));
+            let _ = writeln!(
+                rows,
                 "NPASS FLIP label={} j={j} accept={accept} display={display} dt_ticks={} decoded_draw={decoded_draw} decoded_dispatch={decoded_dispatch} published_draw={published_draw} published_dispatch={published_dispatch} settled_draw=unavailable settled_dispatch=unavailable coherent=0",
-                self.label, ticks.unwrap_or(0));
-            let _ = writeln!(rows, "NPASS ACCEPT label={} j={j} cp_dt_ticks={} settings_match={}",
-                self.label, cp_ticks.unwrap_or(0), u8::from(settings_match));
+                self.label,
+                ticks.unwrap_or(0)
+            );
+            let _ = writeln!(
+                rows,
+                "NPASS ACCEPT label={} j={j} cp_dt_ticks={} settings_match={}",
+                self.label,
+                cp_ticks.unwrap_or(0),
+                u8::from(settings_match)
+            );
         }
         let shown_count = shown[1..=INTERVALS + 1].iter().flatten().count();
         let mut out = format!(
             "NPASS WINDOW label={} epoch={} level={} rcs={} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0\n",
-            self.label, self.epoch, self.level, self.rcs, if self.origin.is_some() { first } else { 0 },
-            if self.origin.is_some() { last } else { 0 }, flightrec::frequency_hz());
-        let _ = writeln!(out,
+            self.label,
+            self.epoch,
+            self.level,
+            self.rcs,
+            if self.origin.is_some() { first } else { 0 },
+            if self.origin.is_some() { last } else { 0 },
+            flightrec::frequency_hz()
+        );
+        let _ = writeln!(
+            out,
             "NPASS WINDOW_GAP label={} origin={} guard_before={} guard_after={} accepted={} shown={} pending=unavailable settled_counts=unavailable prepared_measurement=1",
-            self.label, u8::from(self.origin.is_some()), u8::from(left_guard), u8::from(right_guard), accepted.iter().flatten().count(), shown.iter().flatten().count());
+            self.label,
+            u8::from(self.origin.is_some()),
+            u8::from(left_guard),
+            u8::from(right_guard),
+            accepted.iter().flatten().count(),
+            shown.iter().flatten().count()
+        );
         out.push_str(&rows);
+        self.render_upper(first, last, &mut out);
+        super::compare::render(self.epoch, &mut out);
         out
+    }
+
+    fn render_upper(&self, first: u64, last: u64, out: &mut String) {
+        use super::span as s;
+        let cut = self.origin.and_then(|_| cut(first).zip(cut(last)));
+        let delta = |i| {
+            cut.and_then(|(a, b)| b[FIXED_CUT + i].checked_sub(a[FIXED_CUT + i]))
+                .unwrap_or(0)
+        };
+        let _ = writeln!(
+            out,
+            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} lifecycle={} cut={}",
+            delta(s::HITS),
+            delta(s::EXITS),
+            delta(s::WRONG_KIND),
+            delta(s::ENTERED),
+            delta(s::CLOSED),
+            delta(s::EMPTY),
+            delta(s::CANDIDATES),
+            delta(s::SEALED),
+            delta(s::LIFECYCLE),
+            u8::from(cut.is_some())
+        );
+        for (reason, index) in s::rejected_rows() {
+            let _ = writeln!(
+                out,
+                "NPASS SEAL reason={reason} walks={} members={} bytes={}",
+                delta(index),
+                delta(index + 1),
+                delta(index + 2)
+            );
+        }
     }
 }
 

@@ -9864,6 +9864,7 @@ impl Cp {
     }
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        let _native = super::native_pass::witness::begin_packet(opcode, at, n + 1);
         if !obs::history(obs::group::LOWER) {
             return self.packet_body(opcode, h, at, n, p);
         }
@@ -9990,6 +9991,15 @@ impl Cp {
                 let instances = self.num_instances;
                 let mut multi: Option<std::borrow::Cow<'static, str>> = None;
                 let mut indirect: Option<String> = None;
+                use super::native_pass::witness as np;
+                let native_operands = opcode == op::DRAW_INDEX_INDIRECT && np::wants_operands();
+                if native_operands {
+                    np::operands(np::IndirectOperands {
+                        base: self.draw_indirect_base, offset: p(0), index_base: self.index_base,
+                        index_count: self.index_count, index_width: self.index_size(), instance_location: None,
+                        words: None,
+                    });
+                }
                 // (Core2, `tune core2_ind`: the card reads the record; nothing is read here.)
                 let (card_single, card_drawn) = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
                     // (Lane RCS2: the arm's front closes before the indirect arguments begin.)
@@ -10069,8 +10079,16 @@ impl Cp {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
                             Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3]))
-                        } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
+                        } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| {
+                            if native_operands {
+                                np::raw_words(w, inst_loc);
+                            }
+                            self.checked_index_args(a, w)
+                        }) {
                             if w[0] == 0 || w[1] == 0 {
+                                if native_operands {
+                                    np::zero_validated();
+                                }
                                 ia(IA_ZERO1 + 1);
                             }
                             if super::verify::args_check_on() {

@@ -2386,6 +2386,8 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
+        use crate::gpu::native_pass::witness as np;
+        np::Batch::record(&mut self.native_batch, np::DrawEvidence::cached(Some(index)));
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
@@ -2521,6 +2523,8 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
+            use crate::gpu::native_pass::witness as np;
+            np::Batch::record(&mut self.native_batch, np::DrawEvidence::cached(index));
             if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
                 let implementation = obs::code::implementation::INDIRECT;
@@ -4134,6 +4138,11 @@ impl Exec {
                     };
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
+                        use crate::gpu::native_pass::witness as np;
+                        np::Batch::record(&mut self.native_batch, np::DrawEvidence {
+                            target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,
+                            ..np::DrawEvidence::cached(a.index)
+                        });
                         if obs::history(obs::group::LOWER) {
                             let implementation = obs::code::implementation::CLEAR;
                             let member = self.observe_draw(a, a.base_vertex.unwrap_or(0), implementation, 0, obs::U);
@@ -4442,6 +4451,13 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
+            use crate::gpu::native_pass::witness as np;
+            np::Batch::record(&mut self.native_batch, np::DrawEvidence {
+                index: a.index, vertex: Some(vs.addr), pixel: Some(ps.as_ref().map(|ps| ps.addr)),
+                vertex_translation: Some(vs.tr.key), pixel_translation: ps.as_ref().map(|ps| ps.tr.key),
+                target0: colors.first().and_then(Option::as_ref).map(|rt| rt.key.base),
+                clear_substitution: false,
+            });
             if obs::history(obs::group::LOWER) {
                 let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
                     else if a.card.is_some() { obs::code::implementation::INDIRECT }
@@ -5160,6 +5176,8 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
+        use crate::gpu::native_pass::witness as np;
+        np::Batch::record(&mut self.native_batch, np::DrawEvidence::cached(a.index));
         if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_draw(a, base_vertex, implementation, 0, r.observe_first.member);

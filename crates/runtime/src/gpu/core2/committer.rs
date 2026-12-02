@@ -1687,7 +1687,7 @@ impl Committer {
             let mut split = [0u64; 3];
             let mut rs = [0u64; 2];
             let bad = if p.wrun == 1 {
-                Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, None, &mut rs).is_some()
+                Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, &mut rs) != Ok(None)
             } else if cnt {
                 let tb = tsc();
                 let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
@@ -1720,18 +1720,23 @@ impl Committer {
                 // (Lane SCK2, level 6, a check mode: the run compare too, timed apart; the flat verdict wins. Then
                 // the run compare once more with the last stored word taken as its value xor 1: it must find it.)
                 let mut r2 = [0u64; 2];
-                let run_bad = Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, None, &mut r2).is_some();
+                let run_bad = Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, &mut r2) != Ok(None);
                 SW[SW_RUN].fetch_add(r2[0], Ordering::Relaxed);
                 SW[SW_RUN + 1].fetch_add(r2[1], Ordering::Relaxed);
                 SW[SW_CMPD].fetch_add(1, Ordering::Relaxed);
                 if run_bad != bad {
                     SW[SW_DIS].fetch_add(1, Ordering::Relaxed);
                 }
-                if !p.walk_vals.is_empty() {
-                    let planted = Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, Some(p.walk_vals.len() - 1), &mut [0u64; 2]).is_some();
-                    SW[SW_PLANT].fetch_add(1, Ordering::Relaxed);
-                    if planted {
-                        SW[SW_CAUGHT].fetch_add(1, Ordering::Relaxed);
+                if !bad && !run_bad {
+                    // Keep every run and index intact so the probe exercises the production compare.
+                    let mut probe = p.walk_vals.clone();
+                    if let (Some(word), Some(last)) = (probe.last_mut(), p.walk_reads.last()) {
+                        *word ^= 1;
+                        let miss = Cp::core2_runs_differ(&p.walk_runs, &probe, &mut [0; 2]);
+                        SW[SW_PLANT].fetch_add(1, Ordering::Relaxed);
+                        if miss == Ok(Some(last.addr)) {
+                            SW[SW_CAUGHT].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }

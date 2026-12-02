@@ -12702,7 +12702,8 @@ impl Cp {
                 found = Some(a);
                 break;
             }
-            if unsafe { rd32(a) } != v {
+            let now = unsafe { Self::core2_walk_word(a) };
+            if now != v {
                 found = Some(a);
                 break;
             }
@@ -12711,16 +12712,23 @@ impl Cp {
         found
     }
 
+    /// A volatile copy of a checked, readable guest word, including unaligned register loads.
+    unsafe fn core2_walk_word(addr: u64) -> u32 {
+        if addr & 3 == 0 {
+            unsafe { rd32(addr) }
+        } else {
+            u32::from_ne_bytes(unsafe { std::ptr::read_volatile(addr as *const [u8; 4]) })
+        }
+    }
+
     /// Lane SCK2 (`tune core2_scheck` 5): the words the walk read, kept as runs (`Piece::walk_runs`), as they
     /// are now: the first address that differs. Under one pass, one range a run: a run unreadable or in no
-    /// mapping differs (counted, `WALK_UNMAPPED`); a readable run is compared to the stored words as one
-    /// slice, read as `core2_hash_range` reads. A run at an address that is not 4-aligned is compared word by
-    /// word (counted, expected 0). `tm` gets the cycles to the end of `guest_pass` in slot 0 and those of the
-    /// compare in slot 1. `plant` (the check mode, `tune core2_scheck` 6): the index of a stored word to take
-    /// as its value xor 1, so that the compare must find it (nothing is written anywhere).
-    pub(super) fn core2_runs_differ(runs: &[(u64, u32, u32)], vals: &[u32], plant: Option<usize>, tm: &mut [u64; 2]) -> Option<u64> {
+    /// mapping returns Err(address), counted in `WALK_UNMAPPED`. Ok holds the first differing word, if any.
+    /// The guest can write while the map is pinned. Compare volatile copies of four words at a time.
+    /// `tm` splits mapping and comparison cycles.
+    pub(super) fn core2_runs_differ(runs: &[(u64, u32, u32)], vals: &[u32], tm: &mut [u64; 2]) -> Result<Option<u64>, u64> {
         if runs.is_empty() {
-            return None;
+            return Ok(None);
         }
         let t0 = super::core2::tsc();
         let ranges: Vec<(u64, u64)> = runs.iter().map(|&(a, _, n)| (a, 4 * n as u64)).collect();
@@ -12729,46 +12737,46 @@ impl Cp {
             Err(a) => {
                 WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
                 tm[0] += super::core2::tsc().wrapping_sub(t0);
-                return Some(a);
+                return Err(a);
             }
         };
         let t1 = super::core2::tsc();
         tm[0] += t1.wrapping_sub(t0);
-        let mut found = None;
-        for &(a, first, n) in runs {
+        let mut result = Ok(None);
+        'runs: for &(a, first, n) in runs {
             if !pass.readable(a, 4 * n as u64) {
                 WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
-                found = Some(a);
+                result = Err(a);
                 break;
             }
-            let want = &vals[first as usize..(first + n) as usize];
-            let planted = plant.is_some_and(|k| k >= first as usize && k < (first + n) as usize);
-            if a & 3 == 0 && !planted {
-                let now = unsafe { std::slice::from_raw_parts(a as *const u32, n as usize) };
-                if now != want {
-                    let i = now.iter().zip(want).position(|(x, y)| x != y).unwrap_or(0);
-                    found = Some(a + 4 * i as u64);
-                    break;
-                }
-            } else {
-                if a & 3 != 0 {
-                    super::core2::committer::sw_unaligned();
-                }
-                for (i, &w) in want.iter().enumerate() {
-                    let wa = a + 4 * i as u64;
-                    let w = if plant == Some(first as usize + i) { w ^ 1 } else { w };
-                    if unsafe { std::ptr::read_unaligned(wa as *const u32) } != w {
-                        found = Some(wa);
-                        break;
+            let want = &vals[first as usize..first as usize + n as usize];
+            let mut addr = a;
+            let tail = if a & 3 == 0 {
+                let mut blocks = want.chunks_exact(4);
+                for block in &mut blocks {
+                    let now = unsafe { std::ptr::read_volatile(addr as *const [u32; 4]) };
+                    if now.as_slice() != block {
+                        let i = now.iter().zip(block).position(|(x, y)| x != y).unwrap();
+                        result = Ok(Some(addr + 4 * i as u64));
+                        break 'runs;
                     }
+                    addr += 16;
                 }
-                if found.is_some() {
-                    break;
+                blocks.remainder()
+            } else {
+                super::core2::committer::sw_unaligned();
+                want
+            };
+            for &word in tail {
+                if unsafe { Self::core2_walk_word(addr) } != word {
+                    result = Ok(Some(addr));
+                    break 'runs;
                 }
+                addr += 4;
             }
         }
         tm[1] += super::core2::tsc().wrapping_sub(t1);
-        found
+        result
     }
 
     /// The state this command processor is in against the state a piece was planned to start

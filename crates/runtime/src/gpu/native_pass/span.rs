@@ -844,20 +844,19 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 #[inline(always)]
 pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
     if queue != crate::gpu::GFX
-        || CLOSED_PENDING.load(Acquire) == 0
         || GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0
     {
         return false;
     }
     if entries > MAX_SUBMIT_ENTRIES {
-        // The skipped submission may consume any pending span.
+        // The skipped submission can consume bytes from an open or closed walk.
         reset();
         if let Some(book) = BOOK.get() {
             book.reject(Reject::Full, 0, 0);
         }
         return false;
     }
-    true
+    CLOSED_PENDING.load(Acquire) != 0
 }
 
 pub(in crate::gpu) fn seal_submission(

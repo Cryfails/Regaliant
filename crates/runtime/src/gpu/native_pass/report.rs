@@ -16,6 +16,12 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
+// The epoch and rate travel with the ordinal so a hook from a retired
+// window cannot consume an ordinal or change the counts in its replacement.
+const ORDINAL_BITS: u32 = 25;
+const ORDINAL_MASK: u64 = (1 << ORDINAL_BITS) - 1;
+const RATE_MASK: u64 = 0x7f;
+static WALK_ORDER: AtomicU64 = AtomicU64::new(0);
 static CUTS: OnceLock<[flightrec::MeasurementSlot<CUT_FIELDS>; CUT_SLOTS]> = OnceLock::new();
 
 struct Window {
@@ -23,6 +29,7 @@ struct Window {
     epoch: u64,
     level: u64,
     rcs: u64,
+    sample: u64,
     origin: Option<(u64, u64)>,
 }
 
@@ -42,6 +49,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     EPOCH.store(0, Ordering::Release);
+    WALK_ORDER.store(0, Ordering::Relaxed);
     control.active = None;
     super::span::reset();
     Ok(())
@@ -71,11 +79,17 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     }
     CUTS.get_or_init(|| std::array::from_fn(|_| flightrec::MeasurementSlot::new()));
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if epoch > u64::from(u32::MAX) {
+        return Err("npass window epoch exhausted");
+    }
+    let sample = tune::native_pass_sample();
+    WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     control.active = Some(Window {
         label,
         epoch,
         level,
         rcs,
+        sample,
         origin: None,
     });
     FIRST.store(0, Ordering::Relaxed);
@@ -115,7 +129,7 @@ pub(crate) fn profile_reset() -> bool {
 
 /// The admitting epoch for work after b0 and before b8. A caller keeps this
 /// value on the attempt when it settles after the admission window closes.
-pub(crate) fn scored_epoch() -> Option<u64> {
+pub(super) fn scored_epoch() -> Option<u64> {
     let epoch = EPOCH.load(Ordering::Acquire);
     if epoch == 0 {
         return None;
@@ -127,6 +141,26 @@ pub(crate) fn scored_epoch() -> Option<u64> {
         && completed < last
         && EPOCH.load(Ordering::Acquire) == epoch)
         .then_some(epoch)
+}
+
+fn sampled(ordinal: u64, rate: u64) -> bool {
+    rate != 0 && ordinal % rate == 0
+}
+
+fn sampled_count(walks: u64, rate: u64) -> u64 {
+    if rate == 0 { 0 } else { walks.div_ceil(rate) }
+}
+
+fn next_walk(order: &AtomicU64, epoch: u64) -> bool {
+    order
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+            (word >> 32 == epoch && word & ORDINAL_MASK != ORDINAL_MASK).then(|| word + 1)
+        })
+        .is_ok_and(|word| sampled(word & ORDINAL_MASK, (word >> ORDINAL_BITS) & RATE_MASK))
+}
+
+pub(super) fn select_walk(epoch: u64) -> bool {
+    epoch != 0 && next_walk(&WALK_ORDER, epoch)
 }
 
 /// The CP publishes four diagnostic counters and the current settings at the
@@ -165,7 +199,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
         EPOCH.store(0, Ordering::Release);
-        let result = window.render();
+        let walks = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
+        let result = window.render(walks);
         crate::info!("{result}");
         control.result = Some(result);
     } else if explicit {
@@ -179,7 +214,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
 }
 
 impl Window {
-    fn render(&self) -> String {
+    fn render(&self, walks: u64) -> String {
         let mut rows = String::new();
         let (after, origin_tick) = self.origin.unwrap_or((0, 0));
         let first = after + 2;
@@ -253,11 +288,13 @@ impl Window {
         }
         let shown_count = shown[1..=INTERVALS + 1].iter().flatten().count();
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={walks} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0\n",
             self.label,
             self.epoch,
             self.level,
             self.rcs,
+            self.sample,
+            sampled_count(walks, self.sample),
             if self.origin.is_some() { first } else { 0 },
             if self.origin.is_some() { last } else { 0 },
             flightrec::frequency_hz()
@@ -313,4 +350,23 @@ impl Window {
 
 fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip) -> bool {
     a.generation == b.generation && a.ordinal.checked_add(1) == Some(b.ordinal) && a.shown < b.shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_rate_uses_zero_based_window_order() {
+        let epoch = 3;
+        for (rate, expected) in [(0, vec![]), (1, (0..17).collect()), (8, vec![0, 8, 16])] {
+            let order = AtomicU64::new((epoch << 32) | (rate << ORDINAL_BITS));
+            assert!(!next_walk(&order, epoch - 1));
+            let selected: Vec<_> = (0..17).filter(|_| next_walk(&order, epoch)).collect();
+            assert_eq!(selected, expected);
+            let walks = order.load(Ordering::Relaxed) & ORDINAL_MASK;
+            assert_eq!(walks, 17);
+            assert_eq!(sampled_count(walks, rate), selected.len() as u64);
+        }
+    }
 }

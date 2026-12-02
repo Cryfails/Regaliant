@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 314] = [
+    static ALL: [Tunable; 315] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -356,6 +356,7 @@ pub mod tune {
     Tunable { name: "native_observe", env: "DS_NATIVE_OBSERVE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_observe_mask", env: "DS_NATIVE_OBSERVE_MASK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_pass", env: "DS_NATIVE_PASS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "native_pass_sample", env: "DS_NATIVE_PASS_SAMPLE", default: 8, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -378,8 +379,9 @@ pub mod tune {
         ALL.iter().find(|t| t.name == name).is_some_and(|t| t.value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| if v != UNSET && v > 0 { Some(v - 1) } else { None }).is_ok())
     }
 
-    fn observer_value_valid(name: &str, value: u64) -> bool {
+    fn tunable_value_valid(name: &str, value: u64) -> bool {
         match name {
+            "native_pass_sample" => value <= super::native_pass::MAX_SAMPLE_RATE,
             "native_observe" => value <= 2,
             "native_observe_mask" => super::native_observe::group::valid(value),
             _ => true,
@@ -396,7 +398,7 @@ pub mod tune {
             return t.value.compare_exchange(UNSET, value, Ordering::Relaxed, Ordering::Relaxed).err().unwrap_or(value);
         }
         let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse::<u64>().ok())
-            .filter(|&v| observer_value_valid(t.name, v)).unwrap_or(t.default);
+            .filter(|&v| tunable_value_valid(t.name, v)).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
     }
@@ -781,6 +783,11 @@ pub mod tune {
     #[inline(always)]
     pub fn native_pass() -> u64 {
         get(313)
+    }
+
+    #[inline]
+    pub fn native_pass_sample() -> u64 {
+        get(314)
     }
 
     pub(super) fn store_native_pass(value: u64) {
@@ -3436,6 +3443,14 @@ pub mod tune {
     pub fn set(name: &str, v: u64) -> bool {
         match name {
             "native_pass" => return super::native_pass::set_level(v).is_ok(),
+            "native_pass_sample" => {
+                if !tunable_value_valid(name, v) {
+                    return false;
+                }
+                ALL[314].value.store(v, Ordering::Relaxed);
+                super::native_pass::span::set_sample_rate(v);
+                return true;
+            }
             "native_observe" => return super::native_observe::set_level(v),
             "native_observe_mask" => return super::native_observe::set_mask(v),
             _ => {}
@@ -3460,13 +3475,13 @@ pub mod tune {
         }
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
-                if matches!(name, "native_observe" | "native_observe_mask") {
-                    if !observer_value_valid(name, v) {
+                if matches!(name, "native_observe" | "native_observe_mask" | "native_pass_sample") {
+                    if !tunable_value_valid(name, v) {
                         return false;
                     }
                     let override_value = std::env::var(t.env).ok()
                         .and_then(|value| value.trim().parse::<u64>().ok())
-                        .filter(|&value| observer_value_valid(name, value));
+                        .filter(|&value| tunable_value_valid(name, value));
                     return set(name, override_value.unwrap_or(v));
                 }
                 if std::env::var_os(t.env).is_none() {

@@ -14,8 +14,9 @@ use crate::mem::{MAP_GEN, copy_checked_diagnostic};
 
 pub(crate) const ADMISSION: u32 = 1;
 pub(crate) const LIFETIMES: u32 = 2;
-pub(crate) const ACTIVE_WALKS: u32 = !3;
-const ONE_WALK: u32 = 4;
+const WITNESSES: u32 = 4;
+pub(crate) const ACTIVE_WALKS: u32 = !7;
+const ONE_WALK: u32 = 8;
 const PROBES: usize = 16;
 const OPEN_CAP: usize = 4096;
 const CLOSED_CAP: usize = 4096;
@@ -40,6 +41,21 @@ pub(crate) fn lifetimes_active() -> bool {
     GATE.load(Relaxed) & LIFETIMES != 0
 }
 
+#[inline(always)]
+pub(in crate::gpu) fn witnesses_active() -> bool {
+    GATE.load(Relaxed) & WITNESSES != 0
+}
+
+pub(super) fn set_sample_rate(rate: u64) {
+    if lifetimes_active() {
+        if rate == 0 {
+            GATE.fetch_and(!WITNESSES, AcqRel);
+        } else {
+            GATE.fetch_or(WITNESSES, Release);
+        }
+    }
+}
+
 pub(crate) fn new_fiber_lifetime() -> u64 {
     if lifetimes_active() { serial() } else { 0 }
 }
@@ -51,6 +67,7 @@ fn serial() -> u64 {
 pub(super) fn install() {
     BOOK.get_or_init(Book::new);
     GATE.fetch_or(LIFETIMES, Release);
+    set_sample_rate(crate::gpu::tune::native_pass_sample());
 }
 
 pub(super) fn admission(on: bool) {
@@ -341,7 +358,8 @@ struct Open {
     draw: u64,
     reset: u64,
     cursor: Cursor,
-    index_cache: GameField<IndexCache>,
+    sample: bool,
+    index_cache: Option<IndexCache>,
     stamp: WalkStamp,
     _active: Active,
 }
@@ -349,7 +367,8 @@ struct Open {
 pub(in crate::gpu) struct Closed {
     pub(super) id: WalkId,
     pub(super) bytes: Range<u64>,
-    pub(super) predicted: PredictedWalk,
+    pub(super) predicted: Option<PredictedWalk>,
+    members: u64,
     cb: CbId,
     writer_end: u64,
     mapping: u64,
@@ -795,6 +814,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         book.reject(Reject::Cancelled, 0, 0);
         return;
     }
+    let sample = report::select_walk(epoch) && witnesses_active();
     let stamp = WalkStamp {
         section: section_stamp,
         cb,
@@ -815,7 +835,10 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         draw,
         reset,
         cursor,
-        index_cache: read_index_cache(&memory, cursor.encoder),
+        sample,
+        index_cache: sample
+            .then(|| read_index_cache(&memory, cursor.encoder))
+            .and_then(|field| field.get().ok().copied()),
         stamp,
         _active: active,
     };
@@ -859,18 +882,11 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
             }
             book.reject(
                 Reject::Full,
-                member_count(&closed.predicted),
+                closed.members,
                 closed.bytes.end - closed.bytes.start,
             );
         }
         Err(reason) => book.reject(reason, 0, 0),
-    }
-}
-
-fn member_count(prediction: &PredictedWalk) -> u64 {
-    match prediction.members() {
-        GameField::Read(items) => items.len() as u64,
-        GameField::Unreadable(_) => 0,
     }
 }
 
@@ -905,16 +921,10 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
         inputs: read_walk(&game, &memory),
     };
     accept_walk(&open.stamp, &stamp)?;
-    let cache = open.index_cache.get().ok().copied();
-    let verified_cache = cache.filter(|start| {
-        read_index_cache(&memory, end.encoder)
-            .get()
-            .is_ok_and(|finish| start.force == finish.force)
-    });
-    let predicted = predict_with_cache(&stamp.inputs, &GameMaps, verified_cache);
     let bytes = open.cursor.up..end.up;
+    let members = stamp.inputs.members.get().map_or(0, |items| items.len() as u64);
     book.count(CLOSED, 1);
-    book.count(CANDIDATES, member_count(&predicted));
+    book.count(CANDIDATES, members);
     if bytes.is_empty() {
         if matches!(stamp.inputs.indirect_base, GameField::Read(None)) {
             book.count(EMPTY, 1);
@@ -923,10 +933,19 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
     }
     let writer_end = book.writer_next.load(Acquire);
     book.scan_writers(writer_start, writer_end, &bytes)?;
+    let predicted = (open.sample && witnesses_active()).then(|| {
+        let verified_cache = open.index_cache.filter(|start| {
+            read_index_cache(&memory, end.encoder)
+                .get()
+                .is_ok_and(|finish| start.force == finish.force)
+        });
+        predict_with_cache(&stamp.inputs, &GameMaps, verified_cache)
+    });
     Ok(Some(Closed {
         id: open.id,
         bytes,
         predicted,
+        members,
         cb,
         writer_end,
         mapping,
@@ -981,7 +1000,7 @@ pub(in crate::gpu) fn seal_submission(
         }) else {
             continue;
         };
-        let members = member_count(&walk.predicted);
+        let members = walk.members;
         let bytes = walk.bytes.end - walk.bytes.start;
         if walk.reset != reset {
             book.reject(Reject::Cancelled, members, bytes);
@@ -1063,7 +1082,7 @@ pub(in crate::gpu) fn seal_submission(
         if !keep {
             book.reject(
                 Reject::Overlap,
-                member_count(&span.walk.predicted),
+                span.walk.members,
                 span.walk.bytes.end - span.walk.bytes.start,
             );
         }
@@ -1127,11 +1146,12 @@ impl Invocation {
         replay: bool,
     ) -> Option<Self> {
         let ordinal = u32::try_from(ordinal).ok()?;
-        if submitted.sequence == 0
+        if !witnesses_active()
+            || submitted.sequence == 0
             || !submitted
                 .spans
                 .iter()
-                .any(|span| span.accepted_ordinal == ordinal)
+                .any(|span| span.accepted_ordinal == ordinal && span.walk.predicted.is_some())
         {
             return None;
         }
@@ -1159,6 +1179,7 @@ impl Invocation {
             .checked_sub(1)?;
         let span = &spans[index];
         if span.accepted_ordinal != self.ordinal
+            || span.walk.predicted.is_none()
             || self.start > span.walk.bytes.start
             || !span.accepted.contains(&packet)
             || words == 0
@@ -1195,7 +1216,7 @@ impl OriginGuard {
     }
 
     pub(in crate::gpu) fn unproved_child() -> Option<Self> {
-        if !lifetimes_active() {
+        if !witnesses_active() {
             return None;
         }
         INVOCATION.with(|slot| slot.replace(None).map(|previous| Self(Some(previous))))
@@ -1211,14 +1232,14 @@ impl Drop for OriginGuard {
 }
 
 pub(in crate::gpu) fn current_origin() -> Option<Invocation> {
-    if !lifetimes_active() {
+    if !witnesses_active() {
         return None;
     }
     INVOCATION.with(|slot| slot.borrow().clone())
 }
 
 pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, usize)> {
-    if !lifetimes_active() {
+    if !witnesses_active() {
         return None;
     }
     INVOCATION.with(|slot| {

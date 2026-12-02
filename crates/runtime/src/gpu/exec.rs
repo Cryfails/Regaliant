@@ -16165,6 +16165,11 @@ pub struct Exec {
     cur: usize,
     /// Slots that could be created (a failed creation caps them).
     slot_limit: usize,
+    /// Lane PUSH (`tune core2_push` 2 and 4): the side ring of the committer's pre-resolve batches, its
+    /// rotation index, and the most slots it may make (0: it cannot be made; the main ring is used).
+    side_slots: Vec<Slot>,
+    side_cur: usize,
+    side_limit: usize,
     /// Full-size slot segments from the start (`DS_SLOT_SEGS=full`).
     seg_full: bool,
     /// The sizes this executor's slots' shadow and batch-start copy
@@ -18762,6 +18767,9 @@ impl Exec {
                 slots,
                 cur: 0,
                 slot_limit: MAX_SLOTS,
+                side_slots: Vec::new(),
+                side_cur: 0,
+                side_limit: 8,
                 seg_full: std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full"),
                 seg_want: if std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full") { [SHADOW_BYTES, PRE_SEG] } else { [SHADOW_INIT, PRE_INIT] },
                 seg_peak: [0; 2],
@@ -27904,6 +27912,51 @@ impl Exec {
         Deps { xq, cpu_wait: if cw > done_seq() { cw } else { 0 } }
     }
 
+    /// Core2 (lane PUSH, `tune core2_push` 2 and 4): as `core2_pre_resolve` then `submit_for`, with the batch taking its
+    /// slot from a side ring of the committer's executor (it no longer waits for the main ring). Same clears, same
+    /// command buffer contents, same batch boundary and place in the sequence.
+    pub(super) fn core2_pre_resolve_side(&mut self, clears: Vec<super::images::FastClear>) {
+        // (An open batch is not expected after the committer's check 0 submit; then, or with no side slot to
+        // be made, the pair runs on the main ring as without the side ring.)
+        if self.recording || self.side_limit == 0 {
+            if self.recording {
+                ps_add(PS_SIDE_REFUSED, 1);
+            }
+            self.core2_pre_resolve(clears);
+            self.submit_for("core2 piece");
+            return;
+        }
+        // (The first slot is made here, so the side ring is never empty while the batch begins.)
+        if self.side_slots.is_empty() {
+            match Slot::new(self.family, self.xfamily, self.cfamily) {
+                Ok(s) => {
+                    self.side_slots.push(s);
+                    ps_add(PS_SIDE_MADE, 1);
+                }
+                Err(_) => {
+                    self.side_limit = 0;
+                    ps_add(PS_SIDE_REFUSED, 1);
+                    self.core2_pre_resolve(clears);
+                    self.submit_for("core2 piece");
+                    return;
+                }
+            }
+        }
+        let (w0, made0) = (c42_slot(), self.side_slots.len());
+        std::mem::swap(&mut self.slots, &mut self.side_slots);
+        std::mem::swap(&mut self.cur, &mut self.side_cur);
+        std::mem::swap(&mut self.slot_limit, &mut self.side_limit);
+        self.core2_pre_resolve(clears);
+        self.submit_for("core2 piece");
+        std::mem::swap(&mut self.slots, &mut self.side_slots);
+        std::mem::swap(&mut self.cur, &mut self.side_cur);
+        std::mem::swap(&mut self.slot_limit, &mut self.side_limit);
+        let w1 = c42_slot();
+        ps_add(PS_SIDE_MADE, self.side_slots.len().saturating_sub(made0) as u64);
+        ps_add(PS_SIDE_WAIT_NS, w1.0.wrapping_sub(w0.0));
+        ps_add(PS_SIDE_WAIT_N, w1.1.wrapping_sub(w0.1));
+    }
+
     /// Core2 (lane DCL), on the committer's executor: the fast clears `clears` (taken from the cache at the commit
     /// of a piece, `Images::take_at_commit`) are recorded, to be submitted before the piece's batches. As a held
     /// resolve does for its own clears; it does not touch the resume count, the run guard or the resolve site.
@@ -32419,6 +32472,8 @@ impl Drop for Exec {
     fn drop(&mut self) {
         self.flush();
         let c = ctx();
+        // (Lane PUSH: the side ring's slots are freed the same way.)
+        self.slots.append(&mut self.side_slots);
         unsafe {
             for s in &self.slots {
                 // The completion thread must not reset what is destroyed.

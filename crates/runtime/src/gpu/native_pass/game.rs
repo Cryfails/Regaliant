@@ -989,6 +989,38 @@ mod native_pass_visibility_tests {
     use super::*;
 
     #[test]
+    fn live_walk_members_reach_the_runs_line() {
+        use crate::gpu::native_pass::runs::{Runs, title_members};
+        // Index-setter (live) walks must still carry material identity.
+        let mut regions: Vec<(u64, Vec<u8>)> = Vec::new();
+        let words = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let quads = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        regions.push((0x1060, (2u32 | (1 << 16)).to_le_bytes().to_vec()));
+        regions.push((0x2000, 0b1111u64.to_le_bytes().to_vec()));
+        regions.push((0x3000, quads(&[0x4000, 0x4100, 0x4200, 0x4300, 0x4400])));
+        regions.push((0x4000, words(&[0, 2])));
+        regions.push((0x4100, words(&[0])));
+        regions.push((0x4200, quads(&[0xa000, 0xb000])));
+        regions.push((0x4300, vec![0; 32]));
+        regions.push((0x4400, [1u32; 4].iter().flat_map(|x| x.to_le_bytes()).collect()));
+        let read = |address: u64, out: &mut [u8]| {
+            let (start, bytes) = regions.iter().find(|(start, bytes)| {
+                address >= *start && address + out.len() as u64 <= start + bytes.len() as u64
+            })?;
+            let at = (address - start) as usize;
+            out.copy_from_slice(&bytes[at..at + out.len()]);
+            Some(())
+        };
+        let scope = GameScope { section: 0x1000, mask: 0x2000, ctx: 0, draw_index: 0 };
+        let inputs = read_live_walk(&scope, &GameMemory::new(&read), 4, 0x3000, 1);
+        let title = title_members(&inputs, 5).expect("live walk must have material identity");
+        let runs = Runs::walk(title.into_iter().map(|(_, material)| (material, None)));
+        let mut out = String::new();
+        runs.render("L", &mut out);
+        assert!(out.starts_with("NPASS RUNS label=L walks=1 members=4 runs=2 "), "{out}");
+    }
+
+    #[test]
     fn five_target_blend_leaves_other_controls_unreadable() {
         let controls = [0x2000_0040u32, 0x2010_0100, 0x4000_0320, 0x8000_0040, 0x2000_0300];
         let mask = 0x1234_5678u32;

@@ -1042,9 +1042,37 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }) {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
+            install_native_pass_fam2(p, ranges);
             np::install_ready(p.base.checked_add(0xad8f16));
         }
         Err((rva, reason)) => np::reject_site(rva, &reason),
+    }
+}
+
+// The CPU model consumers. A failed fingerprint or patch refuses only this
+// family. It never turns off the first family's hooks.
+fn install_native_pass_fam2(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    use crate::gpu::native_pass as np;
+    use crate::patch::GatedHook;
+
+    let image: &[u8] = &*p.image;
+    let admitted = np::fam2_admit(|rva, len| {
+        let at = rva as usize;
+        image.get(at..at + len).map(fnv1a)
+    });
+    let hooks: Vec<GatedHook> = np::FAM2_SITES.iter().filter(|site| admitted[site.consumer as usize]).map(|site| {
+        let handler: HookHandler = if site.exit { np::fam2_exit_hook } else { np::fam2_entry_hook };
+        let address = if site.exit { np::fam2_exit_gate() } else { np::fam2_entry_gate() };
+        GatedHook {
+            rva: site.rva, len: site.len, handler, arg: site.consumer, gate: Some((address, u32::MAX)), timing: None,
+        }
+    }).collect();
+    if hooks.is_empty() {
+        return;
+    }
+    if let Err((rva, reason)) = p.hook_group(ranges, &hooks) {
+        np::fam2_patch_refused(hooks.len() as u64);
+        crate::warn!("native_pass: second family hooks refused at eboot+{rva:#x} ({reason})");
     }
 }
 

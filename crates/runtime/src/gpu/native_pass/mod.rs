@@ -19,6 +19,10 @@ pub(crate) use span::{
     instance_bind_hook, instance_gate_address, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };
+pub(crate) use span::fam2::{
+    SITES as FAM2_SITES, admit as fam2_admit, entry_gate_address as fam2_entry_gate, entry_hook as fam2_entry_hook,
+    exit_gate_address as fam2_exit_gate, exit_hook as fam2_exit_hook, patch_refused as fam2_patch_refused,
+};
 pub(crate) mod report;
 
 struct BootRequest {

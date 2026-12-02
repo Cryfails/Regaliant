@@ -1,7 +1,7 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
-use super::game::{GameField, TraceId, WalkInputs};
+use super::game::{GameField, IndexCache, TraceId, WalkInputs};
 
 const INDEXED_INDIRECT_BYTES: u32 = 20;
 
@@ -47,6 +47,69 @@ struct IndexSource {
     width_selector_bytes: u32,
 }
 
+const INDEX_INHERITED: TraceId = TraceId {
+    reason: "inherited_index_setter_not_proved",
+    next_rva: 0xad8e58,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Index {
+    pub(super) base: GameField<u64>,
+    pub(super) count: GameField<u32>,
+    pub(super) width: GameField<u32>,
+}
+
+impl Index {
+    fn unreadable(trace: TraceId) -> Self {
+        Self {
+            base: GameField::Unreadable(trace),
+            count: GameField::Unreadable(trace),
+            width: GameField::Unreadable(trace),
+        }
+    }
+}
+
+struct IndexHistory {
+    cache: Option<IndexCache>,
+    current_run: Option<u16>,
+    effective: Index,
+}
+
+impl IndexHistory {
+    fn advance(&mut self, run: u16, input: &IndexSource) -> Index {
+        if self.current_run == Some(run) {
+            return self.effective;
+        }
+        self.current_run = Some(run);
+        if let Some(cache) = &mut self.cache {
+            if cache.force || input.address != cache.address {
+                self.effective.base = GameField::Read(desc::index_buffer_address(input.address));
+                self.effective.count = GameField::Read(input.table_count);
+                cache.address = input.address;
+            }
+            let width_selector = u8::from(input.width_selector_bytes == 4);
+            if cache.force || width_selector != cache.width_selector {
+                self.effective.width = GameField::Read(input.width_selector_bytes);
+                cache.width_selector = width_selector;
+            }
+        }
+        self.effective
+    }
+
+    fn gap(&mut self, trace: TraceId) -> Index {
+        self.cache = self.cache.filter(|cache| cache.force);
+        self.current_run = None;
+        self.effective = Index::unreadable(trace);
+        self.effective
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Exit {
+    Identity,
+    ArgumentBase(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PredictedMember {
     bit: u16,
@@ -55,11 +118,16 @@ pub(super) struct PredictedMember {
     argument: Argument,
     // These are setter inputs. A cache hit can preserve a different effective count.
     source_index: GameField<IndexSource>,
+    index: Index,
 }
 
 impl PredictedMember {
     pub(super) fn argument(&self) -> &Argument {
         &self.argument
+    }
+
+    pub(super) fn index(&self) -> &Index {
+        &self.index
     }
 }
 
@@ -68,6 +136,7 @@ pub(super) struct PredictedWalk {
     section: u64,
     draw_index: i32,
     members: GameField<Vec<PredictedMember>>,
+    exit: GameField<Exit>,
 }
 
 impl PredictedWalk {
@@ -108,6 +177,19 @@ fn argument(input: &GameField<Option<u64>>, maps: &GameMaps, bit: u16) -> Argume
 }
 
 pub(super) fn predict(input: &WalkInputs, maps: &GameMaps) -> PredictedWalk {
+    predict_with_cache(input, maps, None)
+}
+
+pub(super) fn predict_with_cache(
+    input: &WalkInputs,
+    maps: &GameMaps,
+    cache: Option<IndexCache>,
+) -> PredictedWalk {
+    let mut index_history = IndexHistory {
+        cache,
+        current_run: None,
+        effective: Index::unreadable(INDEX_INHERITED),
+    };
     let members = match &input.members {
         GameField::Read(members) => GameField::Read(
             members
@@ -125,21 +207,42 @@ pub(super) fn predict(input: &WalkInputs, maps: &GameMaps) -> PredictedWalk {
                         }
                         GameField::Unreadable(trace) => GameField::Unreadable(*trace),
                     };
+                    let index = match (state, &source_index) {
+                        (GameField::Read(state), GameField::Read(input)) => {
+                            index_history.advance(state.ordinal, input)
+                        }
+                        (_, GameField::Unreadable(trace)) => index_history.gap(*trace),
+                        _ => index_history.gap(INDEX_INHERITED),
+                    };
                     PredictedMember {
                         bit: member.visible.bit,
                         visible_ordinal: member.visible.ordinal,
                         qualified_ordinal: member.qualified,
                         argument: argument(&input.indirect_base, maps, member.visible.bit),
                         source_index,
+                        index,
                     }
                 })
                 .collect(),
         ),
         GameField::Unreadable(trace) => GameField::Unreadable(*trace),
     };
+    let exit = match (&members, &input.indirect_base) {
+        (GameField::Read(members), GameField::Read(None)) if members.is_empty() => {
+            GameField::Read(Exit::Identity)
+        }
+        (GameField::Read(members), GameField::Read(Some(base))) if members.is_empty() => {
+            GameField::Read(Exit::ArgumentBase(maps.argument_base(*base)))
+        }
+        _ => GameField::Unreadable(TraceId {
+            reason: "remaining_title_exit_effects",
+            next_rva: 0xad8f19,
+        }),
+    };
     PredictedWalk {
         section: input.section,
         draw_index: input.draw_index,
         members,
+        exit,
     }
 }

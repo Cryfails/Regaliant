@@ -13,6 +13,12 @@ pub(crate) const fn buffer_address(low: u32, high: u32) -> u64 {
     low as u64 | ((high as u64 & 0xffff) << 32)
 }
 
+/// Address passed to the index-base packet by the guest index setter.
+#[inline(always)]
+pub(crate) const fn index_buffer_address(address: u64) -> u64 {
+    address & !1
+}
+
 /// Width selected by VGT_INDEX_TYPE for the supported index formats.
 #[inline(always)]
 pub(crate) const fn index_element_width(index_type: u32) -> Option<u32> {

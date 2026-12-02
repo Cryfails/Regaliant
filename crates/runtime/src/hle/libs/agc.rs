@@ -60,6 +60,7 @@ fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
             a.saturating_sub(rd32(b + cb::RESERVED_DW) as u64)
         };
         if (n as u64) > avail(buf) {
+            crate::gpu::native_pass::grow_attempt(buf);
             let callback = rd64(buf + cb::CALLBACK);
             if callback == 0 {
                 crate::error!("agc: command buffer {buf:#x} full ({} dwords requested) and no grow callback", n);
@@ -67,7 +68,6 @@ fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
             }
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
             grew = OBSERVE;
-            crate::gpu::native_pass::grow_attempt(buf);
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
             if !ok || (n as u64) > avail(buf) {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");

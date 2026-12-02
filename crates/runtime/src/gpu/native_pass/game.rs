@@ -14,7 +14,7 @@ impl TraceId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GameField<T> {
     Read(T),
     Unreadable(TraceId),
@@ -102,6 +102,26 @@ impl<'a> GameMemory<'a> {
                 .collect(),
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexCache {
+    pub(super) force: bool,
+    pub(super) address: u64,
+    pub(super) width_selector: u8,
+}
+
+pub(super) fn read_index_cache(memory: &GameMemory<'_>, encoder: u64) -> GameField<IndexCache> {
+    let value = (|| {
+        let force = memory.scalar::<1>(encoder, 8)?[0] & 1 != 0;
+        let cache = memory.scalar::<9>(encoder, 0x198)?;
+        Some(IndexCache {
+            force,
+            address: u64::from_le_bytes(cache[..8].try_into().unwrap()),
+            width_selector: cache[8],
+        })
+    })();
+    GameField::sampled(value, TraceId::new("encoder_index_cache", 0xad8e4f))
 }
 
 #[derive(Clone, Copy)]

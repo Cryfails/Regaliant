@@ -1726,6 +1726,10 @@ pub(in crate::gpu) fn current_origin() -> Option<Invocation> {
     INVOCATION.with(|slot| slot.borrow().clone())
 }
 
+pub(super) fn with_pricing_origin<T>(inspect: impl FnOnce(&Invocation) -> Option<T>) -> Option<T> {
+    INVOCATION.with(|slot| inspect(slot.borrow().as_ref()?))
+}
+
 pub(super) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, usize)> {
     INVOCATION.with(|slot| {
         let current = slot.borrow();

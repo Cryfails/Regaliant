@@ -508,7 +508,7 @@ impl Window {
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { report_ticks },
         }, |i| cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i])));
-        let delta = |index| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
+        let delta = |index: usize| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
         let (predict_ticks, sample_members) = cost::prediction_totals(|field| delta(COST_CUT + field));
         let scale = cuts.and_then(|_| scale_sample(eligible, sampled));
         let scored = INTERVALS as f64;

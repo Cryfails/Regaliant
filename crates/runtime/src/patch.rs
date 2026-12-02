@@ -647,3 +647,25 @@ pub fn dump_around(base: u64, range: (u64, u64), site: u64) {
     }
     crate::info!("function {:#x}..{:#x} around {:#x}:\n{}", range.0, range.1, site, out);
 }
+
+#[cfg(test)]
+mod native_pass_diversion_tests {
+    use super::*;
+
+    #[test]
+    fn timing_emits_two_counter_reads_and_keeps_displaced_bytes() {
+        let mut image = [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57];
+        let mut trampoline = [0; 1024];
+        let patcher = Patcher {
+            image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+            tramp: &mut trampoline, tramp_used: 0,
+        };
+        let code = patcher.hook_code(
+            0, 6, 0x2000, 0x4000, 0,
+            Some(HookGate::Word { address: 0x3000, mask: 1 }),
+            true, Some((0x3100, 0x3200)),
+        ).unwrap();
+        assert_eq!(code.windows(2).filter(|bytes| *bytes == [0x0f, 0x31]).count(), 2);
+        assert!(code.windows(6).any(|bytes| bytes == patcher.image));
+    }
+}

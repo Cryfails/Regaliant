@@ -83,7 +83,7 @@ struct Origin {
 }
 
 struct Packet {
-    stamp: Option<Origin>,
+    stamp: Origin,
     price: Option<Arc<Attempt>>,
     ticks: Ticks,
     last: u64,
@@ -201,7 +201,11 @@ pub(in crate::gpu) fn packet_begin(at: u64, words: u64, opcode: u32, header: u32
         if !state.scored {
             return;
         }
-        let stamp = span::current_origin().and_then(|current| {
+        let timed = state.sample && rcsc::sampled();
+        let boundary = if timed && state.recorder == WORKER && state.prior.is_some() {
+            clock()
+        } else { 0 };
+        let stamp = span::with_pricing_origin(|current| {
             let index = current.span_index(at, words)?;
             let sealed = &current.submitted.spans[index];
             if sealed.walk.id.epoch != state.bank.epoch.load(Relaxed) || sealed.walk.issues_full
@@ -230,13 +234,11 @@ pub(in crate::gpu) fn packet_begin(at: u64, words: u64, opcode: u32, header: u32
             state.prior = None;
             return;
         };
-        let timed = state.sample && rcsc::sampled();
-        let start = if timed { clock() } else { 0 };
         let mut ticks = Ticks::default();
         if let Some((prior, end, true)) = state.prior
             && timed && state.recorder == WORKER && prior == origin
         {
-            ticks.raw[rcsc::C_LOOP as usize] = start.saturating_sub(end);
+            ticks.raw[rcsc::C_LOOP as usize] = boundary.saturating_sub(end);
             ticks.reads[rcsc::C_LOOP as usize] = 1;
         }
         let price = (origin.issue == at).then(|| {
@@ -248,7 +250,7 @@ pub(in crate::gpu) fn packet_begin(at: u64, words: u64, opcode: u32, header: u32
             })
         });
         state.packet = Some(Packet {
-            stamp, price, ticks, last: start, nested: 0, nested_total: 0,
+            stamp: origin, price, ticks, last: if timed { clock() } else { 0 }, nested: 0, nested_total: 0,
             excluded: 0, excluded_total: 0, timed,
         });
     });
@@ -291,8 +293,7 @@ pub(in crate::gpu) fn packet_end(opcode: u32, command: bool) {
                 rcsc::C_OTHER
             };
             packet.lap(class);
-            let origin = packet.stamp.unwrap();
-            state.prior = Some((origin, packet.last, packet.timed));
+            let origin = packet.stamp;
             if let Some(price) = packet.price {
                 if let Some((previous, ticks)) = state.preceding.take() {
                     if previous == origin {
@@ -314,6 +315,8 @@ pub(in crate::gpu) fn packet_end(opcode: u32, command: bool) {
                 state.flush_preceding();
                 state.preceding = Some((origin, packet.ticks));
             }
+            state.prior = (state.recorder == WORKER && !command && packet.timed)
+                .then(|| (origin, clock(), true));
         }
         if command {
             state.end_group();

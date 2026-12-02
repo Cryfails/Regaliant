@@ -5,16 +5,21 @@
 //! `core2_pass` 0 nothing in this file is entered but the counters' report and `route`, which the
 //! planner's shadow count (`core2_pcount`) calls.
 
+use super::committer::{C42_REST, C42_RERECORD, Committer};
 use super::piece::{Piece, WaitTag};
+use super::planner;
 use super::recorder::{RecOut, to_ranges};
-use super::sets::{Actions, ReadSet, VRead, WriteSet, X3sSnap};
+use super::sets::{Actions, ReadSet, Rerecord, VRead, WriteSet, X3sSnap};
+use super::versions::WLog;
+use super::{C_CM_CMDS, C_CM_PIECES, C_REC_CMDS, C_REC_PART, C_REC_WHOLE, PH_PUSH, PH_RESULT, PH_RUN, PO_ACTIONS, PO_GIVEBACK, PO_SUBMIT, add, count, giveback, ph_add, po_add, tsc};
 use super::super::cp::{ChunkState, Cp};
-use super::super::exec::{self, Packed, Rec2Kept, Rec2Mark};
+use super::super::exec::{self, Packed, Rec2Kept, Rec2Mark, Who};
 use super::super::forward::{self, ChunkView, VUsed};
 use super::super::images::{self, ImageKey, Surface};
 use super::super::lodstats;
 use super::super::ranges::Ranges;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Most committer-packet runs a piece holds: the recorder then has at most `SEG_MAX + 1` batches parked
@@ -417,4 +422,260 @@ fn vread((vid, u): (u64, VUsed)) -> VRead {
 
 fn vread_clone(v: &VRead) -> VRead {
     VRead { vid: v.vid, piece: v.piece, ranges: v.ranges.clone(), pkt: v.pkt, own: v.own, foreign: v.foreign.clone() }
+}
+
+// The committer's side.
+
+/// Check 4 of a segment after the first, over what that segment read, from where the piece's own check
+/// ended (`q`, `start`) and leaving out the piece's own pushed segments: 4g (a write of the committer's own
+/// from a run, a CPU write or another queue's batch over a CPU read; the x3s mend may turn a hit over the
+/// committer's immediate writes into patches), 4h (a CP effect or a CPU write over a placed range) and 4f (a
+/// version it was served has ended). Then, for every segment, the take of its adopted fast clears, last, so
+/// that nothing can fail after it. The first reason to record it again, or None.
+fn seg_check(c: &mut Committer, p: &Piece, k: usize, reads: &ReadSet, q: u64, start: Option<exec::HistStart>, serve: bool, rwlog: &WLog) -> Option<Rerecord> {
+    if k > 0 {
+        if let Some(st) = start {
+            if let Some(h) = exec::hist_hit_seg(&reads.cpu, q, st, p.id) {
+                if !super::rr3::x3s_check_seg(reads, q, p.id) {
+                    super::hit(h.who, p.id, h.bytes, super::copy::is_copy_dst(h.at, h.len), super::cplan::is_dst(h.at, h.len));
+                    return Some(Rerecord::SegCardData);
+                }
+            }
+            if exec::hist_effect_hit_seg(&reads.placed, q, st, p.id) {
+                return Some(Rerecord::SegEffect);
+            }
+        }
+        if serve && !reads.versions.is_empty() {
+            if c.vt.check_reads(p, &reads.versions, rwlog).is_some() {
+                return Some(Rerecord::SegVersion);
+            }
+            if reads.versions.iter().any(|r| r.foreign.is_some()) && super::cplan::check_foreign(&reads.versions).is_some() {
+                return Some(Rerecord::SegVersion);
+            }
+        }
+    }
+    Committer::take_adopted_check(reads)
+}
+
+/// Why the segment loop stopped before the end of the piece.
+enum Halt {
+    /// A check of the segment failed: the reason is counted as a re-record.
+    Failed(Rerecord),
+    /// The committer-packet run before the segment was a wait that did not pass at once: what recorders
+    /// recorded after it rested on a label that may not have been as it was (draft 1i): the segment and the
+    /// later ones are dropped, with no re-record counted.
+    Slow,
+}
+
+/// The committer's segment loop for a piece a recorder recorded in segments (`RecOut::segs`; design 1.3).
+/// The piece's checks run once on the union of the segments' reads, with the batch of the committer itself
+/// submitted first (check 0), and the fast clears left untaken. Then, for each segment: the committer-packet
+/// run before it, with the full command processor (a slow wait drops this segment and the later ones); the
+/// committer's own open batch submitted; the segment's own checks since the piece's check (`seg_check`; the
+/// first segment's were the union's); the ordering the passed waits left, the cpu_fx rule and the upload
+/// order put on its first batch; its batches pushed in stream order as the piece's own (`Who::Piece`); this
+/// queue made to follow them. The state of the last segment is adopted once, at the end, and so are the
+/// notes (`apply_actions_m`: a segment's are cumulative). When a segment fails its check, or a wait was
+/// slow, or the recorder stopped, the committer records the rest of the piece itself from there: from the
+/// segment's first packet (its run was done), or from where the recorder stopped.
+pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: RecOut, s0: u64, nbufs: usize) {
+    let serve = super::super::tune::core2_serve() != 0;
+    let lvl = super::oth::level();
+    sc_add(SC_PIECES, 1);
+    // Check 0.
+    let tsu = tsc();
+    c.submit_open(cp, tsu, lvl);
+    po_add(PO_SUBMIT, tsu);
+    let upto = out.stopped.unwrap_or(p.to);
+    let rwlog: Arc<WLog> = Arc::new(std::mem::take(&mut out.writes.wlog));
+    if serve {
+        c.absorb_t();
+    }
+    // Where the later segments' checks start: before the piece's own check, so that no write made between
+    // the two is missed (a write the check also saw, and the x3s mend, is seen again at worst: a segment
+    // check then re-records it or mends it again).
+    let (q, start) = if out.segs.len() > 1 { (exec::next_seq().saturating_sub(1).max(1), Some(exec::hist_start_now())) } else { (0, None) };
+    let mut ups: Vec<(bool, u64, u64)> = Vec::new();
+    for s in &out.segs {
+        if let Some(pk) = &s.packed {
+            ups.extend(pk.uploads());
+        }
+    }
+    let mut up_dep = 0u64;
+    let mut pre_clears: Vec<images::FastClear> = Vec::new();
+    let trc = tsc();
+    let failed = c.result_check(p, &out.reads, &rwlog, s0, upto, serve, &ups, &mut up_dep, &mut pre_clears, out.pre.as_ref(), false);
+    ph_add(PH_RESULT, trc);
+    if let Some(why) = failed {
+        // (The result is dropped, no action applied: the committer records the whole piece.)
+        super::rerecord(why);
+        super::rerecord_cmds(why, p.cost as u64);
+        let tg = tsc();
+        release_segs(std::mem::take(&mut out.segs));
+        po_add(PO_GIVEBACK, tg);
+        c.run_piece(cp, p, p.from, nbufs, false, C42_RERECORD);
+        count(C_CM_PIECES);
+        add(C_CM_CMDS, p.cost as u64);
+        return;
+    }
+    // (S5, counting only, as `commit_piece`.)
+    if super::super::tune::core2_lean() & 2 == 0 && !ups.is_empty() {
+        let mut r = Ranges::new();
+        for &(_, a, e) in &ups {
+            r.insert(a, e - a);
+        }
+        if exec::hist_gpu_hit(&r, s0) {
+            super::up_add(super::UP_OVER_GPU, 1);
+        }
+    }
+    let mut segs = std::mem::take(&mut out.segs).into_iter().enumerate();
+    let mut last_seq: Option<u64> = None;
+    let mut state_ok: Option<ChunkState> = None;
+    let mut keep: Option<(Vec<(ImageKey, u64, [u32; 2])>, Actions)> = None;
+    let mut pushed_cmds = 0u64;
+    let mut up_left = up_dep;
+    // Where the loop stopped: why, the first packet to record again, and the segment's number.
+    let mut halt: Option<(Halt, u64, usize)> = None;
+    let mut left: Vec<Seg> = Vec::new();
+    while let Some((k, mut seg)) = segs.next() {
+        if let Some((at, next, kind)) = seg.pre {
+            // The committer-packet run before the segment. (Under the committer's own `Who`: its immediate
+            // writes are logged for the x3s mend.)
+            let tr = tsc();
+            let slow0 = cp.core2_slow_waits();
+            // (Level 2: a run must leave the command processor's recorded state as it was.)
+            let before = (p.pass >= 2).then(|| cp.chunk_state());
+            cp.core2_run(at, ((next - at) / 4) as u32, p.depth, p.top_buf, nbufs);
+            if let Some(b) = before {
+                if !cp.core2_chunk_same(&b) {
+                    sc_add(SC_STATE, 1);
+                }
+            }
+            ph_add(PH_RUN, tr);
+            sy_add(SY_RUN, tr);
+            sc_add(SC_RUN + (kind as usize).min(2), 1);
+            let slow1 = cp.core2_slow_waits();
+            if (0..3).any(|i| slow1[i] > slow0[i]) {
+                sc_add(SC_SLOW, 1);
+                halt = Some((Halt::Slow, seg.from, k));
+                left.push(seg);
+                break;
+            }
+            // The committer's own open batch comes before this segment's batches in the stream.
+            let ts = tsc();
+            let empty = c.submit_open(cp, ts, lvl);
+            sy_add(SY_SUBMIT, ts);
+            if empty {
+                sy_add(SY_SUBMIT_EMPTY, ts);
+            }
+            po_add(PO_SUBMIT, ts);
+        }
+        let tk = tsc();
+        let failed = seg_check(c, p, k, &seg.reads, q, start, serve, &rwlog);
+        ph_add(PH_RESULT, tk);
+        sy_add(SY_CHECK, tk);
+        if let Some(why) = failed {
+            halt = Some((Halt::Failed(why), seg.from, k));
+            left.push(seg);
+            break;
+        }
+        let tpu = tsc();
+        if let Some(pk) = seg.packed.as_mut().filter(|pk| pk.has_batches()) {
+            // The ordering the passed waits left moves onto the first batch pushed, and, while the latest CP
+            // effect with a write is not done, that batch waits for it on the GPU (the cpu_fx rule).
+            if pk.add_deps(cp.core2_take_deps()) {
+                planner::note_deps_moved();
+            }
+            let fx = cp.core2_cpu_fx();
+            if fx != 0 {
+                pk.raise_cpu_wait(fx);
+            }
+            // (S5, `tune core2_up` 2: its uploads come after the other queue's unfinished writer.)
+            if up_left != 0 {
+                if let Some(d) = exec::upload_deps(up_left) {
+                    if pk.add_deps(d) {
+                        super::up_add(super::UP_ORDERS, 1);
+                    }
+                }
+                up_left = 0;
+            }
+        }
+        {
+            let _who = exec::who_scope(Who::Piece(p.id));
+            forward::publish_chunk(seg.fwd.take(), || std::borrow::Cow::Borrowed(&seg.writes), |_| 0);
+            if let Some(pk) = seg.packed.take() {
+                let (_, last) = exec::push_packed(pk);
+                if let Some(seq) = last {
+                    // (This queue's later work follows these batches; the state is adopted at the end.)
+                    cp.core2_depend(seq);
+                    last_seq = Some(seq);
+                }
+            }
+        }
+        ph_add(PH_PUSH, tpu);
+        sy_add(SY_PUSH, tpu);
+        sc_add(SC_PUSHED, 1);
+        pushed_cmds += seg.cmds;
+        add(C_REC_CMDS, seg.cmds);
+        if let Some(st) = seg.state.take() {
+            state_ok = Some(st);
+        }
+        keep = Some((std::mem::take(&mut seg.metas), std::mem::take(&mut seg.acts)));
+    }
+    // The segments no one will push go back to their slots.
+    left.extend(segs.map(|(_, s)| s));
+    if !left.is_empty() {
+        let tg = tsc();
+        release_segs(left);
+        po_add(PO_GIVEBACK, tg);
+    }
+    // What the pushed segments made is adopted, and noted for the image cache and the LOD banks, before the
+    // committer records the rest.
+    if let Some(st) = &state_ok {
+        cp.core2_adopt(st, last_seq);
+    } else if let Some(seq) = last_seq {
+        cp.core2_depend(seq);
+    }
+    if serve && last_seq.is_some() {
+        // (The batches just pushed date the versions that wait for them.)
+        c.absorb_t();
+    }
+    if let Some((metas, acts)) = keep {
+        let tac = tsc();
+        Committer::apply_actions_m(&metas, acts);
+        po_add(PO_ACTIONS, tac);
+    }
+    let rest = (p.cost as u64).saturating_sub(pushed_cmds);
+    match halt {
+        None => match out.stopped {
+            None => count(C_REC_WHOLE),
+            Some(at) => {
+                // (The recorder stopped in a segment, or before a run: the committer goes on from there, as for
+                // a piece recorded in part.)
+                count(C_REC_PART);
+                sc_add(SC_STOP, 1);
+                giveback(out.why);
+                if super::super::tune::core2_l2n() != 0 && out.why.starts_with("fast clear (the current frame's") {
+                    exec::note_clear_resume();
+                }
+                c.run_piece(cp, p, at, nbufs, false, C42_REST);
+                count(C_CM_PIECES);
+                add(C_CM_CMDS, rest);
+                super::giveback_cmds(out.why, rest);
+            }
+        },
+        Some((h, from, k)) => {
+            if k > 0 {
+                count(C_REC_PART);
+            }
+            let src = if matches!(h, Halt::Failed(_)) { C42_RERECORD } else { C42_REST };
+            if let Halt::Failed(why) = h {
+                super::rerecord(why);
+                super::rerecord_cmds(why, rest);
+            }
+            c.run_piece(cp, p, from, nbufs, false, src);
+            count(C_CM_PIECES);
+            add(C_CM_CMDS, rest);
+        }
+    }
 }

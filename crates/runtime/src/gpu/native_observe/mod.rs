@@ -247,8 +247,8 @@ pub(super) fn set_mask(value: u64) -> bool {
     if let Some(control) = CONTROL.get() {
         let mut c = control.lock().unwrap();
         if value != super::tune::native_observe_mask() {
-            if let Some(win) = c.window.as_mut().filter(|w| w.stop_tick == 0) {
-                win.invalid_level = true;
+            if let Some(win) = c.window.as_mut() {
+                win.invalidate_selection();
             }
             super::tune::store_native_observe_mask(value);
             update_groups(level(), value);
@@ -1411,6 +1411,22 @@ struct Window {
     preflight: Option<probe::Kind>,
 }
 
+impl Window {
+    fn invalidate_selection(&mut self) {
+        if self.stop_tick == 0 {
+            self.invalid_level = true;
+            self.stop_probes();
+        }
+    }
+
+    fn stop_probes(&self) {
+        cancel_preflight(self);
+        if self.label == "E" {
+            probe::stop(probe::Kind::Entry);
+        }
+    }
+}
+
 struct Control {
     series: Series,
     epoch: u32,
@@ -1505,9 +1521,7 @@ fn record_level(value: u64) -> bool {
         c.history_epoch
     };
     if let Some(win) = c.window.as_mut() {
-        if win.reset_tick != 0 && win.stop_tick == 0 {
-            win.invalid_level = true;
-        }
+        win.invalidate_selection();
     }
     let before = now();
     HISTORY_EPOCH.store(epoch, SeqCst);
@@ -1576,7 +1590,7 @@ pub(crate) fn preflight(kind: &str) -> Result<(), String> {
         return Err("native preflight is unexpected for this window".into());
     };
     let win = c.window.as_mut().unwrap();
-    if probe::Kind::parse(kind) != Some(expected) || win.preflight.is_some()
+    if win.invalid_level || probe::Kind::parse(kind) != Some(expected) || win.preflight.is_some()
         || win.reset_tick != 0 || win.stop_tick != 0 || win.pre_status.is_some()
         || win.level != level() || win.mask != super::tune::native_observe_mask()
         || !entry_boot() || !super::flightrec::measurement_on()
@@ -1701,7 +1715,6 @@ pub(crate) fn flip_with_ticket(n: u64, submit: u64, ticket: u64) {
 }
 
 pub(crate) fn accepted_flip(accepted: super::flightrec::AcceptedFlip) {
-    probe::accepted(accepted.sequence);
     let receipt = accepted.receipt;
     record_flip(
         accepted.sequence, accepted.submission, receipt.ticket.unwrap_or(U),
@@ -1759,10 +1772,7 @@ fn record_flip(n: u64, _submit: u64, _ticket: u64, _display: u64, _generation: u
 pub(crate) fn stop() {
     let Ok(mut c) = test_boot() else { return };
     let Some(win) = c.window.as_mut().filter(|win| win.stop_tick == 0) else { return };
-    cancel_preflight(win);
-    if win.label == "E" {
-        probe::stop(probe::Kind::Entry);
-    }
+    win.stop_probes();
     // Only the control thread closes admission. No queue or device wait.
     DETAIL_EPOCH.store(0, SeqCst);
     DETAIL_RECORD.store(0, Relaxed);

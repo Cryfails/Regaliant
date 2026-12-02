@@ -157,7 +157,7 @@ pub(super) fn stop(kind: Kind) {
     }
 }
 
-pub(super) fn accepted(sequence: u64) {
+pub(in crate::gpu) fn accepted(sequence: u64) {
     let kind = match ACTIVE.load(Acquire) {
         n if n == Kind::Entry as u32 => Kind::Entry,
         n if n == Kind::Hits as u32 => Kind::Hits,

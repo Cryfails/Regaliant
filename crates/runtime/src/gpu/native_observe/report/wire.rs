@@ -162,7 +162,8 @@ impl CounterSections {
         use obs::probe::Kind;
         let before_reset = || self.probe.as_ref().is_none_or(|p| p.origin <= reset && (p.cut == U || p.cut / 2 <= reset));
         match Kind::decode(self.selection) {
-            None => self.selection == 0 && label != "E",
+            None => self.selection == 0 && label != "E"
+                && !(self.entry_boot && obs::scheduled_preflight(series, label).is_some()),
             Some(selected) if self.entry_boot => match selected {
                 Kind::Entry => label == "E" && mask == u64::from(obs::group::ENTRY_PROBE)
                     && self.probe.as_ref().is_none_or(|p| p.origin == reset),
@@ -932,5 +933,8 @@ mod counter_section_tests {
         assert!(sections.probe.is_none() && sections.cuts == [None; 2]);
         assert!(sections.valid_selection(obs::Series::Normal, "S", 0, 100));
         assert!(!sections.valid_selection(obs::Series::Normal, "O", 0, 100));
+        let omitted = CounterSections { selection: 0, probe_state: 0, ..sections };
+        assert!(!omitted.valid_selection(obs::Series::Normal, "S", 0, 100));
+        assert!(omitted.valid_selection(obs::Series::EntryCoverage, "O", 0, 100));
     }
 }

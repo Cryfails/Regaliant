@@ -941,6 +941,7 @@ pub(crate) fn cp_accepted(submission: u64, receipt: crate::hle::libs::videoout::
         submission, receipt.ticket.unwrap_or(0), receipt.display_ordinal, receipt.generation, tick,
     ]);
     m.acceptance_clock.store(clock + 2, Ordering::SeqCst);
+    super::native_observe::probe::accepted(sequence);
     cp_flip_at(receipt.display_ordinal, submission, Some(tick));
     AcceptedFlip { sequence, submission, receipt, tick }
 }

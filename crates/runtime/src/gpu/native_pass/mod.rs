@@ -12,6 +12,7 @@ mod members;
 pub(super) mod witness;
 mod predict;
 pub(super) mod price;
+pub(super) mod rank;
 pub(super) mod span;
 
 pub(crate) use span::{

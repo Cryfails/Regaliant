@@ -500,7 +500,7 @@ impl Window {
         render_late(&mut out, self.label, self.epoch);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
-        let report_ticks = super::compare::render(self.epoch, &mut comparison);
+        let report_ticks = super::compare::render(self.epoch, self.label, &mut comparison);
         cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,
             flips: INTERVALS,

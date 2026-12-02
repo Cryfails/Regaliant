@@ -218,7 +218,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         level,
         rcs,
         sample,
-        pair_ticks: cost::pair_ticks_per_hit(),
+        pair_ticks: if level == 3 { 0.0 } else { cost::pair_ticks_per_hit() },
         price: if rcs == 2 { price::arm(epoch) } else { None },
         handover: (level == 3).then(|| super::handover::Score::arm(epoch)),
         origin: None,
@@ -487,13 +487,16 @@ impl Window {
         };
         let decoded_draws = per_flip(0);
         let decoded_dispatches = per_flip(1);
-        let (family_draws, family_dispatches) = if self.level != 0 {
+        let (family_draws, family_dispatches) = if self.level == 1 {
             (per_flip(FAMILY_DRAW), per_flip(FAMILY_DISPATCH))
         } else {
             ("unavailable".to_owned(), "unavailable".to_owned())
         };
-        let uploads = per_flip(UPLOADS);
-        let pipelines = per_flip(PIPELINES);
+        let (uploads, pipelines) = if self.level == 3 {
+            ("unavailable".to_owned(), "unavailable".to_owned())
+        } else {
+            (per_flip(UPLOADS), per_flip(PIPELINES))
+        };
         let mut out = format!(
             "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,

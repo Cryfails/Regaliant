@@ -65,6 +65,7 @@ impl Construction {
 struct Intent {
     id: Construction,
     confirmed: bool,
+    submitted: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +115,7 @@ impl ConstructionBook {
             self.by_backing.clear();
         }
         self.by_object.insert(id.object, id.begin);
-        self.by_backing.insert(id.begin, Intent { id, confirmed: false });
+        self.by_backing.insert(id.begin, Intent { id, confirmed: false, submitted: 0 });
     }
 
     fn confirm(&mut self, object: u64, backing: Range<u64>, capture: u64, invalidated: u64) -> Option<Construction> {
@@ -128,8 +129,28 @@ impl ConstructionBook {
         Some(id)
     }
 
+    fn submission_stamp(&self, id: Construction) -> Option<u64> {
+        self.by_backing.get(&id.begin)
+            .filter(|entry| entry.confirmed && entry.id == id)
+            .map(|entry| entry.submitted)
+    }
+
     fn contains(&self, id: Construction) -> bool {
-        self.by_backing.get(&id.begin).is_some_and(|entry| entry.confirmed && entry.id == id)
+        self.submission_stamp(id).is_some()
+    }
+
+    fn note_accepted(&mut self, buffers: &[(u64, u32)], sequence: u64) {
+        for &(start, words) in buffers {
+            let Some(end) = start.checked_add(u64::from(words) * 4).filter(|&end| end > start) else {
+                continue;
+            };
+            let first = self.by_backing.range(..=start).next_back().map_or(start, |(&base, _)| base);
+            for (_, intent) in self.by_backing.range_mut(first..end) {
+                if start < intent.id.end {
+                    intent.submitted = sequence;
+                }
+            }
+        }
     }
 
     fn prepare_write(&self, object: Option<u64>, start: u64, bytes: u64, op: WriteOp, invalidated: u64) -> Option<WriteTicket> {
@@ -184,9 +205,30 @@ pub(crate) fn retire(object: u64) {
     }
 }
 
-pub(super) fn confirm(object: u64, backing: Range<u64>, capture: u64) -> Option<Construction> {
-    let id = CONSTRUCTIONS.try_lock()?.confirm(object, backing, capture, INVALIDATED.load(Acquire))?;
-    super::span::mapping_unchanged(id.mapping, id.begin..id.end).then_some(id)
+pub(super) fn confirm(object: u64, backing: Range<u64>, capture: u64) -> Option<(Construction, u64)> {
+    let (id, stamp) = {
+        let mut book = CONSTRUCTIONS.try_lock()?;
+        let id = book.confirm(object, backing, capture, INVALIDATED.load(Acquire))?;
+        (id, book.submission_stamp(id)?)
+    };
+    super::span::mapping_unchanged(id.mapping, id.begin..id.end).then_some((id, stamp))
+}
+
+pub(super) fn unsubmitted(id: Construction, stamp: u64) -> bool {
+    id.invalidated == INVALIDATED.load(Acquire)
+        && CONSTRUCTIONS.try_lock().is_some_and(|book| book.submission_stamp(id) == Some(stamp))
+        && super::span::mapping_unchanged(id.mapping, id.begin..id.end)
+}
+
+/// Called in graphics queue order even when this submission has no marker.
+pub(in crate::gpu) fn note_acceptance(buffers: &[(u64, u32)], sequence: u64) {
+    if LIVE.load(Relaxed) & 1 == 0 { return; }
+    if let Some(mut book) = CONSTRUCTIONS.try_lock() {
+        book.note_accepted(buffers, sequence);
+    } else {
+        // Missing the acceptance would let a late close claim a later submit.
+        INVALIDATED.fetch_add(1, AcqRel);
+    }
 }
 
 pub(super) fn construction_is_live(id: Construction) -> bool {
@@ -278,13 +320,13 @@ fn read_hash(range: Range<u64>, mapping: u64, image: Option<&[u32]>, counts: Opt
 }
 
 impl Digest {
-    pub(super) fn seal(id: Construction, range: Range<u64>, mapping: u64, counts: Option<&HashCounts>) -> Result<Self, HashError> {
+    pub(super) fn seal(id: Construction, stamp: u64, range: Range<u64>, mapping: u64, counts: Option<&HashCounts>) -> Result<Self, HashError> {
         let published = Published::new();
-        if !construction_is_live(id) || range.start < id.begin || range.end > id.end {
+        if !unsubmitted(id, stamp) || range.start < id.begin || range.end > id.end {
             return Err(HashError::Unreadable);
         }
         let value = read_hash(range.clone(), mapping, None, counts)?;
-        if !construction_is_live(id) { return Err(HashError::Unreadable); }
+        if !unsubmitted(id, stamp) { return Err(HashError::Unreadable); }
         Ok(Self { value, bytes: range.end - range.start, mapping, construction: id, _published: published })
     }
 
@@ -478,6 +520,28 @@ impl Submitted {
     }
 }
 
+const REWINDS_KEPT: usize = 128;
+
+#[derive(Default)]
+pub(in crate::gpu) struct Rewinds(Vec<Occurrence>);
+
+impl Rewinds {
+    pub(in crate::gpu) fn take(&mut self, submission: &Arc<Submitted>, ordinal: usize) -> Option<Occurrence> {
+        let index = self.0.iter().position(|item| item.matches(submission, ordinal))?;
+        Some(self.0.remove(index))
+    }
+
+    pub(in crate::gpu) fn keep(&mut self, item: Occurrence) {
+        if !item.known { return; }
+        if self.0.len() == REWINDS_KEPT { self.0.remove(0); }
+        self.0.push(item);
+    }
+
+    pub(in crate::gpu) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 pub(in crate::gpu) struct Occurrence {
     submission: Arc<Submitted>,
     ordinal: usize,
@@ -606,6 +670,9 @@ impl Occurrence {
         let counts = self.disposition.as_ref().map(|attempt| &attempt.score.marker_hash);
         let result = compare(span.digest.as_ref().unwrap(), range, counts);
         let _split = self.split_time();
+        // This records the comparison. Exit settlement separately records
+        // the disposition, so an unproved transfer after an equal comparison
+        // cannot be mistaken for a clean hand-over in the done-list.
         match result {
             Ok(true) => {
                 if let Some(attempt) = &self.disposition {
@@ -727,6 +794,12 @@ mod tests {
         let second = construction(3);
         book.intent(first);
         assert_eq!(book.confirm(first.object, first.begin..first.end, 1, 0), Some(first));
+        let stamp = book.submission_stamp(first);
+        book.note_accepted(&[(0x4000, 4)], 7);
+        assert_eq!(book.submission_stamp(first), stamp);
+        book.note_accepted(&[(BASE, 4)], 8);
+        assert_eq!(book.submission_stamp(first), Some(8));
+        assert_ne!(book.submission_stamp(first), stamp);
         let stale = book.prepare_write(None, BASE + 4, 8, WriteOp::Address, 0).unwrap();
         book.intent(second);
         book.complete_write(stale, 0);
@@ -906,7 +979,15 @@ mod tests {
         first.advance_past(BASE);
         assert_eq!(first.boundary(), Some(range.start));
         compare_fixture(&mut first, &words, None);
-        assert!(first.matches(&submission, 0));
+        let invocation = first.invocation;
+        let mut rewinds = Rewinds::default();
+        rewinds.keep(first);
+        // The legacy collector replays a previous buffer before this one.
+        assert!(rewinds.take(&submission, 1).is_none());
+        let unrelated = submit(vec![]);
+        assert!(rewinds.take(&unrelated, 0).is_none());
+        let mut first = rewinds.take(&submission, 0).unwrap();
+        assert_eq!(first.invocation, invocation);
         first.advance_past(range.start + 4);
         assert_eq!(first.boundary(), Some(range.end));
         first.finish();
@@ -917,6 +998,21 @@ mod tests {
         assert_eq!(score.sealed.load(Relaxed), 3);
         assert_eq!(score.handed_over.load(Relaxed), 2);
         assert_eq!(score.reasons[Refusal::OverlappingHelper as usize].load(Relaxed), 1);
+        assert_eq!(score.pending.load(Acquire), 0);
+    }
+
+    #[test]
+    fn equal_sample_followed_by_an_unproved_transfer_gets_no_handover() {
+        let words = [NOP; 3];
+        let score = test_score();
+        let submission = submit(vec![marker(&words, BASE..BASE + 12, &score)]);
+        let mut occurrence = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        compare_fixture(&mut occurrence, &words, None);
+        assert!(occurrence.inside());
+        occurrence.invalidate();
+        assert_eq!(score.hash_equal.load(Relaxed), 1);
+        assert_eq!(score.handed_over.load(Relaxed), 0);
+        assert_eq!(score.after.load(Relaxed), 1);
         assert_eq!(score.pending.load(Acquire), 0);
     }
 

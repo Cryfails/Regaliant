@@ -1091,6 +1091,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
+    install_native_pass(p, ranges);
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
         let (observe, legacy, mut site) = match &f.change {
@@ -1198,7 +1199,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
         }
     }
-    install_native_pass(p, ranges);
+    crate::gpu::native_pass::finish_startup_handover();
     if observe_boot {
         let _ = NATIVE_SITES.set(sites);
     }

@@ -4847,6 +4847,9 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
             queue: queue_id, sequence: index, entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice(),
         }))
     });
+    if queue_id == GFX {
+        native_pass::handover::note_acceptance(&buffers, index);
+    }
     let scout_native = scout_bufs.as_ref().and(native.as_ref()).cloned();
     g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, snap });
     q.cv.notify_one();

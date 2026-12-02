@@ -91,10 +91,16 @@ pub(crate) fn install_ready(issue_return: Option<u64>) {
     span::install();
     super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
     INSTALLED.store(true, Ordering::Release);
-    if let Some(level @ (1 | 3)) = boot_request().level {
-        if let Err(error) = set_level(level) {
-            crate::warn!("{error}");
-        }
+    if boot_request().level == Some(1) {
+        let _ = set_level(1);
+    }
+}
+
+pub(crate) fn finish_startup_handover() {
+    if boot_request().level == Some(3) && INSTALLED.load(Ordering::Acquire)
+        && let Err(error) = set_level(3)
+    {
+        crate::warn!("{error}");
     }
 }
 
@@ -120,7 +126,7 @@ impl fmt::Display for LevelError {
         f.write_str(match self {
             Self::Reserved => "native_pass level 2 is reserved",
             Self::Invalid => "native_pass accepts 0, 1 or 3",
-            Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1 or DS_NATIVE_PASS=1 or 3 at startup",
+            Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1, DS_NATIVE_PASS=1 or DS_NATIVE_PASS=3 at startup",
             Self::Site(rva) => return write!(f, "native_pass startup preflight failed at eboot+{rva:#x}"),
             Self::CheckUnavailable => "native_pass is unavailable because the required hooks are not installed",
         })

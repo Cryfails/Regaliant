@@ -288,7 +288,7 @@ pub fn repeat_ends_line() -> String {
 }
 
 pub struct Cp {
-    handover_rewind: Option<Box<super::native_pass::handover::Occurrence>>,
+    handover_rewinds: super::native_pass::handover::Rewinds,
     pub name: String,
     /// Outcome of the last draw (frame captures; no allocation per draw).
     pub last_draw: std::borrow::Cow<'static, str>,
@@ -3738,7 +3738,7 @@ impl Cp {
             ahead: std::collections::VecDeque::new(),
             cur_ahead: std::cell::RefCell::new([None, None]),
             scan_regs: std::cell::RefCell::new((Vec::new(), Vec::new())),
-            handover_rewind: None,
+            handover_rewinds: Default::default(),
             compile_ctx: std::cell::Cell::new(None),
             wait_ctx: None,
             par: None,
@@ -7919,7 +7919,14 @@ impl Cp {
     }
 
     fn streak_scan(&self, addr: u64, small: u64, max: u32) -> (u32, String) {
-        let Some((_, from, end, _, _)) = self.compile_ctx.get() else { return (0, "no buffer".into()) };
+        let Some((_, from, end, checked, epoch)) = self.compile_ctx.get() else { return (0, "no buffer".into()) };
+        if checked { self.streak_scan_in::<true>(addr, small, max, from, end, epoch) }
+        else { self.streak_scan_in::<false>(addr, small, max, from, end, None) }
+    }
+
+    fn streak_scan_in<const CHECKED: bool>(&self, addr: u64, small: u64, max: u32,
+        from: u64, end: u64, epoch: Option<u64>,
+    ) -> (u32, String) {
         let (mut lo, mut hi) = (self.reg(Space::Sh, 0x20C), self.reg(Space::Sh, 0x20D));
         let (mut cur, mut n) = (from, 0u32);
         for _ in 0..256 {
@@ -7927,9 +7934,15 @@ impl Cp {
                 return (n, "the count".into());
             }
             if cur >= end || !valid(cur, 4) {
+                if CHECKED && cur == end && from < end {
+                    super::native_pass::handover::bounded_lookahead(epoch);
+                }
                 return (n, "the buffer's end".into());
             }
             let h = unsafe { rd32(cur) };
+            if CHECKED && !planner_packet_fits(cur, end, h) {
+                return (n, "a cut packet".into());
+            }
             match h >> 30 {
                 3 => {}
                 2 => {
@@ -9348,22 +9361,22 @@ impl Cp {
     ) -> bool {
         use super::native_pass::handover::Occurrence;
         let remaining = size - ((start - base) / 4) as u32;
-        let resume = replay && self.handover_rewind.as_ref().is_some_and(|old| old.matches(submission, ordinal));
-        let mut occurrence = if resume {
-            *self.handover_rewind.take().unwrap()
-        } else {
-            let Some(item) = Occurrence::new(submission, ordinal, start, !replay && start == base) else { return false; };
-            item
+        let retained = if replay { self.handover_rewinds.take(submission, ordinal) } else { None };
+        let Some(mut occurrence) = retained.or_else(|| Occurrence::new(submission, ordinal, start, !replay && start == base)) else {
+            return false;
         };
+        if !replay && !self.holds_across() {
+            self.handover_rewinds.clear();
+        }
         if replay {
             self.clear_handover_plans();
             if super::tune::ingest_scout() != 0 { super::scout::state_jumped(); }
         }
         self.run_body::<true>(start, remaining, Some(&mut occurrence));
-        if self.rewind_sub.is_some_and(|(sub, buf, _)| sub == self.sub_index && buf == ordinal)
-            || self.rewind.is_some_and(|(buf, _)| buf == ordinal)
-        {
-            self.handover_rewind = Some(Box::new(occurrence));
+        if self.rewind_sub.is_some() || self.rewind.is_some() {
+            // The rejected stretch can start in an earlier buffer. Keep the
+            // decision until that buffer's replay comes back to this one.
+            self.handover_rewinds.keep(occurrence);
         }
         true
     }

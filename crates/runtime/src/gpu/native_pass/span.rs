@@ -531,8 +531,9 @@ fn live_inputs(game: &GameScope, memory: &GameMemory<'_>, section: SectionWords)
 struct Open {
     id: WalkId,
     handover: bool,
+    invalid_nested: bool,
     attempt: Option<handover::Attempt>,
-    construction: Option<handover::Construction>,
+    construction: Option<(handover::Construction, u64)>,
     rsp: u64,
     ctx: u64,
     section: SectionWords,
@@ -559,7 +560,7 @@ struct Open {
 pub(in crate::gpu) struct Closed {
     pub(in crate::gpu) id: WalkId,
     pub(super) attempt: Option<handover::Attempt>,
-    construction: Option<handover::Construction>,
+    construction: Option<(handover::Construction, u64)>,
     pub(in crate::gpu) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
@@ -697,13 +698,11 @@ impl Book {
         (0..PROBES).map(move |i| &self.open[(start + i) & (OPEN_CAP - 1)])
     }
 
-    fn cancel(&self, producer: u64, reason: Reject) -> bool {
-        let mut nested = false;
+    fn cancel(&self, producer: u64, reason: Reject) {
         let current = capture_generation();
         for slot in self.open_slots(producer) {
             if let Some(item) = slot.take_if(|item| item.id.producer == producer) {
                 if item.handover && item.reset == current {
-                    nested = true;
                     preseal(&item.attempt, reason);
                 }
                 if let Some(sample) = item.sample {
@@ -712,7 +711,24 @@ impl Book {
                 self.reject(reason, 0, 0);
             }
         }
-        nested
+    }
+
+    fn handover_nested(&self, producer: u64, reset: u64) -> bool {
+        for slot in self.open_slots(producer) {
+            if slot.update(|outer| {
+                if outer.id.producer != producer || outer.reset != reset || !outer.handover {
+                    return false;
+                }
+                // Keep the outer activation until its matched exit. A later
+                // nested call cannot become a fresh candidate in that scope.
+                outer.invalid_nested = true;
+                true
+            }) {
+                return true;
+            }
+            let _ = slot.take_if(|outer| outer.id.producer == producer && outer.reset < reset);
+        }
+        false
     }
 
     fn writer(&self, begin: u64, end: u64, kind: WriterKind) -> u64 {
@@ -1265,9 +1281,13 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         book.reject(Reject::Cancelled, 0, 0);
         return;
     }
-    if book.cancel(producer, Reject::Overlap) && handover {
-        preseal(&attempt, Reject::Overlap);
-        return;
+    if handover {
+        if book.handover_nested(producer, reset) {
+            preseal(&attempt, Reject::Overlap);
+            return;
+        }
+    } else {
+        book.cancel(producer, Reject::Overlap);
     }
     if !admit(handover) {
         preseal(&attempt, Reject::Full);
@@ -1324,6 +1344,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let mut opening = Open {
         id,
         handover,
+        invalid_nested: false,
         attempt,
         construction,
         rsp,
@@ -1428,12 +1449,13 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
     if open.handover {
+        if open.invalid_nested { return Err(Reject::Overlap); }
         if bytes.is_empty() { return Ok(None); }
-        let id = open.construction.filter(|&id| handover::construction_is_live(id)).ok_or(Reject::Grow)?;
+        let construction = open.construction.filter(|&(id, stamp)| handover::unsubmitted(id, stamp)).ok_or(Reject::Grow)?;
         return Ok(Some(Closed {
             id: open.id,
             attempt: open.attempt.take(),
-            construction: Some(id),
+            construction: Some(construction),
             bytes,
             predicted: None,
             sample: None,
@@ -1561,7 +1583,6 @@ pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
         return false;
     }
     CLOSED_PENDING.load(Acquire) != 0
-        || gate & HANDOVER != 0 && gate & ACTIVE_WALKS != 0
 }
 
 pub(super) fn accepted_extents(buffers: &[(u64, u32)], entries: &[SubmitEntry]) -> Vec<(usize, u32, Range<u64>)> {
@@ -1594,16 +1615,6 @@ pub(in crate::gpu) fn seal_submission(
     let reset = OPEN_RESET.load(Acquire);
     let mapping = MAP_GEN.load(Acquire);
     let accepted = accepted_extents(buffers, entries);
-    if handover_active() && let Some(producer) = producer() {
-        for slot in book.open_slots(producer) {
-            if let Some(open) = slot.take_if(|open| {
-                open.handover && open.id.producer == producer && open.reset == reset
-                    && accepted.iter().any(|(_, _, range)| range.contains(&open.cursor.up))
-            }) {
-                preseal(&open.attempt, Reject::Unmatched);
-            }
-        }
-    }
     let mut spans = Vec::new();
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
@@ -1642,8 +1653,8 @@ pub(in crate::gpu) fn seal_submission(
             reject(Reject::Overlap);
             continue;
         }
-        if let Some(id) = walk.construction {
-            if !id.contains_submission(range) || !handover::construction_is_live(id) {
+        if let Some((id, stamp)) = walk.construction {
+            if !id.contains_submission(range) || !handover::unsubmitted(id, stamp) {
                 reject(Reject::Grow);
                 continue;
             }
@@ -1772,11 +1783,11 @@ pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, 
 pub(in crate::gpu) fn finalize_submission(spans: &mut Vec<Sealed>) {
     let generation = capture_generation();
     spans.retain_mut(|span| {
-        let Some(id) = span.walk.construction else { return true; };
+        let Some((id, stamp)) = span.walk.construction else { return true; };
         if span.walk.reset != generation { return false; }
         let mapping = MAP_GEN.load(Acquire);
         let counts = span.walk.attempt.as_ref().map(handover::Attempt::seal_hash);
-        span.digest = handover::Digest::seal(id, span.walk.bytes.clone(), mapping, counts).ok();
+        span.digest = handover::Digest::seal(id, stamp, span.walk.bytes.clone(), mapping, counts).ok();
         if span.walk.reset != capture_generation() { return false; }
         if span.digest.is_none() { preseal(&span.walk.attempt, Reject::Mapping); }
         span.digest.is_some()

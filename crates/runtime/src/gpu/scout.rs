@@ -639,7 +639,12 @@ impl Scout {
         let (baddr, size) = bufs[buf];
         let next_addr = bufs.get(buf + 1).map(|b| b.0).unwrap_or(0);
         let addr = if addr == 0 { baddr } else { addr };
-        let fence = submission.native.as_ref().and_then(|index| index.first_entry(buf, addr));
+        let index = submission.native.as_ref();
+        let fence = index.and_then(|index| index.first_entry(buf, addr));
+        if fence != Some(addr) && index.is_some_and(|index| index.marker_contains(buf, addr)) {
+            self.brk("native pass boundary");
+            return true;
+        }
         let Some(chain) = self.chain.as_mut() else { return false };
         let stop = self.cp.scout_buffer(&mut chain.w, sub, buf, baddr, size, addr, fence, &mut self.waits);
         match stop {

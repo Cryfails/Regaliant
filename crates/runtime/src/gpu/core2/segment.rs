@@ -680,6 +680,8 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
         Committer::apply_actions_m(&metas, acts);
         po_add(PO_ACTIONS, tac);
     }
+    // (Lane OTH: the result is retired here, as `commit_piece` retires its own.)
+    super::oth::note_seg_out(lvl, &out);
     let rest = (p.cost as u64).saturating_sub(pushed_cmds);
     match halt {
         None => match out.stopped {

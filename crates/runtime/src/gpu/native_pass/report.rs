@@ -9,7 +9,7 @@ use crate::gpu::{cp, exec, flightrec, tune};
 const INTERVALS: usize = 8;
 const BOUNDARIES: usize = INTERVALS + 3;
 const CUT_SLOTS: usize = 16;
-const FIXED_CUT: usize = 7;
+const FIXED_CUT: usize = 8;
 const CUT_FIELDS: usize = FIXED_CUT + super::span::COUNTERS;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -55,22 +55,33 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64)> {
+    Some(match label {
+        "A" => ("A", 0, 0, 8),
+        "H" => ("H", 1, 0, 0),
+        "A2" => ("A2", 0, 0, 8),
+        "L" => ("L", 1, 0, 8),
+        "A3" => ("A3", 0, 0, 8),
+        "P" => ("P", 1, 2, 8),
+        "A4" => ("A4", 0, 0, 8),
+        _ => return None,
+    })
+}
+
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     require_measurement()?;
-    let (label, level, rcs) = match label {
-        "A" => ("A", 0, 0),
-        "L" => ("L", 1, 0),
-        "A2" => ("A2", 0, 0),
-        "P" => ("P", 1, 2),
-        "A3" => ("A3", 0, 0),
-        _ => return Err(USAGE),
-    };
+    let (label, level, rcs, sample) = arm_settings(label).ok_or(USAGE)?;
     if intervals != "8" {
         return Err(USAGE);
     }
-    if (tune::native_pass(), tune::core2_rcs(), tune::core2()) != (level, rcs, 0) {
+    if [
+        tune::native_pass(),
+        tune::core2_rcs(),
+        tune::core2(),
+        tune::native_pass_sample(),
+    ] != [level, rcs, 0, sample] {
         return Err(
-            "npass arm requires the label's native_pass and core2_rcs settings and core2=0",
+            "npass arm requires the label's native_pass, core2_rcs and native_pass_sample settings and core2=0",
         );
     }
     let mut control = CONTROL.lock();
@@ -82,7 +93,6 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if epoch > u64::from(u32::MAX) {
         return Err("npass window epoch exhausted");
     }
-    let sample = tune::native_pass_sample();
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     control.active = Some(Window {
         label,
@@ -98,7 +108,8 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) const USAGE: &str = "usage: npass reset | npass arm <A|L|A2|P|A3> 8 | npass report";
+pub(crate) const USAGE: &str =
+    "usage: npass reset | npass arm <A|H|A2|L|A3|P|A4> 8 | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -182,6 +193,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         tune::native_pass(),
         tune::core2_rcs(),
         tune::core2(),
+        tune::native_pass_sample(),
     ];
     let upper = super::span::capture_counts();
     let mut fields = [0; CUT_FIELDS];
@@ -259,12 +271,8 @@ impl Window {
             let deltas: [Option<u64>; 4] =
                 std::array::from_fn(|i| cuts.and_then(|(a, b)| b[i].checked_sub(a[i])));
             let settings_match = cuts.is_some_and(|(a, b)| {
-                a[4] == self.level
-                    && b[4] == self.level
-                    && a[5] == self.rcs
-                    && b[5] == self.rcs
-                    && a[6] == 0
-                    && b[6] == 0
+                let expected = [self.level, self.rcs, 0, self.sample];
+                a[4..FIXED_CUT] == expected && b[4..FIXED_CUT] == expected
             });
             let [
                 decoded_draw,
@@ -355,6 +363,15 @@ fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm_labels_choose_hooks_only_and_bracketing_off() {
+        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0)));
+        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8)));
+        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8)));
+        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8)));
+        assert!(arm_settings("A5").is_none());
+    }
 
     #[test]
     fn sample_rate_uses_zero_based_window_order() {

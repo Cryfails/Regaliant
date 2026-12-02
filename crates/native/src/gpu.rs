@@ -558,18 +558,40 @@ impl Gpu {
     /// A buffer as `buffer` makes it, with `extra` usage beside (the guard's
     /// scratch: indirect commands read it).
     pub fn buffer_usage(&self, size: u64, host: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
+        let want = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };
+        self.buffer_in(size, want, host, extra)
+    }
+
+    /// A mapped buffer in video memory that the CPU writes across the bus (without a resizable
+    /// BAR, a small heap of its own), when there is such a memory type with room. The shaders
+    /// then read it at video memory's speed: in system memory every read crosses the bus. For
+    /// what the CPU only writes, front to back (write-combined: reading it back is slow).
+    pub fn buffer_vram_mapped(&self, size: u64) -> Result<Buffer, String> {
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        self.buffer_in(size, want, true, vk::BufferUsageFlags::empty())
+    }
+
+    fn buffer_in(&self, size: u64, want: vk::MemoryPropertyFlags, map: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER | extra;
         let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
         let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let want = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };
-        let mt = self.memory_type(req.memory_type_bits, want).ok_or("no memory type")?;
+        let Some(mt) = self.memory_type(req.memory_type_bits, want) else {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err("no memory type".into());
+        };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let memory = vkr(unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags), None) }, "memory")?;
+        let memory = match vkr(unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags), None) }, "memory") {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
         vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        let ptr = if host { vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8 } else { std::ptr::null_mut() };
+        let ptr = if map { vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8 } else { std::ptr::null_mut() };
         Ok(Buffer { buffer, memory, address, size, ptr })
     }
 

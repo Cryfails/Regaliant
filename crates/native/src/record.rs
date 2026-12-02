@@ -118,6 +118,10 @@ pub struct Sources {
     /// The loads the program reads on the GPU (`Spec::gpu_loads`): guest address and dwords. Not in
     /// the record: their pages are the walk's to take into the mirror before the command.
     pub gpu: Vec<(u64, u32)>,
+    /// The typed buffers' V# word 3 (format and DST_SEL) by resource, for those the program reads
+    /// or writes formatted (`Resource::formatted`): the executor's pipelines take them as the
+    /// translation's formats instead of decoding them in the shader (`FORMAT_RT`).
+    pub formats: Vec<(u32, u32)>,
 }
 
 /// One record's working state: the command's words, memory, the pointer
@@ -316,7 +320,7 @@ impl<'a> Writer<'a> {
     /// (~15% of the walk with the pointer chase, run -005705).
     pub fn sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Sources {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
-        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c) }
+        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c), formats: Vec::new() }
     }
 
     /// Whether the program reads load `i` on the GPU (`Spec::gpu_loads`), or the walk's data-only
@@ -446,19 +450,7 @@ impl<'a> Writer<'a> {
         let r = self.write_inner(user, code_base, mem, reg, out, srcs);
         if self.spec.lod_stats {
             use std::sync::atomic::Ordering::Relaxed;
-            let ri = self.res_info as usize;
-            let mut counted = 0u64;
-            for (i, res) in self.plan.resources.iter().enumerate() {
-                if res.kind == ResKind::Image && out.get(ri + tl::RES_INFO_DWORDS as usize * i).is_some_and(|&w| w >= tl::LOD_INFO_ENABLED) {
-                    counted += 1;
-                }
-            }
-            for (i, res) in self.plan.resources.iter().enumerate() {
-                if res.kind == ResKind::ImageTable {
-                    let at = (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, i)) as usize;
-                    counted += out.get(at..at + tl::IMAGE_TABLE_LEN as usize).map_or(0, |s| s.iter().filter(|&&w| w >= tl::LOD_INFO_ENABLED).count() as u64);
-                }
-            }
+            let counted = self.lod_counted(out);
             LOD_RECORDS[0].fetch_add(1, Relaxed);
             if counted > 0 {
                 LOD_RECORDS[1].fetch_add(1, Relaxed);
@@ -468,9 +460,32 @@ impl<'a> Writer<'a> {
         r
     }
 
+    /// The textures a record written by this writer binds whose T# enables the LOD statistics'
+    /// counting (their info words, `lod_info`): a command binding none needs no statistics, its
+    /// sampling instructions' counting never runs.
+    pub fn lod_counted(&self, rec: &[u32]) -> u64 {
+        let ri = self.res_info as usize;
+        let mut counted = 0u64;
+        for (i, res) in self.plan.resources.iter().enumerate() {
+            match res.kind {
+                ResKind::Image => {
+                    if rec.get(ri + tl::RES_INFO_DWORDS as usize * i).is_some_and(|&w| w >= tl::LOD_INFO_ENABLED) {
+                        counted += 1;
+                    }
+                }
+                ResKind::ImageTable => {
+                    let at = (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, i)) as usize;
+                    counted += rec.get(at..at + tl::IMAGE_TABLE_LEN as usize).map_or(0, |s| s.iter().filter(|&&w| w >= tl::LOD_INFO_ENABLED).count() as u64);
+                }
+                _ => {}
+            }
+        }
+        counted
+    }
+
     fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
         if let Some(s) = srcs.as_deref_mut() {
-            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::new() };
+            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::new(), formats: Vec::new() };
         }
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let c = &mut c;
@@ -523,6 +538,9 @@ impl<'a> Writer<'a> {
                     if let Some(s) = srcs.as_deref_mut() {
                         let b3 = base & 3;
                         s.ranges.push((i, base - b3, (b3 + extent).next_multiple_of(4)));
+                        if r.formatted {
+                            s.formats.push((i as u32, v[3]));
+                        }
                     }
                     let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
                     let bias = base & mark_align();

@@ -36,6 +36,138 @@ static SUBMIT_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// TSC cycles spent in `core2_submit` calls on an empty open batch (K6, `tune core2_pcount` 1).
 static SUBMIT_EMPTY_CYC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Lane SCK2 (`tune core2_scheck` 4 and up): counters of the walk reads the state check re-reads. Counts
+/// and TSC cycles only; they decide nothing. Indexes into `SW`.
+const SW_PASSES: usize = 0;
+const SW_WORDS: usize = 1;
+const SW_RUNS: usize = 2;
+const SW_LINES: usize = 3;
+const SW_MAX: usize = 4;
+/// Passes by words: under 64, 64 to 255, 256 to 1023, 1024 and up (four slots).
+const SW_BUCKET: usize = 5;
+const SW_DUP_RUNS: usize = 9;
+const SW_DUP_WORDS: usize = 10;
+/// The flat path by part: build, pass, compare (cycles).
+const SW_FLAT: usize = 11;
+/// The run path by part: pass, compare (cycles).
+const SW_RUN: usize = 14;
+const SW_N: usize = 16;
+static SW: [std::sync::atomic::AtomicU64; SW_N] = [const { std::sync::atomic::AtomicU64::new(0) }; SW_N];
+/// What the planner read, by the packet that read it (context, sh, uconfig, other): packets in slots 0 to 3,
+/// words in slots 4 to 7.
+static SW_PLAN: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The planner read `words` words in one packet of kind `kind` (`Cp::core2_walk_read_kind`).
+pub(super) fn sw_plan(kind: usize, words: usize) {
+    SW_PLAN[kind].fetch_add(1, Ordering::Relaxed);
+    SW_PLAN[4 + kind].fetch_add(words as u64, Ordering::Relaxed);
+}
+
+/// The reads of a piece as runs of next-word addresses: (address, first index in the values, words), and
+/// the values.
+fn sw_runs_of(reads: &[WalkRead]) -> (Vec<(u64, u32, u32)>, Vec<u32>) {
+    let mut runs: Vec<(u64, u32, u32)> = Vec::new();
+    let mut vals: Vec<u32> = Vec::with_capacity(reads.len());
+    for r in reads {
+        if runs.last().is_some_and(|x| x.0 + 4 * x.2 as u64 == r.addr) {
+            if let Some(x) = runs.last_mut() {
+                x.2 += 1;
+            }
+        } else {
+            runs.push((r.addr, vals.len() as u32, 1));
+        }
+        vals.push(r.value);
+    }
+    (runs, vals)
+}
+
+/// One pass of a piece: its runs and words, cache lines, size class, duplicate runs.
+fn sw_count(runs: &[(u64, u32, u32)], vals: &[u32]) {
+    let words = vals.len() as u64;
+    if words == 0 {
+        return;
+    }
+    let mut lines = 0u64;
+    for &(a, _, n) in runs {
+        lines += ((a + 4 * n as u64 - 1) >> 6) - (a >> 6) + 1;
+    }
+    SW[SW_PASSES].fetch_add(1, Ordering::Relaxed);
+    SW[SW_WORDS].fetch_add(words, Ordering::Relaxed);
+    SW[SW_RUNS].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    SW[SW_LINES].fetch_add(lines, Ordering::Relaxed);
+    SW[SW_MAX].fetch_max(words, Ordering::Relaxed);
+    let b = match words {
+        0..=63 => 0,
+        64..=255 => 1,
+        256..=1023 => 2,
+        _ => 3,
+    };
+    SW[SW_BUCKET + b].fetch_add(1, Ordering::Relaxed);
+    // (Duplicate runs: the same address, words and values as an earlier run of the piece. Sorted by address and words; no hash set.)
+    let mut idx: Vec<u32> = (0..runs.len() as u32).collect();
+    idx.sort_unstable_by_key(|&i| (runs[i as usize].0, runs[i as usize].2));
+    let (mut dr, mut dw) = (0u64, 0u64);
+    for k in 1..idx.len() {
+        let (a, f, n) = runs[idx[k] as usize];
+        let mut j = k;
+        while j > 0 {
+            j -= 1;
+            let (a2, f2, n2) = runs[idx[j] as usize];
+            if a2 != a || n2 != n {
+                break;
+            }
+            if vals[f as usize..(f + n) as usize] == vals[f2 as usize..(f2 + n2) as usize] {
+                dr += 1;
+                dw += n as u64;
+                break;
+            }
+        }
+    }
+    SW[SW_DUP_RUNS].fetch_add(dr, Ordering::Relaxed);
+    SW[SW_DUP_WORDS].fetch_add(dw, Ordering::Relaxed);
+}
+
+/// The walk-read text of the `core2` line (lane SCK2): empty while `core2_scheck` is under 4 and nothing counted.
+pub fn walk_report(flips: f64, hz: f64) -> String {
+    let c = |i: usize| SW[i].load(Ordering::Relaxed) as f64;
+    let any = SW.iter().any(|x| x.load(Ordering::Relaxed) != 0) || SW_PLAN.iter().any(|x| x.load(Ordering::Relaxed) != 0);
+    if super::super::tune::core2_scheck() < 4 && !any {
+        return String::new();
+    }
+    let ms = |i: usize| c(i) * 1e3 / hz / flips;
+    let p = |i: usize| SW_PLAN[i].load(Ordering::Relaxed) as f64 / flips;
+    let passes = c(SW_PASSES);
+    format!(
+        "walk reads (tune core2_scheck 4+): passes a flip {:.1}, words a flip {:.0} ({:.0} bytes), runs a flip {:.1}, cache lines a flip {:.0}, words per pass mean {:.1} and largest {:.0}, passes by words <64 {:.1} / 64-255 {:.1} / 256-1023 {:.1} / 1024+ {:.1}, duplicate runs a flip {:.1} (words {:.0}); words by packet a flip (planned): context {:.0} ({:.1} packets), sh {:.0} ({:.1}), uconfig {:.0} ({:.1}), other {:.0} ({:.1}); flat path ms a flip: build {:.3}, pass {:.3}, compare {:.3}; run path ms a flip: pass {:.3}, compare {:.3}",
+        passes / flips,
+        c(SW_WORDS) / flips,
+        c(SW_WORDS) * 4.0 / flips,
+        c(SW_RUNS) / flips,
+        c(SW_LINES) / flips,
+        if passes > 0.0 { c(SW_WORDS) / passes } else { 0.0 },
+        c(SW_MAX),
+        c(SW_BUCKET) / flips,
+        c(SW_BUCKET + 1) / flips,
+        c(SW_BUCKET + 2) / flips,
+        c(SW_BUCKET + 3) / flips,
+        c(SW_DUP_RUNS) / flips,
+        c(SW_DUP_WORDS) / flips,
+        p(4),
+        p(0),
+        p(5),
+        p(1),
+        p(6),
+        p(2),
+        p(7),
+        p(3),
+        ms(SW_FLAT),
+        ms(SW_FLAT + 1),
+        ms(SW_FLAT + 2),
+        ms(SW_RUN),
+        ms(SW_RUN + 1)
+    )
+}
+
 /// Lane C42 (`tune core2_c42` 1): the committer thread's batch-slot waits (ns, count). Pairs 0 to 3: in
 /// `run_piece` by source (own pieces, unreached, give-back rests, re-records); pair 4: elsewhere (check 0
 /// submit, push, buffer end, horizon, fallback). Pairs 5 and 6: the segment loop's committer-packet runs and
@@ -302,6 +434,9 @@ pub fn reset() {
     }
     exec::c42x_reset();
     exec::push_split_reset();
+    for c in SW.iter().chain(SW_PLAN.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
 }
 
 /// K6 for the `core2` line: the time of the submits on an empty open batch (their count is in
@@ -1514,9 +1649,30 @@ impl Committer {
         }
         if !p.walk_reads.is_empty() {
             let t = tsc();
-            let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
-            let bad = Cp::core2_reads_differ(&reads).is_some();
+            // (Lane SCK2, `tune core2_scheck` 4 to 6: the same re-read, with its time split and the words counted.)
+            let cnt = (4..=6).contains(&super::super::tune::core2_scheck());
+            let mut split = [0u64; 3];
+            let bad = if cnt {
+                let tb = tsc();
+                let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
+                split[0] = tsc().wrapping_sub(tb);
+                let mut sp = [0u64; 2];
+                let bad = Cp::core2_reads_differ_split(&reads, &mut sp).is_some();
+                split[1] = sp[0];
+                split[2] = sp[1];
+                bad
+            } else {
+                let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
+                Cp::core2_reads_differ(&reads).is_some()
+            };
             sc_add(2, t);
+            if cnt {
+                for i in 0..3 {
+                    SW[SW_FLAT + i].fetch_add(split[i], Ordering::Relaxed);
+                }
+                let (runs, vals) = sw_runs_of(&p.walk_reads);
+                sw_count(&runs, &vals);
+            }
             if bad {
                 count(C_MISS_READS);
                 return true;
@@ -1534,7 +1690,7 @@ impl Committer {
                 }
                 d
             }
-            2 if !push => None,
+            2 | 4 | 5 | 6 if !push => None,
             // (In place; the old comparison only on a miss, for the verdict and the log.)
             _ => {
                 if cp.core2_state_matches(&p.start.walk) {

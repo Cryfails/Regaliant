@@ -12572,6 +12572,52 @@ impl Cp {
         None
     }
 
+    /// Lane SCK2 (`tune core2_scheck` 4 and up): which kind of register load a packet is, for the count of
+    /// the words the planner read: 0 context, 1 sh, 2 uconfig, 3 other.
+    pub(super) fn core2_walk_read_kind(opcode: u32) -> usize {
+        match opcode {
+            op::LOAD_CONTEXT_REG_INDEX => 0,
+            op::LOAD_SH_REG_INDEX => 1,
+            op::LOAD_UCONFIG_REG => 2,
+            _ => 3,
+        }
+    }
+
+    /// Lane SCK2: `walk_reads_first_differ` with its time split: `tm` gets the cycles to the end of
+    /// `guest_pass` (ranges and mapping lookup) in slot 0 and those of the compare loop in slot 1. The same
+    /// reads, the same `WALK_PASSES` and `WALK_UNMAPPED` counts and the same result.
+    pub(super) fn core2_reads_differ_split(reads: &[(u64, u32)], tm: &mut [u64; 2]) -> Option<u64> {
+        if reads.is_empty() {
+            return None;
+        }
+        let t0 = super::core2::tsc();
+        let ranges: Vec<(u64, u64)> = reads.iter().map(|&(a, _)| (a, 4)).collect();
+        let pass = match guest_pass(&ranges, &WALK_PASSES) {
+            Ok(p) => p,
+            Err(a) => {
+                WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                tm[0] += super::core2::tsc().wrapping_sub(t0);
+                return Some(a);
+            }
+        };
+        let t1 = super::core2::tsc();
+        tm[0] += t1.wrapping_sub(t0);
+        let mut found = None;
+        for &(a, v) in reads {
+            if !pass.readable(a, 4) {
+                WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                found = Some(a);
+                break;
+            }
+            if unsafe { rd32(a) } != v {
+                found = Some(a);
+                break;
+            }
+        }
+        tm[1] += super::core2::tsc().wrapping_sub(t1);
+        found
+    }
+
     /// The state this command processor is in against the state a piece was planned to start
     /// from: the registers that differ (the first few), and whether the other fields agree.
     /// None: equal (SH registers an indirect draw set are not compared).

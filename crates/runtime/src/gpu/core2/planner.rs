@@ -2102,6 +2102,8 @@ struct Planner {
     cut_after: bool,
     /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
     pcount: bool,
+    /// Lane SCK2: `tune core2_scheck` 4 to 6, read once a submission: the words the walk read are counted.
+    wcount: bool,
     sh: [Sh; 2],
     frame: u64,
     /// Stalled at the cap (counted once per stall).
@@ -2258,6 +2260,7 @@ impl Planner {
             pass: 0,
             cut_after: false,
             pcount: false,
+            wcount: false,
             sh: [Sh::default(); 2],
             frame: 0,
             stalled: false,
@@ -2298,6 +2301,7 @@ impl Planner {
             self.after_hold = 0;
         }
         self.pcount = super::super::tune::core2_pcount() != 0;
+        self.wcount = (4..=6).contains(&super::super::tune::core2_scheck());
         self.sh = [Sh::default(); 2];
         // A title submission starts an epoch: the title wrote before it submitted (8.3).
         super::super::precache::end_scope(0);
@@ -3283,6 +3287,9 @@ impl WalkSink for Planner {
         }
         .max(1);
         let mut cut = false;
+        if self.wcount && !reads.is_empty() {
+            super::committer::sw_plan(Cp::core2_walk_read_kind(pkt.opcode), reads.len());
+        }
         if let Some(o) = self.open.as_mut() {
             o.reads.extend(reads.into_iter().map(|(addr, value)| WalkRead { addr, value }));
             if cp::is_command(pkt.opcode) {

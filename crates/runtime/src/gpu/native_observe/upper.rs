@@ -52,6 +52,12 @@ pub(crate) fn missing(parent: u64, site: u64, fields: &[u64]) {
 }
 
 pub(crate) fn read<const N: usize>(addr: u64, offset: i64) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    read_into(addr, offset, &mut bytes)?;
+    Some(bytes)
+}
+
+fn read_into(addr: u64, offset: i64, bytes: &mut [u8]) -> Option<()> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -60,8 +66,9 @@ pub(crate) fn read<const N: usize>(addr: u64, offset: i64) -> Option<[u8; N]> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     let start = addr.checked_add_signed(offset)?;
-    let end = start.checked_add(N as u64)?;
-    if addr < 0x10000 || addr == U || start < 0x10000 || N == 0 || N > 16
+    let n = bytes.len();
+    let end = start.checked_add(n as u64)?;
+    if addr < 0x10000 || addr == U || start < 0x10000 || n == 0 || n > 16
         || crate::hosted::armed(start) || crate::hosted::armed(end - 1)
     {
         return None;
@@ -75,10 +82,9 @@ pub(crate) fn read<const N: usize>(addr: u64, offset: i64) -> Option<[u8; N]> {
     {
         return None;
     }
-    let mut bytes = [0; N];
     let mut got = 0;
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), start as *const _, bytes.as_mut_ptr().cast(), N, &mut got) };
-    (ok != 0 && got == N).then_some(bytes)
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), start as *const _, bytes.as_mut_ptr().cast(), n, &mut got) };
+    (ok != 0 && got == n).then_some(())
 }
 
 pub(crate) fn read64(addr: u64, offset: i64) -> u64 {
@@ -135,7 +141,8 @@ impl CodeBytes {
 
     fn unchanged(&self) -> bool {
         let len = usize::from(self.len);
-        read::<15>(self.start, 0).is_some_and(|bytes| bytes[..len] == self.bytes[..len])
+        let mut bytes = [0; 15];
+        read_into(self.start, 0, &mut bytes[..len]).is_some() && bytes[..len] == self.bytes[..len]
     }
 }
 

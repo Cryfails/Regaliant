@@ -528,6 +528,7 @@ pub(in crate::gpu) struct Closed {
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
+    pub(super) run_members: Option<Vec<super::runs::TitleMember>>,
     pub(super) issues_full: bool,
     members: u64,
     edited: bool,
@@ -1430,12 +1431,20 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             predicted
         })
     });
+    // This is title identity for the witness summary. It never goes into
+    // prediction. The technique is the walk context's material selector.
+    let run_members = inputs.and_then(|inputs| {
+        let mut bytes = [0; 4];
+        read(open.ctx.checked_add(0x138)?, &mut bytes)?;
+        super::runs::title_members(inputs, i32::from_le_bytes(bytes))
+    });
     Ok(Some(Closed {
         id: open.id,
         bytes,
         predicted,
         sample: open.sample,
         issues: std::mem::take(&mut open.issues),
+        run_members,
         issues_full: open.issues_full,
         members,
         edited,
@@ -1727,6 +1736,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
         predicted: Some(predicted),
         sample: None,
         issues: vec![Issue { bit: 0, packet: bytes.start }],
+        run_members: None,
         issues_full: false,
         members: 1,
         edited: false,

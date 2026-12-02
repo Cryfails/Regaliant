@@ -11586,6 +11586,7 @@ impl Cp {
                 self.markers.pop();
             }
             pop::BRANCH => {
+                super::native_pass::witness::unmodeled_packet_order();
                 self.sync();
                 let ctl = a(0);
                 let cmp = addr64(a(1), a(2));
@@ -11607,6 +11608,7 @@ impl Cp {
                 }
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
+                super::native_pass::witness::unmodeled_packet_order();
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
                 obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);

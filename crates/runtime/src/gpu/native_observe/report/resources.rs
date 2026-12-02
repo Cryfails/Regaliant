@@ -110,7 +110,7 @@ pub(super) fn collect(cap: &Capture, lower: &Lower) -> Resources {
     let mut retired = BTreeSet::new();
     for r in &cap.rows {
         let w = r.w;
-        if r.tag == Tag::Publish as u16 {
+        if r.tag == Tag::Publish as u16 && !(cap.meta.version == 4 && w[0] == super::super::watch::MESH_READY) {
             let counts = result.pubs.entry(w[0]).or_default();
             counts.published += 1;
             if let Some(rng) = range(w[3], w[4]) {

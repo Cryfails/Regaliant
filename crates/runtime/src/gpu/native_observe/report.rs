@@ -609,8 +609,14 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
                 &format!("cp={},ticket={},begin={},end={}", f.n, num(f.ticket), f.begin, f.end),
             );
         }
-        let lower = if m.producers & super::group::LOWER == 0 { Lower::default() } else { reconcile::lower(&cap) };
+        let lower = if m.version == 4 || m.producers & super::group::LOWER == 0 {
+            Lower::default()
+        } else {
+            reconcile::lower(&cap)
+        };
+        let queue_section = m.counter_sections.as_ref().and_then(|s| s.payload.queues.as_ref());
         window.queues = m.flags & (incomplete::QUEUE | incomplete::BATCH) == 0
+            && (m.version < 4 || m.producers & super::group::LOWER == 0 || queue_section.is_some())
             && !lower.faults.contains("unsettled_root")
             && !lower.faults.contains("submit_without_root")
             && !cap.faults.contains("queue_witness")
@@ -712,6 +718,31 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
             }
         }
         if m.version == 4 {
+            if let Some((lost, capacity)) = m.counter_sections.as_ref().and_then(|s| s.payload.capacity.as_ref()) {
+                for row in capacity {
+                    let [record, key, a, b, c, d, e, _] = *row;
+                    let value = match record {
+                        0 => format!("resource={key},observed_before_reset={a},capacity={b},ceiling={c},peak_in_window={d},page_bytes={e},loss={lost}"),
+                        1 => format!("loss_reason={key},count={a}"),
+                        2 => format!("queue={},resource={a},peak={b}", num(key)),
+                        _ => format!("demand_tokens={key},attempt_slots={a},cohort_slots={b},queue_slots={c},window_slots={d},bytes={e}"),
+                    };
+                    detail(info, view, label, "submission_capacity", &value);
+                }
+            }
+            if let Some((_, cohorts)) = queue_section {
+                for &[record, q, a, b, c, d, e, f] in cohorts {
+                    let value = match record {
+                        0 => format!("accepted={a},control={b},rejected_entries={c},begun={d},cpu_complete={e},rewound={f}"),
+                        1 => format!("carry_in={a},carry_in_unknown={b},birth={c},pending_submissions={e},pending_buffers={f}"),
+                        2 => format!("role={a},members={b},attempt_contributions={c},discarded={d},complete={e},failed={f}"),
+                        3 => format!("role={a},device_lost={b},settled_contributions={c},submitted_members={d},submitted_contributions={e},open_at_stop={f}"),
+                        _ => format!("submitted_start={},done_start={},submitted_stop={},done_stop={}", num(a), num(b), num(c), num(d)),
+                    };
+                    let q = if q == U - 1 { "unknown".into() } else { num(q) };
+                    detail(info, view, label, "queue_cohort", &format!("queue={q},{value}"));
+                }
+            }
             if let Some((lost, spans)) = m.counter_sections.as_ref().and_then(|s| s.payload.spans.as_ref()) {
                 let mut totals = BTreeMap::<u64, (u64, u128)>::new();
                 for row in spans {

@@ -269,6 +269,34 @@ impl CounterSections {
         if missing != payload.missing(effective, level) {
             return Err("counter availability disagrees with section manifest".into());
         }
+        if let Some((loss, rows)) = &payload.capacity {
+            let keys = rows.iter().map(|r| (r[0], r[1], if r[0] == 2 { r[2] } else { 0 })).collect::<BTreeSet<_>>();
+            let lost = rows.iter().filter(|r| r[0] == 1).try_fold(0u64, |sum, r| sum.checked_add(r[2]));
+            if keys.len() != rows.len() || ![(0, 0, 0), (0, 1, 0)].into_iter().all(|k| keys.contains(&k))
+                || rows.iter().filter(|r| r[0] == 3).count() != 1 || lost != Some(*loss)
+                || rows.iter().any(|r| match r[0] {
+                    0 => r[1] > 1 || r[3] == 0 || r[3] > r[4] || r[6] != 4096 || r[7] != 0,
+                    1 => r[1] > 8 || r[3..] != [0; 5],
+                    2 => r[1] == U || r[2] > 1 || r[4..] != [0; 4],
+                    3 => r[1..7].contains(&0) || r[7] != 0,
+                    _ => true,
+                })
+            {
+                return Err("invalid submission capacity manifest".into());
+            }
+        }
+        if let Some((_, rows)) = &payload.queues {
+            let keys = rows.iter().map(|r| (r[0], r[1], if matches!(r[0], 2 | 3) { r[2] } else { 0 })).collect::<BTreeSet<_>>();
+            if keys.len() != rows.len() || rows.iter().any(|r| {
+                r[1] == U || r[0] > 4 || (matches!(r[0], 2 | 3) && r[2] >= 12)
+            }) || rows.iter().filter(|r| r[0] == 0).any(|r| {
+                !keys.contains(&(1, r[1], 0)) || (0..12).any(|role| {
+                    !keys.contains(&(2, r[1], role)) || !keys.contains(&(3, r[1], role))
+                })
+            }) {
+                return Err("invalid queue cohort counters".into());
+            }
+        }
         if let Some((_, rows)) = &payload.spans {
             if rows.iter().any(|r| {
                 let (kind, family, reason) = (r[0] & 0xff, (r[0] >> 8) & 0xff, r[0] >> 16);
@@ -392,14 +420,15 @@ impl Metadata {
             } else {
                 (obs::group::valid(mask), obs::group::effective(level, mask),
                     (obs::DETAIL_ROWS * obs::ROW_BYTES) as u64, (obs::HISTORY_ROWS * obs::ROW_BYTES) as u64,
-                    obs::lower::SUBMISSION_SLOTS as u64, obs::execution::SOURCE_SLOTS as u64)
+                    obs::lower::DESCRIPTOR_CAPACITY as u64, obs::execution::SOURCE_SLOTS as u64)
             };
             if !valid || producers != u64::from(expected) || quiet > 1
                 || detail_budget != detail
                 || history_budget != history
                 || ref_budget != 4 * 1024 * 1024
                 || counters.checked_add(desc_bytes).is_none_or(|bytes| bytes > 16 * 1024 * 1024)
-                || slots != descriptors || writers != V3_WRITERS || source_slots != sources
+                || (if version == 3 { slots != descriptors } else { slots == 0 || slots > descriptors })
+                || writers != V3_WRITERS || source_slots != sources
             {
                 return Err("invalid bounded capture manifest".into());
             }
@@ -418,6 +447,18 @@ impl Metadata {
                 || (level != 0 && mask == 0 && ((flags & obs::incomplete::COUNTER_SECTIONS != 0) != (sections.missing != 0)))
             {
                 return Err("invalid version four selection or budget".into());
+            }
+            if let Some((_, rows)) = &sections.payload.capacity {
+                let slots = rows.iter().find(|r| r[0] == 0 && r[1] == 0).map(|r| r[3]);
+                let bytes = rows.iter().find(|r| r[0] == 3).map(|r| r[6]);
+                if slots != Some(allocation[1]) || bytes != Some(allocation[2]) {
+                    return Err("submission storage disagrees with its budget".into());
+                }
+            }
+            if let Some((_, rows)) = &sections.payload.queues {
+                if obs::queue_cuts(rows) & !flags != 0 {
+                    return Err("queue or terminal deficit missing from manifest".into());
+                }
             }
             if level != 0 && mask == 0 && sections.missing != 0 {
                 faults.insert("v4_required_sections_unknown");

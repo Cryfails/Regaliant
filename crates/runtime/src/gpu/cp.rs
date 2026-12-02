@@ -6452,6 +6452,7 @@ impl Cp {
         let mut run = super::par::Run::new(queue);
         if obs::enabled(obs::group::LOWER) {
             run.observe_origin = obs::lower::Origin::current().map(obs::lower::Origin::for_share);
+            run.observe_lease = run.observe_origin.and_then(obs::lower::Origin::pin);
         }
         run.timed = true;
         run.expect = expect.into_boxed_slice();

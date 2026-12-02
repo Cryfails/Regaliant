@@ -9104,12 +9104,8 @@ fn releaser_thread(q: usize) {
             let tf = std::time::Instant::now();
             let (ok, why) = wait_release_done(q, &r);
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if obs::history(obs::group::LOWER) {
-                if let Some(batch) = r.observe {
-                    let disposition = if ok { obs::code::disposition::COMPLETE } else { obs::code::disposition::FAILED };
-                    batch.emit(r.seq, disposition, u64::from(ok));
-                }
-            }
+            let disposition = if ok { obs::code::disposition::COMPLETE } else { obs::code::disposition::FAILED };
+            obs::execution::BatchEvidence::note(r.observe, r.seq, disposition, u64::from(ok));
             if !ok && lose_device() {
                 let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
                 crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), super::vk::checkpoint_report());
@@ -9129,6 +9125,8 @@ fn releaser_thread(q: usize) {
                 let effects = cpu_wait_of(r.seq).map(|s| format!("; waited on the GPU for batch {s}'s effects (signalled through {})", CPU_SIGNALED.load(Ordering::Relaxed))).unwrap_or_default();
                 crate::info!("gpu[{}]: batch #{} of {} command(s) took {ms} ms (shaders {}; {}{effects})", r.name, r.seq, r.shaders.len(), list.join(" "), ops_line(&r.ops));
             }
+        } else if let Some(batch) = r.observe {
+            batch.terminal(obs::U);
         }
         // Its slot for the next batch there, unless the recording thread took
         // the reset back (`Exec::begin_batch`).
@@ -12812,11 +12810,12 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
 }
 
 fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
-    if obs::history(obs::group::LOWER) {
-        for (seq, spec) in specs {
-            if let Some(batch) = spec.observe {
-                batch.submitted(*seq, ok);
-            }
+    if obs::boot_level() == 0 { return; }
+    let history = obs::history(obs::group::LOWER);
+    for (seq, spec) in specs {
+        if let Some(batch) = spec.observe {
+            batch.submit_result(ok);
+            if history { batch.submitted(*seq, ok); }
         }
     }
 }
@@ -20202,6 +20201,11 @@ impl Exec {
         obs::execution::logical(kind, implementation, calls);
         let record = override_record.unwrap_or_else(obs::execution::Record::current);
         obs::timing::executed(kind, implementation, calls, record.cardinality);
+        if obs::capture(obs::group::LOWER) {
+            let source = obs::lower::Origin::current().map_or_else(obs::lower::Origin::missing_source, obs::lower::Origin::member_source);
+            let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(source.1));
+            batch.logical_member(source);
+        }
         let parent = obs::current();
         let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) else { return 0 };
         let _excluded = obs::timing::exclude();

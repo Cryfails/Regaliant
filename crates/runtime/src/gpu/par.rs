@@ -154,6 +154,7 @@ pub struct Done {
 /// The chunks of a parallel run that the workers record (all but the main
 /// command processor's), in program order.
 pub struct Run {
+    pub(super) observe_lease: Option<super::native_observe::lower::SubmissionLease>,
     pub(super) observe_origin: Option<super::native_observe::lower::Origin>,
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
@@ -584,6 +585,7 @@ impl Run {
         }
         Run {
             observe_origin: None,
+            observe_lease: None,
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
             next: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),

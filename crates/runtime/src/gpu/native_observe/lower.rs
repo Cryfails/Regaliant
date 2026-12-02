@@ -1,33 +1,55 @@
 use super::{code, detail, emit, scope, words, Scope, Tag, U};
-use std::cell::{Cell, UnsafeCell};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+mod lifetime;
+pub(in crate::gpu) use lifetime::{AttemptToken, SubmissionLease, bounded_submit_event, capacity_rows, init_submissions, packet_event, provision, queue_rows, snapshot_stop, submission_footprint};
+const INPUT_LIMIT: usize = 64;
+pub(super) const DESCRIPTOR_CAPACITY: usize = lifetime::DESCRIPTORS;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SubmitEntry {
     pub(crate) base: u64,
     pub(crate) dw: u32,
     pub(crate) accepted: u64,
+    seal: Option<super::span::Lease>,
+}
+
+impl SubmitEntry {
+    const EMPTY: Self = Self { base: 0, dw: 0, accepted: U, seal: None };
+
+    pub(crate) fn prepare(base: u64, dw: u32, accepted: u64) -> Self {
+        let seal = if accepted == U { None } else { super::span::seal_submission(base, u64::from(dw) * 4) };
+        Self { base, dw, accepted, seal }
+    }
 }
 
 // Only this bounded prefix is observer storage. The renderer receives every accepted buffer.
 pub(crate) struct SubmitEntries {
     data: [SubmitEntry; 64],
     len: usize,
+    rejected: u64,
+    truncated: bool,
 }
 
 impl SubmitEntries {
     pub(crate) fn new() -> Self {
-        Self { data: [SubmitEntry { base: 0, dw: 0, accepted: U }; 64], len: 0 }
+        Self { data: [SubmitEntry::EMPTY; INPUT_LIMIT], len: 0, rejected: 0, truncated: false }
     }
 
     pub(crate) fn push(&mut self, entry: SubmitEntry) {
+        self.rejected += u64::from(entry.accepted == U);
         if let Some(slot) = self.data.get_mut(self.len) {
             *slot = entry;
             self.len += 1;
         } else {
-            super::definition_overflow();
+            if !self.truncated { super::definition_overflow(); }
+            self.truncated = true;
         }
+    }
+
+    pub(crate) fn info(&self, api: u64) -> SubmitInfo<'_> {
+        SubmitInfo { api, entries: self.entries(), truncated: self.truncated, rejected: self.rejected }
     }
 
     pub(crate) fn entries(&self) -> &[SubmitEntry] { &self.data[..self.len] }
@@ -36,11 +58,10 @@ impl SubmitEntries {
 #[derive(Clone, Copy)]
 pub(crate) struct SubmitInfo<'a> {
     pub(crate) api: u64,
+    pub(crate) rejected: u64,
+    pub(crate) truncated: bool,
     pub(crate) entries: &'a [SubmitEntry],
 }
-
-pub(super) const SUBMISSION_SLOTS: usize = 512;
-const MAX_BUFFERS: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct Incoming {
@@ -51,103 +72,14 @@ pub(in crate::gpu) struct Incoming {
     base: u64,
     bytes: u64,
     graphics_sequence: u64,
+    seal: Option<super::span::Lease>,
 }
 
 impl Incoming {
     const EMPTY: Self = Self {
         queue: U, submission: U, original_ordinal: U, accepted_ordinal: U,
-        base: U, bytes: U, graphics_sequence: U,
+        base: U, bytes: U, graphics_sequence: U, seal: None,
     };
-}
-
-struct SubmissionSlot {
-    refs: AtomicUsize,
-    buffers: UnsafeCell<[Incoming; MAX_BUFFERS]>,
-}
-
-// Claim and reuse pair through refs. Data is immutable while any lease exists.
-unsafe impl Sync for SubmissionSlot {}
-
-struct Submissions {
-    slots: Box<[SubmissionSlot]>,
-    drops: AtomicU64,
-}
-
-static SUBMISSIONS: OnceLock<Submissions> = OnceLock::new();
-
-pub(super) fn init_submissions() {
-    SUBMISSIONS.get_or_init(|| Submissions {
-        slots: (0..SUBMISSION_SLOTS).map(|_| SubmissionSlot {
-            refs: AtomicUsize::new(0), buffers: UnsafeCell::new([Incoming::EMPTY; MAX_BUFFERS]),
-        }).collect(),
-        drops: AtomicU64::new(0),
-    });
-}
-
-pub(super) fn submission_footprint() -> [u64; 3] {
-    [
-        SUBMISSION_SLOTS as u64,
-        (SUBMISSION_SLOTS * std::mem::size_of::<SubmissionSlot>()) as u64,
-        SUBMISSIONS.get().map_or(0, |s| s.drops.load(Relaxed)),
-    ]
-}
-
-pub(in crate::gpu) struct SubmissionLease(&'static SubmissionSlot);
-
-impl Clone for SubmissionLease {
-    fn clone(&self) -> Self {
-        self.0.refs.fetch_add(1, Relaxed);
-        Self(self.0)
-    }
-}
-
-impl Drop for SubmissionLease {
-    fn drop(&mut self) {
-        self.0.refs.fetch_sub(1, Release);
-    }
-}
-
-impl SubmissionLease {
-    pub(in crate::gpu) fn capture(queue: u32, submission: u64, sequence: u64, info: Option<SubmitInfo<'_>>, count: usize) -> Option<Self> {
-        let s = SUBMISSIONS.get()?;
-        let Some(info) = info.filter(|_| count <= MAX_BUFFERS && count != 0) else {
-            if count != 0 {
-                s.drops.fetch_add(1, Relaxed);
-            }
-            return None;
-        };
-        let index = (submission.wrapping_add(u64::from(queue).wrapping_mul(131)) as usize) % s.slots.len();
-        let slot = &s.slots[index];
-        if slot.refs.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
-            s.drops.fetch_add(1, Relaxed);
-            return None;
-        }
-        let lease = Self(slot);
-        let dest = unsafe { &mut *slot.buffers.get() };
-        dest[..count].fill(Incoming::EMPTY);
-        for (original, e) in info.entries.iter().enumerate().filter(|(_, e)| e.accepted != U) {
-            let Some(d) = dest[..count].get_mut(e.accepted as usize).filter(|d| d.submission == U) else {
-                s.drops.fetch_add(1, Relaxed);
-                return None;
-            };
-            *d = Incoming {
-                queue: queue.into(), submission, original_ordinal: original as u64, accepted_ordinal: e.accepted,
-                base: e.base, bytes: u64::from(e.dw) * 4, graphics_sequence: sequence,
-            };
-        }
-        if dest[..count].iter().any(|d| d.submission == U) {
-            s.drops.fetch_add(1, Relaxed);
-            return None;
-        }
-        Some(lease)
-    }
-
-    pub(in crate::gpu) fn incoming(&self, ordinal: usize, base: u64, dw: u32) -> Option<Incoming> {
-        let packets = unsafe { &*self.0.buffers.get() };
-        packets.get(ordinal).copied().filter(|d| {
-            d.accepted_ordinal == ordinal as u64 && d.base == base && d.bytes == u64::from(dw) * 4
-        })
-    }
 }
 
 pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>, stamp: &super::SubmitStamp) {
@@ -158,6 +90,7 @@ pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>, 
 }
 
 pub(crate) fn empty_submit(queue: u32, api: u64, disposition: u64) {
+    if super::capture(super::group::LOWER) && disposition == code::disposition::REJECTED { bounded_submit_event(queue, 1); }
     if super::history(super::group::LOWER) && detail() {
         emit(Tag::Submit, 0, [queue.into(), U, U, U, U, U, api, disposition]);
     }
@@ -179,8 +112,11 @@ pub(in crate::gpu) struct Origin {
     ordinal: u64,
     graphics_sequence: u64,
     shared_packet_sequence: Option<u64>,
-    shared_clock: Option<u64>,
+    shared_epoch: u32,
     incoming: Option<Incoming>,
+    demand: usize,
+    enqueue_epoch: u32,
+    seen_epoch: u32,
     invocation: u64,
     effective_bytes: u64,
     effective_start: u64,
@@ -212,20 +148,56 @@ impl Drop for Invocation {
 impl Origin {
     pub(in crate::gpu) fn queue(self) -> u64 { self.queue }
 
-    pub(super) fn resolve_member(self, _va: u64, _bytes: u64) -> (u64, u64) {
-        (0, if self.incoming.is_some() { 1 } else { super::population::CARRY_IN_UNKNOWN })
-    }
-
     pub(in crate::gpu) fn current() -> Option<Self> {
         ORIGIN.with(Cell::get)
     }
 
-    pub(in crate::gpu) fn submission(queue: u32, incoming: Option<Incoming>, base: u64, dwords: u32, start: u64) -> Invocation {
+    pub(super) fn execution_flip(self) -> u64 {
+        self.shared_packet_sequence.unwrap_or_else(Self::live_sequence)
+    }
+
+    pub(super) fn resolve_member(self, va: u64, bytes: u64) -> (u64, u64) {
+        use super::population::{CARRY_IN_UNKNOWN, OPERANDS_UNVERIFIED};
+        let Some(incoming) = self.incoming else { return (0, CARRY_IN_UNKNOWN); };
+        let Some((end, extent)) = va.checked_add(bytes).zip(self.base.checked_add(self.effective_bytes)) else {
+            return (0, 6);
+        };
+        if bytes == 0 || va < self.effective_start || end > extent || self.queue != incoming.queue
+            || self.submit != incoming.submission || self.ordinal != incoming.accepted_ordinal
+        {
+            return (0, 6);
+        }
+        let Some(index) = incoming.seal else { return (0, 1); };
+        let resolved = index.resolve(va, bytes);
+        // The indexed span establishes candidate ownership. The execution
+        // operand comparison is a separate source of proof.
+        (u64::from(resolved.family), if resolved.reason == 0 { OPERANDS_UNVERIFIED } else { u64::from(resolved.reason) })
+    }
+
+    pub(in crate::gpu) fn pin(self) -> Option<SubmissionLease> { SubmissionLease::from_owned_origin(self.demand) }
+
+    pub(in crate::gpu) fn member_source(self) -> (usize, u64, u64, u32) {
+        let sequence = self.shared_packet_sequence.unwrap_or_else(Self::live_sequence);
+        let epoch = if self.shared_epoch != 0 { self.shared_epoch } else { super::DETAIL_RECORD.load(Relaxed) };
+        (self.demand, self.queue, sequence, epoch)
+    }
+
+    pub(in crate::gpu) fn missing_source() -> (usize, u64, u64, u32) {
+        (lifetime::NO_DEMAND, U - 1, Self::live_sequence(), super::DETAIL_RECORD.load(Relaxed))
+    }
+
+    fn live_sequence() -> u64 {
+        let raw = crate::gpu::flightrec::accepted_clock();
+        if raw & 1 != 0 { U } else { raw / 2 }
+    }
+
+    pub(in crate::gpu) fn submission(queue: u32, lease: Option<&SubmissionLease>, incoming: Option<Incoming>, base: u64, dwords: u32, start: u64) -> Invocation {
+        let (demand, enqueue_epoch, submit) = lease.map_or((lifetime::NO_DEMAND, 0, U), SubmissionLease::identity);
         Self {
-            queue: queue.into(), submit: incoming.map_or(U, |d| d.submission),
+            queue: queue.into(), submit, demand, enqueue_epoch, seen_epoch: 0,
             ordinal: incoming.map_or(U, |d| d.accepted_ordinal),
             graphics_sequence: incoming.map_or(U, |d| d.graphics_sequence),
-            shared_packet_sequence: None, shared_clock: None, incoming, invocation: U, effective_bytes: 0,
+            shared_packet_sequence: None, shared_epoch: 0, incoming, invocation: U, effective_bytes: 0,
             effective_start: start, base, root: 0, parent_packet: 0,
         }.invoke(base, u64::from(dwords) * 4, start, 0, 0)
     }
@@ -243,14 +215,9 @@ impl Origin {
     }
 
     pub(in crate::gpu) fn for_share(mut self) -> Self {
-        let raw = crate::gpu::flightrec::accepted_clock();
-        self.shared_packet_sequence = Some(if self.queue == u64::from(crate::gpu::GFX) { raw / 2 } else { U });
-        self.shared_clock = Some(raw);
+        self.shared_packet_sequence = Some(Self::live_sequence());
+        self.shared_epoch = super::DETAIL_RECORD.load(Relaxed);
         self
-    }
-
-    pub(super) fn shared_clock(self) -> Option<u64> {
-        self.shared_clock
     }
 
     pub(in crate::gpu) fn share(self, from: u64, to: u64, run: u64, part: usize) -> Invocation {
@@ -263,6 +230,7 @@ impl Origin {
     }
 
     fn invoke(mut self, base: u64, bytes: u64, start: u64, parent: u64, parent_packet: u64) -> Invocation {
+        self.seen_epoch = 0;
         self.base = base;
         self.parent_packet = parent_packet;
         self.invocation = INVOCATIONS.fetch_add(1, Relaxed);
@@ -286,6 +254,18 @@ impl Origin {
 }
 
 pub(in crate::gpu) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
+    let epoch = super::DETAIL_RECORD.load(Relaxed);
+    if epoch != 0 {
+        ORIGIN.with(|cell| {
+            if let Some(mut origin) = cell.get() {
+                if origin.seen_epoch != epoch {
+                    origin.seen_epoch = epoch;
+                    cell.set(Some(origin));
+                    if origin.enqueue_epoch != epoch { packet_event(origin.queue as u32, if origin.incoming.is_some() { 6 } else { 7 }); }
+                }
+            }
+        });
+    }
     if !detail() && super::current() == 0 {
         return 0;
     }
@@ -375,10 +355,10 @@ mod origin_tests {
     fn retained_submission_copy_keeps_original_identity_after_dequeue() {
         init_submissions();
         let entries = [
-            SubmitEntry { base: 0, dw: 0, accepted: U },
-            SubmitEntry { base: 0x20000, dw: 96, accepted: 0 },
+            SubmitEntry::EMPTY,
+            SubmitEntry::prepare(0x20000, 96, 0),
         ];
-        let lease = SubmissionLease::capture(0x50, 802, 101, Some(SubmitInfo { api: 0, entries: &entries }), 1).unwrap();
+        let lease = SubmissionLease::capture(0x50, 802, 101, Some(SubmitInfo { api: 0, entries: &entries, rejected: 1, truncated: false }), 1).unwrap();
         let held = lease.clone();
         drop(lease);
         assert!(held.incoming(0, 0x20004, 96).is_none());

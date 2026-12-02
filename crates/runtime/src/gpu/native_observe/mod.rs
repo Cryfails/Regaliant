@@ -3,7 +3,7 @@
 pub(crate) mod visibility;
 
 use std::cell::{Cell, UnsafeCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -1677,6 +1677,9 @@ pub(crate) fn profile_reset() -> bool {
         win.invalid_level = !win.reset_sequence.is_some_and(|seq| probe::start(kind, seq));
     }
     if group::effective(win.level, win.mask) & group::PRODUCERS != 0 && !win.invalid_level {
+        if win.effective & group::LOWER != 0 {
+            lower::provision(win.epoch, win.reset_sequence);
+        }
         population::reset();
         win.span_loss_at_reset = span::losses();
         FLIP_COUNT.store(0, Relaxed);
@@ -1812,6 +1815,7 @@ pub(crate) fn stop() {
     std::sync::atomic::fence(SeqCst);
     if enabled(group::LOWER) {
         win.queues_at_stop = observe_queue_marks();
+        lower::snapshot_stop(win.epoch);
         win.submission_drops = lower::submission_footprint()[2].saturating_sub(win.submission_drops_at_reset);
         win.queue_marks_full = STORAGE.get().unwrap().queue_overflow.load(Acquire);
     }
@@ -2060,7 +2064,55 @@ struct QueueEvidence {
     incomplete: u64,
 }
 
-fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> QueueEvidence {
+fn queue_cut_rows(win: &Window, rows: &mut Vec<[u64; 8]>) {
+    let mut cuts = BTreeMap::new();
+    for (side, values) in [&win.queues_at_reset, &win.queues_at_stop].into_iter().enumerate() {
+        for &(q, submit, done) in values {
+            let row = cuts.entry(q).or_insert([4, u64::from(q), U, U, U, U, 0, 0]);
+            row[2 + side * 2..4 + side * 2].copy_from_slice(&[submit, done]);
+        }
+    }
+    rows.extend(cuts.into_values());
+}
+
+fn queue_cuts(rows: &[[u64; 8]]) -> u64 {
+    let tallies = rows.iter().filter(|r| r[0] == 0).map(|r| (r[1], r)).collect::<BTreeMap<_, _>>();
+    let endings = rows.iter().filter(|r| r[0] == 3).map(|r| ((r[1], r[2]), r)).collect::<BTreeMap<_, _>>();
+    let extents = rows.iter().filter(|r| r[0] == 4).map(|r| (r[1], r)).collect::<BTreeMap<_, _>>();
+    let mut flags = 0;
+    for &[_, queue, begin_submit, begin_done, end_submit, end_done, _, _] in extents.values().copied() {
+        let born = begin_submit == U && begin_done == U;
+        let (begin_submit, begin_done) = if born { (0, 0) } else { (begin_submit, begin_done) };
+        if end_submit == U || end_done == U || begin_submit == U || begin_done == U
+            || begin_done > begin_submit || end_done > end_submit || begin_submit > end_submit || begin_done > end_done
+        {
+            flags |= incomplete::QUEUE;
+            continue;
+        }
+        let changed = born || begin_submit != end_submit || begin_done != end_done || begin_submit != begin_done;
+        if changed && tallies.get(&queue).is_none_or(|r| {
+            end_submit - begin_submit != r[2].saturating_add(r[3]) || end_done - begin_done != r[6]
+        }) {
+            flags |= incomplete::QUEUE;
+        }
+    }
+    if tallies.keys().any(|queue| *queue != U - 1 && !extents.contains_key(queue)) {
+        flags |= incomplete::QUEUE;
+    }
+    for &[_, queue, role, members, groups, discard, complete, failed] in rows.iter().filter(|r| r[0] == 2) {
+        if (queue == U - 1 || role == 11) && members != 0 {
+            flags |= incomplete::QUEUE;
+        }
+        if (1..=8).contains(&role) && endings.get(&(queue, role)).is_none_or(|r| {
+            r[4] != groups || [discard, complete, failed, r[3]].into_iter().try_fold(0u64, u64::checked_add) != Some(members)
+        }) {
+            flags |= incomplete::BATCH;
+        }
+    }
+    flags
+}
+
+fn queue_evidence(win: &Window, detail: &Prefixes<'_>) -> QueueEvidence {
     // Queue flags: registered at reset, registered at stop, observed submit,
     // observed root, observed batch.
     let mut flags = BTreeMap::new();
@@ -2080,49 +2132,17 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
     }
 
     let mut incomplete = 0;
-    let mut accepted = BTreeSet::new();
-    let mut roots = BTreeSet::new();
-    let mut open = BTreeSet::new();
-    let mut member_attempts = BTreeSet::new();
-    let mut settled = BTreeSet::new();
     for row in detail.rows() {
-        // The pre-roll can contain a submit or attempt that reaches into
-        // the measured interval. Give it the same completion check.
-        let before_end = row.tick < bounds.last_tick;
         if row.tag == Tag::Submit as u16 {
             *flags.entry(row.w[0]).or_insert(0) |= 4;
-            if before_end && row.w[7] == code::disposition::ACCEPTED {
-                accepted.insert((row.w[0], row.w[1], row.w[3]));
-            }
         } else if row.tag == Tag::Root as u16 {
             *flags.entry(row.w[0]).or_insert(0) |= 8;
-            roots.insert((row.w[0], row.w[1], row.w[2]));
-            if before_end && row.w[6] != U {
-                open.insert((row.w[0], row.w[6]));
-            }
-        } else if before_end && row.tag == Tag::Outcome as u16 && row.w[7] != U {
-            // Attempt IDs are process-wide. A root may feed several batches.
-            member_attempts.insert(row.w[7]);
-        } else if before_end && row.tag == Tag::Sync as u16 && row.w[7] == code::sync::WRITE {
-            open.insert((row.w[0], row.w[6]));
         } else if row.tag == Tag::Batch as u16 {
             *flags.entry(row.w[2]).or_insert(0) |= 16;
-            let key = (row.w[2], row.w[0]);
-            if matches!(row.w[3], code::disposition::COMPLETE | code::disposition::FAILED | code::disposition::DISCARDED | code::disposition::REJECTED) {
-                settled.insert(key);
-            } else if before_end {
-                open.insert(key);
-            }
         }
     }
-    let settled_ids = settled.iter().map(|&(_, attempt)| attempt).collect();
-    if !open.is_subset(&settled) || !member_attempts.is_subset(&settled_ids) {
-        incomplete |= incomplete::BATCH;
-    }
-    if roots.is_empty() || !accepted.is_subset(&roots) || flags.contains_key(&U) {
-        if !win.queues_at_reset.is_empty() || !win.queues_at_stop.is_empty() {
-            incomplete |= incomplete::QUEUE;
-        }
+    if flags.contains_key(&U) {
+        incomplete |= incomplete::QUEUE;
     }
     QueueEvidence { flags, incomplete }
 }
@@ -2153,14 +2173,25 @@ fn metadata(
     history: &Prefixes<'_>, reference: &Reference, watch: Option<&watch::Snapshot>,
 ) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
-    let queues = queue_evidence(win, detail, bounds);
+    let queues = queue_evidence(win, detail);
     let detail_drops = if win.effective & group::PRODUCERS == 0 { [0; 5] } else { detail.bank.drops.fields() };
     let history_drops = if win.effective & group::PRODUCERS == 0 { [0; 5] } else { history.bank.drops.fields() };
     let sites = crate::titlefix::native_sites().unwrap_or(&[]);
     let candidate_count = reference.brackets[..9].iter().filter(|b| b.reason == 0).count() as u64;
     let storage = STORAGE.get().unwrap();
     let [submission_slots, submission_bytes, _] = lower::submission_footprint();
+    let capacity = lower::capacity_rows(win.epoch);
+    let mut cohorts = lower::queue_rows(win.epoch);
+    let have_cohorts = !capacity.is_empty();
+    if have_cohorts {
+        queue_cut_rows(win, &mut cohorts);
+    }
     let payload = CounterPayload {
+        capacity: have_cohorts.then(|| {
+            let lost = capacity.iter().filter(|r| r[0] == 1).map(|r| r[2]).sum();
+            (lost, capacity)
+        }),
+        queues: have_cohorts.then(|| (0, cohorts)),
         spans: (win.effective & group::UPPER != 0).then(|| {
             (span::losses().saturating_sub(win.span_loss_at_reset), span::snapshot(win.epoch))
         }),
@@ -2176,6 +2207,9 @@ fn metadata(
         ..CounterPayload::default()
     };
     let mut flags = queues.incomplete;
+    if let Some((_, cohorts)) = &payload.queues {
+        flags |= queue_cuts(cohorts);
+    }
     if payload.losses() != 0 {
         flags |= incomplete::DROPS;
     }

@@ -47,6 +47,7 @@ static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct BatchEvidence {
     pub(in crate::gpu) attempt: u64,
+    token: Option<super::lower::AttemptToken>,
     parent: u64,
     first: u64,
     members: u64,
@@ -55,7 +56,27 @@ pub(in crate::gpu) struct BatchEvidence {
 
 impl BatchEvidence {
     pub(in crate::gpu) fn new(queue: u64) -> Self {
-        Self { attempt: ATTEMPTS.fetch_add(1, Relaxed), parent: 0, first: 0, members: 0, queue }
+        let attempt = ATTEMPTS.fetch_add(1, Relaxed);
+        Self { attempt, token: None, parent: 0, first: 0, members: 0, queue }
+    }
+
+    pub(in crate::gpu) fn logical_member(&mut self, source: (usize, u64, u64, u32)) {
+        let token = self.token.or_else(|| super::lower::AttemptToken::claim(self.attempt));
+        self.token = token;
+        if let Some(token) = token {
+            let (demand, queue, sequence, epoch) = source;
+            token.member(demand, queue, sequence, epoch);
+        }
+    }
+
+    pub(in crate::gpu) fn submit_result(self, ok: bool) {
+        if let Some(token) = self.token {
+            if ok { token.submitted(self.attempt); } else { token.finish(self.attempt, code::disposition::FAILED); }
+        }
+    }
+
+    pub(in crate::gpu) fn terminal(self, disposition: u64) {
+        if let Some(token) = self.token { token.finish(self.attempt, disposition); }
     }
 
     pub(in crate::gpu) fn evidence(&mut self, row: u64) {
@@ -83,10 +104,9 @@ impl BatchEvidence {
     }
 
     pub(in crate::gpu) fn note(batch: Option<Self>, seq: u64, disposition: u64, result: u64) {
-        if super::history(super::group::LOWER) {
-            if let Some(batch) = batch {
-                batch.emit(seq, disposition, result);
-            }
+        if let Some(batch) = batch {
+            batch.terminal(disposition);
+            if super::history(super::group::LOWER) { batch.emit(seq, disposition, result); }
         }
     }
 

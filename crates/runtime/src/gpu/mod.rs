@@ -3687,7 +3687,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
     let observed = obs::enabled(obs::group::LOWER).then(|| {
         let mut entries = obs::lower::SubmitEntries::new();
         for (ordinal, &(base, dw)) in bufs.iter().enumerate() {
-            entries.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal as u64 });
+            entries.push(obs::lower::SubmitEntry::prepare(base, dw, ordinal as u64));
         }
         entries
     });
@@ -3698,7 +3698,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
     let stamp = observed.as_ref().and_then(|_| obs::SubmitStamp::capture(observe_graphics_sequence));
     let origin = observed.as_ref().and_then(|entries| obs::lower::SubmissionLease::capture(
         q.id, index, observe_graphics_sequence,
-        Some(obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() }), bufs.len(),
+        Some(entries.info(obs::code::submit::REPLAY)), bufs.len(),
     ));
     g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, snap: None });
     drop(g);
@@ -3715,7 +3715,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
                 obs::words(row, obs::code::words::ARGUMENTS, &[operation, slot]);
             }
         }
-        let info = obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() };
+        let info = entries.info(obs::code::submit::REPLAY);
         obs::lower::submit_rows(q.id, index, info, &stamp);
     }
 }
@@ -4202,6 +4202,7 @@ fn queue(id: u32) -> &'static Queue {
     }));
     if obs::boot_level() != 0 {
         obs::register_queue(qs.len(), q);
+        if obs::capture(obs::group::LOWER) { obs::lower::packet_event(id, 8); }
     }
     qs.push(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
@@ -4295,6 +4296,8 @@ fn worker(q: &'static Queue, name: &str) {
             }
             b
         };
+        if let Some(lease) = &batch.observed { lease.event(3); }
+        else if obs::capture(obs::group::LOWER) { obs::lower::packet_event(q.id, 3); }
         if let Some(c) = batch.ctl {
             match c {
                 Ctl::Finish => cp.finish(),
@@ -4316,6 +4319,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
             let _g = q.pending.lock();
             q.done.fetch_add(1, Ordering::SeqCst);
+            if let Some(lease) = &batch.observed { lease.event(4); } else if obs::capture(obs::group::LOWER) { obs::lower::packet_event(q.id, 4); }
             q.done_cv.notify_all();
             continue;
         }
@@ -4427,6 +4431,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         let _g = q.pending.lock();
         let d = q.done.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(lease) = &batch.observed { lease.event(4); } else if obs::capture(obs::group::LOWER) { obs::lower::packet_event(q.id, 4); }
         q.done_cv.notify_all();
         if trace_submit() {
             crate::info!("submit trace: queue {:#x} #{d} completed ({} ms after submission)", q.id, batch.at.elapsed().as_millis());
@@ -4447,6 +4452,7 @@ struct Kept {
 /// Runs a kept submission again, from buffer `from.0` at address `from.1`
 /// (a stretch past a label wait was dropped), or whole.
 fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, name: &str) {
+    if let Some(lease) = &k.observed { lease.event(5); }
     cp.submitted_at = Some(k.at);
     cp.sub_index = k.index;
     cp.new_submission();
@@ -4485,7 +4491,7 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
 fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::SubmissionLease>, ordinal: usize, base: u64, size: u32, start: u64) {
     let _origin = if obs::enabled(obs::group::LOWER) {
         let origin = observed.and_then(|o| o.incoming(ordinal, base, size));
-        Some(obs::lower::Origin::submission(queue, origin, base, size, start))
+        Some(obs::lower::Origin::submission(queue, observed, origin, base, size, start))
     } else {
         None
     };
@@ -4699,6 +4705,9 @@ mod fe3_probe {
 pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>) {
     crate::engine::on_submit();
     if buffers.is_empty() {
+        if obs::capture(obs::group::LOWER) {
+            if let Some(info) = observed { obs::lower::bounded_submit_event(queue_id, info.rejected); }
+        }
         if let Some((info, stamp)) = observed.and_then(|info| Some((info, obs::SubmitStamp::capture(obs::U)?))) {
             obs::lower::submit_rows(queue_id, obs::U, info, &stamp);
         }

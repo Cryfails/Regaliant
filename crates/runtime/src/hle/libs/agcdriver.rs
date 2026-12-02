@@ -71,8 +71,8 @@ pub fn resource_at(addr: u64) -> Option<Resource> {
 fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
     let entry;
     let observed = if obs::enabled(obs::group::LOWER) {
-        entry = [obs::lower::SubmitEntry { base: addr, dw: size, accepted: 0 }];
-        Some(obs::lower::SubmitInfo { api, entries: &entry })
+        entry = [obs::lower::SubmitEntry::prepare(addr, size, 0)];
+        Some(obs::lower::SubmitInfo { api, entries: &entry, truncated: false, rejected: 0 })
     } else {
         None
     };
@@ -100,9 +100,9 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
             } else {
                 obs::U
             };
-            observed.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal });
+            observed.push(obs::lower::SubmitEntry::prepare(base, dw, ordinal));
         }
-        crate::gpu::submit(queue, accepted, Some(obs::lower::SubmitInfo { api, entries: observed.entries() }));
+        crate::gpu::submit(queue, accepted, Some(observed.info(api)));
     } else {
         let accepted = entries.filter(|(a, s)| *a != 0 && *s != 0).collect();
         crate::gpu::submit(queue, accepted, None);

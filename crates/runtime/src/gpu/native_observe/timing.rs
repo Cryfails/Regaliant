@@ -120,10 +120,17 @@ impl Timer {
         if !matches!(kind, code::kind::DRAW | code::kind::DISPATCH | code::kind::SIDE_EFFECT) {
             return None;
         }
+        if packet == 0 && !super::detail() {
+            return None;
+        }
         let origin = super::lower::Origin::current();
         let queue = origin.map_or(U, |o| o.queue());
-        let clock = origin.and_then(|o| o.shared_clock()).unwrap_or_else(super::super::flightrec::accepted_clock);
-        let flip = if clock & 1 == 0 { clock / 2 } else { U };
+        let flip = if let Some(origin) = origin {
+            origin.execution_flip()
+        } else {
+            let raw = super::super::flightrec::accepted_clock();
+            if raw & 1 == 0 { raw / 2 } else { U }
+        };
         let (family, reason) = origin.map_or((0, population::CARRY_IN_UNKNOWN), |o| o.resolve_member(va, bytes));
         let mut counts = [0; population::DISPOSITIONS];
         counts[population::PACKETS] = 1;

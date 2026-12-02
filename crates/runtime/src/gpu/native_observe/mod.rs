@@ -1233,6 +1233,7 @@ fn start_boot(boot_level: u64) {
     let _ = STORAGE.set(Storage::new());
     let _ = REFERENCE.set(Mutex::new(Reference::new()));
     execution::init_accounts();
+    lower::init_submissions();
     let (revision, revision_kind) = build_revision();
     let mut changes = Vec::with_capacity(LEVEL_CHANGES);
     HISTORY_EPOCH.store(1, SeqCst);

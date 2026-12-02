@@ -70,7 +70,7 @@ pub fn resource_at(addr: u64) -> Option<Resource> {
 
 fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
     let entry;
-    let observed = if obs::capture(obs::group::LOWER) {
+    let observed = if obs::enabled(obs::group::LOWER) {
         entry = [obs::lower::SubmitEntry { base: addr, dw: size, accepted: 0 }];
         Some(obs::lower::SubmitInfo { api, entries: &entry })
     } else {
@@ -89,7 +89,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
-    if obs::capture(obs::group::LOWER) {
+    if obs::enabled(obs::group::LOWER) {
         let mut observed = obs::lower::SubmitEntries::new();
         let mut accepted = Vec::new();
         for (base, dw) in entries {

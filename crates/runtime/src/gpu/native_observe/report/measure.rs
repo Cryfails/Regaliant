@@ -109,7 +109,6 @@ pub(super) struct Boot {
     pub dumps: [Option<(u64, f64)>; 5],
     pub final_files: [Option<String>; 5],
     pub armed_and_reset: [bool; 5],
-    pub present_error: [bool; 5],
     shots: [Option<String>; 5],
 }
 
@@ -151,6 +150,11 @@ pub(super) fn read_focus(contents: &str, view: &str, rounds: &[u64; 5]) -> Optio
 impl Boot {
     pub fn load(dir: &Path, area: &str) -> Self {
         let Ok(log) = std::fs::read_to_string(dir.join("dsport.log")) else { return Self::default() };
+        let focus = std::fs::read_to_string(dir.join("focus-samples.csv")).ok();
+        Self::from_log(&log, focus.as_deref(), area)
+    }
+
+    fn from_log(log: &str, focus: Option<&str>, area: &str) -> Self {
         let (camera, section) = match area {
             "4-2" => ("v06", "sec6"),
             "1-1" => ("v01", "sec1"),
@@ -159,7 +163,7 @@ impl Boot {
         let mut result = Self::default();
         result.build = log.lines().nth(1)
             .and_then(|line| line.split_once(" (build ")?.1.split_once(')').map(|p| p.0))
-            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned);
+            .filter(|s| super::wire::valid_build_id(s)).map(str::to_owned);
         let mut active = None;
         let mut rounds = [0; 5];
         let mut order = 0;
@@ -226,9 +230,11 @@ impl Boot {
                 } else if let Some(i) = active {
                     let arm = format!("control: 'native arm {} 8' at flip ", WINDOWS[i]);
                     if host.strip_prefix(arm.as_str()).is_some_and(|n| n.parse::<u64>().is_ok()) {
-                        arms[i] = !arms[i] && (i == 0 || result.final_files[i - 1].is_some());
+                        published_in_order &= !arms[i] && (i == 0 || result.final_files[i - 1].is_some());
+                        arms[i] = true;
                     } else if host.strip_prefix("control: 'profile reset' at flip ").is_some_and(|n| n.parse::<u64>().is_ok()) {
-                        result.armed_and_reset[i] = !result.armed_and_reset[i] && arms[i];
+                        published_in_order &= !result.armed_and_reset[i] && arms[i];
+                        result.armed_and_reset[i] = true;
                     } else if let Some(at) = host.strip_prefix("profile at flip ").and_then(|v| v.strip_suffix(':')).and_then(|n| n.parse::<u64>().ok()) {
                         if pending_profile.is_some() || result.csv[i].is_some() {
                             pending_profile = None;
@@ -250,19 +256,16 @@ impl Boot {
                     }
                 }
             } else if let Some(file) = line.trim_start().strip_prefix("flight recorder ").and_then(|s| s.split_once("raw records: ").map(|p| basename(p.1))) {
-                if let Some(at) = pending_profile {
-                    if file == format!("flightrec-{at}.csv") && pending_csv.is_none() {
+                if pending_profile.is_some() {
+                    // The report header uses FRAMES. The CSV name uses the queued flip.
+                    let ordinal = file.strip_prefix("flightrec-").and_then(|s| s.strip_suffix(".csv"));
+                    if ordinal.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                        && pending_csv.is_none() {
                         pending_csv = Some(file.to_owned());
                     } else {
                         pending_profile = None;
                         pending_csv = None;
                     }
-                }
-            } else if line.contains("][vblank] E: present: ") {
-                // The existing renderer logs hard present errors even when
-                // the helper reaches its normal return.
-                if let Some(i) = active {
-                    result.present_error[i] = true;
                 }
             } else if let Some(shot) = line.split_once("][vblank] I: window shot of presented frame ").map(|p| p.1) {
                 if let Some(i) = pending_shot.take() {
@@ -277,12 +280,53 @@ impl Boot {
         }
         result.notes = notes && correct_view && order == WINDOWS.len();
         result.published_in_order = published_in_order && done && final_count == WINDOWS.len() && result.armed_and_reset.iter().all(|&v| v);
-        result.focus = std::fs::read_to_string(dir.join("focus-samples.csv")).ok().and_then(|s| read_focus(&s, camera, &rounds));
+        result.focus = focus.and_then(|s| read_focus(s, camera, &rounds));
         result
     }
 
     pub fn images(&self, dir: &Path) -> [Option<Image>; 5] {
         std::array::from_fn(|i| self.shots[i].as_ref().and_then(|file| Image::read(&dir.join(file))))
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use std::fmt::Write;
+
+    #[test]
+    fn published_windows_use_the_csv_named_by_each_host_report() {
+        let id = "1CF1C8B0C7A74F2DADAE18A892004DA81";
+        let host = "[1][host] I:";
+        let mut log = format!("startup\n{host} runtime (build {id})\n{host} control: note ak view v01 sec1\n");
+        for (i, label) in WINDOWS.iter().enumerate() {
+            writeln!(log, "{host} control: note ak start v01 {label} 1").unwrap();
+            if i > 0 {
+                writeln!(log, "{host} control: native capture native-{}.obs", WINDOWS[i - 1]).unwrap();
+            }
+            writeln!(log, "{host} control: 'native arm {label} 8' at flip 6001").unwrap();
+            writeln!(log, "{host} control: 'profile reset' at flip 6002").unwrap();
+            writeln!(log, "{host} profile at flip 6045:").unwrap();
+            writeln!(log, "    flight recorder (test); raw records: flightrec-{}.csv", 6046 + i).unwrap();
+            writeln!(log, "{host} control: 'profile report' at flip 6045").unwrap();
+            writeln!(log, "{host} control: note ak end v01 {label} 1").unwrap();
+        }
+        let published = format!("{host} control: native capture native-A3.obs");
+        let done = format!("{host} control: note ak done");
+        let parse = |tail: String| Boot::from_log(&format!("{log}{tail}"), None, "1-1");
+        let boot = parse(format!("{published}\n{done}"));
+        assert!(boot.notes && boot.published_in_order);
+        assert_eq!(boot.build.as_deref(), Some(id));
+        assert_eq!(boot.csv[0].as_deref(), Some("flightrec-6046.csv"));
+        assert!(!parse(format!("{done}\n{published}")).published_in_order);
+    }
+
+    #[test]
+    fn picture_floor_uses_only_rgb_channels() {
+        let pixel = |rgba: [u8; 4]| Image { size: [1, 1], stride: 5, raw: [&[0][..], &rgba].concat() };
+        let a = pixel([0; 4]);
+        assert_eq!(a.compare(&pixel([0, 0, 0, 255])), Some([0.0, 0.0]));
+        assert_eq!(a.compare(&pixel([9, 0, 0, 0])), Some([3.0, 1.0 / 3.0]));
     }
 }
 
@@ -344,13 +388,15 @@ impl Image {
         let mut sum = 0u64;
         let mut over = 0u64;
         for (a, b) in self.raw.chunks_exact(self.stride).zip(other.raw.chunks_exact(self.stride)) {
-            for (&a, &b) in a[1..].iter().zip(&b[1..]) {
-                let diff = a.abs_diff(b);
-                sum += u64::from(diff);
-                over += u64::from(diff > 8);
+            for (left, right) in a[1..].chunks_exact(4).zip(b[1..].chunks_exact(4)) {
+                for channel in 0..3 {
+                    let diff = left[channel].abs_diff(right[channel]);
+                    sum += u64::from(diff);
+                    over += u64::from(diff > 8);
+                }
             }
         }
-        let channels = ((self.stride - 1) * self.size[1]) as f64;
+        let channels = (3 * self.size[0] * self.size[1]) as f64;
         Some([sum as f64 / channels, over as f64 / channels])
     }
 }
@@ -472,7 +518,8 @@ impl Frames {
 
     pub(super) fn from_csv(contents: &str, cap: &Capture) -> Result<Cost, &'static str> {
         let boundaries = cap.meta.boundaries.get(..9).ok_or("missing_accepted_to_shown_edge")?;
-        if cap.meta.frequency == 0 || cap.faults.contains("fixed_boundary_table") {
+        if cap.meta.frequency == 0 || ["flip_bounds", "fixed_boundary_table", "accepted_flip_sequence"]
+            .iter().any(|reason| cap.faults.contains(*reason)) {
             return Err("invalid_fixed_display_window");
         }
         let edges = boundaries.iter().copied().map(Boundary::edge).collect::<Option<Vec<_>>>().ok_or("missing_accepted_to_shown_edge")?;

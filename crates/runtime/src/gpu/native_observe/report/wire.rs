@@ -115,6 +115,11 @@ pub(super) struct Metadata {
     pub audit: [Audit; 4],
 }
 
+pub(super) fn valid_build_id(id: &str) -> bool {
+    // build_id writes the 16-byte RSDS GUID followed by its u32 age in hex.
+    (33..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Metadata {
     pub(super) fn parse(version: u32, bytes: Vec<u8>, faults: &mut BTreeSet<&'static str>) -> Result<Self, String> {
         let mut src = Cursor::new(bytes);
@@ -197,8 +202,7 @@ impl Metadata {
                 && obs::full_revision(&revision)
                 && option_env!("DS_NATIVE_OBSERVE_REVISION").is_some_and(|head| head.eq_ignore_ascii_case(&revision))
                 && build == crate::build_id()
-                && build.len() == 32
-                && build.bytes().all(|b| b.is_ascii_hexdigit())
+                && valid_build_id(&build)
         } else {
             matches!(revision_kind, 1 | 2)
                 && (7..=64).contains(&revision.len())

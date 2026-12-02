@@ -12,41 +12,55 @@ use super::witness::{self, Member, SettledWalk, WitnessField, WitnessGap};
 const BANKS: usize = 4;
 const PARTIAL_CAP: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum SourceClass {
+    Title = 1,
+    CardData = 2,
+    Command = 3,
+}
+
 #[derive(Clone, Copy)]
 struct Field {
     name: &'static str,
     trace: TraceId,
+    class: SourceClass,
 }
 
 const fn field(name: &'static str, reason: &'static str, next_rva: u32) -> Field {
     Field {
         name,
         trace: TraceId { reason, next_rva },
+        class: SourceClass::Title,
     }
+}
+
+const fn card_data(name: &'static str, reason: &'static str, next_rva: u32) -> Field {
+    Field { class: SourceClass::CardData, ..field(name, reason, next_rva) }
+}
+
+const fn command(name: &'static str, next_rva: u32) -> Field {
+    Field { class: SourceClass::Command, ..field(name, "command_word", next_rva) }
 }
 
 const FIELDS: [Field; 24] = [
     field("argument.base", "indirect_descriptor_base", 0xad8c77),
     field("argument.offset", "mask_or_pass_order", 0xad8ef4),
     field("argument.modifier", "selected_stage_version", 0x1d10b70),
-    field("argument.index_count", "reaching_device_record", 0xad8f11),
-    field(
+    card_data("argument.index_count", "reaching_device_record", 0xad8f11),
+    card_data(
         "argument.instance_count",
         "reaching_device_record",
         0xad8f11,
     ),
-    field("argument.first_index", "reaching_device_record", 0xad8f11),
-    field("argument.vertex_offset", "reaching_device_record", 0xad8f11),
-    field(
+    card_data("argument.first_index", "reaching_device_record", 0xad8f11),
+    card_data("argument.vertex_offset", "reaching_device_record", 0xad8f11),
+    card_data(
         "argument.first_instance",
         "reaching_device_record",
         0xad8f11,
     ),
-    field(
-        "argument.instance_location",
-        "programmed_instance_sgpr",
-        0x1d0b110,
-    ),
+    command("argument.instance_location", 0x1d0b110),
     field("stage.vertex", "registered_entry_and_inheritance", 0x914234),
     field("stage.pixel", "registered_entry_and_inheritance", 0x914237),
     field(
@@ -59,21 +73,17 @@ const FIELDS: [Field; 24] = [
         "complete_user_registers_and_formats",
         0x914237,
     ),
-    field("pipeline.key", "effective_inherited_registers", 0x1d182f0),
-    field(
-        "pass.attachments",
-        "attachment_and_rendering_instance",
-        0x9113a0,
-    ),
-    field("dynamic.state", "effective_register_pairs", 0x911900),
+    command("pipeline.key", 0x1d182f0),
+    command("pass.attachments", 0x9113a0),
+    command("dynamic.state", 0x911900),
     field("slot.layout", "independent_shader_load_plan", 0xa8248c),
-    field("slot.generation", "last_descriptor_refresh", 0xa857ec),
-    field(
+    card_data("slot.generation", "last_descriptor_refresh", 0xa857ec),
+    card_data(
         "slot.sampler_constants",
         "last_ordered_table_write",
         0xa00d6b,
     ),
-    field(
+    card_data(
         "stream.selection",
         "mesh_publication_and_compacted_buffer",
         0xada5f5,
@@ -81,11 +91,7 @@ const FIELDS: [Field; 24] = [
     field("index.base", "prior_effective_index_setters", 0xad8e38),
     field("index.count", "prior_effective_index_count", 0xad8e75),
     field("index.width", "prior_effective_index_type", 0xad8e91),
-    field(
-        "exit.state",
-        "authoritative_post_state_and_neighbor",
-        0xad8f19,
-    ),
+    command("exit.state", 0xad8f19),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -341,11 +347,19 @@ pub(super) fn render(epoch: u64, rows: &mut String) {
         counts.partial_seen, counts.partial_seen, counts.partial_drop
     );
     for (i, field) in FIELDS.iter().enumerate() {
+        let trace = counts.trace[i].unwrap_or(field.trace);
         for (unit, value) in [("member", counts.leaves[i]), ("walk", counts.walks[i])] {
+            let reason = if value.not_readable != 0 || field.class != SourceClass::Title {
+                trace.reason
+            } else {
+                "none"
+            };
             let _ = writeln!(
                 rows,
-                "NPASS FIELD unit={unit} field={} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0",
+                "NPASS FIELD unit={unit} field={} class={} reason={reason} next_rva={:#x} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0",
                 field.name,
+                field.class as u8,
+                trace.next_rva,
                 value.required(),
                 value.equal,
                 value.different,
@@ -353,7 +367,6 @@ pub(super) fn render(epoch: u64, rows: &mut String) {
                 value.coverage_gap
             );
         }
-        let trace = counts.trace[i].unwrap_or(field.trace);
         let _ = writeln!(
             rows,
             "NPASS TRACE field={} reason={} count={} next_rva={:#x} example=0",
@@ -482,6 +495,23 @@ mod tests {
         assert_eq!(matched(&predicted, &SettledWalk::fixture(true, vec![first])), 0);
         assert_eq!(matched(&predicted, &SettledWalk::fixture(true, vec![first, first])), 0);
         assert_eq!(matched(&predicted, &SettledWalk::fixture(false, vec![first, second])), 0);
+    }
+
+    #[test]
+    fn command_only_instance_location_stays_unreadable_with_a_legacy_receipt() {
+        let mut legacy = lower(0);
+        legacy.operands.instance_location = Some(0x8c);
+        let settled = SettledWalk::fixture(true, vec![legacy]);
+        let mut counts = Counts::new();
+        compare(&prediction(true), &settled, &mut counts);
+        assert_eq!(FIELDS[8].class, SourceClass::Command);
+        assert_eq!(FIELDS[8].trace.reason, "command_word");
+        assert_eq!(FIELDS[8].trace.next_rva, 0x1d0b110);
+        assert_eq!(counts.leaves[8].not_readable, 1);
+        assert_eq!(counts.leaves[8].equal, 0);
+        assert_eq!(counts.leaves[1].equal, 1);
+        assert_eq!(FIELDS[3].class, SourceClass::CardData);
+        assert_eq!(counts.leaves[3].not_readable, 1);
     }
 
     #[test]

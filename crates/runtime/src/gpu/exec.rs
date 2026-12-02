@@ -10407,28 +10407,31 @@ pub(super) fn hist_piece_walk(pre: &PreCheck, vins: bool, cpu: Option<(&super::r
     if vins {
         for (k, e) in pre.vin.iter().enumerate() {
             if e.1.is_none() {
-                let marked = hist_marked_buf(&pre.vinp[k], pre.vp0[k], &mut buf);
-                sets.push(ScanSet { reads: &pre.vinp[k], s0: pre.vp0[k], marked, effect: false, hit: None, live: false });
+                sets.push(ScanSet { reads: &pre.vinp[k], s0: pre.vp0[k], marked: false, effect: false, hit: None, live: false });
                 vk.push(k);
             }
         }
     }
     let mut ci = None;
     if let Some((r, s0)) = cpu {
-        let marked = hist_marked_buf(r, s0, &mut buf);
         ci = Some(sets.len());
-        sets.push(ScanSet { reads: r, s0, marked, effect: false, hit: None, live: false });
+        sets.push(ScanSet { reads: r, s0, marked: false, effect: false, hit: None, live: false });
     }
     let mut pi = None;
     if let Some((r, s0)) = placed {
-        let marked = hist_marked_buf(r, s0, &mut buf);
         pi = Some(sets.len());
-        sets.push(ScanSet { reads: r, s0, marked, effect: true, hit: None, live: false });
+        sets.push(ScanSet { reads: r, s0, marked: false, effect: true, hit: None, live: false });
     }
     if sets.is_empty() {
         return out;
     }
     let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    // (The write log marks are read with the lock held, as `hist_pre` reads them: a pusher marks them before it
+    // pushes its entry, so every write log entry this walk sees is marked. Read before the lock, an entry pushed
+    // in between would be passed over by its unmarked set.)
+    for s in sets.iter_mut() {
+        s.marked = hist_marked_buf(s.reads, s.s0, &mut buf);
+    }
     let from = if pre.start.epoch == HIST_EPOCH.load(Ordering::Relaxed) { Some((pre.start.count.saturating_sub(HIST_POPPED.load(Ordering::Relaxed)) as usize).min(g.len())) } else { None };
     let walked = hist_scan_multi(&g, from.unwrap_or(0), &mut sets);
     // (Level 7: each set is walked alone too, from the same position in the same hold; the separate answer stands.)

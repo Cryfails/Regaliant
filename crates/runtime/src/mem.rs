@@ -343,6 +343,7 @@ fn bump_gen(start: u64, end: u64) -> Option<u64> {
         c.pop_front();
     }
     c.push_back((generation, start, end));
+    crate::gpu::native_pass::mapping_changed(generation, start, end);
     drop(c);
     let observed = (obs::history(obs::group::RESOURCES)).then(|| {
         observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);

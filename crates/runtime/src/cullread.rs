@@ -549,14 +549,15 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
     if mode >= 2 {
         let gr = crate::gpu::flightrec::gpu_read_begin();
         let start = walk.start();
+        let wall = start.map(|_| std::time::Instant::now());
         let caught = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
         let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
-        if let Some(elapsed) = elapsed {
+        if let Some((elapsed, wall)) = elapsed.zip(wall) {
             let (elapsed, result) = match caught {
                 None => (0, vis::ALREADY_COMPLETE),
                 Some(true) => (elapsed, vis::WAITED),
-                Some(false) => (elapsed, vis::NOT_COMPLETED),
+                Some(false) => (elapsed, wait_result(false, wall.elapsed())),
             };
             walk.wait(&masks, vis::QUEUE_CATCH_UP, U, elapsed, result);
         }
@@ -726,21 +727,15 @@ pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
     }
 }
 
-pub(crate) extern "sysv64" fn observe_draw(regs: *const u64, _arg: u32) {
+fn observe_draw(regs: *const u64, set: u64, ctx: u64, draw: u64, cull: u64, draw_fields: (u64, u64), view_fields: (u64, u64)) {
     use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
-    if !obs::detail() {
-        return;
-    }
-    let r = |i: usize| unsafe { *regs.add(i) };
-    let (set, ctx, draw) = (r(7), r(6), r(2));
     let site = code::upper::DRAW_WALK;
-    let id = upper::invocation(site, r(4), true, ctx, U, false);
+    let id = upper::invocation(site, unsafe { *regs.add(4) }, true, ctx, U, false);
     if id == 0 {
         return;
     }
-    let cull = upper::read64(draw, 8);
-    let (draw_kind, draw_index) = upper::pair32(draw, 0x20);
-    let (view_kind, view_index) = upper::pair32(cull, 0x44);
+    let (draw_kind, draw_index) = draw_fields;
+    let (view_kind, view_index) = view_fields;
     obs::emit(Tag::Identity, id, [set, U, U, U, U, draw, U, U]);
     obs::words(id, code::words::SITE, &[draw_kind, draw_index, cull, view_kind, view_index]);
     upper::missing(id, site, &[draw_kind, draw_index, cull]);
@@ -757,14 +752,24 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
     let mut walk = WalkObservation::entry(vis::VIEW_DRAW);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
-    let (Some(kind), Some(idx)) = (rd32(draw + 0x20), rd32(draw + 0x24)) else {
+    let fields = (rd32(draw + 0x20), rd32(draw + 0x24));
+    let (Some(kind), Some(idx)) = fields else {
+        if walk.entry != 0 {
+            observe_draw(regs, set, ctx, draw, U, (fields.0.map_or(U, u64::from), fields.1.map_or(U, u64::from)), (U, U));
+        }
         walk.inputs(set, ctx, draw, None);
         walk.gap(vis::DESCRIPTOR_UNKNOWN);
         walk.extents(&[]);
         return;
     };
-    let cull = rd64(draw + 8).unwrap_or(0);
-    let cull_slot = if cull != 0 { rd32(cull + 0x44).zip(rd32(cull + 0x48)).and_then(|(k, i)| mask_slot(k, i as i32)) } else { None };
+    let cull_read = rd64(draw + 8);
+    let cull = cull_read.unwrap_or(0);
+    let view = if cull != 0 { rd32(cull + 0x44).zip(rd32(cull + 0x48)) } else { None };
+    let cull_slot = view.and_then(|(k, i)| mask_slot(k, i as i32));
+    if walk.entry != 0 {
+        observe_draw(regs, set, ctx, draw, cull_read.unwrap_or(U), (kind.into(), idx.into()),
+            view.map_or((U, U), |(k, i)| (k.into(), i.into())));
+    }
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), cull_slot]);
     walk.inputs(set, ctx, draw, count);
     walk.extents(&masks);
@@ -820,12 +825,12 @@ const HELD: i32 = std::mem::offset_of!(DepthObservation, held) as i32;
 // Preserve x87, SSE and any enabled AVX or AVX-512 state. Compute the standard
 // XSAVE layout at boot. Hosts without extended vector state use the old frame.
 #[derive(Clone, Copy)]
-struct VectorState {
+pub(crate) struct VectorState {
     mask: u32,
     bytes: i32,
 }
 
-fn vector_state() -> Option<VectorState> {
+pub(crate) fn vector_state() -> Option<VectorState> {
     use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
 
     if __cpuid(1).ecx & (1 << 27) == 0 {
@@ -845,7 +850,7 @@ fn vector_state() -> Option<VectorState> {
     Some(VectorState { mask, bytes: bytes as i32 })
 }
 
-fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+pub(crate) fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
     if let Some(state) = state {
         a.and(rsp, -64)?;
         a.sub(rsp, (state.bytes + 63) & !63)?;
@@ -863,7 +868,7 @@ fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), 
     Ok(())
 }
 
-fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+pub(crate) fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
     if let Some(state) = state {
         a.mov(eax, state.mask)?;
         a.xor(edx, edx)?;

@@ -3374,6 +3374,8 @@ impl Exec {
                     lap.mark(k);
                 }
                 pipeline_receipt = if want_pipeline_receipt {
+                    use crate::gpu::native_pass::cost::{Group, TickPair};
+                    let _cost = TickPair::start(Group::BindingReceipt);
                     self.delta.inherited_pipeline(self.last_draw_end)
                 } else {
                     None
@@ -3672,11 +3674,15 @@ impl Exec {
                         }
                     }
                 };
-                pipeline_receipt = want_pipeline_receipt.then(|| np::PipelineEvidence {
-                    key,
-                    blend: std::array::from_fn(|target| reg(0x28780 + 4 * target as u32)),
-                    write_masks: reg(0x28238),
-                    fallback: if lod_fallback_fired { np::PixelFallback::Fired } else { np::PixelFallback::None },
+                pipeline_receipt = want_pipeline_receipt.then(|| {
+                    use crate::gpu::native_pass::cost::{Group, TickPair};
+                    let _cost = TickPair::start(Group::BindingReceipt);
+                    np::PipelineEvidence {
+                        key,
+                        blend: std::array::from_fn(|target| reg(0x28780 + 4 * target as u32)),
+                        write_masks: reg(0x28238),
+                        fallback: if lod_fallback_fired { np::PixelFallback::Fired } else { np::PixelFallback::None },
+                    }
                 });
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).

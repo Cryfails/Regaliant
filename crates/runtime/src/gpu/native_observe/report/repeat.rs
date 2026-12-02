@@ -266,7 +266,7 @@ pub(super) fn collect(cap: &Capture, lower: &Lower) -> Repeat {
                 }
             }
         }
-        let mut identity = [None; 3];
+        let mut identity = [const { None }; 3];
         if let Join::Explained(owner) = c.join {
             // Within an explicitly scoped activation each ID is stable.
             // V1 carries no general cross-activation object lifetime witness.

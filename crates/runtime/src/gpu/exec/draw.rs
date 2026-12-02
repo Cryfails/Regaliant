@@ -3760,9 +3760,14 @@ impl Exec {
                 self.keys_scratch = used;
                 lap.mark(8);
                 let observe_key_owner = if obs::level() == 2 {
-                    let owner = obs::current();
-                    if owner != 0 { self.delta.observe_key = Some((owner, key)); }
-                    owner
+                    if obs::current() == 0 { 0 } else {
+                        // A multi-draw packet can contain more than one full selection.
+                        let owner = self.delta.observe_key.as_ref().map_or(1, |(id, _)| id.saturating_add(1));
+                        if owner < u64::MAX {
+                            self.delta.observe_key = Some((owner, key));
+                            owner
+                        } else { 0 }
+                    }
                 } else { 0 };
                 let f = Fixed { observe_key_owner, observe_lod_fallback, colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, writes: mem_writes, hazard: pending, lookup_gen };
                 if expect.is_some_and(|e| !f.same_as(&e)) {

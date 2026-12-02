@@ -32597,6 +32597,7 @@ impl Exec {
             None
         };
         let drop_vk = matches!(pre_fwd, Some(Some(_)));
+        let transaction;
         if !drop_vk {
         // A batched program (`Spec::batched`): appended to the open batched
         // dispatch when nothing was recorded since it and its descriptors
@@ -32860,7 +32861,7 @@ impl Exec {
             }
         }
         }
-        let transaction = obs::execution::transaction(1);
+        transaction = obs::execution::transaction(1);
         if obs::execution::member_gate() {
             let (implementation, calls, group) = if appended {
                 (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first.member))
@@ -32891,6 +32892,7 @@ impl Exec {
             }
         }
         } else {
+            transaction = None;
             obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::UNPROVEN);
         }
         // The chosen upscaler after the title's TAA (`gpu::upscale`, `gpu::upmerge`).

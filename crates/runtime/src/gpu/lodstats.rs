@@ -166,6 +166,12 @@ pub fn rec_begin() {
     REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
 }
 
+/// Lane PASS: how many bank stores the recorder has kept so far (a segment cut marks it; the segment's
+/// cumulative stores are the first so many of the list `rec_end` gives).
+pub fn rec_mark() -> usize {
+    REC.with(|r| r.borrow().as_ref().map_or(0, |v| v.len()))
+}
+
 /// The piece ends: the bank stores it kept.
 pub fn rec_end() -> Vec<(u8, u64, bool)> {
     REC.with(|r| r.borrow_mut().take()).unwrap_or_default()

@@ -193,6 +193,16 @@ pub fn ip_metas(reads: &ReadSet) {
 /// tests and counts: false. False too when the test fails or was not possible; CardData stands then.
 /// Costs one more history walk and one lock of the immediate log, on a hit only.
 pub(super) fn x3s_check(reads: &ReadSet, s0: u64) -> bool {
+    x3s_test(reads, |r| exec::x3s_walk(&r.cpu, &r.cpu_ns, s0))
+}
+
+/// Lane PASS: `x3s_check` for one segment of a mixed piece, over what that segment read: the walk starts at
+/// `q` and leaves out the piece's own pushed segments (`own`), as the segment's check 4g does.
+pub(super) fn x3s_check_seg(reads: &ReadSet, q: u64, own: u64) -> bool {
+    x3s_test(reads, |r| exec::x3s_walk_seg(&r.cpu, &r.cpu_ns, q, own))
+}
+
+fn x3s_test(reads: &ReadSet, walk: impl FnOnce(&ReadSet) -> Result<Vec<exec::X3sPatch>, exec::X3sFail>) -> bool {
     let lvl = super::super::tune::core2_x3s();
     if lvl != 1 && lvl != 2 {
         return false;
@@ -202,7 +212,7 @@ pub(super) fn x3s_check(reads: &ReadSet, s0: u64) -> bool {
         add(&X3S, X_UNREC);
         return false;
     }
-    let patches = match exec::x3s_walk(&reads.cpu, &reads.cpu_ns, s0) {
+    let patches = match walk(reads) {
         Ok(p) => p,
         Err(f) => {
             add(&X3S, X_FAIL + f as usize);

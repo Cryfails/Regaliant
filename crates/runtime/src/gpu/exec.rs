@@ -9776,6 +9776,17 @@ pub(super) struct X3sPatch {
 /// committer batch's write through a write log, and (iii) have its whole overlap covered by live immediate
 /// writes of its batch. The patches (immediate writes over the entries' overlaps) come in sequence order.
 pub(super) fn x3s_walk(cpu: &super::ranges::Ranges, cpu_ns: &super::ranges::Ranges, s0: u64) -> Result<Vec<X3sPatch>, X3sFail> {
+    x3s_walk_in(cpu, cpu_ns, s0, None)
+}
+
+/// Lane PASS: `x3s_walk` for one segment of a mixed piece, from `q` (where the segment checks start) and
+/// leaving out the entries the piece's own pushed segments made (`Who::Piece(own)`), as the segment's
+/// check 4g does (`hist_hit_seg`).
+pub(super) fn x3s_walk_seg(cpu: &super::ranges::Ranges, cpu_ns: &super::ranges::Ranges, q: u64, own: u64) -> Result<Vec<X3sPatch>, X3sFail> {
+    x3s_walk_in(cpu, cpu_ns, q, Some(own))
+}
+
+fn x3s_walk_in(cpu: &super::ranges::Ranges, cpu_ns: &super::ranges::Ranges, s0: u64, skip: Option<u64>) -> Result<Vec<X3sPatch>, X3sFail> {
     if cpu.is_empty() {
         return Err(X3sFail::Pruned);
     }
@@ -9785,7 +9796,7 @@ pub(super) fn x3s_walk(cpu: &super::ranges::Ranges, cpu_ns: &super::ranges::Rang
     {
         let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
         for e in g.iter() {
-            if e.seq < s0 || !(marked || !e.gpu) {
+            if e.seq < s0 || !(marked || !e.gpu) || skip.is_some_and(|id| e.who == Who::Piece(id)) {
                 continue;
             }
             let mut o = Vec::new();
@@ -10177,6 +10188,26 @@ pub(super) fn hist_hit_from(reads: &super::ranges::Ranges, s0: u64, start: HistS
 /// Check 4h from a start (C3b).
 pub(super) fn hist_effect_hit_from(placed: &super::ranges::Ranges, s0: u64, start: HistStart) -> bool {
     hist_find_from(placed, s0, Some(start), |w, gpu, _| w == Who::CpEffect || !gpu).is_some()
+}
+
+/// Lane PASS: where a segment's walks of the history may start: the entries pushed so far (taken under the
+/// history lock, so that every entry pushed later is after it). Valid while no `retain` prune or clear moves
+/// the epoch; else the walks start from the front, which is slower and as right.
+pub(super) fn hist_start_now() -> HistStart {
+    let _g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    HistStart { epoch: HIST_EPOCH.load(Ordering::Relaxed), count: HIST_PUSHED.load(Ordering::Relaxed) }
+}
+
+/// Lane PASS, check 4g for one segment of a mixed piece: a write from sequence `q` on (and, by `start`, after
+/// the position it names) over `reads`, leaving out what the piece's own pushed segments wrote (`own`: its id).
+pub(super) fn hist_hit_seg(reads: &super::ranges::Ranges, q: u64, start: HistStart, own: u64) -> Option<HistHit> {
+    hist_find_from(reads, q, Some(start), |w, _, _| w != Who::Piece(own))
+}
+
+/// Lane PASS, check 4h for one segment: a CP effect or a CPU write from `q` on over `placed`, leaving out the
+/// piece's own pushed segments.
+pub(super) fn hist_effect_hit_seg(placed: &super::ranges::Ranges, q: u64, start: HistStart, own: u64) -> bool {
+    hist_find_from(placed, q, Some(start), |w, gpu, _| w != Who::Piece(own) && (w == Who::CpEffect || !gpu)).is_some()
 }
 
 /// "C3b ..." (`core2` line): empty while `tune core2_hist` is 0 and nothing was counted.
@@ -12832,6 +12863,19 @@ pub(super) struct Rec2Kept {
     pub x3s: bool,
     pub x3s_snaps: Vec<super::core2::sets::X3sSnap>,
     pub cpu_ns: Vec<(u64, u64)>,
+}
+
+/// Lane PASS: where a recorder's lists stood at a segment cut (`Exec::rec2_mark`), and its own fast clears
+/// and overwrites then.
+pub(super) struct Rec2Mark {
+    pub reads: usize,
+    pub placed: usize,
+    pub adopted: usize,
+    pub words: usize,
+    pub metas: usize,
+    pub tags: usize,
+    pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
+    pub over: HashSet<super::images::ImageKey>,
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -27213,6 +27257,24 @@ impl Exec {
         self.past_ranges.clear();
         self.past_want_min = u32::MAX;
         self.past_up.clear();
+    }
+
+    /// Lane PASS: a recorder cuts its piece into segments at a committer-packet run. Nothing is taken or reset
+    /// (what the executor decides on, its own fast clears, its adopted clears and metadata claims, goes on
+    /// across the cut as in one piece); this marks where each list stands. The segment's slice of the lists
+    /// `rec2_take` gives at the end is [previous mark, this one); the piece's own clears and overwrites are
+    /// copied as they stand (the segment's cumulative notes, `Seg::acts`).
+    pub(super) fn rec2_mark(&self) -> Rec2Mark {
+        Rec2Mark {
+            reads: self.held_reads.len(),
+            placed: self.past_ranges.len(),
+            adopted: self.rec2_adopted.len(),
+            words: self.rec2_words.len(),
+            metas: self.rec2_metas.len(),
+            tags: self.rec2_tags.len(),
+            clears: self.held_clears.clone(),
+            over: self.held_over.clone(),
+        }
     }
 
     /// Core2: what the piece's recording kept (`rec2_begin`), taken.

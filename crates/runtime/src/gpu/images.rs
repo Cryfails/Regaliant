@@ -922,6 +922,13 @@ pub fn rec_end() -> Vec<Surface> {
     REC.with(|r| r.borrow_mut().take()).map(|r| r.surfaces).unwrap_or_default()
 }
 
+/// Lane PASS: how many surfaces and store notes the recorder has so far. A segment cut marks them; the
+/// segment's cumulative notes are the first so many of the lists `rec_end` and `rec_take_stores` give at the
+/// end of the piece.
+pub fn rec_mark() -> (usize, usize) {
+    REC.with(|r| r.borrow().as_ref().map_or((0, 0), |x| (x.surfaces.len(), x.stores.len())))
+}
+
 /// Whether this thread records for a core2 recorder.
 #[inline]
 fn rec_active() -> bool {

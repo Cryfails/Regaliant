@@ -474,6 +474,12 @@ pub fn view_end() -> Vec<(u64, VUsed)> {
     x.used.into_iter().collect()
 }
 
+/// Lane PASS: what the piece took from versions since the view began or the last take, taken; the view goes
+/// on (a segment cut).
+pub fn view_take_used() -> Vec<(u64, VUsed)> {
+    VIEW.with(|v| v.borrow_mut().as_mut().map(|x| std::mem::take(&mut x.used).into_iter().collect()).unwrap_or_default())
+}
+
 /// Whether words were served from a version since the packet began.
 pub fn view_served_any() -> bool {
     VIEW_ON.with(|v| v.get()) && VIEW.with(|v| v.borrow().as_ref().is_some_and(|x| !x.served.is_empty()))

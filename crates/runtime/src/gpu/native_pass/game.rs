@@ -104,6 +104,116 @@ impl<'a> GameMemory<'a> {
     }
 }
 
+pub(super) const ATTACHMENT_SET: TraceId = TraceId::new("reaching_attachment_set", 0x912080);
+pub(super) const COLOR_FORMATS: TraceId = TraceId::new("color_owner_format", 0x9120ac);
+pub(super) const DEPTH_FORMAT: TraceId = TraceId::new("depth_owner_format", 0x912429);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ConfiguredAttachments {
+    pub(super) colors: [u64; 8],
+    pub(super) depth: u64,
+    pub(super) flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetOwner {
+    format: u8,
+    usage: u8,
+    aa: u8,
+    extent: Option<[u32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AttachmentInputs {
+    pub(super) set: GameField<ConfiguredAttachments>,
+    colors: [GameField<Option<TargetOwner>>; 8],
+    depth: GameField<Option<TargetOwner>>,
+}
+
+impl AttachmentInputs {
+    pub(super) const UNREADABLE: Self = Self {
+        set: GameField::Unreadable(ATTACHMENT_SET),
+        colors: [GameField::Unreadable(ATTACHMENT_SET); 8],
+        depth: GameField::Unreadable(ATTACHMENT_SET),
+    };
+
+    pub(super) fn color_formats(&self) -> Result<[Option<u8>; 8], TraceId> {
+        let mut formats = [None; 8];
+        for (format, owner) in formats.iter_mut().zip(&self.colors) {
+            *format = owner.get()?.map(|owner| owner.format);
+        }
+        Ok(formats)
+    }
+
+    pub(super) fn depth_format(&self) -> Result<Option<u8>, TraceId> {
+        Ok(self.depth.get()?.map(|owner| owner.format))
+    }
+}
+
+fn target_owner(
+    memory: &GameMemory<'_>, address: u64, trace: TraceId,
+) -> GameField<Option<TargetOwner>> {
+    if address == 0 {
+        return GameField::Read(None);
+    }
+    let Some([format, _, usage, aa]) = memory.scalar(address, 0x60) else {
+        return GameField::Unreadable(trace);
+    };
+    let extent = memory.scalar::<8>(address, 0x264).map(|bytes| {
+        [
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        ]
+    });
+    GameField::Read(Some(TargetOwner { format, usage, aa, extent }))
+}
+
+fn bound_set_address(memory: &GameMemory<'_>, title: u64, rsp: u64, rbp: u64) -> Option<u64> {
+    // The section selector tail-jumps to the walk, keeping the return into
+    // the list caller at +0xab630f. Its frame keeps the pass frame pointer.
+    if title == 0 || rsp.checked_add(0x758)? != rbp
+        || u64::from_le_bytes(memory.scalar(rsp, 0)?) != title.checked_add(0xab630f)?
+    {
+        return None;
+    }
+    let frame = memory.scalar::<16>(rbp, 0)?;
+    let pass_rbp = u64::from_le_bytes(frame[..8].try_into().unwrap());
+    let return_rva = u64::from_le_bytes(frame[8..].try_into().unwrap()).checked_sub(title)?;
+    let frame_bytes = match return_rva {
+        0xa0a78c | 0xa0a7a9 | 0xa0a7c6 => 0xa0,
+        0xa05666 => 0xb0,
+        _ => return None,
+    };
+    if rbp.checked_add(frame_bytes)? != pass_rbp {
+        return None;
+    }
+    // Both callers copied the set from the renderer to this live local and
+    // passed its address to the setter. Read that copy rather than its source.
+    pass_rbp.checked_sub(0x80)
+}
+
+pub(super) fn read_attachments(
+    memory: &GameMemory<'_>, title: u64, rsp: u64, rbp: u64,
+) -> AttachmentInputs {
+    let Some(bytes) = bound_set_address(memory, title, rsp, rbp)
+        .and_then(|address| memory.scalar::<80>(address, 0))
+    else {
+        return AttachmentInputs::UNREADABLE;
+    };
+    let set = ConfiguredAttachments {
+        colors: std::array::from_fn(|i| {
+            u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
+        }),
+        depth: u64::from_le_bytes(bytes[0x40..0x48].try_into().unwrap()),
+        flags: u32::from_le_bytes(bytes[0x48..0x4c].try_into().unwrap()),
+    };
+    AttachmentInputs {
+        set: GameField::Read(set),
+        colors: set.colors.map(|owner| target_owner(memory, owner, COLOR_FORMATS)),
+        depth: target_owner(memory, set.depth, DEPTH_FORMAT),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IndexCache {
     pub(super) force: bool,

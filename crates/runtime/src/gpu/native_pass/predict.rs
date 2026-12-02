@@ -1,7 +1,7 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
-use super::game::{GameField, IndexCache, TraceId, WalkInputs};
+use super::game::{AttachmentInputs, GameField, IndexCache, TraceId, WalkInputs};
 
 const INDEXED_INDIRECT_BYTES: u32 = 20;
 
@@ -141,6 +141,7 @@ pub(super) struct PredictedWalk {
     draw_index: i32,
     members: GameField<Vec<PredictedMember>>,
     exit: GameField<Exit>,
+    pub(super) attachments: AttachmentInputs,
 }
 
 impl PredictedWalk {
@@ -248,5 +249,6 @@ pub(super) fn predict_with_cache(
         draw_index: input.draw_index,
         members,
         exit,
+        attachments: AttachmentInputs::UNREADABLE,
     }
 }

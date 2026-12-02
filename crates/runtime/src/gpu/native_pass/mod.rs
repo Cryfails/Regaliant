@@ -74,6 +74,7 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
 }
 
 pub(crate) static INDEXED_ISSUE_RETURN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ATTACHMENT_TITLE_BASE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn install_ready(issue_return: Option<u64>) {
     INDEXED_ISSUE_RETURN.store(issue_return.unwrap_or(0), Ordering::Release);

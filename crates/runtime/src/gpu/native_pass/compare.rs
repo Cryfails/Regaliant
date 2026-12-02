@@ -4,7 +4,7 @@ use std::fmt::{Debug, Write};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use super::game::TraceId;
+use super::game::{ATTACHMENT_SET, COLOR_FORMATS, DEPTH_FORMAT, TraceId};
 use super::predict::PredictedWalk;
 use super::span::{Mailbox, Submitted};
 use super::witness::{self, JoinGap, Member, SettledWalk, WitnessField, WitnessGap};
@@ -44,7 +44,11 @@ const fn command(name: &'static str, next_rva: u32) -> Field {
     Field { class: SourceClass::Command, ..field(name, "command_word", next_rva) }
 }
 
-const FIELDS: [Field; 24] = [
+const EXIT_STATE: usize = 23;
+const CONFIGURED_ATTACHMENTS: usize = 24;
+const CONFIGURED_WITNESS_MISSING: &str = "configured_attachment_witness_missing";
+
+const FIELDS: [Field; 27] = [
     field("argument.base", "indirect_descriptor_base", 0xad8c77),
     field("argument.offset", "mask_or_pass_order", 0xad8ef4),
     field("argument.modifier", "selected_stage_version", 0x1d10b70),
@@ -75,7 +79,11 @@ const FIELDS: [Field; 24] = [
         0x914237,
     ),
     command("pipeline.key", 0x1d182f0),
-    command("pass.attachments", 0x9113a0),
+    field(
+        "pass.attachments",
+        "effective_color_mode_write_masks_shader_exports_duplicate_views_depth_tests_load_store_clear",
+        0x9113a0,
+    ),
     command("dynamic.state", 0x911900),
     field("slot.layout", "independent_shader_load_plan", 0xa8248c),
     card_data("slot.generation", "last_descriptor_refresh", 0xa857ec),
@@ -93,6 +101,9 @@ const FIELDS: [Field; 24] = [
     field("index.count", "prior_effective_index_count", 0xad8e75),
     field("index.width", "prior_effective_index_type", 0xad8e91),
     command("exit.state", 0xad8f19),
+    field("pass.attachments.configured", ATTACHMENT_SET.reason, ATTACHMENT_SET.next_rva),
+    field("color.formats", COLOR_FORMATS.reason, COLOR_FORMATS.next_rva),
+    field("depth.format", DEPTH_FORMAT.reason, DEPTH_FORMAT.next_rva),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -356,7 +367,34 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
             rollup[index] = Some(rollup[index].map_or(result, |previous| stronger(previous, result)));
         }
     }
-    rollup[FIELDS.len() - 1] = Some(Outcome::NotReadable);
+    if !members.is_empty() {
+        // The old core receipt has one effective target address. It supplies
+        // neither the configured owner IDs nor their format enums.
+        let attachments = &predicted.attachments;
+        for (offset, game) in [
+            attachments.set.get().map(|_| ()),
+            attachments.color_formats().map(|_| ()),
+            attachments.depth_format().map(|_| ()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let i = CONFIGURED_ATTACHMENTS + offset;
+            let result = match game {
+                Ok(()) => {
+                    out.leaves[i].coverage_gap += members.len() as u64;
+                    Outcome::Gap
+                }
+                Err(trace) => {
+                    out.trace[i].get_or_insert(trace);
+                    out.leaves[i].not_readable += members.len() as u64;
+                    Outcome::NotReadable
+                }
+            };
+            rollup[i] = Some(result);
+        }
+    }
+    rollup[EXIT_STATE] = Some(Outcome::NotReadable);
     for (i, result) in rollup.into_iter().enumerate() {
         if let Some(result) = result {
             out.walks[i].count(result);
@@ -411,6 +449,8 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
         for (unit, value) in [("member", counts.leaves[i]), ("walk", counts.walks[i])] {
             let reason = if value.not_readable != 0 || field.class != SourceClass::Title {
                 trace.reason
+            } else if i >= CONFIGURED_ATTACHMENTS && value.coverage_gap != 0 {
+                CONFIGURED_WITNESS_MISSING
             } else {
                 "none"
             };
@@ -456,7 +496,9 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::native_pass::game::{GameMemory, GameScope, read_walk};
+    use crate::gpu::native_pass::game::{
+        ConfiguredAttachments, GameMemory, GameScope, read_attachments, read_walk,
+    };
     use crate::gpu::native_pass::predict::{GameMaps, predict};
     use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
 
@@ -615,5 +657,85 @@ mod tests {
         assert_eq!(counts.leaves[0].equal, 0);
         assert_eq!(counts.leaves[1].equal, 1);
         assert_eq!(counts.partial_seen, 1);
+    }
+
+    #[test]
+    fn bound_attachment_copy_keeps_slot_formats_and_withholds_effective_use() {
+        let title = 0x8_0000_0000u64;
+        let rbp = 0x40800u64;
+        let rsp = rbp - 0x758;
+        let colors = [0x50000u64, 0, 0, 0, 0, 0, 0, 0x50000];
+        let depth = 0x60000u64;
+        let flags = 1u32;
+        let mut legacy = lower(0);
+        legacy.draw.target0 = Some(colors[0]);
+        let settled = SettledWalk::fixture(true, vec![legacy]);
+
+        for (pass_return, frame_bytes, readable, depth_readable) in [
+            (0xa0a78c, 0xa0, true, true),
+            (0xa0a7a9, 0xa0, true, true),
+            (0xa0a7c6, 0xa0, true, true),
+            (0xa05666, 0xb0, true, false),
+            (0xa08114, 0xb0, false, false),
+        ] {
+            let pass_rbp = rbp + frame_bytes;
+            let read = |address, dest: &mut [u8]| {
+                if address == rsp {
+                    dest.copy_from_slice(&(title + 0xab630f).to_le_bytes());
+                } else if address == rbp {
+                    dest[..8].copy_from_slice(&pass_rbp.to_le_bytes());
+                    dest[8..].copy_from_slice(&(title + pass_return).to_le_bytes());
+                } else if address == pass_rbp - 0x80 {
+                    for (slot, color) in dest[..0x40].chunks_exact_mut(8).zip(colors) {
+                        slot.copy_from_slice(&color.to_le_bytes());
+                    }
+                    dest[0x40..0x48].copy_from_slice(&depth.to_le_bytes());
+                    dest[0x48..0x4c].copy_from_slice(&flags.to_le_bytes());
+                } else if address == colors[0] + 0x60 {
+                    dest.copy_from_slice(&[27, 0, 1, 2]);
+                } else if address == colors[0] + 0x264 {
+                    dest[..4].copy_from_slice(&1920u32.to_le_bytes());
+                    dest[4..].copy_from_slice(&1080u32.to_le_bytes());
+                } else if address == depth + 0x60 && depth_readable {
+                    dest.copy_from_slice(&[19, 0, 2, 0]);
+                } else if address == depth + 0x264 && depth_readable {
+                    dest[..4].copy_from_slice(&1920u32.to_le_bytes());
+                    dest[4..].copy_from_slice(&1080u32.to_le_bytes());
+                } else {
+                    return None;
+                }
+                Some(())
+            };
+            let mut predicted = prediction(true);
+            predicted.attachments = read_attachments(&GameMemory::new(&read), title, rsp, rbp);
+            let mut counts = Counts::new();
+            compare(&predicted, &settled, &mut counts);
+            assert_eq!(counts.leaves[14].not_readable, 1);
+            assert_eq!(counts.leaves[14].equal, 0);
+            if readable {
+                assert_eq!(
+                    predicted.attachments.set.get(),
+                    Ok(&ConfiguredAttachments { colors, depth, flags })
+                );
+                assert_eq!(
+                    predicted.attachments.color_formats(),
+                    Ok([Some(27), None, None, None, None, None, None, Some(27)])
+                );
+                assert_eq!(counts.leaves[24].coverage_gap, 1);
+                assert_eq!(counts.leaves[25].coverage_gap, 1);
+                if depth_readable {
+                    assert_eq!(predicted.attachments.depth_format(), Ok(Some(19)));
+                    assert_eq!(counts.leaves[26].coverage_gap, 1);
+                } else {
+                    assert_eq!(predicted.attachments.depth_format(), Err(DEPTH_FORMAT));
+                    assert_eq!(counts.leaves[26].not_readable, 1);
+                }
+            } else {
+                assert_eq!(predicted.attachments.set.get(), Err(ATTACHMENT_SET));
+                assert_eq!(counts.leaves[24].not_readable, 1);
+                assert_eq!(counts.leaves[25].not_readable, 1);
+                assert_eq!(counts.leaves[26].not_readable, 1);
+            }
+        }
     }
 }

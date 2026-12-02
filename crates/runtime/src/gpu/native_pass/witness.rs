@@ -116,7 +116,6 @@ struct PacketFootprint {
     span: usize,
     indexed: bool,
     other_draw: bool,
-    shader_values: bool,
     zero_record: bool,
     not_recorded: bool,
 }
@@ -270,19 +269,13 @@ impl Drop for Execution {
             let packets = &receipts.packets[lo..hi];
             let saw_packet = !packets.is_empty();
             let mut cursor = span.walk.bytes.start;
-            let mut covered =
-                !self.incomplete.load(Relaxed) && span::writer_still_known(span);
-            // A mutable SH-values receipt cannot provide attachment, stage,
-            // binding or exit proof. The legacy CP must independently confirm
-            // the exact SH packet footprint for the current index/args check.
-            for range in &span.shader_values {
-                let i = receipts.packets[lo..hi].partition_point(|packet| packet.start < range.start);
-                covered &= i.checked_sub(1).is_some_and(|i| {
-                    let packet = &receipts.packets[lo + i];
-                    packet.shader_values && packet.start.checked_add(8) == Some(range.start)
-                        && packet.end == range.end
-                });
+            if let Err(reason) = span::check_settled_writers(span) {
+                if let Some(sample) = span.walk.sample {
+                    sample.reject(reason);
+                }
+                continue;
             }
+            let mut covered = !self.incomplete.load(Relaxed);
             let mut issued = 0;
             let mut zero_records = 0;
             for packet in &receipts.packets[lo..hi] {
@@ -415,7 +408,6 @@ impl Drop for Scope {
             indexed,
             other_draw: packet.unmodeled_order
                 || (!indexed && crate::gpu::core2::rcsc::is_draw(packet.opcode)),
-            shader_values: packet.opcode == crate::hle::libs::agc_cmd::op::SET_SH_REG,
             zero_record: indexed && packet.zero_record && packet.emitted == 0,
             not_recorded: indexed && packet.emitted == 0,
         });

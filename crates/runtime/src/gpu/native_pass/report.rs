@@ -8,6 +8,7 @@ use crate::gpu::{cp, exec, flightrec, tune};
 
 use super::cost::{self, Group, TickPair};
 use super::members::{self, Sample};
+use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
 
 const INTERVALS: usize = 8;
 const BOUNDARIES: usize = INTERVALS + 3;
@@ -57,6 +58,64 @@ static WALK_ORDER: AtomicU64 = AtomicU64::new(0);
 const WALK_COUNT_BITS: u32 = 16;
 const WALK_COUNT_MASK: u64 = (1 << WALK_COUNT_BITS) - 1;
 static WALK_BALANCE: AtomicU64 = AtomicU64::new(0);
+// Keep late settlement on its entry epoch. Each cell counts affected
+// walk/site pairs, including a distinct source at that site only once.
+const LATE_STRIDE: usize = WRITER_SOURCES.len() + 3;
+const LATE_FIELDS: usize = WRITER_SITES.len() * LATE_STRIDE;
+static LATE: [AtomicU64; LATE_FIELDS] = [const { AtomicU64::new(0) }; LATE_FIELDS];
+
+fn record_late(
+    counts: &[AtomicU64; LATE_FIELDS], epoch: u64, site: WriterSite, sources: u8, error: Option<Reject>,
+) {
+    let base = (site as usize) * LATE_STRIDE;
+    let bump = |i| {
+        let _ = counts[base + i].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+            (word >> 32 == epoch && word as u32 != u32::MAX).then(|| word + 1)
+        });
+    };
+    if sources != 0 {
+        bump(0);
+        let mut bits = sources;
+        while bits != 0 {
+            bump(1 + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+    }
+    match error {
+        Some(Reject::LateFill) => bump(LATE_STRIDE - 2),
+        Some(Reject::WriterGap) => bump(LATE_STRIDE - 1),
+        _ => {}
+    }
+}
+
+pub(super) fn note_late(epoch: u64, site: WriterSite, sources: u8, error: Option<Reject>) {
+    if epoch != 0 && (sources != 0 || error.is_some()) {
+        record_late(&LATE, epoch, site, sources, error);
+    }
+}
+
+fn render_late(out: &mut String, label: &str, epoch: u64) {
+    let counts: [u64; LATE_FIELDS] = std::array::from_fn(|i| {
+        let word = LATE[i].load(Ordering::Relaxed);
+        if word >> 32 == epoch { u64::from(word as u32) } else { 0 }
+    });
+    let sum = |i| counts.iter().skip(i).step_by(LATE_STRIDE).sum::<u64>();
+    let _ = write!(out, "NPASS LATE label={label} unit=walk_site");
+    for (site, name) in WRITER_SITES.iter().enumerate() {
+        let base = site * LATE_STRIDE;
+        let _ = write!(out, " site_{name}={} unknown_{name}={} gap_{name}={}",
+            counts[base], counts[base + LATE_STRIDE - 2], counts[base + LATE_STRIDE - 1]);
+    }
+    let _ = write!(out, " payload={}", sum(3) + sum(4));
+    for (i, name) in WRITER_SOURCES.iter().enumerate() {
+        let _ = write!(out, " {name}={}", sum(i + 1));
+        for (site, site_name) in WRITER_SITES.iter().enumerate() {
+            let _ = write!(out, " {site_name}_{name}={}", counts[site * LATE_STRIDE + i + 1]);
+        }
+    }
+    out.push('\n');
+}
+
 static CUTS: OnceLock<[flightrec::MeasurementSlot<CUT_FIELDS>; CUT_SLOTS]> = OnceLock::new();
 
 struct Window {
@@ -133,6 +192,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     if epoch > u64::from(u32::MAX) {
         return Err("npass window epoch exhausted");
+    }
+    for cell in &LATE {
+        cell.store(epoch << 32, Ordering::Relaxed);
     }
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
@@ -409,6 +471,7 @@ impl Window {
         );
         out.push_str(&rows);
         self.render_upper(first, last, entered, closed, &mut out);
+        render_late(&mut out, self.label, self.epoch);
         cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
             cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
         });
@@ -426,7 +489,7 @@ impl Window {
         };
         let _ = writeln!(
             out,
-            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} index_argument_scopes={} lifecycle={} eligibility_unreadable={} cut={}",
+            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} edited_spans={} lifecycle={} eligibility_unreadable={} cut={}",
             delta(s::HITS),
             delta(s::EXITS),
             delta(s::WRONG_KIND),
@@ -462,6 +525,21 @@ fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_split_keeps_site_source_and_epoch_separate() {
+        let epoch = 2;
+        let counts = std::array::from_fn(|_| AtomicU64::new(epoch << 32));
+        record_late(&counts, epoch, WriterSite::Exit, 1, None);
+        record_late(&counts, epoch, WriterSite::Seal, (1 << 1) | (1 << 2), None);
+        record_late(&counts, epoch, WriterSite::Settlement, 1 << 5, Some(Reject::LateFill));
+        record_late(&counts, epoch, WriterSite::Settlement, 0, Some(Reject::WriterGap));
+        record_late(&counts, epoch - 1, WriterSite::Exit, 1, None);
+        let get = |site: usize, field: usize| counts[site * LATE_STRIDE + field].load(Ordering::Relaxed) as u32;
+        assert_eq!((get(0, 0), get(0, 1), get(0, 2)), (1, 1, 0));
+        assert_eq!((get(1, 0), get(1, 2), get(1, 3)), (1, 1, 1));
+        assert_eq!((get(2, 0), get(2, 6), get(2, 7), get(2, 8)), (1, 1, 1, 1));
+    }
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {

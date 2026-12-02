@@ -320,7 +320,7 @@ impl Metadata {
     }
 
     pub fn drops(&self) -> u128 {
-        self.drops.iter().copied().map(u128::from).sum()
+        self.drops.iter().copied().map(u128::from).sum::<u128>() + u128::from(self.allocation[3])
     }
 
     pub fn fingerprints(&self) -> bool {

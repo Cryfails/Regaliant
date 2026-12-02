@@ -3758,13 +3758,6 @@ pub(crate) fn queue_ids() -> Vec<u32> {
     QUEUES.lock().iter().map(|q| q.id).collect()
 }
 
-/// Submission and completion counters are local to their registered queue.
-pub(super) fn observe_queue_marks() -> Vec<(u32, u64, u64)> {
-    QUEUES.lock().iter().map(|q| (
-        q.id, q.submitted.load(Ordering::Acquire), q.done.load(Ordering::Acquire),
-    )).collect()
-}
-
 /// Whether every queue has completed all the work queued to it.
 pub(crate) fn queues_idle() -> bool {
     QUEUES.lock().iter().all(|q| q.done.load(Ordering::SeqCst) >= q.submitted.load(Ordering::SeqCst))
@@ -4207,6 +4200,9 @@ fn queue(id: u32) -> &'static Queue {
         cp_waiting: std::sync::atomic::AtomicBool::new(false),
         tid: std::sync::atomic::AtomicU32::new(0),
     }));
+    if obs::boot_level() != 0 {
+        obs::register_queue(qs.len(), q);
+    }
     qs.push(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
     crate::info!("gpu: {name} command processor started");

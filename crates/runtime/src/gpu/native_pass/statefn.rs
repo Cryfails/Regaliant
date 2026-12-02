@@ -153,12 +153,12 @@ mod tests {
         hits.record(3, 9, 7, false);
         hits.record(2, 7, 7, true);
         let mut out = String::new();
-        hits.render("L", OFFSETS[0], 8, &mut out);
+        hits.render("L", OFFSETS[0], 3, 8, &mut out);
         assert_eq!(out.lines().next().unwrap(), "NPASS STATEFN label=L fn=0x9113a0 calls=4 per_flip=0.500 inside_walk=2 outside_walk=2 threads=2 main_thread=2");
         assert!(out.ends_with("reason=thread_table_full dropped=1\n"));
         hits.record(4, 9, 7, false);
         out.clear();
-        hits.render("L", OFFSETS[0], 4, &mut out);
+        hits.render("L", OFFSETS[0], 4, 4, &mut out);
         assert!(out.ends_with("calls=1 per_flip=0.250 inside_walk=0 outside_walk=1 threads=1 main_thread=0\n"));
     }
 }

@@ -133,8 +133,8 @@ fn thread_main(i: usize, name: &str) {
         if matches!(super::super::tune::core2_nbs(), 2 | 4) {
             slot_gate(&mut cp);
         }
-        // (Lane RCS, `tune core2_rcs` 1: counting only. Read once a turn.)
-        let rc = super::super::tune::core2_rcs() == 1;
+        // (Lane RCS, `tune core2_rcs` 1 or 2: counting only. Read once a turn.)
+        let rc = super::super::tune::core2_rcs() != 0;
         let c0 = if rc {
             rcs::warm();
             super::tsc()

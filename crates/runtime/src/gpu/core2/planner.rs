@@ -1497,7 +1497,7 @@ pub fn lift_report(flips: f64) -> String {
 pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
     // (Lane RCS, `tune core2_rcs` 1: the waits for the shared lock and in the condition variable are timed
     // into the recorder's totals. Counting only.)
-    let rc = super::super::tune::core2_rcs() == 1;
+    let rc = super::super::tune::core2_rcs() != 0;
     let mut g = if rc {
         match SH.try_lock() {
             Some(g) => g,
@@ -1862,7 +1862,7 @@ pub fn floor_report() -> String {
 /// A recorder is done with piece `id` of generation `gn`.
 pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
     // (Lane RCS, `tune core2_rcs` 1: a wait for the shared lock is timed into the recorder's totals.)
-    let mut g = if super::super::tune::core2_rcs() == 1 {
+    let mut g = if super::super::tune::core2_rcs() != 0 {
         match SH.try_lock() {
             Some(g) => g,
             None => {

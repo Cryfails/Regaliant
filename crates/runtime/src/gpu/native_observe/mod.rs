@@ -14,6 +14,7 @@ use std::time::Duration;
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) mod report;
+pub(crate) mod upper;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
@@ -112,6 +113,7 @@ pub(crate) mod code {
         pub(crate) const BOUND_SET: u64 = 7;
         pub(crate) const SAMPLER: u64 = 8;
         pub(crate) const INLINE: u64 = 9;
+        pub(crate) const SITE_STACK: u64 = 0x200;
     }
 
     pub(crate) mod disposition {
@@ -139,6 +141,24 @@ pub(crate) mod code {
         pub(crate) const ARGUMENTS: u64 = 0xfffd;
         pub(crate) const ATTACHMENTS: u64 = 0xfffe;
         pub(crate) const SIDE_EFFECT: u64 = 0xffff;
+    }
+
+    pub(crate) mod upper {
+        pub(crate) const DRAW_WALK: u64 = 0xa1f290;
+        pub(crate) const HANDOFF: u64 = 0xa21e6c;
+        pub(crate) const COLLECTOR: u64 = 0xa222a8;
+        pub(crate) const LISTED: u64 = 0xab4e7d;
+        pub(crate) const LOD: u64 = 0xab4210;
+        pub(crate) const WHOLE: u64 = 0xab4040;
+        pub(crate) const ADDED: u64 = 0xabac10;
+        pub(crate) const FRAME_SUBMIT: u64 = 0x911d60;
+
+        // Gap reasons. These IDs are reserved for upper evidence.
+        pub(crate) const MISSING_FIELD: u64 = 0x200;
+        pub(crate) const NO_CURSOR: u64 = 0x201;
+        pub(crate) const COLLECTOR_EXTENT_UNKNOWN: u64 = 0x202;
+        pub(crate) const NO_FLIP_LINK: u64 = 0x203;
+        pub(crate) const MATERIAL_UNKNOWN: u64 = 0x204;
     }
 
     pub(crate) mod buffer {

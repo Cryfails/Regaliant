@@ -520,6 +520,30 @@ pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
     }
 }
 
+pub(crate) extern "sysv64" fn observe_draw(regs: *const u64, _arg: u32) {
+    use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
+    if !obs::detail() {
+        return;
+    }
+    let r = |i: usize| unsafe { *regs.add(i) };
+    let (set, ctx, draw) = (r(7), r(6), r(2));
+    let site = code::upper::DRAW_WALK;
+    let id = upper::invocation(site, r(4), true, ctx, U, false);
+    if id == 0 {
+        return;
+    }
+    let cull = upper::read64(draw, 8);
+    let (draw_kind, draw_index) = upper::pair32(draw, 0x20);
+    let (view_kind, view_index) = upper::pair32(cull, 0x44);
+    obs::emit(Tag::Identity, id, [set, U, U, U, U, draw, U, U]);
+    obs::words(id, code::words::SITE, &[draw_kind, draw_index, cull, view_kind, view_index]);
+    upper::missing(id, site, &[draw_kind, draw_index, cull]);
+    if cull != 0 {
+        upper::missing(id, site, &[view_kind, view_index]);
+    }
+    upper::gap(id, site, code::upper::NO_CURSOR, 1);
+}
+
 /// The title's draws of one object set's pass (eboot+0xa1f290, its entry: rdi the set, rsi the
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.

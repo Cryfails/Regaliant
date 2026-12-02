@@ -10,7 +10,8 @@ use super::cost::{Group, TickPair};
 use super::members::Stage;
 use super::span::{self, Invocation, Issue, Submitted, WalkId};
 
-pub(super) const MAX_MEMBERS: u64 = 32_768;
+// Room for 256 sampled member receipts per flip of the longest window.
+pub(super) const MAX_MEMBERS: u64 = 256 * super::report::LONG_INTERVALS as u64;
 const SLOT_BUDGET: usize = MAX_MEMBERS as usize;
 static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
@@ -106,6 +107,7 @@ pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) target0: Option<u64>,
     pub(in crate::gpu) clear_substitution: bool,
     pub(in crate::gpu) pipeline: Option<PipelineEvidence>,
+    pub(in crate::gpu) rank: super::rank::State,
 }
 
 impl DrawEvidence {
@@ -119,6 +121,7 @@ impl DrawEvidence {
             target0: None,
             clear_substitution: false,
             pipeline: None,
+            rank: super::rank::State::default(),
         }
     }
 }
@@ -144,6 +147,7 @@ struct PacketFootprint {
     start: u64,
     span: usize,
     zero_record: bool,
+    record: Option<super::runs::Record>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +189,7 @@ pub(super) struct SettledWalk {
     executed: u64,
     members: Vec<Member>,
     prices: Vec<Option<Arc<super::price::Attempt>>>,
+    pub(super) runs: super::runs::Runs,
     join: Join,
 }
 
@@ -204,6 +209,7 @@ impl SettledWalk {
             executed: members.len() as u64,
             members,
             prices: Vec::new(),
+            runs: super::runs::Runs::default(),
             join,
         }
     }
@@ -417,6 +423,24 @@ fn issued_counts(packets: &[PacketFootprint], members: &[Member], base: u64) -> 
     (issued + committed.count() as u64, zero_records)
 }
 
+fn record_at(packet: u64, accepted_base: u64, packets: &[PacketFootprint], members: &[Member]) -> Option<super::runs::Record> {
+    let offset = packet.checked_sub(accepted_base)?;
+    let lower = members.partition_point(|member| member.occurrence.packet_offset < offset);
+    if let Some(member) = members.get(lower).filter(|member| member.occurrence.packet_offset == offset) {
+        if member.occurrence.expanded_ordinal != 0
+            || members.get(lower + 1).is_some_and(|next| next.occurrence.packet_offset == offset)
+        {
+            return None;
+        }
+        return Some(member.operands.into());
+    }
+    let first = packets.partition_point(|receipt| receipt.start < packet);
+    let receipt = packets.get(first).filter(|receipt| receipt.start == packet)?;
+    let record = receipt.record?;
+    packets[first + 1..].iter().take_while(|receipt| receipt.start == packet)
+        .all(|receipt| receipt.record == Some(record)).then_some(record)
+}
+
 impl Drop for Execution {
     fn drop(&mut self) {
         LIVE_EXECUTIONS.fetch_sub(1, Relaxed);
@@ -474,8 +498,23 @@ impl Drop for Execution {
                     });
                 }
             }
+            let runs = span.walk.run_members.as_deref().map_or_else(super::runs::Runs::default, |title| {
+                // Issue positions link title material identity to the actual
+                // indirect operands, including CPU-read records skipped for no work.
+                let mut issues = span.walk.issues.iter().peekable();
+                let ordered = failure.is_none() && span.walk.issues.windows(2)
+                    .all(|p| p[0].bit < p[1].bit && p[0].packet < p[1].packet);
+                super::runs::Runs::walk(title.iter().map(|&(bit, material)| {
+                    let record = ordered.then(|| {
+                        while issues.next_if(|issue| issue.bit < bit).is_some() {}
+                        let issue = issues.next_if(|issue| issue.bit == bit)?;
+                        record_at(issue.packet, span.accepted.start, packets, &members)
+                    }).flatten();
+                    (material, record)
+                }))
+            });
             let settled = SettledWalk {
-                id: span.walk.id, issued, zero_records, executed: members.len() as u64, members, prices, join,
+                id: span.walk.id, issued, zero_records, executed: members.len() as u64, members, prices, runs, join,
             };
             super::compare::publish(self.submitted.clone(), index, settled);
         }
@@ -521,6 +560,7 @@ impl Drop for Scope {
             start: packet.start,
             span: packet.span,
             zero_record: packet.zero_record && packet.emitted == 0,
+            record: packet.operands.map(Into::into),
         });
     }
 }
@@ -698,10 +738,10 @@ mod tests {
             Issue { bit: 5, packet: 180 },
         ];
         let packets = [
-            PacketFootprint { span: 0, start: 100, zero_record: false },
-            PacketFootprint { span: 0, start: 140, zero_record: true },
-            PacketFootprint { span: 0, start: 160, zero_record: false },
-            PacketFootprint { span: 0, start: 180, zero_record: false },
+            PacketFootprint { span: 0, start: 100, zero_record: false, record: None },
+            PacketFootprint { span: 0, start: 140, zero_record: true, record: None },
+            PacketFootprint { span: 0, start: 160, zero_record: false, record: None },
+            PacketFootprint { span: 0, start: 180, zero_record: false, record: None },
         ];
         let lower = [member(0), member(60), member(60), member(80)];
         let join = join_positions(0..=5, &issues, &packets, &lower, 100, None);
@@ -725,8 +765,8 @@ mod tests {
     fn speculative_packet_receipts_do_not_hide_one_submitted_draw() {
         let issues = [Issue { bit: 0, packet: 100 }];
         let packets = [
-            PacketFootprint { span: 0, start: 100, zero_record: true },
-            PacketFootprint { span: 0, start: 100, zero_record: false },
+            PacketFootprint { span: 0, start: 100, zero_record: true, record: None },
+            PacketFootprint { span: 0, start: 100, zero_record: false, record: None },
         ];
         let join = join_positions(0..=0, &issues, &packets, &[member(0)], 100, None);
         assert_eq!(join.pairs, [(0, 0)]);
@@ -735,7 +775,7 @@ mod tests {
 
     #[test]
     fn committed_draws_count_when_packet_footprints_fill() {
-        let zero = PacketFootprint { span: 0, start: 100, zero_record: true };
+        let zero = PacketFootprint { span: 0, start: 100, zero_record: true, record: None };
         assert_eq!(issued_counts(&[zero, zero], &[member(0), member(20)], 100), (2, 0));
         assert_eq!(issued_counts(&[zero], &[], 100), (1, 1));
     }

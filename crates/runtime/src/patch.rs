@@ -97,6 +97,20 @@ pub struct Patcher<'a> {
     pub tramp_used: usize,
 }
 
+#[derive(Clone, Copy)]
+enum HookGate {
+    Observe(u32),
+    Word { address: u64, mask: u32 },
+}
+
+pub(crate) struct GatedHook {
+    pub(crate) rva: u64,
+    pub(crate) len: usize,
+    pub(crate) handler: extern "sysv64" fn(*const u64, u32),
+    pub(crate) arg: u32,
+    pub(crate) gate: Option<(u64, u32)>,
+}
+
 impl<'a> Patcher<'a> {
     fn emit_trampoline(&mut self, code: &[u8]) -> Option<u64> {
         if self.tramp_used + code.len() > self.tramp.len() {
@@ -272,29 +286,70 @@ impl<'a> Patcher<'a> {
     /// Observer-only hook. The zero path skips the callback and shares the
     /// original displaced instructions with the active path.
     pub(crate) fn hook_native_observe(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, group: u32) -> Result<u64, String> {
-        self.hook_inner(rel, ranges, handler, arg, Some(group), true)
+        self.hook_inner(rel, ranges, handler, arg, Some(HookGate::Observe(group)), true)
     }
 
-    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u32>, observe: bool) -> Result<u64, String> {
-        use iced_x86::code_asm::*;
+    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<u64, String> {
         let len = self.displaced_len(rel, ranges)?;
-        let at = self.base + rel;
         let tramp_at = self.tramp_base + self.tramp_used as u64;
+        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe)?;
+        self.divert(rel, len, &code, tramp_at)
+    }
+
+    /// Builds and checks the whole group before changing any site.
+    pub(crate) fn hook_group(&mut self, ranges: &[(u64, u64)], sites: &[GatedHook]) -> Result<(), (u64, String)> {
+        let mut used = self.tramp_used;
+        let mut prepared = Vec::with_capacity(sites.len());
+        for (index, site) in sites.iter().enumerate() {
+            let fault = |e: String| (site.rva, e);
+            self.preflight_hook_span(site.rva, site.len, ranges).map_err(fault)?;
+            if sites[..index].iter().any(|other| {
+                other.rva < site.rva + site.len as u64 && site.rva < other.rva + other.len as u64
+            }) {
+                return Err(fault("hook spans overlap".into()));
+            }
+            let tramp_at = self.tramp_base + used as u64;
+            if enc_jmp(self.base + site.rva, tramp_at).is_none() {
+                return Err(fault("trampoline out of rel32 range".into()));
+            }
+            let gate = site.gate.map(|(address, mask)| HookGate::Word { address, mask });
+            let code = self.hook_code(site.rva, site.len, tramp_at, site.handler as usize as u64, site.arg, gate, true)
+                .map_err(fault)?;
+            let end = used.checked_add(code.len()).ok_or_else(|| fault("trampoline extent overflow".into()))?;
+            if end > self.tramp.len() {
+                return Err(fault("trampoline space exhausted".into()));
+            }
+            used = (end + 15) & !15;
+            prepared.push((site, tramp_at, code));
+        }
+        for (site, tramp_at, code) in prepared {
+            self.divert(site.rva, site.len, &code, tramp_at).map_err(|e| (site.rva, e))?;
+        }
+        Ok(())
+    }
+
+    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<Vec<u8>, String> {
+        use iced_x86::code_asm::*;
+        let at = self.base + rel;
         let back = at + len as u64;
         let asm = || -> Result<Vec<u8>, IcedError> {
             let mut a = CodeAssembler::new(64)?;
             a.lea(rsp, ptr(rsp - 0x80))?; // System V red zone
             let mut disabled = a.create_label();
             let mut replay = a.create_label();
-            if let Some(group) = gate {
+            if let Some(gate) = gate {
                 use crate::gpu::native_observe as obs;
+                let (address, mask) = match gate {
+                    HookGate::Observe(group) => (obs::group_word(), group),
+                    HookGate::Word { address, mask } => (address, mask),
+                };
                 a.pushfq()?;
                 a.push(rax)?;
-                a.mov(rax, obs::group_word())?;
+                a.mov(rax, address)?;
                 a.mov(eax, dword_ptr(rax))?;
-                a.test(eax, group)?;
+                a.test(eax, mask)?;
                 a.jz(disabled)?;
-                if group & (obs::group::HISTORY | obs::group::RESOURCES) != 0 {
+                if matches!(gate, HookGate::Observe(group) if group & (obs::group::HISTORY | obs::group::RESOURCES) != 0) {
                     let mut ready = a.create_label();
                     a.test(eax, obs::ISOLATED)?;
                     a.jz(ready)?;
@@ -302,7 +357,7 @@ impl<'a> Patcher<'a> {
                     a.cmp(dword_ptr(rax), 0)?;
                     a.jz(disabled)?;
                     a.set_label(&mut ready)?;
-                } else {
+                } else if matches!(gate, HookGate::Observe(_)) {
                     a.mov(rax, obs::capture_word())?;
                     a.cmp(dword_ptr(rax), 0)?;
                     a.jz(disabled)?;
@@ -345,8 +400,7 @@ impl<'a> Patcher<'a> {
             a.jmp(back)?;
             a.assemble(tramp_at)
         };
-        let bytes = asm().map_err(|e| format!("assemble: {e}"))?;
-        self.divert(rel, len, &bytes, tramp_at)
+        asm().map_err(|e| format!("assemble: {e}"))
     }
 
     /// Inline insertion at module-relative `rel`: `code` (machine code that

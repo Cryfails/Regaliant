@@ -30,6 +30,7 @@
 //! `sceFiberReturnToThread(argOnReturn, &argOnRun)`; `SceFiber` is 0x100 bytes.
 
 use crate::gpu::native_observe as obs;
+use crate::gpu::native_pass as np;
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv_on_guest_stack as sysv};
 use parking_lot::Mutex;
@@ -324,6 +325,7 @@ struct Fiber {
     arg_on_run_ptr: u64,
     guard_reported: bool,
     observe_generation: u64,
+    np_generation: u64,
 }
 
 static FIBERS: Mutex<Option<HashMap<u64, Fiber>>> = Mutex::new(None);
@@ -339,6 +341,26 @@ thread_local! {
     static STACK_LO: Cell<u64> = const { Cell::new(0) };
     static STACK_HI: Cell<u64> = const { Cell::new(0) };
     static OBSERVED: Cell<(u64, u64, u32)> = const { Cell::new((0, obs::U, 0)) };
+    static NP_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn native_pass_lifetime() -> (bool, u64) {
+    (CURRENT.with(Cell::get) != 0, NP_GENERATION.with(Cell::get))
+}
+
+fn restore_np_fiber(generation: u64) {
+    if generation != 0 || np::lifetimes_active() {
+        NP_GENERATION.with(|current| current.set(generation));
+    }
+}
+
+fn clear_np_fiber(cancel: bool) {
+    if np::lifetimes_active() {
+        let generation = NP_GENERATION.with(|current| current.replace(0));
+        if cancel {
+            np::cancel_fiber(generation);
+        }
+    }
 }
 
 fn set_stack(lo: u64, hi: u64) {
@@ -374,6 +396,7 @@ pub fn leave_fibers() {
                 std::arch::asm!("mov qword ptr gs:[8], {}", "mov qword ptr gs:[0x10], {}", in(reg) base, in(reg) limit, options(nostack, preserves_flags));
             }
         }
+        clear_np_fiber(true);
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
     }
@@ -522,6 +545,7 @@ sysv! {
             name: cstr(name).chars().take(31).collect(),
             entry, arg_init, ctx, ctx_size, started: false, running: false, arg_on_run_ptr: 0, guard_reported: false,
             observe_generation: generation,
+            np_generation: np::new_fiber_lifetime(),
         };
         let rsp = prepare_stack(&f);
         if ctx_size >= GUARD_MIN_CONTEXT {
@@ -533,7 +557,9 @@ sysv! {
         *(fiber as *mut u64) = FIBER_MAGIC;
         *((fiber + OBJ_RSP) as *mut u64) = rsp;
         crate::info!("fiber {fiber:#x} '{}' entry {} ctx {ctx:#x}+{ctx_size:#x}", f.name, crate::loader::describe_addr(entry));
-        with(|m| m.insert(fiber, f));
+        if let Some(prior) = with(|m| m.insert(fiber, f)) {
+            np::cancel_fiber(prior.np_generation);
+        }
         if observe {
             obs::emit_history(obs::Tag::Fiber, 0, [fiber, generation, ctx, ctx.checked_add(ctx_size).unwrap_or(obs::U), obs::code::fiber::INIT, obs::U, obs::U, obs::U]);
         }
@@ -545,6 +571,9 @@ sysv! {
         if with(|m| m.get(&fiber).is_some_and(|f| f.running)) { return ERR_STATE; }
         let observe = obs::history(obs::group::HISTORY);
         let removed = with(|m| m.remove(&fiber));
+        if let Some(removed) = &removed {
+            np::cancel_fiber(removed.np_generation);
+        }
         let alt = *field(fiber, OBJ_ALT_BASE);
         if alt != 0 {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -569,9 +598,10 @@ sysv! {
             if f.running { return None; }
             f.running = true;
             unsafe { deliver(fiber, f, arg) };
-            Some((f.ctx, f.ctx + f.ctx_size, if observe { f.observe_generation } else { obs::U }))
+            Some((f.ctx, f.ctx + f.ctx_size, if observe { f.observe_generation } else { obs::U }, f.np_generation))
         });
-        let Some((lo, hi, generation)) = ok else { return ERR_STATE };
+        let Some((lo, hi, generation, np_generation)) = ok else { return ERR_STATE };
+        restore_np_fiber(np_generation);
         THREAD_BOUNDS.with(|c| c.set(teb_bounds()));
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
@@ -597,12 +627,14 @@ sysv! {
             unsafe { deliver(fiber, f, arg) };
             let (lo, hi) = (f.ctx, f.ctx + f.ctx_size);
             let generation = if observe { f.observe_generation } else { obs::U };
+            let np_generation = f.np_generation;
             let c = m.get_mut(&cur).unwrap();
             c.running = false;
             c.arg_on_run_ptr = arg_on_run as u64;
-            Some((lo, hi, generation, guard_report(cur, c)))
+            Some((lo, hi, generation, np_generation, guard_report(cur, c)))
         });
-        let Some((lo, hi, generation, report)) = ok else { return ERR_STATE };
+        let Some((lo, hi, generation, np_generation, report)) = ok else { return ERR_STATE };
+        restore_np_fiber(np_generation);
         if let Some(r) = report { crate::error!("{r}"); }
         if observe {
             observe_suspend(cur);
@@ -631,6 +663,7 @@ sysv! {
         if obs::history(obs::group::HISTORY) {
             observe_suspend(cur);
         }
+        clear_np_fiber(false);
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
         ds_fiber_switch((cur + OBJ_RSP) as *mut u64, RUN_RSP.with(|c| c.get()), (cur + OBJ_BUSY) as *mut u64);

@@ -3686,6 +3686,7 @@ struct Submission {
     index: u64,
     /// Immutable observer origin recorded at queue assignment.
     observed: Option<obs::lower::SubmissionLease>,
+    native: Option<Arc<native_pass::span::Submitted>>,
     /// `tune sub_snap`: the pages as of the title's submit (graphics queue; None when off).
     snap: Option<Arc<subsnap::Img>>,
 }
@@ -3721,7 +3722,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
         q.id, index, observe_graphics_sequence,
         Some(obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() }), bufs.len(),
     ));
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, snap: None });
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, native: None, snap: None });
     drop(g);
     q.cv.notify_one();
     if let (Some(entries), Some(stamp)) = (observed, stamp) {
@@ -4350,7 +4351,7 @@ fn worker(q: &'static Queue, name: &str) {
         // kept until it settles, to run again from the wait if what was
         // recorded past it is dropped (`Cp::take_rewind_sub`).
         if cp.holds_across() {
-            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), bufs: batch.bufs.clone(), at: batch.at });
+            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), bufs: batch.bufs.clone(), at: batch.at });
         }
         // (Timelines: how long the submission waited in the queue, how many
         // more wait behind it, and its run: what a planner ahead of the
@@ -4438,7 +4439,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         if cp.holds_across() {
             if !kept.iter().any(|x| x.index == batch.index) {
-                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), bufs: batch.bufs.clone(), at: batch.at });
+                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), bufs: batch.bufs.clone(), at: batch.at });
             }
         } else {
             kept.clear();
@@ -4461,6 +4462,7 @@ fn worker(q: &'static Queue, name: &str) {
 struct Kept {
     index: u64,
     observed: Option<obs::lower::SubmissionLease>,
+    native: Option<Arc<native_pass::span::Submitted>>,
     bufs: Vec<(u64, u32)>,
     at: std::time::Instant,
 }
@@ -4484,12 +4486,12 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
             // (Its end too: a run gone past that ended there, nothing left
             // of the buffer to run; taken for outside, the buffer ran again
             // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), i, addr, size, a),
+            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), i, addr, size, a, true),
             Some(a) => {
                 crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
-                run_buffer(cp, queue, k.observed.as_ref(), i, addr, size, addr)
+                run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), i, addr, size, addr, true)
             }
-            None => run_buffer(cp, queue, k.observed.as_ref(), i, addr, size, addr),
+            None => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), i, addr, size, addr, true),
         }
         if cp.rewind_sub_pending() {
             return;
@@ -4503,7 +4505,10 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
     }
 }
 
-fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::SubmissionLease>, ordinal: usize, base: u64, size: u32, start: u64) {
+fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::SubmissionLease>,
+    native: Option<&Arc<native_pass::span::Submitted>>, ordinal: usize, base: u64, size: u32, start: u64, replay: bool,
+) {
+    let _native = native.and_then(|index| native_pass::span::OriginGuard::buffer(index, ordinal, start, replay));
     let _origin = if obs::enabled(obs::group::LOWER) {
         let origin = observed.and_then(|o| o.incoming(ordinal, base, size));
         Some(obs::lower::Origin::submission(queue, origin, base, size, start))
@@ -4526,6 +4531,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
     // the submission: `Cp::take_rewind`.)
     let mut i = 0usize;
     let mut from: Option<u64> = None;
+    let mut replay = false;
     {
         while i < nbufs {
             let (addr, size) = batch.bufs[i];
@@ -4546,13 +4552,14 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
                     crate::warn!("gpu[{name}]: command buffer {addr:#x} ({size} dwords) changed between its submission and its execution ({} ms later)", batch.at.elapsed().as_millis());
                 }
             }
-            run_buffer(cp, queue, batch.observed.as_ref(), i, addr, size, from.take().unwrap_or(addr));
+            run_buffer(cp, queue, batch.observed.as_ref(), batch.native.as_ref(), i, addr, size, from.take().unwrap_or(addr), replay);
             if cp.rewind_sub_pending() {
                 return;
             }
             if let Some((j, a)) = cp.take_rewind() {
                 i = j;
                 from = Some(a);
+                replay = true;
                 continue;
             }
             if let Some(&h) = batch.hashes.get(i) {
@@ -4717,7 +4724,7 @@ mod fe3_probe {
     }
 }
 
-pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>) {
+pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>, native: Option<Vec<native_pass::SubmitEntry>>) {
     crate::engine::on_submit();
     if buffers.is_empty() {
         if let Some((info, stamp)) = observed.and_then(|info| Some((info, obs::SubmitStamp::capture(obs::U)?))) {
@@ -4744,6 +4751,11 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     let scout_bufs = (queue_id == GFX && (tune::ingest_scout() != 0 || tune::core2() != 0)).then(|| buffers.clone());
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
+    let mut native = native.map(|entries| {
+        let spans = native_pass::span::seal_submission(queue_id, &buffers, &entries);
+        Arc::new(native_pass::span::Submitted { queue: queue_id, sequence: 0,
+            entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice() })
+    });
     let mut g = q.pending.lock();
     if throttle() {
         let t0 = std::time::Instant::now();
@@ -4804,7 +4816,12 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
-    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, snap });
+    if let Some(native) = &mut native {
+        if let Some(record) = Arc::get_mut(native) {
+            record.sequence = index;
+        }
+    }
+    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
     // diagnostic: the submit returns once its work completed (no CPU/GPU

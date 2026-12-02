@@ -76,7 +76,11 @@ fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
     } else {
         None
     };
-    crate::gpu::submit(queue, vec![(addr, size)], observed);
+    use crate::gpu::native_pass as np;
+    let native = np::sealing_active(queue).then(|| vec![np::SubmitEntry {
+        address: addr, words: size, original: 0, accepted: Some(0),
+    }]);
+    crate::gpu::submit(queue, vec![(addr, size)], observed, native);
 }
 
 unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
@@ -89,10 +93,13 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
-    if obs::enabled(obs::group::LOWER) {
+    use crate::gpu::native_pass as np;
+    let observe = obs::enabled(obs::group::LOWER);
+    let mut native = np::sealing_active(queue).then(Vec::new);
+    if observe || native.is_some() {
         let mut observed = obs::lower::SubmitEntries::new();
         let mut accepted = Vec::new();
-        for (base, dw) in entries {
+        for (original, (base, dw)) in entries.enumerate() {
             let ordinal = if base != 0 && dw != 0 {
                 let ordinal = accepted.len() as u64;
                 accepted.push((base, dw));
@@ -100,12 +107,19 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
             } else {
                 obs::U
             };
-            observed.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal });
+            if observe {
+                observed.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal });
+            }
+            if let Some(native) = &mut native {
+                native.push(np::SubmitEntry {
+                    address: base, words: dw, original: original as u32, accepted: u32::try_from(ordinal).ok(),
+                });
+            }
         }
-        crate::gpu::submit(queue, accepted, Some(obs::lower::SubmitInfo { api, entries: observed.entries() }));
+        crate::gpu::submit(queue, accepted, observe.then(|| obs::lower::SubmitInfo { api, entries: observed.entries() }), native);
     } else {
         let accepted = entries.filter(|(a, s)| *a != 0 && *s != 0).collect();
-        crate::gpu::submit(queue, accepted, None);
+        crate::gpu::submit(queue, accepted, None, None);
     }
     0
 }

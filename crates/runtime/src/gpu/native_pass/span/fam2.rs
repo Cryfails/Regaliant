@@ -516,7 +516,6 @@ pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
         predicted: None,
         sample: None,
         issues: Vec::new(),
-        run_members: None,
         issues_full: false,
         members: open.rows,
         edited: false,

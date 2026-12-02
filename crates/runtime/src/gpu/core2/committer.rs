@@ -105,7 +105,9 @@ const RC_4H: usize = 4;
 const RC_SHADOW: usize = 5;
 const RC_UPLOADS: usize = 6;
 const RC_REST: usize = 7;
-static RC_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Level 6 and up: the committer's one walk of the piece (`exec::hist_piece_walk`).
+const RC_WALK: usize = 8;
+static RC_PARTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 /// Times the parts of `result_check`: `to` ends the current part and starts the next; the drop ends the
 /// last one, so every return path adds its last part. Off (one load) while `tune core2_rck` is 0.
@@ -172,17 +174,25 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
         per(exec::K_VIN_PRE_USED),
         per(exec::K_CMP),
         per(exec::K_DIS)
-    ) + &rck5_report(flips)
+    ) + &rck5_report(flips, hz)
 }
 
 /// Lane RCK, level 5 and up, for `rck_report`: empty below level 5 while its counters are 0.
-fn rck5_report(flips: f64) -> String {
+fn rck5_report(flips: f64, hz: f64) -> String {
     let k = |i: usize| exec::RCK_N[i].load(Ordering::Relaxed);
-    if super::super::tune::core2_rck() < 5 && k(exec::K_FP) == 0 {
+    if super::super::tune::core2_rck() < 5 && k(exec::K_FP) == 0 && k(exec::K_CW) == 0 {
         return String::new();
     }
     let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
-    format!("; level 5 and up: recorder passes a flip {:.1}, sets per pass {:.1}", k(exec::K_FP) as f64 / flips, mean(k(exec::K_FP_SETS), k(exec::K_FP)))
+    format!(
+        "; level 5 and up: recorder passes a flip {:.1}, sets per pass {:.1}; committer piece walks a flip {:.1}, sets per walk {:.1}, entries per walk {:.1}, walk ms a flip {:.3}",
+        k(exec::K_FP) as f64 / flips,
+        mean(k(exec::K_FP_SETS), k(exec::K_FP)),
+        k(exec::K_CW) as f64 / flips,
+        mean(k(exec::K_CW_SETS), k(exec::K_CW)),
+        mean(k(exec::K_CW_ENTRIES), k(exec::K_CW)),
+        RC_PARTS[RC_WALK].load(Ordering::Relaxed) as f64 * 1e3 / hz / flips
+    )
 }
 
 /// `profile reset`.
@@ -1024,6 +1034,19 @@ impl Committer {
             }
             return Some(Rerecord::ImagePending);
         }
+        // (Lane RCK, `tune core2_rck` 6 and up: with a valid pre-check, one walk of the history from its start
+        // answers the version inputs of 4f, the CPU reads of 4g and the placed ranges of 4h. Nothing is pushed
+        // by the committer between the walk and those checks. The checks use it below.)
+        let walk = match pre {
+            Some(c) if super::super::tune::core2_rck() >= 6 && super::super::tune::core2_hist() == 1 && super::super::tune::core2_prune() != 0 && (serve || reads.versions.is_empty()) && exec::hist_pre_valid(c) => {
+                rc.to(RC_WALK);
+                let vins = serve && !p.versions.list.is_empty() && c.vinp.len() == c.vin.len();
+                let cpu = if c.hit.is_none() && !reads.cpu.is_empty() { Some((&reads.cpu, s0)) } else { None };
+                let placed = if c.hit.is_none() && c.effect_done && !c.effect && !reads.placed.is_empty() { Some((&reads.placed, s0)) } else { None };
+                Some(exec::hist_piece_walk(c, vins, cpu, placed))
+            }
+            _ => None,
+        };
         // Check 4f (draft 1g): the versions the piece made are confirmed first, then each version it
         // was served passes or the piece is re-recorded.
         if serve {
@@ -1035,7 +1058,7 @@ impl Committer {
                     Some(c) if super::super::tune::core2_rck() >= 3 && super::super::tune::core2_hist() != 0 && super::super::tune::core2_prune() != 0 && exec::hist_pre_valid(c) => Some(c),
                     _ => None,
                 };
-                self.vt.confirm_recorded(p, upto, wlog, vpre);
+                self.vt.confirm_recorded(p, upto, wlog, vpre, if vpre.is_some() { walk.as_ref().filter(|w| w.vin_on) } else { None });
             }
             rc.to(RC_SERVED);
             if !reads.versions.is_empty() {
@@ -1072,7 +1095,10 @@ impl Committer {
             None => None,
         };
         let found_g = match pre {
-            Some(c) if lvl < 2 => c.hit.or_else(|| exec::hist_hit_from(&reads.cpu, s0, c.start)),
+            Some(c) if lvl < 2 => match &walk {
+                Some(w) if w.cpu_on => c.hit.or(w.cpu),
+                _ => c.hit.or_else(|| exec::hist_hit_from(&reads.cpu, s0, c.start)),
+            },
             Some(c) => {
                 let old = exec::hist_hit(&reads.cpu, s0);
                 let new = c.hit.or_else(|| exec::hist_hit_from(&reads.cpu, s0, c.start));
@@ -1109,7 +1135,10 @@ impl Committer {
         }
         rc.to(RC_4H);
         let found_h = match pre {
-            Some(c) if c.effect_done && lvl < 2 => c.effect || exec::hist_effect_hit_from(&reads.placed, s0, c.start),
+            Some(c) if c.effect_done && lvl < 2 => match &walk {
+                Some(w) if w.placed_on => c.effect || w.placed,
+                _ => c.effect || exec::hist_effect_hit_from(&reads.placed, s0, c.start),
+            },
             Some(c) if c.effect_done => {
                 let old = exec::hist_effect_hit(&reads.placed, s0);
                 let new = c.effect || exec::hist_effect_hit_from(&reads.placed, s0, c.start);

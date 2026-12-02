@@ -10122,7 +10122,11 @@ pub(super) const K_DIS: usize = 9;
 /// Level 5 and up: one-pass walks of a recorder's pre-check (passes, sets walked in them).
 pub(super) const K_FP: usize = 10;
 pub(super) const K_FP_SETS: usize = 11;
-pub(super) const K_N: usize = 12;
+/// Level 6 and up: one-walk-per-piece calls of the committer (calls, sets in them, entries walked).
+pub(super) const K_CW: usize = 12;
+pub(super) const K_CW_SETS: usize = 13;
+pub(super) const K_CW_ENTRIES: usize = 14;
+pub(super) const K_N: usize = 15;
 pub(super) static RCK_N: [AtomicU64; K_N] = [const { AtomicU64::new(0) }; K_N];
 
 pub(super) fn rck_add(i: usize, v: u64) {
@@ -10150,6 +10154,10 @@ pub(super) struct PreCheck {
     /// Lane RCK, `tune core2_rck` 3 and up: the first write at or after `p0` over the inputs of each version
     /// the piece made (id, hit), walked from the front under the same hold of the history lock.
     pub vin: Vec<(u64, Option<HistHit>)>,
+    /// Lane RCK, `tune core2_rck` 6 and up: the inputs of the versions in `vin` (same order) and their `p0`,
+    /// kept for the committer's one walk of the piece (`hist_piece_walk`). Empty below level 6.
+    pub vinp: Vec<super::ranges::Ranges>,
+    pub vp0: Vec<u64>,
 }
 
 /// What `hist_pre_pass` found (lane RCK, `tune core2_rck` 5 and up): the fields of `PreCheck` it makes, the
@@ -10293,7 +10301,84 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
     } else if effect {
         c3b_add(B_HIT_H, 1);
     }
-    PreCheck { start, hit, effect, effect_done, vin }
+    PreCheck { start, hit, effect, effect_done, vin, vinp: Vec::new(), vp0: Vec::new() }
+}
+
+/// What `hist_piece_walk` found (lane RCK, `tune core2_rck` 6 and up): per version of `PreCheck::vin` the first
+/// write after the recorder's walk (`vin`, None where the pre-check has its own hit), the same for the CPU reads
+/// (`cpu`) and for the placed ranges (`placed`, check 4h's test), and which of them were walked (`*_on`).
+/// `used` counts the versions `Version::why_not_inputs` decided from it.
+pub(super) struct PieceWalk {
+    pub vin: Vec<Option<HistHit>>,
+    pub vin_on: bool,
+    pub cpu: Option<HistHit>,
+    pub cpu_on: bool,
+    pub placed: bool,
+    pub placed_on: bool,
+    pub used: std::cell::Cell<u64>,
+}
+
+/// The committer's walks of one piece from the recorder's start (C3b) in one pass: the inputs of each version
+/// whose pre-check has no hit (`vins`), the CPU reads (`cpu`, check 4g, from `s0`) and the placed ranges
+/// (`placed`, check 4h, from `s0`), each given with its sequence. Each gets the hit `hist_find_from` would give
+/// it, from the same start. No sets: no lock, nothing counted.
+pub(super) fn hist_piece_walk(pre: &PreCheck, vins: bool, cpu: Option<(&super::ranges::Ranges, u64)>, placed: Option<(&super::ranges::Ranges, u64)>) -> PieceWalk {
+    let mut out = PieceWalk { vin: vec![None; pre.vin.len()], vin_on: vins, cpu: None, cpu_on: false, placed: false, placed_on: false, used: std::cell::Cell::new(0) };
+    let rck = super::tune::core2_rck();
+    let mut buf: Vec<(u64, u64)> = Vec::new();
+    let mut sets: Vec<ScanSet<'_>> = Vec::new();
+    let mut vk: Vec<usize> = Vec::new();
+    if vins {
+        for (k, e) in pre.vin.iter().enumerate() {
+            if e.1.is_none() {
+                let marked = hist_marked_buf(&pre.vinp[k], pre.vp0[k], &mut buf);
+                sets.push(ScanSet { reads: &pre.vinp[k], s0: pre.vp0[k], marked, effect: false, hit: None, live: false });
+                vk.push(k);
+            }
+        }
+    }
+    let mut ci = None;
+    if let Some((r, s0)) = cpu {
+        let marked = hist_marked_buf(r, s0, &mut buf);
+        ci = Some(sets.len());
+        sets.push(ScanSet { reads: r, s0, marked, effect: false, hit: None, live: false });
+    }
+    let mut pi = None;
+    if let Some((r, s0)) = placed {
+        let marked = hist_marked_buf(r, s0, &mut buf);
+        pi = Some(sets.len());
+        sets.push(ScanSet { reads: r, s0, marked, effect: true, hit: None, live: false });
+    }
+    if sets.is_empty() {
+        return out;
+    }
+    let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    let from = if pre.start.epoch == HIST_EPOCH.load(Ordering::Relaxed) { Some((pre.start.count.saturating_sub(HIST_POPPED.load(Ordering::Relaxed)) as usize).min(g.len())) } else { None };
+    let walked = hist_scan_multi(&g, from.unwrap_or(0), &mut sets);
+    drop(g);
+    HIST_WALKS[0].fetch_add(1, Ordering::Relaxed);
+    HIST_WALKS[1].fetch_add(walked, Ordering::Relaxed);
+    if from.is_some() {
+        c3b_add(B_START_WALKS, 1);
+        c3b_add(B_START_ENTRIES, walked);
+    }
+    if rck >= 6 {
+        rck_add(K_CW, 1);
+        rck_add(K_CW_SETS, sets.len() as u64);
+        rck_add(K_CW_ENTRIES, walked);
+    }
+    for (j, k) in vk.iter().enumerate() {
+        out.vin[*k] = sets[j].hit;
+    }
+    if let Some(i) = ci {
+        out.cpu = sets[i].hit;
+        out.cpu_on = true;
+    }
+    if let Some(i) = pi {
+        out.placed = sets[i].hit.is_some();
+        out.placed_on = true;
+    }
+    out
 }
 
 /// A recorder's pre-check still holds a start the history keeps (no `retain` prune or clear since).

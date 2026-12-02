@@ -106,6 +106,7 @@ pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) target0: Option<u64>,
     pub(in crate::gpu) clear_substitution: bool,
     pub(in crate::gpu) pipeline: Option<PipelineEvidence>,
+    pub(in crate::gpu) rank: super::rank::State,
 }
 
 impl DrawEvidence {
@@ -119,6 +120,7 @@ impl DrawEvidence {
             target0: None,
             clear_substitution: false,
             pipeline: None,
+            rank: super::rank::State::default(),
         }
     }
 }

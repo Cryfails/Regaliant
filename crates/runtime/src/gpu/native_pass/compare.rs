@@ -276,7 +276,7 @@ pub(super) fn publish(submitted: Arc<Submitted>, span: usize, mut settled: Settl
     witness::DROPS.fetch_add(1, Relaxed);
 }
 
-fn drain(epoch: u64) -> Counts {
+fn drain(epoch: u64, ranking: &mut super::rank::Ranking) -> Counts {
     let mut counts = Counts::new();
     let Some(inbox) = INBOX.get() else { return counts };
     let mut completed: Vec<_> = inbox.iter().filter_map(|slot| {
@@ -290,6 +290,7 @@ fn drain(epoch: u64) -> Counts {
     let mut completed = completed.into_iter().peekable();
     while let Some(mut record) = completed.next() {
         let id = record.settled.id();
+        let mut ambiguous = false;
         while completed.peek().is_some_and(|next| next.settled.id() == id) {
             let Some(replay) = completed.next() else { break };
             counts.repeated_invocations += 1;
@@ -301,12 +302,16 @@ fn drain(epoch: u64) -> Counts {
                 // Two submitted draws claim the same upper walk. Preserve all
                 // lower counts and withhold the disputed upper matches.
                 record.settled.withhold_pairs(JoinGap::RepeatedInvocation);
+                ambiguous = true;
             }
         }
         record.settled.price_matched();
         let walk = &record.submitted.spans[record.span].walk;
         if let Some(sample) = walk.sample {
             sample.record_counts(record.settled.issued(), record.settled.join().pairs.len() as u64);
+            if !ambiguous {
+                ranking.walk(sample.ordinal(), record.settled.members());
+            }
         }
         if let Some(predicted) = &walk.predicted {
             compare(predicted, &record.settled, &mut counts);
@@ -594,9 +599,11 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
     }
 }
 
-pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
+pub(super) fn render(epoch: u64, label: &str, rows: &mut String) -> u64 {
     let start = crate::gpu::flightrec::now();
-    let counts = drain(epoch);
+    let mut ranking = super::rank::Ranking::new();
+    let counts = drain(epoch, &mut ranking);
+    ranking.render(label, rows);
     let report_ticks = crate::gpu::flightrec::now().saturating_sub(start);
     let _ = write!(
         rows,

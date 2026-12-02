@@ -63,6 +63,10 @@ impl Sample {
         NonZeroU64::new((epoch << 32) | ordinal).map(Self)
     }
 
+    pub(super) fn ordinal(self) -> u32 {
+        self.0.get() as u32
+    }
+
     pub(super) fn mark(self, stage: Stage) {
         self.set(stage as usize);
     }

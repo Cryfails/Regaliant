@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
-use super::cost::{Group, ReadMeter, TickPair};
+use super::cost::{ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
 use super::game::{
     GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk, visible_at_entry,
 };
@@ -787,23 +787,23 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
     }
     let mapping = MAP_GEN.load(Acquire);
     let reset = OPEN_RESET.load(Acquire);
-    if kind == 1 && packet.checked_add(8) == Some(address) {
-        let reserved = SH_RESERVATION.with(|slot| {
-            let reserved = slot.get().filter(|record| {
-                record.packet == packet && record.mapping == mapping && record.reset == reset
-            })?;
-            slot.set(None);
-            Some(reserved.values)
-        });
-        if let Some(bytes) = reserved {
-            note_exposure(book, address, Some(bytes), WRITER_SH_VALUES);
-            return;
-        }
-    }
     let mut bytes = [0; 4];
-    let extent = copy_checked_walk(packet, &mut bytes, mapping).ok()
-        .and_then(|()| packet_payload_bytes(u32::from_le_bytes(bytes), kind));
-    note_exposure(book, address, extent, WRITER_EXPOSE);
+    let header = copy_checked_walk(packet, &mut bytes, mapping).ok()
+        .map(|()| u32::from_le_bytes(bytes));
+    let extent = header.and_then(|header| packet_payload_bytes(header, kind));
+    let typed = kind == 1 && packet.checked_add(8) == Some(address)
+        && header.is_some_and(|h| (h >> 8) & 0xff == crate::hle::libs::agc_cmd::op::SET_SH_REG)
+        && extent.is_some_and(|values| {
+            SH_RESERVATION.with(|slot| {
+                if slot.get() == Some(ShReservation { packet, values, mapping, reset }) {
+                    slot.set(None);
+                    true
+                } else {
+                    false
+                }
+            })
+        });
+    note_exposure(book, address, extent, if typed { WRITER_SH_VALUES } else { WRITER_EXPOSE });
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
@@ -907,6 +907,8 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     let _cost = TickPair::start(Group::WalkExit);
     let Some(book) = BOOK.get() else { return };
     book.count(EXITS, 1);
+    let timed = _cost.is_some();
+    let matching = ExitMeter::start(ExitPhase::Match, timed);
     let Some(producer) = producer() else { return };
     let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS + FRAME_BYTES) else {
         return;
@@ -914,6 +916,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     let open = book
         .open_slots(producer)
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
+    drop(matching);
     let Some(open) = open else { return };
     report::note_walk(open.id.epoch, true);
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
@@ -922,6 +925,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
             if let Some(sample) = open.sample { sample.mark(Stage::EmptySpan); }
         }
         Ok(Some(mut closed)) => {
+            let _publish = ExitMeter::start(ExitPhase::Publish, timed);
             if let Some(sample) = closed.sample { sample.mark(Stage::NoSubmission); }
             let first = book.closed_next.fetch_add(1, Relaxed) as usize;
             for step in 0..PROBES {
@@ -950,6 +954,8 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
 }
 
 fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Option<Closed>, Reject> {
+    let timed = meter.is_some();
+    let inputs_meter = ExitMeter::start(ExitPhase::Inputs, timed);
     if open.reset != OPEN_RESET.load(Acquire) {
         return Err(Reject::Cancelled);
     }
@@ -981,6 +987,7 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
             .unwrap_or((0, false)),
     };
     book.count(CANDIDATES, members);
+    drop(inputs_meter);
     if bytes.is_empty() {
         if empty {
             book.count(EMPTY, 1);
@@ -991,6 +998,7 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
     let mut shader_values = Vec::new();
     let mut writer_start = open.writer_start;
     if inputs.is_some() {
+        let _writers = ExitMeter::start(ExitPhase::Writers, timed);
         let end = book.writer_next.load(Acquire);
         book.scan_writers(writer_start, end, &bytes, Some(&mut shader_values))?;
         writer_start = end;
@@ -1411,6 +1419,21 @@ mod tests {
         }), Ok(()));
         assert!(busy);
         assert_eq!(slot.take_if(|_| true), Some(7));
+    }
+
+    #[test]
+    fn only_contained_sh_payloads_can_form_a_field_scope() {
+        let book = Book::new();
+        let begin = book.writer_next.load(Relaxed);
+        book.writer(0x1028, 0x1040, WRITER_SH_VALUES);
+        book.writer(0x1080, 0x1084, WRITER_EXPOSE);
+        let end = book.writer_next.load(Relaxed);
+        let mut values = Vec::new();
+        assert_eq!(book.scan_writers(begin, end, &(0x1000..0x1080), Some(&mut values)), Ok(()));
+        assert_eq!(values, vec![0x1028..0x1040]);
+        assert_eq!(book.scan_writers(begin, end, &(0x1000..0x1080), None), Err(Reject::LateFill));
+        assert_eq!(book.scan_writers(begin, end, &(0x1000..0x1084), Some(&mut Vec::new())), Err(Reject::LateFill));
+        assert_eq!(book.scan_writers(begin, end, &(0x1030..0x1080), Some(&mut Vec::new())), Err(Reject::LateFill));
     }
 
     #[test]

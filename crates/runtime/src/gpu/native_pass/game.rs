@@ -516,11 +516,12 @@ mod native_pass_visibility_tests {
     #[test]
     fn visible_sample_ignores_empty_masks_and_padding() {
         let words = ((1u64 << 8) | (1u64 << 63)).to_le_bytes();
-        let memory = GameMemory::new(&|address, out| {
+        let read = |address, out: &mut [u8]| {
             if address != 0x2000 { return None; }
             out.copy_from_slice(&words);
             Some(())
-        });
+        };
+        let memory = GameMemory::new(&read);
         let scope = GameScope { section: 0, mask: 0x2000, ctx: 0, draw_index: 0 };
         assert_eq!(visible_at_entry(&scope, &memory, 0), Some(false));
         assert_eq!(visible_at_entry(&scope, &memory, 8), Some(false));

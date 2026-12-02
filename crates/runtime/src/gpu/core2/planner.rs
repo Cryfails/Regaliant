@@ -87,6 +87,9 @@ struct Entry {
     block_kind: u8,
     barrier: bool,
     shape: bool,
+    /// Lane PASS: the piece holds a committer-packet run (`Piece::cpk`): once it is committed a recorder
+    /// may find a label or memory changed, as after a barrier piece.
+    cpk: bool,
 }
 
 /// The entry of a piece the planner publishes.
@@ -99,6 +102,7 @@ fn new_entry(piece: Arc<Piece>) -> Entry {
         hard_block: piece.hard_block,
         block_kind: piece.block_kind,
         barrier: piece.barrier,
+        cpk: piece.cpk > 0,
         shape: claimable_shape(&piece),
         piece,
         st: St::Planned,
@@ -591,7 +595,7 @@ fn fused_front(g: &mut Shared, gn: u64, f: &mut Fused) {
         if popped.as_ref().is_some_and(|e| e.block && !e.hard_block && e.lift.src == 0) {
             unlifted_sub();
         }
-        let recorders = popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier);
+        let recorders = popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier || e.cpk);
         drop(popped);
         finish_wake(recorders, g.pieces.len());
     }
@@ -767,7 +771,7 @@ pub fn finish(gn: u64) {
         }
         // (`tune core2_wake` 1: what recorders may now find changed: a blocking piece, a horizon or a barrier
         // piece went, which may have written a label a hold waits on.)
-        (popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier), g.pieces.len())
+        (popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier || e.cpk), g.pieces.len())
     };
     finish_wake(recorders, left);
 }
@@ -1596,6 +1600,11 @@ struct Open {
     smin: u64,
     /// The compute queues' versions known when it opened (`Piece::foreign`).
     fvers: Arc<[Arc<super::cplan::CVersion>]>,
+    /// Lane PASS (`core2_pass` 1): the committer-packet runs it holds ([at, next) and kind, `Piece::runs`),
+    /// whether the last packet was one (the run goes on), and how many runs (`cpk`).
+    cpk: u32,
+    runs: Vec<(u64, u64, u8)>,
+    in_run: bool,
 }
 
 /// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
@@ -1652,6 +1661,10 @@ struct Planner {
     hwin: u8,
     /// 0 normal; 2 the next command piece is the first behind a liftable hold; 1 the second.
     after_hold: u8,
+    /// Lane PASS: `tune core2_pass`, read once a submission (0 as before), and whether the packet being
+    /// walked is a blocking one, whose piece ends after it (`after`).
+    pass: u8,
+    cut_after: bool,
     /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
     pcount: bool,
     sh: [Sh; 2],
@@ -1805,6 +1818,8 @@ impl Planner {
             win: 0,
             hwin: 0,
             after_hold: 0,
+            pass: 0,
+            cut_after: false,
             pcount: false,
             sh: [Sh::default(); 2],
             frame: 0,
@@ -1840,6 +1855,8 @@ impl Planner {
         if self.lvl != 5 {
             self.hwin = 0;
         }
+        self.pass = super::super::tune::core2_pass().min(2) as u8;
+        self.cut_after = false;
         if !self.cpx {
             self.after_hold = 0;
         }
@@ -1922,16 +1939,63 @@ impl Planner {
     /// Opens the piece packet `at` goes into: a piece is either barrier packets (and the state
     /// between them) or commands (and state): the other kind of packet ends it.
     fn open_for(&mut self, at: u64, w: &WalkState, bar: bool, cmd: bool) {
-        if let Some(o) = &self.open {
-            if (bar && !o.barrier) || (cmd && o.barrier) {
-                self.close_open(at);
+        // (Lane PASS, `core2_pass` 1: a piece holds both kinds of packet, the committer-packet runs
+        // between its segments. What a packet asks of the cut is `route_before`.)
+        if self.pass == 0 {
+            if let Some(o) = &self.open {
+                if (bar && !o.barrier) || (cmd && o.barrier) {
+                    self.close_open(at);
+                }
             }
         }
         self.ensure_open(at, w);
         if let Some(o) = self.open.as_mut() {
-            if bar {
+            if bar && self.pass == 0 {
                 o.barrier = true;
             }
+        }
+    }
+
+    /// Lane PASS (`core2_pass` 1), before a packet joins a piece: a blocking packet is a piece of its own, so
+    /// the open piece ends here and ends again after the packet (`cut_after`, `after`); a committer packet
+    /// does not start a run in a piece that holds versions, or a run beyond `SEG_MAX`.
+    fn route_before(&mut self, rt: Route, at: u64) {
+        match rt {
+            Route::Block => {
+                self.close_open(at);
+                self.cut_after = true;
+            }
+            Route::Committer(_) => {
+                let Some(o) = self.open.as_ref() else { return };
+                if !o.versions.is_empty() {
+                    segment::sc_add(segment::SC_VER, 1);
+                    self.close_open(at);
+                } else if !o.in_run && o.cpk >= SEG_MAX {
+                    segment::sc_add(segment::SC_CAP, 1);
+                    self.close_open(at);
+                }
+            }
+            Route::Through => {}
+        }
+    }
+
+    /// Lane PASS, after the packet joined its piece: a committer packet starts a run in it or goes on with
+    /// the last one ([at, next), the kind of the packet that started it); any other packet ends the run.
+    fn route_after(&mut self, rt: Route, at: u64, next: u64) {
+        let Some(o) = self.open.as_mut() else { return };
+        match rt {
+            Route::Committer(kind) => {
+                if o.in_run {
+                    if let Some(r) = o.runs.last_mut() {
+                        r.1 = next;
+                    }
+                } else {
+                    o.cpk += 1;
+                    o.runs.push((at, next, kind as u8));
+                    o.in_run = true;
+                }
+            }
+            Route::Through | Route::Block => o.in_run = false,
         }
     }
 
@@ -1942,7 +2006,7 @@ impl Planner {
             ws.flip = None;
             let (svers, smin) = self.snapshot();
             let fvers = if super::cplan::wanted() { self.foreign_snap() } else { Arc::from(Vec::new()) };
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin, fvers });
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin, fvers, cpk: 0, runs: Vec::new(), in_run: false });
         }
     }
 
@@ -2166,6 +2230,10 @@ impl Planner {
         if o.sync {
             self.part += 1;
         }
+        if o.cpk > 0 && !o.versions.is_empty() {
+            // (Lane PASS: the version rule keeps this at 0.)
+            segment::sc_add(segment::SC_VER_CPK, 1);
+        }
         // (The versions it made now know their piece; the live list keeps the cut ones, which the
         // pieces that open next share.)
         let mut made = Vec::with_capacity(o.versions.len());
@@ -2203,10 +2271,10 @@ impl Planner {
             cost: o.cmds,
             walk_reads: o.reads,
             part,
-            barrier: o.barrier,
-            pass: 0,
-            cpk: 0,
-            runs: Vec::new(),
+            barrier: o.barrier && self.pass == 0,
+            pass: self.pass,
+            cpk: o.cpk as u16,
+            runs: o.runs,
             block: o.block || kind == PieceKind::Horizon,
             block_kind: if kind == PieceKind::Horizon { BK_HORIZON } else { o.block_kind },
             hard_block: o.hard || kind == PieceKind::Horizon,
@@ -2448,6 +2516,13 @@ impl Planner {
             }
             cp::CopyEval::Made { dst, words, from, program, hash } => {
                 copy::count(K_EVAL);
+                // (Lane PASS: no committer packet in a piece that makes a version; the open piece ends before
+                // this dispatch and the version goes to a new one.)
+                if self.pass != 0 && self.open.as_ref().is_some_and(|o| o.cpk > 0) {
+                    segment::sc_add(segment::SC_VER, 1);
+                    self.close_open(at);
+                    self.ensure_open(at, w);
+                }
                 let bytes = 4 * words.len() as u64;
                 // (The words of the versions this one replaces over the same destination: memory may
                 // hold one of them until this copy runs. Oldest first, at most 8.)
@@ -2520,7 +2595,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()) };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()), cpk: 0, runs: Vec::new(), in_run: false };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -2536,7 +2611,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()) };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()), cpk: 0, runs: Vec::new(), in_run: false };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.push_out(p);
     }
@@ -2588,6 +2663,7 @@ impl WalkSink for Planner {
                     // (A pop without a push: nothing to restore.)
                     self.sh_packet(Route::Through);
                     self.open_for(at, w, false, false);
+                    self.route_after(Route::Through, at, pkt.next);
                     return Step::Done;
                 }
                 _ => {}
@@ -2616,6 +2692,7 @@ impl WalkSink for Planner {
             op::WRITE_DATA if (p(0) >> 8) & 0xF == 0 => {
                 self.sh_packet(Route::Through);
                 self.open_for(at, w, true, false);
+                self.route_after(Route::Through, at, pkt.next);
                 Cp::core2_walk_write_regs(w, n, p);
                 return Step::Done;
             }
@@ -2640,7 +2717,13 @@ impl WalkSink for Planner {
         let class = if matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) { Cp::core2_classify_wait(opc, &self.own, p) } else { None };
         // (K1: how part A routes this packet, `segment::route`.)
         let sk = segment::route(opc, n, p, bar, class.as_ref().map(|c| c.tag));
+        if self.pass != 0 {
+            self.route_before(sk, at);
+        }
         self.open_for(at, w, bar, cmd);
+        if self.pass != 0 {
+            self.route_after(sk, at, pkt.next);
+        }
         // (Port private ops block the scan, except the markers and the context state: the
         // committer records them, so a recorder must not run ahead of them.)
         if opc == op::NOP && n >= 2 && p(0) == DS_MAGIC {
@@ -2781,6 +2864,11 @@ impl WalkSink for Planner {
             } else if self.cpx && self.after_hold > 0 && cap < piece_size {
                 CPX_CUT[(2 - self.after_hold) as usize].fetch_add(1, Ordering::Relaxed);
             }
+            self.close_open(pkt.next);
+        }
+        if self.cut_after {
+            // (Lane PASS: a blocking packet is a piece of its own.)
+            self.cut_after = false;
             self.close_open(pkt.next);
         }
         if self.pcount {

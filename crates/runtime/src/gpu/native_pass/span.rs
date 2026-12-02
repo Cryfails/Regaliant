@@ -1228,7 +1228,7 @@ impl OriginGuard {
     }
 
     pub(in crate::gpu) fn unproved_child() -> Option<Self> {
-        if !witnesses_active() {
+        if !super::witness::recording_packets() {
             return None;
         }
         INVOCATION.with(|slot| slot.replace(None).map(|previous| Self(Some(previous))))
@@ -1244,14 +1244,14 @@ impl Drop for OriginGuard {
 }
 
 pub(in crate::gpu) fn current_origin() -> Option<Invocation> {
-    if !witnesses_active() {
+    if !super::witness::recording_packets() {
         return None;
     }
     INVOCATION.with(|slot| slot.borrow().clone())
 }
 
 pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, usize)> {
-    if !witnesses_active() {
+    if !super::witness::recording_packets() {
         return None;
     }
     INVOCATION.with(|slot| {

@@ -207,6 +207,7 @@ pub(crate) mod code {
         // Before-window encoder price: component, slots, changing, iterations, ticks.
         pub(crate) const PRICE: u64 = 25;
         pub(crate) const GENERATED_STAGE: u64 = 26;
+        pub(crate) const SUBMIT_SEQUENCE: u64 = 27;
     }
 
     pub(crate) mod signature {
@@ -577,18 +578,24 @@ fn pin_detail(epoch: u32) -> Option<Scope> {
 pub(in crate::gpu) struct SubmitStamp {
     epoch: u32,
     tick: u64,
+    graphics_sequence: u64,
     _pin: Scope,
 }
 
 impl SubmitStamp {
-    pub(in crate::gpu) fn capture() -> Option<Self> {
+    pub(in crate::gpu) fn capture(graphics_sequence: u64) -> Option<Self> {
         let epoch = DETAIL_RECORD.load(Relaxed);
         let pin = pin_detail(epoch)?;
-        Some(Self { epoch, tick: now(), _pin: pin })
+        Some(Self { epoch, tick: now(), graphics_sequence, _pin: pin })
     }
 
     pub(in crate::gpu) fn row(&self, words: [u64; 8]) -> u64 {
-        emit_inner(Tag::Submit, 0, words, false, Some((self.epoch, self.tick)))
+        let stamp = Some((self.epoch, self.tick));
+        let id = emit_inner(Tag::Submit, 0, words, false, stamp);
+        if id != 0 && words[7] == code::disposition::ACCEPTED {
+            emit_inner(Tag::Words, id, [code::words::SUBMIT_SEQUENCE, 0, 1, self.graphics_sequence, U, U, U, U], false, stamp);
+        }
+        id
     }
 }
 
@@ -771,6 +778,13 @@ pub(crate) fn words(parent: u64, kind: u64, words: &[u64]) -> u64 {
 const REF_US: u64 = 500;
 const REF_GAP_US: u64 = 4 * REF_US;
 const REF_CAPACITY: usize = 65_536;
+const BOUNDARY_COUNT: usize = 10;
+const SCRATCH: usize = 256;
+// The flight recorder receipts, scratch and compact boundary table share
+// the original reference budget with the ordinary samples.
+const REF_SAMPLES: usize = REF_CAPACITY - SCRATCH - 32
+    - super::flightrec::MEASUREMENT_BYTES.div_ceil(std::mem::size_of::<Sample>());
+static REFERENCE_BURST: AtomicU32 = AtomicU32::new(0);
 const LEVEL_CHANGES: usize = 1_024;
 
 static FLIP_ACTIVE: AtomicU32 = AtomicU32::new(0);
@@ -799,14 +813,14 @@ struct Sample {
 impl Sample {
     fn read() -> Self {
         let tick_before = now();
-        let flip_before = super::FRAMES.load(Relaxed);
+        let flip_before = super::flightrec::accepted_sequence();
         let counts = [
             super::cp::DRAWS.load(Relaxed),
             super::cp::DISPATCHES.load(Relaxed),
             super::exec::draw::DRAWN.load(Relaxed),
             super::exec::EXECUTED.load(Relaxed),
         ];
-        let flip_after = super::FRAMES.load(Relaxed);
+        let flip_after = super::flightrec::accepted_sequence();
         Self { tick_before, flip_before, counts, flip_after, tick_after: now() }
     }
 
@@ -821,15 +835,38 @@ impl Sample {
 }
 
 struct StatusSample {
+    audit: [Option<execution::CounterSnapshot>; 2],
     before: Sample,
     after: Sample,
     draw: u64,
     dispatch: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Burst {
+    epoch: u32,
+    reset_sequence: u64,
+    frequency: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Bracket {
+    accepted: Option<super::flightrec::AcceptedFlip>,
+    sample_indices: [u64; 2],
+    width: u64,
+    reason: u64,
+}
+
+impl Bracket {
+    const UNSEEN: Self = Self { accepted: None, sample_indices: [U; 2], width: U, reason: 1 };
+}
+
 struct Reference {
     samples: Vec<Sample>,
     previous: Option<Sample>,
+    burst: Option<Burst>,
+    brackets: [Bracket; BOUNDARY_COUNT],
+    burst_cycles: u64,
     stop_tick: u64,
     capturing: bool,
     ended: bool,
@@ -838,7 +875,7 @@ struct Reference {
 
 impl Reference {
     fn new() -> Self {
-        let mut samples = vec![Sample::default(); REF_CAPACITY];
+        let mut samples = vec![Sample::default(); REF_SAMPLES];
         // Reserve the same resident buffer for every condition.
         for sample in samples.iter_mut().step_by(64) {
             unsafe { std::ptr::addr_of_mut!(sample.tick_before).write_volatile(0) };
@@ -847,15 +884,97 @@ impl Reference {
             unsafe { std::ptr::addr_of_mut!(last.tick_after).write_volatile(0) };
         }
         samples.clear();
-        Self { samples, previous: None, stop_tick: 0, capturing: false, ended: false, dropped: 0 }
+        Self {
+            samples, previous: None, burst: None, brackets: [Bracket::UNSEEN; BOUNDARY_COUNT],
+            burst_cycles: 0, stop_tick: 0, capturing: false, ended: false, dropped: 0,
+        }
     }
 
-    fn push(&mut self, sample: Sample) {
-        if self.samples.len() < REF_CAPACITY {
+    fn push(&mut self, sample: Sample) -> u64 {
+        if self.samples.last().is_some_and(|last| last.fields() == sample.fields()) {
+            return (self.samples.len() - 1) as u64;
+        }
+        if self.samples.len() < REF_SAMPLES {
+            let index = self.samples.len() as u64;
             self.samples.push(sample);
+            index
         } else {
             self.dropped += 1;
+            U
         }
+    }
+
+    fn bracket(&mut self, role: usize, accepted: Option<super::flightrec::AcceptedFlip>, before: Option<Sample>, after: Option<Sample>, frequency: u64) {
+        let mut bracket = Bracket { accepted, ..Bracket::UNSEEN };
+        bracket.sample_indices = [before.map_or(U, |s| self.push(s)), after.map_or(U, |s| self.push(s))];
+        if let (Some(a), Some(b)) = (before, after) {
+            bracket.width = b.tick_after.saturating_sub(a.tick_before);
+            if let Some(flip) = accepted {
+                bracket.reason = if bracket.sample_indices.contains(&U) {
+                    5 // reference bank full
+                } else if !bracket_candidate(a, b, flip, frequency) {
+                    4 // changed counters, unordered samples or too wide
+                } else {
+                    0
+                };
+            }
+        } else {
+            bracket.reason = if accepted.is_some() { 2 } else { 3 }; // scratch miss / record miss
+        }
+        self.brackets[role] = bracket;
+    }
+}
+
+fn sample_boundaries(reference: &Mutex<Reference>, burst: Burst, previous: Option<Sample>, first: Sample) {
+    let start_cycles = super::threadcpu::own_cycles();
+    let mut scratch = [Sample::default(); SCRATCH];
+    let mut written = 0usize;
+    if let Some(s) = previous.filter(|s| s.stable()) {
+        scratch[0] = s;
+        written += 1;
+    }
+    let mut role = 0;
+    let mut last = previous;
+    let mut first = Some(first);
+    while role < BOUNDARY_COUNT && REFERENCE_BURST.load(Acquire) == burst.epoch {
+        let sample = first.take().unwrap_or_else(Sample::read);
+        if !sample.stable() {
+            continue;
+        }
+        last = Some(sample);
+        // Seal every crossed role, including roles never sampled. A later
+        // useful pair cannot take the place of a missed fixed endpoint.
+        while role < BOUNDARY_COUNT {
+            let sequence = burst.reset_sequence + 1 + role as u64;
+            if sample.flip_before < sequence {
+                break;
+            }
+            let accepted = super::flightrec::accepted(sequence);
+            if sample.flip_before == sequence && accepted.is_some_and(|f| sample.tick_before < f.tick) {
+                break;
+            }
+            let after = (sample.flip_before == sequence).then_some(sample);
+            let before = accepted.and_then(|f| {
+                (written.saturating_sub(SCRATCH)..written).rev()
+                    .map(|i| scratch[i % SCRATCH])
+                    .find(|s| s.flip_after == sequence - 1 && s.tick_after <= f.tick)
+            });
+            let mut r = reference.lock().unwrap();
+            if REFERENCE_BURST.load(Acquire) != burst.epoch {
+                break;
+            }
+            r.bracket(role, accepted, before, after, burst.frequency);
+            role += 1;
+        }
+        scratch[written % SCRATCH] = sample;
+        written += 1;
+    }
+    let mut r = reference.lock().unwrap();
+    if r.burst.is_some_and(|b| b.epoch == burst.epoch) {
+        r.burst_cycles = super::threadcpu::own_cycles().saturating_sub(start_cycles);
+        r.previous = last;
+        r.burst = None;
+        REFERENCE_BURST.store(0, Release);
     }
 }
 
@@ -865,6 +984,12 @@ fn sampler() {
         let sample = Sample::read();
         {
             let mut r = reference.lock().unwrap();
+            if let Some(burst) = r.burst.filter(|b| REFERENCE_BURST.load(Acquire) == b.epoch) {
+                let previous = r.previous;
+                drop(r);
+                sample_boundaries(reference, burst, previous, sample);
+                continue;
+            }
             if r.capturing {
                 r.push(sample);
                 if r.stop_tick != 0 && sample.tick_before >= r.stop_tick {
@@ -874,7 +999,7 @@ fn sampler() {
             }
             r.previous = Some(sample);
         }
-        thread::sleep(Duration::from_micros(REF_US));
+        thread::park_timeout(Duration::from_micros(REF_US));
     }
 }
 
@@ -898,6 +1023,8 @@ pub(crate) fn reference(on: bool) -> Result<(), String> {
         if let Some(handle) = control.sampler.take() {
             SAMPLING.store(false, Release);
             super::flightrec::measurement_enable(false);
+            REFERENCE_BURST.store(0, Release);
+            handle.thread().unpark();
             handle.join().map_err(|_| "native reference sampler failed".to_owned())?;
             let mut r = REFERENCE.get().unwrap().lock().unwrap();
             r.previous = None;
@@ -924,8 +1051,8 @@ struct Window {
     reset_sequence: Option<u64>,
     report_tick: u64,
     stop_tick: u64,
-    queues_at_reset: Vec<u32>,
-    queues_at_stop: Vec<u32>,
+    queues_at_reset: Vec<(u32, u64, u64)>,
+    queues_at_stop: Vec<(u32, u64, u64)>,
     pre_status: Option<StatusSample>,
     post_status: Option<StatusSample>,
     invalid_level: bool,
@@ -967,6 +1094,7 @@ fn start_boot(boot_level: u64) {
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
     let _ = STORAGE.set(Storage::new());
     let _ = REFERENCE.set(Mutex::new(Reference::new()));
+    execution::init_accounts();
     let (revision, revision_kind) = build_revision();
     let mut changes = Vec::with_capacity(LEVEL_CHANGES);
     HISTORY_EPOCH.store(1, SeqCst);
@@ -1068,9 +1196,11 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
 
 pub(crate) fn profile_reset() -> bool {
     let Ok(mut c) = test_boot() else { return false };
+    let frequency = c.frequency;
+    let sampler = c.sampler.as_ref().map(|h| h.thread().clone());
     let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return false };
     if win.level != 0 {
-        win.queues_at_reset = super::queue_ids();
+        win.queues_at_reset = super::observe_queue_marks();
     }
     win.invalid_level = win.level != level();
     let origin = super::flightrec::measurement_origin();
@@ -1079,14 +1209,20 @@ pub(crate) fn profile_reset() -> bool {
 
     let mut reference = REFERENCE.get().unwrap().lock().unwrap();
     reference.samples.clear();
+    reference.brackets = [Bracket::UNSEEN; BOUNDARY_COUNT];
+    reference.burst_cycles = 0;
     reference.stop_tick = 0;
     reference.ended = false;
     reference.dropped = 0;
     reference.capturing = SAMPLING.load(Acquire);
-    if let Some(previous) = reference.previous.filter(|_| reference.capturing) {
-        reference.push(previous);
+    reference.burst = win.reset_sequence.map(|reset_sequence| Burst { epoch: win.epoch, reset_sequence, frequency });
+    if reference.burst.is_some() && reference.capturing {
+        REFERENCE_BURST.store(win.epoch, Release);
     }
     drop(reference);
+    if let Some(sampler) = sampler {
+        sampler.unpark();
+    }
 
     if win.level != 0 && !win.invalid_level {
         FLIP_COUNT.store(0, Relaxed);
@@ -1118,8 +1254,12 @@ pub(crate) fn status_before() -> Option<impl FnOnce(&str)> {
     let win = c.window.as_ref()?;
     let epoch = win.epoch;
     let before = Sample::read();
+    if win.level != 0 && win.stop_tick == 0 {
+        execution::prepare_status();
+    }
     drop(c);
     Some(move |status: &str| {
+        let audit = execution::take_status();
         let after = Sample::read();
         let parse = |s: &str| s.split_whitespace().next_back()?.parse().ok();
         let Some(line) = status.lines().find_map(|line| line.trim().strip_prefix("gpu exec: ")) else { return };
@@ -1127,7 +1267,7 @@ pub(crate) fn status_before() -> Option<impl FnOnce(&str)> {
         let Some(draw) = line.split_once(" draws executed").and_then(|(s, _)| parse(s)) else { return };
         let mut c = control.lock().unwrap();
         let Some(win) = c.window.as_mut().filter(|w| w.epoch == epoch && w.stop_tick == 0) else { return };
-        let sample = StatusSample { before, after, draw, dispatch };
+        let sample = StatusSample { audit, before, after, draw, dispatch };
         if win.reset_tick == 0 {
             win.pre_status = Some(sample);
         } else if win.report_tick != 0 {
@@ -1213,10 +1353,14 @@ pub(crate) fn stop() {
     // snapshot. History keeps accepting rows for the next window.
     std::sync::atomic::fence(SeqCst);
     if win.level != 0 {
-        win.queues_at_stop = super::queue_ids();
+        win.queues_at_stop = super::observe_queue_marks();
     }
     let mut r = REFERENCE.get().unwrap().lock().unwrap();
     r.stop_tick = win.stop_tick;
+    REFERENCE_BURST.store(0, Release);
+    if let Some(sampler) = &c.sampler {
+        sampler.thread().unpark();
+    }
 }
 
 pub(crate) const FILE_MAGIC: [u8; 8] = *b"DSNATOBS";
@@ -1371,11 +1515,15 @@ fn working_set_peak() -> u64 {
     }
 }
 
-fn bracket_candidate(a: Sample, b: Sample, frequency: u64) -> bool {
+fn bracket_candidate(a: Sample, b: Sample, flip: super::flightrec::AcceptedFlip, frequency: u64) -> bool {
     a.stable() && b.stable()
-        && a.flip_after.checked_add(1) == Some(b.flip_before)
+        && a.flip_after.checked_add(1) == Some(flip.sequence)
+        && b.flip_before == flip.sequence
+        && a.tick_before <= a.tick_after && a.tick_after <= flip.tick
+        && flip.tick <= b.tick_before && b.tick_before <= b.tick_after
+        && a.tick_after < b.tick_before
         && a.counts == b.counts
-        && b.tick_after.saturating_sub(a.tick_before) <= frequency.saturating_mul(REF_GAP_US) / 1_000_000
+        && b.tick_after - a.tick_before <= frequency.saturating_mul(REF_GAP_US) / 1_000_000
 }
 
 #[derive(Default)]
@@ -1398,33 +1546,27 @@ impl Bounds {
         }
     }
 
-    fn from_reference(win: &Window, samples: &[Sample]) -> Self {
+    fn from_reference(win: &Window, reference: &Reference) -> Self {
         let mut bounds = Self { first: U, last: U, trailing: U, ..Self::default() };
-        for pair in samples.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if !a.stable() || !b.stable() || a.flip_after == b.flip_before
-                || b.tick_before < win.reset_tick || a.tick_after > win.stop_tick
-            {
-                continue;
-            }
-            let seen = bounds.intervals;
-            if bounds.first == U {
-                bounds.first = b.flip_before;
-                bounds.first_tick = b.tick_after;
-            } else if seen < u64::from(win.flips) {
-                bounds.intervals += 1;
-                if bounds.intervals == u64::from(win.flips) {
-                    bounds.last = b.flip_before;
-                    bounds.last_tick = b.tick_after;
-                }
-            } else {
-                bounds.trailing = b.flip_before;
-                bounds.trailing_tick = b.tick_after;
-                break;
-            }
+        let Some(base) = win.reset_sequence else { return bounds };
+        let accepted = |role: usize| {
+            let sequence = base + 1 + role as u64;
+            reference.brackets[role].accepted.or_else(|| super::flightrec::accepted(sequence))
+                .filter(|f| f.tick >= win.reset_tick && f.tick <= win.stop_tick)
+        };
+        if let Some(first) = accepted(0) {
+            (bounds.first, bounds.first_tick) = (first.sequence, first.tick);
         }
+        if let Some(last) = accepted(8) {
+            (bounds.last, bounds.last_tick) = (last.sequence, last.tick);
+        }
+        if let Some(guard) = accepted(9) {
+            (bounds.trailing, bounds.trailing_tick) = (guard.sequence, guard.tick);
+        }
+        bounds.intervals = (1..9).filter(|&role| accepted(role - 1).is_some() && accepted(role).is_some()).count() as u64;
         bounds
     }
+
 }
 
 struct QueueEvidence {
@@ -1436,11 +1578,19 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
     // Queue flags: registered at reset, registered at stop, observed submit,
     // observed root, observed batch.
     let mut flags = BTreeMap::new();
-    for &queue in &win.queues_at_reset {
+    for &(queue, _, _) in &win.queues_at_reset {
         *flags.entry(u64::from(queue)).or_insert(0) |= 1;
     }
-    for &queue in &win.queues_at_stop {
-        *flags.entry(u64::from(queue)).or_insert(0) |= 2;
+    for &(queue, submitted, done) in &win.queues_at_stop {
+        let flag = flags.entry(u64::from(queue)).or_insert(0);
+        *flag |= 2;
+        if let Some(&(_, first_submit, first_done)) = win.queues_at_reset.iter().find(|q| q.0 == queue) {
+            if submitted != first_submit || done != first_done || first_submit != first_done {
+                *flag |= 32;
+            }
+        } else {
+            *flag |= 32;
+        }
     }
 
     let mut incomplete = 0;
@@ -1522,13 +1672,8 @@ fn metadata(
     let detail_drops = if win.level == 0 { [0; 5] } else { detail.bank.drops.fields() };
     let history_drops = if win.level == 0 { [0; 5] } else { history.bank.drops.fields() };
     let sites = crate::titlefix::native_sites().unwrap_or(&[]);
-    let candidate_count = reference.samples.windows(2)
-        .filter(|p| p[1].tick_after >= bounds.first_tick
-            && p[0].tick_before <= bounds.last_tick
-            && bracket_candidate(p[0], p[1], control.frequency))
-        .count() as u64;
-    // FRAMES has both graphics CP increments and VideoOut stores. None
-    // of its brackets alone can establish the accepted-flip controls.
+    let candidate_count = reference.brackets[..9].iter().filter(|b| b.reason == 0).count() as u64;
+    // Keep legacy diagnostics conservative until the v2 boundary table is written.
     let mut flags = queues.incomplete | incomplete::SHARED_FRAMES;
     if bounds.intervals != u64::from(win.flips) || bounds.trailing == U || win.reset_tick == 0 || win.report_tick == 0 {
         flags |= incomplete::FLIPS;
@@ -1610,7 +1755,7 @@ fn publish(
     dir: &Path, control: &Control, win: &Window, detail: &Prefixes<'_>,
     history: &Prefixes<'_>, reference: &Reference,
 ) -> Result<PathBuf, String> {
-    let bounds = if win.level == 0 { Bounds::from_reference(win, &reference.samples) } else { Bounds::from_cp() };
+    let bounds = if win.reset_sequence.is_some() { Bounds::from_reference(win, reference) } else { Bounds::from_cp() };
     let to_error = |e: std::io::Error| e.to_string();
     let metadata = metadata(control, win, &bounds, detail, history, reference).map_err(to_error)?;
     let header = Header {
@@ -1699,7 +1844,8 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
     // without holding its mutex while the file is serialized.
     let snapshot = Reference {
         samples: std::mem::take(&mut r.samples),
-        previous: None, stop_tick: r.stop_tick, capturing: false, ended: r.ended, dropped: r.dropped,
+        previous: None, burst: None, brackets: r.brackets, burst_cycles: r.burst_cycles,
+        stop_tick: r.stop_tick, capturing: false, ended: r.ended, dropped: r.dropped,
     };
     drop(r);
     let detail = Prefixes::capture(&storage.banks[DETAIL], U, win.level != 0);

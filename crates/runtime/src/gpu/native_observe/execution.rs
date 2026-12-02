@@ -1,6 +1,7 @@
 use super::{code, emit, level, Tag, U};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct Record {
@@ -132,4 +133,201 @@ pub(in crate::gpu) fn disposition(kind: u64, result: u64) {
             super::timing::member(id, U);
         }
     }
+}
+
+// These counters follow the recording thread's actual counter sites. A
+// queue's dedicated CP and its pool workers have a fixed source queue.
+struct Counter {
+    serial: AtomicU64,
+    epoch: AtomicU64,
+    queue: AtomicU64,
+    seed: AtomicU64,
+    sites: AtomicU64,
+    local: AtomicU64,
+    direct: AtomicU64,
+    ambiguous: AtomicU64,
+}
+
+impl Counter {
+    fn new() -> Self {
+        Self {
+            serial: AtomicU64::new(0), epoch: AtomicU64::new(0), queue: AtomicU64::new(U),
+            seed: AtomicU64::new(0), sites: AtomicU64::new(0), local: AtomicU64::new(0),
+            direct: AtomicU64::new(0), ambiguous: AtomicU64::new(0),
+        }
+    }
+
+    fn read(&self, epoch: u64, writer: u64) -> Option<Option<[u64; 8]>> {
+        let begin = self.serial.load(Acquire);
+        if begin % 2 != 0 {
+            return None;
+        }
+        let e = self.epoch.load(Relaxed);
+        let row = [
+            writer, self.queue.load(Relaxed), self.seed.load(Relaxed), self.sites.load(Relaxed),
+            self.local.load(Relaxed), self.direct.load(Relaxed), self.ambiguous.load(Relaxed), 0,
+        ];
+        std::sync::atomic::fence(Acquire);
+        (self.serial.load(Relaxed) == begin).then_some((e == epoch).then_some(row))
+    }
+}
+
+struct Writer {
+    counters: [Counter; 2],
+    logical: [[AtomicU64; 5]; 2],
+}
+
+struct Accounts {
+    writers: Box<[Writer]>,
+    next: AtomicUsize,
+    overflow: AtomicU64,
+}
+
+static ACCOUNTS: OnceLock<Accounts> = OnceLock::new();
+
+pub(super) fn init_accounts() {
+    ACCOUNTS.get_or_init(|| Accounts {
+        writers: (0..super::WRITERS).map(|_| Writer {
+            counters: std::array::from_fn(|_| Counter::new()),
+            logical: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+        }).collect(),
+        next: AtomicUsize::new(0),
+        overflow: AtomicU64::new(0),
+    });
+}
+
+thread_local! {
+    static ACCOUNT_WRITER: Cell<usize> = const { Cell::new(usize::MAX) };
+    static STATUS: std::cell::RefCell<Option<[Option<CounterSnapshot>; 2]>> = const { std::cell::RefCell::new(None) };
+}
+
+fn writer() -> Option<&'static Writer> {
+    let a = ACCOUNTS.get()?;
+    ACCOUNT_WRITER.with(|slot| {
+        let mut index = slot.get();
+        if index == usize::MAX {
+            index = a.next.fetch_add(1, Relaxed);
+            slot.set(index);
+            if index >= a.writers.len() {
+                a.overflow.fetch_add(1, Relaxed);
+            }
+        }
+        a.writers.get(index)
+    })
+}
+
+fn source_queue() -> u64 {
+    super::lower::Origin::current().map_or(U, |origin| origin.queue())
+}
+
+pub(in crate::gpu) struct CounterUpdate {
+    entry: &'static Counter,
+    serial: u64,
+}
+
+pub(in crate::gpu) fn counter_update(kind: usize, prior: u64) -> Option<CounterUpdate> {
+    let writer = writer()?;
+    let c = &writer.counters[kind];
+    let serial = c.serial.load(Relaxed);
+    c.serial.store(serial + 1, Relaxed);
+    std::sync::atomic::fence(Release);
+    let epoch = u64::from(super::history_epoch());
+    let queue = source_queue();
+    if c.epoch.load(Relaxed) != epoch {
+        c.epoch.store(epoch, Relaxed);
+        c.queue.store(queue, Relaxed);
+        c.seed.store(prior, Relaxed);
+        c.sites.store(0, Relaxed);
+        c.local.store(prior, Relaxed);
+        c.direct.store(0, Relaxed);
+        c.ambiguous.store(0, Relaxed);
+    }
+    if queue == U || c.queue.load(Relaxed) != queue || c.local.load(Relaxed) != prior {
+        c.ambiguous.store(1, Relaxed);
+    }
+    Some(CounterUpdate { entry: c, serial })
+}
+
+impl CounterUpdate {
+    pub(in crate::gpu) fn finish(self, sites: u64, local: u64, direct: u64) {
+        let c = self.entry;
+        c.sites.store(c.sites.load(Relaxed) + sites, Relaxed);
+        c.local.store(local, Relaxed);
+        c.direct.store(c.direct.load(Relaxed) + direct, Relaxed);
+        c.serial.store(self.serial + 2, Release);
+    }
+}
+
+pub(in crate::gpu) fn logical(kind: u64, implementation: u64, calls: u64) {
+    if kind > code::kind::DISPATCH {
+        return;
+    }
+    let Some(writer) = writer() else { return };
+    let row = &writer.logical[kind as usize];
+    row[0].fetch_add(1, Relaxed);
+    row[1].fetch_add(calls, Relaxed);
+    if implementation == code::implementation::FILL || implementation == code::implementation::CLEAR {
+        row[2].fetch_add(1, Relaxed);
+    }
+    if implementation == code::implementation::RUN_OPEN || implementation == code::implementation::APPEND {
+        row[3].fetch_add(1, Relaxed);
+    }
+    if source_queue() == U {
+        row[4].fetch_add(1, Relaxed);
+    }
+}
+
+pub(super) struct CounterSnapshot {
+    pub(super) rows: Vec<[u64; 8]>,
+    pub(super) logical: Vec<[u64; 6]>,
+    pub(super) precise: bool,
+}
+
+fn snapshot(kind: usize, epoch: u64) -> CounterSnapshot {
+    let a = ACCOUNTS.get().unwrap();
+    let mut result = CounterSnapshot { rows: Vec::new(), logical: Vec::new(), precise: a.overflow.load(Acquire) == 0 };
+    for (writer, entry) in a.writers.iter().enumerate() {
+        match entry.counters[kind].read(epoch, writer as u64) {
+            Some(Some(row)) => result.rows.push(row),
+            Some(None) => {}
+            None => result.precise = false,
+        }
+        let [total, calls, replaced, grouped, unknown] = std::array::from_fn(|i| entry.logical[kind][i].load(Relaxed));
+        if total != 0 {
+            result.logical.push([writer as u64, total, calls, replaced, grouped, unknown]);
+        }
+    }
+    result
+}
+
+fn projection(rows: &[[u64; 8]]) -> Vec<(u64, i128)> {
+    rows.iter().filter_map(|row| {
+        let published = i128::from(row[2]) + i128::from(row[3]) - i128::from(row[4]);
+        (published != 0).then_some((row[0], published))
+    }).collect()
+}
+
+pub(super) fn prepare_status() {
+    STATUS.with(|slot| slot.replace(Some([None, None])));
+}
+
+pub(super) fn take_status() -> [Option<CounterSnapshot>; 2] {
+    STATUS.with(|slot| slot.take().unwrap_or_default())
+}
+
+pub(in crate::gpu) fn status_counter(kind: usize, counter: &AtomicU64) -> u64 {
+    if level() == 0 {
+        return counter.load(Relaxed);
+    }
+    STATUS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(record) = slot.as_mut() else { return counter.load(Relaxed) };
+        let epoch = u64::from(super::history_epoch());
+        let mut before = snapshot(kind, epoch);
+        let value = counter.load(Relaxed);
+        let after = snapshot(kind, epoch);
+        before.precise &= after.precise && projection(&before.rows) == projection(&after.rows);
+        record[kind] = Some(before);
+        value
+    })
 }

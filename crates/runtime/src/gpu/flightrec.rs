@@ -858,6 +858,9 @@ impl<const N: usize> MeasurementSlot<N> {
     }
 }
 
+pub(super) const MEASUREMENT_BYTES: usize =
+    FLIPS * (std::mem::size_of::<MeasurementSlot<5>>() + std::mem::size_of::<MeasurementSlot<3>>());
+
 struct Measurement {
     accepted: Box<[MeasurementSlot<5>]>,
     presented: Box<[MeasurementSlot<3>]>,

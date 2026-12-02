@@ -8,6 +8,18 @@
 
 <p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest release</a></b> to play.</p>
 
+## What we are working on
+
+Today Regaliant works more like an emulator than a port. For every draw it reads the PS5 graphics commands the game wrote, looks up in the game's memory everything that draw points to, and rebuilds it for Vulkan on the processor. It also keeps two memories in step, the game's and the graphics card's, by copying and tracking.
+
+The goal is a native port. The game stays exactly as it is: its own tables, its own memory layout, its own draw and load calls. The PC learns to read them directly, instead of turning each draw into something else:
+
+- **Loading:** textures, models and shaders become graphics card objects once, when the game loads them, instead of being found again every frame.
+- **Drawing:** draws are taken from the game's own draw layer, above the PS5 graphics library, where the game still knows what each draw is.
+- **Memory:** small tables the game writes every frame are read in place by the card, large static data lives on the card, and card results are copied back only when the game really reads them.
+
+The first step only observes: a test build that checks that every draw and every resource of a frame passes through those points, before any rendering changes. Until the native path is faster, the current renderer stays the default, and it is the speed to beat.
+
 Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for Windows, and the game's graphics run on Vulkan.
 
 **You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).

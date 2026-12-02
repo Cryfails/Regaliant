@@ -52,6 +52,12 @@ static DIVERSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 // In each inline meter: hits, cycles, maximum. The patches use these offsets.
 static DIVERSION: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 
+static READER_DIVERSION: [[AtomicU64; 3]; 64] = [const { [const { AtomicU64::new(0) }; 3] }; 64];
+
+pub(super) fn reader_diversion_addresses(site: usize) -> (u64, u64) {
+    (DIVERSION_EPOCH.as_ptr() as u64, READER_DIVERSION[site][0].as_ptr() as u64)
+}
+
 /// The word that is nonzero from arm to the last cut of a level 1 window.
 /// The second family's entry hook is gated on its low half.
 pub(super) fn armed_address() -> u64 {

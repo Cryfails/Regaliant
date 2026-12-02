@@ -103,10 +103,29 @@ enum HookGate {
     Word { address: u64, mask: u32 },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GatedHandler {
+    Registers(extern "sysv64" fn(*const u64, u32)),
+    Arguments {
+        call: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]),
+        xmm: u8,
+        timing_mask: u32,
+    },
+}
+
+impl GatedHandler {
+    fn address(self) -> u64 {
+        match self {
+            Self::Registers(call) => call as usize as u64,
+            Self::Arguments { call, .. } => call as usize as u64,
+        }
+    }
+}
+
 pub(crate) struct GatedHook {
     pub(crate) rva: u64,
     pub(crate) len: usize,
-    pub(crate) handler: extern "sysv64" fn(*const u64, u32),
+    pub(crate) handler: GatedHandler,
     pub(crate) arg: u32,
     pub(crate) gate: Option<(u64, u32)>,
     pub(crate) timing: Option<(u64, u64)>,
@@ -293,7 +312,7 @@ impl<'a> Patcher<'a> {
     fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<u64, String> {
         let len = self.displaced_len(rel, ranges)?;
         let tramp_at = self.tramp_base + self.tramp_used as u64;
-        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None)?;
+        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None, None)?;
         self.divert(rel, len, &code, tramp_at)
     }
 
@@ -314,7 +333,11 @@ impl<'a> Patcher<'a> {
                 return Err(fault("trampoline out of rel32 range".into()));
             }
             let gate = site.gate.map(|(address, mask)| HookGate::Word { address, mask });
-            let code = self.hook_code(site.rva, site.len, tramp_at, site.handler as usize as u64, site.arg, gate, true, site.timing)
+            let code = self.hook_code(site.rva, site.len, tramp_at, site.handler.address(), site.arg, gate, true, site.timing,
+                match site.handler {
+                    GatedHandler::Registers(_) => None,
+                    GatedHandler::Arguments { xmm, timing_mask, .. } => Some((xmm, timing_mask)),
+                })
                 .map_err(fault)?;
             let end = used.checked_add(code.len()).ok_or_else(|| fault("trampoline extent overflow".into()))?;
             if end > self.tramp.len() {
@@ -329,13 +352,17 @@ impl<'a> Patcher<'a> {
         Ok(())
     }
 
-    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32)>) -> Result<Vec<u8>, String> {
         use iced_x86::code_asm::*;
         let at = self.base + rel;
         let back = at + len as u64;
+        if arguments.is_some() && !matches!(gate, Some(HookGate::Word { .. })) {
+            return Err("argument view requires a word gate".into());
+        }
+        let frame = if arguments.is_some() { 0x88 } else { 0x80 };
         let asm = || -> Result<Vec<u8>, IcedError> {
             let mut a = CodeAssembler::new(64)?;
-            a.lea(rsp, ptr(rsp - 0x80))?; // System V red zone
+            a.lea(rsp, ptr(rsp - frame))?; // System V red zone, then the optional gate spill
             let mut disabled = a.create_label();
             let mut replay = a.create_label();
             if let Some(gate) = gate {
@@ -363,6 +390,9 @@ impl<'a> Patcher<'a> {
                     a.cmp(dword_ptr(rax), 0)?;
                     a.jz(disabled)?;
                 }
+                if arguments.is_some() {
+                    a.mov(dword_ptr(rsp + 16), eax)?;
+                }
                 a.pop(rax)?;
                 a.popfq()?;
             }
@@ -371,11 +401,19 @@ impl<'a> Patcher<'a> {
             }
             a.pushfq()?;
             a.mov(rbx, rsp)?;
+            if arguments.is_some() {
+                a.mov(r12d, dword_ptr(rbx + 17 * 8))?;
+            }
             let state = if observe { crate::cullread::vector_state() } else { None };
             if let Some((epoch, _)) = timing {
                 // Guest GPRs and flags are already saved. The handler
                 // preserves r13 and r14 under the System V ABI.
                 let mut inactive = a.create_label();
+                if let Some((_, mask)) = arguments {
+                    a.xor(r13d, r13d)?;
+                    a.test(r12d, mask)?;
+                    a.jz(inactive)?;
+                }
                 a.mov(rax, epoch)?;
                 a.mov(r13, qword_ptr(rax))?;
                 a.test(r13, r13)?;
@@ -391,8 +429,25 @@ impl<'a> Patcher<'a> {
             crate::cullread::save_vector(&mut a, state)?;
             a.lea(rdi, ptr(rbx + 8))?;
             a.mov(esi, arg)?;
+            if let Some((mask, _)) = arguments {
+                a.mov(edx, r12d)?;
+                if mask == 0 {
+                    a.xor(ecx, ecx)?;
+                } else {
+                    a.sub(rsp, 8 * 16)?;
+                    for (i, reg) in [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7].into_iter().enumerate() {
+                        if mask & (1 << i) != 0 {
+                            a.movdqu(ptr(rsp + (i * 16) as i32), reg)?;
+                        }
+                    }
+                    a.mov(rcx, rsp)?;
+                }
+            }
             a.mov(rax, handler)?;
             a.call(rax)?;
+            if arguments.is_some_and(|(mask, _)| mask != 0) {
+                a.add(rsp, 8 * 16)?;
+            }
             crate::cullread::restore_vector(&mut a, state)?;
             if let Some((epoch, totals)) = timing {
                 let mut inactive = a.create_label();
@@ -430,13 +485,13 @@ impl<'a> Patcher<'a> {
             for r in [rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15] {
                 a.pop(r)?;
             }
-            a.lea(rsp, ptr(rsp + 0x80))?;
+            a.lea(rsp, ptr(rsp + frame))?;
             if gate.is_some() {
                 a.jmp(replay)?;
                 a.set_label(&mut disabled)?;
                 a.pop(rax)?;
                 a.popfq()?;
-                a.lea(rsp, ptr(rsp + 0x80))?;
+                a.lea(rsp, ptr(rsp + frame))?;
                 a.set_label(&mut replay)?;
             }
             let start = (at - self.base) as usize;
@@ -663,7 +718,7 @@ mod native_pass_diversion_tests {
         let code = patcher.hook_code(
             0, 6, 0x2000, 0x4000, 0,
             Some(HookGate::Word { address: 0x3000, mask: 1 }),
-            true, Some((0x3100, 0x3200)),
+            true, Some((0x3100, 0x3200)), None,
         ).unwrap();
         assert_eq!(code.windows(2).filter(|bytes| *bytes == [0x0f, 0x31]).count(), 2);
         assert!(code.windows(6).any(|bytes| bytes == patcher.image));

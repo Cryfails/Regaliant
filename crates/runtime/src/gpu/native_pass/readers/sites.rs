@@ -1,0 +1,326 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use crate::patch::{GatedHandler, GatedHook, Patcher};
+use crate::titlefix::fnv1a;
+
+use super::super::{cost, statefn};
+
+pub(super) const CAPTURE: u32 = 1;
+const COUNTER: u32 = 2;
+const ENABLES: u32 = CAPTURE | COUNTER;
+const FLAGS: u32 = 2;
+pub(super) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
+pub(super) const MAX_SITES: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Abi {
+    pub(super) xmm: u8,
+    pub(super) prologue_stack_bytes: u16,
+}
+
+pub(super) struct HookArgs<'a> {
+    regs: &'a [u64; 16],
+    vectors: *const [u8; 16],
+    abi: Abi,
+    pub(super) epoch: u64,
+    pub(super) site: u64,
+}
+
+impl HookArgs<'_> {
+    pub(super) fn gpr(&self, index: usize) -> u64 {
+        self.regs[index]
+    }
+
+    pub(super) fn entry_rsp(&self) -> Option<u64> {
+        // The saved stack register follows the red zone, gate word and
+        // eleven pushes. The declaration supplies any title prologue pushes.
+        self.regs[4].checked_add(0x88 + 11 * 8 + u64::from(self.abi.prologue_stack_bytes))
+    }
+
+    pub(super) fn xmm(&self, index: usize) -> Option<[u8; 16]> {
+        if index >= 8 || self.abi.xmm & (1 << index) == 0 {
+            return None;
+        }
+        // The trampoline copied this lane into its frame for this callback.
+        Some(unsafe { self.vectors.add(index).read_unaligned() })
+    }
+}
+
+pub(super) type Handler = fn(&HookArgs<'_>);
+
+#[derive(Clone, Copy)]
+pub(super) struct Fingerprint {
+    pub(super) rva: u64,
+    pub(super) len: usize,
+    pub(super) hash: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    pub(super) code: Fingerprint,
+    pub(super) abi: Abi,
+    pub(super) handler: Handler,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Sites {
+    pub(super) name: &'static str,
+    pub(super) hooks: &'static [Site],
+    pub(super) callers: &'static [Fingerprint],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Refusal {
+    pub(super) group: &'static str,
+    pub(super) rva: u64,
+    pub(super) reason: String,
+}
+
+struct Physical {
+    code: Fingerprint,
+    abi: Abi,
+    gate: AtomicU32,
+    counter: Option<u32>,
+    subscribers: Vec<(&'static str, Handler)>,
+}
+
+pub(super) struct Registry {
+    physical: Vec<Box<Physical>>,
+    pub(super) refused: Vec<Refusal>,
+    pub(super) instance: Result<(), (u64, String)>,
+}
+
+static REGISTRY: OnceLock<Registry> = OnceLock::new();
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn registry() -> Option<&'static Registry> {
+    REGISTRY.get()
+}
+
+impl Registry {
+    pub(super) fn sites(&self) -> impl Iterator<Item = (usize, u64, bool)> + '_ {
+        self.physical.iter().enumerate().map(|(i, site)| (i, site.code.rva, !site.subscribers.is_empty()))
+    }
+
+    pub(super) fn group_installed(&self, group: &str) -> bool {
+        !self.refused.iter().any(|failed| failed.group == group)
+    }
+}
+
+pub(crate) struct Plan {
+    admitted: Vec<Sites>,
+    refused: Vec<Refusal>,
+}
+
+fn matches(image: &[u8], code: Fingerprint) -> bool {
+    let Ok(rva) = usize::try_from(code.rva) else { return false };
+    rva.checked_add(code.len).and_then(|end| image.get(rva..end)).map(fnv1a) == Some(code.hash)
+}
+
+fn overlaps(a: Fingerprint, b: (u64, usize)) -> bool {
+    a.rva < b.0.saturating_add(b.1 as u64) && b.0 < a.rva.saturating_add(a.len as u64)
+}
+
+fn validate(
+    image: &[u8], reserved: &[(u64, usize)], group: Sites,
+) -> Result<(), Refusal> {
+    let fail = |rva, reason: &str| Refusal { group: group.name, rva, reason: reason.into() };
+    for &caller in group.callers {
+        if !matches(image, caller) {
+            return Err(fail(caller.rva, "caller fingerprint mismatch"));
+        }
+    }
+    for (i, site) in group.hooks.iter().enumerate() {
+        let code = site.code;
+        if !matches(image, code) {
+            return Err(fail(code.rva, "site fingerprint mismatch"));
+        }
+        if reserved.iter().any(|&span| overlaps(code, span)) {
+            return Err(fail(code.rva, "overlap with existing title hook"));
+        }
+        for prior in &group.hooks[..i] {
+            if !overlaps(code, (prior.code.rva, prior.code.len)) {
+                continue;
+            }
+            if let Some(reason) = conflict(site, prior.code, prior.abi) {
+                return Err(fail(code.rva, reason));
+            }
+            return Err(fail(code.rva, "duplicate site in group"));
+        }
+    }
+    Ok(())
+}
+
+fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
+    if site.code.rva != code.rva || site.code.len != code.len {
+        Some("partially overlapping hook spans")
+    } else if site.code.hash != code.hash || site.abi != abi {
+        Some("incompatible shared hook ABI or fingerprint")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
+    let mut plan = Plan { admitted: Vec::new(), refused: Vec::new() };
+    for group in super::site_groups() {
+        match validate(image, reserved, group) {
+            Ok(()) => plan.admitted.push(group),
+            Err(failed) => plan.refused.push(failed),
+        }
+    }
+    plan
+}
+
+fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
+    GatedHook {
+        rva: physical.code.rva,
+        len: physical.code.len,
+        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, timing_mask: CAPTURE },
+        arg: index as u32,
+        gate: Some((physical.gate.as_ptr() as u64, ENABLES)),
+        timing: timed.then(|| cost::reader_diversion_addresses(index)),
+    }
+}
+
+fn add_group(
+    p: &mut Patcher<'_>, ranges: &[(u64, u64)], registry: &mut Registry, group: Sites,
+) -> Result<(), Refusal> {
+    let mut additions = Vec::new();
+    let mut subscriptions = Vec::new();
+    let start = registry.physical.len();
+    let fail = |rva, reason| Refusal { group: group.name, rva, reason };
+    for site in group.hooks {
+        let code = site.code;
+        let existing = registry.physical.iter().position(|prior|
+            overlaps(code, (prior.code.rva, prior.code.len)));
+        let index = if let Some(index) = existing {
+            let prior = &registry.physical[index];
+            if let Some(reason) = conflict(site, prior.code, prior.abi) {
+                return Err(fail(code.rva, reason.into()));
+            }
+            index
+        } else {
+            let index = start + additions.len();
+            if index >= MAX_SITES {
+                return Err(fail(code.rva, "physical site capacity exhausted".into()));
+            }
+            additions.push(Box::new(Physical {
+                code, abi: site.abi, gate: AtomicU32::new(0), counter: None, subscribers: Vec::new(),
+            }));
+            index
+        };
+        subscriptions.push((index, site.handler));
+    }
+    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, true)).collect();
+    p.hook_group(ranges, &hooks).map_err(|(rva, reason)| fail(rva, reason))?;
+    registry.physical.extend(additions);
+    for (index, handler) in subscriptions {
+        registry.physical[index].subscribers.push((group.name, handler));
+    }
+    Ok(())
+}
+
+pub(crate) fn install_sites(
+    p: &mut Patcher<'_>, ranges: &[(u64, u64)], plan: Plan, counters: bool,
+    instance: Result<(), (u64, String)>,
+) {
+    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance };
+    if counters {
+        let physical: Vec<_> = statefn::OFFSETS.iter().enumerate().map(|(index, &rva)| {
+            let code = Fingerprint { rva, len: 6, hash: 0x82d75a35aabe38aa };
+            let abi = plan.admitted.iter().flat_map(|group| group.hooks)
+                .find(|site| site.code.rva == rva && site.code.len == 6 && site.code.hash == code.hash)
+                .map_or(Abi::default(), |site| site.abi);
+            Box::new(Physical { code, abi, gate: AtomicU32::new(0), counter: Some(index as u32), subscribers: Vec::new() })
+        }).collect();
+        let hooks: Vec<_> = physical.iter().enumerate().map(|(i, site)| hook(site, i, true)).collect();
+        if p.hook_group(ranges, &hooks).is_ok() {
+            registry.physical = physical;
+            statefn::installed();
+        }
+    }
+    for group in plan.admitted {
+        if let Err(failed) = add_group(p, ranges, &mut registry, group) {
+            registry.refused.push(failed);
+        }
+    }
+    let _ = REGISTRY.set(registry);
+}
+
+pub(super) fn epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
+
+pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool, disabled: &[u64]) {
+    let Some(registry) = registry() else { return };
+    EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
+    for site in &registry.physical {
+        let read = capture && !site.subscribers.is_empty() && !disabled.contains(&site.code.rva);
+        let count = counters && site.counter.is_some();
+        let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER;
+        if flags != 0 {
+            site.gate.store((epoch as u32) << FLAGS | flags, Ordering::Release);
+        }
+    }
+}
+
+pub(in crate::gpu::native_pass) fn end(epoch: u64) {
+    let _ = EPOCH.compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Relaxed);
+    if let Some(registry) = registry() {
+        let tag = (epoch as u32) << FLAGS;
+        for site in &registry.physical {
+            let _ = site.gate.fetch_update(Ordering::Release, Ordering::Relaxed, |word|
+                (word & !ENABLES == tag && word != 0).then_some(0));
+        }
+    }
+}
+
+pub(in crate::gpu::native_pass) fn stop() {
+    EPOCH.store(0, Ordering::Release);
+    if let Some(registry) = registry() {
+        for site in &registry.physical {
+            site.gate.store(0, Ordering::Release);
+        }
+    }
+}
+
+extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) {
+    let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return };
+    if gate & COUNTER != 0 && let Some(counter) = site.counter {
+        statefn::hit(regs, counter);
+    }
+    let tag = u64::from(gate >> FLAGS);
+    if gate & CAPTURE == 0 || epoch() != tag {
+        return;
+    }
+    // The trampoline keeps the bank and vector copies live until return.
+    let regs = unsafe { &*regs.cast::<[u64; 16]>() };
+    let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
+    for (_, handler) in &site.subscribers {
+        handler(&args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_fingerprint_refuses_the_entire_group_with_the_site() {
+        fn handler(_: &HookArgs<'_>) {}
+        static HOOKS: [Site; 2] = [
+            Site { code: Fingerprint { rva: 0, len: 5, hash: 0xe4bc4fd9252be94f },
+                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler },
+            Site { code: Fingerprint { rva: 5, len: 5, hash: 1 },
+                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler },
+        ];
+        let mut hooks = HOOKS;
+        hooks[0].code.hash = fnv1a(&[0; 5]);
+        let group = Sites { name: "test", hooks: Box::leak(Box::new(hooks)), callers: &[] };
+        assert_eq!(validate(&[0; 10], &[], group), Err(Refusal {
+            group: "test", rva: 5, reason: "site fingerprint mismatch".into(),
+        }));
+    }
+}

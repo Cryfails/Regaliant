@@ -11,6 +11,7 @@ mod game;
 mod members;
 pub(super) mod witness;
 mod predict;
+pub(crate) mod readers;
 mod tables;
 pub(super) mod price;
 pub(super) mod rank;

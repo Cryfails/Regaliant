@@ -11,6 +11,7 @@ const CAPACITY: usize = 4096;
 struct Row {
     status: AtomicU64,
     counts: AtomicU64,
+    payload: AtomicU64,
 }
 
 static SAMPLES: OnceLock<Box<[Row]>> = OnceLock::new();
@@ -43,6 +44,7 @@ pub(super) fn prepare() {
     SAMPLES.get_or_init(|| (0..CAPACITY).map(|_| Row {
         status: AtomicU64::new(0),
         counts: AtomicU64::new(0),
+        payload: AtomicU64::new(0),
     }).collect());
 }
 
@@ -81,6 +83,15 @@ impl Sample {
         });
     }
 
+    pub(super) fn record_payload(self, first_word: u32) {
+        let word = self.0.get();
+        let epoch = word >> 32;
+        let slot = &SAMPLES.get().unwrap()[word as u32 as usize];
+        let _ = slot.payload.fetch_update(Relaxed, Relaxed, |prior| {
+            (prior >> 32 < epoch).then_some((epoch << 32) | u64::from(first_word))
+        });
+    }
+
     fn set(self, status: usize) {
         let word = self.0.get();
         let epoch = word >> 32;
@@ -88,7 +99,8 @@ impl Sample {
         let _ = slot.status.fetch_update(Relaxed, Relaxed, |prior| {
             // Replays can finish out of order. Keep the furthest evidence.
             let previous = prior as u32;
-            (prior >> 32 == epoch && previous != Stage::WithMembers as u32 && previous < status as u32)
+            (prior >> 32 == epoch && previous != Stage::WithMembers as u32
+                && (previous < status as u32 || status == Stage::WithMembers as usize))
                 .then_some((epoch << 32) | status as u64)
         });
     }
@@ -114,8 +126,14 @@ pub(super) fn render(out: &mut String, label: &str, epoch: u64, sampled: u64) {
             };
             issued_total += issued;
             matched_total += matched;
+            let payload = row.map_or(0, |row| row.payload.load(Relaxed));
+            let raw = if payload >> 32 == epoch {
+                format!("{:#x}", payload as u32)
+            } else {
+                "unavailable".to_owned()
+            };
             let _ = writeln!(samples_out,
-                "NPASS MEMBER_WALK label={label} ordinal={i} issued={issued} matched={matched}");
+                "NPASS MEMBER_WALK label={label} ordinal={i} issued={issued} matched={matched} class2_payload_first={raw}");
         } else {
             untracked += 1;
         }
@@ -143,6 +161,8 @@ mod tests {
         let rejected = Sample::start(17, 0).unwrap();
         rejected.reject(Reject::LateFill);
         let committed = Sample::start(17, 1).unwrap();
+        committed.reject(Reject::WriterGap);
+        committed.record_payload(0x17);
         committed.mark(Stage::WithMembers);
         committed.record_counts(5, 4);
         committed.record_counts(6, 0);
@@ -158,6 +178,6 @@ mod tests {
         assert!(row.contains("zero_pending_settlement=0 "));
         assert!(row.contains("zero_sample_untracked=1 "));
         assert!(row.contains("issued=5 matched=4"));
-        assert!(row.contains("ordinal=1 issued=5 matched=4"));
+        assert!(row.contains("ordinal=1 issued=5 matched=4 class2_payload_first=0x17"));
     }
 }

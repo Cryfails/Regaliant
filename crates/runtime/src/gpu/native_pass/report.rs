@@ -100,7 +100,7 @@ fn render_late(out: &mut String, label: &str, epoch: u64) {
         if word >> 32 == epoch { u64::from(word as u32) } else { 0 }
     });
     let sum = |i| counts.iter().skip(i).step_by(LATE_STRIDE).sum::<u64>();
-    let _ = write!(out, "NPASS LATE label={label} unit=walk_site");
+    let _ = write!(out, "NPASS LATE label={label} unit=walk_scan");
     for (site, name) in WRITER_SITES.iter().enumerate() {
         let base = site * LATE_STRIDE;
         let _ = write!(out, " site_{name}={} unknown_{name}={} gap_{name}={}",

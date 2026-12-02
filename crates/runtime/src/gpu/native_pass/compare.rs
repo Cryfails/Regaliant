@@ -498,6 +498,22 @@ mod tests {
     }
 
     #[test]
+    fn bounded_late_write_leaves_the_positional_member_comparable() {
+        let predicted = prediction(true);
+        let origin = super::super::span::edited_fixture_origin(predicted.clone());
+        assert_eq!(origin.span_index(0x1000, 5), Some(0));
+        assert_eq!(origin.span_index(0x1004, 5), None);
+        let mut packet = lower(0);
+        packet.occurrence.invocation = origin.number;
+        let settled = SettledWalk::fixture(true, vec![packet]);
+        let mut counts = Counts::new();
+        compare(&predicted, &settled, &mut counts);
+        assert_eq!(matched(&predicted, &settled), 1);
+        assert_eq!(counts.issued, 1);
+        assert_eq!(counts.leaves[1].equal, 1);
+    }
+
+    #[test]
     fn command_only_instance_location_stays_unreadable_with_a_legacy_receipt() {
         let mut legacy = lower(0);
         legacy.operands.instance_location = Some(0x8c);

@@ -453,7 +453,7 @@ impl ControlPoll {
         }
         let mut words = line.split_whitespace();
         match (words.next(), words.next()) {
-            (Some("native"), Some("arm")) | (Some("profile"), _) => true,
+            (Some("native"), Some("arm" | "preflight")) | (Some("profile"), _) => true,
             (Some("native"), Some("reference")) => words.next() == Some("on"),
             (Some("tune"), Some("native_observe" | "native_observe_mask")) => words.next().is_some_and(|value| value != "0"),
             (Some("note"), Some("ak")) => words.next() == Some("done"),

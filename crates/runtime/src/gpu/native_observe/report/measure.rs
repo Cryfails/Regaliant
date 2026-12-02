@@ -206,6 +206,8 @@ impl Boot {
         let mut published_in_order = true;
         let mut done = false;
         let mut arms = vec![false; conditions.len()];
+        let mut before_status = vec![false; conditions.len()];
+        let mut preflights = vec![false; conditions.len()];
         for line in log.lines() {
             if let Some(host) = line.split_once("][host] I: ").map(|p| p.1) {
                 if let Some(note) = host.strip_prefix("control: note ak ") {
@@ -262,6 +264,16 @@ impl Boot {
                     if host.strip_prefix(arm.as_str()).is_some_and(|n| n.parse::<u64>().is_ok()) {
                         published_in_order &= !arms[i] && (i == 0 || result.final_files[i - 1].is_some());
                         arms[i] = true;
+                    } else if let Some(command) = host.strip_prefix("control: 'native preflight ")
+                        .and_then(|s| s.split_once("' at flip ").map(|(command, _)| command))
+                    {
+                        let expected = super::super::scheduled_preflight(series, conditions[i].label);
+                        let valid = arms[i] && !before_status[i] && !result.armed_and_reset[i] && !preflights[i]
+                            && expected.is_some_and(|k| command == format!("{} 8", k.name()));
+                        published_in_order &= valid;
+                        preflights[i] = true;
+                    } else if host.starts_with("control: 'status' at flip ") && arms[i] && !result.armed_and_reset[i] {
+                        before_status[i] = true;
                     } else if host.strip_prefix("control: 'profile reset' at flip ").is_some_and(|n| n.parse::<u64>().is_ok()) {
                         published_in_order &= !result.armed_and_reset[i] && arms[i];
                         result.armed_and_reset[i] = true;
@@ -350,6 +362,43 @@ mod log_tests {
         assert_eq!(boot.build.as_deref(), Some(id));
         assert_eq!(boot.csv[0].as_deref(), Some("flightrec-6046.csv"));
         assert!(!parse(format!("{done}\n{published}")).published_in_order);
+    }
+
+    #[test]
+    fn entry_series_focus_and_dump_order_include_x_and_e() {
+        let host = "[1][host] I:";
+        let mut log = format!("startup
+{host} runtime (build 1CF1C8B0C7A74F2DADAE18A892004DA81)
+{host} control: note ak view v06 sec6
+");
+        let mut focus = String::from("stretch,yes,no
+");
+        let schedule = ["X", "E", "A", "O", "A2", "S", "A3"];
+        for (i, label) in schedule.into_iter().enumerate() {
+            writeln!(log, "{host} control: note ak start v06 {label} 1").unwrap();
+            if i != 0 {
+                writeln!(log, "{host} control: native capture native-{}.obs", schedule[i - 1]).unwrap();
+            }
+            writeln!(log, "{host} control: 'native arm {label} 8' at flip 100").unwrap();
+            if label == "S" {
+                writeln!(log, "{host} control: 'native preflight packets 8' at flip 100").unwrap();
+            }
+            writeln!(log, "{host} control: 'status' at flip 102").unwrap();
+            writeln!(log, "{host} control: 'profile reset' at flip 103").unwrap();
+            writeln!(log, "{host} control: note ak end v06 {label} 1").unwrap();
+            writeln!(focus, "v06|{label}|1,0,1").unwrap();
+        }
+        writeln!(log, "{host} control: native capture native-A3.obs
+{host} control: note ak done").unwrap();
+        let boot = Boot::from_log(&log, Some(&focus), "4-2");
+        assert_eq!(boot.series, Series::EntryCoverage);
+        assert_eq!(boot.series.label_index("A"), Some(2));
+        assert_eq!(boot.focus, Some(false));
+        assert!(boot.notes && boot.published_in_order);
+        let mixed = focus.replace("v06|E|1,0,1", "v06|E|1,1,0");
+        assert_eq!(Boot::from_log(&log, Some(&mixed), "4-2").focus, None);
+        let unexpected = log.replace("native preflight packets 8", "native preflight hits 8");
+        assert!(!Boot::from_log(&unexpected, Some(&focus), "4-2").published_in_order);
     }
 
     #[test]

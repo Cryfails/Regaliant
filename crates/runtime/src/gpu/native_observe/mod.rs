@@ -1068,10 +1068,11 @@ const REF_GAP_US: u64 = 4 * REF_US;
 const REF_CAPACITY: usize = 65_536;
 const BOUNDARY_COUNT: usize = 10;
 const SCRATCH: usize = 256;
-// The flight recorder receipts, scratch and compact boundary table share
-// the original reference budget with the ordinary samples.
-const REF_SAMPLES: usize = REF_CAPACITY - SCRATCH - 32
-    - super::flightrec::MEASUREMENT_BYTES.div_ceil(std::mem::size_of::<Sample>());
+// The reference bank pays for both scratch rings and receipt records.
+const REF_AUX_BYTES: usize = super::flightrec::MEASUREMENT_BYTES
+    + std::mem::size_of::<Mutex<Reference>>() + std::mem::size_of::<Reference>()
+    + 2 * std::mem::size_of::<EdgeSamples>() + std::mem::size_of::<[EdgePair; BOUNDARY_COUNT]>();
+const REF_SAMPLES: usize = REF_CAPACITY - REF_AUX_BYTES.div_ceil(std::mem::size_of::<Sample>());
 static REFERENCE_BURST: AtomicU32 = AtomicU32::new(0);
 const LEVEL_CHANGES: usize = 1_024;
 
@@ -1218,6 +1219,7 @@ impl Reference {
 }
 
 const SIDE_SAMPLES: usize = SCRATCH / 2;
+type EdgePair = (Option<super::flightrec::AcceptedFlip>, Option<Sample>, Option<Sample>);
 
 struct EdgeSamples {
     ring: [Sample; SIDE_SAMPLES],
@@ -1268,7 +1270,7 @@ fn sample_boundaries(reference: &Mutex<Reference>, burst: Burst, previous: Optio
         sequence = s.sequence();
         current.push(s);
     }
-    let mut local = [(None, None, None); BOUNDARY_COUNT];
+    let mut local: [EdgePair; BOUNDARY_COUNT] = [(None, None, None); BOUNDARY_COUNT];
     let mut role = 0;
     let mut last = previous;
     let mut first = Some(first);
@@ -1559,13 +1561,19 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn scheduled_preflight(series: Series, label: &str) -> Option<probe::Kind> {
+    match (series, label) {
+        (Series::Normal, "O") => Some(probe::Kind::Hits),
+        (Series::Normal | Series::EntryCoverage, "S") => Some(probe::Kind::Packets),
+        _ => None,
+    }
+}
+
 pub(crate) fn preflight(kind: &str) -> Result<(), String> {
     let mut c = test_boot()?;
     let series = c.series;
-    let expected = match (series, c.window.as_ref().map(|w| w.label)) {
-        (Series::Normal, Some("O")) => probe::Kind::Hits,
-        (Series::Normal | Series::EntryCoverage, Some("S")) => probe::Kind::Packets,
-        _ => return Err("native preflight is unexpected for this window".into()),
+    let Some(expected) = c.window.as_ref().and_then(|w| scheduled_preflight(series, w.label)) else {
+        return Err("native preflight is unexpected for this window".into());
     };
     let win = c.window.as_mut().unwrap();
     if probe::Kind::parse(kind) != Some(expected) || win.preflight.is_some()
@@ -2233,7 +2241,7 @@ fn metadata(
             write_words(&mut data, &kind.each_ref().map(|n| n.load(Relaxed)))?;
         }
     }
-    write_counter_sections(&mut data, win, probe_bytes)?;
+    write_counter_sections(&mut data, win, control.series, entry_boot(), probe_bytes)?;
     Ok(data)
 }
 
@@ -2241,9 +2249,15 @@ fn metadata(
 // refuse coverage credit for this availability mask.
 pub(super) const R1D_MISSING: u64 = 0b1_1111; // spans, capacity, queues, population/repeat, watches
 
-fn write_counter_sections(data: &mut Vec<u8>, win: &Window, probe_bytes: usize) -> std::io::Result<()> {
-    let selected = if win.label == "E" { Some(probe::Kind::Entry) } else { win.preflight };
-    write_words(data, &[R1D_MISSING, u64::from(entry_boot()), probe_bytes as u64, selected.map_or(0, |k| k as u64)])?;
+fn write_counter_sections(data: &mut Vec<u8>, win: &Window, series: Series, entry_boot: bool, probe_bytes: usize) -> std::io::Result<()> {
+    let selected = if win.label == "E" {
+        Some(probe::Kind::Entry)
+    } else if entry_boot {
+        scheduled_preflight(series, win.label)
+    } else {
+        None
+    };
+    write_words(data, &[R1D_MISSING, u64::from(entry_boot), probe_bytes as u64, selected.map_or(0, |k| k as u64)])?;
     if let Some(counts) = selected.and_then(probe::snapshot) {
         write_words(data, &[1, counts.kind as u64, counts.origin, counts.cut, u64::from(counts.complete),
             counts.unassigned, counts.boundary, counts.writers, BOUNDARY_COUNT as u64])?;
@@ -2427,9 +2441,45 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
 mod control_tests {
     use super::*;
 
+    fn sample(sequence: u64, first: u64, last: u64, counts: [u64; 4]) -> Sample {
+        Sample { clock_before: 2 * sequence, clock_after: 2 * sequence, tick_before: first, tick_after: last, counts }
+    }
+
+    #[test]
+    fn accepted_clock_rejects_odd_and_changing_versions() {
+        let good = sample(8, 200, 201, [0; 4]);
+        assert_eq!(good.sequence(), Some(8));
+        assert_eq!(Sample { clock_before: 17, clock_after: 17, ..good }.sequence(), None);
+        assert_eq!(Sample { clock_after: 18, ..good }.sequence(), None);
+    }
+
+    #[test]
+    fn equal_qpc_keeps_the_closest_ordered_pair_even_if_decoded_dispatch_changes() {
+        let receipt = super::super::flightrec::AcceptedFlip {
+            sequence: 9, submission: 100, tick: 200,
+            receipt: crate::hle::libs::videoout::FlipReceipt { display_ordinal: 92, generation: 1, ticket: None },
+        };
+        let mut prior = EdgeSamples::EMPTY;
+        let mut current = EdgeSamples::EMPTY;
+        prior.push(sample(8, 190, 194, [10, 20, 6, 8]));
+        prior.push(sample(8, 198, 200, [10, 20, 6, 8]));
+        current.push(sample(9, 200, 200, [10, 20, 6, 8]));
+        current.push(sample(9, 201, 202, [10, 21, 6, 8]));
+        current.push(sample(9, 203, 204, [10, 20, 6, 8]));
+        let (before, after) = enclosing_samples(&prior, &current, receipt);
+        let (before, after) = (before.unwrap(), after.unwrap());
+        assert_eq!((before.tick_after, after.tick_before), (200, 201));
+        assert_eq!(bracket_miss(before, after, receipt, 10_000_000), 7);
+    }
+
     #[test]
     fn zero_level_and_mask_alone_have_no_native_recording() {
+        let generation = super::super::tune::generation();
         initialize(0);
+        assert_eq!(super::super::tune::generation(), generation);
+        assert_eq!(probe::allocation(), (0, 0));
+        assert_eq!(probe::emit_gate(), 0);
+        assert!(!SAMPLING.load(Relaxed));
         assert_eq!(boot_level(), 0);
         assert_eq!(group::effective(0, u64::from(group::ALL)), 0);
         assert!(!enabled(group::PRODUCERS));
@@ -2437,13 +2487,25 @@ mod control_tests {
         assert!(STORAGE.get().is_none() && CONTROL.get().is_none() && REFERENCE.get().is_none());
     }
 
-    fn closed_window(epoch: u32) -> Window {
+    pub(super) fn closed_window(epoch: u32) -> Window {
         Window {
             label: "A", epoch, level: 0, mask: 0, effective: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
             stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
             submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false, pre_status: None,
             post_status: None, invalid_level: false, preflight: None,
         }
+    }
+
+    #[test]
+    fn serializes_unexercised_and_missing_preflight_separately() {
+        let mut win = closed_window(1);
+        let mut data = Vec::new();
+        write_counter_sections(&mut data, &win, Series::Normal, false, 0).unwrap();
+        assert_eq!(data, [R1D_MISSING, 0, 0, 0, 0, 0, 0].map(u64::to_le_bytes).concat());
+        win.label = "S";
+        data.clear();
+        write_counter_sections(&mut data, &win, Series::Normal, true, 4_096).unwrap();
+        assert_eq!(data, [R1D_MISSING, 1, 4_096, probe::Kind::Packets as u64, U, 0, 0].map(u64::to_le_bytes).concat());
     }
 
     #[test]
@@ -2481,6 +2543,7 @@ mod control_tests {
         poll.dump = Some(DumpRequest::fixture("A", 1));
         assert_eq!(poll.service_dump_with(|_| DumpProgress::Failed("write failed".into())), Some(false));
         assert!(poll.blocked_after_dump_failure("native arm O 8"));
+        assert!(poll.blocked_after_dump_failure("native preflight hits 8"));
         assert!(poll.blocked_after_dump_failure("tune native_observe_mask 2"));
         assert!(!poll.blocked_after_dump_failure("tune native_observe_mask 0"));
         assert!(poll.blocked_after_dump_failure("profile reset"));

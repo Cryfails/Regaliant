@@ -466,3 +466,43 @@ fn source_publication_sums_writer_balances_instead_of_current_queue() {
     assert!(report.contains("queue=5,site=0,unpublished_start=6,unpublished_end=0,direct=0,published=6"));
     assert!(report.contains("queue=8,site=4,unpublished_start=0,unpublished_end=0,direct=4,published=4"));
 }
+
+
+#[test]
+fn a2_decoded_dispatch_only_change_keeps_b4_unbracketed() {
+    let mut cap = measured_window();
+    cap.meta.label = "A2".into();
+    let i = cap.meta.boundaries[4].samples[1] as usize;
+    cap.reference[i][3] += 1;
+    let result = super::measure::reference(&cap);
+    assert_eq!(result.iter().filter(|r| r.status != "bracketed").map(|r| r.flip).collect::<Vec<_>>(), [95, 96]);
+}
+
+#[test]
+fn frame_limit_includes_the_entry_control_and_keeps_equality_exact() {
+    let cost = |ticks| super::measure::Cost {
+        n: 8, interval_sum_ticks: Some(ticks), frequency: 10_000_000, ..Default::default()
+    };
+    let off = [cost(400_000), cost(800_000), cost(800_000), cost(800_000)];
+    assert_eq!(super::frame_ceiling(&cost(1_400_000), off.each_ref()).0, "pass");
+    assert_eq!(super::frame_ceiling(&cost(1_400_001), off.each_ref()).0, "fail");
+    assert_eq!(super::frame_ceiling(&cost(1_400_001), &off[1..]).0, "pass");
+}
+
+#[test]
+fn header_keeps_v3_readable_when_v4_is_current() {
+    use super::super::{FILE_END, FILE_MAGIC, FOOTER_BYTES, PREFIX_BYTES, read_header};
+
+    for version in [1_u32, 2, 3, 4] {
+        let mut bytes = FILE_MAGIC.to_vec();
+        bytes.extend(version.to_le_bytes());
+        bytes.extend(96_u32.to_le_bytes());
+        bytes.extend([0; 32]);
+        bytes.extend(FILE_END);
+        let length = PREFIX_BYTES + FOOTER_BYTES;
+        bytes.extend(length.to_le_bytes());
+        let header = read_header(&mut std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(header.version, version);
+        assert_eq!((header.detail_rows, header.history_rows, header.reference_samples), (0, 0, 0));
+    }
+}

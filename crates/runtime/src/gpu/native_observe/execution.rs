@@ -486,6 +486,18 @@ mod source_tests {
     use super::*;
 
     #[test]
+    fn read_rejects_a_writer_in_the_middle_of_a_site_update() {
+        let counter = Counter::new();
+        let pending = begin_counter(&counter, 1, 0, CounterSite::Direct, || 8);
+        let mut cut = Vec::new();
+        assert_eq!(counter.read(1, 0, &mut cut), None);
+        assert!(cut.is_empty());
+        pending.finish(1);
+        assert_eq!(counter.read(1, 0, &mut cut), Some(2));
+        assert_eq!(cut[0], [0, 8, 0, 1, 0, 1, 0, 0]);
+    }
+
+    #[test]
     fn flush_publishes_the_original_sources_without_consulting_tls() {
         let counter = Counter::new();
         begin_counter(&counter, 1, 0, CounterSite::Local, || 0x50).finish(3);

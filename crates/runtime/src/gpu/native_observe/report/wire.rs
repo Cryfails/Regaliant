@@ -912,3 +912,25 @@ pub(super) fn fixture(rows: Vec<Row>) -> Capture {
         flips: (1..=8).map(|n| Flip { n, begin: n * 100, end: (n + 1) * 100, ticket: U }).collect(),
     }
 }
+
+
+#[cfg(test)]
+mod counter_section_tests {
+    use super::*;
+
+    #[test]
+    fn version_four_extension_round_trips_missing_preflight_and_no_cut() {
+        let mut window = obs::control_tests::closed_window(4);
+        window.label = "S";
+        let mut encoded = Vec::new();
+        obs::write_counter_sections(&mut encoded, &window, obs::Series::Normal, true, 4_096).unwrap();
+        let mut bytes = Cursor::new(encoded);
+        let audit = std::array::from_fn(|_| Audit::default());
+        let sections = CounterSections::read(&mut bytes, V3_SOURCE_SLOTS, &[[0; 19]; 2], &audit).unwrap();
+        assert_eq!(bytes.position(), bytes.get_ref().len() as u64);
+        assert_eq!(sections.probe_state, U);
+        assert!(sections.probe.is_none() && sections.cuts == [None; 2]);
+        assert!(sections.valid_selection(obs::Series::Normal, "S", 0, 100));
+        assert!(!sections.valid_selection(obs::Series::Normal, "O", 0, 100));
+    }
+}

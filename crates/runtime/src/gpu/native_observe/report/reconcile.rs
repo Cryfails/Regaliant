@@ -178,7 +178,7 @@ impl<'a> QueueIndex<'a> {
             }
         }
         for (key, row) in &submits {
-            let before_end = if cap.meta.version == 2 {
+            let before_end = if super::super::has_accepted_edges(cap.meta.version) {
                 match single_definition(cap, row.id, code::words::SUBMIT_SEQUENCE).as_deref() {
                     Some([seq]) if *seq != U => *seq < cap.meta.numbers[1],
                     _ => {
@@ -193,7 +193,7 @@ impl<'a> QueueIndex<'a> {
                 faults.insert("submit_without_root");
             }
         }
-        if cap.meta.version == 2 && cap.meta.queues.values().any(|&flags| flags & 32 != 0 && flags & 28 == 0) {
+        if super::super::has_accepted_edges(cap.meta.version) && cap.meta.queues.values().any(|&flags| flags & 32 != 0 && flags & 28 == 0) {
             faults.insert("active_queue_without_evidence");
         }
         let mut next = BTreeMap::new();
@@ -237,7 +237,7 @@ fn packet_origin(cap: &Capture, evidence: &QueueIndex<'_>, packet: &Row, occurre
     let q = leaf.w[0];
     let submit = leaf.w[1];
     let ordinal = leaf.w[2];
-    let measured = cap.meta.version == 2;
+    let measured = super::super::has_accepted_edges(cap.meta.version);
     let submit_row = evidence.submits.get(&(q, submit, ordinal))?;
     let enqueue_sequence = if measured {
         let [value] = *single_definition(cap, submit_row.id, code::words::SUBMIT_SEQUENCE)?.as_slice() else { return None };
@@ -699,7 +699,7 @@ pub(super) fn lower(cap: &Capture) -> Lower {
             path: Vec::new(),
             rank: Vec::new(),
         });
-        let measured = cap.meta.version == 2;
+        let measured = super::super::has_accepted_edges(cap.meta.version);
         let cohort = if measured { origin.cohort(cap) } else { execution_flip };
         let flip = cohort.filter(|n| cap.flips.iter().any(|f| f.n == *n));
         if measured && kind <= SIDE && (execution_flip.is_some() || flip.is_some()) && cohort.is_none() {
@@ -774,7 +774,7 @@ pub(super) fn lower(cap: &Capture) -> Lower {
     // Every accepted attempt entering the interval must settle, even when its
     // final result arrives after all counted flips.
     if cap.rows.iter().any(|r| {
-        r.tag == Tag::Root as u16 && r.tick < cap.meta.ticks[1] && r.w[6] != U && queues.disposition(r.w[0], r.w[6], cap.meta.version == 2).is_none()
+        r.tag == Tag::Root as u16 && r.tick < cap.meta.ticks[1] && r.w[6] != U && queues.disposition(r.w[0], r.w[6], super::super::has_accepted_edges(cap.meta.version)).is_none()
     }) {
         out.faults.insert("unsettled_root");
     }

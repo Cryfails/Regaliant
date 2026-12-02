@@ -1,4 +1,4 @@
-use super::{Tag, U, code, incomplete};
+use super::{Series, Tag, U, code, incomplete};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use code::disposition as d;
 use measure::{Boot, Checks, Cost, Frames, Image, Reference};
 use reconcile::{DISPATCH, DRAW, Join, Lower, SIDE, kind};
 use tables::{print_aux, print_lower, print_repeat};
-use wire::{Capture, LEVELS, WINDOWS};
+use wire::Capture;
 
 const TARGETS: [u64; 6] = [
     rcsc::C_IND as u64,
@@ -175,7 +175,7 @@ fn classify_time(cap: &Capture, lower: &Lower, report: &mut Summary, out: &mut S
             [c] => Some(*c),
             _ => None,
         });
-        let flip = if cap.meta.version == 2 {
+        let flip = if super::has_accepted_edges(cap.meta.version) {
             candidate.and_then(|c| c.flip).or_else(|| packet
                 .and_then(|p| lower.origins.get(&p.id))
                 .and_then(|o| o.cohort(cap))
@@ -385,7 +385,7 @@ struct Window {
     detail: String,
 }
 
-fn window_paths(dir: &Path) -> (BTreeMap<String, Vec<PathBuf>>, bool) {
+fn window_paths(dir: &Path, series: Series) -> (BTreeMap<String, Vec<PathBuf>>, bool) {
     let mut result = BTreeMap::<_, Vec<_>>::new();
     let Ok(files) = std::fs::read_dir(dir) else { return (result, false) };
     let mut clean = true;
@@ -400,7 +400,7 @@ fn window_paths(dir: &Path) -> (BTreeMap<String, Vec<PathBuf>>, bool) {
             continue;
         }
         let label = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit('-').next());
-        if let Some(label) = label.filter(|n| WINDOWS.contains(n)) {
+        if let Some(label) = label.filter(|n| series.label_index(n).is_some()) {
             result.entry(label.to_string()).or_default().push(path);
         } else {
             clean = false;
@@ -409,10 +409,10 @@ fn window_paths(dir: &Path) -> (BTreeMap<String, Vec<PathBuf>>, bool) {
     (result, clean)
 }
 
-fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
-    let (paths, clean) = window_paths(dir);
-    std::array::from_fn(|i| {
-        let label = WINDOWS[i];
+fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
+    let (paths, clean) = window_paths(dir, boot.series);
+    boot.series.entries().iter().enumerate().map(|(i, condition)| {
+        let label = condition.label;
         let mut window = Window::default();
         let info = &mut window.detail;
         let Some([file]) = paths.get(label).map(Vec::as_slice) else {
@@ -447,7 +447,11 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
         window.reference_ok =
             !window.shared_frames && window.reference.len() == 8 && window.reference.iter().all(|r| r.status == "bracketed");
         let name = format!("native-{}-{}-{}-{}.obs", m.boot.0, m.boot.1, m.epoch, m.label);
-        window.manifest = clean && boot.published_in_order && m.version == 2 && m.label == label && m.level == LEVELS[i]
+        let series_matches = m.series == boot.series || (i == 0 && m.series == Series::Undecided);
+        window.manifest = clean && boot.published_in_order && series_matches && super::has_accepted_edges(m.version)
+            && m.flags & incomplete::LEVEL == 0
+            && m.label == label && m.level == condition.level && m.mask == condition.mask && m.quiet == condition.quiet
+            && m.epoch == i as u64 + 1 && !cap.faults.contains("window_level_or_epoch")
             && file.file_name().and_then(|s| s.to_str()) == Some(name.as_str())
             && boot.final_files[i].as_deref() == Some(name.as_str())
             && boot.armed_and_reset[i]
@@ -458,7 +462,30 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
         if let Some((epoch, write_ms)) = boot.dumps[i].filter(|(e, n)| *e == m.epoch && n.is_finite()) {
             detail(info, view, label, "dump", &format!("epoch={epoch},write_ms={write_ms:.3}"));
         }
-        if m.version == 2 {
+        if super::has_bounded_layout(m.version) {
+            let [counter_bytes, submission_slots, submission_bytes, submission_drops, control_bytes] = m.allocation;
+            detail(info, view, label, "producer_manifest", &format!(
+                "series={:?},epoch={},level={},requested_mask={},effective_bits={},sampler={},selection={}",
+                boot.series, m.epoch, m.level, m.mask, m.producers,
+                if m.quiet { "ordinary" } else { "burst" },
+                if m.mask == 0 { "generation_required" } else { "isolated_calls_counted" },
+            ));
+            detail(info, view, label, "storage", &format!(
+                "counter_bytes={counter_bytes},counter_writers={},source_slots_per_writer={},submission_bytes={submission_bytes},submission_slots={submission_slots},submission_drops={submission_drops},control_bytes={control_bytes}",
+                m.callers.len(), m.source_slots,
+            ));
+            if m.producers & super::group::CALLERS != 0 {
+                for (index, kind) in ["draw", "dispatch", "side_effect"].into_iter().enumerate() {
+                    let [calls, ticks, steps, resolved]: [u128; 4] = std::array::from_fn(|i| {
+                        m.callers.iter().map(|w| u128::from(w[index * 4 + i])).sum()
+                    });
+                    detail(info, view, label, "caller_collection", &format!(
+                        "kind={kind},calls={calls},ticks={ticks},steps={steps},resolved={resolved}"
+                    ));
+                }
+            }
+        }
+        if super::has_accepted_edges(m.version) {
             let missing = m.boundaries.iter().filter(|b| b.miss != 0).count();
             detail(info, view, label, "reference_work", &format!(
                 "burst_cycles={},bracket_misses={missing},sample_bytes={}",
@@ -466,10 +493,10 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
             ));
             for b in &m.boundaries {
                 detail(info, view, label, "boundary", &format!(
-                    "role=b{},sequence={},queue={},submission={},tick={},ticket={},ordinal={},generation={},presented={},shown={},before={},after={},width={},miss={}",
+                    "role=b{},sequence={},queue={},submission={},tick={},ticket={},ordinal={},generation={},presented={},shown={},before={},after={},width={},miss={},reason={}",
                     b.role, num(b.sequence), num(b.queue), num(b.submission), num(b.tick), num(b.ticket),
                     num(b.ordinal), num(b.generation), num(b.presented), num(b.shown),
-                    num(b.samples[0]), num(b.samples[1]), num(b.width), b.miss
+                    num(b.samples[0]), num(b.samples[1]), num(b.width), b.miss, measure::bracket_miss(b.miss)
                 ));
             }
         }
@@ -482,18 +509,19 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
                 &format!("cp={},ticket={},begin={},end={}", f.n, num(f.ticket), f.begin, f.end),
             );
         }
-        let lower = if m.level == 0 { Lower::default() } else { reconcile::lower(&cap) };
+        let lower = if m.producers & super::group::LOWER == 0 { Lower::default() } else { reconcile::lower(&cap) };
         window.queues = m.flags & (incomplete::QUEUE | incomplete::BATCH) == 0
             && !lower.faults.contains("unsettled_root")
             && !lower.faults.contains("submit_without_root")
             && !cap.faults.contains("queue_witness")
             && !cap.faults.contains("queue_manifest");
-        let matched = m.level == 0 || m.version == 2 && reconcile_executor(info, view, label, m);
+        let matched = m.producers & super::group::LOWER == 0
+            || super::has_accepted_edges(m.version) && reconcile_executor(info, view, label, m);
         window.complete = window.manifest
             && cap.faults.is_empty()
             && lower.faults.is_empty()
             && m.label == label
-            && m.level == LEVELS[i]
+            && m.level == condition.level
             && m.flags & !incomplete::SHARED_FRAMES == 0
             && matched;
         let _ = writeln!(
@@ -531,6 +559,9 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
         for why in cap.faults.iter().chain(&lower.faults) {
             detail(info, view, label, "validity_failure", why);
         }
+        if m.flags & incomplete::WATCH != 0 {
+            detail(info, view, label, "watch", "missing_generation_qualified_examples");
+        }
         if window.shared_frames {
             detail(info, view, label, "validity_failure", "shared_FRAMES_no_accepted_boundary");
         } else if !matched {
@@ -556,7 +587,7 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
                 r.flip, r.us, r.status
             );
         }
-        if m.level != 0 && m.version == 2 {
+        if m.producers & super::group::LOWER != 0 && super::has_accepted_edges(m.version) {
             for k in [DRAW, DISPATCH] {
                 let members = lower.commands.iter().filter(|c| c.kind == k && c.executed);
                 let by_execution = members.clone().filter(|c| c.execution_flip.is_some()).count();
@@ -580,7 +611,7 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
                 ));
             }
         }
-        if m.level == 1 {
+        if m.level == 1 && boot.series == Series::Normal {
             let resources = resources::collect(&cap, &lower);
             window.summary = evaluate(&cap, &lower, &resources, info, view);
             print_lower(info, view, &cap, &lower);
@@ -589,10 +620,13 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
             print_repeat(info, view, &cap, &lower);
         }
         window
-    })
+    }).collect()
 }
 
 fn reconcile_executor(out: &mut String, view: &str, window: &str, m: &wire::Metadata) -> bool {
+    if super::has_bounded_layout(m.version) {
+        return reconcile_sources(out, view, window, m);
+    }
     let mut valid = true;
     for k in 0..2 {
         let start = &m.audit[k];
@@ -648,7 +682,71 @@ fn reconcile_executor(out: &mut String, view: &str, window: &str, m: &wire::Meta
     valid
 }
 
-fn control_match(windows: &[Window; 5], selected: [usize; 3]) -> bool {
+fn reconcile_sources(out: &mut String, view: &str, window: &str, m: &wire::Metadata) -> bool {
+    let mut valid = true;
+    for index in 0..2 {
+        let start = &m.audit[index];
+        let end = &m.audit[index + 2];
+        let table = |a: &wire::Audit| a.writers.iter().map(|r| ((r[0], r[1]), *r)).collect::<BTreeMap<_, _>>();
+        let (first, last) = (table(start), table(end));
+        let mut precise = start.present && end.present && start.precise && end.precise
+            && first.len() == start.writers.len() && last.len() == end.writers.len()
+            && first.keys().all(|k| last.contains_key(k));
+        let mut by_queue = BTreeMap::<u64, [i128; 5]>::new();
+        let mut by_writer = BTreeMap::<u64, i128>::new();
+        let name = kind(index as u64);
+        for (&(writer, queue), &row) in &last {
+            let seed = row[2];
+            let pre = first.get(&(writer, queue)).copied().unwrap_or([writer, queue, seed, 0, seed, 0, 0, 0]);
+            let site = i128::from(row[3]) - i128::from(pre[3]);
+            let direct = i128::from(row[5]) - i128::from(pre[5]);
+            let pending_start = i128::from(pre[4]);
+            let pending_end = i128::from(row[4]);
+            let published = site + pending_start - pending_end;
+            let counts = by_queue.entry(queue).or_default();
+            for (sum, value) in counts.iter_mut().zip([site, pending_start, pending_end, direct, published]) {
+                *sum += value;
+            }
+            *by_writer.entry(writer).or_default() += site;
+            precise &= writer < 128 && pre[2] == seed && pre[6..] == [0, 0] && row[6..] == [0, 0]
+                && site >= 0 && published >= 0 && (0..=site).contains(&direct)
+                && (queue != U || (site == 0 && published == 0 && pending_start == 0 && pending_end == 0));
+            detail(out, view, window, "executor_source", &format!(
+                "kind={name},writer={writer},queue={},site={site},unpublished_start={pending_start},unpublished_end={pending_end},direct={direct},published={published}",
+                num(queue),
+            ));
+        }
+        let logical = |a: &wire::Audit| a.logical.iter().map(|r| (r[0], *r)).collect::<BTreeMap<_, _>>();
+        let (a, b) = (logical(start), logical(end));
+        precise &= a.len() == start.logical.len() && b.len() == end.logical.len() && a.keys().all(|w| b.contains_key(w));
+        for (&writer, post) in &b {
+            let pre = a.get(&writer).copied().unwrap_or([writer, 0, 0, 0, 0, 0]);
+            let delta = i128::from(post[1]) - i128::from(pre[1]);
+            precise &= writer < 128 && post[5] == pre[5] && by_writer.remove(&writer).unwrap_or(0) == delta;
+        }
+        precise &= by_writer.values().all(|&count| count == 0);
+        let mut model = 0i128;
+        for (queue, [site, pending_start, pending_end, direct, published]) in by_queue {
+            model += published;
+            detail(out, view, window, "executor_queue", &format!(
+                "kind={name},queue={},site={site},unpublished_start={pending_start},unpublished_end={pending_end},direct={direct},published={published}",
+                num(queue),
+            ));
+        }
+        let actual = m.status[1][index + 1].checked_sub(m.status[0][index + 1]).map(i128::from);
+        let residual = actual.map(|actual| actual - model);
+        precise &= m.status.iter().all(|s| s[0] == 1) && residual == Some(0);
+        let integer = |n: Option<i128>| n.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+        detail(out, view, window, "executor_reconciliation", &format!(
+            "kind={name},status_delta={},accounted_delta={model},residual={},status={}",
+            integer(actual), integer(residual), if precise { "matched" } else { "insufficient" }
+        ));
+        valid &= precise;
+    }
+    valid
+}
+
+fn control_match(windows: &[Window], selected: [usize; 3]) -> bool {
     let [Some(a), Some(b), Some(c)] = selected.map(|i| windows[i].identity.as_ref().filter(|_| windows[i].manifest)) else { return false };
     [a, b, c].windows(2).zip(selected.windows(2)).all(|(pair, labels)| {
         let ((boot, epoch, _, stop, rev, build), (next_boot, next_epoch, reset, _, next_rev, next_build)) = (pair[0], pair[1]);
@@ -677,21 +775,41 @@ fn envelope(a: &[u64], a2: &[u64], observed: &[u64]) -> (String, bool) {
     (format!("{low}..{high}"), observed.iter().all(|n| (low..=high).contains(n)))
 }
 
-fn write_validity(out: &mut String, view: &str, windows: &mut [Window; 5], checks: &Checks, boot: &Boot, images: &[Option<Image>; 5], identity: bool) {
-    let draw = windows.each_ref().map(|w| values(w, 2));
-    let dispatch = windows.each_ref().map(|w| values(w, 3));
+fn write_validity(out: &mut String, view: &str, windows: &mut [Window], checks: &Checks, boot: &Boot, images: &[Option<Image>], identity: bool) {
+    if boot.series == Series::Diagnostic {
+        for condition in boot.series.entries().iter().filter(|c| c.level != 0) {
+            let _ = writeln!(out, "OBS VALID view={view} window={} result=insufficient reason=isolated_diagnostic", condition.label);
+        }
+        return;
+    }
+    let draw: Vec<_> = windows.iter().map(|w| values(w, 2)).collect();
+    let dispatch: Vec<_> = windows.iter().map(|w| values(w, 3)).collect();
     let controls = [0, 2].into_iter().all(|i| {
         let w = &windows[i];
         w.complete && w.reference_ok && w.drops == Some(0) && w.fingerprints
     });
     for (i, selected) in [(1, [0, 1, 2]), (3, [0, 2, 3])] {
         let consistent = identity && control_match(windows, selected);
-        let name = WINDOWS[i];
+        let name = boot.series.entries()[i].label;
         let picture = checks.picture(view, name, boot, images);
         let (draw_spread, draw_ok) = envelope(&draw[0], &draw[2], &draw[i]);
         let (dispatch_spread, dispatch_ok) = envelope(&dispatch[0], &dispatch[2], &dispatch[i]);
+        let same_boot = windows[i].identity.as_ref().is_some_and(|on| [0, 2, 4].into_iter().all(|j| {
+            windows[j].identity.as_ref().is_some_and(|off| on.0 == off.0)
+        }));
+        let (frame_gate, ceiling) = if same_boot {
+            frame_ceiling(&windows[i].cost, [0, 2, 4].map(|i| &windows[i].cost))
+        } else {
+            ("insufficient", f64::NAN)
+        };
+        let _ = writeln!(out, "OBS FRAME_LIMIT view={view} window={name} result={frame_gate} ceiling_ms={} on_ms={}",
+            show_ms(ceiling), show_ms(windows[i].cost.mean));
         let window = &mut windows[i];
-        let (result, reason) = if !boot.notes || boot.focus.is_none() {
+        let (result, reason) = if frame_gate == "fail" {
+            ("fail", "observer_frame_over_2x")
+        } else if frame_gate == "insufficient" {
+            ("insufficient", "display_timing_denominator")
+        } else if !boot.notes || boot.focus.is_none() {
             ("insufficient", "fixed_view_or_focus")
         } else if !consistent {
             ("insufficient", "capture_or_build_identity")
@@ -699,7 +817,9 @@ fn write_validity(out: &mut String, view: &str, windows: &mut [Window; 5], check
             ("insufficient", "count_controls")
         } else if window.drops.is_some_and(|d| d != 0) || !window.fingerprints || picture == "fail" {
             ("fail", "drops_fingerprint_or_picture")
-        } else if !window.complete || !window.reference_ok || !window.queues {
+        } else if !window.reference_ok {
+            ("insufficient", "count_brackets")
+        } else if !window.complete || !window.queues {
             ("insufficient", "capture_or_executor_evidence")
         } else if picture != "pass" {
             ("insufficient", "picture_evidence")
@@ -850,55 +970,91 @@ fn write_stage(out: &mut String, a: &Window, b: &Window) {
     }
 }
 
-fn bracket_price(left: &Cost, on: &Cost, right: &Cost, limit: f64, eligible: bool) -> (f64, f64, f64, &'static str) {
-    let spread = right.interval_sum_us.zip(left.interval_sum_us).and_then(|(r, l)| r.checked_sub(l));
-    let drift = spread.map_or(f64::NAN, |n| n as f64 / 8_000.0);
+fn frame_ceiling(on: &Cost, offs: [&Cost; 3]) -> (&'static str, f64) {
+    let hz = on.frequency;
+    if hz == 0 || on.n != 8 || offs.iter().any(|c| c.n != 8 || c.frequency != hz) {
+        return ("insufficient", f64::NAN);
+    }
+    let Some(on_ticks) = on.interval_sum_ticks else { return ("insufficient", f64::NAN) };
+    let [Some(a), Some(a2), Some(a3)] = offs.map(|c| c.interval_sum_ticks) else {
+        return ("insufficient", f64::NAN);
+    };
+    let off_ticks = a + a2 + a3;
+    let ceiling = 2_000.0 * off_ticks as f64 / (24.0 * hz as f64);
+    (if on_ticks * 3 <= off_ticks * 2 { "pass" } else { "fail" }, ceiling)
+}
+
+fn bracket_price(left: &Cost, on: &Cost, right: &Cost, limit_ns: u64, eligible: bool) -> (f64, f64, f64, &'static str) {
+    let hz = left.frequency;
+    let spread = right.interval_sum_ticks.zip(left.interval_sum_ticks).map(|(r, l)| r as i128 - l as i128);
+    let drift = spread.filter(|_| hz != 0 && right.frequency == hz)
+        .map_or(f64::NAN, |n| n as f64 * 1_000.0 / (8.0 * hz as f64));
     if !eligible {
         return (drift, f64::NAN, f64::NAN, "view_focus_or_identity");
     }
-    if [left, on, right].iter().any(|c| c.n != 8 || !c.mean.is_finite() || c.mean <= 0.0) {
+    if hz == 0 || [left, on, right].iter().any(|c| c.n != 8 || c.frequency != hz || !c.mean.is_finite() || c.mean <= 0.0) {
         return (drift, f64::NAN, f64::NAN, "missing_matched_intervals");
     }
     let Some(spread) = spread else { return (drift, f64::NAN, f64::NAN, "missing_matched_intervals") };
-    if spread.unsigned_abs() > (limit * 8_000.0).round() as u64 {
+    if spread.unsigned_abs() * 1_000_000_000 > u128::from(limit_ns) * 8 * u128::from(hz) {
         return (drift, f64::NAN, f64::NAN, "off_drift");
     }
     let baseline = (left.mean + right.mean) / 2.0;
     (drift, baseline, on.mean - baseline, "matched")
 }
 
-fn write_cost(out: &mut String, view: &str, windows: &[Window; 5], boot: &Boot, identity: bool) {
-    let limit = if view == "4-2" { 1.840750 } else { 1.126875 };
-    let mut deltas = [f64::NAN; 2];
-    for (k, indices) in [[0, 1, 2], [2, 3, 4]].into_iter().enumerate() {
-        let [l, i, r] = indices;
+fn write_cost(out: &mut String, view: &str, windows: &[Window], boot: &Boot, identity: bool) {
+    let limit_ns = if view == "4-2" { 1_840_750 } else { 1_126_875 };
+    let limit = limit_ns as f64 / 1_000_000.0;
+    let conditions = boot.series.entries();
+    let mut deltas = Vec::new();
+    for i in (1..conditions.len() - 1).filter(|&i| conditions[i].level != 0) {
+        let l = i - 1;
+        let r = i + 1;
+        let indices = [l, i, r];
         let [left, on, right] = indices.map(|n| &windows[n].cost);
         let eligible = identity && boot.notes && boot.focus.is_some() && control_match(windows, indices);
-        let (drift, baseline, delta, reason) = bracket_price(left, on, right, limit, eligible);
-        deltas[k] = delta;
-        let name = WINDOWS[i];
+        let (drift, baseline, delta, reason) = bracket_price(left, on, right, limit_ns, eligible);
+        deltas.push(delta);
+        let name = conditions[i].label;
         let result = if delta.is_finite() { "pass" } else { "insufficient" };
         let _ = writeln!(out,
             "OBS COST view={view} window={name} result={result} reason={reason} left={} left_ms={} on_ms={} right={} right_ms={} drift_ms={} spread_ms={limit:.6} baseline_ms={} delta_ms={} delta_pct={}",
-            WINDOWS[l], show_ms(left.mean), show_ms(on.mean), WINDOWS[r], show_ms(right.mean), show_ms(drift),
+            conditions[l].label, show_ms(left.mean), show_ms(on.mean), conditions[r].label, show_ms(right.mean), show_ms(drift),
             show_ms(baseline), show_ms(delta), show_ms(delta * 100.0 / baseline)
         );
     }
-    detail(out, view, "all", "frame_delta", &format!(
-        "S_minus_O_ms={},incremental_signature_ms={}",
-        show_ms(windows[3].cost.mean - windows[1].cost.mean), show_ms(deltas[1] - deltas[0])
-    ));
+    if boot.series == Series::Normal {
+        detail(out, view, "all", "frame_delta", &format!(
+            "S_minus_O_ms={},incremental_signature_ms={}",
+            show_ms(windows[3].cost.mean - windows[1].cost.mean), show_ms(deltas[1] - deltas[0])
+        ));
+    } else {
+        let probes: Vec<_> = conditions.iter().zip(windows).filter(|(c, _)| c.level != 0).collect();
+        let reproduced: Vec<_> = probes.iter().zip(&deltas)
+            .filter(|((_, w), delta)| delta.is_finite() && w.cost.title_late_max >= 1_000.0)
+            .map(|((c, _), _)| c.label).collect();
+        let outcome = if !reproduced.is_empty() {
+            reproduced.join(",")
+        } else if probes.iter().zip(&deltas).all(|((_, w), delta)| delta.is_finite() && w.cost.title_late_max.is_finite()) {
+            "none_reproduced".into()
+        } else {
+            "insufficient".into()
+        };
+        detail(out, view, "all", "isolated_title_late_over_one_second", &outcome);
+    }
 }
 
-fn write_measurements(out: &mut String, view: &str, windows: &[Window; 5], checks: &Checks, boot: &Boot, images: &[Option<Image>; 5]) {
+fn write_measurements(out: &mut String, view: &str, windows: &[Window], checks: &Checks, boot: &Boot, images: &[Option<Image>]) {
     detail(out, view, "all", "capture_order", if boot.published_in_order { "published_before_done" } else { "incomplete" });
     for (i, w) in windows.iter().enumerate() {
-        let name = WINDOWS[i];
+        let name = boot.series.entries()[i].label;
         let c = &w.cost;
         let _ = writeln!(out,
-            "OBS FRAME view={view} window={name} matched={} mean_ms={} median_ms={} p95_ms={} gpu_ms={} gfx_cp_ms={} cp_cpu_ms={} worker_wait_ms={} slot_wait_ms={} other_queue_wait_ms={} status={}",
+            "OBS FRAME view={view} window={name} matched={} mean_ms={} median_ms={} p95_ms={} gpu_ms={} gfx_cp_ms={} cp_cpu_ms={} worker_wait_ms={} slot_wait_ms={} other_queue_wait_ms={} title_late_ms={} max_title_late_ms={} status={}",
             c.n, show_ms(c.mean), show_ms(c.median), show_ms(c.p95), show_ms(c.gpu), show_ms(c.cp),
-            show_ms(c.cp_cpu), show_ms(c.worker), show_ms(c.slot), show_ms(c.foreign), c.reason
+            show_ms(c.cp_cpu), show_ms(c.worker), show_ms(c.slot), show_ms(c.foreign),
+            show_ms(c.title_late), show_ms(c.title_late_max), c.reason
         );
         if let Some(check) = checks.get(view, name) {
             detail(out, view, name, "picture_judgment", &format!(
@@ -1026,15 +1182,18 @@ pub(crate) fn report(view42: &Path, view11: &Path, checks: &Path) -> Result<Stri
     write_direction(&mut output, "1-1", &b[1]);
     write_stage(&mut output, &a[1], &b[1]);
     for (view, windows, boot, images) in [("4-2", a, a_boot, a_images), ("1-1", b, b_boot, b_images)] {
-        for (w, label) in windows.iter().zip(WINDOWS) {
+        for (w, condition) in windows.iter().zip(boot.series.entries()) {
+            let label = condition.label;
             if matches!(label, "O" | "S") && !w.summary.valid {
                 detail(&mut output, view, label, "window_credit", "none_diagnostic_counts_only");
             }
             output.push_str(&w.detail);
         }
-        write_detail(&mut output, view, &windows[1]);
+        if boot.series == Series::Normal {
+            write_detail(&mut output, view, &windows[1]);
+            write_wall(&mut output, view, &windows[1]);
+        }
         write_measurements(&mut output, view, &windows, &checks, &boot, &images);
-        write_wall(&mut output, view, &windows[1]);
     }
     Ok(output)
 }

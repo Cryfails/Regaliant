@@ -1,5 +1,5 @@
-use super::super::U;
-use super::wire::{Boundary, Capture, WINDOWS};
+use super::super::{Series, U};
+use super::wire::{Boundary, Capture};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -43,7 +43,7 @@ impl Checks {
                 continue;
             };
             if !matches!(*view, "4-2" | "1-1")
-                || !WINDOWS.contains(window)
+                || ![Series::Normal, Series::Diagnostic].into_iter().any(|s| s.label_index(window).is_some())
                 || !(0.0..=255.0).contains(&difference)
                 || !(0.0..=1.0).contains(&share)
             {
@@ -68,7 +68,7 @@ impl Checks {
         self.entries.get(&(view.into(), win.into()))
     }
 
-    pub fn picture(&self, view: &str, win: &str, boot: &Boot, images: &[Option<Image>; 5]) -> &'static str {
+    pub fn picture(&self, view: &str, win: &str, boot: &Boot, images: &[Option<Image>]) -> &'static str {
         if !self.faults.is_empty() {
             return "invalid";
         }
@@ -101,36 +101,36 @@ fn focus_value(value: &str) -> Option<bool> {
 
 #[derive(Default)]
 pub(super) struct Boot {
-    pub csv: [Option<String>; 5],
+    pub series: Series,
+    pub csv: Vec<Option<String>>,
     pub build: Option<String>,
     pub focus: Option<bool>,
     pub notes: bool,
     pub published_in_order: bool,
-    pub dumps: [Option<(u64, f64)>; 5],
-    pub final_files: [Option<String>; 5],
-    pub armed_and_reset: [bool; 5],
-    shots: [Option<String>; 5],
+    pub dumps: Vec<Option<(u64, f64)>>,
+    pub final_files: Vec<Option<String>>,
+    pub armed_and_reset: Vec<bool>,
+    shots: Vec<Option<String>>,
 }
 
 fn basename(value: &str) -> &str {
     value.trim().rsplit(['/', '\\']).next().unwrap_or("")
 }
 
-fn label_index(label: &str) -> Option<usize> {
-    WINDOWS.iter().position(|&name| name == label)
-}
-
-pub(super) fn read_focus(contents: &str, view: &str, rounds: &[u64; 5]) -> Option<bool> {
+pub(super) fn read_focus(contents: &str, view: &str, series: Series, rounds: &[u64]) -> Option<bool> {
     let mut lines = contents.trim_start_matches('\u{feff}').lines();
     if lines.next()? != "stretch,yes,no" {
         return None;
     }
-    let mut states = [None; 5];
+    if rounds.len() != series.entries().len() || rounds.contains(&0) {
+        return None;
+    }
+    let mut states = vec![None; rounds.len()];
     for line in lines {
         let mut cells = line.split(',');
         let mut key = cells.next()?.split('|');
         let actual_view = key.next()?;
-        let label = label_index(key.next()?)?;
+        let label = series.label_index(key.next()?)?;
         let round = key.next()?.parse::<u64>().ok()?;
         let yes = cells.next()?.parse::<u64>().ok()?;
         let no = cells.next()?.parse::<u64>().ok()?;
@@ -148,8 +148,16 @@ pub(super) fn read_focus(contents: &str, view: &str, rounds: &[u64; 5]) -> Optio
 }
 
 impl Boot {
+    fn new(series: Series) -> Self {
+        let n = series.entries().len();
+        Self {
+            series, csv: vec![None; n], dumps: vec![None; n], final_files: vec![None; n],
+            armed_and_reset: vec![false; n], shots: vec![None; n], ..Self::default()
+        }
+    }
+
     pub fn load(dir: &Path, area: &str) -> Self {
-        let Ok(log) = std::fs::read_to_string(dir.join("dsport.log")) else { return Self::default() };
+        let Ok(log) = std::fs::read_to_string(dir.join("dsport.log")) else { return Self::new(Series::Normal) };
         let focus = std::fs::read_to_string(dir.join("focus-samples.csv")).ok();
         Self::from_log(&log, focus.as_deref(), area)
     }
@@ -158,14 +166,23 @@ impl Boot {
         let (camera, section) = match area {
             "4-2" => ("v06", "sec6"),
             "1-1" => ("v01", "sec1"),
-            _ => return Self::default(),
+            _ => return Self::new(Series::Normal),
         };
-        let mut result = Self::default();
+        let series = if area == "4-2" && log.lines().any(|line| {
+            line.split_once("][host] I: control: note ak start v06 C ")
+                .is_some_and(|(_, round)| round.parse::<u64>().is_ok())
+        }) {
+            Series::Diagnostic
+        } else {
+            Series::Normal
+        };
+        let conditions = series.entries();
+        let mut result = Self::new(series);
         result.build = log.lines().nth(1)
             .and_then(|line| line.split_once(" (build ")?.1.split_once(')').map(|p| p.0))
             .filter(|s| super::wire::valid_build_id(s)).map(str::to_owned);
         let mut active = None;
-        let mut rounds = [0; 5];
+        let mut rounds = vec![0; conditions.len()];
         let mut order = 0;
         let mut correct_view = false;
         let mut notes = true;
@@ -175,7 +192,7 @@ impl Boot {
         let mut final_count = 0;
         let mut published_in_order = true;
         let mut done = false;
-        let mut arms = [false; 5];
+        let mut arms = vec![false; conditions.len()];
         for line in log.lines() {
             if let Some(host) = line.split_once("][host] I: ").map(|p| p.1) {
                 if let Some(note) = host.strip_prefix("control: note ak ") {
@@ -186,7 +203,7 @@ impl Boot {
                             correct_view = *v == camera && *s == section;
                         }
                         ["start" | "end", v, name, round] => {
-                            let Some(i) = label_index(name) else { notes = false; continue };
+                            let Some(i) = series.label_index(name) else { notes = false; continue };
                             let Ok(round) = round.parse::<u64>() else { notes = false; continue };
                             notes &= *v == camera && correct_view && round > 0;
                             if words[0] == "start" {
@@ -208,14 +225,14 @@ impl Boot {
                             }
                         }
                         ["done"] => {
-                            published_in_order &= !done && active.is_none() && order == WINDOWS.len() && final_count == WINDOWS.len();
+                            published_in_order &= !done && active.is_none() && order == conditions.len() && final_count == conditions.len();
                             done = true;
                         }
                         _ => {}
                     }
                 } else if let Some(path) = host.strip_prefix("control: native capture ") {
                     let file = basename(path);
-                    if let Some(i) = file.strip_suffix(".obs").and_then(|stem| stem.rsplit('-').next()).and_then(label_index) {
+                    if let Some(i) = file.strip_suffix(".obs").and_then(|stem| stem.rsplit('-').next()).and_then(|label| series.label_index(label)) {
                         published_in_order &= !done && i == final_count && result.final_files[i].is_none();
                         final_count += 1;
                         result.final_files[i] = Some(file.to_owned());
@@ -223,12 +240,12 @@ impl Boot {
                 } else if let Some(rest) = host.strip_prefix("native dump ") {
                     let words = rest.split_whitespace().collect::<Vec<_>>();
                     if let [label, "epoch", epoch, ms] = words.as_slice() {
-                        if let Some(i) = label_index(label) {
+                        if let Some(i) = series.label_index(label) {
                             result.dumps[i] = epoch.parse::<u64>().ok().zip(ms.strip_prefix("write_ms=").and_then(|n| n.parse::<f64>().ok()));
                         }
                     }
                 } else if let Some(i) = active {
-                    let arm = format!("control: 'native arm {} 8' at flip ", WINDOWS[i]);
+                    let arm = format!("control: 'native arm {} 8' at flip ", conditions[i].label);
                     if host.strip_prefix(arm.as_str()).is_some_and(|n| n.parse::<u64>().is_ok()) {
                         published_in_order &= !arms[i] && (i == 0 || result.final_files[i - 1].is_some());
                         arms[i] = true;
@@ -250,7 +267,7 @@ impl Boot {
                         }
                         pending_csv = None;
                     } else if let Some(shot) = host.strip_prefix("control: 'wshot ").and_then(|s| s.split_once("' at flip ").map(|p| p.0)) {
-                        if shot == format!("{area}_{camera}_{}_{}", WINDOWS[i], rounds[i]) && result.shots[i].is_none() {
+                        if shot == format!("{area}_{camera}_{}_{}", conditions[i].label, rounds[i]) && result.shots[i].is_none() {
                             pending_shot = Some(i);
                         }
                     }
@@ -278,20 +295,21 @@ impl Boot {
                 }
             }
         }
-        result.notes = notes && correct_view && order == WINDOWS.len();
-        result.published_in_order = published_in_order && done && final_count == WINDOWS.len() && result.armed_and_reset.iter().all(|&v| v);
-        result.focus = focus.and_then(|s| read_focus(s, camera, &rounds));
+        result.notes = notes && correct_view && order == conditions.len();
+        result.published_in_order = published_in_order && done && final_count == conditions.len() && result.armed_and_reset.iter().all(|&v| v);
+        result.focus = focus.and_then(|s| read_focus(s, camera, series, &rounds));
         result
     }
 
-    pub fn images(&self, dir: &Path) -> [Option<Image>; 5] {
-        std::array::from_fn(|i| self.shots[i].as_ref().and_then(|file| Image::read(&dir.join(file))))
+    pub fn images(&self, dir: &Path) -> Vec<Option<Image>> {
+        self.shots.iter().map(|shot| shot.as_ref().and_then(|file| Image::read(&dir.join(file)))).collect()
     }
 }
 
 #[cfg(test)]
 mod log_tests {
     use super::*;
+    use super::super::wire::WINDOWS;
     use std::fmt::Write;
 
     #[test]
@@ -401,13 +419,29 @@ impl Image {
     }
 }
 
-pub(super) fn picture_differences(win: &str, images: &[Option<Image>; 5]) -> Option<[[f64; 2]; 3]> {
+pub(super) fn picture_differences(win: &str, images: &[Option<Image>]) -> Option<[[f64; 2]; 3]> {
     let a = images[0].as_ref()?;
     let a2 = images[2].as_ref()?;
-    let on = images[label_index(win)?].as_ref()?;
+    let on = images.get(Series::Normal.label_index(win)?)?.as_ref()?;
     Some([a.compare(a2)?, on.compare(a)?, on.compare(a2)?])
 }
 
+
+pub(super) fn bracket_miss(code: u64) -> &'static str {
+    match code {
+        0 => "bracketed",
+        1 => "unseen",
+        2 => "scratch_miss",
+        3 => "accepted_receipt_missing",
+        4 => "legacy_candidate_rejected",
+        5 => "reference_full",
+        6 => "timing_only",
+        7 => "counters_changed",
+        8 => "unordered_samples",
+        9 => "over_2000us",
+        _ => "unknown",
+    }
+}
 
 pub(super) struct Reference {
     pub flip: u64,
@@ -417,7 +451,10 @@ pub(super) struct Reference {
 }
 
 pub(super) fn reference(cap: &Capture) -> Vec<Reference> {
-    if cap.meta.version == 2 {
+    if super::super::has_accepted_edges(cap.meta.version) {
+        if cap.meta.quiet {
+            return Vec::new();
+        }
         return fixed_reference(cap);
     }
     let mut brackets = BTreeMap::<u64, Option<(u64, [u64; 4])>>::new();
@@ -509,7 +546,7 @@ impl Frames {
     }
 
     fn matched(dir: &Path, file: Option<&str>, cap: &Capture) -> Result<Cost, &'static str> {
-        if cap.meta.version != 2 {
+        if !super::super::has_accepted_edges(cap.meta.version) {
             return Err("missing_accepted_to_shown_edge");
         }
         let contents = std::fs::read_to_string(dir.join(file.ok_or("missing_profile_csv")?)).map_err(|_| "unreadable_profile_csv")?;
@@ -518,13 +555,13 @@ impl Frames {
 
     pub(super) fn from_csv(contents: &str, cap: &Capture) -> Result<Cost, &'static str> {
         let boundaries = cap.meta.boundaries.get(..9).ok_or("missing_accepted_to_shown_edge")?;
-        if cap.meta.frequency == 0 || ["flip_bounds", "fixed_boundary_table", "accepted_flip_sequence"]
+        if cap.meta.frequency == 0 || ["flip_bounds", "fixed_boundary_table", "contradictory_detail_flip", "window_level_or_epoch"]
             .iter().any(|reason| cap.faults.contains(*reason)) {
             return Err("invalid_fixed_display_window");
         }
         let edges = boundaries.iter().copied().map(Boundary::edge).collect::<Option<Vec<_>>>().ok_or("missing_accepted_to_shown_edge")?;
         if !edges.windows(2).all(|p| p[0][0].checked_add(1) == Some(p[1][0])
-            && p[0][1] == p[1][1] && p[0][3] < p[1][3] && p[0][4] < p[1][4])
+            && p[0][1] == p[1][1] && p[0][3] < p[1][3] && p[0][4] < p[1][4] && p[0][5] < p[1][5])
         {
             return Err("intervening_or_stale_presentation");
         }
@@ -542,8 +579,10 @@ impl Frames {
             let i = matches.next()?.0;
             matches.next().is_none().then_some(i)
         }).into_iter().collect::<Option<Vec<_>>>().ok_or("profile_csv_columns")?;
+        let title_late_col = headings.iter().position(|&name| name == "path_title_late");
+        let mut title_late = Vec::with_capacity(8);
         let mut values = Vec::<[f64; 7]>::with_capacity(8);
-        let mut interval_sum_us = 0i64;
+        let mut interval_sum_ticks = 0u128;
         let mut last = None;
         for (line_no, line) in lines.enumerate() {
             let cells = line.split(',').collect::<Vec<_>>();
@@ -567,7 +606,12 @@ impl Frames {
             if us >= i64::MAX as f64 || (us - us.round()).abs() > 0.000_001 {
                 return Err("profile_interval_precision");
             }
-            interval_sum_us = interval_sum_us.checked_add(us.round() as i64).ok_or("profile_interval_overflow")?;
+            interval_sum_ticks += u128::from(edges[i + 1][4] - edges[i][4]);
+            if let Some(value) = title_late_col.and_then(|col| cells.get(col))
+                .and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                title_late.push(value);
+            }
             values.push(nums.try_into().unwrap());
             last = Some(line_no);
         }
@@ -579,7 +623,11 @@ impl Frames {
         let n = times.len();
         let mean = |i| values.iter().map(|v| v[i]).sum::<f64>() / n as f64;
         Ok(Cost {
-            n, interval_sum_us: Some(interval_sum_us), mean: interval_sum_us as f64 / 8_000.0, median: (times[3] + times[4]) / 2.0, p95: times[(n * 95).div_ceil(100) - 1],
+            n, interval_sum_ticks: Some(interval_sum_ticks), frequency: cap.meta.frequency,
+            mean: interval_sum_ticks as f64 * 1_000.0 / (n as f64 * cap.meta.frequency as f64),
+            median: (times[3] + times[4]) / 2.0, p95: times[(n * 95).div_ceil(100) - 1],
+            title_late: if title_late.len() == n { title_late.iter().sum::<f64>() / n as f64 } else { f64::NAN },
+            title_late_max: if title_late.len() == n { title_late.into_iter().fold(0.0, f64::max) } else { f64::NAN },
             gpu: mean(1), cp: mean(2), worker: mean(3), slot: mean(4), foreign: mean(5), cp_cpu: mean(6), reason: "matched",
         })
     }
@@ -587,7 +635,8 @@ impl Frames {
 
 pub(super) struct Cost {
     pub n: usize,
-    pub interval_sum_us: Option<i64>,
+    pub interval_sum_ticks: Option<u128>,
+    pub frequency: u64,
     pub mean: f64,
     pub median: f64,
     pub p95: f64,
@@ -597,13 +646,15 @@ pub(super) struct Cost {
     pub slot: f64,
     pub foreign: f64,
     pub cp_cpu: f64,
+    pub title_late: f64,
+    pub title_late_max: f64,
     pub reason: &'static str,
 }
 
 impl Default for Cost {
     fn default() -> Self {
         Self {
-            n: 0, interval_sum_us: None, mean: f64::NAN, median: f64::NAN, p95: f64::NAN, gpu: f64::NAN,
+            n: 0, interval_sum_ticks: None, frequency: 0, mean: f64::NAN, median: f64::NAN, p95: f64::NAN, gpu: f64::NAN,
             cp: f64::NAN, worker: f64::NAN, slot: f64::NAN, foreign: f64::NAN, cp_cpu: f64::NAN,
             reason: "missing_capture",
         }

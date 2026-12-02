@@ -12,7 +12,7 @@ use super::game::{
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
 use super::report;
-use crate::mem::{MAP_GEN, copy_checked_walk};
+use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 
 pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
@@ -409,6 +409,13 @@ struct TitleStamp {
 }
 
 impl TitleStamp {
+    fn begin() -> Self {
+        TITLE_STAMPS.with(|spare| {
+            let (ranges, bytes) = spare.borrow_mut().take().unwrap_or_default();
+            Self { ranges, bytes, complete: true }
+        })
+    }
+
     fn append(&mut self, address: u64, bytes: &[u8]) {
         if !self.complete {
             return;
@@ -416,7 +423,7 @@ impl TitleStamp {
         if self.ranges.len() >= MAX_TITLE_STAMP_RANGES
             || self.bytes.len() + bytes.len() > MAX_TITLE_STAMP_BYTES
         {
-            *self = Self::default();
+            self.complete = false;
             return;
         }
         let start = self.bytes.len();
@@ -438,7 +445,27 @@ impl TitleStamp {
     }
 }
 
+impl Drop for TitleStamp {
+    fn drop(&mut self) {
+        if self.bytes.capacity() == 0 {
+            return;
+        }
+        self.ranges.clear();
+        self.bytes.clear();
+        let _ = TITLE_STAMPS.try_with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut()
+                && spare.as_ref().is_none_or(|(_, bytes)| self.bytes.capacity() > bytes.capacity())
+            {
+                *spare = Some((std::mem::take(&mut self.ranges), std::mem::take(&mut self.bytes)));
+            }
+        });
+    }
+}
+
+type StampBuffers = (Vec<(u64, Range<usize>)>, Vec<u8>);
+
 thread_local! {
+    static TITLE_STAMPS: RefCell<Option<StampBuffers>> = const { RefCell::new(None) };
     static TITLE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -827,15 +854,26 @@ struct WalkMemory<'a> {
     mapping: u64,
     failed: Cell<bool>,
     meter: Option<ReadMeter>,
+    measuring_predict: Cell<bool>,
+    transfer_ticks: Cell<u64>,
 }
 
 impl<'a> WalkMemory<'a> {
     fn new(book: &'a Book, mapping: u64, meter: Option<ReadMeter>) -> Self {
-        Self { book, mapping, failed: Cell::new(false), meter }
+        Self {
+            book, mapping, failed: Cell::new(false), meter,
+            measuring_predict: Cell::new(false), transfer_ticks: Cell::new(0),
+        }
     }
 
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
-        let mut read = || copy_checked_walk(address, bytes, self.mapping);
+        let mut read = || {
+            if self.measuring_predict.get() {
+                copy_checked_walk_measured(address, bytes, self.mapping, &self.transfer_ticks)
+            } else {
+                copy_checked_walk(address, bytes, self.mapping)
+            }
+        };
         let result = if let Some(meter) = &self.meter {
             meter.measure(read)
         } else {
@@ -849,6 +887,23 @@ impl<'a> WalkMemory<'a> {
                 None
             }
         }
+    }
+
+    // A sub-phase brackets the existing checked guest copies and partitions
+    // its elapsed time into transfer, validation, and record construction.
+    fn prediction<T>(&self, validation: bool, run: impl FnOnce() -> T) -> T {
+        let Some(meter) = &self.meter else { return run() };
+        let Some(timer) = TickPair::start(Group::Predict) else { return run() };
+        let previous = meter.ticks();
+        let start = crate::gpu::flightrec::now();
+        self.transfer_ticks.set(0);
+        self.measuring_predict.set(true);
+        let result = run();
+        self.measuring_predict.set(false);
+        let elapsed = crate::gpu::flightrec::now().saturating_sub(start);
+        drop(timer);
+        cost::note_predict_work(elapsed, meter.ticks() - previous, self.transfer_ticks.get(), validation);
+        result
     }
 
     fn read<const N: usize>(&self, address: u64) -> Option<[u8; N]> {
@@ -1101,20 +1156,21 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         activation: serial(),
     };
     let (inputs, index_cache, stamp) = if sampled {
-        let _predict = TickPair::start(Group::Predict);
+        reader.prediction(false, || {
         let index_cache = read_index_cache(&memory, cursor.encoder).get().ok().copied();
-        let stamp = RefCell::new(TitleStamp { complete: true, ..TitleStamp::default() });
+        let stamp = RefCell::new(TitleStamp::begin());
         let record = |at, bytes: &mut [u8]| {
             let result = reader.copy(at, bytes);
             if result.is_some() {
                 stamp.borrow_mut().append(at, bytes);
             } else {
-                *stamp.borrow_mut() = TitleStamp::default();
+                stamp.borrow_mut().complete = false;
             }
             result
         };
         let inputs = live_inputs(&game, &GameMemory::new(&record), section);
         (Some(inputs), index_cache, stamp.into_inner())
+        })
     } else {
         (None, None, TitleStamp::default())
     };
@@ -1225,10 +1281,11 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             .ok_or(Reject::ReadChanged)?;
     let (members, empty) = match &open.inputs {
         Some(inputs) => {
-            let _predict = TickPair::start(Group::Predict);
-            let unchanged = open.stamp.complete && open.stamp.unchanged(&read);
+            let unchanged = reader.prediction(true, || {
+                game.draw_index == inputs.draw_index && open.stamp.complete && open.stamp.unchanged(&read)
+            });
             if game.draw_index != inputs.draw_index
-                || (!unchanged && *inputs != live_inputs(&game, &memory, section))
+                || (!unchanged && !reader.prediction(false, || *inputs == live_inputs(&game, &memory, section)))
             {
                 return Err(Reject::ReadChanged);
             }
@@ -1261,16 +1318,13 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         writer_start = end;
     }
     let predicted = inputs.map(|inputs| {
-        let _predict = TickPair::start(Group::Predict);
-        if _predict.is_some() {
-            cost::note_predict_members(members);
-        }
-        let verified_cache = open.index_cache.filter(|start| {
+        cost::note_predict_members(members);
+        let verified_cache = reader.prediction(true, || open.index_cache.filter(|start| {
             read_index_cache(&memory, end.encoder)
                 .get()
                 .is_ok_and(|finish| start.force == finish.force)
-        });
-        predict_with_cache(inputs, &GameMaps, verified_cache)
+        }));
+        reader.prediction(false, || predict_with_cache(inputs, &GameMaps, verified_cache))
     });
     Ok(Some(Closed {
         id: open.id,
@@ -1687,7 +1741,7 @@ mod tests {
 
     #[test]
     fn title_stamp_rechecks_the_exact_captured_bytes() {
-        let mut stamp = TitleStamp { complete: true, ..TitleStamp::default() };
+        let mut stamp = TitleStamp::begin();
         stamp.append(0x100, &[1, 2]);
         stamp.append(0x200, &[3, 4, 5]);
         let check = |last| stamp.unchanged(&|address, out| {

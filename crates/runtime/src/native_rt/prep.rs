@@ -107,9 +107,7 @@ pub(super) fn program(id: u64) -> Option<&'static Prog> {
 #[derive(Clone)]
 pub(super) enum Variant {
     Cs { prog: u64, wave64: bool, local: [u32; 3], rsrc2: u32, classes: Vec<(usize, NumClass)>, batched: bool },
-    /// `batched`: a joined draw's with a record a draw (`Spec::batched`; written as a tenth word
-    /// `b` only then, so the lines kept before it read as they were).
-    Gfx { vs: u64, ps: Option<u64>, vclasses: Vec<(usize, NumClass)>, pclasses: Vec<(usize, NumClass)>, desc: ::native::exec::GfxDesc, ps_state: PsState, vs_wave64: bool, base_instance: Option<u16>, batched: bool },
+    Gfx { vs: u64, ps: Option<u64>, vclasses: Vec<(usize, NumClass)>, pclasses: Vec<(usize, NumClass)>, desc: ::native::exec::GfxDesc, ps_state: PsState, vs_wave64: bool, base_instance: Option<u16> },
 }
 
 /// A variant the executor made, kept unless it already is.
@@ -242,16 +240,15 @@ fn encode(v: &Variant) -> String {
         Variant::Cs { prog, wave64, local, rsrc2, classes, batched } => {
             format!("c {prog:016x} {} {} {} {} {rsrc2:x} {} {}", *wave64 as u8, local[0], local[1], local[2], *batched as u8, enc_classes(classes))
         }
-        Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => format!(
-            "g {vs:016x} {} {} {} {} {} {} {}{}",
+        Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } => format!(
+            "g {vs:016x} {} {} {} {} {} {} {}",
             ps.map_or("-".to_string(), |p| format!("{p:016x}")),
             enc_classes(vclasses),
             enc_classes(pclasses),
             enc_desc(desc),
             enc_ps(ps_state),
             *vs_wave64 as u8,
-            base_instance.map_or("-".to_string(), |b| b.to_string()),
-            if *batched { " b" } else { "" }
+            base_instance.map_or("-".to_string(), |b| b.to_string())
         ),
     }
 }
@@ -268,7 +265,7 @@ fn decode(l: &str) -> Option<Variant> {
             batched: t[7] == "1",
             classes: dec_classes(t[8])?,
         }),
-        &"g" if t.len() == 9 || (t.len() == 10 && t[9] == "b") => Some(Variant::Gfx {
+        &"g" if t.len() == 9 => Some(Variant::Gfx {
             vs: hex(t[1])?,
             ps: if t[2] == "-" { None } else { Some(hex(t[2])?) },
             vclasses: dec_classes(t[3])?,
@@ -277,7 +274,6 @@ fn decode(l: &str) -> Option<Variant> {
             ps_state: dec_ps(t[6])?,
             vs_wave64: t[7] == "1",
             base_instance: if t[8] == "-" { None } else { Some(t[8].parse().ok()?) },
-            batched: t.len() == 10,
         }),
         _ => None,
     }
@@ -294,9 +290,8 @@ mod tests {
         let vs = vec![
             Variant::Cs { prog: 0x0123_4567_89ab_cdef, wave64: true, local: [64, 1, 1], rsrc2: 0x8c, classes: vec![(0, NumClass::Float), (3, NumClass::Uint)], batched: false },
             Variant::Cs { prog: 1, wave64: false, local: [8, 8, 1], rsrc2: 0, classes: Vec::new(), batched: true },
-            Variant::Gfx { vs: 5, ps: Some(0xffff_0000_ffff_0000), vclasses: Vec::new(), pclasses: vec![(1, NumClass::Sint)], desc, ps_state: ps_state.clone(), vs_wave64: false, base_instance: Some(3), batched: false },
-            Variant::Gfx { vs: 7, ps: Some(9), vclasses: Vec::new(), pclasses: vec![(1, NumClass::Uint)], desc, ps_state: ps_state.clone(), vs_wave64: false, base_instance: Some(2), batched: true },
-            Variant::Gfx { vs: 6, ps: None, vclasses: vec![(2, NumClass::Float)], pclasses: Vec::new(), desc, ps_state: PsState { inputs: Vec::new(), ..ps_state }, vs_wave64: true, base_instance: None, batched: false },
+            Variant::Gfx { vs: 5, ps: Some(0xffff_0000_ffff_0000), vclasses: Vec::new(), pclasses: vec![(1, NumClass::Sint)], desc, ps_state: ps_state.clone(), vs_wave64: false, base_instance: Some(3) },
+            Variant::Gfx { vs: 6, ps: None, vclasses: vec![(2, NumClass::Float)], pclasses: Vec::new(), desc, ps_state: PsState { inputs: Vec::new(), ..ps_state }, vs_wave64: true, base_instance: None },
         ];
         for v in &vs {
             let l = encode(v);

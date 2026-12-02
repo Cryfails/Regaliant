@@ -296,9 +296,6 @@ pub(super) struct Prog {
     /// program's instructions a draw (~2% of the walk's thread in heavy views, run -151221).
     pub(super) mrt: u32,
     pub(super) writes: bool,
-    /// The parameters its exports write (bit p: parameter p), found once: a vertex program's draws
-    /// join with a record each (`Front::join_items`) only with `BATCH_VARYING` and above free.
-    pub(super) params: u32,
 }
 
 #[derive(Default)]
@@ -685,9 +682,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
     }
     let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
-    let params = insts.iter().filter(|i| i.enc == rdna::Enc::Exp && (32..64).contains(&i.exp_target())).fold(0u32, |m, i| m | 1 << (i.exp_target() - 32));
     let id = prog_id(hash, kind, user_sgprs);
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, params }, end))
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes }, end))
 }
 
 /// The program at `addr` for this stage, decoded and laid out once.

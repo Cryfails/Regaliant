@@ -477,85 +477,6 @@ impl Exec {
             }
             None => 0,
         };
-        // (Its records' loads copied from the mirror before it.)
-        let mut copies = std::mem::take(&mut self.draw_copies);
-        copies.clear();
-        for (k, at) in [(0usize, at_v), (1, at_p)] {
-            if k == 1 && ps_rec.is_none() {
-                continue;
-            }
-            for &(d, a, n) in &self.rec_loads[k] {
-                if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
-                    copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
-                }
-            }
-        }
-        self.rec_loads = [Vec::new(), Vec::new()];
-        let mut push = [0u8; 8];
-        push[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
-        push[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
-        self.draw_placed(p, push, copies, t, s, args)
-    }
-
-    /// Draws joined with records of their own (the runtime's `Front::join_items`) as one
-    /// multi-draw: each record (`recs`: the vertex and the pixel stage's) written to the ring once,
-    /// its loads (`loads`, as `rec_loads`) copied from the mirror into it, then a table of
-    /// `BATCH_DRAW_ENTRY_DWORDS` a draw, draw `k`'s entry record `of[k]`'s SGPR data offsets; push
-    /// byte 0 the table's offset (`Spec::batched`). The rest as `draw`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_items(&mut self, p: &GfxPipe, recs: &[(&[u32], Option<&[u32]>)], loads: &[[Vec<(u32, u64, u32)>; 2]], of: &[u32], t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
-        if of.iter().any(|&r| r as usize >= recs.len()) {
-            return Err(format!("a joined draw's table names a record past its {}", recs.len()));
-        }
-        let mut copies = std::mem::take(&mut self.draw_copies);
-        copies.clear();
-        let mut at: Vec<(u32, u32)> = Vec::with_capacity(recs.len());
-        for (i, (v, pr)) in recs.iter().enumerate() {
-            let av = self.ring_alloc(4 * v.len() as u64)?;
-            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, self.ring.ptr.add(av as usize), 4 * v.len()) };
-            let ap = match pr {
-                Some(r) => {
-                    let a = self.ring_alloc(4 * r.len() as u64)?;
-                    unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.ring.ptr.add(a as usize), 4 * r.len()) };
-                    a
-                }
-                None => 0,
-            };
-            if let Some(l) = loads.get(i) {
-                for (k, base) in [(0usize, av), (1, ap)] {
-                    if k == 1 && pr.is_none() {
-                        continue;
-                    }
-                    for &(d, a, n) in &l[k] {
-                        if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
-                            copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: base + 4 * d as u64, size: 4 * n as u64 });
-                        }
-                    }
-                }
-            }
-            at.push(((av / 4) as u32, (ap / 4) as u32));
-        }
-        let entry = rdna::translate::BATCH_DRAW_ENTRY_DWORDS as usize;
-        let tab = self.ring_alloc(4 * (entry * of.len()) as u64)?;
-        unsafe {
-            let w = self.ring.ptr.add(tab as usize) as *mut u32;
-            for (k, &r) in of.iter().enumerate() {
-                let (v, pp) = at[r as usize];
-                std::ptr::write_unaligned(w.add(entry * k), v);
-                std::ptr::write_unaligned(w.add(entry * k + 1), pp);
-            }
-        }
-        self.rec_loads = [Vec::new(), Vec::new()];
-        let mut push = [0u8; 8];
-        push[..4].copy_from_slice(&((tab / 4) as u32).to_le_bytes());
-        self.stats.item_draws += of.len() as u64;
-        self.stats.item_records += recs.len() as u64;
-        self.draw_placed(p, push, copies, t, s, args)
-    }
-
-    /// A draw whose records are in the ring (`draw`, `draw_items`): `push` its SGPR data offsets,
-    /// `copies` its records' loads from the mirror.
-    fn draw_placed(&mut self, p: &GfxPipe, push: [u8; 8], mut copies: Vec<vk::BufferCopy>, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
         if let DrawArgs::Indexed { index, .. } = args {
             if !self.mirror.contains(index, 4) {
                 return Err(format!("indices at {index:#x} outside the mirror"));
@@ -578,9 +499,12 @@ impl Exec {
         for (k, c) in t.colors.iter().enumerate().take(8) {
             key.colors[k] = c.unwrap_or(vk::ImageView::null());
         }
+        let mut push = [0u8; 8];
+        push[..4].copy_from_slice(&((at_v / 4) as u32).to_le_bytes());
+        push[4..].copy_from_slice(&((at_p / 4) as u32).to_le_bytes());
         let clear_only = t.ds_clear.is_some() && t.colors.iter().all(|c| c.is_none());
         if self.when.is_some() || self.stencil_probe || !batch_on() {
-            return self.draw_alone(p, copies, key, push, clear_only, t, s, args);
+            return self.draw_alone(p, ps_rec.is_some(), at_v, at_p, key, push, clear_only, t, s, args);
         }
         // (An indirect draw's records through the guard pass, recorded before the batch's rendering
         // instance: a record past 2^28 vertices (count times instances) is not the console's draw,
@@ -603,7 +527,20 @@ impl Exec {
                 (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }, job)
             }
         };
-        // (Its records' loads copied from the mirror before the batch's rendering instance, `copies`.)
+        // (Its records' loads copied from the mirror before the batch's rendering instance.)
+        let mut copies = std::mem::take(&mut self.draw_copies);
+        copies.clear();
+        for (k, at) in [(0usize, at_v), (1, at_p)] {
+            if k == 1 && ps_rec.is_none() {
+                continue;
+            }
+            for &(d, a, n) in &self.rec_loads[k] {
+                if n > 0 && a & 3 == 0 && self.mirror.contains(a, 4 * n as u64) {
+                    copies.push(vk::BufferCopy { src_offset: a - self.mirror.base, dst_offset: at + 4 * d as u64, size: 4 * n as u64 });
+                }
+            }
+        }
+        self.rec_loads = [Vec::new(), Vec::new()];
         // (Other targets, a barrier due, no command buffer, or a batch a draw that writes memory
         // ended: the batch so far recorded, the barrier after it, and a new batch.)
         let (jok, rs, ws) = self.draw_join;
@@ -686,20 +623,18 @@ impl Exec {
     /// A draw recorded at once in a rendering instance of its own (`draw`): conditional ones, the
     /// stencil probe's, and every draw with `DS_NATIVE_EXEC_BATCH=0`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_alone(&mut self, p: &GfxPipe, mut copies: Vec<vk::BufferCopy>, key: super::PassKey, push: [u8; 8], clear_only: bool, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
+    fn draw_alone(&mut self, p: &GfxPipe, has_ps: bool, at_v: u64, at_p: u64, key: super::PassKey, push: [u8; 8], clear_only: bool, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
         // (Its records through the guard pass outside the rendering instance, as `draw`'s.)
         let guarded = match args {
             DrawArgs::Indirect { args: a, max, stride, index, .. } if max > 0 => Some(self.guard_args(a, max, stride, if index.is_some() { 5 } else { 4 }, 1 << 28, super::GUARD_DRAW)?),
             _ => None,
         };
         let cb = self.cb_in(false)?;
-        if !copies.is_empty() {
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &copies) };
-            self.stats.ring_loads += copies.iter().map(|r| r.size / 4).sum::<u64>();
+        let copied = self.copy_rec_loads(cb, 0, at_v) | (has_ps && self.copy_rec_loads(cb, 1, at_p));
+        self.rec_loads[1].clear();
+        if copied {
             self.full_barrier(cb);
         }
-        copies.clear();
-        self.draw_copies = copies;
         // (Begun outside the rendering instance, ended after it.)
         let begun = self.begin_when(cb)?;
         let att = |v: vk::ImageView| vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);

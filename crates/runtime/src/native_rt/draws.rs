@@ -86,7 +86,6 @@ impl PsState {
     }
 }
 
-#[derive(Clone)]
 pub struct Plan {
     pub desc: GfxDesc,
     pub dynamic: DynState,

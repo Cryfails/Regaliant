@@ -309,6 +309,7 @@ fn address_hit_preserves_the_earlier_effective_count_across_runs() {
             address: 0,
             width_selector: 1,
         }),
+        &[],
     );
     let members = prediction.members().get().unwrap();
     let first = members[0].index();
@@ -327,6 +328,7 @@ fn address_hit_preserves_the_earlier_effective_count_across_runs() {
             address: 0,
             width_selector: 1,
         }),
+        &[],
     );
     assert_eq!(
         forced.members().get().unwrap()[2].index().count,
@@ -341,6 +343,7 @@ fn address_hit_preserves_the_earlier_effective_count_across_runs() {
             address: 0x0012_1234_4321,
             width_selector: 0,
         }),
+        &[],
     );
     let first = inherited.members().get().unwrap()[0].index();
     assert!(first.count.get().is_err());

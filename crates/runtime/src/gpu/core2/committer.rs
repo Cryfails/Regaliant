@@ -1345,7 +1345,7 @@ impl Committer {
         // answers the version inputs of 4f, the CPU reads of 4g and the placed ranges of 4h. Nothing is pushed
         // by the committer between the walk and those checks. The checks use it below.)
         let walk = match pre {
-            Some(c) if super::super::tune::core2_rck() >= 6 && super::super::tune::core2_hist() == 1 && super::super::tune::core2_prune() != 0 && (serve || reads.versions.is_empty()) && exec::hist_pre_valid(c) => {
+            Some(c) if super::super::tune::core2_rck() >= 6 && exec::hist_level() == 1 && super::super::tune::core2_prune() != 0 && (serve || reads.versions.is_empty()) && exec::hist_pre_valid(c) => {
                 rc.to(RC_WALK);
                 let vins = serve && !p.versions.list.is_empty() && c.vinp.len() == c.vin.len();
                 let cpu = if c.hit.is_none() && !reads.cpu.is_empty() { Some((&reads.cpu, s0)) } else { None };
@@ -1387,9 +1387,10 @@ impl Committer {
         // history to a count. What it saw is not walked again: only the entries pushed after it. The check
         // stands only while the history loses entries from its front (`tune core2_prune` above 0) and has
         // not been pruned by `retain` or cleared since. Level 2 walks both ways, the old verdict stands, and
-        // the pieces they disagree on are counted.)
+        // the pieces they disagree on are counted. Lane HFM: level 3 runs as 1 and 4 as 2, the walkers reading the
+        // write log marks with the history lock held.)
         rc.to(RC_4G);
-        let lvl = super::super::tune::core2_hist();
+        let lvl = exec::hist_level();
         let pre = match pre {
             Some(c) if lvl != 0 && super::super::tune::core2_prune() != 0 && exec::hist_pre_valid(c) => {
                 exec::c3b_add(exec::B_USED, 1);

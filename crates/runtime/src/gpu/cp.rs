@@ -2527,10 +2527,6 @@ pub fn after_batch() -> u64 {
 }
 
 fn cpw_note(queue: &str, a: u64, n: u64, at: u64, opcode: u32) {
-    if obs::level() != 0 {
-        let after = AFTER_BATCH.with(|c| c.get());
-        obs::sync::publish(a, n, after, at, opcode);
-    }
     if !super::tune::race_checks() {
         return;
     }
@@ -4411,7 +4407,7 @@ impl Cp {
             // (`tune rc3_label` 1 and 2: kept for the main command processor, as `chunk_write_data`.)
             if self.l3_label != 0 {
                 RC_LBL[0].fetch_add(1, Ordering::Relaxed);
-                self.l3_labels.push(super::par::LabelEntry { a, vals, label: Some(label), eop: true, at: self.cur_packet, name: self.name.clone() });
+                self.l3_labels.push(super::par::LabelEntry { observation: obs::sync::Publication::capture(), a, vals, label: Some(label), eop: true, at: self.cur_packet, name: self.name.clone() });
                 self.fence_pending = false;
                 return Some(true);
             }
@@ -4620,7 +4616,7 @@ impl Cp {
         // which does it at this chunk's turn, `Cp::apply_labels`; no GPU write, no write-back, no barrier.)
         if self.l3_label != 0 && self.x3_own.is_some() {
             RC_LBL[0].fetch_add(1, Ordering::Relaxed);
-            self.l3_labels.push(super::par::LabelEntry { a, vals: gpu_vals, label, eop: false, at: self.cur_packet, name: self.name.clone() });
+            self.l3_labels.push(super::par::LabelEntry { observation: obs::sync::Publication::capture(), a, vals: gpu_vals, label, eop: false, at: self.cur_packet, name: self.name.clone() });
             self.fence_pending = false;
             RUN_PASSED[0].fetch_add(1, Ordering::Relaxed);
             return true;
@@ -4948,7 +4944,7 @@ impl Cp {
             super::exec::RC3_N[super::exec::R3_TURNS].fetch_add(1, Ordering::Relaxed);
         }
         for en in entries {
-            let super::par::LabelEntry { a, vals, label, eop, at, name } = en;
+            let super::par::LabelEntry { a, vals, label, eop, at, name, observation } = en;
             let len = 4 * vals.len() as u64;
             if mode == 2 || mode == 4 {
                 super::joins::cp_event();
@@ -4959,6 +4955,9 @@ impl Cp {
                 }
                 super::fe2::invalidate(a, len);
                 note_write(&name, a, label.map_or(vals[0] as u64, |l| l.0), at);
+                if let Some(o) = observation {
+                    o.completed(a, len, at, if eop { op::RELEASE_MEM } else { op::WRITE_DATA });
+                }
                 RC_LBL[3].fetch_add(1, Ordering::Relaxed);
                 if mode == 4 {
                     self.drain_label();
@@ -4975,7 +4974,8 @@ impl Cp {
             if let Some(e) = self.exec.as_mut() {
                 e.lbl_mark(true);
             }
-            let seq = self.effect(
+            let seq = self.effect_with_publication(
+                observation.map(|o| (o, at, if eop { op::RELEASE_MEM } else { op::WRITE_DATA })),
                 eop,
                 Some((a, len)),
                 Box::new(move || {
@@ -5016,7 +5016,7 @@ impl Cp {
         let mut promises = Vec::new();
         let mut acts = Vec::with_capacity(entries.len());
         for en in entries {
-            let super::par::LabelEntry { a, vals, label, eop, at, name } = en;
+            let super::par::LabelEntry { a, vals, label, eop, at, name, observation } = en;
             let len = 4 * vals.len() as u64;
             // (As `effect` does for each write.)
             super::joins::cp_event();
@@ -5029,12 +5029,12 @@ impl Cp {
             if let Some((v, bytes)) = label {
                 promises.push((a, v, bytes));
             }
-            acts.push((a, vals, label, at, name));
+            acts.push((a, vals, label, at, name, observation, eop));
         }
         let (mirror, fe2) = (super::resident::mirror_mode(), super::fe2::on());
         let race = super::tune::race_checks().then(|| (self.name.clone(), self.cur_packet, self.cur_opcode));
         let f: Box<dyn FnOnce() + Send> = Box::new(move || {
-            for (a, vals, label, at, name) in acts {
+            for (a, vals, label, at, name, observation, eop) in acts {
                 let len = 4 * vals.len() as u64;
                 for (i, v) in vals.iter().enumerate() {
                     unsafe { wr32(a + 4 * i as u64, *v) };
@@ -5044,6 +5044,9 @@ impl Cp {
                     super::resident::cp_wrote(a, len);
                 } else if fe2 {
                     super::fe2::invalidate(a, len);
+                }
+                if let Some(o) = observation {
+                    o.completed(a, len, at, if eop { op::RELEASE_MEM } else { op::WRITE_DATA });
                 }
                 if let Some((q, pk, op)) = race.as_ref() {
                     cpw_note(q, a, len, *pk, *op);
@@ -8268,6 +8271,13 @@ impl Cp {
     }
 
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
+        let publication = write.and_then(|_| obs::sync::Publication::capture())
+            .map(|o| (o, self.cur_packet, self.cur_opcode));
+        self.effect_with_publication(publication, end_of_pipe, write, f)
+    }
+
+    fn effect_with_publication(&mut self, publication: Option<(obs::sync::Publication, u64, u32)>,
+        end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
         // (P2: a CP memory write, done now or queued, ends this thread's draw-join run,
         // `joins::cp_event`.)
         if write.is_some() {
@@ -8318,6 +8328,13 @@ impl Cp {
                     }
                     _ => f,
                 };
+                let f = match (publication, write) {
+                    (Some((o, at, opcode)), Some((a, n))) => Box::new(move || {
+                        f();
+                        o.completed(a, n, at, opcode);
+                    }) as Box<dyn FnOnce() + Send>,
+                    _ => f,
+                };
                 e.after_gpu(f, write, !end_of_pipe)
             }
             _ => {
@@ -8326,6 +8343,7 @@ impl Cp {
                 }
                 f();
                 if let Some((a, n)) = write {
+                    if let Some((o, at, opcode)) = publication { o.completed(a, n, at, opcode); }
                     cpw_note(&self.name, a, n, self.cur_packet, self.cur_opcode);
                     super::exec::hist_note_cpu(&self.name, a, n);
                 }
@@ -10759,6 +10777,9 @@ impl Cp {
                 // `effect` says for the other forms.)
                 if super::fe2::on() {
                     super::fe2::invalidate(dst, if daic { 4 } else { bytes });
+                }
+                if let Some(o) = obs::sync::Publication::capture() {
+                    o.completed(dst, if daic { 4 } else { bytes }, self.cur_packet, self.cur_opcode);
                 }
                 cpw_note(&self.name, dst, if daic { 4 } else { bytes }, self.cur_packet, self.cur_opcode);
             }

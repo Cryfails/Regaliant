@@ -1,4 +1,4 @@
-use super::{code, current, detail, emit, level, lower::Origin, now, timing, words, Tag, U};
+use super::{code, current, emit, level, lower::Origin, now, timing, words, Tag, U};
 
 #[derive(Clone, Copy)]
 struct Consumer {
@@ -59,15 +59,26 @@ impl WaitClock {
     }
 }
 
-pub(in crate::gpu) fn publish(base: u64, bytes: u64, after: u64, packet: u64, opcode: u32) {
-    let parent = current();
-    if parent == 0 && !detail() {
-        return;
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct Publication {
+    parent: u64,
+    queue: u64,
+}
+
+impl Publication {
+    pub(in crate::gpu) fn capture() -> Option<Self> {
+        if level() == 0 { return None; }
+        let parent = current();
+        if parent == 0 { return None; }
+        Some(Self { parent, queue: Origin::current()?.queue() })
     }
-    let _excluded = timing::exclude();
-    let queue = Origin::current().map_or(U, Origin::queue);
-    let row = emit(Tag::Sync, parent, [queue, after, U, code::kind::SIDE_EFFECT, base, bytes, U, code::sync::PUBLISH]);
-    if row != 0 {
-        words(row, code::words::SITE, &[packet, opcode.into()]);
+
+    pub(in crate::gpu) fn completed(self, base: u64, bytes: u64, packet: u64, opcode: u32) {
+        let _excluded = timing::exclude();
+        let after = crate::gpu::cp::after_batch();
+        let row = emit(Tag::Sync, self.parent, [self.queue, after, U, code::kind::SIDE_EFFECT, base, bytes, U, code::sync::PUBLISH]);
+        if row != 0 {
+            words(row, code::words::SITE, &[packet, opcode.into()]);
+        }
     }
 }

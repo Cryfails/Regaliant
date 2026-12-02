@@ -90,7 +90,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
     if obs::level() != 0 && obs::detail() {
-        let mut observed = Vec::new();
+        let mut observed = obs::lower::SubmitEntries::new();
         let mut accepted = Vec::new();
         for (base, dw) in entries {
             let ordinal = if base != 0 && dw != 0 {
@@ -102,7 +102,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
             };
             observed.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal });
         }
-        crate::gpu::submit(queue, accepted, Some(obs::lower::SubmitInfo { api, entries: &observed }));
+        crate::gpu::submit(queue, accepted, Some(obs::lower::SubmitInfo { api, entries: observed.entries() }));
     } else {
         let accepted = entries.filter(|(a, s)| *a != 0 && *s != 0).collect();
         crate::gpu::submit(queue, accepted, None);

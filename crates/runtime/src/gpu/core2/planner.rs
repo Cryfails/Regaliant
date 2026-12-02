@@ -1660,6 +1660,8 @@ struct Planner {
     hb_cmdp: u16,
     /// `tune core2_cpw` 4 and 5 (lane CPX2): command pieces left in the window behind a liftable hold.
     win: u8,
+    /// `tune core2_cpw` 5 (lane CPX2): command pieces left in the window behind a hard block (2 at the block).
+    hwin: u8,
     /// 0 normal; 2 the next command piece is the first behind a liftable hold; 1 the second.
     after_hold: u8,
     /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
@@ -1716,6 +1718,7 @@ pub fn cycle() -> bool {
             pl.hb_kind = BK_NONE;
             pl.hb_cmdp = 0;
             pl.win = 0;
+            pl.hwin = 0;
             pl.fdirty = true;
             FOREIGN_MIN_P0.store(u64::MAX, Ordering::Relaxed);
             pl.stalled = false;
@@ -1812,6 +1815,7 @@ impl Planner {
             hb_kind: BK_NONE,
             hb_cmdp: 0,
             win: 0,
+            hwin: 0,
             after_hold: 0,
             pcount: false,
             sh: [Sh::default(); 2],
@@ -1844,6 +1848,9 @@ impl Planner {
         self.cpx = self.lvl == 2;
         if !matches!(self.lvl, 4 | 5) {
             self.win = 0;
+        }
+        if self.lvl != 5 {
+            self.hwin = 0;
         }
         if !self.cpx {
             self.after_hold = 0;
@@ -2115,6 +2122,15 @@ impl Planner {
             }
             if o.block && !o.hard && kind == PieceKind::Record {
                 self.win = 8;
+            }
+        }
+        if self.lvl == 5 {
+            // (Lane CPX2, level 5: the first two command pieces behind a hard block.)
+            if o.cmds > 0 && !o.barrier && kind == PieceKind::Record {
+                self.hwin = self.hwin.saturating_sub(1);
+            }
+            if o.block && o.hard && kind == PieceKind::Record {
+                self.hwin = 2;
             }
         }
         // (`tune core2_cpw` 3 and up, lane CPX2, counting only: tag the piece with the nearest blocking piece
@@ -2763,7 +2779,12 @@ impl WalkSink for Planner {
         // (Lane CPX2, levels 4 and 5: a cap of piece_size/4 for the command pieces in the window behind a liftable hold.)
         let win_on = matches!(self.lvl, 4 | 5);
         let cap_l = if win_on && self.win > 0 { piece_size >> 2 } else { piece_size };
-        let cap_h = piece_size;
+        // (Level 5: the first two command pieces behind a hard block, at piece_size/8 and piece_size/4.)
+        let cap_h = match (self.lvl, self.hwin) {
+            (5, 2) => piece_size >> 3,
+            (5, 1) => piece_size >> 2,
+            _ => piece_size,
+        };
         let cap = if win_on {
             cap_l.min(cap_h)
         } else {

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
-use super::cost::{ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
+use super::cost::{self, ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
 use super::game::{
     GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk, visible_at_entry,
 };
@@ -403,6 +403,7 @@ pub(in crate::gpu) struct Closed {
     pub(super) sample: Option<Sample>,
     members: u64,
     edited: bool,
+    data: DataRanges,
     writer_start: u64,
     mapping: u64,
     reset: u64,
@@ -439,6 +440,7 @@ pub(crate) enum WriterKind {
     PayloadRange,
     PayloadAddress,
     ShValues,
+    DataPayloadRange,
 }
 
 #[derive(Clone, Copy)]
@@ -550,7 +552,9 @@ impl Book {
         n
     }
 
-    fn scan_writers(&self, begin: u64, end: u64, range: &Range<u64>) -> WriterScan {
+    fn scan_writers(
+        &self, begin: u64, end: u64, range: &Range<u64>, mut data: Option<&mut DataRanges>,
+    ) -> WriterScan {
         let mut scan = WriterScan::default();
         if end < begin || end - begin > WRITER_CAP as u64 {
             scan.error = Some(Reject::WriterGap);
@@ -568,6 +572,12 @@ impl Book {
             }
             if lo < range.end && range.start < hi {
                 let mut source = kind;
+                if kind == WriterKind::DataPayloadRange as u64 {
+                    source = WriterKind::PayloadRange as u64;
+                    if lo >= range.start && hi <= range.end && let Some(data) = data.as_deref_mut() {
+                        data.add(lo..hi);
+                    }
+                }
                 if kind == WriterKind::ShValues as u64 && (lo < range.start || hi > range.end) {
                     source += 1;
                 }
@@ -664,6 +674,73 @@ pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
         if let Some((sequence, _)) = slot.load() {
             slot.store(sequence, [generation, start, end]);
         }
+    }
+}
+
+const DATA_RANGES: usize = 8;
+const DATA_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct DataRanges {
+    ranges: Vec<Range<u64>>,
+    skipped: u64,
+}
+
+impl DataRanges {
+    fn add(&mut self, range: Range<u64>) {
+        if self.ranges.contains(&range) { return; }
+        if self.ranges.len() == DATA_RANGES {
+            self.skipped += 1;
+        } else {
+            self.ranges.push(range);
+        }
+    }
+}
+
+// The API identified this as a data body. Check the boundary and the fixed
+// prefix again at submit so an ordinary/private command cannot become data.
+// The prefix is attribution only. None of its words reach the predictor.
+fn read_submitted_payload(
+    range: &Range<u64>, scratch: &mut Vec<u8>, budget: usize,
+    read: impl Fn(u64, &mut [u8]) -> Option<()>,
+) -> Option<usize> {
+    use crate::hle::libs::agc_cmd::{DS_MAGIC, op};
+    let size = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+    if size == 0 || size > budget { return None; }
+    let mut prefix = [0; 8];
+    read(range.start.checked_sub(8)?, &mut prefix)?;
+    let header = u32::from_le_bytes(prefix[..4].try_into().unwrap());
+    let tag = u32::from_le_bytes(prefix[4..].try_into().unwrap());
+    if (header >> 8) & 0xff != op::NOP || tag == DS_MAGIC
+        || packet_payload_bytes(header, 1) != Some(size as u64)
+    {
+        return None;
+    }
+    scratch.resize(size, 0);
+    read(range.start, scratch)?;
+    Some(size)
+}
+
+fn snapshot_submitted_data(book: &Book, data: &DataRanges, mapping: u64, timed: bool) {
+    if data.ranges.is_empty() { return; }
+    let meter = timed.then(|| ReadMeter::new(Group::SealSubmit));
+    let memory = WalkMemory::new(book, mapping, meter);
+    let mut scratch = Vec::new();
+    let mut bytes = 0;
+    let mut ranges = 0;
+    let mut skipped = data.skipped;
+    for range in &data.ranges {
+        if let Some(size) = read_submitted_payload(range, &mut scratch, DATA_BYTES - bytes, |at, out| memory.copy(at, out)) {
+            bytes += size;
+            ranges += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    // Raw payload bytes have no proved link to a modeled member field yet.
+    // Report the checked copy without substituting it for a semantic value.
+    if timed {
+        cost::note_submitted_data(bytes as u64, ranges, skipped);
     }
 }
 
@@ -1029,11 +1106,12 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
     }
     let inputs = inputs.filter(|_| witnesses_active());
     let mut edited = false;
+    let mut data = DataRanges::default();
     let mut writer_start = open.writer_start;
     if inputs.is_some() {
         let _writers = ExitMeter::start(ExitPhase::Writers, timed);
         let end = book.writer_next.load(Acquire);
-        edited = book.scan_writers(writer_start, end, &bytes)
+        edited = book.scan_writers(writer_start, end, &bytes, Some(&mut data))
             .result(open.id.epoch, WriterSite::Exit)?;
         writer_start = end;
     }
@@ -1052,6 +1130,7 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         sample: open.sample,
         members,
         edited,
+        data,
         writer_start,
         mapping,
         reset: open.reset,
@@ -1110,7 +1189,7 @@ pub(in crate::gpu) fn seal_submission(
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
     for slot in book.occupied_slots() {
-        let Some(walk) = book.take_closed(slot, |closed| {
+        let Some(mut walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
                 || (closed.reset == reset && accepted
                     .iter()
@@ -1143,8 +1222,10 @@ pub(in crate::gpu) fn seal_submission(
             reject(Reject::Overlap);
             continue;
         }
-        let edited = match book.scan_writers(walk.writer_start, writer_end, &walk.bytes)
-            .result(walk.id.epoch, WriterSite::Seal)
+        let sampled = walk.predicted.is_some();
+        let edited = match book.scan_writers(
+            walk.writer_start, writer_end, &walk.bytes, sampled.then_some(&mut walk.data),
+        ).result(walk.id.epoch, WriterSite::Seal)
         {
             Ok(edited) => walk.edited || edited,
             Err(reason) => {
@@ -1152,6 +1233,11 @@ pub(in crate::gpu) fn seal_submission(
                 continue;
             }
         };
+        if sampled {
+            snapshot_submitted_data(book, &walk.data, mapping, _cost.is_some());
+            // The join needs the range and the title prediction, not raw data.
+            walk.data = DataRanges::default();
+        }
         spans.push(Sealed {
             original_ordinal: *original,
             accepted_ordinal: *i as u32,
@@ -1223,7 +1309,7 @@ pub(super) fn check_settled_writers(span: &Sealed) -> Result<(), Reject> {
     if !book.mappings_unchanged(walk.mapping, MAP_GEN.load(Acquire), std::slice::from_ref(&walk.bytes)) {
         return Err(Reject::Mapping);
     }
-    book.scan_writers(span.writer_end, book.writer_next.load(Acquire), &walk.bytes)
+    book.scan_writers(span.writer_end, book.writer_next.load(Acquire), &walk.bytes, None)
         .result(walk.id.epoch, WriterSite::Settlement)?;
     Ok(())
 }
@@ -1468,14 +1554,43 @@ mod tests {
         book.writer(0x1040, 0x1044, WriterKind::RegCount);
         book.writer(0x1080, 0x1088, WriterKind::RegAddr);
         let end = book.writer_next.load(Relaxed);
-        let scan = book.scan_writers(begin, end, &(0x1030..0x1080));
+        let scan = book.scan_writers(begin, end, &(0x1030..0x1080), None);
         assert_eq!(scan.sources, 1 << WriterKind::RegCount as u64 | 1 << 5);
         assert_eq!(scan.result(0, WriterSite::Exit), Ok(true));
         book.writer(0x1060, u64::MAX, WriterKind::PayloadAddress);
-        let scan = book.scan_writers(end, end + 1, &(0x1000..0x1080));
+        let scan = book.scan_writers(end, end + 1, &(0x1000..0x1080), None);
         assert_eq!(scan.sources, 1 << WriterKind::PayloadAddress as u64);
         assert_eq!(scan.error, Some(Reject::LateFill));
-        assert_eq!(book.scan_writers(begin, end + 2, &(0x1000..0x1020)).error, Some(Reject::WriterGap));
+        assert_eq!(book.scan_writers(begin, end + 2, &(0x1000..0x1020), None).error, Some(Reject::WriterGap));
+    }
+
+    #[test]
+    fn data_payload_read_uses_submission_bytes_and_rejects_private_commands() {
+        use crate::hle::libs::agc_cmd::{DS_MAGIC, op};
+        let tag = Cell::new(0u32);
+        let payload = Cell::new([3, 5, 7, 9]);
+        let header = 0xc001_0000u32 | (op::NOP << 8);
+        let read = |at, out: &mut [u8]| match at {
+            0x1000 => {
+                out[..4].copy_from_slice(&header.to_le_bytes());
+                out[4..].copy_from_slice(&tag.get().to_le_bytes());
+                Some(())
+            }
+            0x1008 => {
+                out.copy_from_slice(&payload.get());
+                Some(())
+            }
+            _ => None,
+        };
+        let range = 0x1008..0x100c;
+        let mut snapshot = Vec::new();
+        // The receipt retains only the extent. A later title write wins
+        // until the submission-time copy actually occurs.
+        payload.set([11, 13, 17, 19]);
+        assert_eq!(read_submitted_payload(&range, &mut snapshot, 4, read), Some(4));
+        assert_eq!(snapshot, [11, 13, 17, 19]);
+        tag.set(DS_MAGIC);
+        assert_eq!(read_submitted_payload(&range, &mut snapshot, 4, read), None);
     }
 
     #[test]

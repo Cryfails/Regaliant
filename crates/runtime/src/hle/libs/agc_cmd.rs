@@ -976,7 +976,15 @@ sysv! {
         };
         *range = exposed;
         *range.add(1) = bytes;
-        crate::gpu::native_pass::exposed(exposed, Some(bytes), crate::gpu::native_pass::WriterKind::PayloadRange);
+        use crate::gpu::native_pass::{self as np, WriterKind};
+        let writer = if kind == 1 && h >> 30 == 3 && (h >> 8) & 0xff == op::NOP
+            && (h >> 16) & 0x3fff != 0x3fff
+        {
+            WriterKind::DataPayloadRange
+        } else {
+            WriterKind::PayloadRange
+        };
+        np::exposed(exposed, Some(bytes), writer);
         if obs::capture(obs::group::PACKETS) {
             if kind != 0 {
                 payload_query(cmd.checked_add(8).unwrap_or(U), count4);

@@ -79,7 +79,7 @@ pub(in crate::gpu) enum PixelFallback {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct PipelineEvidence {
-    pub(in crate::gpu) key: crate::gpu::exec::draw::GfxKey,
+    pub(in crate::gpu) key: crate::gpu::gfx_key::GfxKey,
     pub(in crate::gpu) blend: [u32; 8],
     pub(in crate::gpu) write_masks: u32,
     pub(in crate::gpu) fallback: PixelFallback,

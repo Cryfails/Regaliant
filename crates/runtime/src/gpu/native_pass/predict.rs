@@ -2,7 +2,7 @@
 
 use super::desc;
 use super::game::{BlendInputs, BlendRun, GameField, IndexCache, TraceId, WalkInputs};
-use crate::gpu::exec::draw::{GfxKey, GfxStageKey, GfxState, target_write_mask};
+use super::gfx_key::{GfxKey, GfxStageKey, GfxState, target_write_mask};
 
 const INDEXED_INDIRECT_BYTES: u32 = 20;
 

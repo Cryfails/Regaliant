@@ -930,6 +930,12 @@ impl Committer {
             pu_part(PU_DEPS, &mut pu_t);
             PU[PU_PIECES].fetch_add(1, Ordering::Relaxed);
         }
+        // (`tune core2_push` 3 and 4: the queue wakes of this piece's batches, the pre-resolve's and the recorder's, are
+        // given once, when they are all queued. Not in check mode: the batches are drained there.)
+        let hold = (lvl == 3 || lvl == 4) && !exec::check_mode();
+        if hold {
+            exec::push_hold(true);
+        }
         if !pre_clears.is_empty() {
             let clears = std::mem::take(&mut pre_clears);
             if lvl == 0 {
@@ -964,6 +970,9 @@ impl Committer {
             let c42 = c42_mark();
             let (_, last) = super::super::exec::push_packed(packed);
             c42_add(C42_ELSE, c42);
+            if hold {
+                exec::push_hold(false);
+            }
             if lvl != 0 {
                 pu_part(PU_PP, &mut pu_t);
             }

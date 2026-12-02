@@ -372,6 +372,20 @@ impl<'a> Patcher<'a> {
         self.divert(rel, len, &bytes, tramp_at)
     }
 
+    /// Checks a required hook span before any diversion is emitted.
+    pub(crate) fn preflight_hook_span(
+        &self, rel: u64, expected_len: usize, ranges: &[(u64, u64)],
+    ) -> Result<(), String> {
+        let len = self.displaced_len(rel, ranges)?;
+        if len != expected_len {
+            return Err(format!("expected {expected_len} displaced bytes, found {len}"));
+        }
+        if enc_jmp(self.base + rel, self.tramp_base + self.tramp_used as u64).is_none() {
+            return Err("trampoline out of rel32 range".into());
+        }
+        Ok(())
+    }
+
     /// The module image as patched so far (module-relative).
     pub fn image_view(&self) -> &[u8] {
         self.image

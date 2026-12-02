@@ -9,6 +9,7 @@ struct BootRequest {
 }
 
 static BOOT_REQUEST: OnceLock<BootRequest> = OnceLock::new();
+static REJECTED_SITE: OnceLock<u64> = OnceLock::new();
 
 pub(super) const fn valid_level(level: u64) -> bool {
     level <= 1
@@ -46,11 +47,24 @@ pub(crate) fn requested_at_boot() -> bool {
     boot_request().prepare
 }
 
+pub(crate) fn reject_site(rva: u64, reason: &str) {
+    if REJECTED_SITE.set(rva).is_ok() {
+        crate::warn!("native_pass: startup preflight rejected eboot+{rva:#x} ({reason})");
+    }
+}
+
+pub(crate) fn preflight_complete() {
+    if boot_request().level == Some(1) {
+        crate::warn!("native_pass: {}", LevelError::CheckUnavailable);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LevelError {
     Reserved,
     Invalid,
     Unprepared,
+    Site(u64),
     CheckUnavailable,
 }
 
@@ -60,6 +74,7 @@ impl fmt::Display for LevelError {
             Self::Reserved => "native_pass level 2 is reserved",
             Self::Invalid => "native_pass accepts 0 or 1",
             Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1 or DS_NATIVE_PASS=1 at startup",
+            Self::Site(rva) => return write!(f, "native_pass startup preflight failed at eboot+{rva:#x}"),
             Self::CheckUnavailable => "native_pass check is unavailable because the required hooks are not installed",
         })
     }
@@ -70,6 +85,9 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
         return Err(if level == 2 { LevelError::Reserved } else { LevelError::Invalid });
     }
     if level == 1 {
+        if let Some(&rva) = REJECTED_SITE.get() {
+            return Err(LevelError::Site(rva));
+        }
         return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
     }
     super::tune::store_native_pass(level);

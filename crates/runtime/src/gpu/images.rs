@@ -1469,6 +1469,7 @@ pub struct Target {
     pub key: ImageKey,
     pub image: vk::Image,
     pub view: vk::ImageView,
+    pub(super) observed_subresource: Option<(u32, u32)>,
     /// The image's use stamp (memoized targets stamp it too).
     pub used: UseStamp,
     /// Attachment (view) format.
@@ -1626,6 +1627,10 @@ pub struct Stamps {
 }
 
 impl UseStamp {
+    pub(super) fn observe_token(self) -> u64 {
+        self.0 as *const Stamps as u64
+    }
+
     fn new(frame: u64) -> Self {
         UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), xq: std::sync::atomic::AtomicU64::new(0) })))
     }
@@ -7644,7 +7649,8 @@ impl Images {
                 v
             }
         };
-        Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+        let observed_subresource = if super::native_observe::level() != 0 { Some((mip, layer)) } else { None };
+        Ok(Target { observed_subresource, key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
     }
 
     /// Every image at `base` (diagnosis of the image a display buffer

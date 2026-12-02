@@ -20,6 +20,7 @@ pub mod scout;
 pub mod slotcensus;
 pub mod hitch;
 pub(crate) mod native_observe;
+use native_observe as obs;
 pub mod runprobe;
 pub mod runcensus;
 pub mod epochcensus;
@@ -3658,6 +3659,22 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
     let q = queue(queue_id);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+    if obs::level() != 0 && obs::detail() {
+        if let Some(ctl) = ctl {
+            let (operation, slot) = match ctl {
+                Ctl::Finish => (0, obs::U),
+                Ctl::Save(k) => (1, k as u64),
+                Ctl::Restore(k) => (2, k as u64),
+            };
+            let row = obs::emit(obs::Tag::Submit, 0, [q.id.into(), index, obs::U, obs::U, obs::U, obs::U, obs::code::submit::CONTROL, obs::code::disposition::OBSERVED]);
+            if row != 0 {
+                obs::words(row, obs::code::words::ARGUMENTS, &[operation, slot]);
+            }
+        }
+        for (ordinal, &(base, dw)) in bufs.iter().enumerate() {
+            obs::emit(obs::Tag::Submit, 0, [q.id.into(), index, ordinal as u64, ordinal as u64, base, dw.into(), obs::code::submit::REPLAY, obs::code::disposition::ACCEPTED]);
+        }
+    }
     g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, snap: None });
     drop(g);
     q.cv.notify_one();
@@ -4304,7 +4321,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         match c2.as_mut() {
             Some(c) => c.run_submission(&mut cp, batch.index, &batch.bufs, batch.at),
-            None => run_submission(&mut cp, &batch, name),
+            None => run_submission(&mut cp, &batch, q.id, name),
         }
         subsnap::leave();
         if let Some((Some(h_sub), h_begin)) = snap {
@@ -4349,7 +4366,7 @@ fn worker(q: &'static Queue, name: &str) {
             let again: Vec<Kept> = kept[k..].to_vec();
             for (j, x) in again.iter().enumerate() {
                 let from = if j == 0 { Some((buf, addr)) } else { None };
-                run_kept(&mut cp, x, from, name);
+                run_kept(&mut cp, x, from, q.id, name);
                 if cp.rewind_sub_pending() {
                     break;
                 }
@@ -4385,7 +4402,7 @@ struct Kept {
 
 /// Runs a kept submission again, from buffer `from.0` at address `from.1`
 /// (a stretch past a label wait was dropped), or whole.
-fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
+fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, name: &str) {
     cp.submitted_at = Some(k.at);
     cp.sub_index = k.index;
     cp.new_submission();
@@ -4402,12 +4419,12 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
             // (Its end too: a run gone past that ended there, nothing left
             // of the buffer to run; taken for outside, the buffer ran again
             // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => cp.run(a, size - ((a - addr) / 4) as u32),
+            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.index, i, addr, size, a),
             Some(a) => {
                 crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
-                cp.run(addr, size)
+                run_buffer(cp, queue, k.index, i, addr, size, addr)
             }
-            None => cp.run(addr, size),
+            None => run_buffer(cp, queue, k.index, i, addr, size, addr),
         }
         if cp.rewind_sub_pending() {
             return;
@@ -4421,8 +4438,17 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
     }
 }
 
+fn run_buffer(cp: &mut cp::Cp, queue: u32, submit: u64, ordinal: usize, base: u64, size: u32, start: u64) {
+    let _origin = if obs::level() != 0 {
+        Some(obs::lower::Origin::submission(queue, submit, ordinal, base, size, start))
+    } else {
+        None
+    };
+    cp.run(start, size - ((start - base) / 4) as u32);
+}
+
 /// Runs a title submission's command buffers.
-fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
+fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
     cp.submitted_at = Some(batch.at);
     cp.sub_index = batch.index;
     cp.new_submission();
@@ -4454,10 +4480,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
                     crate::warn!("gpu[{name}]: command buffer {addr:#x} ({size} dwords) changed between its submission and its execution ({} ms later)", batch.at.elapsed().as_millis());
                 }
             }
-            match from.take() {
-                Some(a) => cp.run(a, size - ((a - addr) / 4) as u32),
-                None => cp.run(addr, size),
-            }
+            run_buffer(cp, queue, batch.index, i, addr, size, from.take().unwrap_or(addr));
             if cp.rewind_sub_pending() {
                 return;
             }
@@ -4628,9 +4651,12 @@ mod fe3_probe {
     }
 }
 
-pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
+pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>) {
     crate::engine::on_submit();
     if buffers.is_empty() {
+        if let Some(info) = observed {
+            obs::lower::submit_rows(queue_id, obs::U, info);
+        }
         return;
     }
     if tune::fe3_scan() != 0 && fe2::on() {
@@ -4672,6 +4698,9 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
         }
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(info) = observed {
+        obs::lower::submit_rows(q.id, index, info);
+    }
     if queue_id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
         let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let at = STARVED_AT.load(Ordering::Relaxed);

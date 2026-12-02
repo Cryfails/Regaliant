@@ -14,6 +14,11 @@ use std::time::Duration;
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) mod report;
+pub(crate) mod lower;
+pub(super) mod execution;
+pub(super) mod timing;
+pub(super) mod sync;
+pub(super) mod signature;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
@@ -102,6 +107,15 @@ pub(crate) mod code {
         pub(crate) const HOST_HELPER: u64 = 3;
     }
 
+    pub(crate) mod submit {
+        pub(crate) const DCB: u64 = 1;
+        pub(crate) const MULTI_DCB: u64 = 2;
+        pub(crate) const ACB: u64 = 3;
+        pub(crate) const MULTI_ACB: u64 = 4;
+        pub(crate) const REPLAY: u64 = 5;
+        pub(crate) const CONTROL: u64 = 6;
+    }
+
     pub(crate) mod words {
         pub(crate) const PIPELINE_KEY: u64 = 1;
         pub(crate) const STAGE_KEY: u64 = 2;
@@ -112,6 +126,77 @@ pub(crate) mod code {
         pub(crate) const BOUND_SET: u64 = 7;
         pub(crate) const SAMPLER: u64 = 8;
         pub(crate) const INLINE: u64 = 9;
+        // Root: original submission buffer base and this invocation's entry VA.
+        pub(crate) const ORIGIN: u64 = 10;
+        // Worker Root: source root, source buffer base, run ID, program-order part.
+        pub(crate) const SHARE: u64 = 11;
+        // Packet: operand index in the high 32 bits, dword in the low 32.
+        pub(crate) const OPERANDS: u64 = 12;
+        // Packet: private opcode as actually fetched.
+        pub(crate) const PRIVATE_OP: u64 = 13;
+        // Packet: selected branch, target VA, target size in dwords.
+        pub(crate) const BRANCH: u64 = 14;
+        // Packet: CP frame number and original error code.
+        pub(crate) const FLIP_FAILURE: u64 = 15;
+        // Outcome: implementation and recorded Vulkan draw or dispatch call count.
+        pub(crate) const EXECUTION: u64 = 16;
+        // Outcome: maximum records, byte stride, index count and indexed flag.
+        pub(crate) const INDIRECT_LAYOUT: u64 = 17;
+        pub(crate) const TRANSLATION_LOOKUP: u64 = 18;
+        pub(crate) const TARGET_VIEW: u64 = 19;
+        // Class: raw ticks, excluded ticks, recording attempt, record ordinal.
+        pub(crate) const TIMING: u64 = 20;
+        // Sync: the executor's existing SYNC_* access path.
+        pub(crate) const SYNC_PATH: u64 = 21;
+        pub(crate) const TIMING_CLOCKS: u64 = 22;
+        // Length, ordered (stage, stage definition) pairs, pipeline definition.
+        pub(crate) const PROGRAM: u64 = 23;
+        // Stage and actual dword count, then dword pairs.
+        pub(crate) const CONSTANTS: u64 = 24;
+        // Before-window encoder price: component, slots, changing, iterations, ticks.
+        pub(crate) const PRICE: u64 = 25;
+        pub(crate) const GENERATED_STAGE: u64 = 26;
+    }
+
+    pub(crate) mod signature {
+        pub(crate) const PROGRAM: u64 = 1;
+        pub(crate) const BOUND: u64 = 2;
+        pub(crate) const GRAPHICS_PIPE: u64 = 1;
+        pub(crate) const COMPUTE_PIPE: u64 = 2;
+        pub(crate) const REPLACEMENT: u64 = 3;
+    }
+
+    pub(crate) mod sync {
+        pub(crate) const NO_WAIT: u64 = 0x100;
+        pub(crate) const SAME_QUEUE: u64 = 0x101;
+        pub(crate) const LATEST_WRITER: u64 = 0x102;
+        pub(crate) const SLOT: u64 = 0x103;
+        pub(crate) const WRITE: u64 = 0x104;
+        pub(crate) const PUBLISH: u64 = 0x105;
+        pub(crate) const HOME: u64 = 0x106;
+        pub(crate) const DEFERRED_CP: u64 = 0x107;
+        pub(crate) const GPU_ORDER: u64 = 0x108;
+        pub(crate) const OPEN_BATCH: u64 = 0x109;
+        pub(crate) const COMMITTED_WRITE: u64 = 0x10a;
+        pub(crate) const LABEL: u64 = 0x10b;
+    }
+
+    pub(crate) mod implementation {
+        pub(crate) const REGULAR: u64 = 1;
+        pub(crate) const REPEAT: u64 = 2;
+        pub(crate) const RUN_OPEN: u64 = 3;
+        pub(crate) const APPEND: u64 = 4;
+        pub(crate) const INDIRECT: u64 = 5;
+        pub(crate) const FILL: u64 = 6;
+        pub(crate) const CLEAR: u64 = 7;
+        pub(crate) const HELP: u64 = 8;
+        pub(crate) const FALLBACK: u64 = 9;
+    }
+
+    pub(crate) mod gap {
+        // Packet reached before its root was admitted.
+        pub(crate) const ROOT: u64 = 1;
+        pub(crate) const CLEAR_PRODUCER: u64 = 2;
     }
 
     pub(crate) mod disposition {
@@ -134,7 +219,28 @@ pub(crate) mod code {
         pub(crate) const UNPROVEN: u64 = 17;
     }
 
+    pub(crate) mod resource {
+        pub(crate) const BUFFER: u64 = 1;
+        pub(crate) const IMAGE: u64 = 2;
+        pub(crate) const SAMPLER: u64 = 3;
+    }
+
+    pub(crate) mod slot_access {
+        pub(crate) const READ: u64 = 1;
+        pub(crate) const WRITE: u64 = 2;
+        pub(crate) const GPU_ADDRESS: u64 = 4;
+        pub(crate) const NULL: u64 = 8;
+        pub(crate) const UNBOUND: u64 = 16;
+        pub(crate) const DUMMY: u64 = 32;
+        pub(crate) const ATTACHMENT: u64 = 64;
+        pub(crate) const GPU_RESOLVED: u64 = 128;
+    }
+
     pub(crate) mod stage {
+        pub(crate) const VERTEX: u64 = 0;
+        pub(crate) const PIXEL: u64 = 1;
+        pub(crate) const COMPUTE: u64 = 2;
+        pub(crate) const GEOMETRY: u64 = 3;
         pub(crate) const INDEX: u64 = 0xfffc;
         pub(crate) const ARGUMENTS: u64 = 0xfffd;
         pub(crate) const ATTACHMENTS: u64 = 0xfffe;
@@ -506,6 +612,12 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
     })
 }
 
+fn definition_overflow() {
+    if let Some(storage) = STORAGE.get() {
+        storage.banks[DETAIL].drops.definition.fetch_add(1, Relaxed);
+    }
+}
+
 /// Emit a full definition without heap storage. The first row belongs to
 /// parent. Every continuation names the first row instead.
 pub(crate) fn words(parent: u64, kind: u64, words: &[u64]) -> u64 {
@@ -734,6 +846,7 @@ fn start_boot(boot_level: u64) {
         sampler: None,
         window: None,
     }));
+    signature::price();
 }
 
 fn test_boot() -> Result<std::sync::MutexGuard<'static, Control>, String> {

@@ -1,6 +1,7 @@
 //! Title attachment requests, frozen with the shared encoder versions.
 
 use super::super::game::TraceId;
+use super::super::tables;
 use super::sites::{Abi, Fingerprint, HookArgs};
 use super::state::Loss;
 use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value};
@@ -180,8 +181,85 @@ const EXTENT: &str = "pass.attachments.requested_extent";
 const COLOR_FORMATS: &str = "color.formats";
 const DEPTH_FORMAT: &str = "depth.format";
 const ATTACHMENTS: &str = "pass.attachments";
+const COLOR_INPUTS: &str = "pass.attachments.color.configured_inputs";
+const COLOR_NUMBER_CLASS: &str = "color.number_class";
+const CONFIGURED_COLOR_FORMAT: &str = "pass.attachments.color.configured_format";
 
 const OWNER_UNREADABLE: TraceId = trace("attachment_owner_unreadable", BIND);
+const NO_COLOR: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColorInputs {
+    layout: u32,
+    number: u32,
+    swap: Option<u32>,
+}
+
+impl ColorInputs {
+    const fn new(layout: u32, number: u32, swap: Option<u32>) -> Self {
+        Self { layout, number, swap }
+    }
+
+    fn swap(self) -> Result<u32, TraceId> {
+        self.swap.ok_or(trace("owner_swizzle_not_color_swap", 0x1d1d4e0))
+    }
+
+    fn format(self) -> Result<i32, TraceId> {
+        tables::color_format(self.layout, self.number, self.swap()?)
+            .map(|format| format.as_raw())
+            .map_err(|_| trace("owner_color_selector_not_in_a5", 0x900459))
+    }
+
+    fn number_class(self) -> u32 {
+        match self.number {
+            4 => 2,
+            5 => 1,
+            _ => 0,
+        }
+    }
+}
+
+fn primary_inputs(format: u8, variant: bool) -> Result<ColorInputs, TraceId> {
+    // CTexture::Create (+900459) uses the title's EFormat and variant to
+    // choose an AGC data-format enum (+250e500) and swizzle (+250e5f0).
+    // +1d16ca0 maps that enum to layout and number. +1d1d4e0 chooses the
+    // first matching channel-count swizzle in +2557720, or refuses it.
+    let std = Some(0);
+    let srgb = if variant { 6 } else { 0 };
+    let signed = u32::from(variant);
+    let (layout, number, swap) = match format {
+        0 => (10, srgb, std),
+        1 => (12, 7, std),
+        2 => (12, 0, std),
+        3 => (4, 7, None),
+        4 | 6 => (4, 4, None),
+        5 => (2, 7, None),
+        7 => (5, 4, None),
+        8 | 9 => (4, 7, std),
+        10 => (2, 7, std),
+        11 => (35, srgb, std),
+        12 => (36, srgb, std),
+        13 => (37, srgb, std),
+        14 => (38, signed, std),
+        15 => (39, signed, std),
+        16 => (40, 0, std),
+        17 => (41, srgb, std),
+        18 => (14, 7, std),
+        19 => (1, 0, None),
+        20 => (9, 0, std),
+        21 => (5, 7, std),
+        22 => (6, 7, std),
+        23 => (1, 4, None),
+        24 => (11, 7, std),
+        25 => (11, 4, None),
+        26 => (9, 0, Some(1)),
+        27 => (3, 0, std),
+        28 => (14, 4, std),
+        29 => (2, 0, std),
+        _ => return Err(trace("owner_color_format_enum", 0x900459)),
+    };
+    Ok(ColorInputs::new(layout, number, swap))
+}
 
 const fn field(name: &'static str, slot: Option<u8>, lower: LowerLeaf) -> Field {
     Field { name, slot, lower, source: Source::Title, face: None, next_rva: BIND, resolve: None }
@@ -195,6 +273,20 @@ const fn owner_bytes(slot: Option<u8>) -> Field {
     field(OWNER_BYTES, slot, LowerLeaf::Missing("no_configured_owner_metadata_receipt"))
 }
 
+const fn colors(name: &'static str, reason: &'static str) -> [Field; 8] {
+    let mut rows = [field(name, None, LowerLeaf::Missing(reason)); 8];
+    let mut slot = 0;
+    while slot < rows.len() {
+        rows[slot].slot = Some(slot as u8);
+        slot += 1;
+    }
+    rows
+}
+
+const COLOR_SELECTORS: [Field; 8] = colors(COLOR_INPUTS, "no_color_input_receipt");
+const COLOR_CLASSES: [Field; 8] = colors(COLOR_NUMBER_CLASS, "no_mrt_number_class_receipt");
+const COLOR_CANDIDATES: [Field; 8] = colors(CONFIGURED_COLOR_FORMAT, "no_configured_color_format_receipt");
+
 pub(super) const FIELDS: &[Field] = &[
     configured(Some(0)), configured(Some(1)), configured(Some(2)), configured(Some(3)),
     configured(Some(4)), configured(Some(5)), configured(Some(6)), configured(Some(7)),
@@ -207,6 +299,12 @@ pub(super) const FIELDS: &[Field] = &[
     field(COLOR_FORMATS, None, LowerLeaf::ColorFormats),
     field(DEPTH_FORMAT, None, LowerLeaf::DepthStencilFormat),
     field(ATTACHMENTS, None, LowerLeaf::Missing("no_effective_attachment_receipt")),
+    COLOR_SELECTORS[0], COLOR_SELECTORS[1], COLOR_SELECTORS[2], COLOR_SELECTORS[3],
+    COLOR_SELECTORS[4], COLOR_SELECTORS[5], COLOR_SELECTORS[6], COLOR_SELECTORS[7],
+    COLOR_CLASSES[0], COLOR_CLASSES[1], COLOR_CLASSES[2], COLOR_CLASSES[3],
+    COLOR_CLASSES[4], COLOR_CLASSES[5], COLOR_CLASSES[6], COLOR_CLASSES[7],
+    COLOR_CANDIDATES[0], COLOR_CANDIDATES[1], COLOR_CANDIDATES[2], COLOR_CANDIDATES[3],
+    COLOR_CANDIDATES[4], COLOR_CANDIDATES[5], COLOR_CANDIDATES[6], COLOR_CANDIDATES[7],
 ];
 
 pub(super) fn project(field: &Field, state: Option<&State>, member: &FrozenMember<'_>) -> FieldState<Value> {
@@ -245,6 +343,28 @@ fn project_binding(field: &Field, binding: &Binding) -> FieldState<Value> {
                 }
             }
             Ok(Value::Formats([None; 8]))
+        })()),
+        COLOR_INPUTS | COLOR_NUMBER_CLASS | CONFIGURED_COLOR_FORMAT => outcome((|| {
+            let owner = binding.owner(field.slot);
+            if !owner.accepted_color()? {
+                // This encoding reserves a value for an absent configured
+                // color. It does not assert a console reset value.
+                return Ok(if field.name == CONFIGURED_COLOR_FORMAT {
+                    Value::Format(None)
+                } else {
+                    Value::U32(NO_COLOR)
+                });
+            }
+            if binding.flags & 1 != 0 {
+                return Err(trace("alternate_color_view_format_source", 0x8ff44f));
+            }
+            let [format, _, _, _, view_flags] = owner.bytes.ok_or(OWNER_UNREADABLE)?;
+            let inputs = primary_inputs(format, view_flags & 2 != 0)?;
+            match field.name {
+                COLOR_NUMBER_CLASS => Ok(Value::U32(inputs.number_class())),
+                COLOR_INPUTS => Ok(Value::U32(tables::color_selector(inputs.layout, inputs.number, inputs.swap()?))),
+                _ => Ok(Value::Format(Some(inputs.format()?))),
+            }
         })()),
         DEPTH_FORMAT if binding.depth.address == 0 => FieldState::Read(Value::Format(None)),
         DEPTH_FORMAT => FieldState::Unreadable(trace("reaching_depth_aspects_and_tests", 0x911ab0)),
@@ -327,5 +447,18 @@ mod tests {
         assert_eq!(leaf(OWNER_BYTES, Some(3), &binding), FieldState::Unreadable(OWNER_UNREADABLE));
         assert_eq!(leaf(DEPTH_FORMAT, None, &binding), FieldState::Read(Value::Format(None)));
         assert_eq!(leaf(FLAGS, None, &binding), FieldState::Read(Value::U32(0xdead_0000)));
+    }
+
+    #[test]
+    fn owner_format_enum_maps_layout_number_and_swap_independently() {
+        use ash::vk::Format;
+        assert_eq!(primary_inputs(0, false), Ok(ColorInputs::new(10, 0, Some(0))));
+        assert_eq!(primary_inputs(0, true), Ok(ColorInputs::new(10, 6, Some(0))));
+        assert_eq!(primary_inputs(0, true).unwrap().format(), Ok(Format::R8G8B8A8_SRGB.as_raw()));
+        assert_eq!(primary_inputs(26, false).unwrap().format(), Ok(Format::A2R10G10B10_UNORM_PACK32.as_raw()));
+        assert_eq!(primary_inputs(28, false).unwrap().number_class(), 2);
+        assert_eq!(primary_inputs(7, false).unwrap().swap(), Err(trace("owner_swizzle_not_color_swap", 0x1d1d4e0)));
+        assert_eq!(primary_inputs(11, false).unwrap().format(), Err(trace("owner_color_selector_not_in_a5", 0x900459)));
+        assert!(primary_inputs(30, false).is_err());
     }
 }

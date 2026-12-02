@@ -1670,10 +1670,7 @@ pub(in crate::gpu) fn current_origin() -> Option<Invocation> {
     INVOCATION.with(|slot| slot.borrow().clone())
 }
 
-pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, usize)> {
-    if !super::witness::recording_packets() {
-        return None;
-    }
+pub(super) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, usize)> {
     INVOCATION.with(|slot| {
         let current = slot.borrow();
         let invocation = current.as_ref()?;

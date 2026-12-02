@@ -1,5 +1,7 @@
 //! Native recorder shared by the observation lanes.
 
+pub(crate) mod visibility;
+
 use std::cell::{Cell, UnsafeCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};

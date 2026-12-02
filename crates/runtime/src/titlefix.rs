@@ -20,6 +20,8 @@ enum Change {
     /// trampoline, `patch::Patcher::insert`), built at load time (they may
     /// name the fix's run counter).
     Insert { at: usize, code: fn(counter: u64) -> Vec<u8> },
+    /// A production insert that also observes the displaced comparison on a test boot.
+    ObserveDepth { at: usize },
     /// A host function called with the registers before the instructions
     /// `at` bytes into `from` (`patch::Patcher::hook`).
     Hook { at: usize, handler: HookHandler },
@@ -166,7 +168,7 @@ const FIXES: &[Fix] = &[
         name: "culling results read after the GPU's writes, held over their clear",
         offset: 0xad91de,
         from: (5, 0x0731273bf58b8b71),
-        change: Change::Insert { at: 0, code: crate::cullread::hold_code },
+        change: Change::ObserveDepth { at: 0 },
         kind: "title timing",
         why: "the CPU read the counts while the GPU's culling was still landing; a visible object then missed the depth pre-pass",
         only_with: Some("!DS_CULLREAD_DIAG"),
@@ -618,10 +620,14 @@ const FIXES: &[Fix] = &[
         name: "engine map (readback census)",
         offset: 0x909970,
         from: (6, 0x46dff7a8af79963b),
-        change: Change::Hook { at: 0, handler: crate::engine::rb_census_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::engine::rb_observe_hook,
+            legacy: Some(LegacyHook { handler: crate::engine::rb_census_hook, only_with: Some("DS_RB_CENSUS") }),
+        },
         kind: "engine map (read only)",
         why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census)",
-        only_with: Some("DS_RB_CENSUS"),
+        only_with: Some("@native_observe"),
     },
     // A static model section's hand-off of a mesh item to the GPU-driven batches
     // (eboot+0xa21e10) at its program check (`mov rax,[rbx+20h]; cmp dword ptr [rax+3D8h],4`,
@@ -922,11 +928,17 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    use crate::gpu::native_observe::visibility as vis;
+
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
+    if observe_boot {
+        vis::set_title_image(p.base, p.image.len() as u64);
+    }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
-                Change::Observe { at, .. } => Some(native_site(p, f, *at, false)),
+                Change::Observe { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
+                Change::Hook { at, .. } if vis::walk_site(f.offset as u64) => Some(native_site(p, f, *at, false)),
                 _ => None,
             }).collect();
             let _ = NATIVE_SITES.set(sites);
@@ -944,11 +956,20 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
         let (observe, legacy, mut site) = match &f.change {
+            Change::ObserveDepth { at } => {
+                let legacy = selected(f.only_with);
+                let site = observe_boot.then(|| native_site(p, f, *at, legacy));
+                (observe_boot && legacy, legacy, site)
+            }
             Change::Observe { at, legacy, .. } => {
                 let observe = observe_boot && selected(f.only_with);
                 let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
                 (observe, legacy, site)
+            }
+            Change::Hook { at, .. } if observe_boot && vis::walk_site(f.offset as u64) => {
+                let legacy = selected(f.only_with);
+                (legacy, legacy, Some(native_site(p, f, *at, legacy)))
             }
             _ => (false, selected(f.only_with), None),
         };
@@ -965,7 +986,31 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             sites.extend(site);
             continue;
         }
+        let mut observe_applied = observe;
         let done = match &f.change {
+            Change::ObserveDepth { at } => {
+                let rva = (f.offset + at) as u64;
+                let counter = RUNS[i].as_ptr() as u64;
+                if observe {
+                    let compare = &p.image_view()[rva as usize..rva as usize + f.from.0];
+                    let replaced = crate::cullread::hold_observe_code(counter, compare)
+                        .map_err(|e| format!("assemble: {e}"))
+                        .and_then(|(code, offset)| p.replace(rva, ranges, &code).map(|addr| addr + offset));
+                    match replaced {
+                        Ok(ip) => {
+                            crate::gpu::native_observe::visibility::set_depth_compare_ip(ip);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            crate::warn!("title fix '{}' at eboot+{:#x}: {e}; observation not applied", f.name, f.offset);
+                            observe_applied = false;
+                            p.insert(rva, ranges, &crate::cullread::hold_code(counter)).map(|_| ())
+                        }
+                    }
+                } else {
+                    p.insert(rva, ranges, &crate::cullread::hold_code(counter)).map(|_| ())
+                }
+            }
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
             Change::Observe { at, handler, legacy: original } => {
@@ -979,7 +1024,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }
         };
         if let Some(site) = site.as_mut() {
-            site.installed = observe && done.is_ok();
+            site.installed = observe_applied && done.is_ok();
         }
         sites.extend(site);
         match done {
@@ -1010,7 +1055,7 @@ pub fn status() -> String {
         .iter()
         .enumerate()
         // (The engine map's inserted code keeps no count: `engine` reports it.)
-        .filter(|(i, f)| APPLIED[*i].load(Ordering::Relaxed) && matches!(f.change, Change::Insert { .. }) && !f.kind.starts_with("engine map"))
+        .filter(|(i, f)| APPLIED[*i].load(Ordering::Relaxed) && matches!(f.change, Change::Insert { .. } | Change::ObserveDepth { .. }) && !f.kind.starts_with("engine map"))
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };

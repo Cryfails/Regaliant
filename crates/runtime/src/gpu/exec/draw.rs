@@ -120,7 +120,7 @@ struct Fixed {
     refm: u32,
     refm_bf: u32,
     pipe: Pipe,
-    observe_key: Option<GfxKey>,
+    observe_key_owner: u64,
     observe_lod_fallback: bool,
     /// Its stages write memory.
     writes: bool,
@@ -165,6 +165,8 @@ pub(super) struct DrawDelta {
     /// The attachments' and images' keys (the hazard check's).
     used: Vec<images::ImageKey>,
     fixed: Option<Fixed>,
+    // The full key stays on this executor, out of the renderer's Fixed copies.
+    observe_key: Option<(u64, GfxKey)>,
     /// This executor's counts not yet added to `DELTA` and `DELTA_BIND`
     /// (every `DELTA_FLUSH` candidates: nine recording threads adding to
     /// shared counters at every draw contended for their cache lines).
@@ -3757,8 +3759,12 @@ impl Exec {
                 }
                 self.keys_scratch = used;
                 lap.mark(8);
-                let observe_key = if obs::level() == 2 { Some(key) } else { None };
-                let f = Fixed { observe_key, observe_lod_fallback, colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, writes: mem_writes, hazard: pending, lookup_gen };
+                let observe_key_owner = if obs::level() == 2 {
+                    let owner = obs::current();
+                    if owner != 0 { self.delta.observe_key = Some((owner, key)); }
+                    owner
+                } else { 0 };
+                let f = Fixed { observe_key_owner, observe_lod_fallback, colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, writes: mem_writes, hazard: pending, lookup_gen };
                 if expect.is_some_and(|e| !f.same_as(&e)) {
                     delta_mismatch(1, vs.addr, ps_addr);
                 }
@@ -4455,7 +4461,9 @@ impl Exec {
                         slots += 1;
                     }
                     let program = if obs::level() == 2 {
-                        let program = Self::observe_program(member, fixed.observe_key, push, &vs, ps.as_ref());
+                        let key = self.delta.observe_key.filter(|(owner, _)| *owner == fixed.observe_key_owner)
+                            .map(|(_, key)| key);
+                        let program = Self::observe_program(member, key, push, &vs, ps.as_ref());
                         let extra = a.card.map_or_else(|| u64::from(obs::execution::Record::current().args != obs::U), |c| 1 + u64::from(c.count_addr != 0));
                         let slots = slots + u64::from(a.index.is_some()) + extra;
                         obs::signature::member(member, implementation, program, 0, slots, false);

@@ -19423,7 +19423,10 @@ impl Exec {
             return;
         }
         let t0 = profiling().then(std::time::Instant::now);
+        // (Lane RCS2, `tune core2_rcs` 2: the batch begin is a nest, timed apart on a timed command.)
+        let m = super::core2::rcsc::nest_mark();
         self.begin_batch();
+        super::core2::rcsc::nest_close(super::core2::rcsc::C_BATCH, m);
         if let Some(t) = t0 {
             BEGIN_STATS[0].fetch_add(1, Ordering::Relaxed);
             BEGIN_STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -22835,13 +22838,21 @@ impl Exec {
         to
     }
 
+    /// `fe2_upload_in`, timed as a nest (lane RCS2, `tune core2_rcs` 2) on a timed command.
+    fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
+        let m = super::core2::rcsc::nest_mark();
+        let r = self.fe2_upload_in(mbuf, a, b, up);
+        super::core2::rcsc::nest_close(super::core2::rcsc::C_UPLOAD, m);
+        r
+    }
+
     /// Records the copy of guest [a, b) into the mirror at its offset, in
     /// the batch's prologue: from the import windows over it (those runs
     /// appended to `up`: current once the batch is queued), else, for
     /// memory the driver cannot import, from the CPU's copy now (current
     /// for this batch only: CPU writes after it are not in it; nor shared with
     /// the run's later parts, `fe2_share`).
-    fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
+    fn fe2_upload_in(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
         // (A core2 recorder uploads nothing at `tune core2_up` 0: the pages it lacks are the committer's.)
         if self.rec2 && self.rec2_up == 0 {
             self.stop("upload (S5)");

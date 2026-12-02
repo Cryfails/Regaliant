@@ -353,7 +353,9 @@ pub(super) fn finish(out: &mut RecOut, kept: Rec2Kept, vused: Vec<(u64, VUsed)>,
             rec_end_seq,
             pend_gen0,
             raw_placed: sl(&k_raw, a.placed, b.placed),
-            adopted: sl(&k_adopted, a.adopted, b.adopted),
+            // (Lane DCL: a deferred clear is taken with the union, `Committer::result_check`; the segment's take is
+            // of the plain adopted ones only.)
+            adopted: sl(&k_adopted, a.adopted, b.adopted).into_iter().filter(|e| !k_defer.iter().any(|d| d.key == e.0)).collect(),
             words: sl(&k_words, a.words, b.words),
             // (Lane DCL: the first-use record and the deferred clears are the piece's, on the union.)
             first: Vec::new(),
@@ -600,6 +602,12 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
                 up_left = 0;
             }
         }
+        // (Lane DCL: the deferred clears and S4 keys the piece's check took come before the first segment's batches,
+        // recorded by the committer's executor and submitted alone, as in `commit_piece`.)
+        if !pre_clears.is_empty() {
+            cp.core2_pre_resolve(std::mem::take(&mut pre_clears));
+            cp.core2_submit();
+        }
         {
             let _who = exec::who_scope(Who::Piece(p.id));
             forward::publish_chunk(seg.fwd.take(), || std::borrow::Cow::Borrowed(&seg.writes), |_| 0);
@@ -624,6 +632,12 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
     }
     // The segments no one will push go back to their slots.
     left.extend(segs.map(|(_, s)| s));
+    // (Lane DCL: the first segment failed its check: the clears the piece's check took are still recorded first,
+    // before the committer records the piece itself; the cache no longer holds them.)
+    if !pre_clears.is_empty() {
+        cp.core2_pre_resolve(std::mem::take(&mut pre_clears));
+        cp.core2_submit();
+    }
     if !left.is_empty() {
         let tg = tsc();
         release_segs(left);

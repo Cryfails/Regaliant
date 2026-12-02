@@ -1053,18 +1053,21 @@ impl Committer {
         }
         // (Lane fclr, `tune core2_aclr` 1, last, so that nothing can fail after it: the fast clears the piece
         // adopted are checked as adopted and taken under one lock; else the piece is recorded again.)
-        // (Lane PASS: `take` false, a mixed piece: its segments' adopted clears are taken one segment at a time
-        // by the segment loop, `take_adopted_check`.)
-        if !take {
+        // (Lane PASS: `take` false, a mixed piece: its segments' plain adopted clears are taken one segment at a time
+        // by the segment loop, `take_adopted_check`. Its deferred clears and S4 keys (lane DCL) are taken here for the
+        // whole piece, with none of the plain ones, and go to `pre_clears`: the loop records them before its first
+        // segment's batches, as `commit_piece` does before the piece's.)
+        if !take && reads.defer.is_empty() && s4.is_empty() {
             return None;
         }
-        if !reads.adopted.is_empty() || !reads.words.is_empty() || !s4.is_empty() {
+        let (adopted, words) = if take { (&reads.adopted[..], &reads.words[..]) } else { (&reads.adopted[..0], &reads.words[..0]) };
+        if !adopted.is_empty() || !words.is_empty() || !s4.is_empty() || !reads.defer.is_empty() {
             // (Lane DCL: a piece with deferred clears or S4 keys is taken by `Images::take_at_commit`; any other as before.)
             let res: Result<(), (super::super::images::AdoptFail, bool)> = if reads.defer.is_empty() && s4.is_empty() {
-                let fail = super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words));
+                let fail = super::super::images::with(|im| im.take_adopted(adopted, words));
                 if fail == super::super::images::AdoptFail::None { Ok(()) } else { Err((fail, false)) }
             } else {
-                match super::super::images::with(|im| im.take_at_commit(&reads.adopted, &reads.words, &reads.defer, &s4, &reads.metas, &reads.first)) {
+                match super::super::images::with(|im| im.take_at_commit(adopted, words, &reads.defer, &s4, &reads.metas, &reads.first)) {
                     Ok(clears) => {
                         exec::dcl_add(exec::D_COMMIT_PIECES, 1);
                         exec::dcl_add(exec::D_COMMIT_TAKEN, clears.len() as u64);
@@ -1090,7 +1093,7 @@ impl Committer {
                 Self::adopt_fail_count(fail);
                 return Some(Rerecord::ClearChanged);
             }
-            if !reads.adopted.is_empty() || !reads.words.is_empty() {
+            if !adopted.is_empty() || !words.is_empty() {
                 exec::fclr_add(exec::FC_ADOPT_TAKEN, 1);
             }
         }

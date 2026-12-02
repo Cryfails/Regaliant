@@ -1061,6 +1061,12 @@ impl Committer {
         if !take && reads.defer.is_empty() && s4.is_empty() {
             return None;
         }
+        if !take && reads.defer.iter().any(|d| d.claim.is_some()) && reads.adopted.iter().any(|a| !reads.defer.iter().any(|d| d.key == a.0)) {
+            // (A deferred clear's metadata claim may move a plain adopted clear of a later segment, which the whole
+            // piece's take tests after the moves and the segments' takes cannot: nothing is taken, and the committer
+            // records the piece.)
+            return Some(Rerecord::ClearChanged);
+        }
         let (adopted, words) = if take { (&reads.adopted[..], &reads.words[..]) } else { (&reads.adopted[..0], &reads.words[..0]) };
         if !adopted.is_empty() || !words.is_empty() || !s4.is_empty() || !reads.defer.is_empty() {
             // (Lane DCL: a piece with deferred clears or S4 keys is taken by `Images::take_at_commit`; any other as before.)

@@ -96,6 +96,13 @@ impl PipelineEvidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct RenderingEvidence {
+    pub(in crate::gpu) colors: [Option<i32>; 8],
+    pub(in crate::gpu) depth_stencil: Option<i32>,
+    pub(in crate::gpu) area: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) index: Option<(u64, u32)>,
     pub(in crate::gpu) vertex: Option<u64>,
@@ -107,6 +114,7 @@ pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) target0: Option<u64>,
     pub(in crate::gpu) clear_substitution: bool,
     pub(in crate::gpu) pipeline: Option<PipelineEvidence>,
+    pub(in crate::gpu) rendering: Option<RenderingEvidence>,
     pub(in crate::gpu) rank: super::rank::State,
 }
 
@@ -121,6 +129,7 @@ impl DrawEvidence {
             target0: None,
             clear_substitution: false,
             pipeline: None,
+            rendering: None,
             rank: super::rank::State::default(),
         }
     }

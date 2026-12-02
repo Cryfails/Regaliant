@@ -549,7 +549,7 @@ impl Window {
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
-        let report_ticks = super::compare::render(self.epoch, self.label, self.level != 0, &mut comparison);
+        let report_ticks = super::compare::render(self.epoch, self.label, self.level != 0, self.reader_capture, &mut comparison);
         cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,
             flips: self.intervals,

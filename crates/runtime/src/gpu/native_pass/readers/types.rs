@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
-use super::super::game::{GameField, TraceId};
+use super::super::game::{GameField, GameMemory, TraceId};
 use super::sites::{Abi, Fingerprint, HookArgs, Sites};
 use super::state::{self, Loss, Snapshot};
 use super::GroupStates;
@@ -99,6 +99,7 @@ pub(in crate::gpu::native_pass) enum FieldState<T> {
     Unseen,
     Read(T),
     Unreadable(TraceId),
+    AtSubmission,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +163,7 @@ pub(in crate::gpu::native_pass) struct Field {
     pub(in crate::gpu::native_pass) face: Option<Face>,
     pub(in crate::gpu::native_pass) next_rva: u32,
     pub(in crate::gpu::native_pass) lower: LowerLeaf,
+    pub(in crate::gpu::native_pass) resolve: Option<fn(&FrozenMember<'_>, &GameMemory<'_>) -> GameField<Value>>,
 }
 
 pub(in crate::gpu::native_pass) struct Group {
@@ -171,7 +173,7 @@ pub(in crate::gpu::native_pass) struct Group {
     pub(in crate::gpu::native_pass) project: fn(&Field, &FrozenMember<'_>) -> FieldState<Value>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) struct WalkTitle {
     pub(in crate::gpu::native_pass) section: u64,
     pub(in crate::gpu::native_pass) descriptor: u64,
@@ -203,6 +205,9 @@ impl FrozenMember<'_> {
             }),
             FieldState::Read(value) => GameField::Read(value),
             FieldState::Unreadable(trace) => GameField::Unreadable(trace),
+            FieldState::AtSubmission => GameField::Unreadable(TraceId {
+                reason: "reaching_submission_version", next_rva: field.next_rva,
+            }),
         }
     }
 }

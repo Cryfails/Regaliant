@@ -147,9 +147,40 @@ pub(super) fn fields() -> impl Iterator<Item = &'static Field> {
     GROUPS.iter().flat_map(|group| group.fields)
 }
 
-pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState>) -> Vec<GameField<Value>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Projection {
+    pub(super) values: Vec<GameField<Value>>,
+    pub(super) generation: Option<u64>,
+    deferred: Option<Deferred>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Deferred {
+    title: WalkTitle,
+    bit: u16,
+    state: state::Snapshot<GroupStates>,
+    entry: state::Snapshot<GroupStates>,
+    fields: Vec<usize>,
+}
+
+impl Projection {
+    pub(super) fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
+        let Some(deferred) = self.deferred.take() else { return };
+        let _cost = super::cost::TickPair::start(super::cost::Group::ReaderSubmission);
+        let member = FrozenMember {
+            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry,
+        };
+        for (i, field) in fields().enumerate() {
+            if deferred.fields.contains(&i) && let Some(resolve) = field.resolve {
+                self.values[i] = resolve(&member, memory);
+            }
+        }
+    }
+}
+
+pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState>) -> Option<Projection> {
     if GROUPS.is_empty() {
-        return Vec::new();
+        return None;
     }
     let _cost = super::cost::TickPair::start(super::cost::Group::ReaderProjection);
     let frozen = match (member, &walk.entry) {
@@ -157,14 +188,31 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState
         (Some(Err(trace)), _) | (_, Err(trace)) => Err(*trace),
         (None, _) => Err(TraceId { reason: "no_title_issue", next_rva: 0xad8f11 }),
     };
-    GROUPS.iter().flat_map(|group| group.fields.iter().map(|field| {
-        let failed = sites::registry().is_none_or(|registry| !registry.group_installed(group.name));
-        if failed {
-            return GameField::Unreadable(TraceId { reason: "reader_group_refused", next_rva: field.next_rva });
+    let mut deferred = Vec::new();
+    let mut values = Vec::new();
+    for group in GROUPS {
+        let installed = sites::registry().is_some_and(|registry| registry.group_installed(group.name));
+        for field in group.fields {
+            let value = match &frozen {
+                _ if !installed => GameField::Unreadable(TraceId {
+                    reason: "reader_group_refused", next_rva: field.next_rva,
+                }),
+                Ok(member) => {
+                    let result = (group.project)(field, member);
+                    if matches!(result, types::FieldState::AtSubmission) && field.resolve.is_some() {
+                        deferred.push(values.len());
+                    }
+                    member.value(field, result)
+                }
+                Err(trace) => GameField::Unreadable(*trace),
+            };
+            values.push(value);
         }
-        match &frozen {
-            Ok(member) => member.value(field, (group.project)(field, member)),
-            Err(trace) => GameField::Unreadable(*trace),
-        }
-    })).collect()
+    }
+    let generation = frozen.as_ref().ok().map(|member| member.state.generation);
+    let deferred = frozen.ok().filter(|_| !deferred.is_empty()).map(|member| Deferred {
+        title: member.walk, bit: member.bit, state: member.state.clone(),
+        entry: member.entry.clone(), fields: deferred,
+    });
+    Some(Projection { values, generation, deferred })
 }

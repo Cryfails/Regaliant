@@ -1,7 +1,7 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
-use super::readers::{self, Value, WalkVersions};
+use super::readers::{self, Projection, WalkVersions};
 use super::game::{
     ARGUMENT_RECORD, AttachmentInputs, BlendInputs, BlendRun, GameField, GameMemory, INDEXED_INDIRECT_BYTES, IndexCache, TraceId, WalkInputs,
     INSTANCE_BINDING, read_argument_record,
@@ -127,7 +127,7 @@ pub(super) struct PredictedMember {
     source_index: GameField<IndexSource>,
     index: Index,
     instance_location: GameField<u32>,
-    pub(super) reader: Option<Vec<GameField<Value>>>,
+    pub(super) reader: Option<Projection>,
 }
 
 impl PredictedMember {
@@ -240,6 +240,9 @@ impl PredictedWalk {
     pub(super) fn read_submitted_arguments(&mut self, memory: &GameMemory<'_>) {
         if let GameField::Read(members) = &mut self.members {
             for member in members {
+                if let Some(projection) = &mut member.reader {
+                    projection.resolve(memory);
+                }
                 let argument = &mut member.argument;
                 // The walk captured section+0x40 and selected the bit. The
                 // record contents can change between that walk and submission.
@@ -346,7 +349,7 @@ pub(super) fn predict_with_cache(
                         reader_versions.next();
                     }
                     let version = reader_versions.next_if(|row| row.0 == bit);
-                    let reader = versions.map(|walk| readers::project(walk, bit, version.map(|row| &row.1)));
+                    let reader = versions.and_then(|walk| readers::project(walk, bit, version.map(|row| &row.1)));
                     PredictedMember {
                         bit,
                         visible_ordinal: member.visible.ordinal,

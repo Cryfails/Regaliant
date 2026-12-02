@@ -36,13 +36,14 @@ pub(crate) enum Group {
     ReaderEntrySnapshot,
     ReaderMemberVersion,
     ReaderProjection,
+    ReaderSubmission,
 }
 
-const NAMES: [&str; Group::ReaderProjection as usize + 1] = [
+const NAMES: [&str; Group::ReaderSubmission as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "instance_bind", "instance_issue", "binding_receipt", "batch_receipt",
     "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
-    "fam2_entry", "fam2_exit", "fam2_join", "reader_entry_snapshot", "reader_member_version", "reader_projection",
+    "fam2_entry", "fam2_exit", "fam2_join", "reader_entry_snapshot", "reader_member_version", "reader_projection", "reader_submission",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 10;

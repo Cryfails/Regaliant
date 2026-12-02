@@ -350,6 +350,26 @@ impl Execution {
     }
 }
 
+// Both slices are ordered within this span. A committed draw proves its
+// packet issued even when speculative footprints filled the packet arena.
+fn issued_counts(packets: &[PacketFootprint], members: &[Member], base: u64) -> (u64, u64) {
+    let mut committed = members.chunk_by(|a, b| a.occurrence.packet_offset == b.occurrence.packet_offset)
+        .map(|group| group[0].occurrence.packet_offset).peekable();
+    let mut issued = 0;
+    let mut zero_records = 0;
+    for group in packets.chunk_by(|a, b| a.start == b.start) {
+        let offset = group[0].start - base;
+        while committed.next_if(|&at| at < offset).is_some() {
+            issued += 1;
+        }
+        issued += 1;
+        if committed.next_if(|&at| at == offset).is_none() && group.iter().all(|p| p.zero_record) {
+            zero_records += 1;
+        }
+    }
+    (issued + committed.count() as u64, zero_records)
+}
+
 impl Drop for Execution {
     fn drop(&mut self) {
         LIVE_EXECUTIONS.fetch_sub(1, Relaxed);
@@ -372,15 +392,10 @@ impl Drop for Execution {
             let lo = packets.partition_point(|p| p.span < index);
             let hi = packets.partition_point(|p| p.span <= index);
             let packets = &packets[lo..hi];
-            let mut issued = 0;
-            let mut zero_records = 0;
-            for same_position in packets.chunk_by(|a, b| a.start == b.start) {
-                issued += 1;
-                zero_records += u64::from(same_position.iter().all(|p| p.zero_record));
-            }
             let lo = members.partition_point(|(i, _)| *i < index);
             let hi = members.partition_point(|(i, _)| *i <= index);
             let members: Vec<_> = members[lo..hi].iter().map(|(_, receipt)| *receipt).collect();
+            let (issued, zero_records) = issued_counts(packets, &members, span.accepted.start);
             let failure = if let Err(reason) = span::check_settled_writers(span) {
                 if let Some(sample) = span.walk.sample {
                     sample.reject(reason);
@@ -654,6 +669,13 @@ mod tests {
         let join = join_positions(0..=0, &issues, &packets, &[member(0)], 100, None);
         assert_eq!(join.pairs, [(0, 0)]);
         assert_eq!(join.gaps, [0; JoinGap::NAMES.len()]);
+    }
+
+    #[test]
+    fn committed_draws_count_when_packet_footprints_fill() {
+        let zero = PacketFootprint { span: 0, start: 100, zero_record: true };
+        assert_eq!(issued_counts(&[zero, zero], &[member(0), member(20)], 100), (2, 0));
+        assert_eq!(issued_counts(&[zero], &[], 100), (1, 1));
     }
 
     #[test]

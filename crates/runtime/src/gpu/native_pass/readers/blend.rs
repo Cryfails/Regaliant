@@ -56,11 +56,13 @@ pub(super) static CALLERS: &[Fingerprint] = &[
     fingerprint(0x904879, 361, 0x95bd92a265eae2ce),
     fingerprint(0x904a19, 175, 0xa3f3dacb524696cf),
     // Both material publishers, the selector and its jump table.
-    fingerprint(0xa8394d, 44, 0x43099ddee19acd0d),
+    fingerprint(0xa83931, 72, 0x38c7abe8a2234553),
     fingerprint(0xa86010, 59, 0xf7a577ea518e541c),
     fingerprint(0xa843d0, 219, 0x944adaa98e7ce463),
     fingerprint(0x25106e8, 32, 0xc8ba8a8a3677d75c),
-    fingerprint(0xa84e2f, 124, 0x600d03f786f7eb72),
+    fingerprint(0xa84de0, 203, 0x887e173038f30c25),
+    fingerprint(0x91165a, 4, 0xe115316e27202d97),
+    fingerprint(0x911846, 4, 0xe115516e272063f7),
     // Verify the constructor rules used to interpret the arguments.
     fingerprint(SHARED, 136, 0xb60beebe19c20ad8),
     fingerprint(SEPARATE, 106, 0x7bd52f7be4c1cff8),
@@ -70,7 +72,24 @@ pub(super) static CALLERS: &[Fingerprint] = &[
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
 ) -> Result<(), CaptureFailure> {
-    (site.handler)(args, capture)
+    (site.handler)(args, capture).map_err(|failure| {
+        if failure.state_invalidated {
+            return failure;
+        }
+        // Constructor and publication failures invalidate object receipts.
+        // They cannot change encoder state that a setter already copied.
+        if matches!(failure.reason, Loss::Generation | Loss::Mapping | Loss::MissedObservation) {
+            match args.site {
+                MATERIAL_LOAD | MATERIAL_UPDATE | LOAD_DONE | UPDATE_DONE => MATERIALS.invalidate(),
+                PRESETS_DONE => PRESETS.invalidate(),
+                _ => {
+                    PRESETS.invalidate();
+                    MATERIALS.invalidate();
+                }
+            }
+        }
+        CaptureFailure { state_invalidated: true, ..failure }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,10 +335,14 @@ impl<const N: usize> Receipts<N> {
         &self.slots[(key >> (64 - N.ilog2())) as usize]
     }
 
+    fn invalidate(&self) {
+        self.loss.fetch_add(1, AcqRel);
+    }
+
     fn edit<T>(&self, address: u64, run: impl FnOnce(&mut Option<Receipt>) -> Result<T, Loss>) -> Result<T, Loss> {
         self.slot(address).access(run).unwrap_or_else(|| {
             // A missed write could leave an older receipt at this address.
-            self.loss.fetch_add(1, AcqRel);
+            self.invalidate();
             Err(Loss::Busy)
         })
     }
@@ -629,9 +652,9 @@ fn apply_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
     let (mut selected, source) = selection(args, capture, address, five);
     let receipt = source.and_then(|()| {
         if selected.branch == Branch::Material {
-            MATERIALS.read(address, stamp, selected.selectors)
+            MATERIALS.read(selected.address, stamp, selected.selectors)
         } else {
-            PRESETS.read(address, stamp, None)
+            PRESETS.read(selected.address, stamp, None)
         }
     });
     let recipe = receipt.and_then(|(generation, recipe)| {
@@ -841,5 +864,20 @@ mod tests {
         assert_eq!(receipts.stage(address, other, recipe, phase), Err(Loss::Writer));
         assert_eq!(receipts.read(address, stamp, None).unwrap_err(), Gap::Publisher);
         assert_eq!(receipts.stage(address, stamp, recipe, phase), Err(Loss::Writer));
+    }
+
+    #[test]
+    fn lost_publication_does_not_change_an_applied_slot() {
+        let receipts = Receipts::<8>::new();
+        let stamp = Stamp { epoch: 7, mapping: 2, producer: 3 };
+        let address = 0x54b8;
+        let phase = Phase::Published { selectors: None };
+        let row = control([0, 4, 5], [0, 4, 5], false);
+        receipts.stage(address, stamp, Ok(Recipe::broadcast(row, 7)), phase).unwrap();
+        let mut state = State::default();
+        state.apply(false, receipts.read(address, stamp, None).unwrap().1, Some(7), selected(false));
+        receipts.invalidate();
+        assert_eq!(receipts.read(address, stamp, None).unwrap_err(), Gap::Invalidated);
+        assert_eq!(state.slots, [row; 8]);
     }
 }

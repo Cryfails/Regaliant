@@ -2424,6 +2424,7 @@ fn main() {
 This happens when other software takes that range. Restart the PC and try again.{note}"));
         std::process::exit(EXIT_EARLY as i32);
     }
+    gpu::native_observe::initialize(gpu::tune::native_observe());
     let slot = match tls::init_slot() {
         Ok(s) => s,
         Err(e) => {

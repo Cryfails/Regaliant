@@ -198,6 +198,9 @@ impl Execution {
 
 impl Drop for Execution {
     fn drop(&mut self) {
+        if !span::witnesses_active() {
+            return;
+        }
         let receipts = self.receipts.get_mut();
         receipts.packets.sort_unstable_by_key(|p| (p.span, p.start));
         receipts
@@ -207,6 +210,7 @@ impl Drop for Execution {
             if span.accepted_ordinal != self.ordinal || span.walk.id.epoch == 0 {
                 continue;
             }
+            let Some(predicted) = &span.walk.predicted else { continue };
             let lo = receipts.packets.partition_point(|p| p.span < index);
             let hi = receipts.packets.partition_point(|p| p.span <= index);
             let mut cursor = span.walk.bytes.start;
@@ -240,7 +244,7 @@ impl Drop for Execution {
                 zero_records,
                 members,
             };
-            super::compare::fold(&span.walk.predicted, &settled);
+            super::compare::fold(predicted, &settled);
         }
     }
 }
@@ -283,6 +287,9 @@ impl Drop for Scope {
         let Some(packet) = PACKET.with(|slot| slot.replace(self.0.take())) else {
             return;
         };
+        if !span::witnesses_active() {
+            return;
+        }
         let indexed = packet.opcode == crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT;
         packet.invocation.evidence.packet(PacketFootprint {
             start: packet.start,
@@ -298,7 +305,7 @@ impl Drop for Scope {
 
 #[inline(always)]
 pub(in crate::gpu) fn wants_operands() -> bool {
-    span::lifetimes_active()
+    span::witnesses_active()
         && PACKET.with(|p| {
             p.borrow()
                 .as_ref()
@@ -356,8 +363,8 @@ pub(in crate::gpu) struct Batch {
 }
 
 impl Batch {
-    pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: DrawEvidence) {
-        if !span::lifetimes_active() {
+    pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
+        if !span::witnesses_active() {
             return;
         }
         PACKET.with(|current| {
@@ -391,7 +398,7 @@ impl Batch {
             let value = Member {
                 occurrence,
                 operands: p.operands.unwrap(),
-                draw: value,
+                draw: value(),
             };
             slot.get_or_insert_with(|| Self {
                 members: Vec::new(),
@@ -411,7 +418,7 @@ impl Batch {
             return;
         }
         match result {
-            BatchDisposition::Submitted => {
+            BatchDisposition::Submitted if span::witnesses_active() => {
                 for pending in &self.members {
                     pending.execution.member(pending.span, pending.value);
                 }
@@ -419,7 +426,7 @@ impl Batch {
             BatchDisposition::Failed => {
                 FAILED.fetch_add(self.members.len() as u64, Relaxed);
             }
-            BatchDisposition::Discarded => {
+            BatchDisposition::Submitted | BatchDisposition::Discarded => {
                 DISCARDS.fetch_add(self.members.len() as u64, Relaxed);
             }
         }

@@ -25,6 +25,8 @@ struct BootRequest {
 
 static BOOT_REQUEST: OnceLock<BootRequest> = OnceLock::new();
 static REJECTED_SITE: OnceLock<u64> = OnceLock::new();
+pub(super) const MAX_SAMPLE_RATE: u64 = 64;
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 pub(super) const fn valid_level(level: u64) -> bool {

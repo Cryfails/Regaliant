@@ -154,6 +154,7 @@ pub struct Done {
 /// The chunks of a parallel run that the workers record (all but the main
 /// command processor's), in program order.
 pub struct Run {
+    pub(super) observe_origin: Option<super::native_observe::lower::Origin>,
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
     chunks: Vec<(Mutex<Option<Box<ChunkState>>>, u64, u64)>,
@@ -535,6 +536,10 @@ impl Splitter {
         Some(starts[0])
     }
 
+    pub(super) fn observe_share(&self, from: u64, to: u64) -> Option<super::native_observe::lower::Invocation> {
+        self.run.observe_origin.map(|origin| origin.share(from, to, self.run.id, part_of(&self.run, self.i, self.last)))
+    }
+
     /// At the end of this recording's shares: the next share's end when no idle recorder took
     /// it (merged into this recording), else None.
     pub fn extend(&mut self) -> Option<u64> {
@@ -577,6 +582,7 @@ impl Run {
             COMMIT[0].fetch_add(1, Ordering::Relaxed);
         }
         Run {
+            observe_origin: None,
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
             next: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
@@ -1688,7 +1694,7 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         lap(1, &mut t);
         let fr = if k == 0 && super::flightrec::on() { super::flightrec::now() } else { 0 };
         let c0 = if steal { tsc() } else { 0 };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_observed_share(from, to, run, part_of(run, i, 0))));
         if run.guard == 2 && cp.run_guard_would() {
             run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
         }
@@ -2162,7 +2168,7 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     cp.chunk_split = Some(Box::new(Splitter::share(run.clone(), i, s.clone(), b)));
     let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
     let c0 = tsc();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_observed_share(from, to, run, part_of(run, i, b))));
     if run.guard == 2 && cp.run_guard_would() {
         run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
     }

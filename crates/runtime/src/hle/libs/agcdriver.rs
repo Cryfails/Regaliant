@@ -9,6 +9,7 @@
 //! Resource registration (owners/resources named by the title for GPU capture
 //! tools) is recorded and used to name guest memory in GPU diagnostics.
 
+use crate::gpu::native_observe as obs;
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
 use parking_lot::Mutex;
@@ -47,6 +48,47 @@ pub fn raise_eop(ctx: u32) {
 /// Name of the registered resource containing `addr`, if any (diagnostics).
 pub fn resource_at(addr: u64) -> Option<Resource> {
     RESOURCES.lock().values().find(|r| addr >= r.addr && addr < r.addr + r.size.max(1)).cloned()
+}
+
+fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
+    let entry;
+    let observed = if obs::level() != 0 && obs::detail() {
+        entry = [obs::lower::SubmitEntry { base: addr, dw: size, accepted: 0 }];
+        Some(obs::lower::SubmitInfo { api, entries: &entry })
+    } else {
+        None
+    };
+    crate::gpu::submit(queue, vec![(addr, size)], observed);
+}
+
+unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    if addrs.is_null() || sizes.is_null() {
+        obs::lower::rejected_submit(queue, api);
+        return ERR_EINVAL;
+    }
+    let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
+    if obs::level() != 0 && obs::detail() {
+        let mut observed = Vec::new();
+        let mut accepted = Vec::new();
+        for (base, dw) in entries {
+            let ordinal = if base != 0 && dw != 0 {
+                let ordinal = accepted.len() as u64;
+                accepted.push((base, dw));
+                ordinal
+            } else {
+                obs::U
+            };
+            observed.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal });
+        }
+        crate::gpu::submit(queue, accepted, Some(obs::lower::SubmitInfo { api, entries: &observed }));
+    } else {
+        let accepted = entries.filter(|(a, s)| *a != 0 && *s != 0).collect();
+        crate::gpu::submit(queue, accepted, None);
+    }
+    0
 }
 
 sysv! {
@@ -99,32 +141,30 @@ sysv! {
 
     // ---- submission. Packet = {u32* addr, u32 size in dwords, u8 flags}.
     fn sceAgcDriverSubmitDcb(packet: *const u64) -> i32 {
-        if packet.is_null() { return ERR_EINVAL; }
+        if packet.is_null() {
+            obs::lower::rejected_submit(crate::gpu::GFX, obs::code::submit::DCB);
+            return ERR_EINVAL;
+        }
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
-        crate::gpu::submit(crate::gpu::GFX, vec![(addr, size)]);
+        submit_one(crate::gpu::GFX, obs::code::submit::DCB, addr, size);
         0
     }
     fn sceAgcDriverSubmitMultiDcbs(addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
-        if count == 0 { return 0; }
-        if addrs.is_null() || sizes.is_null() { return ERR_EINVAL; }
-        let v: Vec<(u64, u32)> = (0..count as usize).map(|i| (*addrs.add(i), *sizes.add(i))).filter(|(a, s)| *a != 0 && *s != 0).collect();
-        crate::gpu::submit(crate::gpu::GFX, v);
-        0
+        submit_many(crate::gpu::GFX, obs::code::submit::MULTI_DCB, addrs, sizes, count)
     }
     fn sceAgcDriverSubmitAcb(queue: u32, packet: *const u64) -> i32 {
-        if packet.is_null() { return ERR_EINVAL; }
+        if packet.is_null() {
+            obs::lower::rejected_submit(queue, obs::code::submit::ACB);
+            return ERR_EINVAL;
+        }
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
-        crate::gpu::submit(queue, vec![(addr, size)]);
+        submit_one(queue, obs::code::submit::ACB, addr, size);
         0
     }
     fn sceAgcDriverSubmitMultiAcbs(queue: u32, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
-        if count == 0 { return 0; }
-        if addrs.is_null() || sizes.is_null() { return ERR_EINVAL; }
-        let v: Vec<(u64, u32)> = (0..count as usize).map(|i| (*addrs.add(i), *sizes.add(i))).filter(|(a, s)| *a != 0 && *s != 0).collect();
-        crate::gpu::submit(queue, v);
-        0
+        submit_many(queue, obs::code::submit::MULTI_ACB, addrs, sizes, count)
     }
 
     // ---- GPU events

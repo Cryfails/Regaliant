@@ -618,9 +618,44 @@ const READ_FAILURES: [&str; 4] = [
 pub(super) const VISIBLE: usize = READ_FAILURE_BASE + READ_FAILURES.len();
 pub(super) const COUNTERS: usize = VISIBLE + 1;
 
+struct OpenSlot {
+    mailbox: Mailbox<Open>,
+    sampled_producer: AtomicU64,
+    sampled_epoch: AtomicU64,
+}
+
+impl OpenSlot {
+    fn new() -> Self {
+        Self { mailbox: Mailbox::new(), sampled_producer: AtomicU64::new(0), sampled_epoch: AtomicU64::new(0) }
+    }
+
+    fn put(&self, open: Open) -> Result<(), Open> {
+        let sampled = open.inputs.is_some();
+        let id = open.id;
+        self.mailbox.put_with(open, || {
+            if sampled {
+                self.sampled_epoch.store(id.epoch, Relaxed);
+                self.sampled_producer.store(id.producer, Release);
+            }
+        })
+    }
+
+    fn take_if(&self, predicate: impl FnOnce(&Open) -> bool) -> Option<Open> {
+        self.mailbox.take_with(predicate, || {
+            if self.sampled_producer.load(Relaxed) != 0 {
+                self.sampled_producer.store(0, Release);
+            }
+        }, || {})
+    }
+
+    fn sampled(&self, producer: u64, epoch: u64) -> bool {
+        self.sampled_producer.load(Acquire) == producer && self.sampled_epoch.load(Relaxed) == epoch
+    }
+}
+
 struct Book {
     sections: Versions<4>,
-    open: Box<[Mailbox<Open>]>,
+    open: Box<[OpenSlot]>,
     closed: Box<[Mailbox<Closed>]>,
     closed_next: AtomicU64,
     closed_bits: [AtomicU64; CLOSED_CAP / 64],
@@ -634,7 +669,7 @@ impl Book {
     fn new() -> Self {
         Self {
             sections: Versions::new(SECTION_CAP),
-            open: (0..OPEN_CAP).map(|_| Mailbox::new()).collect(),
+            open: (0..OPEN_CAP).map(|_| OpenSlot::new()).collect(),
             closed: (0..CLOSED_CAP).map(|_| Mailbox::new()).collect(),
             closed_next: AtomicU64::new(0),
             closed_bits: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -656,7 +691,7 @@ impl Book {
         self.count(i + 2, bytes);
     }
 
-    fn open_slots(&self, producer: u64) -> impl Iterator<Item = &Mailbox<Open>> {
+    fn open_slots(&self, producer: u64) -> impl Iterator<Item = &OpenSlot> {
         let start = bucket(producer, OPEN_CAP);
         (0..PROBES).map(move |i| &self.open[(start + i) & (OPEN_CAP - 1)])
     }
@@ -980,6 +1015,15 @@ fn producer() -> Option<u64> {
     }
 }
 
+pub(super) fn sampled_walk_active(epoch: u64) -> bool {
+    if INSTANCE_WALKS.load(Relaxed) == 0 {
+        return false;
+    }
+    let Some(book) = BOOK.get() else { return false };
+    let Some(producer) = producer() else { return false };
+    book.open_slots(producer).any(|slot| slot.sampled(producer, epoch))
+}
+
 pub(crate) fn cancel_fiber(producer: u64) {
     if producer != 0 {
         if let Some(book) = BOOK.get() {
@@ -1102,7 +1146,7 @@ pub(crate) extern "sysv64" fn instance_bind_hook(regs: *const u64, _: u32) {
         saved(regs, 6), saved(regs, 2), saved(regs, 3), saved(regs, 15),
     );
     for slot in book.open_slots(producer) {
-        if slot.update(|open| {
+        if slot.mailbox.update(|open| {
             if open.id.producer != producer || open.ctx != ctx || open.cursor.encoder != encoder {
                 return false;
             }
@@ -1130,7 +1174,7 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
     let Some(producer) = producer() else { return };
     let _cost = TickPair::start(Group::IssueReceipt);
     for slot in book.open_slots(producer) {
-        if slot.update(|open| {
+        if slot.mailbox.update(|open| {
             if open.id.producer != producer || open.cursor.object != cb {
                 return false;
             }

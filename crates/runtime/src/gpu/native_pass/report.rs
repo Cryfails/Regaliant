@@ -147,6 +147,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     price::stop();
     cost::stop_diversions();
+    super::statefn::stop();
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
@@ -220,6 +221,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
     EPOCH.store(epoch, Ordering::Release);
+    super::statefn::arm(epoch, level);
     Ok(())
 }
 
@@ -316,7 +318,8 @@ pub(super) fn timing_armed() -> bool {
 }
 
 pub(in crate::gpu) fn capture_cut(sequence: u64) {
-    if EPOCH.load(Ordering::Acquire) == 0 {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    if epoch == 0 {
         return;
     }
     let last = LAST.load(Ordering::Acquire);
@@ -325,6 +328,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     }
     let _cost = TickPair::start(Group::FlipCut);
     if sequence == last {
+        super::statefn::end(epoch);
         cost::stop_diversions();
     }
     let cuts = CUTS.get().unwrap();
@@ -363,6 +367,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     if let Some(window) = control.active.take() {
         price::stop();
         cost::stop_diversions();
+        super::statefn::stop();
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
@@ -498,6 +503,7 @@ impl Window {
         out.push_str(&rows);
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
+        super::statefn::render(self.label, self.epoch, INTERVALS, self.level, &mut out);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let report_ticks = super::compare::render(self.epoch, self.label, &mut comparison);

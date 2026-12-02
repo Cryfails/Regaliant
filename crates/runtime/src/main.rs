@@ -2970,6 +2970,7 @@ This happens when other software takes that range. Restart the PC and try again.
         stack as usize + (1 << 20),
         Box::new(move || {
             thread::enter(main_t);
+            gpu::native_pass::statefn::note_main_thread();
             for m in &libs {
                 if let Some(init) = m.init {
                     info!("starting module {} at {}", m.name, loader::describe_addr(init));

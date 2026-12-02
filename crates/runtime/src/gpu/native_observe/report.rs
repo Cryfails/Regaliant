@@ -718,6 +718,11 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
             }
         }
         if m.version == 4 {
+            if m.level == 2 && m.producers & super::group::LOWER != 0
+                && m.counter_sections.as_ref().is_none_or(|s| s.payload.repeats.is_none())
+            {
+                detail(info, view, label, "repeat_counters", "unknown_missing_section");
+            }
             if let Some((lost, capacity)) = m.counter_sections.as_ref().and_then(|s| s.payload.capacity.as_ref()) {
                 for row in capacity {
                     let [record, key, a, b, c, d, e, _] = *row;

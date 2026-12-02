@@ -587,7 +587,17 @@ impl Metadata {
     }
 
     pub fn fingerprints(&self) -> bool {
-        !self.sites.is_empty() && self.sites.iter().all(|s| s[2] == s[3] && s[4] == 1)
+        if self.sites.is_empty() || self.sites.iter().any(|s| s[2] != s[3] || s[4] != 1) {
+            return false;
+        }
+        if self.version != 4 {
+            return true;
+        }
+        let probe_boot = self.counter_sections.as_ref().is_some_and(|s| s.entry_boot);
+        let first = if probe_boot { 0 } else { 8 };
+        obs::probe::SITES[first..].iter().all(|&(rva, len, hash)| {
+            self.sites.iter().any(|s| s[..3] == [rva, len as u64, hash])
+        })
     }
 }
 
@@ -1040,6 +1050,19 @@ pub(super) fn fixture(rows: Vec<Row>) -> Capture {
 #[cfg(test)]
 mod counter_section_tests {
     use super::*;
+
+    #[test]
+    fn a_matching_subset_of_coarse_sites_is_insufficient() {
+        let mut meta = Metadata { version: 4, ..Default::default() };
+        for &(rva, len, hash) in &obs::probe::SITES[8..] {
+            meta.sites.push([rva, len as u64, hash, hash, 1, 0]);
+        }
+        assert!(meta.fingerprints());
+        meta.sites.pop();
+        assert!(!meta.fingerprints());
+        meta.version = 3;
+        assert!(meta.fingerprints());
+    }
 
     #[test]
     fn standalone_packets_are_a_measured_probe_without_entry_boot() {

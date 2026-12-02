@@ -2231,6 +2231,49 @@ fn batch_census() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_BATCH_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// Core system 3's first form (NATIVE-DESIGN.md 8.3): a draw that is the one before it again but
+/// for its indirect record, laid one stride past that draw's records, joins its op as one record
+/// more (`Front::join_draw`): one multi-draw for the run. `DS_NATIVE_DRAW_RUNS=0` off.
+fn draw_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAW_RUNS").ok().as_deref() != Some("0"))
+}
+
+/// The most records a joined draw takes (`Front::join_draw`).
+const DRAW_RUN_MAX: u32 = 4096;
+
+/// Two draws' plans alike but for their arguments and the bytes those read (`Front::join_draw`):
+/// the pipeline's state, the dynamic state bit for bit, the targets, the indices.
+fn plan_same_but_args(a: &super::draws::Plan, b: &super::draws::Plan) -> bool {
+    let (x, y) = (&a.dynamic, &b.dynamic);
+    let vp = |v: &ash::vk::Viewport| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits);
+    let sc = |r: &ash::vk::Rect2D| (r.offset.x, r.offset.y, r.extent.width, r.extent.height);
+    let bias = |v: Option<(f32, f32, f32)>| v.map(|b| (b.0.to_bits(), b.1.to_bits(), b.2.to_bits()));
+    let clear = |v: Option<(bool, bool, f32, u32)>| v.map(|c| (c.0, c.1, c.2.to_bits(), c.3));
+    a.desc == b.desc
+        && a.colors == b.colors
+        && a.depth == b.depth
+        && a.extent == b.extent
+        && a.ps == b.ps
+        && a.vs_wave64 == b.vs_wave64
+        && a.indices == b.indices
+        && a.base_instance == b.base_instance
+        && clear(a.ds_clear) == clear(b.ds_clear)
+        && vp(&x.viewport) == vp(&y.viewport)
+        && sc(&x.scissor) == sc(&y.scissor)
+        && x.cull == y.cull
+        && x.front == y.front
+        && x.topology == y.topology
+        && x.restart == y.restart
+        && x.z_test == y.z_test
+        && x.z_write == y.z_write
+        && x.z_op == y.z_op
+        && x.s_test == y.s_test
+        && x.stencil == y.stencil
+        && bias(x.bias) == bias(y.bias)
+        && x.blend_constants.map(f32::to_bits) == y.blend_constants.map(f32::to_bits)
+}
+
 /// `batch_census`: a draw as the next one is compared with it (vertex and pixel stage).
 #[derive(Default, Clone)]
 struct BcDraw {
@@ -2893,6 +2936,9 @@ struct TimeRep {
     full_barriers: u64,
     light_barriers: u64,
     draw_parts: [Duration; 4],
+    /// The takes' parts (`Run::take_op`): the windows due, the looks, the pages listed and
+    /// stamped, the copies recorded.
+    take_parts: [Duration; 4],
     /// Rendering instances begun, indirect commands, those through the guard pass, looks of the
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
@@ -4326,6 +4372,8 @@ struct FStats {
     events: BTreeMap<u32, u64>,
     /// Draws for the executor, and those left out by why.
     draws: u64,
+    /// Of those, joined to the draw before them as one more record (`Front::join_draw`).
+    draws_joined: u64,
     draw_skips: BTreeMap<&'static str, u64>,
     upload_pages: u64,
     upload_bytes: u64,
@@ -4360,7 +4408,7 @@ struct FStats {
     /// `stream_ops`: parts of submissions sent before their end.
     streamed: u64,
     /// The frame windows' marks (`window_mark`): the counters at the last, and when.
-    window_prev: [u64; 5],
+    window_prev: [u64; 7],
     window_at: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
@@ -6323,6 +6371,11 @@ impl Front {
             self.skipped_draw();
             return;
         }
+        // (The draw before it again but for its indirect record, one stride on: one more record of
+        // that draw's op, `join_draw`.)
+        if draw_runs() && self.join_draw(&stages, vs, ps, &plan) {
+            return;
+        }
         let t = Tick::now();
         // The memory rule and the taint, as for a dispatch, over both stages and the indices.
         let page_span = |base: u64, size: u64| (base >> 12)..=((base + size.min(RANGE_CAP).max(1) - 1) >> 12);
@@ -6684,6 +6737,55 @@ impl Front {
 
     pub fn skipped_draw(&mut self) {
         *self.stats.skipped.entry("draws").or_insert(0) += 1;
+    }
+
+    /// Core system 3's first form (NATIVE-DESIGN.md 8.3, `draw_runs`): a draw that is the one
+    /// before it again (the stretch's last op: the same programs, user data, records, state,
+    /// targets and indices, nothing walked between them, no memory written, the same condition and
+    /// hand-over) but for its single indirect record, laid one stride past that op's records, joins
+    /// it as one record more: one multi-draw for the run (each record its own first instance), one
+    /// guard job, and the walk's and the executor's per-draw work done once. Only its record's take
+    /// is its own. The title's GPU-driven item draws come so (NATIVE-FINDINGS.md 2026-12-02, the
+    /// batch census).
+    fn join_draw(&mut self, stages: &[Stage], vs: Option<usize>, ps: Option<usize>, plan: &super::draws::Plan) -> bool {
+        use ::native::exec::DrawArgs;
+        let DrawArgs::Indirect { args, max: 1, stride, count: None, index } = plan.args else { return false };
+        let Some(vi) = vs else { return false };
+        if self.exact || guard_read() || gpu_loads_check() > 0 || self.ops.len() <= self.stretch_start || !self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty() {
+            return false;
+        }
+        let (cond, h) = (self.cond, self.load_h);
+        let Some(Op::Draw(d)) = self.ops.last_mut() else { return false };
+        let DrawArgs::Indirect { args: pa, max: pm, stride: pst, count: None, index: pi } = d.plan.args else { return false };
+        if pst != stride || pi != index || pm >= DRAW_RUN_MAX || pa + pm as u64 * stride as u64 != args {
+            return false;
+        }
+        if d.cond != cond || d.h != h || d.snap.is_some() || !d.wb.is_empty() || d.join.2.is_some() || d.xdump.is_some() {
+            return false;
+        }
+        let same = |x: &(&'static Prog, &'static Writer<'static>, Vec<u32>), src: &(Vec<u32>, u64), s: &Stage| std::ptr::eq(x.0, s.prog) && std::ptr::eq(x.1, s.w) && x.2 == s.rec && src.0 == s.user && src.1 == s.code;
+        if !same(&d.vs, &d.vs_src, &stages[vi]) {
+            return false;
+        }
+        match (&d.ps, &d.ps_src, ps) {
+            (None, _, None) => {}
+            (Some(x), Some(src), Some(i)) if same(x, src, &stages[i]) => {}
+            _ => return false,
+        }
+        if !plan_same_but_args(&d.plan, plan) {
+            return false;
+        }
+        let n = (pm + 1) as u64 * stride as u64;
+        d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index };
+        d.plan.reads = vec![(pa, n)];
+        d.join.1 = Some(d.join.1.map_or((pa, pa + n), |(lo, hi)| (lo.min(pa), hi.max(pa + n))));
+        // (Its record's pages taken as the draw's own were.)
+        let mut ups = Vec::new();
+        self.take(args, stride as u64, false, 0, &mut ups);
+        self.upload(ups);
+        self.stats.draws += 1;
+        self.stats.draws_joined += 1;
+        true
     }
 
     /// New heap indices from the title side's registry: for the executor,
@@ -7081,12 +7183,12 @@ impl Front {
         let mark = WINDOW_MARK_WALK.lock().take();
         if let Some(n) = mark {
             use super::shadow::{SEND_BLOCKED_NS, SUBMIT_N, SUBMIT_NS};
-            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed)];
+            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined];
             let p = self.stats.window_prev;
             let fl = now[3].saturating_sub(p[3]).max(1) as f64;
             let secs = self.stats.window_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let d = |i: usize| now[i].saturating_sub(p[i]) as f64;
-            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl);
+            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl);
             self.stats.window_prev = now;
             self.stats.window_at = Some(Instant::now());
         }
@@ -7769,6 +7871,9 @@ struct XStats {
     /// records placed and their images made ready, the targets' views, the recording), and when
     /// the last long op past the first 40 was logged (one every 5 s after them).
     draw_parts: [Duration; 4],
+    /// The takes' parts (`Run::take_op`): the windows due, the looks, the pages listed and
+    /// stamped, the copies recorded.
+    take_parts: [Duration; 4],
     last_long_log: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: busy, idle and snapshot-wait time at the last flip logged.
     fliplog_last: (Duration, Duration, Duration),
@@ -8971,7 +9076,7 @@ impl Run {
         }
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -8983,7 +9088,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1}; barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, changed {} (to no known format {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -9017,6 +9122,10 @@ impl Run {
                 ms(cur.draw_parts[1], p.draw_parts[1]),
                 ms(cur.draw_parts[2], p.draw_parts[2]),
                 ms(cur.draw_parts[3], p.draw_parts[3]),
+                ms(cur.take_parts[0], p.take_parts[0]),
+                ms(cur.take_parts[1], p.take_parts[1]),
+                ms(cur.take_parts[2], p.take_parts[2]),
+                ms(cur.take_parts[3], p.take_parts[3]),
                 cur.upload_bytes.saturating_sub(p.upload_bytes) as f64 / 1048576.0 / fl,
                 cur.snap_bytes.saturating_sub(p.snap_bytes) as f64 / 1048576.0 / fl,
                 self.stats.fill_predicted,
@@ -9361,6 +9470,7 @@ impl Run {
     /// where GPU work wrote them since the last one), the rest from here (a drain first where GPU
     /// work wrote them since the last drain).
     fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+        let tk0 = Tick::now();
         // (A merged take's ranges, many of them the same constants' pages, sorted and joined: the
         // walk sorts and joins a stretch's, `Front::flush_takes`.)
         if ranges.len() > 4 && !ranges.is_sorted() {
@@ -9474,6 +9584,8 @@ impl Run {
             }
             due = kept;
         }
+        let tk1 = Tick::now();
+        self.stats.take_parts[0] += tk1 - tk0;
         let run_max = if look_runs() { LOOK_RUN_MAX } else { 1 };
         // (`look_gap`: windows due a few apart looked at in one query, those between them with them.)
         let gap = if look_runs() { look_gap() } else { 0 };
@@ -9518,6 +9630,8 @@ impl Run {
             }
             self.stats.take_looks += 1;
         }
+        let tk2 = Tick::now();
+        self.stats.take_parts[1] += tk2 - tk1;
         for &(p0, p1) in &ranges {
             if p0 < base || p1 > base + 64 * words as u64 || p1 <= p0 {
                 continue;
@@ -9561,6 +9675,7 @@ impl Run {
             }
         }
         if pages.is_empty() {
+            self.stats.take_parts[2] += Tick::now() - tk2;
             if !check.is_empty() {
                 self.take_check_now(&check);
             }
@@ -9596,6 +9711,8 @@ impl Run {
             }
             self.copied_at[ci].get_or_insert_with(|| vec![0u64; COPY_CHUNK].into_boxed_slice())[k] = c;
         }
+        let tk3 = Tick::now();
+        self.stats.take_parts[2] += tk3 - tk2;
         let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
         let mut cpu: Vec<u64> = Vec::new();
         let mut gpu_pages = 0u64;
@@ -9688,6 +9805,7 @@ impl Run {
             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
             self.ex.upload_many(&refs)?;
         }
+        self.stats.take_parts[3] += Tick::now() - tk3;
         if !check.is_empty() {
             self.take_check_now(&check);
         }

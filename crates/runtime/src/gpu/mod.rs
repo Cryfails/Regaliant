@@ -625,7 +625,7 @@ pub mod tune {
     /// Core2 (lane CPW): the front Recording episodes of the committer. 0 (default): nothing. 1: count
     /// only (claim distance, claim age, arrival to done). 2: count, and cut small first pieces behind a liftable hold (lane CPX).
     /// 3: count where the waited front piece sits (lane CPX2). 4: 3 + the first 8 command pieces behind a liftable hold capped at
-    /// piece_size/4. Env
+    /// piece_size/4. 5: 4 + the first two behind a hard block capped at piece_size/8 and /4. Env
     /// `DS_CORE2_CPW`.
     #[inline]
     pub fn core2_cpw() -> u64 {

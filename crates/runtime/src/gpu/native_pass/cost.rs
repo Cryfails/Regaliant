@@ -341,7 +341,7 @@ pub(super) fn render(
             None => (0, 0, 0),
         };
         let max_ticks = DIVERSION[site][2].load(Relaxed);
-        let tsc_hz = if hits != 0 { super::super::threadcpu::tsc_hz() } else { 0.0 };
+        let tsc_hz = if hits != 0 { crate::hle::kernel::time::tsc_hz() as f64 } else { 0.0 };
         let per_flip = if tsc_hz != 0.0 && flips != 0 {
             ticks as f64 * 1_000_000.0 / tsc_hz / flips as f64
         } else { 0.0 };

@@ -59,8 +59,6 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn arm(epoch: u64) -> Option<&'static Bank> {
-    // Calibrate frequency before the scored flips or any worker clock use.
-    crate::gpu::threadcpu::tsc_hz();
     let index = NEXT.fetch_add(1, Relaxed) as usize;
     let bank = STORAGE.get_or_init(Default::default).get(index)?;
     bank.epoch.store(epoch, Relaxed);
@@ -471,7 +469,7 @@ pub(super) fn render(
     bank: Option<&Bank>, out: &mut String, label: &str, scale: Option<f64>, flips: usize,
 ) -> Estimate {
     let Some(bank) = bank else { return Estimate { status: "off", ..Estimate::default() } };
-    let hz = crate::gpu::threadcpu::tsc_hz();
+    let hz = crate::hle::kernel::time::tsc_hz() as f64;
     let mut result = Estimate { status: "unexercised", ..Estimate::default() };
     let pending = bank.pending.load(Acquire);
     for (recorder, strata) in ["main_cp", "workers"].into_iter().zip(&bank.strata) {

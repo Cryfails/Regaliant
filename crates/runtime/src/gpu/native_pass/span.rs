@@ -24,7 +24,9 @@ const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
 const CLOSED_CAP: usize = 4096;
 const SECTION_CAP: usize = 65536;
-const WRITER_CAP: usize = 32768;
+// 1-1 produced about 66,000 writer receipts per flip before any
+// settled checks. Keep several flips while the GPU batch can be in flight.
+const WRITER_CAP: usize = 1 << 18;
 const MAP_CAP: usize = 4096;
 const FRAME_BYTES: u64 = 0xc8;
 const SAVED_RSP_BIAS: u64 = 0x80 + 11 * 8;
@@ -398,7 +400,8 @@ pub(in crate::gpu) struct Closed {
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
     members: u64,
-    writer_end: u64,
+    shader_values: Vec<Range<u64>>,
+    writer_start: u64,
     mapping: u64,
     reset: u64,
 }
@@ -407,6 +410,8 @@ pub(in crate::gpu) struct Sealed {
     pub(in crate::gpu) original_ordinal: u32,
     pub(in crate::gpu) accepted_ordinal: u32,
     pub(in crate::gpu) accepted: Range<u64>,
+    pub(super) shader_values: Box<[Range<u64>]>,
+    writer_end: u64,
     pub(in crate::gpu) walk: Closed,
 }
 
@@ -425,6 +430,7 @@ pub(in crate::gpu) struct Submitted {
 }
 
 const WRITER_EXPOSE: u64 = 1;
+const WRITER_SH_VALUES: u64 = 2;
 
 pub(super) const HITS: usize = 0;
 pub(super) const EXITS: usize = 1;
@@ -434,7 +440,8 @@ pub(super) const LIFECYCLE: usize = 4;
 pub(super) const WRONG_KIND: usize = 5;
 pub(super) const SEALED: usize = 6;
 pub(super) const ELIGIBILITY_UNREADABLE: usize = 7;
-const REJECT_BASE: usize = 8;
+pub(super) const FIELD_SCOPES: usize = 8;
+const REJECT_BASE: usize = 9;
 const READ_FAILURE_BASE: usize = REJECT_BASE + 3 * Reject::ALL.len();
 const READ_FAILURES: [&str; 4] = [
     "range_not_readable_in_guest_table",
@@ -508,7 +515,10 @@ impl Book {
         n
     }
 
-    fn scan_writers(&self, begin: u64, end: u64, range: &Range<u64>) -> Result<(), Reject> {
+    fn scan_writers(
+        &self, begin: u64, end: u64, range: &Range<u64>,
+        mut shader_values: Option<&mut Vec<Range<u64>>>,
+    ) -> Result<(), Reject> {
         if end < begin || end - begin > WRITER_CAP as u64 {
             return Err(Reject::WriterGap);
         }
@@ -521,7 +531,18 @@ impl Book {
                 return Err(Reject::WriterGap);
             }
             if lo < range.end && range.start < hi {
-                debug_assert_eq!(kind, WRITER_EXPOSE);
+                // This receipt names values in an actual reserved SH packet.
+                // They can change shader state, so it grants only the current
+                // index/argument check. Full-byte sealing still fails.
+                if kind == WRITER_SH_VALUES && lo >= range.start && hi <= range.end
+                    && let Some(values) = shader_values.as_deref_mut()
+                {
+                    if values.len() == 256 {
+                        return Err(Reject::Full);
+                    }
+                    values.push(lo..hi);
+                    continue;
+                }
                 return Err(Reject::LateFill);
             }
         }
@@ -696,19 +717,93 @@ pub(crate) fn cancel_fiber(producer: u64) {
     }
 }
 
-pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
+fn payload_tracking() -> Option<&'static Book> {
     let gate = GATE.load(Relaxed);
     if gate == 0 || (gate & (ADMISSION | ACTIVE_WALKS) == 0 && CLOSED_PENDING.load(Relaxed) == 0) {
+        return None;
+    }
+    BOOK.get()
+}
+
+fn note_exposure(book: &Book, address: u64, bytes: Option<u64>, kind: u64) {
+    let end = bytes.and_then(|len| address.checked_add(len)).unwrap_or(u64::MAX);
+    if end > address {
+        book.writer(address, end, kind);
+    }
+}
+
+pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
+    let Some(book) = payload_tracking() else { return };
+    let _cost = TickPair::start(Group::PayloadReceipt);
+    note_exposure(book, address, bytes, WRITER_EXPOSE);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShReservation {
+    packet: u64,
+    values: u64,
+    mapping: u64,
+    reset: u64,
+}
+
+thread_local! {
+    static SH_RESERVATION: Cell<Option<ShReservation>> = const { Cell::new(None) };
+}
+
+pub(crate) fn reserve_sh_values(packet: u64, words: u32) {
+    if packet == 0 || !witnesses_active() || payload_tracking().is_none() {
         return;
     }
-    let Some(book) = BOOK.get() else { return };
     let _cost = TickPair::start(Group::PayloadReceipt);
-    let end = bytes
-        .and_then(|len| address.checked_add(len))
-        .unwrap_or(u64::MAX);
-    if end > address {
-        book.writer(address, end, WRITER_EXPOSE);
+    SH_RESERVATION.with(|slot| slot.set(Some(ShReservation {
+        packet,
+        values: u64::from(words) * 4,
+        mapping: MAP_GEN.load(Acquire),
+        reset: OPEN_RESET.load(Acquire),
+    })));
+}
+
+fn packet_payload_bytes(header: u32, kind: i32) -> Option<u64> {
+    use crate::hle::libs::agc_cmd::op;
+    let opcode = (header >> 8) & 0xff;
+    let count = (header >> 16) & 0x3fff;
+    if header >> 30 != 3 || count == 0x3fff
+        || !matches!(opcode, op::NOP | op::SET_SH_REG | op::SET_UCONFIG_REG)
+    {
+        return None;
     }
+    Some(u64::from(count + u32::from(kind == 0)) * 4)
+}
+
+// The unnamed export gives the title a pointer but no byte count. Bound
+// the pointer by the checked packet extent when its packet type is known.
+pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
+    let Some(book) = payload_tracking() else { return };
+    let _cost = TickPair::start(Group::PayloadReceipt);
+    if !witnesses_active() {
+        // The hooks-only window retains the conservative exposure receipt.
+        note_exposure(book, address, None, WRITER_EXPOSE);
+        return;
+    }
+    let mapping = MAP_GEN.load(Acquire);
+    let reset = OPEN_RESET.load(Acquire);
+    if kind == 1 && packet.checked_add(8) == Some(address) {
+        let reserved = SH_RESERVATION.with(|slot| {
+            let reserved = slot.get().filter(|record| {
+                record.packet == packet && record.mapping == mapping && record.reset == reset
+            })?;
+            slot.set(None);
+            Some(reserved.values)
+        });
+        if let Some(bytes) = reserved {
+            note_exposure(book, address, Some(bytes), WRITER_SH_VALUES);
+            return;
+        }
+    }
+    let mut bytes = [0; 4];
+    let extent = copy_checked_walk(packet, &mut bytes, mapping).ok()
+        .and_then(|()| packet_payload_bytes(u32::from_le_bytes(bytes), kind));
+    note_exposure(book, address, extent, WRITER_EXPOSE);
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
@@ -892,9 +987,15 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         }
         return Ok(None);
     }
-    let writer_end = book.writer_next.load(Acquire);
-    book.scan_writers(open.writer_start, writer_end, &bytes)?;
-    let predicted = inputs.filter(|_| witnesses_active()).map(|inputs| {
+    let inputs = inputs.filter(|_| witnesses_active());
+    let mut shader_values = Vec::new();
+    let mut writer_start = open.writer_start;
+    if inputs.is_some() {
+        let end = book.writer_next.load(Acquire);
+        book.scan_writers(writer_start, end, &bytes, Some(&mut shader_values))?;
+        writer_start = end;
+    }
+    let predicted = inputs.map(|inputs| {
         let verified_cache = open.index_cache.filter(|start| {
             read_index_cache(&memory, end.encoder)
                 .get()
@@ -908,7 +1009,8 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         predicted,
         sample: open.sample,
         members,
-        writer_end,
+        shader_values,
+        writer_start,
         mapping,
         reset: open.reset,
     }))
@@ -963,9 +1065,10 @@ pub(in crate::gpu) fn seal_submission(
         })
         .collect();
     let mut spans = Vec::new();
+    let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
     for slot in book.occupied_slots() {
-        let Some(walk) = book.take_closed(slot, |closed| {
+        let Some(mut walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
                 || (closed.reset == reset && accepted
                     .iter()
@@ -998,9 +1101,11 @@ pub(in crate::gpu) fn seal_submission(
             reject(Reject::Overlap);
             continue;
         }
-        if let Err(reason) =
-            book.scan_writers(walk.writer_end, book.writer_next.load(Acquire), &walk.bytes)
-        {
+        let mut shader_values = std::mem::take(&mut walk.shader_values);
+        if let Err(reason) = book.scan_writers(
+            walk.writer_start, writer_end, &walk.bytes,
+            walk.predicted.is_some().then_some(&mut shader_values),
+        ) {
             reject(reason);
             continue;
         }
@@ -1008,6 +1113,8 @@ pub(in crate::gpu) fn seal_submission(
             original_ordinal: *original,
             accepted_ordinal: *i as u32,
             accepted: range.clone(),
+            shader_values: shader_values.into_boxed_slice(),
+            writer_end,
             walk,
         });
     }
@@ -1058,16 +1165,19 @@ pub(in crate::gpu) fn seal_submission(
     for span in &spans {
         if let Some(sample) = span.walk.sample { sample.mark(Stage::NoExecution); }
     }
-    book.count(SEALED, spans.len() as u64);
+    let field_scopes = spans.iter().filter(|span| !span.shader_values.is_empty()).count();
+    book.count(SEALED, (spans.len() - field_scopes) as u64);
+    book.count(FIELD_SCOPES, field_scopes as u64);
     spans
 }
 
-pub(super) fn writer_still_known(walk: &Closed) -> bool {
+pub(super) fn writer_still_known(span: &Sealed) -> bool {
     let Some(book) = BOOK.get() else { return false };
+    let walk = &span.walk;
     book.mappings_unchanged(walk.mapping, MAP_GEN.load(Acquire), std::slice::from_ref(&walk.bytes))
         && walk.reset == OPEN_RESET.load(Acquire)
         && book
-            .scan_writers(walk.writer_end, book.writer_next.load(Acquire), &walk.bytes)
+            .scan_writers(span.writer_end, book.writer_next.load(Acquire), &walk.bytes, None)
             .is_ok()
 }
 

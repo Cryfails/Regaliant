@@ -186,18 +186,27 @@ pub(super) fn fold(predicted: &PredictedWalk, settled: &SettledWalk) {
     }
 }
 
-/// Suppression is still unproved. Only the singleton with a covered span and
-/// one executed member can be matched without inspecting the tested operands.
-fn unique_pair(predicted: usize, settled: &SettledWalk) -> Option<&Member> {
-    if settled.covered() && predicted == 1 && settled.issued() == 1 && settled.members().len() == 1
-    {
-        settled
-            .members()
-            .first()
-            .filter(|member| !member.draw.clear_substitution)
-    } else {
-        None
+/// A qualifying title bit can issue at most one indexed packet. A complete
+/// lower range with the same multiplicity proves order without using operands
+/// as keys. A receipt's packet position also preserves any known zero record.
+fn ordered_pairs(predicted: usize, settled: &SettledWalk) -> Option<&[usize]> {
+    if !settled.covered() || settled.issued() != predicted as u64 {
+        return None;
     }
+    let positions = settled.positions()?;
+    (positions.len() == settled.members().len()
+        && positions.iter().all(|&index| index < predicted)
+        && positions.windows(2).all(|pair| pair[0] < pair[1])
+        && settled.members().windows(2).all(|pair| pair[0].occurrence < pair[1].occurrence)
+        && settled.members().iter().all(|member| {
+            member.occurrence.expanded_ordinal == 0 && !member.draw.clear_substitution
+        })).then_some(positions)
+}
+
+pub(super) fn matched(predicted: &PredictedWalk, settled: &SettledWalk) -> u64 {
+    predicted.members().get().ok()
+        .and_then(|members| ordered_pairs(members.len(), settled))
+        .map_or(0, |positions| positions.len() as u64)
 }
 
 fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
@@ -220,11 +229,17 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         out.lower_unmatched += settled.issued();
         return;
     };
-    let paired = unique_pair(members.len(), settled);
-    out.upper_unmatched += members.len() as u64 - u64::from(paired.is_some());
-    out.lower_unmatched += settled.issued().saturating_sub(u64::from(paired.is_some()));
+    let positions = ordered_pairs(members.len(), settled).unwrap_or_default();
+    out.upper_unmatched += members.len() as u64 - positions.len() as u64;
+    out.lower_unmatched += settled.issued().saturating_sub(positions.len() as u64);
+    let mut pairs = positions.iter().copied().zip(settled.members()).peekable();
     let mut rollup = [None; FIELDS.len()];
-    for member in members {
+    for (ordinal, member) in members.iter().enumerate() {
+        let paired = if pairs.peek().is_some_and(|&(position, _)| position == ordinal) {
+            pairs.next().map(|(_, witness)| witness)
+        } else {
+            None
+        };
         let arg = member.argument();
         let mut leaves = [Outcome::NotReadable; FIELDS.len()];
         let base = arg.base().get().copied();
@@ -232,8 +247,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         let gap = WitnessField::Missing(WitnessGap::NoMember);
         let index_input = member.index();
         let actual = |value: Option<u64>| value.map_or_else(|| gap.clone(), WitnessField::Resolved);
-        // The accepted extent and singleton establish correspondence on their
-        // own. None of these operands selects a lower record.
+        // Only the independently matched position selects a lower record.
         for (index, game, witness) in [
             (0, base, actual(paired.map(|m| m.operands.base))),
             (
@@ -373,18 +387,22 @@ mod tests {
     use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
 
     fn prediction(base_available: bool) -> PredictedWalk {
+        prediction_with_members(base_available, 1)
+    }
+
+    fn prediction_with_members(base_available: bool, count: u16) -> PredictedWalk {
         let read = |address, dest: &mut [u8]| {
             match address {
                 0x10020 => dest.copy_from_slice(&[0; 8]),
-                0x20064 => dest.copy_from_slice(&1u16.to_le_bytes()),
-                0x30000 => dest.copy_from_slice(&1u64.to_le_bytes()),
+                0x20064 => dest.copy_from_slice(&count.to_le_bytes()),
+                0x30000 => dest.copy_from_slice(&((1u64 << count) - 1).to_le_bytes()),
                 0x20040 if base_available => dest.copy_from_slice(&0x70000u64.to_le_bytes()),
                 0x20050 => dest.copy_from_slice(&0x80000u64.to_le_bytes()),
                 0x80000 => {
                     dest.fill(0);
                     dest[32..40].copy_from_slice(&0x90000u64.to_le_bytes());
                 }
-                0x90000 => dest.copy_from_slice(&1u32.to_le_bytes()),
+                0x90000 => dest.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&1u32.to_le_bytes())),
                 0x20060 => dest.copy_from_slice(&[0; 4]),
                 _ => return None,
             }
@@ -447,6 +465,23 @@ mod tests {
         assert_eq!(counts.leaves[1].coverage_gap, 1);
         assert_eq!(counts.leaves[1].required(), 3);
         assert_eq!(counts.walks[1].required(), 3);
+    }
+
+    #[test]
+    fn covered_order_matches_multiple_members_without_using_offsets_as_keys() {
+        let predicted = prediction_with_members(true, 2);
+        let first = lower(0);
+        let mut second = lower(400);
+        second.occurrence.packet_offset = 20;
+        let settled = SettledWalk::fixture(true, vec![first, second]);
+        assert_eq!(matched(&predicted, &settled), 2);
+        let mut counts = Counts::new();
+        compare(&predicted, &settled, &mut counts);
+        assert_eq!(counts.leaves[1].equal, 1);
+        assert_eq!(counts.leaves[1].different, 1);
+        assert_eq!(matched(&predicted, &SettledWalk::fixture(true, vec![first])), 0);
+        assert_eq!(matched(&predicted, &SettledWalk::fixture(true, vec![first, first])), 0);
+        assert_eq!(matched(&predicted, &SettledWalk::fixture(false, vec![first, second])), 0);
     }
 
     #[test]

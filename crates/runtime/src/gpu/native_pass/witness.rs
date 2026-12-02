@@ -116,6 +116,7 @@ struct PacketFootprint {
     span: usize,
     indexed: bool,
     other_draw: bool,
+    shader_values: bool,
     zero_record: bool,
     not_recorded: bool,
 }
@@ -126,6 +127,7 @@ pub(super) struct SettledWalk {
     issued: u64,
     zero_records: u64,
     members: Vec<Member>,
+    positions: Option<Vec<usize>>,
 }
 
 impl SettledWalk {
@@ -140,6 +142,7 @@ impl SettledWalk {
             covered,
             issued: members.len() as u64,
             zero_records: 0,
+            positions: covered.then(|| (0..members.len()).collect()),
             members,
         }
     }
@@ -159,6 +162,36 @@ impl SettledWalk {
     pub(super) fn members(&self) -> &[Member] {
         &self.members
     }
+
+    pub(super) fn positions(&self) -> Option<&[usize]> {
+        self.positions.as_deref()
+    }
+}
+
+// Join committed receipts to lower packet positions before examining any
+// argument or index value. A validated zero record retains its position.
+fn receipt_positions(
+    base: u64, packets: &[PacketFootprint], members: &[Member],
+) -> Option<Vec<usize>> {
+    let mut positions = Vec::with_capacity(members.len());
+    for (position, packet) in packets.iter().filter(|packet| packet.indexed).enumerate() {
+        let offset = packet.start.checked_sub(base)?;
+        let current = members.get(positions.len());
+        if packet.zero_record {
+            if current.is_some_and(|member| member.occurrence.packet_offset <= offset) {
+                return None;
+            }
+            continue;
+        }
+        let member = current?;
+        if packet.not_recorded || member.occurrence.packet_offset != offset
+            || member.occurrence.expanded_ordinal != 0 || member.draw.clear_substitution
+        {
+            return None;
+        }
+        positions.push(position);
+    }
+    (positions.len() == members.len()).then_some(positions)
 }
 
 #[derive(Default)]
@@ -234,10 +267,22 @@ impl Drop for Execution {
             let Some(predicted) = &span.walk.predicted else { continue };
             let lo = receipts.packets.partition_point(|p| p.span < index);
             let hi = receipts.packets.partition_point(|p| p.span <= index);
-            let saw_packet = lo != hi;
+            let packets = &receipts.packets[lo..hi];
+            let saw_packet = !packets.is_empty();
             let mut cursor = span.walk.bytes.start;
             let mut covered =
-                !self.incomplete.load(Relaxed) && span::writer_still_known(&span.walk);
+                !self.incomplete.load(Relaxed) && span::writer_still_known(span);
+            // A mutable SH-values receipt cannot provide attachment, stage,
+            // binding or exit proof. The legacy CP must independently confirm
+            // the exact SH packet footprint for the current index/args check.
+            for range in &span.shader_values {
+                let i = receipts.packets[lo..hi].partition_point(|packet| packet.start < range.start);
+                covered &= i.checked_sub(1).is_some_and(|i| {
+                    let packet = &receipts.packets[lo + i];
+                    packet.shader_values && packet.start.checked_add(8) == Some(range.start)
+                        && packet.end == range.end
+                });
+            }
             let mut issued = 0;
             let mut zero_records = 0;
             for packet in &receipts.packets[lo..hi] {
@@ -274,13 +319,18 @@ impl Drop for Execution {
                     Stage::NoCommittedMember
                 });
             }
+            let positions = covered.then(|| receipt_positions(span.accepted.start, packets, &members)).flatten();
             let settled = SettledWalk {
                 id: span.walk.id,
-                covered,
+                covered: covered && positions.is_some(),
                 issued,
                 zero_records,
                 members,
+                positions,
             };
+            if let Some(sample) = span.walk.sample {
+                sample.record_counts(issued, super::compare::matched(predicted, &settled));
+            }
             super::compare::fold(predicted, &settled);
         }
     }
@@ -320,6 +370,12 @@ pub(in crate::gpu) fn begin_packet(opcode: u32, at: u64, words: u64) -> Option<S
     Some(Scope(PACKET.with(|slot| slot.replace(Some(packet)))))
 }
 
+/// Existing decoder cuts for known padding and successfully handled kept
+/// state. Their footprints close byte gaps without supplying member values.
+pub(in crate::gpu) fn footprint_only(opcode: u32, at: u64, words: u64) {
+    let _ = begin_packet(opcode, at, words);
+}
+
 impl Drop for Scope {
     fn drop(&mut self) {
         let Some(packet) = PACKET.with(|slot| slot.replace(self.0.take())) else {
@@ -337,6 +393,7 @@ impl Drop for Scope {
             span: packet.span,
             indexed,
             other_draw: !indexed && crate::gpu::core2::rcsc::is_draw(packet.opcode),
+            shader_values: packet.opcode == crate::hle::libs::agc_cmd::op::SET_SH_REG,
             zero_record: indexed && packet.zero_record && packet.emitted == 0,
             not_recorded: indexed && packet.emitted == 0,
         });

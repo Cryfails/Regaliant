@@ -507,7 +507,11 @@ unsafe fn set_reg_range(cb: u64, compute: bool, opcode: u32, offset: u32, values
     } else {
         v.extend_from_slice(unsafe { std::slice::from_raw_parts(values, n as usize) });
     }
-    emit(cb, &v)
+    let packet = emit(cb, &v);
+    if values.is_null() && opcode == op::SET_SH_REG {
+        crate::gpu::native_pass::reserve_sh_values(packet, n);
+    }
+    packet
 }
 
 /// Patch helpers receive the packet address returned by a writer.
@@ -580,7 +584,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         return ERR_INVALID;
     }
     let observe = obs::capture(obs::group::PACKETS);
-    crate::gpu::native_pass::exposed(cmd, None);
+    crate::gpu::native_pass::exposed(cmd.saturating_add(12), Some(4));
     if add {
         let p = unsafe { dw(cmd, 3) };
         let before = unsafe { *p };
@@ -989,7 +993,7 @@ sysv! {
         if out.is_null() || cmd == 0 { return ERR_INVALID; }
         let addr = if kind != 0 { cmd + 8 } else { cmd + 4 };
         *out = addr;
-        crate::gpu::native_pass::exposed(addr, None);
+        crate::gpu::native_pass::exposed_payload_address(cmd, addr, kind);
         if obs::capture(obs::group::PACKETS) {
             payload_query(addr, U);
         }

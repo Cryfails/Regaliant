@@ -14,7 +14,7 @@ mod predict;
 pub(super) mod span;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, SubmitEntry, cancel_fiber, exposed, gate_address,
+    ACTIVE_WALKS, ADMISSION, SubmitEntry, cancel_fiber, exposed, exposed_payload_address, gate_address, reserve_sh_values,
     lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active,
     walk_entry_hook, walk_exit_hook,
 };

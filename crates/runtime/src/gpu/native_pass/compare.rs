@@ -733,6 +733,17 @@ mod tests {
         assert_eq!(pipeline_key_check(&pipeline, game), Ok(witness));
     }
     #[test]
+    fn merged_member_rows_each_count_the_occurrence_once() {
+        let predicted = prediction(true);
+        let settled = SettledWalk::fixture(true, vec![lower(0)]);
+        let mut counts = Counts::new();
+        compare(&predicted, &settled, &mut counts);
+        for (i, field) in FIELDS.iter().enumerate() {
+            assert_eq!(counts.leaves[i].required(), u64::from(i != EXIT_STATE), "{}", field.name);
+        }
+    }
+
+    #[test]
     fn check_row_has_its_own_class_and_field_names_are_unique() {
         for (i, field) in FIELDS.iter().enumerate() {
             assert!(!FIELDS[..i].iter().any(|previous| previous.name == field.name));

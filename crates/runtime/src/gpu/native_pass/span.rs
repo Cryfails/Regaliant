@@ -1069,6 +1069,8 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
 // At +0xa84e1f, the material selector has loaded the two wrappers and
 // rbx is the encoder. The gated hook bypasses this callback while off.
 pub(crate) extern "sysv64" fn instance_bind_hook(regs: *const u64, _: u32) {
+    if !witnesses_active() { return; }
+    let cost = TickPair::start(Group::InstanceBind);
     let Some(book) = BOOK.get() else { return };
     let Some(producer) = producer() else { return };
     let (vertex, pixel, encoder, ctx) = (
@@ -1080,12 +1082,13 @@ pub(crate) extern "sysv64" fn instance_bind_hook(regs: *const u64, _: u32) {
                 return false;
             }
             if open.inputs.is_some() {
-                let reader = WalkMemory::new(book, open.mapping, None);
+                let meter = cost.is_some().then(|| ReadMeter::new(Group::InstanceBind));
+                let reader = WalkMemory::new(book, open.mapping, meter);
                 let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
-                open.instance_binding.select_material(
+                reader.prediction(false, || open.instance_binding.select_material(
                     &GameMemory::new(&read), encoder, open.cursor.object, vertex, pixel,
                     crate::hle::libs::agc::shader_registrations,
-                );
+                ));
             }
             true
         }) {
@@ -1109,12 +1112,16 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
             if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top {
                 if open.issues.len() < open.issues.capacity() {
                     open.issues.push(Issue { bit, packet });
-                    let reader = WalkMemory::new(book, open.mapping, None);
+                    let _reader_cost = TickPair::start(Group::InstanceIssue);
+                    let meter = _reader_cost.is_some().then(|| ReadMeter::new(Group::InstanceIssue));
+                    let reader = WalkMemory::new(book, open.mapping, meter);
                     let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
-                    let location = open.instance_binding.at_issue(
-                        &GameMemory::new(&read), cb, crate::hle::libs::agc::shader_registrations,
-                    );
-                    open.instance_locations.push((bit, location));
+                    reader.prediction(false, || {
+                        let location = open.instance_binding.at_issue(
+                            &GameMemory::new(&read), cb, crate::hle::libs::agc::shader_registrations,
+                        );
+                        open.instance_locations.push((bit, location));
+                    });
                 } else {
                     open.issues_full = true;
                 }
@@ -1511,10 +1518,14 @@ pub(in crate::gpu) fn seal_submission(
                 continue;
             }
         };
+        drop(_witness_cost);
         if let Some(predicted) = &mut walk.predicted {
-            let reader = WalkMemory::new(book, mapping, None);
+            let meter = _cost.is_some().then(|| ReadMeter::new(Group::SealSubmit));
+            let reader = WalkMemory::new(book, mapping, meter);
             let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
-            predicted.read_submitted_arguments(&GameMemory::new(&read));
+            reader.prediction(false, || predicted.read_submitted_arguments(&GameMemory::new(&read)));
+            drop(reader);
+            let _witness_cost = TickPair::start(Group::WitnessSeal);
             snapshot_submitted_data(book, &walk.data, walk.bytes.start, mapping, _cost.is_some(), walk.sample);
             // The join needs the range and the title prediction, not raw data.
             walk.data = DataRanges::default();

@@ -17,6 +17,8 @@ pub(crate) enum Group {
     OriginReceipt,
     PacketReceipt,
     IssueReceipt,
+    InstanceBind,
+    InstanceIssue,
     BindingReceipt,
     BatchReceipt,
     Comparison,
@@ -32,11 +34,11 @@ pub(crate) enum Group {
 
 const NAMES: [&str; Group::FlipShown as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
-    "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "binding_receipt", "batch_receipt",
+    "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "instance_bind", "instance_issue", "binding_receipt", "batch_receipt",
     "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
-const EXIT_BASE: usize = READ_BASE + 6;
+const EXIT_BASE: usize = READ_BASE + 10;
 const DATA_BASE: usize = EXIT_BASE + 4;
 const PREDICT_MEMBERS: usize = DATA_BASE + 3;
 const PREDICT_WORK: usize = PREDICT_MEMBERS + 1;
@@ -120,14 +122,18 @@ pub(super) struct ReadMeter {
     totals: Cell<(u64, u64)>,
 }
 
+fn read_field(group: usize) -> Option<usize> {
+    [
+        Group::WalkEntry, Group::WalkExit, Group::SealSubmit, Group::InstanceBind, Group::InstanceIssue,
+    ]
+    .iter()
+    .position(|&candidate| candidate as usize == group)
+    .map(|index| READ_BASE + 2 * index)
+}
+
 impl ReadMeter {
     pub(super) fn new(group: Group) -> Self {
-        let field = match group {
-            Group::WalkEntry => READ_BASE,
-            Group::WalkExit => READ_BASE + 2,
-            Group::SealSubmit => READ_BASE + 4,
-            _ => unreachable!(),
-        };
+        let field = read_field(group as usize).expect("group has a read meter");
         Self { field, totals: Cell::new((0, 0)) }
     }
 
@@ -283,7 +289,9 @@ pub(super) fn render(
     let witness_ticks = [
         Group::WitnessSeal, Group::WitnessExit, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
         Group::BindingReceipt, Group::BatchReceipt, Group::Comparison,
-    ].into_iter().map(group_ticks).sum::<u64>();
+    ].into_iter().map(group_ticks).sum::<u64>()
+        // The issue receipt also encloses the title's per-issue reader.
+        .saturating_sub(group_ticks(Group::InstanceIssue));
     let (predict_us, witness_us, members) = sample_means(
         hz, sampled, predict_ticks, witness_ticks + report_ticks,
         delta(PREDICT_MEMBERS).unwrap_or(0),
@@ -301,18 +309,16 @@ pub(super) fn render(
         let max_ticks = if max >> 32 == epoch { max as u32 } else { 0 };
         let _ = write!(out,
             "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
-        if i <= Group::WalkExit as usize {
-            let reads = delta(READ_BASE + 2 * i).unwrap_or(0);
-            let read_ticks = delta(READ_BASE + 2 * i + 1).unwrap_or(0);
+        if let Some(field) = read_field(i) {
+            let reads = delta(field).unwrap_or(0);
+            let read_ticks = delta(field + 1).unwrap_or(0);
             let _ = write!(out, " reads={reads} read_ticks={read_ticks}");
         }
         if i == Group::SealSubmit as usize {
-            let reads = delta(READ_BASE + 4).unwrap_or(0);
-            let read_ticks = delta(READ_BASE + 5).unwrap_or(0);
             let bytes = delta(DATA_BASE).unwrap_or(0);
             let ranges = delta(DATA_BASE + 1).unwrap_or(0);
             let skipped = delta(DATA_BASE + 2).unwrap_or(0);
-            let _ = write!(out, " reads={reads} read_ticks={read_ticks} class2_bytes={bytes} class2_ranges={ranges} class2_skipped={skipped}");
+            let _ = write!(out, " class2_bytes={bytes} class2_ranges={ranges} class2_skipped={skipped}");
         }
         if i == Group::WalkExit as usize {
             let _ = write!(out, " predict_us={predict_us:.3} witness_us={witness_us:.3} members={members:.3} predict_ticks={predict_ticks} witness_ticks={witness_ticks} report_ticks={report_ticks}");

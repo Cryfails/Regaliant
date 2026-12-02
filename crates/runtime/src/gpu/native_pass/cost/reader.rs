@@ -10,9 +10,9 @@ use crate::gpu::native_pass::readers::{self, Loss, MAX_SITES};
 // The trampoline uses these word offsets directly.
 // Completed hits, TSC ticks, maximum TSC ticks, started hits.
 static DIVERSION: [[AtomicU64; 4]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 4] }; MAX_SITES];
-// Completed handlers, QPC ticks, reads, read bytes, scored counter QPC ticks.
-static HANDLER: [[AtomicU64; 5]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 5] }; MAX_SITES];
-const SITE_WORDS: usize = 8;
+// Completed handlers, QPC ticks, reads, checked bytes, counter QPC ticks and staging bytes.
+static HANDLER: [[AtomicU64; 6]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 6] }; MAX_SITES];
+const SITE_WORDS: usize = 9;
 const PHASE_WORDS: usize = 4;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
@@ -124,7 +124,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
             fields[start..start + SITE_WORDS].copy_from_slice(&[
                 diversion[3].load(Relaxed), diversion[0].load(Relaxed), diversion[1].load(Relaxed),
                 handler[0].load(Relaxed), handler[1].load(Relaxed), handler[2].load(Relaxed),
-                handler[3].load(Relaxed), handler[4].load(Relaxed),
+                handler[3].load(Relaxed), handler[4].load(Relaxed), handler[5].load(Relaxed),
             ]);
         }
     }
@@ -198,17 +198,22 @@ impl Drop for PhaseTimer {
 struct Reads {
     reads: u64,
     bytes: u64,
+    staging: u64,
 }
 
 thread_local! {
     static READS: Cell<Option<Reads>> = const { Cell::new(None) };
 }
 
-pub(in crate::gpu::native_pass) fn note_read(bytes: usize) {
+pub(in crate::gpu::native_pass) fn note_read(bytes: usize, staging: bool) {
     READS.with(|slot| {
         if let Some(mut count) = slot.get() {
             count.reads += 1;
-            count.bytes += bytes as u64;
+            if staging {
+                count.staging += bytes as u64;
+            } else {
+                count.bytes += bytes as u64;
+            }
             slot.set(Some(count));
         }
     });
@@ -241,7 +246,7 @@ impl Drop for HandlerTimer {
             return;
         }
         let totals = &HANDLER[self.site];
-        for (cell, value) in totals[1..].iter().zip([ticks, count.reads, count.bytes, self.counter_ticks]) {
+        for (cell, value) in totals[1..].iter().zip([ticks, count.reads, count.bytes, self.counter_ticks, count.staging]) {
             cell.fetch_add(value, Relaxed);
         }
         totals[0].fetch_add(1, Relaxed);
@@ -374,13 +379,15 @@ pub(super) fn render(
             let ticks = delta(base + 2).unwrap();
             let handler_ticks = delta(base + 4).unwrap();
             let reads = delta(base + 5).unwrap();
-            let read_bytes = delta(base + 6).unwrap();
+            let checked_read_bytes = delta(base + 6).unwrap();
+            let staging_bytes = delta(base + 8).unwrap();
+            let read_bytes = checked_read_bytes + staging_bytes;
             let counter_ticks = delta(base + 7).unwrap();
             let max = DIVERSION[site][2].load(Relaxed);
             let per_flip = us(ticks, tsc_hz) / flips as f64;
             let hits_per_flip = hits as f64 / flips as f64;
             let tsc_pair = window.tsc_pair_ticks;
-            let _ = writeln!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={tsc_pair:.3} cut=1 hits_per_flip={hits_per_flip:.3} clock=tsc hz={tsc_hz} coverage=vector_save_to_restore status=measured handler_ticks={handler_ticks} handler_hz={hz} counter_ticks={counter_ticks} reads={reads} read_bytes={read_bytes}");
+            let _ = writeln!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={tsc_pair:.3} cut=1 hits_per_flip={hits_per_flip:.3} clock=tsc hz={tsc_hz} coverage=vector_save_to_restore status=measured handler_ticks={handler_ticks} handler_hz={hz} counter_ticks={counter_ticks} reads={reads} read_bytes={read_bytes} checked_read_bytes={checked_read_bytes} staging_bytes={staging_bytes}");
             if let Some((tsc, counter)) = &mut setters {
                 *tsc += ticks;
                 *counter += counter_ticks;
@@ -459,7 +466,9 @@ pub(super) fn render(
 }
 
 fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: &str) {
-    let _ = writeln!(out, "NPASS COST label={label} group={name} hits=unavailable ticks=unavailable max_ticks=unavailable per_flip_us=unavailable pair_ticks_per_hit=unavailable cut=0 status={status} reason={reason}");
+    let site = name.strip_prefix("reader_").is_some_and(|rva| u64::from_str_radix(rva, 16).is_ok());
+    let bytes = if site { " checked_read_bytes=unavailable staging_bytes=unavailable" } else { "" };
+    let _ = writeln!(out, "NPASS COST label={label} group={name} hits=unavailable ticks=unavailable max_ticks=unavailable per_flip_us=unavailable pair_ticks_per_hit=unavailable cut=0 status={status} reason={reason}{bytes}");
 }
 
 #[cfg(test)]

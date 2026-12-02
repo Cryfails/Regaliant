@@ -64,6 +64,11 @@ impl<S: GroupState> Capture<S> {
     pub(in crate::gpu::native_pass) fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
         state::read(address, bytes, self.mapping)
     }
+
+    // A caller still has to prove the staging range and its lifetime.
+    pub(in crate::gpu::native_pass) fn copy_staging(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+        state::read_bytes(address, bytes, self.mapping, true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -265,11 +265,21 @@ fn read_cb(encoder: u64, mapping: u64) -> Option<u64> {
 }
 
 pub(super) fn read(address: u64, bytes: &mut [u8], mapping: u64) -> Option<()> {
+    read_bytes(address, bytes, mapping, false)
+}
+
+pub(super) fn read_bytes(address: u64, bytes: &mut [u8], mapping: u64, staging: bool) -> Option<()> {
     if address == 0 || bytes.len() > 2 * 1024 * 1024 {
         return None;
     }
-    super::metrics::note_read(bytes.len());
-    copy_checked_walk(address, bytes, mapping).ok()
+    if !staging {
+        super::metrics::note_read(bytes.len(), false);
+    }
+    copy_checked_walk(address, bytes, mapping).ok()?;
+    if staging {
+        super::metrics::note_read(bytes.len(), true);
+    }
+    Some(())
 }
 
 pub(super) fn apply(

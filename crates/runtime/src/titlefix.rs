@@ -1020,7 +1020,7 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
             }) {
                 let _ = p.hook_group(ranges, &[GatedHook {
-                    rva: 0x91423a, len: 7, handler: np::instance_bind_hook, arg: 0,
+                    rva: 0xa84e1f, len: 5, handler: np::instance_bind_hook, arg: 0,
                     gate: Some((address, np::ACTIVE_WALKS)),
                 }]);
             }

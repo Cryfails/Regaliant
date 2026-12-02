@@ -1,7 +1,7 @@
 //! Title attachment requests, frozen with the shared encoder versions.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 use super::super::{game::TraceId, span, tables};
 use super::sites::{Abi, Fingerprint, HookArgs};
@@ -429,17 +429,12 @@ impl ViewBook {
 }
 
 static VIEWS: OnceLock<ViewBook> = OnceLock::new();
-static INIT_VIEWS: AtomicBool = AtomicBool::new(false);
+pub(super) fn install() {
+    VIEWS.get_or_init(ViewBook::new);
+}
 
 fn views() -> Result<&'static ViewBook, Loss> {
-    if let Some(book) = VIEWS.get() {
-        return Ok(book);
-    }
-    if INIT_VIEWS.swap(true, AcqRel) {
-        return VIEWS.get().ok_or(Loss::Busy);
-    }
-    // Only one hook may initialize the book. Other producers do not wait.
-    Ok(VIEWS.get_or_init(ViewBook::new))
+    VIEWS.get().ok_or(Loss::Generation)
 }
 
 fn mapping() -> u64 {

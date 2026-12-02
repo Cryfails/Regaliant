@@ -156,14 +156,12 @@ struct Tables {
 
 static TABLES: OnceLock<Tables> = OnceLock::new();
 
-/// Called from the first hit. A shared-owner install hook can call it at
-/// install time so no hit allocates (see the ask in the lane report).
 pub(super) fn install() {
-    tables();
+    TABLES.get_or_init(|| Tables { raster: Table::new(), depth: Table::new(), scene: Table::new() });
 }
 
 fn tables() -> &'static Tables {
-    TABLES.get_or_init(|| Tables { raster: Table::new(), depth: Table::new(), scene: Table::new() })
+    TABLES.get().expect("raster receipt tables installed")
 }
 
 const SIGN: u32 = 0x8000_0000;

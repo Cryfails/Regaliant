@@ -781,6 +781,9 @@ pub(super) const CALLERS: &[Fingerprint] = &[
     fingerprint(0xad8f00, 22, 0x7c556152545c744e), // family modifier-to-issue call
 ];
 
+// The group uses statically initialized storage.
+pub(super) fn install() {}
+
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
 ) -> Result<(), CaptureFailure> {

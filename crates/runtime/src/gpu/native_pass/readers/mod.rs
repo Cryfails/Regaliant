@@ -40,6 +40,10 @@ macro_rules! reader_groups {
     ($($group:ident,)*) => {
         $(mod $group;)*
 
+        fn install_groups() {
+            $($group::install();)*
+        }
+
         #[derive(Clone, Default, PartialEq)]
         pub(super) struct GroupStates {
             $($group: Option<$group::State>,)*
@@ -166,7 +170,7 @@ fn snapshot(epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64, site
 
 
 pub(super) fn all_groups_registered() -> bool {
-    GROUPS.len() == 7
+    GROUPS.len() == 8
 }
 
 pub(super) fn fields() -> impl Iterator<Item = &'static Field> {

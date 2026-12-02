@@ -157,12 +157,18 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
             if !CB_INIT_INSTALLED.load(Ordering::Acquire) {
                 return Err(LevelError::Site(CB_INIT_RVA));
             }
-            price::stop();
-            cost::stop_diversions();
-            report::stop_legacy_timing();
+            report::readers_off(|| {
+                price::stop();
+                cost::stop_diversions();
+                statefn::stop();
+                report::stop_legacy_timing();
+                span::admission(level);
+                super::tune::store_native_pass(level);
+            });
+        } else {
+            span::admission(level);
+            super::tune::store_native_pass(level);
         }
-        span::admission(level);
-        super::tune::store_native_pass(level);
     } else {
         report::readers_off(|| {
             if INSTALLED.load(Ordering::Relaxed) {

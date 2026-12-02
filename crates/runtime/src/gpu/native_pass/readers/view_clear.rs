@@ -435,6 +435,9 @@ pub(super) static SITES: [ReaderSite<State>; 7] = [
 // No site tells a caller apart: the values come from each call's own arguments.
 pub(super) const CALLERS: &[Fingerprint] = &[];
 
+// The group uses statically initialized storage.
+pub(super) fn install() {}
+
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
 ) -> Result<(), CaptureFailure> {

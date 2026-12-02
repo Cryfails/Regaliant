@@ -264,6 +264,7 @@ pub(crate) fn install_sites(
         }
     }
     super::state::install();
+    super::install_groups();
     let _ = REGISTRY.set(registry);
 }
 

@@ -296,6 +296,9 @@ fn value_of(field: &Field, state: Option<&State>) -> FieldState<Value> {
     }
 }
 
+// The group uses statically initialized storage.
+pub(super) fn install() {}
+
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
 ) -> Result<(), CaptureFailure> {

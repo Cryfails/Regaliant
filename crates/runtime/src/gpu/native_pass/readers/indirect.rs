@@ -26,6 +26,11 @@ const SCALAR_ABI: Abi = Abi {
     prologue_stack_bytes: 0,
 };
 
+pub(super) fn install() {
+    let _ = &*SITES;
+    let _ = &*diagnostic::SITE;
+}
+
 pub(super) static SITES: LazyLock<[ReaderSite<State>; 1]> = LazyLock::new(|| {
     // Site planning happens before callbacks can run. Capture only uses get().
     PUBLICATIONS.get_or_init(Publications::new);

@@ -69,6 +69,9 @@ pub(super) static CALLERS: &[Fingerprint] = &[
     fingerprint(FIVE, 701, 0xc8e3cbba84181b77),
 ];
 
+// The group uses statically initialized storage.
+pub(super) fn install() {}
+
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
 ) -> Result<(), CaptureFailure> {

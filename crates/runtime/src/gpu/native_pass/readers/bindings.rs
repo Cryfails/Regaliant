@@ -162,6 +162,9 @@ const fn leaf(name: &'static str, source: Source, next: TraceId, lower: &'static
     }
 }
 
+// The group uses statically initialized storage.
+pub(super) fn install() {}
+
 pub(super) fn capture(
     site: &ReaderSite<State>,
     args: &HookArgs<'_>,

@@ -263,7 +263,7 @@ pub(super) fn init_accounts() {
 
 thread_local! {
     static ACCOUNT_WRITER: Cell<usize> = const { Cell::new(usize::MAX) };
-    static STATUS: std::cell::RefCell<Option<StatusCut>> = const { std::cell::RefCell::new(None) };
+    static STATUS: std::cell::RefCell<Option<Box<StatusCut>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn writer() -> Option<&'static Writer> {
@@ -467,10 +467,10 @@ pub(super) fn prepare_status() {
         }
         cut = capture_cut(counters);
     }
-    STATUS.with(|slot| slot.replace(Some(cut)));
+    STATUS.with(|slot| slot.replace(Some(Box::new(cut))));
 }
 
-pub(super) fn take_status() -> Option<StatusCut> {
+pub(super) fn take_status() -> Option<Box<StatusCut>> {
     STATUS.with(|slot| slot.take())
 }
 

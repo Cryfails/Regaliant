@@ -1129,7 +1129,7 @@ impl Sample {
 }
 
 struct StatusSample {
-    audit: Option<execution::StatusCut>,
+    audit: Option<Box<execution::StatusCut>>,
     before: Sample,
     after: Sample,
     draw: u64,

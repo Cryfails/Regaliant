@@ -23,9 +23,10 @@ struct Counts {
 pub(super) fn print_lower(out: &mut String, view: &str, cap: &Capture, lower: &Lower) {
     let mut counts = BTreeMap::<_, Counts>::new();
     for r in cap.rows.iter().filter(|r| r.tag == Tag::Packet as u16) {
-        let Some(flip) = cap.flip(r.tick) else { continue };
-        let q = lower.origins.get(&r.id).map(|o| o.q);
-        counts.entry((flip, q, r.w[6])).or_default().packets += 1;
+        let origin = lower.origins.get(&r.id);
+        let flip = if cap.meta.version == 2 { origin.and_then(|o| o.cohort(cap)) } else { cap.flip(r.tick) };
+        let Some(flip) = flip.filter(|n| cap.flips.iter().any(|f| f.n == *n)) else { continue };
+        counts.entry((flip, origin.map(|o| o.q), r.w[6])).or_default().packets += 1;
     }
     for c in &lower.commands {
         let Some(flip) = c.flip else { continue };

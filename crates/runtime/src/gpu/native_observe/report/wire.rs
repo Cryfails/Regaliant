@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
-pub(super) const WINDOWS: [&str; 4] = ["A", "O", "A2", "S"];
-pub(super) const LEVELS: [u64; 4] = [0, 1, 0, 2];
+pub(super) const WINDOWS: [&str; 5] = ["A", "O", "A2", "S", "A3"];
+pub(super) const LEVELS: [u64; 5] = [0, 1, 0, 2, 0];
 const HISTORY: u64 = 1 << 55;
 const MAX_EPOCH: u64 = (1 << 23) - 1;
 
@@ -25,7 +25,8 @@ fn words<const N: usize>(src: &mut impl Read) -> Result<[u64; N], String> {
 
 fn section<const N: usize>(src: &mut Cursor<Vec<u8>>, cap: u64) -> Result<Vec<[u64; N]>, String> {
     let [len] = words(src)?;
-    if len > cap || len * (N as u64) * 8 > src.get_ref().len() as u64 - src.position() {
+    let available = (src.get_ref().len() as u64).saturating_sub(src.position());
+    if len > cap || len.checked_mul(N as u64).and_then(|n| n.checked_mul(8)).is_none_or(|n| n > available) {
         return Err("invalid metadata section size".into());
     }
     (0..len).map(|_| words(src)).collect()
@@ -42,7 +43,47 @@ fn string(src: &mut Cursor<Vec<u8>>) -> Result<String, String> {
 }
 
 #[derive(Default)]
+pub(super) struct Audit {
+    pub present: bool,
+    pub precise: bool,
+    pub writers: Vec<[u64; 8]>,
+    pub logical: Vec<[u64; 6]>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Boundary {
+    pub role: u64,
+    pub sequence: u64,
+    pub queue: u64,
+    pub submission: u64,
+    pub tick: u64,
+    pub ticket: u64,
+    pub ordinal: u64,
+    pub generation: u64,
+    pub presented: u64,
+    pub shown: u64,
+    pub samples: [u64; 2],
+    pub width: u64,
+    pub miss: u64,
+}
+
+impl Boundary {
+    fn parse(row: [u64; 14]) -> Self {
+        let [role, sequence, queue, submission, tick, ticket, ordinal, generation, presented, shown, before, after, width, miss] = row;
+        Self { role, sequence, queue, submission, tick, ticket, ordinal, generation, presented, shown, samples: [before, after], width, miss }
+    }
+
+    pub(super) fn edge(self) -> Option<[u64; 6]> {
+        (!(self.presented == U || self.shown == U || self.shown < self.presented)
+            && ![self.ordinal, self.generation, self.submission, self.tick].contains(&U)
+            && self.generation != 0 && self.presented != 0)
+            .then_some([self.ordinal, self.generation, self.submission, self.tick, self.presented, self.shown])
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Metadata {
+    pub version: u32,
     pub frequency: u64,
     pub boot: (u64, u64),
     pub epoch: u64,
@@ -60,6 +101,7 @@ pub(super) struct Metadata {
     pub trim: u64,
     pub label: String,
     pub revision: String,
+    pub revision_kind: u64,
     pub build: String,
     pub drops: [u64; 12],
     pub queues: BTreeMap<u64, u64>,
@@ -67,10 +109,14 @@ pub(super) struct Metadata {
     pub levels: Vec<[u64; 4]>,
     pub sites: Vec<[u64; 6]>,
     pub status: [[u64; 19]; 2],
+    pub reset_sequence: u64,
+    pub burst_cycles: u64,
+    pub boundaries: Vec<Boundary>,
+    pub audit: [Audit; 4],
 }
 
 impl Metadata {
-    fn parse(bytes: Vec<u8>, faults: &mut BTreeSet<&'static str>) -> Result<Self, String> {
+    fn parse(version: u32, bytes: Vec<u8>, faults: &mut BTreeSet<&'static str>) -> Result<Self, String> {
         let mut src = Cursor::new(bytes);
         let [
             frequency,
@@ -111,6 +157,25 @@ impl Metadata {
         let levels = section::<4>(&mut src, 1_024)?;
         let sites = section::<6>(&mut src, 65_536)?;
         let status = [words(&mut src)?, words(&mut src)?];
+        let (reset_sequence, burst_cycles, boundaries, audit) = if version == 2 {
+            let [base, cycles] = words(&mut src)?;
+            let boundaries = section::<14>(&mut src, 10)?.into_iter().map(Boundary::parse).collect();
+            let mut audit: [Audit; 4] = std::array::from_fn(|_| Audit::default());
+            for a in &mut audit {
+                let [present, precise] = words(&mut src)?;
+                a.writers = section(&mut src, 128)?;
+                a.logical = section(&mut src, 128)?;
+                if present > 1 || precise > present || present == 0 && (!a.writers.is_empty() || !a.logical.is_empty()) {
+                    faults.insert("counter_manifest");
+                }
+                a.present = present == 1;
+                a.precise = precise == 1;
+            }
+            (base, cycles, boundaries, audit)
+        } else {
+            faults.insert("legacy_diagnostic_only");
+            (U, 0, Vec::new(), std::array::from_fn(|_| Audit::default()))
+        };
         if src.position() != src.get_ref().len() as u64 {
             return Err("trailing metadata bytes".into());
         }
@@ -172,6 +237,7 @@ impl Metadata {
             faults.insert("site_manifest");
         }
         Ok(Self {
+            version,
             frequency,
             boot: (pid, boot_tick),
             epoch,
@@ -189,6 +255,7 @@ impl Metadata {
             trim,
             label,
             revision,
+            revision_kind,
             build,
             drops,
             queues,
@@ -196,6 +263,10 @@ impl Metadata {
             levels,
             sites,
             status,
+            reset_sequence,
+            burst_cycles,
+            boundaries,
+            audit,
         })
     }
 
@@ -241,12 +312,12 @@ impl Capture {
             || h.history_rows > (32 << 20) / obs::ROW_BYTES as u64
             || h.reference_samples > 65_536
         {
-            return Err("native observe section exceeds v1 capacity".into());
+            return Err("native observe section exceeds capture capacity".into());
         }
         let mut bytes = vec![0; h.metadata_bytes as usize];
         file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
         let mut faults = BTreeSet::new();
-        let meta = Metadata::parse(bytes, &mut faults)?;
+        let meta = Metadata::parse(h.version, bytes, &mut faults)?;
         let row_count = h.detail_rows + h.history_rows;
         let mut rows = Vec::with_capacity(row_count as usize);
         let mut index = HashMap::with_capacity(row_count as usize);
@@ -535,7 +606,36 @@ impl Capture {
         {
             self.faults.insert("flip_bounds");
         }
-        if self.meta.level != 0 {
+        if self.meta.version == 2 {
+            let m = &self.meta;
+            let ordered = m.boundaries.len() == 10
+                && m.reset_sequence != U
+                && m.boundaries.iter().enumerate().all(|(role, b)| {
+                    b.role == role as u64
+                        && m.reset_sequence.checked_add(1 + b.role) == Some(b.sequence)
+                        && b.queue == u64::from(crate::gpu::GFX)
+                        && ![b.sequence, b.submission, b.tick, b.ordinal, b.generation].contains(&U)
+                        && (m.reset..=m.stop).contains(&b.tick)
+                        && b.miss <= 5
+                })
+                && m.boundaries.windows(2).all(|p| p[0].tick < p[1].tick)
+                && [0, 8, 9].into_iter().zip(m.numbers.into_iter().zip(m.ticks)).all(|(i, (n, t))| {
+                    (m.boundaries[i].sequence, m.boundaries[i].tick) == (n, t)
+                });
+            if !ordered {
+                self.faults.insert("fixed_boundary_table");
+            } else {
+                self.flips.extend(m.boundaries[..9].windows(2).map(|pair| Flip {
+                    n: pair[1].sequence, begin: pair[0].tick, end: pair[1].tick, ticket: pair[1].ticket,
+                }));
+            }
+            flip_rows.sort_unstable_by_key(|r| r.tick);
+            if m.level != 0 && (flip_rows.len() != 10 || !ordered || flip_rows.iter().zip(&m.boundaries).any(|(r, b)| {
+                (r.tick, r.w[0], r.w[1], r.w[2], r.w[3], r.w[4]) != (b.tick, b.sequence, b.submission, b.ticket, b.ordinal, b.generation)
+            })) {
+                self.faults.insert("accepted_flip_sequence");
+            }
+        } else if self.meta.level != 0 {
             flip_rows.sort_unstable_by_key(|r| (r.tick, r.id));
             if flip_rows.len() != 10
                 || flip_rows.first().map(|r| (r.w[0], r.tick)) != Some((first, start))

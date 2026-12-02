@@ -1077,7 +1077,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 }
             }
             "native" => {
-                const USAGE: &str = "usage: native reference on|off, native arm <A|O|A2|S> <flips>, native stop, or native dump";
+                const USAGE: &str = "usage: native reference on|off, native arm <A|O|A2|S|A3> <flips>, native stop, or native dump";
                 match parts.next() {
                     Some("reference") => match (parts.next(), parts.next()) {
                         (Some("on"), None) => obs::reference(true),

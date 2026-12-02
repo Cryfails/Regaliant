@@ -14,9 +14,9 @@ use super::span::{Mailbox, Submitted};
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, GfxState, target_write_mask};
 use super::witness::{self, JoinGap, Member, PixelFallback, SettledWalk, WitnessField, WitnessGap};
 
-const COMPLETIONS: usize = 4096;
+const COMPLETIONS: usize = super::members::CAPACITY;
 const COMPLETION_PROBES: usize = 16;
-const PARTIAL_CAP: usize = 4096;
+const PARTIAL_CAP: usize = witness::MAX_MEMBERS as usize;
 const ARGUMENT_RECORD_FIELDS: std::ops::Range<usize> = 3..8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +183,7 @@ pub(super) struct Counts {
     walks: [Total; FIELDS.len()],
     trace: [Option<TraceId>; FIELDS.len()],
     diff: [Option<Example>; FIELDS.len()],
-    partial: Vec<Member>,
+    partial: usize,
     issued: u64,
     executed: u64,
     zero_records: u64,
@@ -208,7 +208,7 @@ impl Counts {
             walks: [Total::default(); FIELDS.len()],
             trace: [None; FIELDS.len()],
             diff: std::array::from_fn(|_| None),
-            partial: Vec::new(),
+            partial: 0,
             issued: 0,
             executed: 0,
             zero_records: 0,
@@ -276,7 +276,7 @@ pub(super) fn publish(submitted: Arc<Submitted>, span: usize, mut settled: Settl
     witness::DROPS.fetch_add(1, Relaxed);
 }
 
-fn drain(epoch: u64) -> Counts {
+fn drain(epoch: u64, ranking: &mut super::rank::Ranking, runs: &mut super::runs::Runs) -> Counts {
     let mut counts = Counts::new();
     let Some(inbox) = INBOX.get() else { return counts };
     let mut completed: Vec<_> = inbox.iter().filter_map(|slot| {
@@ -290,6 +290,7 @@ fn drain(epoch: u64) -> Counts {
     let mut completed = completed.into_iter().peekable();
     while let Some(mut record) = completed.next() {
         let id = record.settled.id();
+        let mut ambiguous = false;
         while completed.peek().is_some_and(|next| next.settled.id() == id) {
             let Some(replay) = completed.next() else { break };
             counts.repeated_invocations += 1;
@@ -301,12 +302,17 @@ fn drain(epoch: u64) -> Counts {
                 // Two submitted draws claim the same upper walk. Preserve all
                 // lower counts and withhold the disputed upper matches.
                 record.settled.withhold_pairs(JoinGap::RepeatedInvocation);
+                ambiguous = true;
             }
         }
         record.settled.price_matched();
         let walk = &record.submitted.spans[record.span].walk;
         if let Some(sample) = walk.sample {
             sample.record_counts(record.settled.issued(), record.settled.join().pairs.len() as u64);
+            if !ambiguous {
+                ranking.walk(sample.ordinal(), record.settled.members());
+                *runs += &record.settled.runs;
+            }
         }
         if let Some(predicted) = &walk.predicted {
             compare(predicted, &record.settled, &mut counts);
@@ -327,15 +333,10 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     for (total, gap) in out.unmatched.iter_mut().zip(join.gaps) {
         *total += gap;
     }
-    // The game attachment key is unavailable. Preserve actual lower evidence
-    // in the tracing bucket without assigning a repetition/key identity.
-    for witness in settled.members() {
-        if out.partial.len() < PARTIAL_CAP {
-            out.partial.push(*witness);
-        } else {
-            out.partial_drop += 1;
-        }
-    }
+    // The game attachment key is unavailable. This row only uses counts.
+    let retained = settled.members().len().min(PARTIAL_CAP - out.partial);
+    out.partial += retained;
+    out.partial_drop += (settled.members().len() - retained) as u64;
     let Ok(members) = predicted.members().get() else {
         out.lower_unmatched += settled.issued();
         return;
@@ -594,9 +595,13 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
     }
 }
 
-pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
+pub(super) fn render(epoch: u64, label: &str, rows: &mut String) -> u64 {
     let start = crate::gpu::flightrec::now();
-    let counts = drain(epoch);
+    let mut ranking = super::rank::Ranking::new();
+    let mut runs = super::runs::Runs::default();
+    let counts = drain(epoch, &mut ranking, &mut runs);
+    ranking.render(label, rows);
+    runs.render(label, rows);
     let report_ticks = crate::gpu::flightrec::now().saturating_sub(start);
     let _ = write!(
         rows,

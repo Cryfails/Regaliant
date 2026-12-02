@@ -373,6 +373,85 @@ impl DynCache {
     }
 }
 
+// Capture from the actual graphics cache and rendering instance, including
+// inherited values on repeat and append. A missing cache value stays unknown.
+fn witness_rank(
+    dc: &DynCache,
+    pipeline: Option<crate::gpu::native_pass::witness::PipelineEvidence>,
+    rendering: Option<&Rendering>,
+) -> crate::gpu::native_pass::rank::State {
+    use ash::vk::Handle;
+    use crate::gpu::native_pass::rank::{Digest, State, hash};
+
+    let words = |range: std::ops::Range<usize>| {
+        let words = &dc.words[range];
+        words.iter().all(|&word| word != 0)
+            .then(|| hash(words.iter().map(|word| word - 1)))
+            .unwrap_or(0)
+    };
+    let mut state = [0; 12];
+    if let (Some(vp), Some(sc)) = (dc.viewport, dc.scissor) {
+        state[0] = hash([1, 1].into_iter()
+            .chain(vp.map(u64::from))
+            .chain(sc.map(|x| u64::from(x as u32))));
+    }
+    state[1] = words(2..5);
+    if let Some(pipeline) = pipeline {
+        let key = &pipeline.key;
+        if dc.words[0] != 0 && dc.words[1] != 0 && dc.words[20] != 0 {
+            // The pipeline fixes polygon mode to FILL, and the cache tags
+            // the single line width the draw path sets, 1.0.
+            state[2] = hash([vk::PolygonMode::FILL.as_raw() as u64, dc.words[0] - 1,
+                dc.words[1] - 1, u64::from(1.0f32.to_bits()), u64::from(key.depth_clamp)]);
+        }
+        // Fixed pipeline state: TYPE_1, implicit all-ones sample mask,
+        // alpha-to-coverage disabled, and no vertex bindings or attributes.
+        state[6] = hash([u64::from(vk::SampleCountFlags::TYPE_1.as_raw()), u64::from(u32::MAX), 0]);
+        state[9] = hash([0, 0]);
+        let mut blend = Digest::new();
+        for i in 0..MAX_RT {
+            blend.add(u64::from(key.colors[i] != vk::Format::UNDEFINED.as_raw()));
+            let slot = resolved_blend(key, i);
+            blend.add(u64::from(slot.color_write_mask.as_raw()));
+            blend.add(u64::from(slot.blend_enable));
+            if slot.blend_enable != 0 {
+                for word in [slot.src_color_blend_factor.as_raw(), slot.dst_color_blend_factor.as_raw(),
+                    slot.color_blend_op.as_raw(), slot.src_alpha_blend_factor.as_raw(),
+                    slot.dst_alpha_blend_factor.as_raw(), slot.alpha_blend_op.as_raw()] {
+                    blend.add(word as u64);
+                }
+            }
+        }
+        state[7] = blend.finish();
+        // Logic op is disabled by the pipeline.
+        if let Some(constants) = dc.blend {
+            state[8] = hash([0].into_iter().chain(constants.map(u64::from)));
+        }
+        state[10] = hash(key.colors.into_iter().chain([key.depth]).map(|format| format as u64));
+    }
+    state[3] = match (dc.words[18], dc.bias) {
+        (1, _) => hash([0]),
+        (2, Some(bias)) => hash([1].into_iter().chain(bias.map(u64::from))),
+        _ => 0,
+    };
+    // The draw path disables depth bounds, so there are no active bounds.
+    state[4] = words(5..9);
+    state[5] = words(9..18);
+    if let Some(rendering) = rendering {
+        let mut digest = Digest::new();
+        digest.add(u64::from(rendering.area.0));
+        digest.add(u64::from(rendering.area.1));
+        // The bound view identifies its subresource. Slots, holes, and the
+        // depth/stencil view stay in their actual rendering order.
+        for target in rendering.colors.iter().chain([&rendering.depth]) {
+            digest.add(target.map_or(0, |target| target.view.as_raw()));
+            digest.add(target.map_or(0, |target| target.format.as_raw() as u64));
+        }
+        state[11] = digest.finish();
+    }
+    State(state)
+}
+
 pub(super) struct Rendering {
     pub colors: [Option<Target>; MAX_RT],
     pub depth: Option<Target>,
@@ -484,6 +563,23 @@ fn ctx_reg(cp: &Cp, a: u32) -> u32 {
 
 fn f32r(v: u32) -> f32 {
     f32::from_bits(v)
+}
+
+fn resolved_blend(key: &GfxKey, i: usize) -> vk::PipelineColorBlendAttachmentState {
+    let b = key.blend[i];
+    let enable = b & (1 << 30) != 0 && key.colors[i] != vk::Format::UNDEFINED.as_raw();
+    let sep = b & (1 << 29) != 0;
+    let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
+    let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
+    vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(enable)
+        .src_color_blend_factor(blend_factor(cs))
+        .dst_color_blend_factor(blend_factor(cd))
+        .color_blend_op(blend_op(cf))
+        .src_alpha_blend_factor(blend_factor(asrc))
+        .dst_alpha_blend_factor(blend_factor(ad))
+        .alpha_blend_op(blend_op(af))
+        .color_write_mask(vk::ColorComponentFlags::from_raw(key.masks[i] as u32))
 }
 
 /// CB_BLENDn_CONTROL blend factor.
@@ -1750,24 +1846,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let n = key.colors.iter().rposition(|&f| f != vk::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
         let formats: Vec<vk::Format> = key.colors[..n].iter().map(|&f| vk::Format::from_raw(f)).collect();
-        let atts: Vec<vk::PipelineColorBlendAttachmentState> = (0..n)
-            .map(|i| {
-                let b = key.blend[i];
-                let enable = b & (1 << 30) != 0 && formats[i] != vk::Format::UNDEFINED;
-                let sep = b & (1 << 29) != 0;
-                let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
-                let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
-                vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(enable)
-                    .src_color_blend_factor(blend_factor(cs))
-                    .dst_color_blend_factor(blend_factor(cd))
-                    .color_blend_op(blend_op(cf))
-                    .src_alpha_blend_factor(blend_factor(asrc))
-                    .dst_alpha_blend_factor(blend_factor(ad))
-                    .alpha_blend_op(blend_op(af))
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(key.masks[i] as u32))
-            })
-            .collect();
+        let atts: Vec<_> = (0..n).map(|i| resolved_blend(key, i)).collect();
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
         let dyns = [
             vk::DynamicState::VIEWPORT,
@@ -2356,9 +2435,13 @@ impl Exec {
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
         use crate::gpu::native_pass::witness as np;
-        np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
-            pipeline: self.delta.inherited_pipeline(self.last_draw_end),
-            ..np::DrawEvidence::cached(Some(index))
+        np::Batch::record(&mut self.native_batch, || {
+            let pipeline = self.delta.inherited_pipeline(self.last_draw_end);
+            np::DrawEvidence {
+                pipeline,
+                rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                ..np::DrawEvidence::cached(Some(index))
+            }
         });
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
@@ -2496,9 +2579,13 @@ impl Exec {
             }
             self.card_emit(cmd, c, &p, Some(sz));
             use crate::gpu::native_pass::witness as np;
-            np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
-                pipeline: self.delta.inherited_pipeline(self.last_draw_end),
-                ..np::DrawEvidence::cached(index)
+            np::Batch::record(&mut self.native_batch, || {
+                let pipeline = self.delta.inherited_pipeline(self.last_draw_end);
+                np::DrawEvidence {
+                    pipeline,
+                    rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                    ..np::DrawEvidence::cached(index)
+                }
             });
             if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
@@ -4456,6 +4543,7 @@ impl Exec {
                 target0: colors.first().and_then(Option::as_ref).map(|rt| rt.key.base),
                 clear_substitution: false,
                 pipeline: pipeline_receipt,
+                rank: witness_rank(&self.dyncache, pipeline_receipt, self.rendering.as_ref()),
             });
             if obs::history(obs::group::LOWER) {
                 let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
@@ -5179,9 +5267,13 @@ impl Exec {
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
         use crate::gpu::native_pass::witness as np;
-        np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
-            pipeline: self.delta.inherited_pipeline(self.last_draw_end),
-            ..np::DrawEvidence::cached(a.index)
+        np::Batch::record(&mut self.native_batch, || {
+            let pipeline = self.delta.inherited_pipeline(self.last_draw_end);
+            np::DrawEvidence {
+                pipeline,
+                rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                ..np::DrawEvidence::cached(a.index)
+            }
         });
         if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;

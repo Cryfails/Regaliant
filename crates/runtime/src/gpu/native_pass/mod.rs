@@ -12,7 +12,10 @@ mod members;
 pub(super) mod witness;
 mod predict;
 pub(super) mod price;
+pub(super) mod rank;
+mod runs;
 pub(super) mod span;
+pub(crate) mod statefn;
 
 pub(crate) use span::{
     ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, exposed, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
@@ -135,6 +138,7 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
             span::admission(false);
             price::stop();
             cost::stop_diversions();
+            statefn::stop();
         }
         super::tune::store_native_pass(0);
     }

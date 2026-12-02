@@ -1042,9 +1042,37 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }) {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
+            install_native_state_functions(p, ranges);
             np::install_ready(p.base.checked_add(0xad8f16));
         }
         Err((rva, reason)) => np::reject_site(rva, &reason),
+    }
+}
+
+fn install_native_state_functions(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    use crate::gpu::native_pass::statefn;
+    use crate::patch::GatedHook;
+
+    // Fingerprint the first 24 bytes. The patch displaces the same
+    // six-byte prologue used by the sampled walk entry at +0xad8bc0.
+    let expected = [0x94cd0e085e354e36, 0xbd418ed370c09542, 0xcf4dd43b8ab5ca09];
+    let offsets = statefn::OFFSETS;
+    for (&rva, &hash) in offsets.iter().zip(&expected) {
+        let at = rva as usize;
+        if p.image.get(at..at + 24).map(fnv1a) != Some(hash) {
+            return;
+        }
+    }
+    let (at, len, hash) = NATIVE_PASS_ATTACHMENT_PATH[4];
+    if p.image.get(at..at + len).map(fnv1a) != Some(hash) {
+        return;
+    }
+    let hooks: [GatedHook; statefn::OFFSETS.len()] = std::array::from_fn(|i| GatedHook {
+        rva: offsets[i], len: 6, handler: statefn::hit, arg: i as u32,
+        gate: Some((statefn::gate_address(), u32::MAX)), timing: None,
+    });
+    if p.hook_group(ranges, &hooks).is_ok() {
+        statefn::installed();
     }
 }
 

@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 308] = [
+    static ALL: [Tunable; 309] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -347,6 +347,7 @@ pub mod tune {
     Tunable { name: "core2_c42", env: "DS_CORE2_C42", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rdw", env: "DS_CORE2_RDW", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_take", env: "DS_CORE2_TAKE", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_sub", env: "DS_CORE2_SUB", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -703,6 +704,15 @@ pub mod tune {
     #[inline]
     pub fn core2_take() -> u64 {
         get(307)
+    }
+
+    /// Core2 (lane SUB): the committer's check-0 submits. 0 (default): nothing. 1: count only (CP-only
+    /// submits by content and by what came before, their cost by part, the slot waits of the runs that
+    /// filled them). 2: level 1 plus the reap handoff in batches of 64 (acts only while core2_oth is 2
+    /// or more). Env `DS_CORE2_SUB`. (Entry 308.)
+    #[inline]
+    pub fn core2_sub() -> u64 {
+        get(308)
     }
 
     /// Label promises (`Cp::wait`).

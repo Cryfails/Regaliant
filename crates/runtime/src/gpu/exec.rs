@@ -16034,6 +16034,10 @@ pub struct Exec {
     pending_promises: Vec<(u64, u64, u8)>,
     /// Set by a command processor waiting for one of those labels.
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Lane SUB (`tune core2_sub` 1 or more, counting only): `submit_for` times its parts into `sub_cyc`
+    /// (close, deferred-write wait, push, notes) while `sub_on` is set by the committer.
+    sub_on: bool,
+    sub_cyc: [u64; 4],
     /// Guest ranges written by the batch being recorded, and in write order
     /// for the self-checks (`verify`, only when enabled).
     pending: super::ranges::Ranges,
@@ -18502,6 +18506,8 @@ impl Exec {
                 begun_cycles: 0,
                 pending_promises: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                sub_on: false,
+                sub_cyc: [0; 4],
                 pending: Default::default(),
                 pending_log: Vec::new(),
                 pending_alt: Default::default(),
@@ -19365,6 +19371,32 @@ impl Exec {
         !self.recording && self.late.is_empty() && !self.label_open
     }
 
+    /// Lane SUB (counting only): what the open batch holds: CP writes, labels, commands, other GPU work
+    /// (fills, fast clears, merges, timestamps, shadows, write-backs, actions) and whether a label asked
+    /// for a submit. Reads only.
+    pub(super) fn core2_open_mix(&self) -> [u64; 5] {
+        let o = &self.ops;
+        [
+            o[OP_CP_WRITES],
+            self.pending_promises.len() as u64,
+            self.batch_shaders.len() as u64,
+            o[OP_FILLS] + o[OP_FAST_CLEARS] + o[OP_MERGES] + o[OP_TIMESTAMPS] + o[OP_SHADOWS_IN] + (o[OP_WRITE_BACK_BYTES] != 0) as u64 + (!self.actions.is_empty()) as u64,
+            self.submit_request.load(Ordering::Relaxed) as u64,
+        ]
+    }
+
+    /// Lane SUB (counting only): the next `submit_for` times its parts.
+    pub(super) fn core2_sub_begin(&mut self) {
+        self.sub_on = true;
+        self.sub_cyc = [0; 4];
+    }
+
+    /// Lane SUB: the parts the last `submit_for` timed (close, deferred-write wait, push, notes).
+    pub(super) fn core2_sub_take(&mut self) -> [u64; 4] {
+        self.sub_on = false;
+        std::mem::take(&mut self.sub_cyc)
+    }
+
     /// Core2 X3S: the live immediate writes of the batch just pushed as `seq` go to `IMM_HIST`, before the
     /// batch's history entry is pushed. Only the committer's own batches (the entry will say so).
     fn x3s_publish(&mut self, seq: u64) {
@@ -19385,6 +19417,10 @@ impl Exec {
     /// when it completes).
     /// Submits the recorded batch; `why` (profiling): what ended it.
     pub fn submit_for(&mut self, why: &'static str) {
+        // (Lane SUB, counting only: the parts of the call timed while the committer asked.)
+        let sub = self.sub_on;
+        let sub_s0 = if sub { super::core2::tsc() } else { 0 };
+        let mut sub_wait = 0u64;
         // (Late placement: the bindings it left are placed first, into this batch's prologue.)
         if !self.late.is_empty() {
             self.late_flush();
@@ -19418,6 +19454,7 @@ impl Exec {
         }
         st.mark(0);
         if self.submit_after > done_seq() {
+            let sub_w0 = if sub { super::core2::tsc() } else { 0 };
             // Deferred CP writes that this work may read come first.
             let tw = super::timeline::wait_start(super::flightrec::W_DEFERRED);
             let t = std::time::Instant::now();
@@ -19429,6 +19466,9 @@ impl Exec {
             RC3_N[k].fetch_add(1, Ordering::Relaxed);
             RC3_N[k + 1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             st.restart();
+            if sub {
+                sub_wait = super::core2::tsc().wrapping_sub(sub_w0);
+            }
         }
         self.end_rendering();
         st.mark(1);
@@ -19560,6 +19600,10 @@ impl Exec {
         let pre_on_c = pre.is_some() && self.slots[i].pre_on_c;
         let xpre = self.end_xpre();
         finish_main(cmd, bq, pre.is_some());
+        if sub {
+            self.sub_cyc[0] += super::core2::tsc().wrapping_sub(sub_s0).saturating_sub(sub_wait);
+            self.sub_cyc[1] += sub_wait;
+        }
         let copy_wait = std::mem::take(&mut self.copy_wait);
         st.mark(3);
         st.mark(4);
@@ -19687,6 +19731,7 @@ impl Exec {
         }
         let (fw_snap, fw_bytes) = (std::mem::take(&mut self.fw_snap), std::mem::take(&mut self.fw_bytes));
         let bind = std::mem::take(&mut self.batch_bind);
+        let sub_p0 = if sub { super::core2::tsc() } else { 0 };
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
@@ -19695,6 +19740,13 @@ impl Exec {
             let _ = seq;
             Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
+        let sub_n0 = if sub {
+            let t = super::core2::tsc();
+            self.sub_cyc[2] += t.wrapping_sub(sub_p0);
+            t
+        } else {
+            0
+        };
         if super::tune::core2_c42() >= 2 && self.c42_committer() {
             // (Lane SLT: when the committer pushed this slot's batch.)
             self.slots[i].c42_at = Some(std::time::Instant::now());
@@ -19846,6 +19898,9 @@ impl Exec {
         note_seg_use(self.deferred, self.compute_cp, 0, self.pre_used);
         self.pre_used = 0;
         self.pres.clear();
+        if sub {
+            self.sub_cyc[3] += super::core2::tsc().wrapping_sub(sub_n0);
+        }
         if let Some(t) = t_submit {
             SUBMIT_STATS[0].fetch_add(1, Ordering::Relaxed);
             SUBMIT_STATS[1].fetch_add(t.elapsed().saturating_sub(waited).as_nanos() as u64, Ordering::Relaxed);

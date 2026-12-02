@@ -15,6 +15,7 @@ pub mod recorder;
 pub mod rr3;
 pub mod segment;
 pub mod sets;
+pub mod sub;
 pub mod versions;
 
 use parking_lot::Mutex;
@@ -371,6 +372,7 @@ pub fn reset() {
     planner::reset();
     committer::reset();
     oth::reset();
+    sub::reset();
     ind::reset();
     copy::reset();
     cplan::reset();
@@ -580,6 +582,9 @@ pub fn report() -> String {
         (phase_ms[5] - po.iter().sum::<f64>()).max(0.0)
     ));
     for s in oth::report(flips, hz) {
+        extra.push_str(&format!("; {s}"));
+    }
+    if let Some(s) = sub::report(flips, hz) {
         extra.push_str(&format!("; {s}"));
     }
     let abs = copy::absorb_report(flips);

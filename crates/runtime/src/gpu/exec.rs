@@ -8784,9 +8784,11 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// ahead of the GPU. Slots are created when first used.
 pub const MAX_SLOTS: usize = 16;
 
-/// Lane SLT: the most slots the committer's ring may hold (`tune core2_c42` 4). Every other site still caps
+/// Lane SLT: the most slots the committer's ring may hold (`tune core2_c42` 6). Every other site still caps
 /// at MAX_SLOTS.
-pub const C42_RING_MAX: usize = 40;
+pub const C42_RING_MAX: usize = 96;
+/// Lane SLT4: the ring size at `core2_c42` 4.
+const C42_RING_L4: usize = 40;
 
 /// Largest read-only binding of memory the driver cannot import that is
 /// copied by the CPU (`Exec::snapshot`) instead of bound as zeros.
@@ -15643,14 +15645,14 @@ struct C42Pre {
     age_us: Option<u64>,
 }
 
-/// Lane SLT: the ring part of the line (levels 3 and 4; empty below).
+/// Lane SLT: the ring part of the line (levels 3 to 6; empty below).
 fn c42x_ring_report(flips: f64, lvl: u64) -> String {
     if lvl < 3 {
         return String::new();
     }
     let x = |i: usize| C42X[i].load(Ordering::Relaxed);
     format!(
-        "; committer ring (tune core2_c42 3/4): slots now {} (cap {}, slot limit {}), free slots picked a flip {:.1}, slots made a flip {:.2}, slots made in all {}, committer batches in flight at a close (mean {:.1}, most {})",
+        "; committer ring (tune core2_c42 3 to 6): slots now {} (cap {}, slot limit {}), free slots picked a flip {:.1}, slots made a flip {:.2}, slots made in all {}, committer batches in flight at a close (mean {:.1}, most {})",
         x(X_SLOTS_NOW),
         x(X_CAP),
         x(X_LIMIT),
@@ -19752,8 +19754,12 @@ impl Exec {
 
     /// Lane SLT: the most slots the committer may rotate over at a `core2_c42` level.
     fn c42_cap(&self, lvl: u64) -> usize {
-        (if lvl >= 4 {
+        (if lvl >= 6 {
             C42_RING_MAX
+        } else if lvl >= 5 {
+            64
+        } else if lvl >= 4 {
+            C42_RING_L4
         } else if lvl >= 3 {
             24
         } else {

@@ -2572,6 +2572,26 @@ pub(crate) enum GuestCopyError {
 pub(crate) fn copy_checked_walk(
     start: u64, bytes: &mut [u8], expected_mapping: u64,
 ) -> Result<(), GuestCopyError> {
+    copy_checked_walk_with(start, bytes, expected_mapping, |copy| copy())
+}
+
+pub(crate) fn copy_checked_walk_measured(
+    start: u64, bytes: &mut [u8], expected_mapping: u64, ticks: &std::cell::Cell<u64>,
+) -> Result<(), GuestCopyError> {
+    copy_checked_walk_with(start, bytes, expected_mapping, |copy| {
+        let before = crate::gpu::flightrec::now();
+        let ok = copy();
+        let elapsed = crate::gpu::flightrec::now().saturating_sub(before);
+        ticks.set(ticks.get() + elapsed);
+        ok
+    })
+}
+
+#[inline]
+fn copy_checked_walk_with(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+    transfer: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), GuestCopyError> {
     use std::sync::atomic::Ordering::Acquire;
     if WALK_COPY_IP.load(Acquire) == 0 {
         return Err(GuestCopyError::Fault);
@@ -2585,7 +2605,7 @@ pub(crate) fn copy_checked_walk(
         crate::hosted::range_armed,
         // SAFETY: the destination is our live slice. A source read fault
         // at the copy instruction resumes at its abort return.
-        || unsafe { ds_walk_copy(bytes.as_mut_ptr(), start as *const u8, len) == 1 },
+        || transfer(&mut || unsafe { ds_walk_copy(bytes.as_mut_ptr(), start as *const u8, len) == 1 }),
     )
 }
 

@@ -39,7 +39,8 @@ const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 6;
 const DATA_BASE: usize = EXIT_BASE + 4;
 const PREDICT_MEMBERS: usize = DATA_BASE + 3;
-pub(super) const FIELDS: usize = PREDICT_MEMBERS + 1;
+const PREDICT_WORK: usize = PREDICT_MEMBERS + 1;
+pub(super) const FIELDS: usize = PREDICT_WORK + 3;
 static TOTALS: [AtomicU64; FIELDS] = [const { AtomicU64::new(0) }; FIELDS];
 
 // The high word identifies the scored window, the low word holds its maximum.
@@ -101,6 +102,10 @@ impl ReadMeter {
             _ => unreachable!(),
         };
         Self { field, totals: Cell::new((0, 0)) }
+    }
+
+    pub(super) fn ticks(&self) -> u64 {
+        self.totals.get().1
     }
 
     pub(super) fn measure<T>(&self, read: impl FnOnce() -> T) -> T {
@@ -178,6 +183,39 @@ pub(super) fn note_predict_members(members: u64) {
     TOTALS[PREDICT_MEMBERS].fetch_add(members, Relaxed);
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct PredictionWork {
+    read: u64,
+    bounds: u64,
+    build: u64,
+}
+
+impl PredictionWork {
+    fn split(total: u64, checked_copy: u64, transfer: u64, validation: bool) -> Self {
+        let checked_copy = checked_copy.min(total);
+        let read = transfer.min(checked_copy);
+        let checks = checked_copy - read;
+        let remaining = total - checked_copy;
+        let (bounds, build) = if validation { (checks + remaining, 0) } else { (checks, remaining) };
+        Self { read, bounds, build }
+    }
+}
+
+pub(super) fn note_predict_work(total: u64, checked_copy: u64, transfer: u64, validation: bool) {
+    let work = PredictionWork::split(total, checked_copy, transfer, validation);
+    for (offset, ticks) in [work.read, work.bounds, work.build].into_iter().enumerate() {
+        TOTALS[PREDICT_WORK + offset].fetch_add(ticks, Relaxed);
+    }
+}
+
+pub(super) fn prediction_totals(delta: impl Fn(usize) -> Option<u64>) -> (u64, u64) {
+    (delta(2 * Group::Predict as usize + 1).unwrap_or(0), delta(PREDICT_MEMBERS).unwrap_or(0))
+}
+
+fn per_member(ticks: u64, members: u64) -> f64 {
+    if members == 0 { 0.0 } else { ticks as f64 / members as f64 }
+}
+
 fn sample_means(
     hz: u64, sampled: u64, predict_ticks: u64, witness_ticks: u64, members: u64,
 ) -> (f64, f64, f64) {
@@ -244,6 +282,11 @@ pub(super) fn render(
         }
         if i == Group::WalkExit as usize {
             let _ = write!(out, " predict_us={predict_us:.3} witness_us={witness_us:.3} members={members:.3} predict_ticks={predict_ticks} witness_ticks={witness_ticks} report_ticks={report_ticks}");
+            let members = delta(PREDICT_MEMBERS).unwrap_or(0);
+            for (j, key) in ["read", "bounds", "build"].into_iter().enumerate() {
+                let ticks = delta(PREDICT_WORK + j).unwrap_or(0);
+                let _ = write!(out, " predict_{key}_ticks={ticks} predict_{key}_ticks_per_member={:.3}", per_member(ticks, members));
+            }
             for (j, key) in ["match_ticks", "input_ticks", "writer_ticks", "publish_ticks"].iter().enumerate() {
                 let _ = write!(out, " {key}={}", delta(EXIT_BASE + j).unwrap_or(0));
             }
@@ -260,6 +303,15 @@ mod tests {
     fn phase_costs_use_sampled_walks_and_raw_tick_frequency() {
         assert_eq!(sample_means(10_000_000, 4, 400, 800, 60), (10.0, 20.0, 15.0));
         assert_eq!(sample_means(10_000_000, 0, 400, 800, 60), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn prediction_split_charges_each_tick_once_and_normalizes_by_members() {
+        assert_eq!(PredictionWork::split(100, 30, 10, false), PredictionWork { read: 10, bounds: 20, build: 70 });
+        assert_eq!(PredictionWork::split(100, 30, 10, true), PredictionWork { read: 10, bounds: 90, build: 0 });
+        assert_eq!(PredictionWork::split(2, 3, 4, false), PredictionWork { read: 2, bounds: 0, build: 0 });
+        assert_eq!(per_member(70, 5), 14.0);
+        assert_eq!(per_member(70, 0), 0.0);
     }
 
     #[test]

@@ -888,11 +888,17 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    use crate::gpu::native_observe::visibility as vis;
+
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
+    if observe_boot {
+        vis::set_title_image(p.base, p.image.len() as u64);
+    }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
                 Change::Observe { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
+                Change::Hook { at, .. } if vis::walk_site(f.offset as u64) => Some(native_site(p, f, *at, false)),
                 _ => None,
             }).collect();
             let _ = NATIVE_SITES.set(sites);
@@ -917,6 +923,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
                 (observe, legacy, site)
+            }
+            Change::Hook { at, .. } if observe_boot && vis::walk_site(f.offset as u64) => {
+                let legacy = selected(f.only_with);
+                (legacy, legacy, Some(native_site(p, f, *at, legacy)))
             }
             _ => (false, selected(f.only_with), None),
         };

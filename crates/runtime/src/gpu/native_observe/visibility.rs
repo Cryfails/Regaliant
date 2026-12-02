@@ -28,6 +28,29 @@ pub(crate) const C4_TITLE_FAULT: u64 = 7;
 pub(crate) const C4_UNKNOWN_FAULT: u64 = 8;
 pub(crate) const C4_PORT_RELEASE: u64 = 9;
 pub(crate) const C4_SYNC_RELEASE: u64 = 10;
+pub(crate) const PORT_BYTES_BLANK: u64 = 11;
+pub(crate) const PORT_MASK_BLANK: u64 = 12;
+pub(crate) const PORT_DIAG_WORDS: u64 = 13;
+pub(crate) const PORT_DIAG_BITS: u64 = 14;
+
+static TITLE_IMAGE: OnceLock<(u64, u64)> = OnceLock::new();
+
+pub(crate) fn set_title_image(base: u64, bytes: u64) {
+    let _ = TITLE_IMAGE.set((base, bytes));
+}
+
+pub(crate) fn title_rva(rip: u64) -> Option<u64> {
+    if DEPTH_COMPARE_IP.get() == Some(&rip) {
+        return Some(DEPTH);
+    }
+    let &(base, bytes) = TITLE_IMAGE.get()?;
+    let offset = rip.checked_sub(base)?;
+    (offset < bytes).then_some(offset)
+}
+
+pub(crate) fn walk_site(rva: u64) -> bool {
+    matches!(rva, VIEW_CULL | VIEW_READ | VIEW_DRAW | DECAL)
+}
 
 // Words definitions. Site-specific fields are documented at the emitters.
 pub(crate) const DEPTH_COMPARE: u64 = 0x401;
@@ -51,6 +74,8 @@ pub(crate) const NOT_COMPLETED: u64 = 0x405;
 pub(crate) const TRUSTED_BLANK: u64 = 0x406;
 pub(crate) const DISABLED: u64 = 0x407;
 pub(crate) const NO_RANGE: u64 = 0x408;
+// The wait returned false after the 100 ms limit. Its Boolean cannot
+// exclude another exit, such as shutdown, at the same time.
 pub(crate) const TIMED_OUT: u64 = 0x409;
 
 // Gap reasons.

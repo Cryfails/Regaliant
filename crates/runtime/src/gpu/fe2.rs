@@ -7162,7 +7162,7 @@ pub fn c4_release_reads(reads: &[(u64, u64)]) {
             // so that a later selection leaves them out.)
             c4_no_hold(a, n, NO_HOLD_READ);
             if c4_any_held(a, a.saturating_add(n.max(1))) {
-                c4_release_sync(a, n, false);
+                c4_release_sync_inner(a, n, false, true);
             }
             if hi - lo <= 16 * PAGE {
                 let mut p = lo;
@@ -7179,6 +7179,12 @@ pub fn c4_release_reads(reads: &[(u64, u64)]) {
 /// most, then logs and goes on): imports, file I/O, commits, textures and
 /// our reads, before they touch the pages. `never`: not held again.
 pub fn c4_release_sync(base: u64, len: u64, never: bool) {
+    c4_release_sync_inner(base, len, never, false);
+}
+
+fn c4_release_sync_inner(base: u64, len: u64, never: bool, port_reader: bool) {
+    use super::native_observe::{self as obs, U, code::disposition, visibility as vis};
+
     if !c4_on() {
         return;
     }
@@ -7190,17 +7196,31 @@ pub fn c4_release_sync(base: u64, len: u64, never: bool) {
         crate::error!("fe2: C4: the release thread asked to release {base:#x}+{len:#x} itself (skipped)");
         return;
     }
+    let observe = obs::level() != 0 && obs::detail();
     let done = std::sync::Arc::new(AtomicBool::new(false));
     C4_SYNC.lock().push((base, hi, never, done.clone()));
     let t = std::time::Instant::now();
+    let mut timed_out = false;
     while !done.load(Ordering::Acquire) {
         if t.elapsed() > std::time::Duration::from_secs(5) {
             if C4X[X_SYNC_LATE].fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::error!("fe2: C4: held pages of {base:#x}+{len:#x} not released within 5 s");
             }
-            return;
+            timed_out = true;
+            break;
         }
         std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    if observe {
+        let evidence = if port_reader { vis::C4_PORT_RELEASE } else { vis::C4_SYNC_RELEASE };
+        // The release-thread signal records that the request was served.
+        // It does not expose the outcome of each released page.
+        let result = if timed_out {
+            disposition::UNPROVEN
+        } else {
+            disposition::OBSERVED
+        };
+        vis::range(obs::current(), U, evidence, base, hi - base, result);
     }
 }
 
@@ -7563,6 +7583,8 @@ fn c4_hold_parts(runs: &[(u64, u64)], c5_pages: &mut Vec<u64>) {
 /// The release thread (`DS_C4`): faults on held pages (the host's
 /// requests), synchronous releases and `c4 off`, served in rounds.
 fn c4_release_thread() {
+    use super::native_observe::{self as obs, U, code::disposition, visibility as vis};
+
     C4_RELEASER.with(|r| r.set(true));
     let mut reqs: Vec<crate::hosted::HeldRequest> = Vec::new();
     loop {
@@ -7629,6 +7651,7 @@ fn c4_release_thread() {
         }
         let frame = super::FRAMES.load(Ordering::Relaxed);
         let (b, e) = crate::exception::host_image();
+        let observe_faults = !reqs.is_empty() && obs::level() != 0 && obs::detail();
         for r in &reqs {
             let origin = if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&r.rip) {
                 0
@@ -7651,6 +7674,15 @@ fn c4_release_thread() {
                 }
             }
             let _ = crate::hosted::resume_waiter(r);
+            if observe_faults {
+                let site = vis::title_rva(r.rip);
+                let evidence = if site.is_some() { vis::C4_TITLE_FAULT } else { vis::C4_UNKNOWN_FAULT };
+                let id = vis::range(0, site.unwrap_or(U), evidence, r.page, PAGE, disposition::UNPROVEN);
+                if id != 0 {
+                    // Fault RIP, thread, original QPC, write flag, legacy origin.
+                    obs::words(id, vis::C4_INPUT, &[r.rip, r.tid as u64, r.stamp as u64, u64::from(r.write), origin as u64]);
+                }
+            }
         }
         C4X[X_SYNC].fetch_add(sync.len() as u64, Ordering::Relaxed);
         for (_, _, _, done) in sync {

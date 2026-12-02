@@ -244,16 +244,16 @@ fn rd64(a: u64) -> Option<u64> {
 
 /// The view masks of `set` in `ctx`'s table at `slots`: (address, bytes) each, and the set's
 /// object count.
-fn masks_of(set: u64, ctx: u64, slots: &[Option<u64>]) -> (Vec<(u64, u64)>, u64) {
-    let (Some(objs), Some(idx), Some(tab)) = (rd64(set + 0x38), rd32(set + 0x198), rd64(ctx + 0x58)) else { return (Vec::new(), 0) };
+fn masks_of(set: u64, ctx: u64, slots: &[Option<u64>]) -> (Vec<(u64, u64)>, Option<u64>) {
+    let (Some(objs), Some(idx), Some(tab)) = (rd64(set + 0x38), rd32(set + 0x198), rd64(ctx + 0x58)) else { return (Vec::new(), None) };
     if objs == 0 || tab == 0 || !crate::gpu::cp::guest_readable(objs + 100, 2) {
-        return (Vec::new(), 0);
+        return (Vec::new(), None);
     }
     let count = unsafe { std::ptr::read_volatile((objs + 100) as *const u16) } as u64;
     let bytes = count.div_ceil(32).max(1) * 4;
     let block = idx as u64 * 0x2d0 + tab;
     let v = slots.iter().flatten().filter(|&&k| k < 0x2d0 / 8).filter_map(|&k| rd64(block + 8 * k)).filter(|&m| m != 0).map(|m| (m, bytes)).collect();
-    (v, count)
+    (v, Some(count))
 }
 
 /// Whether the walks wait (the `maskwait` control command; on by default).
@@ -310,7 +310,77 @@ fn mask_env() {
     });
 }
 
-fn wait_masks(masks: &[(u64, u64)]) {
+struct WalkObservation {
+    site: u64,
+    entry: u64,
+    ranges: [u64; 2],
+}
+
+impl WalkObservation {
+    fn entry(site: u64) -> Self {
+        let entry = if obs::level() != 0 && obs::detail() {
+            vis::range(0, site, vis::WALK_ENTRY, U, U, disposition::OBSERVED)
+        } else {
+            0
+        };
+        Self { site, entry, ranges: [0; 2] }
+    }
+
+    fn inputs(&self, set: u64, ctx: u64, descriptor: u64, count: Option<u64>) {
+        if self.entry != 0 {
+            obs::words(self.entry, vis::WALK_INPUT, &[set, ctx, descriptor, count.unwrap_or(U)]);
+        }
+    }
+
+    fn gap(&self, reason: u64) {
+        if self.entry != 0 {
+            obs::emit(Tag::Gap, self.entry, [reason, self.site, kind::SIDE_EFFECT, U, U, U, U, U]);
+        }
+    }
+
+    fn extents(&mut self, masks: &[(u64, u64)]) {
+        if self.entry == 0 {
+            return;
+        }
+        for (i, &(base, bytes)) in masks.iter().enumerate() {
+            if base.checked_add(bytes).is_some() {
+                self.ranges[i] = vis::range(self.entry, self.site, vis::WALK_EXTENT, base, bytes, disposition::UNPROVEN);
+            } else {
+                self.gap(vis::RANGE_UNKNOWN);
+            }
+        }
+        if masks.is_empty() {
+            self.gap(vis::RANGE_UNKNOWN);
+            self.wait(masks, vis::WALK_DECISION, U, 0, vis::NO_RANGE);
+        }
+    }
+
+    fn start(&self) -> Option<u64> {
+        (self.entry != 0).then(obs::now)
+    }
+
+    fn wait(&self, masks: &[(u64, u64)], reason: u64, seq: u64, elapsed: u64, result: u64) {
+        if self.entry == 0 {
+            return;
+        }
+        let (base, bytes) = if let &[(base, bytes)] = masks { (base, bytes) } else { (U, U) };
+        let queue = if reason == vis::QUEUE_CATCH_UP { crate::gpu::GFX as u64 } else { U };
+        let id = obs::emit(Tag::Wait, self.entry, [reason, queue, seq, kind::SIDE_EFFECT, base, bytes, elapsed, result]);
+        if id != 0 {
+            for range in self.ranges.into_iter().filter(|&range| range != 0) {
+                obs::words(range, vis::WAIT_LINK, &[id]);
+            }
+        }
+    }
+
+    fn port_read(&self, evidence: u64, base: u64, bytes: u64) {
+        if self.entry != 0 {
+            vis::range(self.entry, self.site, evidence, base, bytes, disposition::OBSERVED);
+        }
+    }
+}
+
+fn wait_masks(masks: &[(u64, u64)], walk: &WalkObservation) {
     if crate::gpu::tune::title_wb() != 0 {
         // (The title table's census: ranges the title reads, `titlemap::note_title_read`.)
         for &(m, n) in masks {
@@ -319,6 +389,9 @@ fn wait_masks(masks: &[(u64, u64)]) {
     }
     mask_env();
     if !MASK_WAIT_ON.load(Ordering::Relaxed) {
+        if !masks.is_empty() {
+            walk.wait(masks, vis::WALK_DECISION, U, 0, vis::DISABLED);
+        }
         return;
     }
     // (Only when every mask is blank, as a cull's output reads before it is written, and not
@@ -335,11 +408,12 @@ fn wait_masks(masks: &[(u64, u64)]) {
         let l = LOAD_FLIP.load(Ordering::Relaxed);
         l != 0 && flip < l + LOAD_WINDOW_FLIPS
     };
-    let sub = MASK_WAIT_SUB.load(Ordering::Relaxed) && in_window && !recorded && !masks.is_empty() && (all || masks.iter().all(|&(m, n)| bytes_blank(m, n)));
+    let sub = MASK_WAIT_SUB.load(Ordering::Relaxed) && in_window && !recorded && !masks.is_empty() && (all || masks.iter().all(|&(m, n)| bytes_blank(m, n, walk)));
     let sub = sub && {
         let known = !all && MASK_KNOWN.load(Ordering::Relaxed) && masks.iter().all(|&(m, _)| known_blank(m, flip));
         if known {
             MASK_SUB_WAITS[3].fetch_add(1, Ordering::Relaxed);
+            walk.wait(masks, vis::WALK_DECISION, U, 0, vis::TRUSTED_BLANK);
         }
         !known
     };
@@ -349,19 +423,29 @@ fn wait_masks(masks: &[(u64, u64)]) {
     if sub {
         let t = std::time::Instant::now();
         let gr = crate::gpu::flightrec::gpu_read_begin();
+        let start = walk.start();
         let w = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
         match w {
-            None => caught = true,
+            None => {
+                caught = true;
+                walk.wait(masks, vis::QUEUE_CATCH_UP, U, 0, vis::ALREADY_COMPLETE);
+            }
             Some(ok) => {
                 caught = ok;
                 MASK_SUB_WAITS[0].fetch_add(1, Ordering::Relaxed);
                 MASK_SUB_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let mut result = vis::WAITED;
                 if !ok {
                     MASK_SUB_WAITS[2].fetch_add(1, Ordering::Relaxed);
-                    if t.elapsed() >= std::time::Duration::from_millis(100) {
+                    result = wait_result(false, t.elapsed());
+                    if result == vis::TIMED_OUT {
                         MASK_SUB_WAITS[4].fetch_add(1, Ordering::Relaxed);
                     }
+                }
+                if let Some(elapsed) = elapsed {
+                    walk.wait(masks, vis::QUEUE_CATCH_UP, U, elapsed, result);
                 }
             }
         }
@@ -370,18 +454,27 @@ fn wait_masks(masks: &[(u64, u64)]) {
     if let Some(seq) = latest.filter(|&s| s > crate::gpu::exec::done_now()) {
         let t = std::time::Instant::now();
         let gr = crate::gpu::flightrec::gpu_read_begin();
+        let start = walk.start();
         let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+        let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
         MASK_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        MASK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let waited = t.elapsed();
+        MASK_WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
         if !ok {
             MASK_WAITS[2].fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(elapsed) = elapsed {
+            walk.wait(masks, vis::WRITER, seq, elapsed, wait_result(ok, waited));
+        }
+    } else if !masks.is_empty() {
+        let result = if latest.is_some() { vis::ALREADY_COMPLETE } else { vis::NO_PENDING };
+        walk.wait(masks, vis::WRITER, latest.unwrap_or(U), 0, result);
     }
     // (Still blank once the CP had taken up the submissions before the walk and the writes
     // landed: an empty pass, known for a while. Requiring no backlog at all marked few in steady
     // play, where the CP is rarely idle: run -142932.)
-    if sub && caught && masks.iter().all(|&(m, n)| bytes_blank(m, n)) {
+    if sub && caught && masks.iter().all(|&(m, n)| bytes_blank(m, n, walk)) {
         for &(m, _) in masks {
             note_known_blank(m, flip);
         }
@@ -425,61 +518,100 @@ pub static DECAL_WAIT: AtomicU64 = AtomicU64::new(1);
 /// The title's draws of one static section's decals (eboot+0xa20cae, past the walk's early out:
 /// rdi the section, rsi the render context): wait for the GPU's writes of the section's decal mask.
 pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::DECAL);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx) = (r(7), r(6));
     DECAL_WAITS[0].fetch_add(1, Ordering::Relaxed);
     let mode = DECAL_WAIT.load(Ordering::Relaxed);
-    let (Some(tab), Some(idx), Some(info)) = (rd64(ctx + 0x58), rd32(set + 0x198), rd64(set + 0x40)) else { return };
+    let (Some(tab), Some(idx), Some(info)) = (rd64(ctx + 0x58), rd32(set + 0x198), rd64(set + 0x40)) else {
+        walk.inputs(set, ctx, U, None);
+        walk.extents(&[]);
+        return;
+    };
     if tab == 0 || info == 0 {
+        walk.inputs(set, ctx, info, None);
+        walk.extents(&[]);
         return;
     }
-    let (Some(mask), Some(count)) = (rd64(tab + 0x160 + idx as u64 * 0x2d0), rd32(info)) else { return };
+    let (mask, count) = (rd64(tab + 0x160 + idx as u64 * 0x2d0), rd32(info));
+    walk.inputs(set, ctx, info, count.map(u64::from));
+    let (Some(mask), Some(count)) = (mask, count) else {
+        walk.extents(&[]);
+        return;
+    };
     if mask == 0 || count == 0 {
+        walk.extents(&[]);
         return;
     }
     let bytes = (count as u64).div_ceil(32) * 4;
+    let masks = [(mask, bytes)];
+    walk.extents(&masks);
     if mode >= 2 {
         let gr = crate::gpu::flightrec::gpu_read_begin();
-        let _ = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        let start = walk.start();
+        let caught = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
+        if let Some(elapsed) = elapsed {
+            let (elapsed, result) = match caught {
+                None => (0, vis::ALREADY_COMPLETE),
+                Some(true) => (elapsed, vis::WAITED),
+                Some(false) => (elapsed, vis::NOT_COMPLETED),
+            };
+            walk.wait(&masks, vis::QUEUE_CATCH_UP, U, elapsed, result);
+        }
     }
     if mode >= 1 {
         match crate::gpu::exec::pending_writes(mask, bytes) {
             Some(seq) if seq > crate::gpu::exec::done_now() => {
                 let t = std::time::Instant::now();
                 let gr = crate::gpu::flightrec::gpu_read_begin();
+                let start = walk.start();
                 let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+                let elapsed = start.map(|start| obs::now().saturating_sub(start));
                 crate::gpu::flightrec::guest_gpu_read(gr);
                 DECAL_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                DECAL_WAITS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let waited = t.elapsed();
+                DECAL_WAITS[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                 if !ok {
                     DECAL_WAITS[3].fetch_add(1, Ordering::Relaxed);
                 }
+                if let Some(elapsed) = elapsed {
+                    walk.wait(&masks, vis::WRITER, seq, elapsed, wait_result(ok, waited));
+                }
             }
-            Some(_) => {}
+            Some(seq) => walk.wait(&masks, vis::WRITER, seq, 0, vis::ALREADY_COMPLETE),
             None => {
                 DECAL_WAITS[4].fetch_add(1, Ordering::Relaxed);
+                walk.wait(&masks, vis::WRITER, U, 0, vis::NO_PENDING);
             }
         }
+    } else {
+        walk.wait(&masks, vis::WALK_DECISION, U, 0, vis::DISABLED);
     }
     // (Read in place: an allocation a walk, in normal play, for this counter only, and a count
     // read from guest memory unbounded; the release review of 2026-11-20 night.)
-    if mask_blank(mask, count as u64) {
+    if mask_blank(mask, count as u64, &walk) {
         DECAL_WAITS[5].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Whether the `n` bytes at `m` (at most 8 KiB) are all zero, read in place.
-fn bytes_blank(m: u64, n: u64) -> bool {
+fn bytes_blank(m: u64, n: u64, walk: &WalkObservation) -> bool {
     if n == 0 || n > 8192 || !crate::gpu::cp::guest_readable(m, n) {
         return false;
     }
     let b = unsafe { std::slice::from_raw_parts(m as *const u8, n as usize) };
-    b.iter().all(|&x| x == 0)
+    if walk.entry == 0 {
+        return b.iter().all(|&x| x == 0);
+    }
+    let first = b.iter().position(|&x| x != 0);
+    walk.port_read(vis::PORT_BYTES_BLANK, m, first.map_or(n, |i| i as u64 + 1));
+    first.is_none()
 }
 
 /// Whether the first `count` bits at `m` (at most 65,536) are all clear, read in place.
-fn mask_blank(m: u64, count: u64) -> bool {
+fn mask_blank(m: u64, count: u64, walk: &WalkObservation) -> bool {
     if count == 0 || count > 1 << 16 {
         return false;
     }
@@ -488,7 +620,15 @@ fn mask_blank(m: u64, count: u64) -> bool {
         return false;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
-    w.iter().enumerate().all(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 } == 0)
+    let clear = |(k, &x): (usize, &u64)| {
+        x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 } == 0
+    };
+    if walk.entry == 0 {
+        return w.iter().enumerate().all(clear);
+    }
+    let first = w.iter().enumerate().position(|item| !clear(item));
+    walk.port_read(vis::PORT_MASK_BLANK, m, 8 * first.map_or(words, |i| i + 1) as u64);
+    first.is_none()
 }
 
 /// Diagnosis (`DS_CULLREAD_DIAG`): per view mask (its address), the bits the culls' walk found;
@@ -501,22 +641,26 @@ static MASK_CMP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static WALKED_WORDS: parking_lot::Mutex<Option<std::collections::HashMap<u64, (Vec<u64>, f64)>>> = parking_lot::Mutex::new(None);
 static MASK_CMP_DRAW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn mask_words(m: u64, count: u64) -> Option<Vec<u64>> {
+fn mask_words(m: u64, count: u64, walk: &WalkObservation) -> Option<Vec<u64>> {
     let words = count.div_ceil(64) as usize;
     if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return None;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
-    Some(w.iter().enumerate().map(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).collect())
+    let values = w.iter().enumerate().map(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).collect();
+    walk.port_read(vis::PORT_DIAG_WORDS, m, 8 * words as u64);
+    Some(values)
 }
 
-fn mask_bits(m: u64, count: u64) -> u64 {
+fn mask_bits(m: u64, count: u64, walk: &WalkObservation) -> u64 {
     let words = count.div_ceil(64) as usize;
     if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return 0;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
-    w.iter().enumerate().map(|(k, &x)| (x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).count_ones() as u64).sum()
+    let bits = w.iter().enumerate().map(|(k, &x)| (x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).count_ones() as u64).sum();
+    walk.port_read(vis::PORT_DIAG_BITS, m, 8 * words as u64);
+    bits
 }
 
 fn diag_on() -> bool {
@@ -527,15 +671,23 @@ fn diag_on() -> bool {
 /// The title's index culls of one object set (eboot+0xa1f560, its entry: rdi the set, rsi the
 /// render context, rdx the cull pass's descriptor): the view mask they walk.
 pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::VIEW_CULL);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, desc) = (r(7), r(6), r(2));
-    let (Some(kind), Some(idx)) = (rd32(desc + 0x44), rd32(desc + 0x48)) else { return };
+    let (Some(kind), Some(idx)) = (rd32(desc + 0x44), rd32(desc + 0x48)) else {
+        walk.inputs(set, ctx, desc, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32)]);
-    wait_masks(&masks);
+    walk.inputs(set, ctx, desc, count);
+    walk.extents(&masks);
+    wait_masks(&masks, &walk);
     if diag_on() {
         if let Some(&(m, _)) = masks.first() {
-            WALKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, mask_bits(m, count));
-            if let Some(w) = mask_words(m, count) {
+            WALKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, mask_bits(m, count.unwrap_or(0), &walk));
+            if let Some(w) = mask_words(m, count.unwrap_or(0), &walk) {
                 WALKED_WORDS.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, (w, crate::log::elapsed_ms()));
             }
         }
@@ -546,16 +698,29 @@ pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
 /// render context, rdx the draw pass's descriptor, whose +8 is the cull pass's): the view mask and
 /// the source pass mask they walk.
 pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::VIEW_READ);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
-    let Some(cull) = rd64(draw + 8).filter(|&c| c != 0) else { return };
-    let (Some(kind), Some(idx), Some(pass)) = (rd32(cull + 0x44), rd32(cull + 0x48), rd32(draw + 0x20)) else { return };
+    let Some(cull) = rd64(draw + 8).filter(|&c| c != 0) else {
+        walk.inputs(set, ctx, draw, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
+    let (Some(kind), Some(idx), Some(pass)) = (rd32(cull + 0x44), rd32(cull + 0x48), rd32(draw + 0x20)) else {
+        walk.inputs(set, ctx, draw, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), READ_PASS_SLOT.get(pass as usize).copied().flatten()]);
-    wait_masks(&masks);
+    walk.inputs(set, ctx, draw, count);
+    walk.extents(&masks);
+    wait_masks(&masks, &walk);
     if diag_on() {
         if let Some(&(m, _)) = masks.first() {
             if let Some(b) = WALKED.lock().as_mut().and_then(|w| w.remove(&m)) {
-                MASK_CMP[(b != mask_bits(m, count)) as usize].fetch_add(1, Ordering::Relaxed);
+                MASK_CMP[(b != mask_bits(m, count.unwrap_or(0), &walk)) as usize].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -565,17 +730,25 @@ pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.
 pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::VIEW_DRAW);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
-    let (Some(kind), Some(idx)) = (rd32(draw + 0x20), rd32(draw + 0x24)) else { return };
+    let (Some(kind), Some(idx)) = (rd32(draw + 0x20), rd32(draw + 0x24)) else {
+        walk.inputs(set, ctx, draw, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
     let cull = rd64(draw + 8).unwrap_or(0);
     let cull_slot = if cull != 0 { rd32(cull + 0x44).zip(rd32(cull + 0x48)).and_then(|(k, i)| mask_slot(k, i as i32)) } else { None };
-    let (masks, _) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), cull_slot]);
-    wait_masks(&masks);
+    let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), cull_slot]);
+    walk.inputs(set, ctx, draw, count);
+    walk.extents(&masks);
+    wait_masks(&masks, &walk);
     if diag_on() && cull_slot.is_some() {
         let (cm, count) = masks_of(set, ctx, &[cull_slot]);
-        if let Some(&(m, _)) = cm.first() {
-            let now = mask_words(m, count);
+        if let (Some(&(m, _)), Some(count)) = (cm.first(), count) {
+            let now = mask_words(m, count, &walk);
             let g = WALKED_WORDS.lock();
             if let (Some((then, at)), Some(now)) = (g.as_ref().and_then(|t| t.get(&m)), now) {
                 let changed: u32 = then.iter().zip(now.iter()).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>() + (then.len() != now.len()) as u32;

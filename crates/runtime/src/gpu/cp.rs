@@ -2527,6 +2527,10 @@ pub fn after_batch() -> u64 {
 }
 
 fn cpw_note(queue: &str, a: u64, n: u64, at: u64, opcode: u32) {
+    if obs::level() != 0 {
+        let after = AFTER_BATCH.with(|c| c.get());
+        obs::sync::publish(a, n, after, at, opcode);
+    }
     if !super::tune::race_checks() {
         return;
     }
@@ -8947,11 +8951,18 @@ impl Cp {
         if count == 0 && obs::level() != 0 {
             let parent = obs::current();
             if parent != 0 {
+                let _excluded = obs::timing::exclude();
                 let record = obs::execution::Record { ordinal: obs::U, args: obs::U, count: observed_count, cardinality: 0 };
                 record.outcome(parent, obs::code::kind::DRAW, obs::code::disposition::NO_OP, obs::U, obs::U);
             }
         }
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
         for i in 0..count.min(1 << 16) {
+            let _timing = if obs::level() != 0 {
+                obs::timing::Timer::begin(obs::current(), obs::code::kind::DRAW, i.into(), false)
+            } else {
+                None
+            };
             let a = self.draw_indirect_base + p(0) as u64 + i as u64 * stride;
             let _record = if obs::level() != 0 {
                 Some(obs::execution::Record { ordinal: i.into(), args: a, count: observed_count, cardinality: count.min(1 << 16).into() }.scope())
@@ -8959,6 +8970,7 @@ impl Cp {
                 None
             };
             if !valid(a, rec) {
+                obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                 obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::INVALID);
                 break;
             }
@@ -8971,6 +8983,7 @@ impl Cp {
                 match self.checked_index_args(a, w) {
                     Some(w) => w,
                     None => {
+                        obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                         obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
                         continue;
                     }
@@ -9000,6 +9013,7 @@ impl Cp {
                 self.set_reg(Space::Sh, id_loc, i);
                 ia(IA_SGPR + 2);
             }
+            obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
             if args.count == 0 || args.instances == 0 {
                 obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::NO_OP);
                 ia(IA_MDI + 1);
@@ -9834,6 +9848,8 @@ impl Cp {
             return self.packet_body(opcode, h, at, n, p);
         }
         let _scope = obs::scope(packet);
+        let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
+        let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
         let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)));
         match flow {
@@ -10000,7 +10016,9 @@ impl Cp {
                         if (self.core2 || self.core2_rec) && super::tune::core2_ind() != 0 {
                             super::core2::ind::count(super::core2::ind::I_CPU_READS);
                         }
+                        obs::timing::unattributed();
                         self.sync_reads_ind(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })], IAS_SINGLE);
+                        obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                         if self.rcs_cls {
                             super::core2::rcsc::lap(super::core2::rcsc::C_IND);
                         }
@@ -10017,6 +10035,7 @@ impl Cp {
                         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
                         let args = if opcode == op::DRAW_INDIRECT && valid(a, 16) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
+                            obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                             if w[0] == 0 || w[1] == 0 {
                                 ia(IA_ZERO1);
                             }
@@ -10043,6 +10062,7 @@ impl Cp {
                             if self.rcs_cls {
                                 super::core2::rcsc::lap(super::core2::rcsc::C_IND);
                             }
+                            obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                             idraw_part(1, laps);
                             if let Some(s) = sz {
                                 ia_index(w[0], self.index_count, s);
@@ -10205,6 +10225,7 @@ impl Cp {
                     gpu_read = gpu;
                     if !gpu {
                         // Arguments may have been written by earlier GPU work.
+                        obs::timing::unattributed();
                         super::flipw::set_kind(super::flipw::K_DISPATCH_ARGS);
                         self.sync_reads(&[(a, 12)]);
                         super::flipw::set_kind(usize::MAX);
@@ -10214,6 +10235,7 @@ impl Cp {
                         }
                         if valid(a, 12) {
                             let g = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
+                            obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                             super::exec::note_cpu_args(self, g);
                             indirect_groups = Some(g);
                             // Captures: the two dwords after the group counts

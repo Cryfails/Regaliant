@@ -7805,6 +7805,7 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
     if parent == 0 {
         return;
     }
+    let _excluded = obs::timing::exclude();
     let variant = obs::words(parent, words::TRANSLATION_LOOKUP, &[p.tr.key]);
     let row = obs::emit(obs::Tag::Stage, parent, [stage, p.addr, obs::U, p.code_hash, variant, obs::U, path, stage]);
     if row == 0 {
@@ -15741,6 +15742,7 @@ pub(super) struct Laps {
     names: &'static [&'static str],
     /// Lane RCS2: the record class each step's mark closes, while this command is timed (`DRAW_CLS`, `CS_CLS`).
     rc: Option<&'static [u8]>,
+    observed_classes: &'static [u8],
 }
 
 /// Commands slower than this are logged with their steps (`Laps::slow`;
@@ -15759,11 +15761,13 @@ static SLOW_LOGGED: AtomicU64 = AtomicU64::new(0);
 impl Laps {
     pub(super) fn for_draw(kind: usize, first: bool, rc: bool) -> Laps {
         let rc = Self::rc_on(rc).then_some(&DRAW_CLS as &'static [u8]);
-        Laps { last: laps().then(std::time::Instant::now), steps: if first { &DRAW_STEPS_FIRST[kind][..18] } else { &DRAW_STEPS[kind][..18] }, local: [0; 24], names: &DRAW_STEP_NAMES, rc }
+        obs::timing::unattributed();
+        Laps { observed_classes: &DRAW_CLS, last: laps().then(std::time::Instant::now), steps: if first { &DRAW_STEPS_FIRST[kind][..18] } else { &DRAW_STEPS[kind][..18] }, local: [0; 24], names: &DRAW_STEP_NAMES, rc }
     }
     fn for_dispatch(kind: usize, first: bool, rc: bool) -> Laps {
         let rc = Self::rc_on(rc).then_some(&CS_CLS as &'static [u8]);
-        Laps { last: laps().then(std::time::Instant::now), steps: if first { &CS_STEPS_FIRST[kind][..CS_STEP_COUNT] } else { &CS_STEPS[kind][..CS_STEP_COUNT] }, local: [0; 24], names: &CS_STEP_NAMES, rc }
+        obs::timing::unattributed();
+        Laps { observed_classes: &CS_CLS, last: laps().then(std::time::Instant::now), steps: if first { &CS_STEPS_FIRST[kind][..CS_STEP_COUNT] } else { &CS_STEPS[kind][..CS_STEP_COUNT] }, local: [0; 24], names: &CS_STEP_NAMES, rc }
     }
     /// Lane RCS2: whether this command's marks close record classes (its group is timed). The prelude closes
     /// the command's front.
@@ -15778,6 +15782,11 @@ impl Laps {
     }
     /// Adds the time since the last mark to step `k`.
     pub(super) fn mark(&mut self, k: usize) {
+        if obs::level() != 0 {
+            if let Some(&class) = self.observed_classes.get(k) {
+                obs::timing::mark(class);
+            }
+        }
         if let Some(t) = self.last {
             let now = std::time::Instant::now();
             let ns = (now - t).as_nanos() as u64;
@@ -18697,6 +18706,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
             super::titlemap::note_region_bumps(&b.writes);
         }
         crate::cullread::note_submitted(seq, &b.writes);
+        obs::execution::BatchEvidence::committed_ranges(b.observe, seq, b.writes.iter());
         note_track_writes(seq, b.writes.iter());
         drop(note_gate);
         journal_note(&b.writes, &p.name);
@@ -19592,6 +19602,7 @@ impl Exec {
     }
 
     fn begin_batch_inner(&mut self) {
+        let _excluded = obs::timing::exclude_if_enabled();
         self.batch_count += 1;
         self.repeat = None;
         // (Its batch-start copy segment tried again in each batch: a refusal in the window after a
@@ -19741,9 +19752,13 @@ impl Exec {
                 let tw = super::timeline::wait_start(super::flightrec::W_SLOT);
                 let c42_lvl = super::tune::core2_c42();
                 let c42p = (c42_lvl >= 2 && self.c42_committer()).then(|| self.c42_before(slot, c42_lvl, gpu_done));
+                let observed = obs::sync::WaitClock::start();
                 if !wait_released(slot, Some(std::time::Duration::from_secs(3))) && !super::shutting_down() && !DEVICE_LOST.load(Ordering::Relaxed) {
                     crate::warn!("gpu[{}]: waiting > 3 s for a free batch slot (batch {}, done {}; held {}, past {})", self.name, slot.seq, done_seq(), self.held, self.past);
                     wait_released(slot, None);
+                }
+                if let Some(wait) = observed {
+                    wait.finish(&[], slot.seq, obs::code::sync::SLOT, u64::from(gpu_done), obs::U);
                 }
                 tw.end(&self.name, || format!("wait: batch slot (#{})", slot.seq));
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("a free batch slot: the GPU behind (batch {})", slot.seq));
@@ -20119,6 +20134,7 @@ impl Exec {
     pub(super) fn observe_execution(&mut self, kind: u64, implementation: u64, calls: u64, args: &[u64], override_record: Option<obs::execution::Record>, group: u64) -> u64 {
         let parent = obs::current();
         let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) else { return 0 };
+        let _excluded = obs::timing::exclude();
         let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(origin.queue()));
         let disposition = match implementation {
             obs::code::implementation::FILL | obs::code::implementation::CLEAR => obs::code::disposition::SUBSTITUTE,
@@ -20126,6 +20142,9 @@ impl Exec {
         };
         let id = override_record.unwrap_or_else(obs::execution::Record::current).outcome(parent, kind, disposition, group, batch.attempt);
         batch.member(id);
+        if matches!(kind, obs::code::kind::DRAW | obs::code::kind::DISPATCH) {
+            obs::timing::member(id, batch.attempt);
+        }
         if id != 0 {
             obs::words(id, obs::code::words::EXECUTION, &[implementation, calls]);
             if !args.is_empty() {
@@ -20178,7 +20197,11 @@ impl Exec {
             // Deferred CP writes that this work may read come first.
             let tw = super::timeline::wait_start(super::flightrec::W_DEFERRED);
             let t = std::time::Instant::now();
+            let observed = obs::sync::WaitClock::start();
             wait_done(self.submit_after);
+            if let Some(wait) = observed {
+                wait.finish(&[], self.submit_after, obs::code::sync::DEFERRED_CP, obs::U, obs::U);
+            }
             waited = tw.end(&self.name, || format!("wait: deferred CP writes (#{})", self.submit_after));
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             // (`tune rc3_label`'s census: the wait by what it was for.)
@@ -20454,7 +20477,8 @@ impl Exec {
         let (fw_snap, fw_bytes) = (std::mem::take(&mut self.fw_snap), std::mem::take(&mut self.fw_bytes));
         let bind = std::mem::take(&mut self.batch_bind);
         let sub_p0 = if sub { super::core2::tsc() } else { 0 };
-        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, self.observe_batch.take(), move |seq| {
+        let observed = self.observe_batch.take();
+        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, observed, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
@@ -20573,6 +20597,7 @@ impl Exec {
             super::titlemap::note_region_bumps(&writes);
         }
         crate::cullread::note_submitted(seq, &writes);
+        obs::execution::BatchEvidence::committed_ranges(observed, seq, writes.iter());
         note_track_writes(seq, writes.iter());
         drop(note_gate);
         journal_note(&writes, &self.name);
@@ -23010,6 +23035,7 @@ impl Exec {
 
     /// `fe2_upload_in`, timed as a nest (lane RCS2, `tune core2_rcs` 2) on a timed command.
     fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
+        let _excluded = obs::timing::exclude_if_enabled();
         let m = super::core2::rcsc::nest_mark();
         let r = self.fe2_upload_in(mbuf, a, b, up);
         super::core2::rcsc::nest_close(super::core2::rcsc::C_UPLOAD, m);
@@ -25183,6 +25209,9 @@ impl Exec {
             if gpu_ok && super::tune::rc3_label() == 3 {
                 if (self.held || !self.deferred) && s < next_seq() && !DEVICE_LOST.load(Ordering::Relaxed) && !super::shutting_down() {
                     self.cpu_wait = self.cpu_wait.max(s);
+                    if obs::level() != 0 {
+                        obs::sync::path(r, s, obs::code::sync::GPU_ORDER, group as u64);
+                    }
                     RC3_N[R3_GPUWAIT].fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -25191,6 +25220,9 @@ impl Exec {
             self.submit_after_lbl = self.submit_after_lbl.max(s);
         }
         self.submit_after = self.submit_after.max(s);
+        if obs::level() != 0 {
+            obs::sync::path(r, s, obs::code::sync::DEFERRED_CP, group as u64);
+        }
     }
 
     /// The recording span's CPU time on this thread for its timeline name
@@ -25457,6 +25489,9 @@ impl Exec {
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         let w = self.sync_for_inner(reads, why);
+        if obs::level() != 0 && !w && !reads.is_empty() {
+            obs::sync::path(reads, obs::U, obs::code::sync::NO_WAIT, why as u64);
+        }
         if super::flipw::on() {
             let this: &Exec = self;
             super::flipw::sync_read(reads, why, w, &|r| this.flipw_unfinished(r), super::flipw::qid(&this.name));
@@ -25973,8 +26008,12 @@ impl Exec {
             // all earlier submitted work) before the CPU reads them.
             waited.get_or_insert_with(std::time::Instant::now);
             self.c2_wait(0, 0);
+            let observed = obs::sync::WaitClock::start();
             self.home_write_back(reads);
             self.flush();
+            if let Some(wait) = observed {
+                wait.finish(reads, self.last_seq, obs::code::sync::HOME, self.sync_why as u64, obs::U);
+            }
         }
         lap(0, &mut t);
         sync_part(4, &mut tp);
@@ -26016,7 +26055,11 @@ impl Exec {
                     let h0 = if rd { rd_hash(reads) } else { None };
                     let t = std::time::Instant::now();
                     let fr = super::flightrec::begin();
+                    let observed = obs::sync::WaitClock::start();
                     wait_done(s);
+                    if let Some(wait) = observed {
+                        wait.finish(reads, s, obs::code::sync::SAME_QUEUE, self.sync_why as u64, obs::U);
+                    }
                     super::flightrec::end(fr, super::flightrec::W_READ);
                     if rd {
                         rd_finish(0, rd_caller, t.elapsed().as_nanos() as u64, h0, reads, rd_cls.is_some_and(|c| c.0));
@@ -26028,7 +26071,11 @@ impl Exec {
                 let h0 = if rd { rd_hash(reads) } else { None };
                 let t = std::time::Instant::now();
                 let fr = super::flightrec::begin();
+                let observed = obs::sync::WaitClock::start();
                 wait_done(s);
+                if let Some(wait) = observed {
+                    wait.finish(reads, s, obs::code::sync::SAME_QUEUE, self.sync_why as u64, obs::U);
+                }
                 super::flightrec::end(fr, super::flightrec::W_READ);
                 let ns = t.elapsed().as_nanos() as u64;
                 if rd {
@@ -26076,7 +26123,11 @@ impl Exec {
                         .collect();
                     crate::info!("gpu[{}]: held work reads its own held writes: {} (stages {:#x} {:#x})", self.name, hits.join(", "), self.sync_readers[0], self.sync_readers[1]);
                 }
+                let observed = obs::sync::WaitClock::start();
                 self.flush_for("reads own writes");
+                if let Some(wait) = observed {
+                    wait.finish(reads, self.last_seq, obs::code::sync::OPEN_BATCH, self.sync_why as u64, obs::U);
+                }
             }
         }
         lap(1, &mut t);
@@ -26120,8 +26171,12 @@ impl Exec {
                 let rd_h0 = if rd { rd_hash(reads) } else { None };
                 let tw = super::timeline::wait_start(super::flightrec::W_FOREIGN);
                 let t = std::time::Instant::now();
+                let observed = obs::sync::WaitClock::start();
                 wait_done(s);
                 let wait_ns = t.elapsed().as_nanos() as u64;
+                if let Some(wait) = observed {
+                    wait.finish(reads, s, obs::code::sync::LATEST_WRITER, self.sync_why as u64, obs::U);
+                }
                 if rd {
                     RD_N[RD_FQ + 2 * rd_q].fetch_add(1, Ordering::Relaxed);
                     RD_N[RD_FQ + 2 * rd_q + 1].fetch_add(wait_ns, Ordering::Relaxed);
@@ -26750,6 +26805,16 @@ impl Exec {
     /// A guest range the batch being recorded writes.
     #[track_caller]
     pub(super) fn note_write(&mut self, a: u64, n: u64) {
+        if obs::level() != 0 {
+            let parent = obs::current();
+            if let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) {
+                let _excluded = obs::timing::exclude();
+                let queue = origin.queue();
+                let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(queue));
+                let row = obs::emit(obs::Tag::Sync, parent, [queue, obs::U, obs::U, obs::timing::kind(), a, n, batch.attempt, obs::code::sync::WRITE]);
+                batch.evidence(row);
+            }
+        }
         // DS_TRACE_NOTE=<hex address>[-<hex end>]: the first 400 notes
         // covering it or overlapping the range (diagnosis: who writes a word
         // stage preparations wait for, or a region; `DS_TRACE_NOTE_FROM`).
@@ -29240,6 +29305,7 @@ impl Exec {
                 super::titlemap::note_region_bumps(&b.writes);
             }
             crate::cullread::note_submitted(seq, &b.writes);
+            obs::execution::BatchEvidence::committed_ranges(b.observe, seq, b.writes.iter());
             note_track_writes(seq, b.writes.iter());
             drop(note_gate);
             journal_note(&b.writes, &self.name);
@@ -30917,6 +30983,7 @@ impl Exec {
         if j.gens.is_none() || shaders::join_gens() != j.gens {
             return refuse(23);
         }
+        obs::timing::unattributed();
         let t0 = tsc();
         self.join_ts[1] = t0;
         let user: [u32; 16] = std::array::from_fn(|i| cp.reg(Space::Sh, 0x240 + i as u32));
@@ -30928,6 +30995,7 @@ impl Exec {
         let mask = shaders::join_items(j.proto.addr, j.proto.code_hash, &user, us, ub, &j.found, &mut j.first, &mut j.proto.sgpr_data, &mut items, &mut reads);
         self.bind_items = items;
         self.join_ts[2] = tsc();
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_SHADER);
         let Some(mask) = mask else {
             self.join_reads = reads;
             let a = j.proto.addr;
@@ -30959,11 +31027,13 @@ impl Exec {
             join_keys_note(key, bufs, shaders::join_content(), ptr, j.proto.addr);
         }
         // What the partial preparation read, synced as a preparation's reads.
+        obs::timing::unattributed();
         self.sync_readers = [j.proto.addr, 0];
         self.sw_probe = true;
         let waited = !reads.is_empty() && self.sync_for_stage(&reads, SYNC_CS_READS);
         self.sw_probe = false;
         self.join_reads = reads;
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_MEM);
         if self.stopped {
             return Err(STOPPED.into());
         }
@@ -31010,6 +31080,7 @@ impl Exec {
             self.join_breads.extend_from_slice(&bound.reads);
         }
         let t2 = tsc();
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_DESC);
         if uses != self.cmd_uses.get() {
             self.recycle(bound);
             return refuse(5);
@@ -31038,6 +31109,7 @@ impl Exec {
         self.join_ts[3] = t1;
         self.join_ts[4] = t2;
         self.join_ts[5] = tsc();
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_DESC);
         Ok(Some(bound))
     }
 
@@ -31193,6 +31265,7 @@ impl Exec {
             r.args.write(r.groups);
         }
         let t4 = tsc();
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_DESC);
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
@@ -31244,6 +31317,7 @@ impl Exec {
         }
         self.join_ts[6] = t4;
         self.join_ts[7] = tsc();
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_TRACK);
         self.join_cnt[0] += 1;
         if self.join_cnt[0] >= 256 {
             JOIN_STATS[0].fetch_add(self.join_cnt[0] as u64, Ordering::Relaxed);
@@ -31287,6 +31361,7 @@ impl Exec {
             GPU_APPENDS[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        obs::timing::unattributed();
         if super::fe2::on() {
             // Front end 2 (stage F3): the run's bindings were checked for the
             // view its first command had; this command's per-item chains are
@@ -31305,6 +31380,7 @@ impl Exec {
             GPU_APPENDS[2].fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_MEM);
         let bytes = 4 * g.template.len() as u64;
         let which = g.which;
         let Some(off) = self.ring_alloc(which, bytes) else {
@@ -31331,6 +31407,7 @@ impl Exec {
             r.groups += groups[0];
             r.args.write(r.groups);
         }
+        obs::timing::mark_if_enabled(super::core2::rcsc::C_DESC);
         hot_add(Hot::GpuAppends, 1);
         hot_add(Hot::Batched, 1);
         hot_add(Hot::Executed, 1);

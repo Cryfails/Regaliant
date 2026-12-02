@@ -16,6 +16,7 @@ use super::sets::{Actions, ReadSet, Rerecord};
 use super::versions::{Match, VersionTable, WLog};
 use super::super::exec::{self, Who};
 use super::oth;
+use super::sub;
 use super::{po_add, PO_ABSORB, PO_ACTIONS, PO_ADD_RUN, PO_DROP_OUT, PO_GIVEBACK, PO_PRUNE, PO_RUNX, PO_SUB, PO_SUBMIT, PO_WAITS, PH_CHECK, PH_PUSH, PH_RESULT, PH_RUN, PH_TAKE, PH_TOTAL, ph_add, tsc, C_CM_CMDS, C_CM_HORIZON_RUNS, C_CM_NS, C_CM_PIECES, C_CM_WAIT_NS, C_MISS_CHAIN, C_MISS_HASH, C_MISS_LOST, C_MISS_ORDER, C_MISS_READS, C_MISS_STATE, C_REC_CMDS, C_REC_NONE, C_REC_PART, C_REC_PIECES, C_REC_WHOLE, C_RESTARTS, add, count, giveback};
 use super::super::cp::Cp;
 use std::sync::Arc;
@@ -237,6 +238,13 @@ pub struct Committer {
     /// Lane OTH (`tune core2_oth` 1 or more, counting only): the committer ran commands since its last
     /// `core2_submit` of a piece's check 0.
     cmds_open: bool,
+    /// Lane SUB (`tune core2_sub` 1 or more, counting only): the last thing the committer did was push a whole
+    /// recorded piece that had batches; the open batch was begun by a run right after that; a run since the
+    /// last check 0 had waits; the slot wait (ns, count) of the runs since the last check 0.
+    sub_whole: bool,
+    sub_open_whole: bool,
+    sub_waits: bool,
+    sub_slot: (u64, u64),
 }
 
 /// What the committer made of a piece it ran from some packet on: its position write log and what
@@ -248,7 +256,7 @@ pub(super) struct Ran {
 
 impl Committer {
     pub fn new() -> Committer {
-        Committer { gn: 0, restart: true, vt: VersionTable::default(), after_hard: false, cmds_open: false }
+        Committer { gn: 0, restart: true, vt: VersionTable::default(), after_hard: false, cmds_open: false, sub_whole: false, sub_open_whole: false, sub_waits: false, sub_slot: (0, 0) }
     }
 
     /// The command processor's state was set from a saved one: the planner's chain is wrong.
@@ -573,9 +581,12 @@ impl Committer {
         // the run are `PO_RUNX`, and the committer has commands in its open batch now.)
         let lvl = oth::level();
         let trx = if lvl >= 1 { tsc() } else { 0 };
-        if lvl >= 1 && p.cost > 0 {
+        // (Lane SUB: `tune core2_sub`, read once for the piece.)
+        let sl = sub::level();
+        if (lvl >= 1 || sl >= 1) && p.cost > 0 {
             self.cmds_open = true;
         }
+        let (sub_e0, sub_w0) = if sl >= 1 { (cp.core2_open_empty(), exec::c42_slot()) } else { (false, (0, 0)) };
         let serve = super::super::tune::core2_serve() != 0;
         let mine = serve && p.versions.list.iter().any(|v| v.pos >= from);
         if stats {
@@ -591,6 +602,18 @@ impl Committer {
         let c42 = c42_mark();
         cp.core2_run(from, ((p.to - from) / 4) as u32, p.depth, p.top_buf, nbufs);
         c42_add(src, c42);
+        if sl >= 1 {
+            let w1 = exec::c42_slot();
+            self.sub_slot.0 += w1.0.wrapping_sub(sub_w0.0);
+            self.sub_slot.1 += w1.1.wrapping_sub(sub_w0.1);
+            if sub_e0 && !cp.core2_open_empty() {
+                self.sub_open_whole = self.sub_whole && p.barrier && p.cost == 0;
+            }
+            if !p.waits.is_empty() {
+                self.sub_waits = true;
+            }
+            self.sub_whole = false;
+        }
         ph_add(PH_RUN, tr);
         let run_cyc = if lvl >= 1 { tsc().wrapping_sub(tr) } else { 0 };
         if stats {
@@ -610,7 +633,13 @@ impl Committer {
     /// `tune core2_oth` as the caller read it (lane OTH: the submit noted, the open commands flag cleared).
     /// True: the open batch was empty (`tune core2_lean` bit 4 then skips the call). Lane PASS: a mixed piece
     /// does this before each segment after a committer-packet run (`segment::commit`).
-    pub(super) fn submit_open(&mut self, cp: &mut Cp, t0: u64, lvl: u64) -> bool {
+    ///
+    /// `had` (lane SUB): Some(whether the recorded result has batches) at a piece's check 0 in
+    /// `commit_piece`, counted by `sub::note_check0` at `tune core2_sub` 1 or more; None from the segment
+    /// loop (not counted by content there; the SUB flags are still cleared).
+    pub(super) fn submit_open(&mut self, cp: &mut Cp, t0: u64, lvl: u64, had: Option<bool>) -> bool {
+        // (Lane SUB: `tune core2_sub`, read once for the check.)
+        let sl = sub::level();
         SUBMIT_CALLS.fetch_add(1, Ordering::Relaxed);
         let empty = cp.core2_open_empty();
         if empty {
@@ -619,13 +648,29 @@ impl Committer {
         // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
         if !(empty && super::super::tune::core2_lean() & 4 != 0) {
             let c42 = c42_mark();
-            cp.core2_submit();
-            c42_add(C42_ELSE, c42);
-            if lvl >= 1 && !empty {
-                oth::note_submit(self.cmds_open, tsc().wrapping_sub(t0));
+            if let (true, false, Some(had)) = (sl >= 1, empty, had) {
+                let mix = cp.core2_open_mix();
+                let parts = cp.core2_submit_split();
+                c42_add(C42_ELSE, c42);
+                let cyc = tsc().wrapping_sub(t0);
+                sub::note_check0(self.cmds_open, cyc, parts, mix, self.sub_open_whole, self.sub_waits, self.sub_slot, had);
+                if lvl >= 1 {
+                    oth::note_submit(self.cmds_open, cyc);
+                }
+            } else {
+                cp.core2_submit();
+                c42_add(C42_ELSE, c42);
+                if lvl >= 1 && !empty {
+                    oth::note_submit(self.cmds_open, tsc().wrapping_sub(t0));
+                }
             }
         }
-        if lvl >= 1 {
+        if sl >= 1 {
+            self.sub_open_whole = false;
+            self.sub_waits = false;
+            self.sub_slot = (0, 0);
+        }
+        if lvl >= 1 || sl >= 1 {
             self.cmds_open = false;
         }
         if empty && super::super::tune::core2_pcount() != 0 {
@@ -704,7 +749,11 @@ impl Committer {
         // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
         // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
         let tsu = tsc();
-        self.submit_open(cp, tsu, lvl);
+        // (Lane SUB: `tune core2_sub`, read once for the piece; whether the result has batches, for the
+        // check-0 count.)
+        let sl = sub::level();
+        let had = packed.has_batches();
+        self.submit_open(cp, tsu, lvl, Some(had));
         po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
         let upto = out.stopped.unwrap_or(p.to);
@@ -800,6 +849,9 @@ impl Committer {
         match out.stopped {
             None => {
                 count(C_REC_WHOLE);
+                if sl >= 1 {
+                    self.sub_whole = had;
+                }
                 if serve && !p.versions.list.is_empty() {
                     let ta = tsc();
                     self.vt.publish(p, p.to, &rwlog);

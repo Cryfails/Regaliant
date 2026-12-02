@@ -486,7 +486,7 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
     sc_add(SC_PIECES, 1);
     // Check 0.
     let tsu = tsc();
-    c.submit_open(cp, tsu, lvl);
+    c.submit_open(cp, tsu, lvl, None);
     po_add(PO_SUBMIT, tsu);
     let upto = out.stopped.unwrap_or(p.to);
     let rwlog: Arc<WLog> = Arc::new(std::mem::take(&mut out.writes.wlog));
@@ -565,7 +565,7 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
             }
             // The committer's own open batch comes before this segment's batches in the stream.
             let ts = tsc();
-            let empty = c.submit_open(cp, ts, lvl);
+            let empty = c.submit_open(cp, ts, lvl, None);
             sy_add(SY_SUBMIT, ts);
             if empty {
                 sy_add(SY_SUBMIT_EMPTY, ts);

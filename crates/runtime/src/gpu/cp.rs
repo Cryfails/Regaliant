@@ -12005,6 +12005,21 @@ impl Cp {
         self.submit_gpu("core2 piece");
     }
 
+    /// Lane SUB (counting only): what the open batch holds (`Exec::core2_open_mix`); zeros without an executor.
+    pub(super) fn core2_open_mix(&self) -> [u64; 5] {
+        self.exec.as_ref().map_or([0; 5], |e| e.core2_open_mix())
+    }
+
+    /// Lane SUB (counting only): `core2_submit`, with the parts of the call timed (close, deferred-write
+    /// wait, push, notes).
+    pub(super) fn core2_submit_split(&mut self) -> [u64; 4] {
+        if let Some(e) = self.exec.as_mut() {
+            e.core2_sub_begin();
+        }
+        self.submit_gpu("core2 piece");
+        self.exec.as_mut().map_or([0; 4], |e| e.core2_sub_take())
+    }
+
     /// Core2 (lane DCL): the committer records the fast clears of a piece it took (`Exec::core2_pre_resolve`); the
     /// caller submits them (`core2_submit`) before the piece's batches are pushed.
     pub(super) fn core2_pre_resolve(&mut self, clears: Vec<super::images::FastClear>) {

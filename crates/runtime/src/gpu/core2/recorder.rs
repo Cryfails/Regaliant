@@ -44,12 +44,25 @@ pub struct RecOut {
     /// Checks 4g and 4h run by the recorder at the end of its piece (`tune core2_hist`), with where the
     /// committer's walk may start.
     pub(super) pre: Option<super::super::exec::PreCheck>,
+    /// Lane PASS (`core2_pass` 1): the segments of a piece that holds committer-packet runs, in order. Then
+    /// `state`, `packed` and `writes` are empty and `reads` is the union of the segments' (the piece's checks
+    /// run on it); `stopped` and `why` are the piece's. Empty: the piece is whole, as at pass 0.
+    pub segs: Vec<super::segment::Seg>,
 }
 
 impl RecOut {
     /// A result with nothing recorded.
-    fn nothing(from: u64, why: &'static str) -> RecOut {
-        RecOut { stopped: Some(from), state: None, packed: None, why, cmds: 0, reads: ReadSet::default(), writes: WriteSet::default(), fwd: None, actions: Actions::default(), pre: None }
+    pub(super) fn nothing(from: u64, why: &'static str) -> RecOut {
+        RecOut { stopped: Some(from), state: None, packed: None, why, cmds: 0, reads: ReadSet::default(), writes: WriteSet::default(), fwd: None, actions: Actions::default(), pre: None, segs: Vec::new() }
+    }
+
+    /// A result nobody will use: its batches, the segments' too, go back to their slots.
+    pub(super) fn release(self: Box<RecOut>) {
+        let RecOut { packed, segs, .. } = *self;
+        if let Some(p) = packed {
+            super::super::exec::drop_packed(p);
+        }
+        super::segment::release_segs(segs);
     }
 }
 
@@ -135,7 +148,8 @@ fn thread_main(i: usize, name: &str) {
 /// committer would, and keeps where its walk ended. Only while `tune core2_prune` is above 0 (the history then
 /// loses entries from its front only, so the count is a position), and only for a piece with a result.
 fn precheck(out: &mut RecOut, s0: u64, piece: &Piece) {
-    if super::super::tune::core2_hist() == 0 || super::super::tune::core2_prune() == 0 || !super::recording_ahead() || out.state.is_none() || out.packed.is_none() {
+    let ready = out.segs.iter().any(|s| s.packed.is_some()) || (out.state.is_some() && out.packed.is_some());
+    if super::super::tune::core2_hist() == 0 || super::super::tune::core2_prune() == 0 || !super::recording_ahead() || !ready {
         return;
     }
     // (Lane RCK, `tune core2_rck` 3 and up: the inputs of the versions it made, for check 4f; only a version
@@ -162,7 +176,9 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     let up = super::super::tune::core2_up();
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let lookup_gen = super::super::images::LOOKUP_GEN.load(Ordering::Acquire);
-    cp.core2_load(&p.start.walk, p.part + 1);
+    // (Lane PASS: a piece that starts with a committer-packet run has no seamless part: a leading barrier must stay.)
+    let lead = p.runs.first().is_some_and(|r| r.0 == p.from);
+    cp.core2_load(&p.start.walk, if lead { 0 } else { p.part + 1 });
     cp.core2_set_up(up);
     // The view the recorder's front end 2 checks as of: the piece's planned one, raised to the view
     // the committer holds now (the waits it passed took in their writers' views, draft 1i
@@ -208,7 +224,9 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     // runs ahead of flips committed: it holds in stream order only from S3b-3. A flip is a barrier
     // piece, so none is committed between this claim and this piece's commit.)
     super::super::set_frame_now(Some(super::super::FRAMES.load(Ordering::Relaxed)));
+    cp.core2_set_seg(p.pass != 0);
     let mut out = record_in(cp, p);
+    cp.core2_set_seg(false);
     super::super::set_frame_now(None);
     let vused = if view { super::super::forward::view_end() } else { Vec::new() };
     let wlog = if serve && !p.versions.list.is_empty() { super::super::forward::wlog_take() } else { Vec::new() };
@@ -216,7 +234,10 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     let surfaces = super::super::images::rec_end();
     let lod = super::super::lodstats::rec_end();
     let fwd = super::super::forward::chunk_take();
-    if out.packed.is_some() {
+    if !out.segs.is_empty() {
+        // (Lane PASS: the segments take their parts of what the piece kept.)
+        super::segment::finish(&mut out, kept, vused, surfaces, lod, fwd, (tune_gen, map_gen, lookup_gen));
+    } else if out.packed.is_some() {
         let versions: Vec<VRead> = vused.into_iter().map(|(vid, u)| VRead { vid: u.foreign.as_ref().map_or(vid, |f| f.id), piece: u.piece, ranges: u.ranges, pkt: u.pkt, own: u.own, foreign: u.foreign }).collect();
         out.reads = ReadSet { cpu: to_ranges(&kept.reads), placed: to_ranges(&kept.placed), image_keys: kept.keys.into_iter().collect(), tune_gen, map_gen, lookup_gen, metas: kept.metas, versions, cpu_tags: kept.cpu_tags, rec_end_seq: kept.rec_end_seq, pend_gen0: kept.pend_gen0, raw_placed: kept.raw_placed, adopted: kept.adopted, words: kept.words, first: kept.first, defer: kept.defer, x3s: kept.x3s, snaps: kept.x3s_snaps, cpu_ns: to_ranges(&kept.cpu_ns) };
         out.writes.wlog = wlog;
@@ -227,7 +248,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
 }
 
 /// The ranges of a list of (address, bytes), merged.
-fn to_ranges(v: &[(u64, u64)]) -> Ranges {
+pub(super) fn to_ranges(v: &[(u64, u64)]) -> Ranges {
     let mut r = Ranges::new();
     for &(a, n) in v {
         r.insert(a, n);
@@ -236,6 +257,10 @@ fn to_ranges(v: &[(u64, u64)]) -> Ranges {
 }
 
 fn record_in(cp: &mut Cp, p: &Piece) -> RecOut {
+    if p.pass != 0 && !p.runs.is_empty() {
+        // (Lane PASS: a piece with committer-packet runs, segment by segment.)
+        return super::segment::record(cp, p);
+    }
     let none = |why: &'static str| RecOut::nothing(p.from, why);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(p.from, p.to)));
     cp.chunk_finish();
@@ -255,7 +280,7 @@ fn record_in(cp: &mut Cp, p: &Piece) -> RecOut {
     match cp.worker_pack() {
         Some(packed) => {
             let writes = WriteSet { gpu: packed.writes(), wlog: Vec::new() };
-            RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default(), pre: None }
+            RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default(), pre: None, segs: Vec::new() }
         }
         None => {
             cp.worker_discard();

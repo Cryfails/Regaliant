@@ -122,6 +122,10 @@ pub(super) struct PredictedMember {
 }
 
 impl PredictedMember {
+    pub(super) fn bit(&self) -> u16 {
+        self.bit
+    }
+
     pub(super) fn argument(&self) -> &Argument {
         &self.argument
     }

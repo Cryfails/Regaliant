@@ -764,12 +764,14 @@ sysv! {
         emit(cb, &[hdr(op::SET_BASE, 3, compute), if compute { 2 } else { 1 }, lo(addr), hi(addr)])
     }
     fn sceAgcDcbDrawIndexIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
-        if SEEN.lock().get_or_insert_with(Default::default).insert(modifier) {
-            crate::info!("agc: DrawIndexIndirect modifier {modifier:#018x}");
+        draw_index_indirect(cb, offset, modifier)
+    }
+    fn draw_index_indirect_identified(cb: u64, offset: u32, modifier: u64, bit: u64) -> u64 {
+        let packet = draw_index_indirect(cb, offset, modifier);
+        if packet != 0 {
+            crate::gpu::native_pass::indexed_issue(cb, packet, bit);
         }
-        indirect_trace("DrawIndexIndirect", offset);
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 0)])
+        packet
     }
     fn sceAgcDcbDrawIndexIndirectGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
@@ -1006,7 +1008,44 @@ sysv! {
     }
 }
 
+fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+    if SEEN.lock().get_or_insert_with(Default::default).insert(modifier) {
+        crate::info!("agc: DrawIndexIndirect modifier {modifier:#018x}");
+    }
+    indirect_trace("DrawIndexIndirect", offset);
+    emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 0)])
+}
+
+// The known title wrapper tail-jumps to this import. Save the set bit before
+// the Rust prologue can reuse r12. Other callers keep the original entry.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u64 {
+    std::arch::naked_asm!(
+        "test dword ptr [rip + {gate}], {witnesses}",
+        "jz 2f",
+        "mov rax, qword ptr [rip + {caller}]",
+        "cmp [rsp], rax",
+        "jne 2f",
+        "mov rcx, r12",
+        "jmp {identified}",
+        "2:",
+        "jmp {original}",
+        gate = sym crate::gpu::native_pass::GATE,
+        witnesses = const crate::gpu::native_pass::WITNESSES,
+        caller = sym crate::gpu::native_pass::INDEXED_ISSUE_RETURN,
+        identified = sym draw_index_indirect_identified,
+        original = sym sceAgcDcbDrawIndexIndirect,
+    )
+}
+
 pub fn register(r: &mut Registry) {
+    let entry = if crate::gpu::native_pass::requested_at_boot() {
+        draw_index_indirect_entry
+    } else {
+        sceAgcDcbDrawIndexIndirect
+    };
+    r.func("libSceAgc", "sceAgcDcbDrawIndexIndirect", entry as *const () as usize as u64);
     reg!(r, "libSceAgc", [
         sceAgcDcbResetQueue, sceAgcAcbResetQueue, sceAgcDcbStallCommandBufferParser, sceAgcDcbStallCommandBufferParserGetSize,
         sceAgcDcbContextStateOpGetSize,
@@ -1024,7 +1063,7 @@ pub fn register(r: &mut Registry) {
         sceAgcDcbSetIndexSize, sceAgcDcbSetIndexSizeGetSize, sceAgcDcbSetIndexBuffer, sceAgcDcbSetIndexBufferGetSize, sceAgcDcbSetIndexCount,
         sceAgcDcbSetIndexCountGetSize, sceAgcDcbSetNumInstances, sceAgcDcbSetNumInstancesGetSize, sceAgcDcbDrawIndex, sceAgcDcbDrawIndexGetSize,
         sceAgcDcbDrawIndexAuto, sceAgcDcbDrawIndexAutoGetSize, sceAgcDcbDrawIndexOffset, sceAgcDcbDrawIndexOffsetGetSize,
-        sceAgcDcbDrawIndexMultiInstanced, sceAgcDcbDrawIndexMultiInstancedGetSize, sceAgcDcbSetBaseIndirectArgs, sceAgcDcbDrawIndexIndirect,
+        sceAgcDcbDrawIndexMultiInstanced, sceAgcDcbDrawIndexMultiInstancedGetSize, sceAgcDcbSetBaseIndirectArgs,
         sceAgcDcbDrawIndexIndirectGetSize, sceAgcDcbDrawIndirect, sceAgcDcbDrawIndirectGetSize, sceAgcDcbDrawIndirectMulti,
         sceAgcDcbDrawIndirectMultiGetSize, sceAgcDcbDrawIndexIndirectMulti, sceAgcDcbDrawIndexIndirectMultiGetSize,
         sceAgcCbDispatch, sceAgcCbDispatchGetSize, sceAgcDcbDispatchIndirect, sceAgcDcbDispatchIndirectGetSize, sceAgcAcbDispatchIndirect,

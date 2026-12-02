@@ -16,6 +16,7 @@ pub(crate) enum Group {
     SealSubmit,
     OriginReceipt,
     PacketReceipt,
+    IssueReceipt,
     BindingReceipt,
     BatchReceipt,
     Comparison,
@@ -28,7 +29,7 @@ pub(crate) enum Group {
 
 const NAMES: [&str; Group::FlipShown as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
-    "seal_submit", "origin_receipt", "packet_receipt", "binding_receipt", "batch_receipt",
+    "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "binding_receipt", "batch_receipt",
     "comparison", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
 ];
 const READ_BASE: usize = 2 * NAMES.len();

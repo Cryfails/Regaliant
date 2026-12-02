@@ -986,6 +986,19 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         }
     }
 
+    // The existing HLE import records issue identity from r12 only for this
+    // call, its suppression wrapper and the direct import thunk.
+    for (rva, len, expected) in [
+        (0xad8ef4, 34, 0x157140ed946df613),
+        (0x1d0b110, 15, 0x68ae6dee99bb4a1d),
+        (0x1e77230, 6, 0xfa8585c1ff786c21),
+    ] {
+        if p.image.get(rva..rva + len).map(fnv1a) != Some(expected) {
+            np::reject_site(rva as u64, "indexed issue fingerprint mismatch");
+            return;
+        }
+    }
+
     let handlers: [HookHandler; 2] = [np::walk_entry_hook, np::walk_exit_hook];
     let masks = [np::ADMISSION, np::ACTIVE_WALKS];
     let address = np::gate_address();
@@ -994,7 +1007,7 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         GatedHook { rva, len, handler: handlers[i], arg: 0, gate: Some((address, masks[i])) }
     });
     match p.hook_group(ranges, &hooks) {
-        Ok(()) => np::install_ready(),
+        Ok(()) => np::install_ready(p.base.checked_add(0xad8f16)),
         Err((rva, reason)) => np::reject_site(rva, &reason),
     }
 }

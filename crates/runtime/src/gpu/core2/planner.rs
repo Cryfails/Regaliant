@@ -16,6 +16,7 @@ use super::piece::*;
 use super::super::cp::{self, Cp, Step, WalkEnd, WalkPkt, WalkSink, WalkState, addr64};
 use super::copy::{self, K_EVAL, K_MADE, K_NS, K_REF_BUSY, K_REF_SHAPE, K_REF_THROUGH_REF, K_REF_THROUGH_UNSURE, K_THROUGH, K_EVICTED};
 use super::recorder::RecOut;
+use super::segment::{self, Route, SEG_MAX};
 use super::super::flightrec;
 use super::{C_CAP_STALLS, C_CMDS, C_DEPTH_MAX, C_EPOCH_SUB, C_EPOCH_W2, C_HORIZONS, C_PIECES, C_PLAN_NS, C_SUBS, C_TS, C_WAIT, add, count};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
@@ -1502,19 +1503,6 @@ static DROP_NS: AtomicU64 = AtomicU64::new(0);
 static DROP_N: AtomicU64 = AtomicU64::new(0);
 /// The shadow's piece size limits.
 const SH_LIMIT: [u32; 2] = [32, 64];
-/// Most committer-packet runs a piece holds under part A.
-const SH_RUN_MAX: u32 = 6;
-
-/// How the shadow sees a packet (part A's `route`).
-#[derive(Clone, Copy)]
-enum ShKind {
-    /// Recorded in the piece.
-    Through,
-    /// Left to the committer inside the piece: the kind (index into `SH_RUNS`).
-    Committer(usize),
-    /// A piece of its own.
-    Block,
-}
 
 /// The shadow's open piece (one per size limit).
 #[derive(Clone, Copy, Default)]
@@ -1987,25 +1975,25 @@ impl Planner {
     }
 
     /// The shadow takes a packet (K1; part A's cuts, design 1.3).
-    fn sh_packet(&mut self, k: ShKind) {
+    fn sh_packet(&mut self, k: Route) {
         if !self.pcount {
             return;
         }
         for i in 0..2 {
             match k {
-                ShKind::Block => {
+                Route::Block => {
                     // (Closed before and after: a piece of its own.)
                     self.sh_close(i);
                     SH_PIECES[i].fetch_add(1, Ordering::Relaxed);
                 }
-                ShKind::Committer(kind) => {
+                Route::Committer(kind) => {
                     let s = self.sh[i];
                     if s.open && s.vers {
                         if i == 0 {
                             SH_CLOSE_VER.fetch_add(1, Ordering::Relaxed);
                         }
                         self.sh_close(i);
-                    } else if s.open && !s.in_run && s.cpk >= SH_RUN_MAX {
+                    } else if s.open && !s.in_run && s.cpk >= SEG_MAX {
                         if i == 0 {
                             SH_CLOSE_CAP.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2021,7 +2009,7 @@ impl Planner {
                         }
                     }
                 }
-                ShKind::Through => {
+                Route::Through => {
                     let s = &mut self.sh[i];
                     s.open = true;
                     s.in_run = false;
@@ -2584,7 +2572,7 @@ impl WalkSink for Planner {
             op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
                 pop::FLIP => {
                     // A flip is a piece of its own.
-                    self.sh_packet(ShKind::Block);
+                    self.sh_packet(Route::Block);
                     self.close_open(at);
                     self.open_for(at, w, true, false);
                     if let Some(o) = self.open.as_mut() {
@@ -2598,7 +2586,7 @@ impl WalkSink for Planner {
                 pop::BRANCH => return self.horizon(pkt, w, "BRANCH"),
                 pop::CONTEXT_STATE if n >= 3 && p(2) == 2 && w.stack.is_empty() => {
                     // (A pop without a push: nothing to restore.)
-                    self.sh_packet(ShKind::Through);
+                    self.sh_packet(Route::Through);
                     self.open_for(at, w, false, false);
                     return Step::Done;
                 }
@@ -2626,7 +2614,7 @@ impl WalkSink for Planner {
             op::REWIND => return self.horizon(pkt, w, "REWIND"),
             op::COPY_DATA if (p(0) >> 8) & 0xF == 0 => return self.horizon(pkt, w, "COPY_DATA to a register"),
             op::WRITE_DATA if (p(0) >> 8) & 0xF == 0 => {
-                self.sh_packet(ShKind::Through);
+                self.sh_packet(Route::Through);
                 self.open_for(at, w, true, false);
                 Cp::core2_walk_write_regs(w, n, p);
                 return Step::Done;
@@ -2647,35 +2635,12 @@ impl WalkSink for Planner {
         }
         let bar = Cp::core2_is_barrier(opc, n, p);
         let cmd = cp::is_command(opc) || matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
+        // (A wait is classed before the piece is chosen: part A's route depends on its tag. The class reads
+        // memory and the walk's own labels only.)
+        let class = if matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) { Cp::core2_classify_wait(opc, &self.own, p) } else { None };
+        // (K1: how part A routes this packet, `segment::route`.)
+        let sk = segment::route(opc, n, p, bar, class.as_ref().map(|c| c.tag));
         self.open_for(at, w, bar, cmd);
-        // (K1: how part A would route this packet.)
-        let mut sk = if bar { ShKind::Committer(2) } else { ShKind::Through };
-        match opc {
-            op::EVENT_WRITE | op::ACQUIRE_MEM => sk = ShKind::Through,
-            op::WRITE_DATA => sk = ShKind::Committer(1),
-            op::RELEASE_MEM => {
-                let c = p(1);
-                let (int_sel, data_sel) = ((c >> 24) & 7, (c >> 29) & 7);
-                sk = if matches!(int_sel, 0 | 3) {
-                    // (A title timestamp is skipped; other data is a memory write. No data at all
-                    // is in no row of the design's table: counted as other.)
-                    match data_sel {
-                        3 | 4 => ShKind::Through,
-                        0 => ShKind::Committer(2),
-                        _ => ShKind::Committer(1),
-                    }
-                } else {
-                    ShKind::Committer(2)
-                };
-            }
-            op::NOP if n >= 2 && p(0) == DS_MAGIC => {
-                sk = match p(1) {
-                    pop::CONTEXT_STATE | pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER => ShKind::Through,
-                    _ => ShKind::Block,
-                };
-            }
-            _ => {}
-        }
         // (Port private ops block the scan, except the markers and the context state: the
         // committer records them, so a recorder must not run ahead of them.)
         if opc == op::NOP && n >= 2 && p(0) == DS_MAGIC {
@@ -2716,7 +2681,7 @@ impl WalkSink for Planner {
                 if let Some(o) = self.open.as_mut() {
                     o.sync = true;
                 }
-                match Cp::core2_classify_wait(opc, &self.own, p) {
+                match class {
                     Some(c) => {
                         count(C_WAIT + c.tag.index());
                         if c.tag != WaitTag::W1 && super::cplan::wanted() {
@@ -2740,7 +2705,6 @@ impl WalkSink for Planner {
                         if let Some(o) = self.open.as_mut() {
                             o.waits.push(PieceWait { at, addr: c.addr, tag: c.tag, wide: c.wide, func: c.func, mask: c.mask, reference: c.reference });
                         }
-                        sk = if matches!(c.tag, WaitTag::W1 | WaitTag::W2) { ShKind::Committer(0) } else { ShKind::Block };
                         match c.tag {
                             WaitTag::W3 => self.mark_block(BK_W3),
                             WaitTag::W4 => self.mark_block(BK_W4),
@@ -2763,7 +2727,6 @@ impl WalkSink for Planner {
                     }
                     // (A wait on a register: nothing a label can lift.)
                     None => {
-                        sk = ShKind::Block;
                         self.mark_block(BK_REG);
                     }
                 }

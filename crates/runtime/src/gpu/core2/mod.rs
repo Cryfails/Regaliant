@@ -13,6 +13,7 @@ pub mod piece;
 pub mod planner;
 pub mod recorder;
 pub mod rr3;
+pub mod segment;
 pub mod sets;
 pub mod versions;
 
@@ -374,6 +375,7 @@ pub fn reset() {
     copy::reset();
     cplan::reset();
     rr3::reset();
+    segment::seg_reset();
 }
 
 /// The reason core2 cannot run with the current switches, or None. Diagnostic and test modes,
@@ -389,6 +391,9 @@ pub fn refusal() -> Option<&'static str> {
     }
     if super::tune::split_every() != 0 {
         return Some("split_every is not 0");
+    }
+    if super::tune::core2_pass() != 0 && super::tune::rc3_label() != 0 {
+        return Some("core2_pass is not 0 with rc3_label not 0");
     }
     if super::tune::xwait_skip() {
         return Some("xwait_skip is on");
@@ -608,6 +613,11 @@ pub fn report() -> String {
         if !line.is_empty() {
             extra.push_str(&format!("; {line}"));
         }
+    }
+    // (Lane PASS: only while `tune core2_pass` is above 0 or a counter is not 0.)
+    let seg = segment::seg_report(flips, hz);
+    if !seg.is_empty() {
+        extra.push_str(&format!("; {seg}"));
     }
     // (Lane fclr: only while `tune core2_l2n` is 1 or a counter is not 0.)
     if let Some(l) = super::exec::fclr_report(flips) {

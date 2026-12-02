@@ -4,7 +4,7 @@ use std::fmt::{Debug, Write};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use super::game::TraceId;
+use super::game::{TraceId, INSTANCE_BINDING};
 use super::predict::PredictedWalk;
 use super::span::{Mailbox, Submitted};
 use super::witness::{self, JoinGap, Member, SettledWalk, WitnessField, WitnessGap};
@@ -44,6 +44,8 @@ const fn command(name: &'static str, next_rva: u32) -> Field {
     Field { class: SourceClass::Command, ..field(name, "command_word", next_rva) }
 }
 
+const INSTANCE_LOCATION: usize = 8;
+
 const FIELDS: [Field; 24] = [
     field("argument.base", "indirect_descriptor_base", 0xad8c77),
     field("argument.offset", "mask_or_pass_order", 0xad8ef4),
@@ -61,7 +63,7 @@ const FIELDS: [Field; 24] = [
         "reaching_device_record",
         0xad8f11,
     ),
-    command("argument.instance_location", 0x1d0b110),
+    field("argument.instance_location", INSTANCE_BINDING.reason, INSTANCE_BINDING.next_rva),
     field("stage.vertex", "registered_entry_and_inheritance", 0x914234),
     field("stage.pixel", "registered_entry_and_inheritance", 0x914237),
     field(
@@ -292,7 +294,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     let mut pairs = join.pairs.iter().peekable();
     let mut rollup = [None; FIELDS.len()];
     // Fields without a reader contribute the same outcome for every member.
-    for i in 2..20 {
+    for i in (2..INSTANCE_LOCATION).chain(INSTANCE_LOCATION + 1..20) {
         out.leaves[i].not_readable += members.len() as u64;
         if !members.is_empty() {
             rollup[i] = Some(Outcome::NotReadable);
@@ -317,6 +319,11 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
                 1,
                 offset,
                 actual(paired.map(|m| u64::from(m.operands.offset))),
+            ),
+            (
+                INSTANCE_LOCATION,
+                member.instance_location().get().map(|&v| u64::from(v)),
+                actual(paired.and_then(|m| m.operands.instance_location.map(u64::from))),
             ),
             (
                 20,
@@ -456,8 +463,9 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::native_pass::game::{GameMemory, GameScope, read_walk};
-    use crate::gpu::native_pass::predict::{GameMaps, predict};
+    use std::cell::Cell;
+    use crate::gpu::native_pass::game::{GameField, GameMemory, GameScope, InstanceBinding, read_walk};
+    use crate::gpu::native_pass::predict::{GameMaps, predict_with_cache};
     use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
 
     fn prediction(base_available: bool) -> PredictedWalk {
@@ -465,6 +473,14 @@ mod tests {
     }
 
     fn prediction_with_members(base_available: bool, count: u16) -> PredictedWalk {
+        prediction_with_locations(base_available, count, &[])
+    }
+
+    fn prediction_with_locations(
+        base_available: bool,
+        count: u16,
+        locations: &[(u16, GameField<u32>)],
+    ) -> PredictedWalk {
         let read = |address, dest: &mut [u8]| {
             match address {
                 0x10020 => dest.copy_from_slice(&[0; 8]),
@@ -485,7 +501,7 @@ mod tests {
         let memory = GameMemory::new(&read);
         let scope =
             GameScope::single_mask_kind_zero(0x20000, 0x30000, 0x10000, 0x40000, &memory).unwrap();
-        predict(&read_walk(&scope, &memory), &GameMaps)
+        predict_with_cache(&read_walk(&scope, &memory), &GameMaps, None, locations)
     }
 
     fn lower(offset: u32) -> Member {
@@ -574,17 +590,90 @@ mod tests {
     }
 
     #[test]
-    fn command_only_instance_location_stays_unreadable_with_a_legacy_receipt() {
+    fn instance_location_follows_the_bound_type2_version() {
+        const CB: u64 = 0x1000;
+        const HEADER: u64 = 0x2000;
+        const SPECIALS: u64 = 0x3000;
+        let bound = Cell::new(0u64);
+        let selector = Cell::new(0);
+        let version = Cell::new(5);
+        let modifier = Cell::new(0x4010_0004u64);
+        let end = Cell::new(3u16);
+        let declarations = Cell::new(0);
+        let read = |address, dest: &mut [u8]| {
+            match address {
+                0x1118 => dest.copy_from_slice(&bound.get().to_le_bytes()),
+                0x11e0 => dest[0] = selector.get(),
+                0x2028 => {
+                    dest.fill(0);
+                    dest[..8].copy_from_slice(&SPECIALS.to_le_bytes());
+                    dest[0x32] = 2;
+                }
+                0x3016 => {
+                    declarations.set(declarations.get() + 1);
+                    dest[..2].copy_from_slice(&end.get().to_le_bytes());
+                    dest[2..].copy_from_slice(&modifier.get().to_le_bytes());
+                }
+                _ => return None,
+            }
+            Some(())
+        };
+        let memory = GameMemory::new(&read);
+        let mut binding = InstanceBinding::new();
+        let generation = || version.get();
+        binding.bind(&memory, CB, HEADER, generation);
+        bound.set(HEADER);
+        let first = binding.at_issue(&memory, CB, generation);
+        binding.bind(&memory, CB, HEADER, generation);
+        let inherited = binding.at_issue(&memory, CB, generation);
+        assert_eq!(first, GameField::Read(0x8e));
+        assert_eq!(inherited, first);
+        assert_eq!(declarations.get(), 1);
+
+        let mut shown = lower(0);
+        shown.operands.instance_location = Some(0x8e);
+        let settled = SettledWalk::fixture(true, vec![shown]);
+        let mut counts = Counts::new();
+        compare(&prediction_with_locations(true, 1, &[(0, first)]), &settled, &mut counts);
+        assert_eq!(counts.leaves[INSTANCE_LOCATION].equal, 1);
+        assert_eq!(counts.walks[INSTANCE_LOCATION].equal, 1);
+
+        selector.set(1);
+        assert!(binding.at_issue(&memory, CB, generation).get().is_err());
+        selector.set(0);
+        version.set(6);
+        assert!(binding.at_issue(&memory, CB, generation).get().is_err());
+        binding.bind(&memory, CB, HEADER, generation);
+        assert!(binding.at_issue(&memory, CB, generation).get().is_err());
+        assert_eq!(declarations.get(), 1);
+
+        // A new reaching bind can prove zero, both for a missing modifier
+        // bit and for an out-of-range declaration.
+        bound.set(0);
+        modifier.set(0x4000_0000);
+        binding.bind(&memory, CB, HEADER, generation);
+        bound.set(HEADER);
+        assert_eq!(binding.at_issue(&memory, CB, generation), GameField::Read(0));
+        bound.set(0);
+        modifier.set(0x4010_0004);
+        end.set(33);
+        binding.bind(&memory, CB, HEADER, generation);
+        bound.set(HEADER);
+        assert_eq!(binding.at_issue(&memory, CB, generation), GameField::Read(0));
+        assert_eq!(declarations.get(), 3);
+    }
+
+    #[test]
+    fn unproved_instance_location_stays_unreadable_with_a_legacy_receipt() {
         let mut legacy = lower(0);
         legacy.operands.instance_location = Some(0x8c);
         let settled = SettledWalk::fixture(true, vec![legacy]);
         let mut counts = Counts::new();
         compare(&prediction(true), &settled, &mut counts);
-        assert_eq!(FIELDS[8].class, SourceClass::Command);
-        assert_eq!(FIELDS[8].trace.reason, "command_word");
-        assert_eq!(FIELDS[8].trace.next_rva, 0x1d0b110);
-        assert_eq!(counts.leaves[8].not_readable, 1);
-        assert_eq!(counts.leaves[8].equal, 0);
+        assert_eq!(FIELDS[INSTANCE_LOCATION].class, SourceClass::Title);
+        assert_eq!(counts.trace[INSTANCE_LOCATION], Some(INSTANCE_BINDING));
+        assert_eq!(counts.leaves[INSTANCE_LOCATION].not_readable, 1);
+        assert_eq!(counts.leaves[INSTANCE_LOCATION].equal, 0);
         assert_eq!(counts.leaves[1].equal, 1);
         assert_eq!(FIELDS[3].class, SourceClass::CardData);
         assert_eq!(counts.leaves[3].not_readable, 1);

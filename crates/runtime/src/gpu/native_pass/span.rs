@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
 use super::cost::{self, ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
 use super::game::{
-    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_live_walk, visible_at_entry,
+    GameField, GameMemory, GameScope, IndexCache, InstanceBinding, WalkInputs, count_candidates,
+    read_index_cache, read_live_walk, visible_at_entry,
 };
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
@@ -461,6 +462,8 @@ struct Open {
     inputs: Option<WalkInputs>,
     stamp: TitleStamp,
     issues: Vec<Issue>,
+    instance_binding: InstanceBinding,
+    instance_locations: Vec<(u16, GameField<u32>)>,
     issues_full: bool,
     sample: Option<Sample>,
     _active: Active,
@@ -1008,6 +1011,42 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
     note_exposure(book, address, extent, if typed { WriterKind::ShValues } else { WriterKind::PayloadAddress });
 }
 
+// At +0x91423a, rdx is the selected vertex header, rdi is CB and
+// rbx is the encoder. The gated hook bypasses this callback while off.
+pub(crate) extern "sysv64" fn instance_bind_hook(regs: *const u64, _: u32) {
+    let Some(book) = BOOK.get() else { return };
+    let Some(producer) = producer() else { return };
+    let (header, cb, encoder) = (saved(regs, 2), saved(regs, 7), saved(regs, 3));
+    let frame = saved(regs, 5);
+    let issue_return = super::INDEXED_ISSUE_RETURN.load(Relaxed);
+    let Some(material_return) = issue_return.checked_sub(0xad8f16 - 0xa84e2f) else { return };
+    for slot in book.open_slots(producer) {
+        if slot.update(|open| {
+            if open.id.producer != producer || open.cursor.object != cb || open.cursor.encoder != encoder {
+                return false;
+            }
+            if open.inputs.is_some() {
+                let reader = WalkMemory::new(book, open.mapping, None);
+                let caller = frame.checked_add(8)
+                    .and_then(|address| reader.read(address))
+                    .map(u64::from_le_bytes);
+                if caller == Some(material_return) {
+                    let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+                    open.instance_binding.bind(
+                        &GameMemory::new(&read), cb, header,
+                        crate::hle::libs::agc::shader_registrations,
+                    );
+                } else {
+                    open.instance_binding = InstanceBinding::new();
+                }
+            }
+            true
+        }) {
+            break;
+        }
+    }
+}
+
 /// Called by the existing indexed-indirect import only for the selected
 /// child. The title's r12 identifies the bit without using the draw operand.
 pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
@@ -1023,6 +1062,12 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
             if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top {
                 if open.issues.len() < open.issues.capacity() {
                     open.issues.push(Issue { bit, packet });
+                    let reader = WalkMemory::new(book, open.mapping, None);
+                    let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+                    let location = open.instance_binding.at_issue(
+                        &GameMemory::new(&read), cb, crate::hle::libs::agc::shader_registrations,
+                    );
+                    open.instance_locations.push((bit, location));
                 } else {
                     open.issues_full = true;
                 }
@@ -1120,6 +1165,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     };
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
+    let instance_locations = Vec::with_capacity(issues.capacity());
     let mut opening = Open {
         id,
         rsp,
@@ -1135,6 +1181,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         inputs,
         stamp,
         issues,
+        instance_binding: InstanceBinding::new(),
+        instance_locations,
         issues_full: false,
         sample,
         _active: active,
@@ -1270,7 +1318,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
                 .get()
                 .is_ok_and(|finish| start.force == finish.force)
         });
-        predict_with_cache(inputs, &GameMaps, verified_cache)
+        predict_with_cache(inputs, &GameMaps, verified_cache, &open.instance_locations)
     });
     Ok(Some(Closed {
         id: open.id,

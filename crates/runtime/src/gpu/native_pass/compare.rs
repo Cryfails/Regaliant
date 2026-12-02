@@ -1,7 +1,6 @@
 //! One-way comparison of frozen title predictions with terminal old-core receipts.
 
 use std::fmt::{Debug, Write};
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 
 use parking_lot::Mutex;
@@ -166,11 +165,10 @@ impl Counts {
 }
 
 type Bank = Option<(u64, Counts)>;
-static REPORTS: OnceLock<Mutex<[Bank; BANKS]>> = OnceLock::new();
+static REPORTS: Mutex<[Bank; BANKS]> = Mutex::new([const { None }; BANKS]);
 
 pub(super) fn fold(predicted: &PredictedWalk, settled: &SettledWalk) {
-    let reports = REPORTS.get_or_init(|| Mutex::new(std::array::from_fn(|_| None)));
-    let Some(mut reports) = reports.try_lock() else {
+    let Some(mut reports) = REPORTS.try_lock() else {
         witness::DROPS.fetch_add(1, Relaxed);
         return;
     };
@@ -301,7 +299,7 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
 }
 
 pub(super) fn render(epoch: u64, rows: &mut String) {
-    let read = REPORTS.get().and_then(|reports| reports.try_lock());
+    let read = REPORTS.try_lock();
     let empty = Counts::new();
     let counts = read
         .as_ref()

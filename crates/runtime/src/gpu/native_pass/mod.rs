@@ -134,6 +134,22 @@ mod tests {
     use super::{LevelError, parse_level, set_level};
     use crate::gpu::tune;
 
+    // These assertions fail compilation if the input and receipt become the
+    // same type, if an implicit deref route appears, or if predict broadens
+    // its required input type.
+    const _: () = {
+        trait Distinct {}
+        impl Distinct for super::game::WalkInputs {}
+        impl Distinct for super::witness::SettledWalk {}
+
+        trait AmbiguousIfDeref<A> { fn check() {} }
+        impl<T: ?Sized> AmbiguousIfDeref<()> for T {}
+        impl<T: ?Sized + std::ops::Deref> AmbiguousIfDeref<u8> for T {}
+        let _ = <super::witness::SettledWalk as AmbiguousIfDeref<_>>::check;
+        let _: fn(&super::game::WalkInputs, &super::predict::GameMaps) -> super::predict::PredictedWalk =
+            super::predict::predict;
+    };
+
     #[test]
     fn startup_parser_accepts_only_zero_and_one() {
         assert_eq!(parse_level("0"), Some(0));

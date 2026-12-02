@@ -1163,3 +1163,40 @@ pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, 
         Some((invocation.clone(), index))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_checks_every_boundary_and_accepts_zero_bytes() {
+        let start = Cursor::checked(1, 2, [0x1000, 0x2000, 0x1800, 0x1900]).unwrap();
+        assert!((start.up..start.up).is_empty());
+        for invalid in [
+            [0x1001, 0x2000, 0x1800, 0x1900],
+            [0x1000, 0x2001, 0x1800, 0x1900],
+            [0x1000, 0x2000, 0x1801, 0x1900],
+            [0x1000, 0x2000, 0x1800, 0x1901],
+            [0x1000, 0x2000, 0x1900, 0x1800],
+            [0x1000, 0x2000, 0x1800, 0x2400],
+        ] {
+            assert!(Cursor::checked(1, 2, invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn version_slots_keep_retirement_and_republication_distinct() {
+        let table = Versions::<4>::new(32);
+        assert!(table.change(0x1000, |_| [0x1000, 17, 3, 0x8000]));
+        assert!(table.change(0x1000, |old| [old[0], 0, 0, old[3]]));
+        assert_eq!(table.get(0x1000), Some([0x1000, 0, 0, 0x8000]));
+        assert!(table.change(0x1000, |_| [0x1000, 18, 4, 0x8000]));
+        assert_eq!(table.get(0x1000), Some([0x1000, 18, 4, 0x8000]));
+    }
+
+    #[test]
+    fn intervals_do_not_match_a_touching_boundary() {
+        assert!(!intersects(&(0x1000..0x1080), &(0x1080..0x2000)));
+        assert!(intersects(&(0x1000..0x1080), &(0x107c..0x2000)));
+    }
+}

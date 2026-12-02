@@ -2251,7 +2251,13 @@ mod control_tests {
     #[test]
     fn closing_writer_holds_later_commands_and_a_failed_sequence_cannot_resume() {
         use crate::ControlPoll;
-        let storage = Storage { next_writer: AtomicUsize::new(0), writers: [const { Writer::new() }; WRITERS], banks: [Bank::new(0), Bank::new(0)] };
+        let storage = Storage {
+            queues: [const { AtomicPtr::new(std::ptr::null_mut()) }; QUEUE_MARK_SLOTS],
+            queue_overflow: AtomicBool::new(false),
+            next_writer: AtomicUsize::new(0),
+            writers: [const { Writer::new() }; WRITERS],
+            banks: [Bank::new(0), Bank::new(0)],
+        };
         let window = closed_window(1);
         storage.writers[0].scope.store(window.epoch, SeqCst);
         let suffix = "tune native_observe 1\nnative arm O 8\nprofile reset\nnote ak done\nquit\n";

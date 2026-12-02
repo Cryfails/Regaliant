@@ -280,3 +280,69 @@ fn invalid_material_order_preserves_the_state_run() {
     assert_eq!(item.material.get().unwrap_err().next_rva, 0xad8dd3);
     assert_eq!(item.state.get().unwrap().ordinal, 0);
 }
+
+#[test]
+fn address_hit_preserves_the_earlier_effective_count_across_runs() {
+    use game::IndexCache;
+    use predict::predict_with_cache;
+
+    let mut fixture = sparse();
+    let records = &mut fixture
+        .segments
+        .iter_mut()
+        .find(|(base, _)| *base == STATES)
+        .unwrap()
+        .1;
+    let low = 0x1234_4321u32;
+    records[8..12].copy_from_slice(&low.to_le_bytes());
+    records[12..16].copy_from_slice(&0x12u32.to_le_bytes());
+    records[16..20].copy_from_slice(&123u32.to_le_bytes());
+    records[0x28..0x2c].copy_from_slice(&low.to_le_bytes());
+    records[0x2c..0x30].copy_from_slice(&0x0004_0012u32.to_le_bytes());
+    records[0x30..0x34].copy_from_slice(&321u32.to_le_bytes());
+    let input = fixture.run();
+    let prediction = predict_with_cache(
+        &input,
+        &GameMaps,
+        Some(IndexCache {
+            force: false,
+            address: 0,
+            width_selector: 1,
+        }),
+    );
+    let members = prediction.members().get().unwrap();
+    let first = members[0].index();
+    let last = members[2].index();
+    assert_eq!(first.base, GameField::Read(0x0012_1234_4320));
+    assert_eq!(first.count, GameField::Read(123));
+    assert_eq!(first.width, GameField::Read(2));
+    assert_eq!(last.base, first.base);
+    assert_eq!(last.count, GameField::Read(123));
+    assert_eq!(last.width, GameField::Read(4));
+    let forced = predict_with_cache(
+        &input,
+        &GameMaps,
+        Some(IndexCache {
+            force: true,
+            address: 0,
+            width_selector: 1,
+        }),
+    );
+    assert_eq!(
+        forced.members().get().unwrap()[2].index().count,
+        GameField::Read(321)
+    );
+
+    let inherited = predict_with_cache(
+        &input,
+        &GameMaps,
+        Some(IndexCache {
+            force: false,
+            address: 0x0012_1234_4321,
+            width_selector: 0,
+        }),
+    );
+    let first = inherited.members().get().unwrap()[0].index();
+    assert!(first.count.get().is_err());
+    assert!(first.width.get().is_err());
+}

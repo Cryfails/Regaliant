@@ -115,6 +115,21 @@ pub(super) struct SettledWalk {
 }
 
 impl SettledWalk {
+    #[cfg(test)]
+    pub(super) fn fixture(covered: bool, members: Vec<Member>) -> Self {
+        Self {
+            id: WalkId {
+                epoch: 1,
+                producer: 2,
+                activation: 3,
+            },
+            covered,
+            issued: members.len() as u64,
+            zero_records: 0,
+            members,
+        }
+    }
+
     pub(super) fn id(&self) -> WalkId {
         self.id
     }

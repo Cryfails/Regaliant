@@ -1,0 +1,603 @@
+use super::super::{self as obs, Row, Tag, U};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read};
+use std::path::Path;
+
+pub(super) const WINDOWS: [&str; 4] = ["A", "O", "A2", "S"];
+pub(super) const LEVELS: [u64; 4] = [0, 1, 0, 2];
+const HISTORY: u64 = 1 << 55;
+const MAX_EPOCH: u64 = (1 << 23) - 1;
+
+fn read<const N: usize>(src: &mut impl Read) -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    src.read_exact(&mut bytes).map_err(|err| err.to_string())?;
+    Ok(bytes)
+}
+
+fn words<const N: usize>(src: &mut impl Read) -> Result<[u64; N], String> {
+    let mut result = [0; N];
+    for value in &mut result {
+        *value = u64::from_le_bytes(read(src)?);
+    }
+    Ok(result)
+}
+
+fn section<const N: usize>(src: &mut Cursor<Vec<u8>>, cap: u64) -> Result<Vec<[u64; N]>, String> {
+    let [len] = words(src)?;
+    if len > cap || len * (N as u64) * 8 > src.get_ref().len() as u64 - src.position() {
+        return Err("invalid metadata section size".into());
+    }
+    (0..len).map(|_| words(src)).collect()
+}
+
+fn string(src: &mut Cursor<Vec<u8>>) -> Result<String, String> {
+    let [len] = words(src)?;
+    if len > src.get_ref().len() as u64 - src.position() {
+        return Err("invalid metadata string size".into());
+    }
+    let mut bytes = vec![0; len as usize];
+    src.read_exact(&mut bytes).map_err(|err| err.to_string())?;
+    String::from_utf8(bytes).map_err(|err| err.to_string())
+}
+
+#[derive(Default)]
+pub(super) struct Metadata {
+    pub frequency: u64,
+    pub boot: (u64, u64),
+    pub epoch: u64,
+    pub level: u64,
+    pub requested: u64,
+    pub intervals: u64,
+    pub reset: u64,
+    pub report: u64,
+    pub stop: u64,
+    pub numbers: [u64; 3],
+    pub ticks: [u64; 3],
+    pub flags: u64,
+    pub memory: [u64; 4],
+    pub gap_us: u64,
+    pub trim: u64,
+    pub label: String,
+    pub revision: String,
+    pub build: String,
+    pub drops: [u64; 12],
+    pub queues: BTreeMap<u64, u64>,
+    pub writers: Vec<[u64; 5]>,
+    pub levels: Vec<[u64; 4]>,
+    pub sites: Vec<[u64; 6]>,
+    pub status: [[u64; 19]; 2],
+}
+
+impl Metadata {
+    fn parse(bytes: Vec<u8>, faults: &mut BTreeSet<&'static str>) -> Result<Self, String> {
+        let mut src = Cursor::new(bytes);
+        let [
+            frequency,
+            boot_tick,
+            pid,
+            boot_level,
+            epoch,
+            level,
+            requested,
+            intervals,
+            reset,
+            report,
+            stop,
+            first,
+            last,
+            trailing,
+            first_tick,
+            last_tick,
+            trailing_tick,
+            flags,
+            detail_budget,
+            history_budget,
+            ref_budget,
+            peak,
+            sample_us,
+            gap_us,
+            trim,
+            _,
+            revision_kind,
+        ] = words(&mut src)?;
+        let label = string(&mut src)?;
+        let revision = string(&mut src)?;
+        let build = string(&mut src)?;
+        let drops = words(&mut src)?;
+        let queue_rows = section::<2>(&mut src, 65_536)?;
+        let queues: BTreeMap<_, _> = queue_rows.iter().map(|&[q, flags]| (q, flags)).collect();
+        let writers = section(&mut src, 128)?;
+        let levels = section::<4>(&mut src, 1_024)?;
+        let sites = section::<6>(&mut src, 65_536)?;
+        let status = [words(&mut src)?, words(&mut src)?];
+        if src.position() != src.get_ref().len() as u64 {
+            return Err("trailing metadata bytes".into());
+        }
+        if frequency == 0 || sample_us == 0 || gap_us < sample_us || boot_tick == 0 || pid == 0 {
+            faults.insert("clock_or_boot");
+        }
+        if boot_level != 1
+            || epoch == 0
+            || epoch > MAX_EPOCH
+            || !WINDOWS.iter().zip(LEVELS).any(|(&name, want)| label == name && level == want)
+        {
+            faults.insert("window_level_or_epoch");
+        }
+        if !matches!(revision_kind, 1 | 2)
+            || !(7..=64).contains(&revision.len())
+            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || build.is_empty()
+        {
+            faults.insert("revision");
+        }
+        if queue_rows.len() != queues.len() || queues.iter().any(|(&q, &f)| q == U || f == 0 || f & !31 != 0) {
+            faults.insert("queue_manifest");
+        }
+        let mut history_epoch = 0u64;
+        let mut last_after = 0;
+        let mut active = false;
+        for &[before, after, value, history] in &levels {
+            let expected = match (active, value) {
+                (_, 0) => Some(0),
+                (false, _) => history_epoch.checked_add(1),
+                (true, _) => Some(history_epoch),
+            };
+            if before < last_after
+                || before < boot_tick
+                || after < before
+                || value > 2
+                || expected != Some(history)
+                || history > MAX_EPOCH
+                || (before <= stop && after >= reset && reset != 0)
+            {
+                faults.insert("level_history");
+            }
+            last_after = after;
+            active = value != 0;
+            if active {
+                history_epoch = history;
+            }
+        }
+        if levels.first().map(|x| (x[0], x[2])) != Some((boot_tick, boot_level))
+            || levels.iter().rev().find(|x| x[1] <= reset).map(|x| x[2]) != Some(level)
+        {
+            faults.insert("level_history");
+        }
+        if writers.len() != 128 || writers.iter().enumerate().any(|(i, w)| w[0] != i as u64) {
+            faults.insert("writer_manifest");
+        }
+        let mut rvas = BTreeSet::new();
+        if sites.iter().any(|s| s[0] == U || !rvas.insert(s[0]) || s[1] == 0 || s[4] > 1 || s[5] > 1) {
+            faults.insert("site_manifest");
+        }
+        Ok(Self {
+            frequency,
+            boot: (pid, boot_tick),
+            epoch,
+            level,
+            requested,
+            intervals,
+            reset,
+            report,
+            stop,
+            numbers: [first, last, trailing],
+            ticks: [first_tick, last_tick, trailing_tick],
+            flags,
+            memory: [detail_budget, history_budget, ref_budget, peak],
+            gap_us,
+            trim,
+            label,
+            revision,
+            build,
+            drops,
+            queues,
+            writers,
+            levels,
+            sites,
+            status,
+        })
+    }
+
+    pub fn drops(&self) -> u128 {
+        self.drops.iter().copied().map(u128::from).sum()
+    }
+
+    pub fn fingerprints(&self) -> bool {
+        !self.sites.is_empty() && self.sites.iter().all(|s| s[2] == s[3] && s[4] == 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Flip {
+    pub n: u64,
+    pub begin: u64,
+    pub end: u64,
+    pub ticket: u64,
+}
+
+pub(super) struct Capture {
+    pub meta: Metadata,
+    pub rows: Vec<Row>,
+    pub faults: BTreeSet<&'static str>,
+    pub flips: Vec<Flip>,
+    pub reference: Vec<[u64; 8]>,
+    pub file_bytes: u64,
+    pub history_bytes: u64,
+    pub index: HashMap<u64, usize>,
+    children: HashMap<u64, Vec<usize>>,
+}
+
+fn writer_seq(row: &Row) -> u64 {
+    (row.id & 0xff00_0000_0000_0000) | (row.id & 0xffff_ffff)
+}
+
+impl Capture {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let mut file = BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
+        let h = obs::read_header(&mut file)?;
+        if h.metadata_bytes > 2 * 1024 * 1024
+            || h.detail_rows > 4_096 * 1_024
+            || h.history_rows > (32 << 20) / obs::ROW_BYTES as u64
+            || h.reference_samples > 65_536
+        {
+            return Err("native observe section exceeds v1 capacity".into());
+        }
+        let mut bytes = vec![0; h.metadata_bytes as usize];
+        file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        let mut faults = BTreeSet::new();
+        let meta = Metadata::parse(bytes, &mut faults)?;
+        let row_count = h.detail_rows + h.history_rows;
+        let mut rows = Vec::with_capacity(row_count as usize);
+        let mut index = HashMap::with_capacity(row_count as usize);
+        let mut children: HashMap<_, Vec<_>> = HashMap::new();
+        let mut counts = [[[0u64; 2]; 128]; 2];
+        let mut seq = [[0; 128]; 2];
+        let mut detail_sequence = [(u64::MAX, 0); 128];
+        let mut physical = [None; 2];
+        for i in 0..row_count {
+            let row = Row::decode(&read(&mut file)?);
+            let bank = usize::from(i >= h.detail_rows);
+            let w = row.writer as usize;
+            let sequence = row.id & 0xffff_ffff;
+            let epoch = u64::from(row.epoch);
+            let valid_epoch = if bank == 0 {
+                epoch == meta.epoch && row.tick >= meta.reset
+            } else {
+                meta.levels.iter().any(|l| l[2] != 0 && l[3] == epoch && l[0] <= row.tick)
+                    && row.tick >= meta.boot.1
+                    && row.tick <= meta.stop
+            };
+            if w >= 128
+                || row.id >> 56 != w as u64 + 1
+                || ((row.id & HISTORY) != 0) != (bank == 1)
+                || epoch == 0
+                || ((row.id >> 32) & MAX_EPOCH) != epoch
+                || !valid_epoch
+                || sequence == 0
+                || row.tick == 0
+            {
+                faults.insert("row_id_epoch_or_writer");
+            }
+            if w < 128 {
+                let count = &mut counts[bank][w];
+                count[0] += 1;
+                if physical[bank] != Some(w) {
+                    count[1] += 1;
+                    physical[bank] = Some(w);
+                }
+                if sequence <= seq[bank][w] {
+                    faults.insert("writer_sequence");
+                }
+                seq[bank][w] = sequence;
+                if bank == 0 && row.tick <= meta.stop {
+                    detail_sequence[w].0 = detail_sequence[w].0.min(sequence);
+                    detail_sequence[w].1 = detail_sequence[w].1.max(sequence);
+                }
+            }
+            if index.insert(writer_seq(&row), i as usize).is_some() {
+                faults.insert("duplicate_writer_sequence");
+            }
+            if row.parent != 0 {
+                children.entry(row.parent).or_default().push(i as usize);
+            }
+            if !(Tag::Flip as u16..=Tag::Signature as u16).contains(&row.tag) {
+                faults.insert("unknown_tag");
+            }
+            rows.push(row);
+        }
+        if meta.writers.iter().enumerate().any(|(i, w)| {
+            counts[0][i][0] != w[1]
+                || counts[1][i][0] != w[3]
+                || !valid_pages(w[1], w[2], counts[0][i][1])
+                || !valid_pages(w[3], w[4], counts[1][i][1])
+        }) {
+            faults.insert("writer_row_or_page_count");
+        }
+        if meta.level == 0 && row_count != 0 {
+            faults.insert("rows_while_off");
+        }
+        let mut sequence_population = [0; 128];
+        for row in &rows {
+            let w = row.writer as usize;
+            if let Some(&(first, last)) = detail_sequence.get(w) {
+                let sequence = row.id & 0xffff_ffff;
+                if (first..=last).contains(&sequence) {
+                    sequence_population[w] += 1;
+                }
+            }
+        }
+        if detail_sequence.iter().zip(sequence_population).any(|(&(first, last), n)| first <= last && last - first + 1 != n) {
+            faults.insert("missing_writer_sequence");
+        }
+        let reference = (0..h.reference_samples).map(|_| words(&mut file)).collect::<Result<Vec<_>, _>>()?;
+        let file_bytes = obs::PREFIX_BYTES
+            + h.metadata_bytes
+            + row_count * obs::ROW_BYTES as u64
+            + h.reference_samples * obs::SAMPLE_BYTES
+            + obs::FOOTER_BYTES;
+        let mut cap = Self {
+            meta,
+            rows,
+            faults,
+            reference,
+            file_bytes,
+            index,
+            children,
+            flips: Vec::new(),
+            history_bytes: h.history_rows * obs::ROW_BYTES as u64,
+        };
+        cap.validate();
+        Ok(cap)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Row> {
+        let key = id & 0xff00_0000_ffff_ffff;
+        self.index.get(&key).map(|&i| &self.rows[i]).filter(|r| r.id == id)
+    }
+
+    pub fn children(&self, id: u64, tag: Tag) -> impl Iterator<Item = &Row> + '_ {
+        self.children.get(&id).into_iter().flatten().map(move |&i| &self.rows[i]).filter(move |r| r.tag == tag as u16)
+    }
+
+    pub fn ancestor(&self, row: &Row, tag: Tag) -> Option<&Row> {
+        let id = row.parent;
+        let mut node = self.get(id);
+        for _ in 0..64 {
+            let r = node?;
+            if r.tag == tag as u16 {
+                return Some(r);
+            }
+            node = self.get(r.parent);
+        }
+        None
+    }
+
+    pub fn before(&self, earlier: &Row, later: &Row) -> bool {
+        if earlier.tick > later.tick || earlier.id == later.id {
+            return false;
+        }
+        if earlier.writer == later.writer {
+            return (earlier.id as u32) < later.id as u32;
+        }
+        let mut id = later.parent;
+        for _ in 0..64 {
+            let Some(row) = self.get(id) else { return false };
+            if earlier.writer == row.writer && earlier.id as u32 <= row.id as u32 {
+                return true;
+            }
+            id = row.parent;
+        }
+        false
+    }
+
+    pub fn definition(&self, id: u64, kind: u64) -> Option<Vec<u64>> {
+        let head = self.get(id)?;
+        if head.tag != Tag::Words as u16 || head.w[1] != 0 {
+            return None;
+        }
+        let mut parts = self.children(id, Tag::Words).collect::<Vec<_>>();
+        parts.push(head);
+        parts.sort_unstable_by_key(|r| r.w[1]);
+        let mut result = Vec::new();
+        for part in parts {
+            let [subtype, start, count, ..] = part.w;
+            if subtype != kind
+                || start != result.len() as u64
+                || count > 5
+                || (count == 0 && part.id != id)
+                || part.writer != head.writer
+                || (part.id != id && !self.before(head, part))
+            {
+                return None;
+            }
+            result.extend_from_slice(&part.w[3..3 + count as usize]);
+        }
+        Some(result)
+    }
+
+    pub fn flip(&self, tick: u64) -> Option<u64> {
+        let i = self.flips.partition_point(|f| f.end <= tick);
+        self.flips.get(i).filter(|f| f.begin <= tick).map(|f| f.n)
+    }
+
+    pub fn crosses_off(&self, before: u64, after: u64) -> bool {
+        self.meta.levels.iter().any(|l| {
+            l[2] == 0
+                && l[0] <= after
+                && self.meta.levels.iter().find(|n| n[0] >= l[1] && n[2] != 0).is_none_or(|n| n[1] >= before)
+        })
+    }
+
+    fn validate(&mut self) {
+        let mut parent_bad = false;
+        let mut range_bad = false;
+        let mut words_bad = false;
+        let mut flags = BTreeMap::<u64, u64>::new();
+        let mut flip_rows = Vec::new();
+        for row in &self.rows {
+            if row.parent != 0
+                && self.get(row.parent).is_none_or(|p| {
+                    p.tick > row.tick
+                        || p.id == row.id
+                        || (p.writer == row.writer && p.id as u32 >= row.id as u32)
+                        || ((p.id & HISTORY) == 0 && (row.id & HISTORY) != 0)
+                })
+            {
+                parent_bad = true;
+            }
+            let w = row.w;
+            let check_range = match row.tag {
+                t if t == Tag::Span as u16 => {
+                    if w[7] != U && w[7] & 4 != 0 {
+                        w[2] != U || w[3] != U
+                    } else {
+                        w[2] == U || w[3] == U || w[2] >= w[3]
+                    }
+                }
+                t if t == Tag::Copy as u16 || t == Tag::Patch as u16 => {
+                    [w[0], w[2]].into_iter().filter(|&b| b != U).any(|b| w[4] != U && range(b, w[4]).is_none())
+                }
+                t if t == Tag::Packet as u16 => w[2] != U && w[2].checked_mul(4).and_then(|n| range(w[0], n)).is_none(),
+                _ => false,
+            };
+            range_bad |= check_range;
+            if row.tag == Tag::Words as u16 {
+                words_bad |= w[2] > 5
+                    || w[1].checked_add(w[2]).is_none()
+                    || if w[1] == 0 {
+                        self.definition(row.id, w[0]).is_none()
+                    } else {
+                        self.get(row.parent).is_none_or(|p| p.tag != Tag::Words as u16 || p.w[1] != 0)
+                    };
+            }
+            match row.tag {
+                t if t == Tag::Submit as u16 => *flags.entry(w[0]).or_default() |= 4,
+                t if t == Tag::Root as u16 => *flags.entry(w[0]).or_default() |= 8,
+                t if t == Tag::Batch as u16 => *flags.entry(w[2]).or_default() |= 16,
+                t if t == Tag::Flip as u16 => flip_rows.push(row),
+                _ => {}
+            }
+        }
+        if !parent_bad {
+            // Equal QPC readings can hide a cross-writer cycle.
+            let mut seen = vec![0u8; self.rows.len()];
+            let mut trail = Vec::new();
+            for (i, _) in self.rows.iter().enumerate() {
+                let mut next = Some(i);
+                while let Some(j) = next {
+                    match seen[j] {
+                        1 => {
+                            parent_bad = true;
+                            break;
+                        }
+                        2 => break,
+                        _ => {}
+                    }
+                    seen[j] = 1;
+                    trail.push(j);
+                    let key = self.rows[j].parent & 0xff00_0000_ffff_ffff;
+                    next = self.index.get(&key).copied();
+                }
+                for j in trail.drain(..) {
+                    seen[j] = 2;
+                }
+            }
+        }
+        if parent_bad {
+            self.faults.insert("parent_reference");
+        }
+        if range_bad {
+            self.faults.insert("span_or_packet_arithmetic");
+        }
+        if words_bad {
+            self.faults.insert("definition_continuity");
+        }
+        if flags.iter().any(|(q, &f)| self.meta.queues.get(q).is_none_or(|v| v & 28 != f))
+            || self.meta.queues.iter().any(|(q, &f)| f & 28 != flags.get(q).copied().unwrap_or(0))
+        {
+            self.faults.insert("queue_witness");
+        }
+        let [first, last, trailing] = self.meta.numbers;
+        let [start, end, tail] = self.meta.ticks;
+        if self.meta.requested != 8
+            || self.meta.intervals != 8
+            || first.checked_add(8) != Some(last)
+            || last.checked_add(1) != Some(trailing)
+            || trailing == U
+            || !(self.meta.boot.1 <= self.meta.reset
+                && self.meta.reset <= start
+                && start < end
+                && end < tail
+                && end <= self.meta.report
+                && self.meta.report <= self.meta.stop
+                && tail <= self.meta.stop)
+        {
+            self.faults.insert("flip_bounds");
+        }
+        if self.meta.level != 0 {
+            flip_rows.sort_unstable_by_key(|r| (r.tick, r.id));
+            if flip_rows.len() != 10
+                || flip_rows.first().map(|r| (r.w[0], r.tick)) != Some((first, start))
+                || flip_rows.get(8).map(|r| (r.w[0], r.tick)) != Some((last, end))
+                || flip_rows.get(9).map(|r| (r.w[0], r.tick)) != Some((trailing, tail))
+                || flip_rows.windows(2).any(|p| p[0].w[0].checked_add(1) != Some(p[1].w[0]) || p[0].tick >= p[1].tick)
+            {
+                self.faults.insert("accepted_flip_sequence");
+            } else {
+                self.flips.extend(flip_rows[..9].windows(2).map(|p| Flip {
+                    n: p[1].w[0],
+                    begin: p[0].tick,
+                    end: p[1].tick,
+                    ticket: p[1].w[2],
+                }));
+            }
+        }
+        if self.reference.iter().any(|s| s[0] > s[7] || s[0] < self.meta.boot.1)
+            || self.reference.windows(2).any(|p| p[0][7] > p[1][0] || (2..6).any(|i| p[0][i] > p[1][i]))
+            || self.meta.status.iter().any(|s| {
+                s[0] != 1
+                    || s[3] > s[10]
+                    || s[10] > s[11]
+                    || s[11] > s[18]
+                    || !(s[7]..=s[15]).contains(&s[1])
+                    || !(s[8]..=s[16]).contains(&s[2])
+            })
+        {
+            self.faults.insert("reference_samples_or_status");
+        }
+    }
+}
+
+fn valid_pages(rows: u64, pages: u64, runs: u64) -> bool {
+    pages >= rows.div_ceil(1_024) && pages <= rows && pages >= runs
+}
+
+pub(super) fn range(base: u64, bytes: u64) -> Option<std::ops::Range<u64>> {
+    if base == U || bytes == U || bytes == 0 {
+        return None;
+    }
+    Some(base..base.checked_add(bytes)?)
+}
+
+#[cfg(test)]
+pub(super) fn fixture(rows: Vec<Row>) -> Capture {
+    let index = rows.iter().enumerate().map(|(i, row)| (writer_seq(row), i)).collect();
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.parent != 0 {
+            children.entry(r.parent).or_default().push(i);
+        }
+    }
+    Capture {
+        meta: Metadata { level: 2, frequency: 1000, ticks: [100, 900, 1000], ..Metadata::default() },
+        rows,
+        index,
+        children,
+        faults: BTreeSet::new(),
+        reference: Vec::new(),
+        file_bytes: 0,
+        history_bytes: 0,
+        flips: (1..=8).map(|n| Flip { n, begin: n * 100, end: (n + 1) * 100, ticket: U }).collect(),
+    }
+}

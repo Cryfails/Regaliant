@@ -316,7 +316,7 @@ impl Committer {
             po_add(PO_SUB, tc0);
         }
         loop {
-            let mut fz = planner::Fused { done: None, now: None, floor: None, lifted: 0, behind: 0 };
+            let mut fz = planner::Fused { done: None, now: None, floor: None, lifted: 0, behind: 0, tw: 0, tl: 0 };
             let taken = if fuse {
                 // (The floor is found only when the prune below would run, as the other way finds it.)
                 let mut every0 = false;

@@ -205,7 +205,10 @@ fn sampled_count(walks: u64, rate: u64) -> u64 {
     if rate == 0 { 0 } else { walks.div_ceil(rate) }
 }
 
-fn next_walk(order: &AtomicU64, epoch: u64) -> Option<u64> {
+fn next_walk(order: &AtomicU64, epoch: u64, eligible: bool) -> Option<u64> {
+    if !eligible {
+        return None;
+    }
     let word = order.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
         (word >> 32 == epoch && word & ORDINAL_MASK != ORDINAL_MASK).then(|| word + 1)
     }).ok()?;
@@ -226,8 +229,8 @@ pub(super) fn note_walk(epoch: u64, closed: bool) {
     add_walk_balance(&WALK_BALANCE, epoch, closed);
 }
 
-pub(super) fn select_walk(epoch: u64) -> (bool, Option<Sample>) {
-    let Some(index) = next_walk(&WALK_ORDER, epoch) else { return (false, None) };
+pub(super) fn select_walk(epoch: u64, eligible: bool) -> (bool, Option<Sample>) {
+    let Some(index) = next_walk(&WALK_ORDER, epoch, eligible) else { return (false, None) };
     if !super::span::witnesses_active() {
         return (false, None);
     }
@@ -281,11 +284,11 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
         EPOCH.store(0, Ordering::Release);
-        let walks = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
+        let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
         let entered = tally & WALK_COUNT_MASK;
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
-        let result = window.render(walks, entered, closed);
+        let result = window.render(eligible, entered, closed);
         crate::info!("{result}");
         control.result = Some(result);
     } else if explicit {
@@ -299,7 +302,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
 }
 
 impl Window {
-    fn render(&self, walks: u64, entered: u64, closed: u64) -> String {
+    fn render(&self, eligible: u64, entered: u64, closed: u64) -> String {
         let mut rows = String::new();
         let (after, origin_tick) = self.origin.unwrap_or((0, 0));
         let first = after + 2;
@@ -383,13 +386,13 @@ impl Window {
         let uploads = per_flip(UPLOADS);
         let pipelines = per_flip(PIPELINES);
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={walks} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,
             self.epoch,
             self.level,
             self.rcs,
             self.sample,
-            sampled_count(walks, self.sample),
+            sampled_count(eligible, self.sample),
             if self.origin.is_some() { first } else { 0 },
             if self.origin.is_some() { last } else { 0 },
             flightrec::frequency_hz()
@@ -409,7 +412,7 @@ impl Window {
         cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
             cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
         });
-        members::render(&mut out, self.label, self.epoch, sampled_count(walks, self.sample));
+        members::render(&mut out, self.label, self.epoch, sampled_count(eligible, self.sample));
         super::compare::render(self.epoch, &mut out);
         out
     }
@@ -423,7 +426,7 @@ impl Window {
         };
         let _ = writeln!(
             out,
-            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} lifecycle={} cut={}",
+            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} lifecycle={} eligibility_unreadable={} cut={}",
             delta(s::HITS),
             delta(s::EXITS),
             delta(s::WRONG_KIND),
@@ -433,6 +436,7 @@ impl Window {
             delta(s::CANDIDATES),
             delta(s::SEALED),
             delta(s::LIFECYCLE),
+            delta(s::ELIGIBILITY_UNREADABLE),
             u8::from(cut.is_some())
         );
         for (reason, index) in s::read_failure_rows() {
@@ -483,9 +487,10 @@ mod tests {
         let epoch = 3;
         for (rate, expected) in [(0, vec![]), (1, (0..17).collect()), (8, vec![0, 8, 16])] {
             let order = AtomicU64::new((epoch << 32) | (rate << ORDINAL_BITS));
-            assert!(next_walk(&order, epoch - 1).is_none());
+            assert!(next_walk(&order, epoch - 1, true).is_none());
             let selected: Vec<_> = (0..17).filter_map(|ordinal| {
-                let index = next_walk(&order, epoch)?;
+                assert!(next_walk(&order, epoch, false).is_none());
+                let index = next_walk(&order, epoch, true)?;
                 assert_eq!(index, ordinal as u64 / rate);
                 Some(ordinal)
             }).collect();

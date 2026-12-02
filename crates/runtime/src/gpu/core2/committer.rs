@@ -175,6 +175,16 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
         per(exec::K_CMP),
         per(exec::K_DIS)
     ) + &rck5_report(flips, hz)
+        + &rck7_report(flips)
+}
+
+/// Lane RCK, level 7, for `rck_report`: empty below level 7 while its counters are 0.
+fn rck7_report(flips: f64) -> String {
+    let k = |i: usize| exec::RCK_N[i].load(Ordering::Relaxed);
+    if super::super::tune::core2_rck() < 7 && k(exec::K_CMP2) == 0 && k(exec::K_DIS2) == 0 {
+        return String::new();
+    }
+    format!("; level 7: compared a flip {:.1}, disagreements a flip {:.2}", k(exec::K_CMP2) as f64 / flips, k(exec::K_DIS2) as f64 / flips)
 }
 
 /// Lane RCK, level 5 and up, for `rck_report`: empty below level 5 while its counters are 0.

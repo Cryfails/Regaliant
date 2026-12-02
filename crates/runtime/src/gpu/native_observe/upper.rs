@@ -58,12 +58,33 @@ pub(crate) fn read<const N: usize>(addr: u64, offset: i64) -> Option<[u8; N]> {
 }
 
 fn read_into(addr: u64, offset: i64, bytes: &mut [u8]) -> Option<()> {
-    if addr < 0x10000 || addr == U || bytes.len() > 16 {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let start = addr.checked_add_signed(offset)?;
+    let n = bytes.len();
+    let end = start.checked_add(n as u64)?;
+    if addr < 0x10000 || addr == U || start < 0x10000 || n == 0 || n > 16
+        || crate::hosted::armed(start) || crate::hosted::armed(end - 1)
+    {
         return None;
     }
-    let start = addr.checked_add_signed(offset)?;
-    let mapping = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-    crate::mem::copy_checked_diagnostic(start, bytes, mapping)
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let queried = unsafe { VirtualQuery(start as *const _, &mut mbi, std::mem::size_of_val(&mbi)) };
+    if queried == 0 || mbi.State != MEM_COMMIT
+        || !matches!(mbi.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        || end > (mbi.BaseAddress as u64).checked_add(mbi.RegionSize as u64)?
+    {
+        return None;
+    }
+    let mut got = 0;
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), start as *const _, bytes.as_mut_ptr().cast(), n, &mut got) };
+    (ok != 0 && got == n).then_some(())
 }
 
 pub(crate) fn read64(addr: u64, offset: i64) -> u64 {

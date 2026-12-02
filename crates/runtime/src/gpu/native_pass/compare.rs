@@ -64,7 +64,7 @@ const fn command(name: &'static str, next_rva: u32) -> Field {
 }
 
 const INSTANCE_LOCATION: usize = 8;
-const PIPELINE_KEY_CHECK: usize = 14;
+const PIPELINE_KEY_CHECK: usize = 13;
 const EXIT_STATE: usize = 23;
 const BLEND_RECORD: usize = 24;
 const WRITE_MASKS: usize = 25;

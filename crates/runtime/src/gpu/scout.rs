@@ -168,7 +168,12 @@ pub(super) fn note_miss(m: Miss) {
 // Shared state.
 
 /// Submissions queued by the title, not yet seen by the scout: (index, command buffers).
-static INBOX: Mutex<Vec<(u64, Vec<(u64, u32)>)>> = Mutex::new(Vec::new());
+struct ScoutSubmission {
+    bufs: Vec<(u64, u32)>,
+    native: Option<Arc<super::native_pass::span::Submitted>>,
+}
+
+static INBOX: Mutex<Vec<(u64, ScoutSubmission)>> = Mutex::new(Vec::new());
 static WAKER: OnceLock<crate::thread::Waker> = OnceLock::new();
 static PARKED: AtomicBool = AtomicBool::new(false);
 static STARTED: OnceLock<()> = OnceLock::new();
@@ -194,6 +199,7 @@ struct Published {
     /// start of a submission's first buffer).
     pos: (u64, usize, u64),
     flip: bool,
+    handover_epoch: Option<u64>,
 }
 
 static PUB: Mutex<Option<Box<Published>>> = Mutex::new(None);
@@ -224,7 +230,7 @@ fn wake() {
 // The title's and the command processor's side.
 
 /// The title queued a graphics submission (called after `submit` released the queue's lock).
-pub fn kick(index: u64, bufs: Vec<(u64, u32)>) {
+pub(super) fn kick(index: u64, bufs: Vec<(u64, u32)>, native: Option<Arc<super::native_pass::span::Submitted>>) {
     STARTED.get_or_init(start);
     if super::core2::enabled() {
         // (Core2: the planner, on this thread, plans it.)
@@ -236,7 +242,7 @@ pub fn kick(index: u64, bufs: Vec<(u64, u32)>) {
         if g.len() > 4096 {
             g.clear();
         }
-        g.push((index, bufs));
+        g.push((index, ScoutSubmission { bufs, native }));
     }
     wake();
 }
@@ -270,7 +276,7 @@ pub(super) fn at_submission(cp: &cp::Cp, index: u64, first: Option<(u64, u32)>) 
         return;
     }
     let Some((a, _)) = first else { return };
-    let p = Box::new(Published { w: cp.walk_start(), skip: cp.scout_skip(), pos: (index, 0, a), flip: false });
+    let p = Box::new(Published { w: cp.walk_start(), skip: cp.scout_skip(), pos: (index, 0, a), flip: false, handover_epoch: None });
     if publish(p) {
         WANT.store(0, Ordering::Release);
     }
@@ -278,7 +284,17 @@ pub(super) fn at_submission(cp: &cp::Cp, index: u64, first: Option<(u64, u32)>) 
 
 /// The graphics command processor is at a flip packet: its state; the walk goes on at `after`.
 pub(super) fn at_flip(w: cp::WalkState, skip: (u64, u64), sub: u64, buf: usize, after: u64) {
-    publish(Box::new(Published { w, skip, pos: (sub, buf, after), flip: true }));
+    publish(Box::new(Published { w, skip, pos: (sub, buf, after), flip: true, handover_epoch: None }));
+}
+
+/// Exit settlement supplies the scout with actual CP state. A missed
+/// publication leaves it free to rejoin at the normal proven resync points.
+pub(super) fn at_handover_exit(cp: &cp::Cp, sub: u64, buf: usize, after: u64) {
+    if super::tune::ingest_scout() == 0 { return; }
+    publish(Box::new(Published {
+        w: cp.walk_start(), skip: cp.scout_skip(), pos: (sub, buf, after),
+        flip: false, handover_epoch: Some(EPOCH.load(Ordering::Acquire)),
+    }));
 }
 
 /// Stores a state for the scout (`try_lock`: a busy slot skips it). True when stored.
@@ -297,6 +313,10 @@ fn publish(p: Box<Published>) -> bool {
 }
 
 /// The graphics command processor's state was set from a saved one: the scout's chain is dropped.
+pub(super) fn generation() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
+
 pub fn state_jumped() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
 }
@@ -360,7 +380,7 @@ struct Chain {
 struct Scout {
     cp: cp::Cp,
     /// The submissions' command buffers, by index.
-    subs: BTreeMap<u64, Vec<(u64, u32)>>,
+    subs: BTreeMap<u64, ScoutSubmission>,
     chain: Option<Chain>,
     /// The state at each flip the walk passed, by the position after it.
     flips: BTreeMap<(u64, usize, u64), cp::WalkState>,
@@ -451,7 +471,18 @@ impl Scout {
         self.seen_seq = seq;
         let Some(p) = PUB.lock().take() else { return };
         let p = *p;
-        if p.flip {
+        if let Some(epoch) = p.handover_epoch {
+            if epoch == EPOCH.load(Ordering::Acquire) && p.pos.0 >= CP_SUB.load(Ordering::Relaxed) {
+                self.drop_after(p.pos);
+                self.flips.clear();
+                self.set_chain(p);
+            }
+        } else if p.flip {
+            if self.subs.get(&p.pos.0).and_then(|sub| sub.native.as_ref())
+                .is_some_and(|index| index.marker_contains(p.pos.1, p.pos.2))
+            {
+                return;
+            }
             match self.flips.get(&p.pos) {
                 Some(w) => {
                     if cp::walk_same(w, &p.w) {
@@ -587,10 +618,11 @@ impl Scout {
             self.brk("behind the command processor");
             return true;
         }
-        let Some(bufs) = self.subs.get(&sub) else { return self.missing(sub) };
+        let Some(submission) = self.subs.get(&sub) else { return self.missing(sub) };
+        let bufs = &submission.bufs;
         if buf >= bufs.len() {
             let next = sub + 1;
-            return match self.subs.get(&next).and_then(|b| b.first().copied()) {
+            return match self.subs.get(&next).and_then(|b| b.bufs.first().copied()) {
                 Some((a, _)) => {
                     if let Some(c) = self.chain.as_mut() {
                         c.sub = next;
@@ -607,8 +639,9 @@ impl Scout {
         let (baddr, size) = bufs[buf];
         let next_addr = bufs.get(buf + 1).map(|b| b.0).unwrap_or(0);
         let addr = if addr == 0 { baddr } else { addr };
+        let fence = submission.native.as_ref().and_then(|index| index.first_entry(buf, addr));
         let Some(chain) = self.chain.as_mut() else { return false };
-        let stop = self.cp.scout_buffer(&mut chain.w, sub, buf, baddr, size, addr, &mut self.waits);
+        let stop = self.cp.scout_buffer(&mut chain.w, sub, buf, baddr, size, addr, fence, &mut self.waits);
         match stop {
             cp::ScoutStop::Plan(p, resume) => {
                 chain.addr = resume;
@@ -625,6 +658,10 @@ impl Scout {
                 chain.w.labels.clear();
                 chain.buf += 1;
                 chain.addr = next_addr;
+            }
+            cp::ScoutStop::Fence => {
+                self.drop_after((sub, buf, fence.unwrap_or(addr)));
+                self.brk("native pass boundary");
             }
             cp::ScoutStop::Break(cause) => self.brk(cause),
         }

@@ -321,8 +321,8 @@ impl<const N: usize> Versions<N> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct WalkId {
-    pub(super) epoch: u64,
+pub(in crate::gpu) struct WalkId {
+    pub(in crate::gpu) epoch: u64,
     pub(super) producer: u64,
     pub(super) activation: u64,
 }
@@ -555,9 +555,9 @@ struct Open {
 }
 
 pub(in crate::gpu) struct Closed {
-    pub(super) id: WalkId,
+    pub(in crate::gpu) id: WalkId,
     construction: Option<handover::Construction>,
-    pub(super) bytes: Range<u64>,
+    pub(in crate::gpu) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,

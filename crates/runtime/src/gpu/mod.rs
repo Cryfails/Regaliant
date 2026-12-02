@@ -4538,6 +4538,9 @@ fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::Submiss
     } else {
         None
     };
+    if native.is_some_and(|submission| cp.run_handover(submission, ordinal, base, size, start, replay)) {
+        return;
+    }
     cp.run(start, size - ((start - base) / 4) as u32);
 }
 
@@ -4844,6 +4847,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
             queue: queue_id, sequence: index, entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice(),
         }))
     });
+    let scout_native = scout_bufs.as_ref().and(native.as_ref()).cloned();
     g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
@@ -4862,7 +4866,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
         obs::lower::submit_rows(q.id, index, info, &stamp);
     }
     if let Some(b) = scout_bufs {
-        scout::kick(index, b);
+        scout::kick(index, b, scout_native);
     }
     if let Some(b) = cplan_bufs {
         core2::cplan::feed(queue_id, index, b);

@@ -186,7 +186,7 @@ pub(crate) fn complete_write(object: Option<u64>, start: u64, bytes: u64, op: Wr
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HashError {
+pub(in crate::gpu) enum HashError {
     InvalidRange,
     Unreadable,
     ExecutionImage,
@@ -259,5 +259,130 @@ impl Digest {
         let value = read_hash(range, MAP_GEN.load(Acquire), image)?;
         if !construction_is_live(self.construction) { return Err(HashError::Unreadable); }
         Ok(self.value == value)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum Refusal {
+    NoSeal,
+    OverlappingHelper,
+    Nesting,
+    UnknownReplay,
+    ChangedAfterSeal,
+}
+
+use std::sync::Arc;
+use super::span::Submitted;
+
+impl Submitted {
+    pub(in crate::gpu) fn marker_contains(&self, ordinal: usize, at: u64) -> bool {
+        self.spans.iter().any(|span| span.accepted_ordinal as usize == ordinal
+            && span.digest.is_some() && span.walk.bytes.contains(&at))
+    }
+
+    pub(in crate::gpu) fn first_entry(&self, ordinal: usize, after: u64) -> Option<u64> {
+        self.spans.iter()
+            .find(|span| span.accepted_ordinal as usize == ordinal && span.digest.is_some() && span.walk.bytes.start >= after)
+            .map(|span| span.walk.bytes.start)
+    }
+}
+
+pub(in crate::gpu) struct Occurrence {
+    submission: Arc<Submitted>,
+    ordinal: usize,
+    invocation: u64,
+    next: usize,
+    end: usize,
+    inside: bool,
+    compared: bool,
+    known: bool,
+}
+
+impl Occurrence {
+    pub(in crate::gpu) fn new(submission: &Arc<Submitted>, ordinal: usize, start: u64, known: bool) -> Option<Self> {
+        let spans = &submission.spans;
+        let next = spans.partition_point(|span| (span.accepted_ordinal as usize) < ordinal);
+        let end = spans.partition_point(|span| (span.accepted_ordinal as usize) <= ordinal);
+        if spans[next..end].iter().all(|span| span.digest.is_none()) {
+            return None;
+        }
+        let mut this = Self { submission: submission.clone(), ordinal, invocation: super::span::serial(),
+            next, end, inside: false, compared: false, known };
+        this.skip_diagnostics();
+        this.advance_past(start);
+        Some(this)
+    }
+
+    pub(in crate::gpu) fn matches(&self, submission: &Arc<Submitted>, ordinal: usize) -> bool {
+        Arc::ptr_eq(&self.submission, submission) && self.ordinal == ordinal
+    }
+
+    fn skip_diagnostics(&mut self) {
+        while self.next < self.end && self.submission.spans[self.next].digest.is_none() {
+            self.next += 1;
+        }
+    }
+
+    fn advance(&mut self) {
+        self.next += 1;
+        self.compared = false;
+        self.inside = false;
+        self.skip_diagnostics();
+    }
+
+    pub(in crate::gpu) fn span(&self) -> Option<&Range<u64>> {
+        (self.next < self.end).then(|| &self.submission.spans[self.next].walk.bytes)
+    }
+
+    pub(in crate::gpu) fn epoch(&self) -> u64 {
+        self.span().map_or(0, |_| self.submission.spans[self.next].walk.id.epoch)
+    }
+
+    pub(in crate::gpu) fn inside(&self) -> bool { self.inside }
+
+    pub(in crate::gpu) fn boundary(&self) -> Option<u64> {
+        self.span().map(|range| if self.inside { range.end } else { range.start })
+    }
+
+    pub(in crate::gpu) fn advance_past(&mut self, cursor: u64) {
+        while self.boundary().is_some_and(|edge| edge < cursor) {
+            self.refuse(Refusal::UnknownReplay);
+        }
+        if self.inside && self.span().is_some_and(|range| cursor < range.start) {
+            self.refuse(Refusal::UnknownReplay);
+        }
+    }
+
+    pub(in crate::gpu) fn invalidate(&mut self) {
+        while self.span().is_some() {
+            self.refuse(Refusal::UnknownReplay);
+        }
+    }
+
+    pub(in crate::gpu) fn refuse(&mut self, _reason: Refusal) {
+        self.advance();
+    }
+
+    pub(in crate::gpu) fn reached(&mut self) {
+        self.compared = true;
+    }
+
+    pub(in crate::gpu) fn finish(&mut self) {
+        self.advance();
+    }
+
+    pub(in crate::gpu) fn resolve_at_entry<'a>(&mut self, queue: u32, sequence: u64, expected: impl FnOnce(Range<u64>) -> Result<Option<&'a [u32]>, HashError>) {
+        if !self.known || self.submission.queue != queue || self.submission.sequence != sequence || self.invocation == 0 {
+            self.refuse(Refusal::UnknownReplay);
+            return;
+        }
+        let span = &self.submission.spans[self.next];
+        let range = span.walk.bytes.clone();
+        let result = expected(range.clone()).and_then(|image| span.digest.as_ref().unwrap().compare(range, image));
+        match result {
+            Ok(true) => self.inside = true,
+            Ok(false) | Err(HashError::ExecutionImage) => self.refuse(Refusal::ChangedAfterSeal),
+            Err(_) => self.refuse(Refusal::NoSeal),
+        }
     }
 }

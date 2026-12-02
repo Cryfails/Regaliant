@@ -10022,6 +10022,61 @@ fn hist_marked(reads: &super::ranges::Ranges, s0: u64) -> bool {
     INFLIGHT.may_overlap(&v, since) || CP_WRITES.may_overlap(&v, since)
 }
 
+/// `hist_marked` for a caller that walks many sets: the ranges go into `buf`, which it keeps between calls.
+fn hist_marked_buf(reads: &super::ranges::Ranges, s0: u64, buf: &mut Vec<(u64, u64)>) -> bool {
+    buf.clear();
+    buf.extend(reads.iter());
+    let since = s0.saturating_sub(1);
+    INFLIGHT.may_overlap(&buf[..], since) || CP_WRITES.may_overlap(&buf[..], since)
+}
+
+/// One read set of a `hist_scan_multi` pass (lane RCK, `tune core2_rck` 5 and up): the ranges, the sequence
+/// they are read from, `marked` as for `hist_scan`, whether only a CP effect or a CPU write counts (`effect`:
+/// check 4h's test), and the first hit. `live` is the pass's own scratch.
+struct ScanSet<'a> {
+    reads: &'a super::ranges::Ranges,
+    s0: u64,
+    marked: bool,
+    effect: bool,
+    hit: Option<HistHit>,
+    live: bool,
+}
+
+/// `hist_scan` for several sets at once: one walk of `g` from position `from`, each set getting the hit
+/// `hist_scan` would give it (the same test, the same entry order, the first range that overlaps). The walk
+/// stops when every set has a hit. Returns the entries it went through.
+fn hist_scan_multi(g: &std::collections::VecDeque<HistEntry>, from: usize, sets: &mut [ScanSet<'_>]) -> u64 {
+    let mut walked = 0u64;
+    let mut open = sets.len();
+    if open == 0 {
+        return 0;
+    }
+    for e in g.range(from..) {
+        walked += 1;
+        let mut any = false;
+        for s in sets.iter_mut() {
+            s.live = s.hit.is_none() && e.seq >= s.s0 && (s.marked || !e.gpu) && (!s.effect || e.who == Who::CpEffect || !e.gpu);
+            any |= s.live;
+        }
+        if !any {
+            continue;
+        }
+        for (a, n) in e.ranges.iter() {
+            for s in sets.iter_mut() {
+                if s.live && s.hit.is_none() && s.reads.overlaps(a, n) {
+                    let (at, len) = s.reads.intersect(a, n).first().copied().unwrap_or((a, n));
+                    s.hit = Some(HistHit { who: e.who, seq: e.seq, bytes: n, at, len });
+                    open -= 1;
+                }
+            }
+            if open == 0 {
+                return walked;
+            }
+        }
+    }
+    walked
+}
+
 /// `hist_find_q` that starts at `start` when it is still good (C3b): the walk looks only at entries pushed
 /// after the recorder's walk of the same ranges ended. None: from the front, as always.
 fn hist_find_from(reads: &super::ranges::Ranges, s0: u64, start: Option<HistStart>, kind: impl Fn(Who, bool, bool) -> bool) -> Option<HistHit> {
@@ -10064,7 +10119,10 @@ pub(super) const K_VIN_PRE_ENTRIES: usize = 6;
 pub(super) const K_VIN_PRE_USED: usize = 7;
 pub(super) const K_CMP: usize = 8;
 pub(super) const K_DIS: usize = 9;
-pub(super) const K_N: usize = 10;
+/// Level 5 and up: one-pass walks of a recorder's pre-check (passes, sets walked in them).
+pub(super) const K_FP: usize = 10;
+pub(super) const K_FP_SETS: usize = 11;
+pub(super) const K_N: usize = 12;
 pub(super) static RCK_N: [AtomicU64; K_N] = [const { AtomicU64::new(0) }; K_N];
 
 pub(super) fn rck_add(i: usize, v: u64) {
@@ -10094,6 +10152,50 @@ pub(super) struct PreCheck {
     pub vin: Vec<(u64, Option<HistHit>)>,
 }
 
+/// What `hist_pre_pass` found (lane RCK, `tune core2_rck` 5 and up): the fields of `PreCheck` it makes, the
+/// entries walked, and the sets in the pass.
+struct PrePass {
+    hit: Option<HistHit>,
+    effect: bool,
+    effect_done: bool,
+    vin: Vec<(u64, Option<HistHit>)>,
+    walked: u64,
+    sets: u64,
+}
+
+/// `hist_pre`'s walks of the CPU reads, the placed ranges and each version's inputs in one pass over the
+/// history from the front (`hist_scan_multi`), with `g` held. The same answers as the separate walks.
+fn hist_pre_pass(g: &std::collections::VecDeque<HistEntry>, cpu: &super::ranges::Ranges, placed: &super::ranges::Ranges, s0: u64, vins: &[(u64, super::ranges::Ranges, u64)]) -> PrePass {
+    let mut buf: Vec<(u64, u64)> = Vec::new();
+    let mut sets: Vec<ScanSet<'_>> = Vec::with_capacity(2 + vins.len());
+    let has_c = !cpu.is_empty();
+    let has_p = !placed.is_empty();
+    if has_c {
+        let marked = hist_marked_buf(cpu, s0, &mut buf);
+        sets.push(ScanSet { reads: cpu, s0, marked, effect: false, hit: None, live: false });
+    }
+    if has_p {
+        let marked = hist_marked_buf(placed, s0, &mut buf);
+        sets.push(ScanSet { reads: placed, s0, marked, effect: true, hit: None, live: false });
+    }
+    let base = has_c as usize + has_p as usize;
+    for (_, inp, p0) in vins {
+        let marked = hist_marked_buf(inp, *p0, &mut buf);
+        sets.push(ScanSet { reads: inp, s0: *p0, marked, effect: false, hit: None, live: false });
+    }
+    let walked = hist_scan_multi(g, 0, &mut sets);
+    let hit = if has_c { sets[0].hit } else { None };
+    let (effect, effect_done) = if hit.is_some() {
+        (false, false)
+    } else if !has_p {
+        (false, true)
+    } else {
+        (sets[has_c as usize].hit.is_some(), true)
+    };
+    let vin = vins.iter().enumerate().map(|(k, (vid, _, _))| (*vid, sets[base + k].hit)).collect();
+    PrePass { hit, effect, effect_done, vin, walked, sets: sets.len() as u64 }
+}
+
 /// C3b counters (all in `c3b_report`): recorder pre-checks, entries they walked, waits for the history
 /// lock (count, ns), their hits by check; committer use of a pre-check (used, ignored), level 2
 /// comparisons and disagreements by check; committer walks that used a start, and the entries they walked.
@@ -10121,6 +10223,8 @@ pub(super) fn c3b_add(i: usize, v: u64) {
 /// committer's own (`hist_find_q`'s test, from the front); the count of entries pushed so far is read at
 /// the end of them, with the lock held. Not counted in `HIST_WALKS`: those are the committer's.
 pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Ranges, s0: u64, vins: &[(u64, super::ranges::Ranges, u64)]) -> PreCheck {
+    // (Lane RCK, `tune core2_rck` 5 and up, read once: the walks below are made in one pass.)
+    let rck = super::tune::core2_rck();
     let g = match CORE2_HIST.try_lock() {
         Some(g) => g,
         None => {
@@ -10134,35 +10238,43 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
     // (The write log marks are read with the lock held: a pusher marks them before it pushes its entry,
     // so every write log entry this walk sees is marked. Read before the lock, an entry pushed in between
     // would be passed over here and left out of the committer's walk from the start.)
-    let marked_c = !cpu.is_empty() && hist_marked(cpu, s0);
-    let marked_p = !placed.is_empty() && hist_marked(placed, s0);
-    let mut walked = 0u64;
-    let hit = if cpu.is_empty() {
-        None
+    let mut pass_sets = 0u64;
+    let (hit, effect, effect_done, vin, walked, vin_walked) = if rck >= 5 {
+        let r = hist_pre_pass(&g, cpu, placed, s0, vins);
+        pass_sets = r.sets;
+        (r.hit, r.effect, r.effect_done, r.vin, r.walked, 0u64)
     } else {
-        let (h, w) = hist_scan(&g, 0, cpu, s0, marked_c, &|_: Who, _: bool, _: bool| true);
-        walked += w;
-        h
+        let marked_c = !cpu.is_empty() && hist_marked(cpu, s0);
+        let marked_p = !placed.is_empty() && hist_marked(placed, s0);
+        let mut walked = 0u64;
+        let hit = if cpu.is_empty() {
+            None
+        } else {
+            let (h, w) = hist_scan(&g, 0, cpu, s0, marked_c, &|_: Who, _: bool, _: bool| true);
+            walked += w;
+            h
+        };
+        let (effect, effect_done) = if hit.is_some() {
+            (false, false)
+        } else if placed.is_empty() {
+            (false, true)
+        } else {
+            let (h, w) = hist_scan(&g, 0, placed, s0, marked_p, &|who: Who, gpu: bool, _: bool| who == Who::CpEffect || !gpu);
+            walked += w;
+            (h.is_some(), true)
+        };
+        // (Lane RCK, `tune core2_rck` 3 and up: the inputs of the versions the piece made, each from its `p0`, the
+        // test of `Version::why_not_inputs`. The marks are read with the lock held, as for the sets above.)
+        let mut vin = Vec::with_capacity(vins.len());
+        let mut vin_walked = 0u64;
+        for (vid, inp, p0) in vins {
+            let marked = hist_marked(inp, *p0);
+            let (h, w) = hist_scan(&g, 0, inp, *p0, marked, &|_: Who, _: bool, _: bool| true);
+            vin_walked += w;
+            vin.push((*vid, h));
+        }
+        (hit, effect, effect_done, vin, walked, vin_walked)
     };
-    let (effect, effect_done) = if hit.is_some() {
-        (false, false)
-    } else if placed.is_empty() {
-        (false, true)
-    } else {
-        let (h, w) = hist_scan(&g, 0, placed, s0, marked_p, &|who: Who, gpu: bool, _: bool| who == Who::CpEffect || !gpu);
-        walked += w;
-        (h.is_some(), true)
-    };
-    // (Lane RCK, `tune core2_rck` 3 and up: the inputs of the versions the piece made, each from its `p0`, the
-    // test of `Version::why_not_inputs`. The marks are read with the lock held, as for the sets above.)
-    let mut vin = Vec::with_capacity(vins.len());
-    let mut vin_walked = 0u64;
-    for (vid, inp, p0) in vins {
-        let marked = hist_marked(inp, *p0);
-        let (h, w) = hist_scan(&g, 0, inp, *p0, marked, &|_: Who, _: bool, _: bool| true);
-        vin_walked += w;
-        vin.push((*vid, h));
-    }
     // (The walks are done: what had been pushed by now was seen by them.)
     let start = HistStart { epoch: HIST_EPOCH.load(Ordering::Relaxed), count: HIST_PUSHED.load(Ordering::Relaxed) };
     drop(g);
@@ -10171,6 +10283,10 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
     if !vins.is_empty() {
         rck_add(K_VIN_PRE, vins.len() as u64);
         rck_add(K_VIN_PRE_ENTRIES, vin_walked);
+    }
+    if rck >= 5 {
+        rck_add(K_FP, 1);
+        rck_add(K_FP_SETS, pass_sets);
     }
     if hit.is_some() {
         c3b_add(B_HIT_G, 1);

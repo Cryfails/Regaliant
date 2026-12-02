@@ -657,6 +657,7 @@ pub mod tune {
     /// part, the version input walks, the served-read history passes). 2: also no counting-only wide set
     /// shadow walk (`rr3::efx_shadow`). 3: also the recorder walks the version inputs (check 4f from a
     /// start). 4: also check mode for 3 (both walks, the old verdict stands, disagreements counted).
+    /// 5: also the recorder's walks of one pre-check in one pass.
     /// Env `DS_CORE2_RCK`.
     #[inline]
     pub fn core2_rck() -> u64 {

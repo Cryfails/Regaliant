@@ -172,7 +172,17 @@ pub fn rck_report(flips: f64, hz: f64) -> String {
         per(exec::K_VIN_PRE_USED),
         per(exec::K_CMP),
         per(exec::K_DIS)
-    )
+    ) + &rck5_report(flips)
+}
+
+/// Lane RCK, level 5 and up, for `rck_report`: empty below level 5 while its counters are 0.
+fn rck5_report(flips: f64) -> String {
+    let k = |i: usize| exec::RCK_N[i].load(Ordering::Relaxed);
+    if super::super::tune::core2_rck() < 5 && k(exec::K_FP) == 0 {
+        return String::new();
+    }
+    let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
+    format!("; level 5 and up: recorder passes a flip {:.1}, sets per pass {:.1}", k(exec::K_FP) as f64 / flips, mean(k(exec::K_FP_SETS), k(exec::K_FP)))
 }
 
 /// `profile reset`.

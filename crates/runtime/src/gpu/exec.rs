@@ -26442,6 +26442,12 @@ impl Exec {
         // (`tune turn_commit`: batches of its parked chunks count as its own unsubmitted writes
         // until their push is applied.)
         if self.parked > 0 && self.parked_writes.overlaps_any(reads) {
+            // (`tune core2_rdw` 4: only the batches not yet pushed stop a read; the pushed ones are
+            // tested through `inflight` and `INFLIGHT` while not done.)
+            if self.rec2 && self.parked_exact && super::tune::core2_rdw() >= 4 && !self.parked_list.iter().any(|(_, w)| w.overlaps_any(reads)) {
+                super::core2::copy::count(super::core2::copy::K_RDW_LET);
+                return false;
+            }
             PARKED_READ_STOPS.fetch_add(1, Ordering::Relaxed);
             return true;
         }

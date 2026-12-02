@@ -161,6 +161,9 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64)> {
         "A3" => ("A3", 0, 0, 8),
         "P" => ("P", 1, 2, 8),
         "A4" => ("A4", 0, 0, 8),
+        "O1" => ("O1", 0, 0, 8),
+        "O2" => ("O2", 0, 0, 8),
+        "O3" => ("O3", 0, 0, 8),
         _ => return None,
     })
 }
@@ -214,7 +217,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4> 8 | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3> 8 | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -548,6 +551,10 @@ mod tests {
         assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8)));
         assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8)));
         assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8)));
+        for label in ["O1", "O2", "O3"] {
+            assert_eq!(arm_settings(label), Some((label, 0, 0, 8)));
+            assert!(USAGE.contains(label));
+        }
         assert!(arm_settings("A5").is_none());
     }
 

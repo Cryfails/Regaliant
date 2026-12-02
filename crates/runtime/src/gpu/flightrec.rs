@@ -47,6 +47,10 @@ fn freq() -> f64 {
     })
 }
 
+pub(super) fn frequency_hz() -> u64 {
+    freq() as u64
+}
+
 /// Ticks of a duration.
 pub fn ticks(d: std::time::Duration) -> u64 {
     (d.as_nanos() as f64 * freq() / 1e9) as u64
@@ -829,17 +833,17 @@ pub(crate) struct PresentedFlip {
 
 // Zero is an uncommitted/reused slot. The release fence before the payload
 // pairs with a reader's acquire fence if it sees any field from a reuse.
-struct MeasurementSlot<const N: usize> {
+pub(super) struct MeasurementSlot<const N: usize> {
     sequence: AtomicU64,
     fields: [AtomicU64; N],
 }
 
 impl<const N: usize> MeasurementSlot<N> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { sequence: AtomicU64::new(0), fields: std::array::from_fn(|_| AtomicU64::new(0)) }
     }
 
-    fn write(&self, sequence: u64, fields: [u64; N]) {
+    pub(super) fn write(&self, sequence: u64, fields: [u64; N]) {
         self.sequence.store(0, R);
         std::sync::atomic::fence(Ordering::Release);
         for (cell, value) in self.fields.iter().zip(fields) {
@@ -848,7 +852,7 @@ impl<const N: usize> MeasurementSlot<N> {
         self.sequence.store(sequence, Ordering::Release);
     }
 
-    fn read(&self, expected: u64) -> Option<[u64; N]> {
+    pub(super) fn read(&self, expected: u64) -> Option<[u64; N]> {
         if expected == 0 || self.sequence.load(Ordering::Acquire) != expected {
             return None;
         }
@@ -947,8 +951,13 @@ pub(crate) fn cp_accepted(submission: u64, receipt: crate::hle::libs::videoout::
     m.accepted[sequence as usize % FLIPS].write(sequence, [
         submission, receipt.ticket.unwrap_or(0), receipt.display_ordinal, receipt.generation, tick,
     ]);
+    if measurement_owned_by(MeasurementOwner::NativePass) {
+        super::native_pass::report::capture_cut(sequence);
+    }
     m.acceptance_clock.store(clock + 2, Ordering::SeqCst);
-    cp_flip_at(receipt.display_ordinal, submission, Some(tick));
+    if on() {
+        cp_flip_at(receipt.display_ordinal, submission, Some(tick));
+    }
     AcceptedFlip { sequence, submission, receipt, tick }
 }
 
@@ -1052,32 +1061,35 @@ pub fn flip_ready(n: u64, seq: u64) {
 
 /// Flip `n` was taken for display (the vblank thread).
 pub fn flip_presented(n: u64, generation: u64) {
-    let f = &rings().flips;
     let tick = now();
-    f.at(n, F_P_T).store(tick, R);
     if measurement_on() {
         let m = MEASUREMENT.get().unwrap();
         m.presented[n as usize % FLIPS].write(tick, [n, generation, 0]);
     }
-    f.at(n, F_P_DONE).store(0, R);
-    f.at(n, F_P_NUM).store(n, Ordering::Release);
-    LAST_P.fetch_max(n, R);
+    if on() {
+        let f = &rings().flips;
+        f.at(n, F_P_T).store(tick, R);
+        f.at(n, F_P_DONE).store(0, R);
+        f.at(n, F_P_NUM).store(n, Ordering::Release);
+        LAST_P.fetch_max(n, R);
+    }
 }
 
 /// Flip `n`'s present call returned.
 pub fn flip_shown(n: u64, generation: u64, image_presented: bool) {
-    let f = &rings().flips;
-    if f.at(n, F_P_NUM).load(Ordering::Acquire) == n {
+    let presented = image_presented && measurement_on()
+        && presentation(n).is_some_and(|p| p.generation == generation);
+    let recorder = on().then(|| &rings().flips)
+        .filter(|f| f.at(n, F_P_NUM).load(Ordering::Acquire) == n);
+    if presented || recorder.is_some() {
         let tick = now();
-        f.at(n, F_P_DONE).store(tick, R);
-        if image_presented && measurement_on() {
+        if let Some(f) = recorder {
+            f.at(n, F_P_DONE).store(tick, R);
+        }
+        if presented {
+            // The display thread owns the slot and publishes completion once.
             let m = MEASUREMENT.get().unwrap();
-            let slot = &m.presented[n as usize % FLIPS];
-            if presentation(n).is_some_and(|p| p.generation == generation) {
-                // The display thread owns the slot and the completion
-                // field is published only once for this presentation.
-                slot.fields[2].store(tick, Ordering::Release);
-            }
+            m.presented[n as usize % FLIPS].fields[2].store(tick, Ordering::Release);
         }
     }
 }
@@ -1128,22 +1140,22 @@ fn runs_ring() -> &'static Ring {
 pub fn reset_window() {
     if on() {
         WIN_FROM.store(LAST_P.load(R), R);
-        if measurement_on() {
-            let m = MEASUREMENT.get().unwrap();
-            // Take the reset time between published boundaries. A racing CP must
-            // not make a post-reset acceptance look like the preceding one.
-            let mut origin_tick = 0;
-            for _ in 0..8 {
-                let before = m.acceptance_clock.load(Ordering::SeqCst);
-                let tick = now();
-                if before % 2 == 0 && m.acceptance_clock.load(Ordering::SeqCst) == before {
-                    m.reset_after.store(before / 2, R);
-                    origin_tick = tick;
-                    break;
-                }
+    }
+    if measurement_on() {
+        let m = MEASUREMENT.get().unwrap();
+        // Take the reset time between published boundaries. A racing CP must
+        // not make a post-reset acceptance look like the preceding one.
+        let mut origin_tick = 0;
+        for _ in 0..8 {
+            let before = m.acceptance_clock.load(Ordering::SeqCst);
+            let tick = now();
+            if before % 2 == 0 && m.acceptance_clock.load(Ordering::SeqCst) == before {
+                m.reset_after.store(before / 2, R);
+                origin_tick = tick;
+                break;
             }
-            m.reset_tick.store(origin_tick, R);
         }
+        m.reset_tick.store(origin_tick, R);
     }
 }
 

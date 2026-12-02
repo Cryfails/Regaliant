@@ -11313,13 +11313,15 @@ impl Cp {
     }
 
     fn record_flip_acceptance(&self, receipt: crate::hle::libs::videoout::FlipReceipt) -> Option<super::flightrec::AcceptedFlip> {
-        if self.compute || !super::flightrec::on() {
+        if self.compute {
             return None;
         }
         if super::flightrec::measurement_on() {
             return (self.main_gfx && !self.scout).then(|| super::flightrec::cp_accepted(self.sub_index, receipt));
         }
-        super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
+        if super::flightrec::on() {
+            super::flightrec::cp_flip(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), self.sub_index);
+        }
         None
     }
 

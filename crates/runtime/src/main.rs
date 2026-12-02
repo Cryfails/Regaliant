@@ -1120,6 +1120,17 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     _ => Err(USAGE.into()),
                 }
             }
+            "npass" => {
+                use gpu::native_pass::report as npass;
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some("reset"), None, None, None) => npass::reset().map_err(Into::into),
+                    (Some("arm"), Some(label), Some(intervals), None) => {
+                        npass::arm(label, intervals).map_err(Into::into)
+                    }
+                    (Some("report"), None, None, None) => npass::report(true).map_err(Into::into),
+                    _ => Err(npass::USAGE.into()),
+                }
+            }
             "profile" => {
                 // `profile reset` restarts the DS_PROFILE_GPU sampling and
                 // dispatch timings; `profile report` logs them.
@@ -1129,6 +1140,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                         if obs::boot_level() != 0 {
                             state.recorder_reset_ack = obs::profile_reset();
                         }
+                        state.recorder_reset_ack |= gpu::native_pass::report::profile_reset();
                         Ok(())
                     }
                     Some("report") => {
@@ -1136,6 +1148,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                         if obs::boot_level() != 0 {
                             obs::profile_report();
                         }
+                        let _ = gpu::native_pass::report::report(false);
                         Ok(())
                     }
                     _ => Err("usage: profile reset|report".into()),
@@ -1204,6 +1217,12 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 // (slow against normal, by the stage on each one's critical path) and writes
                 // their records to flightrec-<flip>.csv; `flightrec reset` starts a window.
                 match parts.next() {
+                    Some("reset") if gpu::flightrec::measurement_owned_by(gpu::flightrec::MeasurementOwner::NativePass) => {
+                        if !recorder_reset_ack || parts.next().is_some() {
+                            gpu::flightrec::reset_window();
+                        }
+                        Ok(())
+                    }
                     _ if !gpu::flightrec::on() => Err("the flight recorder is off (DS_FLIGHTREC=1 at start)".into()),
                     Some("dump") => {
                         info!("flight recorder at flip {flip}:

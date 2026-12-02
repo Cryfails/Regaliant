@@ -921,7 +921,7 @@ impl Committer {
         // pushed (a barrier piece that recorded no command left no open batch to carry it), and, while
         // the latest CP effect with a write is not done, that batch waits for it on the GPU (the cpu_fx
         // rule): the recorded batches are not ordered after it otherwise.
-        let lvl = super::super::tune::core2_push();
+        let plv = super::super::tune::core2_push();
         let tpu = tsc();
         let mut pu_t = tpu;
         if packed.has_batches() {
@@ -943,25 +943,25 @@ impl Committer {
         }
         // (Lane DCL: the clears the commit took for the piece, deferred or S4, come before its batches: recorded by the
         // committer's executor between batches and submitted alone. With none, nothing here runs.)
-        if lvl != 0 {
+        if plv != 0 {
             pu_part(PU_DEPS, &mut pu_t);
             PU[PU_PIECES].fetch_add(1, Ordering::Relaxed);
         }
         // (`tune core2_push` 3 and 4: the queue wakes of this piece's batches, the pre-resolve's and the recorder's, are
         // given once, when they are all queued. Not in check mode: the batches are drained there.)
-        let hold = (lvl == 3 || lvl == 4) && !exec::check_mode();
+        let hold = (plv == 3 || plv == 4) && !exec::check_mode();
         if hold {
             exec::push_hold(true);
         }
         if !pre_clears.is_empty() {
             let clears = std::mem::take(&mut pre_clears);
-            if lvl == 0 {
+            if plv == 0 {
                 cp.core2_pre_resolve(clears);
                 cp.core2_submit();
             } else {
                 // (Counting: the slot waits this thread made over the pre-resolve and its submit.)
                 let w0 = exec::c42_slot();
-                if lvl == 2 || lvl == 4 {
+                if plv == 2 || plv == 4 {
                     cp.core2_pre_resolve_submit(clears);
                     pu_part(PU_PREREC, &mut pu_t);
                 } else {
@@ -981,7 +981,7 @@ impl Committer {
             // The forward entries its writes ended go, before its batches are queued (`forward::
             // submitted` dates the entries the push adds; a recorder adds none).
             super::super::forward::publish_chunk(out.fwd.take(), || std::borrow::Cow::Borrowed(&out.writes.gpu), |_| 0);
-            if lvl != 0 {
+            if plv != 0 {
                 pu_part(PU_FWD, &mut pu_t);
             }
             let c42 = c42_mark();
@@ -990,11 +990,11 @@ impl Committer {
             if hold {
                 exec::push_hold(false);
             }
-            if lvl != 0 {
+            if plv != 0 {
                 pu_part(PU_PP, &mut pu_t);
             }
             cp.core2_adopt(&state, last);
-            if lvl != 0 {
+            if plv != 0 {
                 pu_part(PU_ADOPT, &mut pu_t);
             }
         }

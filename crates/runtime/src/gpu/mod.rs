@@ -736,7 +736,8 @@ pub mod tune {
         get(309)
     }
 
-    /// Core2 (lane RCS): 0 nothing. 1: count a recorder's time by part (counting only). Env
+    /// Core2 (lane RCS): 0 nothing. 1: count a recorder's time by part (counting only). 2: also the
+    /// record classes of a recorder's run_chunk, and of the old core when core2 is 0 (lane RCS2). Env
     /// `DS_CORE2_RCS`. (Entry 310.)
     #[inline]
     pub fn core2_rcs() -> u64 {

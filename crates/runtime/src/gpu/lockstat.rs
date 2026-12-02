@@ -30,8 +30,8 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.lock();
-        let ns = t.elapsed().as_nanos() as u64;
         self.waits.fetch_add(1, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
         self.ns.fetch_add(ns, Ordering::Relaxed);
         super::core2::rcs::lock_wait(self.slot, ns);
         g
@@ -45,8 +45,8 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.read();
-        let ns = t.elapsed().as_nanos() as u64;
         self.swaits.fetch_add(1, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
         self.sns.fetch_add(ns, Ordering::Relaxed);
         super::core2::rcs::lock_wait(self.slot, ns);
         g
@@ -60,8 +60,8 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.write();
-        let ns = t.elapsed().as_nanos() as u64;
         self.waits.fetch_add(1, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
         self.ns.fetch_add(ns, Ordering::Relaxed);
         super::core2::rcs::lock_wait(self.slot, ns);
         g

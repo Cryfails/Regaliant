@@ -10373,8 +10373,8 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
         None => {
             let t = std::time::Instant::now();
             let g = CORE2_HIST.lock();
-            let ns = t.elapsed().as_nanos() as u64;
             c3b_add(B_LOCK_WAITS, 1);
+            let ns = t.elapsed().as_nanos() as u64;
             c3b_add(B_LOCK_NS, ns);
             super::core2::rcs::lock_wait(super::core2::rcs::K_HIST, ns);
             g

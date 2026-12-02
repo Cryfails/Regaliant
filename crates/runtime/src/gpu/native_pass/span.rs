@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
-use super::cost::{Group, TickPair};
+use super::cost::{Group, ReadMeter, TickPair};
 use super::game::{
     GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk,
 };
@@ -604,15 +604,22 @@ struct WalkMemory<'a> {
     book: &'a Book,
     mapping: u64,
     failed: Cell<bool>,
+    meter: Option<ReadMeter>,
 }
 
 impl<'a> WalkMemory<'a> {
-    fn new(book: &'a Book, mapping: u64) -> Self {
-        Self { book, mapping, failed: Cell::new(false) }
+    fn new(book: &'a Book, mapping: u64, meter: Option<ReadMeter>) -> Self {
+        Self { book, mapping, failed: Cell::new(false), meter }
     }
 
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
-        match copy_checked_walk(address, bytes, self.mapping) {
+        let mut read = || copy_checked_walk(address, bytes, self.mapping);
+        let result = if let Some(meter) = &self.meter {
+            meter.measure(read)
+        } else {
+            read()
+        };
+        match result {
             Ok(()) => Some(()),
             Err(error) => {
                 self.failed.set(true);
@@ -705,7 +712,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         saved(regs, 1),
     );
     let mapping = MAP_GEN.load(Acquire);
-    let reader = WalkMemory::new(book, mapping);
+    let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkEntry));
+    let reader = WalkMemory::new(book, mapping, meter);
     let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
     let memory = GameMemory::new(&read);
     let Some(game) = GameScope::single_mask_kind_zero(section, mask, draw, ctx, &memory) else {
@@ -790,7 +798,8 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     let Some(open) = open else { return };
     report::note_walk(open.id.epoch, true);
-    match close_walk(book, &open) {
+    let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
+    match close_walk(book, &open, meter) {
         Ok(None) => {}
         Ok(Some(mut closed)) => {
             let first = book.closed_next.fetch_add(1, Relaxed) as usize;
@@ -812,7 +821,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     }
 }
 
-fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
+fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Option<Closed>, Reject> {
     if open.reset != OPEN_RESET.load(Acquire) {
         return Err(Reject::Cancelled);
     }
@@ -820,7 +829,7 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
     if mapping != open.mapping {
         return Err(Reject::Mapping);
     }
-    let reader = WalkMemory::new(book, mapping);
+    let reader = WalkMemory::new(book, mapping, meter);
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
     let address = open.section.address;

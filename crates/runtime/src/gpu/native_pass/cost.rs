@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -30,7 +31,8 @@ const NAMES: [&str; Group::FlipShown as usize + 1] = [
     "seal_submit", "origin_receipt", "packet_receipt", "binding_receipt", "batch_receipt",
     "comparison", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
 ];
-pub(super) const FIELDS: usize = 2 * NAMES.len();
+const READ_BASE: usize = 2 * NAMES.len();
+pub(super) const FIELDS: usize = READ_BASE + 4;
 static TOTALS: [AtomicU64; FIELDS] = [const { AtomicU64::new(0) }; FIELDS];
 
 pub(crate) struct TickPair {
@@ -51,6 +53,42 @@ impl Drop for TickPair {
         let field = 2 * self.group as usize;
         TOTALS[field].fetch_add(1, Relaxed);
         TOTALS[field + 1].fetch_add(elapsed, Relaxed);
+    }
+}
+
+/// Keep one hook's read costs local until the callback returns.
+pub(super) struct ReadMeter {
+    field: usize,
+    totals: Cell<(u64, u64)>,
+}
+
+impl ReadMeter {
+    pub(super) fn new(group: Group) -> Self {
+        let field = match group {
+            Group::WalkEntry => READ_BASE,
+            Group::WalkExit => READ_BASE + 2,
+            _ => unreachable!(),
+        };
+        Self { field, totals: Cell::new((0, 0)) }
+    }
+
+    pub(super) fn measure<T>(&self, read: impl FnOnce() -> T) -> T {
+        let start = now();
+        let result = read();
+        let ticks = now().saturating_sub(start);
+        let (reads, sum) = self.totals.get();
+        self.totals.set((reads + 1, sum + ticks));
+        result
+    }
+}
+
+impl Drop for ReadMeter {
+    fn drop(&mut self) {
+        let (reads, ticks) = self.totals.get();
+        if reads != 0 {
+            TOTALS[self.field].fetch_add(reads, Relaxed);
+            TOTALS[self.field + 1].fetch_add(ticks, Relaxed);
+        }
     }
 }
 
@@ -87,7 +125,13 @@ pub(super) fn render(
             0.0
         };
         let cut = u8::from(pair.is_some());
-        let _ = writeln!(out,
+        let _ = write!(out,
             "NPASS COST label={label} group={name} hits={hits} ticks={ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
+        if i <= Group::WalkExit as usize {
+            let reads = delta(READ_BASE + 2 * i).unwrap_or(0);
+            let read_ticks = delta(READ_BASE + 2 * i + 1).unwrap_or(0);
+            let _ = write!(out, " reads={reads} read_ticks={read_ticks}");
+        }
+        out.push('\n');
     }
 }

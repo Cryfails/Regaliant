@@ -30,12 +30,16 @@ pub(crate) enum Group {
     FlipCut,
     FlipPresented,
     FlipShown,
+    Fam2Entry,
+    Fam2Exit,
+    Fam2Join,
 }
 
-const NAMES: [&str; Group::FlipShown as usize + 1] = [
+const NAMES: [&str; Group::Fam2Join as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "instance_bind", "instance_issue", "binding_receipt", "batch_receipt",
     "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
+    "fam2_entry", "fam2_exit", "fam2_join",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 10;
@@ -47,6 +51,12 @@ pub(super) const FIELDS: usize = DIVERSION_BASE + 4;
 static DIVERSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 // In each inline meter: hits, cycles, maximum. The patches use these offsets.
 static DIVERSION: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// The word that is nonzero from arm to the last cut of a level 1 window.
+/// The second family's entry hook is gated on its low half.
+pub(super) fn armed_address() -> u64 {
+    DIVERSION_EPOCH.as_ptr() as u64
+}
 
 pub(crate) fn diversion_addresses(site: usize) -> (u64, u64) {
     (DIVERSION_EPOCH.as_ptr() as u64, DIVERSION[site][0].as_ptr() as u64)

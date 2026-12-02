@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use parking_lot::Mutex;
 
 use super::cost::{Group, TickPair};
+use super::members::Stage;
 use super::span::{self, Invocation, Submitted, WalkId};
 
 pub(super) const MAX_MEMBERS: u64 = 32_768;
@@ -229,6 +230,7 @@ impl Drop for Execution {
             let Some(predicted) = &span.walk.predicted else { continue };
             let lo = receipts.packets.partition_point(|p| p.span < index);
             let hi = receipts.packets.partition_point(|p| p.span <= index);
+            let saw_packet = lo != hi;
             let mut cursor = span.walk.bytes.start;
             let mut covered =
                 !self.incomplete.load(Relaxed) && span::writer_still_known(&span.walk);
@@ -253,6 +255,21 @@ impl Drop for Execution {
                 .windows(2)
                 .all(|m| m[0].occurrence != m[1].occurrence);
             covered &= issued == members.len() as u64 + zero_records;
+            if let Some(sample) = span.walk.sample {
+                sample.mark(if !members.is_empty() {
+                    Stage::WithMembers
+                } else if self.incomplete.load(Relaxed) {
+                    Stage::ReceiptDrop
+                } else if !saw_packet {
+                    Stage::NoPacketReceipt
+                } else if issued == 0 {
+                    Stage::NoIndexedPacket
+                } else if issued == zero_records {
+                    Stage::ZeroRecord
+                } else {
+                    Stage::NoCommittedMember
+                });
+            }
             let settled = SettledWalk {
                 id: span.walk.id,
                 covered,

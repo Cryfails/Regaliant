@@ -9,6 +9,7 @@ use super::cost::{Group, ReadMeter, TickPair};
 use super::game::{
     GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk,
 };
+use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
 use super::report;
 use crate::mem::{MAP_GEN, copy_checked_walk};
@@ -317,7 +318,7 @@ impl Cursor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reject {
+pub(super) enum Reject {
     Section,
     Cursor,
     SectionChanged,
@@ -334,7 +335,7 @@ enum Reject {
 }
 
 impl Reject {
-    const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::Section,
         Self::Cursor,
         Self::SectionChanged,
@@ -350,7 +351,7 @@ impl Reject {
         Self::Full,
     ];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Section => "section_first_sight_or_unreadable",
             Self::Cursor => "cursor_unreadable",
@@ -382,6 +383,7 @@ struct Open {
     mapping: u64,
     writer_start: u64,
     inputs: Option<WalkInputs>,
+    sample: Option<Sample>,
     _active: Active,
 }
 
@@ -389,6 +391,7 @@ pub(in crate::gpu) struct Closed {
     pub(super) id: WalkId,
     pub(super) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
+    pub(super) sample: Option<Sample>,
     members: u64,
     writer_end: u64,
     mapping: u64,
@@ -480,7 +483,10 @@ impl Book {
 
     fn cancel(&self, producer: u64, reason: Reject) {
         for slot in self.open_slots(producer) {
-            if slot.take_if(|item| item.id.producer == producer).is_some() {
+            if let Some(item) = slot.take_if(|item| item.id.producer == producer) {
+                if let Some(sample) = item.sample {
+                    sample.reject(reason);
+                }
                 self.reject(reason, 0, 0);
             }
         }
@@ -750,7 +756,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         return;
     }
     let active = Active;
-    let sample = report::select_walk(epoch) && witnesses_active();
+    let sample = report::select_walk(epoch);
     let id = WalkId {
         epoch,
         producer,
@@ -765,12 +771,13 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         draw,
         reset,
         cursor,
-        index_cache: sample
+        index_cache: sample.is_some()
             .then(|| read_index_cache(&memory, cursor.encoder))
             .and_then(|field| field.get().ok().copied()),
         mapping,
         writer_start,
-        inputs: sample.then(|| read_walk(&game, &memory)),
+        inputs: sample.is_some().then(|| read_walk(&game, &memory)),
+        sample,
         _active: active,
     };
     for slot in book.open_slots(producer) {
@@ -782,6 +789,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             Err(returned) => opening = returned,
         }
     }
+    if let Some(sample) = sample { sample.reject(Reject::Full); }
     book.reject(Reject::Full, 0, 0);
 }
 
@@ -800,24 +808,34 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     report::note_walk(open.id.epoch, true);
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
     match close_walk(book, &open, meter) {
-        Ok(None) => {}
+        Ok(None) => {
+            if let Some(sample) = open.sample { sample.mark(Stage::EmptySpan); }
+        }
         Ok(Some(mut closed)) => {
+            if let Some(sample) = closed.sample { sample.mark(Stage::NoSubmission); }
             let first = book.closed_next.fetch_add(1, Relaxed) as usize;
             for step in 0..PROBES {
                 let slot = (first + step) & (CLOSED_CAP - 1);
-                book.take_closed(slot, |item| item.reset < closed.reset, || {});
+                let stale = book.take_closed(slot, |item| item.reset < closed.reset, || {});
+                if let Some(sample) = stale.and_then(|stale| stale.sample) {
+                    sample.reject(Reject::Cancelled);
+                }
                 match book.put_closed(slot, closed) {
                     Ok(()) => return,
                     Err(value) => closed = value,
                 }
             }
+            if let Some(sample) = closed.sample { sample.reject(Reject::Full); }
             book.reject(
                 Reject::Full,
                 closed.members,
                 closed.bytes.end - closed.bytes.start,
             );
         }
-        Err(reason) => book.reject(reason, 0, 0),
+        Err(reason) => {
+            if let Some(sample) = open.sample { sample.reject(reason); }
+            book.reject(reason, 0, 0);
+        }
     }
 }
 
@@ -873,6 +891,7 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         id: open.id,
         bytes,
         predicted,
+        sample: open.sample,
         members,
         writer_end,
         mapping,
@@ -941,29 +960,33 @@ pub(in crate::gpu) fn seal_submission(
         };
         let members = walk.members;
         let bytes = walk.bytes.end - walk.bytes.start;
+        let reject = |reason| {
+            if let Some(sample) = walk.sample { sample.reject(reason); }
+            book.reject(reason, members, bytes);
+        };
         if walk.reset != reset {
-            book.reject(Reject::Cancelled, members, bytes);
+            reject(Reject::Cancelled);
             continue;
         }
         if !book.mappings_unchanged(walk.mapping, mapping, std::slice::from_ref(&walk.bytes)) {
-            book.reject(Reject::Mapping, members, bytes);
+            reject(Reject::Mapping);
             continue;
         }
         let mut hits = accepted
             .iter()
             .filter(|(_, _, range)| intersects(range, &walk.bytes));
         let Some((i, original, range)) = hits.next() else {
-            book.reject(Reject::Unmatched, members, bytes);
+            reject(Reject::Unmatched);
             continue;
         };
         if hits.next().is_some() || walk.bytes.start < range.start || walk.bytes.end > range.end {
-            book.reject(Reject::Overlap, members, bytes);
+            reject(Reject::Overlap);
             continue;
         }
         if let Err(reason) =
             book.scan_writers(walk.writer_end, book.writer_next.load(Acquire), &walk.bytes)
         {
-            book.reject(reason, members, bytes);
+            reject(reason);
             continue;
         }
         spans.push(Sealed {
@@ -981,6 +1004,7 @@ pub(in crate::gpu) fn seal_submission(
     }
     if reset != OPEN_RESET.load(Acquire) {
         for span in spans {
+            if let Some(sample) = span.walk.sample { sample.reject(Reject::Cancelled); }
             book.reject(Reject::Cancelled, span.walk.members, span.walk.bytes.end - span.walk.bytes.start);
         }
         return Vec::new();
@@ -1007,6 +1031,7 @@ pub(in crate::gpu) fn seal_submission(
     spans.retain(|span| {
         let keep = flags.next().unwrap_or(false);
         if !keep {
+            if let Some(sample) = span.walk.sample { sample.reject(Reject::Overlap); }
             book.reject(
                 Reject::Overlap,
                 span.walk.members,
@@ -1015,6 +1040,9 @@ pub(in crate::gpu) fn seal_submission(
         }
         keep
     });
+    for span in &spans {
+        if let Some(sample) = span.walk.sample { sample.mark(Stage::NoExecution); }
+    }
     book.count(SEALED, spans.len() as u64);
     spans
 }
@@ -1068,7 +1096,14 @@ impl Invocation {
         let _cost = TickPair::start(Group::OriginReceipt);
         let number = serial();
         let evidence = (witnesses_active() && spans.iter().any(|span| span.walk.predicted.is_some()))
-            .then(|| std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal)));
+            .then(|| {
+                for span in spans {
+                    if span.walk.predicted.is_some() && start <= span.walk.bytes.start {
+                        if let Some(sample) = span.walk.sample { sample.mark(Stage::PendingSettlement); }
+                    }
+                }
+                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal))
+            });
         Some(Self {
             submitted: submitted.clone(),
             ordinal,

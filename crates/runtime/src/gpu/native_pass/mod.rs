@@ -8,6 +8,7 @@ use super::desc;
 mod compare;
 pub(crate) mod cost;
 mod game;
+mod members;
 pub(super) mod witness;
 mod predict;
 pub(super) mod span;

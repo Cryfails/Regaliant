@@ -8784,6 +8784,10 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// ahead of the GPU. Slots are created when first used.
 pub const MAX_SLOTS: usize = 16;
 
+/// Lane SLT: the most slots the committer's ring may hold (`tune core2_c42` 4). Every other site still caps
+/// at MAX_SLOTS.
+pub const C42_RING_MAX: usize = 40;
+
 /// Largest read-only binding of memory the driver cannot import that is
 /// copied by the CPU (`Exec::snapshot`) instead of bound as zeros.
 const UNIMPORTABLE_SNAP_MAX: u64 = 64 << 10;
@@ -16255,7 +16259,8 @@ pub struct Exec {
     xfamily: Option<u32>,
     slots: Vec<Slot>,
     cur: usize,
-    /// Slots that could be created (a failed creation caps them).
+    /// The most slots this executor may make: C42_RING_MAX until a creation fails, then the count made. Every
+    /// site but lane SLT's ring also caps at MAX_SLOTS.
     slot_limit: usize,
     /// Lane PUSH (`tune core2_push` 2 and 4): the side ring of the committer's pre-resolve batches, its
     /// rotation index, and the most slots it may make (0: it cannot be made; the main ring is used).
@@ -18858,7 +18863,7 @@ impl Exec {
                 xfamily,
                 slots,
                 cur: 0,
-                slot_limit: MAX_SLOTS,
+                slot_limit: C42_RING_MAX,
                 side_slots: Vec::new(),
                 side_cur: 0,
                 side_limit: 8,
@@ -19748,7 +19753,7 @@ impl Exec {
     /// Lane SLT: the most slots the committer may rotate over at a `core2_c42` level.
     fn c42_cap(&self, lvl: u64) -> usize {
         (if lvl >= 4 {
-            40
+            C42_RING_MAX
         } else if lvl >= 3 {
             24
         } else {

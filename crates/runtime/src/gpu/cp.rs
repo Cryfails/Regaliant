@@ -465,6 +465,8 @@ pub struct Cp {
     core2_ts_planned: bool,
     /// Core2: a recorder's command processor (`gpu::core2::recorder`).
     core2_rec: bool,
+    /// Lane RCS2 (`tune core2_rcs` 2): this command processor's packets close record classes (counting only).
+    pub(super) rcs_cls: bool,
     /// Core2 lane PASS (`tune core2_pass` 1): the recorder records a mixed piece: its loop goes through events,
     /// acquires, register writes and the title's timestamps, and an event keeps its barrier at a batch's start.
     core2_seg: bool,
@@ -3722,6 +3724,7 @@ impl Cp {
             core2: false,
             core2_ts_planned: false,
             core2_rec: false,
+            rcs_cls: false,
             core2_seg: false,
             core2_slow: [0; 3],
             scout_ts: Vec::new(),
@@ -3999,7 +4002,25 @@ impl Cp {
         let mut split = self.chunk_split.take();
         self.chunk_slow = (0, 0, 0);
         self.chunk_cmds = 0;
-        let r = self.run_chunk_in(from, to, &mut split);
+        // (Lane RCS2, `tune core2_rcs` 2: the chunk's packets close record classes. Counting only. The span
+        // ends, also on a panic, when `g` drops.)
+        let r = match super::core2::rcsc::want(self.core2_rec, self.compute) {
+            None => {
+                if self.rcs_cls && !super::core2::rcsc::in_span() {
+                    self.rcs_cls = false;
+                }
+                self.run_chunk_in(from, to, &mut split)
+            }
+            Some(b) => {
+                let prev = self.rcs_cls;
+                self.rcs_cls = true;
+                let g = super::core2::rcsc::chunk_begin(b);
+                let r = self.run_chunk_in(from, to, &mut split);
+                drop(g);
+                self.rcs_cls = prev;
+                r
+            }
+        };
         self.chunk_split = split;
         r
     }
@@ -4060,6 +4081,9 @@ impl Cp {
                 super::exec::CUR_PACKET.with(|c| c.set(cur));
             }
             self.cur_opcode = opcode;
+            if self.rcs_cls {
+                super::core2::rcsc::lap(super::core2::rcsc::C_LOOP);
+            }
             let p = |i: u64| f.rd(cur + 4 * (1 + i));
             // (Lane PASS: a title timestamp the planner wrote in stream order, data_sel 3 or 4 without an
             // interrupt: nothing to record; the packet only orders, as `chunk_pass` does it.)
@@ -4071,6 +4095,9 @@ impl Cp {
                     }
                     self.fence_pending = false;
                     RUN_PASSED[2].fetch_add(1, Ordering::Relaxed);
+                    if self.rcs_cls {
+                        super::core2::rcsc::pkt_post(opcode, false, false);
+                    }
                     cur = next;
                     continue;
                 }
@@ -4089,6 +4116,9 @@ impl Cp {
                     if let Some(e) = self.exec.as_mut() {
                         e.ev_crossed();
                     }
+                }
+                if self.rcs_cls {
+                    super::core2::rcsc::pkt_post(opcode, false, false);
                 }
                 cur = next;
                 continue;
@@ -4123,6 +4153,9 @@ impl Cp {
                 self.compile_ctx.set(Some((f.base, next, to)));
             }
             let flow = self.packet(opcode, h, cur, n, &p);
+            if self.rcs_cls {
+                super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
+            }
             self.compile_ctx.set(None);
             if command {
                 for s in self.take_ahead().iter().flatten() {

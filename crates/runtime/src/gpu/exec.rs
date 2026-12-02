@@ -174,10 +174,10 @@ fn counter_kind(h: Hot) -> Option<usize> {
 }
 
 #[inline]
-fn counter_update(h: Hot, local: u64) -> Option<obs::execution::CounterUpdate> {
+fn counter_update(h: Hot, local: u64, site: obs::execution::CounterSite) -> Option<obs::execution::CounterUpdate> {
     let kind = counter_kind(h)?;
-    if obs::history(obs::group::LOWER) {
-        obs::execution::counter_update(kind, local)
+    if obs::enabled(obs::group::LOWER) {
+        obs::execution::counter_update(kind, local, site)
     } else {
         None
     }
@@ -185,15 +185,15 @@ fn counter_update(h: Hot, local: u64) -> Option<obs::execution::CounterUpdate> {
 
 #[inline]
 fn direct_exec_increment(h: Hot, n: u64) {
-    let audit = if obs::history(obs::group::LOWER) {
+    let audit = if obs::enabled(obs::group::LOWER) {
         let local = HOT_LOCAL.with(|c| c[h as usize].get());
-        counter_kind(h).and_then(|kind| obs::execution::counter_update(kind, local)).map(|audit| (audit, local))
+        counter_kind(h).and_then(|kind| obs::execution::counter_update(kind, local, obs::execution::CounterSite::Direct))
     } else {
         None
     };
     hot_counter(h).fetch_add(n, Ordering::Relaxed);
-    if let Some((audit, local)) = audit {
-        audit.finish(n, local, n);
+    if let Some(audit) = audit {
+        audit.finish(n);
     }
 }
 
@@ -210,10 +210,10 @@ pub(super) fn hot_add(h: Hot, n: u64) {
     }
     HOT_LOCAL.with(|c| {
         let prior = c[h as usize].get();
-        let audit = counter_update(h, prior);
+        let audit = counter_update(h, prior, obs::execution::CounterSite::Local);
         c[h as usize].set(prior + n);
         if let Some(audit) = audit {
-            audit.finish(n, prior + n, 0);
+            audit.finish(n);
         }
     });
     let e = HOT_EVENTS.with(|c| {
@@ -236,10 +236,10 @@ fn hot_flush() {
         for (h, c) in HOTS.iter().zip(l.iter()) {
             let v = c.replace(0);
             if v != 0 {
-                let audit = counter_update(*h, v);
+                let audit = counter_update(*h, v, obs::execution::CounterSite::Flush);
                 hot_counter(*h).fetch_add(v, Ordering::Relaxed);
                 if let Some(audit) = audit {
-                    audit.finish(0, 0, 0);
+                    audit.finish(0);
                 }
             }
         }

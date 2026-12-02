@@ -3663,8 +3663,8 @@ struct Submission {
     ctl: Option<Ctl>,
     /// The queue's submission count when it was queued (its number).
     index: u64,
-    /// Graphics acceptance seen at queue insertion. U means unobserved.
-    observe_graphics_sequence: u64,
+    /// Immutable observer origin recorded at queue assignment.
+    observed: Option<obs::lower::SubmissionLease>,
     /// `tune sub_snap`: the pages as of the title's submit (graphics queue; None when off).
     snap: Option<Arc<subsnap::Img>>,
 }
@@ -3684,7 +3684,7 @@ pub(crate) enum Ctl {
 /// Queues work for a queue's command processor outside the title's
 /// submission path (no throttling, no replay hold).
 pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
-    let observed = (obs::capture(obs::group::LOWER)).then(|| {
+    let observed = obs::enabled(obs::group::LOWER).then(|| {
         let mut entries = obs::lower::SubmitEntries::new();
         for (ordinal, &(base, dw)) in bufs.iter().enumerate() {
             entries.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal as u64 });
@@ -3696,7 +3696,11 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     let observe_graphics_sequence = obs::lower::graphics_sequence_at_enqueue();
     let stamp = observed.as_ref().and_then(|_| obs::SubmitStamp::capture(observe_graphics_sequence));
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observe_graphics_sequence, snap: None });
+    let origin = observed.as_ref().and_then(|entries| obs::lower::SubmissionLease::capture(
+        q.id, index, observe_graphics_sequence,
+        Some(obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() }), bufs.len(),
+    ));
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, snap: None });
     drop(g);
     q.cv.notify_one();
     if let (Some(entries), Some(stamp)) = (observed, stamp) {
@@ -4329,7 +4333,7 @@ fn worker(q: &'static Queue, name: &str) {
         // kept until it settles, to run again from the wait if what was
         // recorded past it is dropped (`Cp::take_rewind_sub`).
         if cp.holds_across() {
-            kept.push(Kept { index: batch.index, observe_graphics_sequence: batch.observe_graphics_sequence, bufs: batch.bufs.clone(), at: batch.at });
+            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), bufs: batch.bufs.clone(), at: batch.at });
         }
         // (Timelines: how long the submission waited in the queue, how many
         // more wait behind it, and its run: what a planner ahead of the
@@ -4417,7 +4421,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         if cp.holds_across() {
             if !kept.iter().any(|x| x.index == batch.index) {
-                kept.push(Kept { index: batch.index, observe_graphics_sequence: batch.observe_graphics_sequence, bufs: batch.bufs.clone(), at: batch.at });
+                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), bufs: batch.bufs.clone(), at: batch.at });
             }
         } else {
             kept.clear();
@@ -4439,7 +4443,7 @@ fn worker(q: &'static Queue, name: &str) {
 #[derive(Clone)]
 struct Kept {
     index: u64,
-    observe_graphics_sequence: u64,
+    observed: Option<obs::lower::SubmissionLease>,
     bufs: Vec<(u64, u32)>,
     at: std::time::Instant,
 }
@@ -4463,12 +4467,12 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
             // (Its end too: a run gone past that ended there, nothing left
             // of the buffer to run; taken for outside, the buffer ran again
             // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.index, k.observe_graphics_sequence, i, addr, size, a),
+            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), i, addr, size, a),
             Some(a) => {
                 crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
-                run_buffer(cp, queue, k.index, k.observe_graphics_sequence, i, addr, size, addr)
+                run_buffer(cp, queue, k.observed.as_ref(), i, addr, size, addr)
             }
-            None => run_buffer(cp, queue, k.index, k.observe_graphics_sequence, i, addr, size, addr),
+            None => run_buffer(cp, queue, k.observed.as_ref(), i, addr, size, addr),
         }
         if cp.rewind_sub_pending() {
             return;
@@ -4482,9 +4486,10 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
     }
 }
 
-fn run_buffer(cp: &mut cp::Cp, queue: u32, submit: u64, graphics_sequence: u64, ordinal: usize, base: u64, size: u32, start: u64) {
+fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::SubmissionLease>, ordinal: usize, base: u64, size: u32, start: u64) {
     let _origin = if obs::enabled(obs::group::LOWER) {
-        Some(obs::lower::Origin::submission(queue, submit, graphics_sequence, ordinal, base, size, start))
+        let origin = observed.and_then(|o| o.incoming(ordinal, base, size));
+        Some(obs::lower::Origin::submission(queue, origin, base, size, start))
     } else {
         None
     };
@@ -4524,7 +4529,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
                     crate::warn!("gpu[{name}]: command buffer {addr:#x} ({size} dwords) changed between its submission and its execution ({} ms later)", batch.at.elapsed().as_millis());
                 }
             }
-            run_buffer(cp, queue, batch.index, batch.observe_graphics_sequence, i, addr, size, from.take().unwrap_or(addr));
+            run_buffer(cp, queue, batch.observed.as_ref(), i, addr, size, from.take().unwrap_or(addr));
             if cp.rewind_sub_pending() {
                 return;
             }
@@ -4744,6 +4749,11 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     let observe_graphics_sequence = obs::lower::graphics_sequence_at_enqueue();
     let stamp = observed.and_then(|_| obs::SubmitStamp::capture(observe_graphics_sequence));
+    let origin = if obs::enabled(obs::group::LOWER) {
+        obs::lower::SubmissionLease::capture(q.id, index, observe_graphics_sequence, observed, buffers.len())
+    } else {
+        None
+    };
     if queue_id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
         let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let at = STARVED_AT.load(Ordering::Relaxed);
@@ -4777,7 +4787,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
-    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observe_graphics_sequence, snap });
+    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
     // diagnostic: the submit returns once its work completed (no CPU/GPU

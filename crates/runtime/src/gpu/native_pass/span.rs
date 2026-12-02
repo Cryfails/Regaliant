@@ -18,6 +18,7 @@ const WITNESSES: u32 = 4;
 pub(crate) const ACTIVE_WALKS: u32 = !7;
 const ONE_WALK: u32 = 8;
 const PROBES: usize = 16;
+const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
 const CLOSED_CAP: usize = 4096;
 const SECTION_CAP: usize = 65536;
@@ -874,7 +875,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
             let first = book.closed_next.fetch_add(1, Relaxed) as usize;
             for step in 0..PROBES {
                 let slot = &book.closed[(first + step) & (CLOSED_CAP - 1)];
-                slot.take_if(|item| item.reset != closed.reset);
+                slot.take_if(|item| item.reset < closed.reset);
                 match slot.put(closed) {
                     Ok(()) => return,
                     Err(value) => closed = value,
@@ -958,8 +959,19 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn sealing_active(queue: u32) -> bool {
-    GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) != 0 && queue == crate::gpu::GFX
+pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
+    if GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0 || queue != crate::gpu::GFX {
+        return false;
+    }
+    if entries > MAX_SUBMIT_ENTRIES {
+        // The skipped submission may consume any pending span.
+        reset();
+        if let Some(book) = BOOK.get() {
+            book.reject(Reject::Full, 0, 0);
+        }
+        return false;
+    }
+    true
 }
 
 pub(in crate::gpu) fn seal_submission(
@@ -967,7 +979,7 @@ pub(in crate::gpu) fn seal_submission(
     buffers: &[(u64, u32)],
     entries: &[SubmitEntry],
 ) -> Vec<Sealed> {
-    if queue != crate::gpu::GFX || !sealing_active(queue) {
+    if !sealing_active(queue, entries.len() as u32) {
         return Vec::new();
     }
     let Some(book) = BOOK.get() else {
@@ -993,10 +1005,10 @@ pub(in crate::gpu) fn seal_submission(
     let mut spans = Vec::new();
     for slot in &book.closed {
         let Some(walk) = slot.take_if(|closed| {
-            closed.reset != reset
-                || accepted
+            closed.reset < reset
+                || (closed.reset == reset && accepted
                     .iter()
-                    .any(|(_, _, range)| intersects(range, &closed.bytes))
+                    .any(|(_, _, range)| intersects(range, &closed.bytes)))
         }) else {
             continue;
         };

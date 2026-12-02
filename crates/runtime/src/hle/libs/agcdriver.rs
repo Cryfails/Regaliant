@@ -77,7 +77,7 @@ fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
         None
     };
     use crate::gpu::native_pass as np;
-    let native = np::sealing_active(queue).then(|| vec![np::SubmitEntry {
+    let native = np::sealing_active(queue, 1).then(|| vec![np::SubmitEntry {
         address: addr, words: size, original: 0, accepted: Some(0),
     }]);
     crate::gpu::submit(queue, vec![(addr, size)], observed, native);
@@ -95,7 +95,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
     use crate::gpu::native_pass as np;
     let observe = obs::enabled(obs::group::LOWER);
-    let mut native = np::sealing_active(queue).then(Vec::new);
+    let mut native = np::sealing_active(queue, count).then(Vec::new);
     if observe || native.is_some() {
         let mut observed = obs::lower::SubmitEntries::new();
         let mut accepted = Vec::new();

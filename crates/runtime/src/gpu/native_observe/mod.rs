@@ -1849,6 +1849,13 @@ pub(crate) struct DumpRequest {
     requested: std::time::Instant,
 }
 
+#[cfg(test)]
+impl DumpRequest {
+    fn fixture(label: &'static str, epoch: u32) -> Self {
+        Self { label, epoch, requested: std::time::Instant::now() }
+    }
+}
+
 pub(crate) enum DumpProgress {
     Closing,
     Published(PathBuf),
@@ -1858,6 +1865,10 @@ pub(crate) enum DumpProgress {
 // None is a receipt for the last armed epoch, which already published.
 pub(crate) fn request_dump() -> Result<Option<DumpRequest>, String> {
     let c = test_boot()?;
+    stopped_request(&c)
+}
+
+fn stopped_request(c: &Control) -> Result<Option<DumpRequest>, String> {
     match c.window.as_ref() {
         Some(win) if win.stop_tick != 0 => Ok(Some(DumpRequest {
             label: win.label,
@@ -1912,5 +1923,79 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
             DumpProgress::Published(path)
         }
         Err(e) => DumpProgress::Failed(e),
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    fn closed_window(epoch: u32) -> Window {
+        Window {
+            label: "A", epoch, level: 0, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
+            stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(), pre_status: None,
+            post_status: None, invalid_level: false,
+        }
+    }
+
+    #[test]
+    fn closing_writer_holds_later_commands_and_a_failed_sequence_cannot_resume() {
+        use crate::ControlPoll;
+        let storage = Storage { next_writer: AtomicUsize::new(0), writers: [const { Writer::new() }; WRITERS], banks: [Bank::new(0), Bank::new(0)] };
+        let window = closed_window(1);
+        storage.writers[0].scope.store(window.epoch, SeqCst);
+        let suffix = "tune native_observe 1\nnative arm O 8\nprofile reset\nnote ak done\nquit\n";
+        let mut poll = ControlPoll { dump: Some(DumpRequest::fixture("A", 1)), unread: suffix.to_owned(), ..Default::default() };
+        let mut published = 0;
+        let mut publish = |request: &DumpRequest| {
+            assert_eq!((request.label, request.epoch), ("A", 1));
+            if !quiescent(&storage, &window) {
+                DumpProgress::Closing
+            } else {
+                published += 1;
+                DumpProgress::Published(PathBuf::from("old.obs"))
+            }
+        };
+        assert_eq!(poll.service_dump_with(&mut publish), None);
+        assert_eq!(poll.unread, suffix);
+        storage.writers[0].scope.store(0, SeqCst);
+        assert_eq!(poll.service_dump_with(&mut publish), Some(true));
+        assert_eq!(poll.service_dump_with(&mut publish), Some(true));
+        assert_eq!(published, 1);
+        assert!(!poll.blocked_after_dump_failure("native arm O 8"));
+        assert!(!poll.blocked_after_dump_failure("profile reset"));
+
+        poll.dump = Some(DumpRequest::fixture("A", 1));
+        assert_eq!(poll.service_dump_with(|_| DumpProgress::Failed("write failed".into())), Some(false));
+        assert!(poll.blocked_after_dump_failure("native arm O 8"));
+        assert!(poll.blocked_after_dump_failure("profile reset"));
+        assert!(poll.blocked_after_dump_failure("note ak done"));
+        assert!(!poll.blocked_after_dump_failure("native dump"));
+        assert!(!poll.blocked_after_dump_failure("quit"));
+    }
+
+    #[test]
+    fn only_a_successful_last_epoch_can_acknowledge_repeated_end_lines() {
+        let mut c = Control {
+            epoch: 0, history_epoch: 1, frequency: 1_000_000, boot_tick: 1, pid: 1,
+            build: String::new(), revision: String::new(), revision_kind: 0, changes: Vec::new(),
+            dropped_changes: 0, sampler: None, window: None, published_epoch: None,
+        };
+        assert!(stopped_request(&c).is_err());
+        c.epoch = 1;
+        c.window = Some(closed_window(1));
+        for _ in 0..2 {
+            let request = stopped_request(&c).unwrap().unwrap();
+            assert_eq!((request.label, request.epoch), ("A", 1));
+        }
+        c.window = None;
+        c.published_epoch = Some(1);
+        assert!(stopped_request(&c).unwrap().is_none());
+        assert!(stopped_request(&c).unwrap().is_none());
+        c.epoch = 2;
+        let mut later = closed_window(2);
+        later.stop_tick = 0;
+        c.window = Some(later);
+        assert!(stopped_request(&c).is_err());
     }
 }

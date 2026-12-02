@@ -174,6 +174,7 @@ impl Counter {
 
 struct Writer {
     counters: [Counter; 2],
+    logical_serial: [AtomicU64; 2],
     logical: [[AtomicU64; 5]; 2],
 }
 
@@ -189,6 +190,7 @@ pub(super) fn init_accounts() {
     ACCOUNTS.get_or_init(|| Accounts {
         writers: (0..super::WRITERS).map(|_| Writer {
             counters: std::array::from_fn(|_| Counter::new()),
+            logical_serial: std::array::from_fn(|_| AtomicU64::new(0)),
             logical: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
         }).collect(),
         next: AtomicUsize::new(0),
@@ -259,22 +261,30 @@ impl CounterUpdate {
 }
 
 pub(in crate::gpu) fn logical(kind: u64, implementation: u64, calls: u64) {
-    if kind > code::kind::DISPATCH {
+    if kind > code::kind::DISPATCH || level() == 0 {
         return;
     }
     let Some(writer) = writer() else { return };
-    let row = &writer.logical[kind as usize];
+    let index = kind as usize;
+    let serial = &writer.logical_serial[index];
+    let begin = serial.load(Relaxed);
+    serial.store(begin + 1, Relaxed);
+    std::sync::atomic::fence(Release);
+    let row = &writer.logical[index];
     row[0].fetch_add(1, Relaxed);
-    row[1].fetch_add(calls, Relaxed);
+    if calls != U {
+        row[1].fetch_add(calls, Relaxed);
+    }
     if implementation == code::implementation::FILL || implementation == code::implementation::CLEAR {
         row[2].fetch_add(1, Relaxed);
     }
     if implementation == code::implementation::RUN_OPEN || implementation == code::implementation::APPEND {
         row[3].fetch_add(1, Relaxed);
     }
-    if source_queue() == U {
+    if source_queue() == U || calls == U {
         row[4].fetch_add(1, Relaxed);
     }
+    serial.store(begin + 2, Release);
 }
 
 pub(super) struct CounterSnapshot {
@@ -292,7 +302,11 @@ fn snapshot(kind: usize, epoch: u64) -> CounterSnapshot {
             Some(None) => {}
             None => result.precise = false,
         }
+        let serial = &entry.logical_serial[kind];
+        let begin = serial.load(Acquire);
         let [total, calls, replaced, grouped, unknown] = std::array::from_fn(|i| entry.logical[kind][i].load(Relaxed));
+        std::sync::atomic::fence(Acquire);
+        result.precise &= begin % 2 == 0 && serial.load(Relaxed) == begin;
         if total != 0 {
             result.logical.push([writer as u64, total, calls, replaced, grouped, unknown]);
         }
@@ -326,7 +340,8 @@ pub(in crate::gpu) fn status_counter(kind: usize, counter: &AtomicU64) -> u64 {
         let mut before = snapshot(kind, epoch);
         let value = counter.load(Relaxed);
         let after = snapshot(kind, epoch);
-        before.precise &= after.precise && projection(&before.rows) == projection(&after.rows);
+        before.precise &= after.precise && projection(&before.rows) == projection(&after.rows)
+            && before.logical == after.logical;
         record[kind] = Some(before);
         value
     })

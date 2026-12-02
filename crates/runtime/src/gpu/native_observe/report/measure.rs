@@ -109,6 +109,7 @@ pub(super) struct Boot {
     pub dumps: [Option<(u64, f64)>; 5],
     pub final_files: [Option<String>; 5],
     pub armed_and_reset: [bool; 5],
+    pub present_error: [bool; 5],
     shots: [Option<String>; 5],
 }
 
@@ -120,7 +121,7 @@ fn label_index(label: &str) -> Option<usize> {
     WINDOWS.iter().position(|&name| name == label)
 }
 
-fn read_focus(contents: &str, view: &str, rounds: &[u64; 5]) -> Option<bool> {
+pub(super) fn read_focus(contents: &str, view: &str, rounds: &[u64; 5]) -> Option<bool> {
     let mut lines = contents.trim_start_matches('\u{feff}').lines();
     if lines.next()? != "stretch,yes,no" {
         return None;
@@ -256,6 +257,12 @@ impl Boot {
                         pending_profile = None;
                         pending_csv = None;
                     }
+                }
+            } else if line.contains("][vblank] E: present: ") {
+                // The existing renderer logs hard present errors even when
+                // the helper reaches its normal return.
+                if let Some(i) = active {
+                    result.present_error[i] = true;
                 }
             } else if let Some(shot) = line.split_once("][vblank] I: window shot of presented frame ").map(|p| p.1) {
                 if let Some(i) = pending_shot.take() {
@@ -456,6 +463,14 @@ impl Frames {
     }
 
     fn matched(dir: &Path, file: Option<&str>, cap: &Capture) -> Result<Cost, &'static str> {
+        if cap.meta.version != 2 {
+            return Err("missing_accepted_to_shown_edge");
+        }
+        let contents = std::fs::read_to_string(dir.join(file.ok_or("missing_profile_csv")?)).map_err(|_| "unreadable_profile_csv")?;
+        Self::from_csv(&contents, cap)
+    }
+
+    pub(super) fn from_csv(contents: &str, cap: &Capture) -> Result<Cost, &'static str> {
         let boundaries = cap.meta.boundaries.get(..9).ok_or("missing_accepted_to_shown_edge")?;
         if cap.meta.frequency == 0 || cap.faults.contains("fixed_boundary_table") {
             return Err("invalid_fixed_display_window");
@@ -466,7 +481,6 @@ impl Frames {
         {
             return Err("intervening_or_stale_presentation");
         }
-        let contents = std::fs::read_to_string(dir.join(file.ok_or("missing_profile_csv")?)).map_err(|_| "unreadable_profile_csv")?;
         let mut lines = contents.lines();
         let headings = lines.next().ok_or("empty_profile_csv")?.split(',').collect::<Vec<_>>();
         let wanted = [

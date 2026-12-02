@@ -74,7 +74,8 @@ pub fn c42_report(flips: f64) -> String {
     let run = ms(C42_OWN) + ms(C42_UNREACHED) + ms(C42_REST) + ms(C42_RERECORD);
     let waits = (0..5).map(|p| c(2 * p + 1)).sum::<u64>() as f64 / flips;
     let closed = SUBMIT_CALLS.load(Ordering::Relaxed).saturating_sub(SUBMIT_EMPTY.load(Ordering::Relaxed)) as f64 / flips;
-    format!(
+    let holder = exec::c42x_report(flips, super::super::tune::core2_c42());
+    let line = format!(
         "committer batch-slot waits ms a flip (tune core2_c42 {}): in run {:.2} (own pieces {:.2}, unreached {:.2}, give-back rests {:.2}, re-records {:.2}), elsewhere {:.2}; waits a flip {:.1}; batches the committer closed a flip {:.1}",
         super::super::tune::core2_c42(),
         run,
@@ -85,7 +86,8 @@ pub fn c42_report(flips: f64) -> String {
         ms(C42_ELSE),
         waits,
         closed
-    )
+    );
+    if holder.is_empty() { line } else { format!("{line}; {holder}") }
 }
 
 fn sc_add(i: usize, t0: u64) {
@@ -180,6 +182,7 @@ pub fn reset() {
     for c in C42.iter() {
         c.store(0, Ordering::Relaxed);
     }
+    exec::c42x_reset();
 }
 
 /// K6 for the `core2` line: the time of the submits on an empty open batch (their count is in

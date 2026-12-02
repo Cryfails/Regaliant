@@ -6792,6 +6792,11 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
     if specs.is_empty() || DEVICE_LOST.load(Ordering::Relaxed) {
         return;
     }
+    if super::tune::core2_c42() >= 2 {
+        for (seq, s) in &specs {
+            c42_note_waits(*seq, s);
+        }
+    }
     let fail = |e: String, name: &str| {
         if lose_device() {
             crate::error!("gpu[{name}]: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
@@ -11961,6 +11966,11 @@ fn submitter_thread(lane: usize) {
                 specs.push((seq, s));
             }
         }
+        if super::tune::core2_c42() >= 2 {
+            for (seq, s) in &specs {
+                c42_note_waits(*seq, s);
+            }
+        }
         if lanes {
             // Replay on this lane while the other lane replays its group; the
             // submissions stay in sequence order (a ticket per group).
@@ -12544,6 +12554,8 @@ struct Slot {
     desc_pool: vk::DescriptorPool,
     /// Sequence number of the slot's last batch (0: none).
     seq: u64,
+    /// Lane SLT (`tune core2_c42` 2 and up): when the committer pushed the slot's last batch.
+    c42_at: Option<std::time::Instant>,
     /// Timestamp queries around each dispatch (DS_PROFILE_GPU=1).
     queries: vk::QueryPool,
     /// The batch's own timestamps (`batch_stamps`): its start and end
@@ -12718,6 +12730,7 @@ impl Slot {
                 fence: c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?,
                 desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_LIMITS[0]).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
                 seq: 0,
+                c42_at: None,
                 queries: if profiling() {
                     c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS * MAX_TIMED), None).map_err(|e| e.to_string())?
                 } else {
@@ -15175,6 +15188,106 @@ thread_local! {
 /// Lane C42: this thread's total batch-slot wait (ns, count) so far.
 pub(crate) fn c42_slot() -> (u64, u64) {
     C42_SLOT.with(|c| c.get())
+}
+
+/// Lane SLT (`tune core2_c42` 2 and up, counting): the committer's batch-slot waits by who holds the waited
+/// batch. Indices: see the `X_` constants; the last four (levels 3 and 4) are free slots picked, slots made,
+/// slots now and the cap.
+static C42X: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+const X_NOSUB_NS: usize = 0;
+const X_NOSUB_N: usize = 1;
+const X_DONE_NS: usize = 2;
+const X_DONE_N: usize = 3;
+const X_BUSY_NS: usize = 4;
+const X_BUSY_N: usize = 5;
+const X_DEPTH: usize = 6;
+const X_AGE: usize = 7;
+const X_AGE_N: usize = 8;
+const X_DURING: usize = 9;
+const X_NONE_DONE: usize = 10;
+const X_XW: usize = 11;
+const X_CW: usize = 12;
+const X_SLOTS: usize = 13;
+const X_WAITS: usize = 14;
+const X_AT_CAP: usize = 15;
+const X_LEAD: usize = 16;
+/// The latest main-queue batch (sequence, value) that waits on the compute timeline, and the latest that
+/// waits for CPU effects (`c42_note_waits`; the latest only, so the counts they give are a lower bound).
+static C42_XW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static C42_CW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Lane SLT: zeroes the holder counters (`profile reset`; not the two notes).
+pub(crate) fn c42x_reset() {
+    for c in C42X.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Lane SLT (level 2 and up): notes a spec's waits on the compute timeline and on CPU effects.
+fn c42_note_waits(seq: u64, s: &SubmitSpec) {
+    if s.on_c {
+        return;
+    }
+    if s.xwait > 0 {
+        C42_XW[0].store(seq, Ordering::Relaxed);
+        C42_XW[1].store(s.xwait, Ordering::Relaxed);
+    }
+    if s.cpu_wait > 0 {
+        C42_CW[0].store(seq, Ordering::Relaxed);
+        C42_CW[1].store(s.cpu_wait, Ordering::Relaxed);
+    }
+}
+
+/// Lane SLT: what was read when the committer began to wait for a slot.
+struct C42Pre {
+    seq: u64,
+    v0: u64,
+    sub: bool,
+    gpu_done: bool,
+    on_c: bool,
+    slots: usize,
+    at_cap: bool,
+    lead_refused: bool,
+    xw: bool,
+    cw: bool,
+    age_us: Option<u64>,
+}
+
+/// Lane SLT: the ring part of the line (levels 3 and 4: SLT.3).
+fn c42x_ring_report(_flips: f64, _lvl: u64) -> String {
+    String::new()
+}
+
+/// Lane SLT: the part of the `core2` line for the holder counters (empty below level 2).
+pub(crate) fn c42x_report(flips: f64, lvl: u64) -> String {
+    if lvl < 2 {
+        return String::new();
+    }
+    let x = |i: usize| C42X[i].load(Ordering::Relaxed);
+    let ms = |i: usize| x(i) as f64 / 1e6 / flips;
+    let n = |i: usize| x(i) as f64 / flips;
+    let mean = |s: usize, k: u64| if k == 0 { 0.0 } else { x(s) as f64 / k as f64 };
+    let mut out = format!(
+        "committer slot waits by holder a flip (tune core2_c42 {}): not submitted {:.1} ({:.2} ms), GPU done {:.1} ({:.2} ms), GPU not done {:.1} ({:.2} ms; batches from the GPU's last done to the waited one (mean) {:.1}, the waited batch's age (mean) {:.0} us, batches the GPU completed during the wait (mean) {:.1}, waits with none completed {:.1}, a batch ahead waiting on the compute queue {:.1}, on CPU effects {:.1}); committer slots at a wait (mean) {:.1}, waits at the slot cap {:.1}, waits where the lead rule refused a new slot {:.1}",
+        lvl,
+        n(X_NOSUB_N),
+        ms(X_NOSUB_NS),
+        n(X_DONE_N),
+        ms(X_DONE_NS),
+        n(X_BUSY_N),
+        ms(X_BUSY_NS),
+        mean(X_DEPTH, x(X_BUSY_N)),
+        mean(X_AGE, x(X_AGE_N)),
+        mean(X_DURING, x(X_BUSY_N)),
+        n(X_NONE_DONE),
+        n(X_XW),
+        n(X_CW),
+        mean(X_SLOTS, x(X_WAITS)),
+        n(X_AT_CAP),
+        n(X_LEAD)
+    );
+    out.push_str(&c42x_ring_report(flips, lvl));
+    out
 }
 /// The same per queue: name -> [read-check ns, count, slot ns, count].
 static QUEUE_WAITS: Mutex<Option<HashMap<String, [u64; 4]>>> = Mutex::new(None);
@@ -18878,6 +18991,8 @@ impl Exec {
                 // is then the releaser's bookkeeping, `SLOT_LAG`.)
                 let gpu_done = (if slot.on_c { ctx().batch_value_c() } else { ctx().batch_value() }) >= slot.seq;
                 let tw = super::timeline::wait_start(super::flightrec::W_SLOT);
+                let c42_lvl = super::tune::core2_c42();
+                let c42p = (c42_lvl >= 2 && self.c42_committer()).then(|| self.c42_before(slot, c42_lvl, gpu_done));
                 if !wait_released(slot, Some(std::time::Duration::from_secs(3))) && !super::shutting_down() && !DEVICE_LOST.load(Ordering::Relaxed) {
                     crate::warn!("gpu[{}]: waiting > 3 s for a free batch slot (batch {}, done {}; held {}, past {})", self.name, slot.seq, done_seq(), self.held, self.past);
                     wait_released(slot, None);
@@ -18891,6 +19006,47 @@ impl Exec {
                     let (n, k) = c.get();
                     c.set((n + t.elapsed().as_nanos() as u64, k + 1));
                 });
+                if let Some(p) = c42p {
+                    // (Lane SLT: the wait by holder; counts only.)
+                    let ns = t.elapsed().as_nanos() as u64;
+                    let a = |i: usize, v: u64| {
+                        C42X[i].fetch_add(v, Ordering::Relaxed);
+                    };
+                    if !p.sub {
+                        a(X_NOSUB_NS, ns);
+                        a(X_NOSUB_N, 1);
+                    } else if p.gpu_done {
+                        a(X_DONE_NS, ns);
+                        a(X_DONE_N, 1);
+                    } else {
+                        a(X_BUSY_NS, ns);
+                        a(X_BUSY_N, 1);
+                        a(X_DEPTH, p.seq.saturating_sub(p.v0));
+                        if let Some(u) = p.age_us {
+                            a(X_AGE, u);
+                            a(X_AGE_N, 1);
+                        }
+                        let now = if p.on_c { ctx().batch_value_c() } else { ctx().batch_value() };
+                        let during = now.saturating_sub(p.v0);
+                        a(X_DURING, during);
+                        if during == 0 {
+                            a(X_NONE_DONE, 1);
+                        }
+                        if p.xw {
+                            a(X_XW, 1);
+                        }
+                        if p.cw {
+                            a(X_CW, 1);
+                        }
+                    }
+                    a(X_SLOTS, p.slots as u64);
+                    a(X_WAITS, 1);
+                    if p.at_cap {
+                        a(X_AT_CAP, 1);
+                    } else if p.lead_refused {
+                        a(X_LEAD, 1);
+                    }
+                }
                 if place_census_mode() == 2 {
                     C2_SLOT.with(|c| c.set(true));
                 }
@@ -19104,6 +19260,48 @@ impl Exec {
     /// Creates the current slot when the rotation reached one not made yet
     /// (`tune slots` raised): it is used before the batch begins (homes of
     /// index buffers are kept by the slot their draw records into).
+    /// Lane SLT: whether this executor is the committer's (the gfx CP recording for core2).
+    fn c42_committer(&self) -> bool {
+        self.name == "gpu-gfx" && super::tune::core2() != 0 && !self.deferred && !self.held && !self.past
+    }
+
+    /// Lane SLT: the most slots the committer may rotate over at a `core2_c42` level.
+    fn c42_cap(&self, lvl: u64) -> usize {
+        (if lvl >= 4 {
+            40
+        } else if lvl >= 3 {
+            24
+        } else {
+            MAX_SLOTS
+        })
+        .min(self.slot_limit)
+    }
+
+    /// Lane SLT (level 2 and up, reads only): the state when the committer starts to wait for `slot`.
+    fn c42_before(&self, slot: &Slot, lvl: u64, gpu_done: bool) -> C42Pre {
+        use crate::hle::libs::videoout::{QUEUED_FLIP, READY_FLIP};
+        let t0 = std::time::Instant::now();
+        let c = ctx();
+        let v0 = if slot.on_c { c.batch_value_c() } else { c.batch_value() };
+        let sub = *SUBMITTED.lock() >= slot.seq;
+        let slots = self.slots.len();
+        let lead = QUEUED_FLIP.load(Ordering::Relaxed).saturating_sub(READY_FLIP.load(Ordering::Relaxed));
+        let inr = |s: u64| s > v0 && s <= slot.seq;
+        C42Pre {
+            seq: slot.seq,
+            v0,
+            sub,
+            gpu_done,
+            on_c: slot.on_c,
+            slots,
+            at_cap: slots >= self.c42_cap(lvl),
+            lead_refused: super::tune::slot_lead() != 0 && lead > super::tune::slot_lead(),
+            xw: inr(C42_XW[0].load(Ordering::Relaxed)) && c.batch_value_c() < C42_XW[1].load(Ordering::Relaxed),
+            cw: inr(C42_CW[0].load(Ordering::Relaxed)) && CPU_SIGNALED.load(Ordering::Relaxed) < C42_CW[1].load(Ordering::Relaxed),
+            age_us: slot.c42_at.map(|t| t0.duration_since(t).as_micros() as u64),
+        }
+    }
+
     fn ensure_slot(&mut self) {
         if self.cur == self.slots.len() {
             match Slot::new(self.family, self.xfamily, self.cfamily) {
@@ -19452,6 +19650,10 @@ impl Exec {
             let _ = seq;
             Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
+        if super::tune::core2_c42() >= 2 && self.c42_committer() {
+            // (Lane SLT: when the committer pushed this slot's batch.)
+            self.slots[i].c42_at = Some(std::time::Instant::now());
+        }
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
         }

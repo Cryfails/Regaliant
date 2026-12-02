@@ -53,6 +53,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use iced_x86::code_asm::*;
+
+use crate::gpu::native_observe::{self as obs, U, Tag, code::{disposition, kind}, visibility as vis};
+
 /// Flips a non-zero read holds a record.
 pub const HOLD_FLIPS: u32 = 2;
 /// Records a slot covers (dword index of the first word; the title's arrays have 75,000).
@@ -119,24 +123,61 @@ pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
 /// pre-pass for a frame (a wall missing, what is behind it drawn instead: the user's 0.1.0
 /// videos of 2026-11-14).
 pub extern "sysv64" fn read_wait(r10: u64) {
+    read_wait_inner(r10, None);
+}
+
+extern "sysv64" fn read_wait_observed(r10: u64, observed: &mut DepthObservation) {
+    read_wait_inner(r10, obs::detail().then_some(observed));
+}
+
+#[inline(always)]
+fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
     if ARRAY.load(Ordering::Acquire) == 0 && ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // (Batches submitted from now on are noted; earlier ones are found by their ranges.)
         let seq = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES).unwrap_or(0);
         let _ = ARRAY_SEQ.compare_exchange(u64::MAX, seq, Ordering::AcqRel, Ordering::Acquire);
         crate::gpu::titlemap::note_title_read(r10, ARRAY_BYTES);
     }
-    let Some(seq) = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES) else { return };
-    if seq <= crate::gpu::exec::done_now() {
+    let Some(seq) = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES) else {
+        if let Some(o) = observed {
+            o.result = vis::NO_PENDING;
+        }
+        return;
+    };
+    let done = crate::gpu::exec::done_now();
+    if let Some(o) = observed.as_deref_mut() {
+        o.pending_seq = seq;
+        o.completed = done;
+        o.result = vis::ALREADY_COMPLETE;
+    }
+    if seq <= done {
         return;
     }
     let t = std::time::Instant::now();
     let gr = crate::gpu::flightrec::gpu_read_begin();
+    let start = observed.is_some().then(obs::now);
     let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+    let elapsed = start.map(|start| obs::now().saturating_sub(start));
     crate::gpu::flightrec::guest_gpu_read(gr);
     READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
-    READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited = t.elapsed();
+    READ_WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if !ok {
         READ_WAITS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if let (Some(o), Some(elapsed)) = (observed, elapsed) {
+        o.elapsed = elapsed;
+        o.result = wait_result(ok, waited);
+    }
+}
+
+fn wait_result(ok: bool, waited: std::time::Duration) -> u64 {
+    if ok {
+        vis::WAITED
+    } else if waited >= std::time::Duration::from_millis(100) {
+        vis::TIMED_OUT
+    } else {
+        vis::NOT_COMPLETED
     }
 }
 
@@ -203,16 +244,16 @@ fn rd64(a: u64) -> Option<u64> {
 
 /// The view masks of `set` in `ctx`'s table at `slots`: (address, bytes) each, and the set's
 /// object count.
-fn masks_of(set: u64, ctx: u64, slots: &[Option<u64>]) -> (Vec<(u64, u64)>, u64) {
-    let (Some(objs), Some(idx), Some(tab)) = (rd64(set + 0x38), rd32(set + 0x198), rd64(ctx + 0x58)) else { return (Vec::new(), 0) };
+fn masks_of(set: u64, ctx: u64, slots: &[Option<u64>]) -> (Vec<(u64, u64)>, Option<u64>) {
+    let (Some(objs), Some(idx), Some(tab)) = (rd64(set + 0x38), rd32(set + 0x198), rd64(ctx + 0x58)) else { return (Vec::new(), None) };
     if objs == 0 || tab == 0 || !crate::gpu::cp::guest_readable(objs + 100, 2) {
-        return (Vec::new(), 0);
+        return (Vec::new(), None);
     }
     let count = unsafe { std::ptr::read_volatile((objs + 100) as *const u16) } as u64;
     let bytes = count.div_ceil(32).max(1) * 4;
     let block = idx as u64 * 0x2d0 + tab;
     let v = slots.iter().flatten().filter(|&&k| k < 0x2d0 / 8).filter_map(|&k| rd64(block + 8 * k)).filter(|&m| m != 0).map(|m| (m, bytes)).collect();
-    (v, count)
+    (v, Some(count))
 }
 
 /// Whether the walks wait (the `maskwait` control command; on by default).
@@ -269,7 +310,77 @@ fn mask_env() {
     });
 }
 
-fn wait_masks(masks: &[(u64, u64)]) {
+struct WalkObservation {
+    site: u64,
+    entry: u64,
+    ranges: [u64; 2],
+}
+
+impl WalkObservation {
+    fn entry(site: u64) -> Self {
+        let entry = if obs::level() != 0 && obs::detail() {
+            vis::range(0, site, vis::WALK_ENTRY, U, U, disposition::OBSERVED)
+        } else {
+            0
+        };
+        Self { site, entry, ranges: [0; 2] }
+    }
+
+    fn inputs(&self, set: u64, ctx: u64, descriptor: u64, count: Option<u64>) {
+        if self.entry != 0 {
+            obs::words(self.entry, vis::WALK_INPUT, &[set, ctx, descriptor, count.unwrap_or(U)]);
+        }
+    }
+
+    fn gap(&self, reason: u64) {
+        if self.entry != 0 {
+            obs::emit(Tag::Gap, self.entry, [reason, self.site, kind::SIDE_EFFECT, U, U, U, U, U]);
+        }
+    }
+
+    fn extents(&mut self, masks: &[(u64, u64)]) {
+        if self.entry == 0 {
+            return;
+        }
+        for (i, &(base, bytes)) in masks.iter().enumerate() {
+            if base.checked_add(bytes).is_some() {
+                self.ranges[i] = vis::range(self.entry, self.site, vis::WALK_EXTENT, base, bytes, disposition::UNPROVEN);
+            } else {
+                self.gap(vis::RANGE_UNKNOWN);
+            }
+        }
+        if masks.is_empty() {
+            self.gap(vis::RANGE_UNKNOWN);
+            self.wait(masks, vis::WALK_DECISION, U, 0, vis::NO_RANGE);
+        }
+    }
+
+    fn start(&self) -> Option<u64> {
+        (self.entry != 0).then(obs::now)
+    }
+
+    fn wait(&self, masks: &[(u64, u64)], reason: u64, seq: u64, elapsed: u64, result: u64) {
+        if self.entry == 0 {
+            return;
+        }
+        let (base, bytes) = if let &[(base, bytes)] = masks { (base, bytes) } else { (U, U) };
+        let queue = if reason == vis::QUEUE_CATCH_UP { crate::gpu::GFX as u64 } else { U };
+        let id = obs::emit(Tag::Wait, self.entry, [reason, queue, seq, kind::SIDE_EFFECT, base, bytes, elapsed, result]);
+        if id != 0 {
+            for range in self.ranges.into_iter().filter(|&range| range != 0) {
+                obs::words(range, vis::WAIT_LINK, &[id]);
+            }
+        }
+    }
+
+    fn port_read(&self, evidence: u64, base: u64, bytes: u64) {
+        if self.entry != 0 {
+            vis::range(self.entry, self.site, evidence, base, bytes, disposition::OBSERVED);
+        }
+    }
+}
+
+fn wait_masks(masks: &[(u64, u64)], walk: &WalkObservation) {
     if crate::gpu::tune::title_wb() != 0 {
         // (The title table's census: ranges the title reads, `titlemap::note_title_read`.)
         for &(m, n) in masks {
@@ -278,6 +389,9 @@ fn wait_masks(masks: &[(u64, u64)]) {
     }
     mask_env();
     if !MASK_WAIT_ON.load(Ordering::Relaxed) {
+        if !masks.is_empty() {
+            walk.wait(masks, vis::WALK_DECISION, U, 0, vis::DISABLED);
+        }
         return;
     }
     // (Only when every mask is blank, as a cull's output reads before it is written, and not
@@ -294,11 +408,12 @@ fn wait_masks(masks: &[(u64, u64)]) {
         let l = LOAD_FLIP.load(Ordering::Relaxed);
         l != 0 && flip < l + LOAD_WINDOW_FLIPS
     };
-    let sub = MASK_WAIT_SUB.load(Ordering::Relaxed) && in_window && !recorded && !masks.is_empty() && (all || masks.iter().all(|&(m, n)| bytes_blank(m, n)));
+    let sub = MASK_WAIT_SUB.load(Ordering::Relaxed) && in_window && !recorded && !masks.is_empty() && (all || masks.iter().all(|&(m, n)| bytes_blank(m, n, walk)));
     let sub = sub && {
         let known = !all && MASK_KNOWN.load(Ordering::Relaxed) && masks.iter().all(|&(m, _)| known_blank(m, flip));
         if known {
             MASK_SUB_WAITS[3].fetch_add(1, Ordering::Relaxed);
+            walk.wait(masks, vis::WALK_DECISION, U, 0, vis::TRUSTED_BLANK);
         }
         !known
     };
@@ -308,19 +423,29 @@ fn wait_masks(masks: &[(u64, u64)]) {
     if sub {
         let t = std::time::Instant::now();
         let gr = crate::gpu::flightrec::gpu_read_begin();
+        let start = walk.start();
         let w = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
         match w {
-            None => caught = true,
+            None => {
+                caught = true;
+                walk.wait(masks, vis::QUEUE_CATCH_UP, U, 0, vis::ALREADY_COMPLETE);
+            }
             Some(ok) => {
                 caught = ok;
                 MASK_SUB_WAITS[0].fetch_add(1, Ordering::Relaxed);
                 MASK_SUB_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let mut result = vis::WAITED;
                 if !ok {
                     MASK_SUB_WAITS[2].fetch_add(1, Ordering::Relaxed);
-                    if t.elapsed() >= std::time::Duration::from_millis(100) {
+                    result = wait_result(false, t.elapsed());
+                    if result == vis::TIMED_OUT {
                         MASK_SUB_WAITS[4].fetch_add(1, Ordering::Relaxed);
                     }
+                }
+                if let Some(elapsed) = elapsed {
+                    walk.wait(masks, vis::QUEUE_CATCH_UP, U, elapsed, result);
                 }
             }
         }
@@ -329,18 +454,27 @@ fn wait_masks(masks: &[(u64, u64)]) {
     if let Some(seq) = latest.filter(|&s| s > crate::gpu::exec::done_now()) {
         let t = std::time::Instant::now();
         let gr = crate::gpu::flightrec::gpu_read_begin();
+        let start = walk.start();
         let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+        let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
         MASK_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        MASK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let waited = t.elapsed();
+        MASK_WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
         if !ok {
             MASK_WAITS[2].fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(elapsed) = elapsed {
+            walk.wait(masks, vis::WRITER, seq, elapsed, wait_result(ok, waited));
+        }
+    } else if !masks.is_empty() {
+        let result = if latest.is_some() { vis::ALREADY_COMPLETE } else { vis::NO_PENDING };
+        walk.wait(masks, vis::WRITER, latest.unwrap_or(U), 0, result);
     }
     // (Still blank once the CP had taken up the submissions before the walk and the writes
     // landed: an empty pass, known for a while. Requiring no backlog at all marked few in steady
     // play, where the CP is rarely idle: run -142932.)
-    if sub && caught && masks.iter().all(|&(m, n)| bytes_blank(m, n)) {
+    if sub && caught && masks.iter().all(|&(m, n)| bytes_blank(m, n, walk)) {
         for &(m, _) in masks {
             note_known_blank(m, flip);
         }
@@ -384,61 +518,100 @@ pub static DECAL_WAIT: AtomicU64 = AtomicU64::new(1);
 /// The title's draws of one static section's decals (eboot+0xa20cae, past the walk's early out:
 /// rdi the section, rsi the render context): wait for the GPU's writes of the section's decal mask.
 pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::DECAL);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx) = (r(7), r(6));
     DECAL_WAITS[0].fetch_add(1, Ordering::Relaxed);
     let mode = DECAL_WAIT.load(Ordering::Relaxed);
-    let (Some(tab), Some(idx), Some(info)) = (rd64(ctx + 0x58), rd32(set + 0x198), rd64(set + 0x40)) else { return };
+    let (Some(tab), Some(idx), Some(info)) = (rd64(ctx + 0x58), rd32(set + 0x198), rd64(set + 0x40)) else {
+        walk.inputs(set, ctx, U, None);
+        walk.extents(&[]);
+        return;
+    };
     if tab == 0 || info == 0 {
+        walk.inputs(set, ctx, info, None);
+        walk.extents(&[]);
         return;
     }
-    let (Some(mask), Some(count)) = (rd64(tab + 0x160 + idx as u64 * 0x2d0), rd32(info)) else { return };
+    let (mask, count) = (rd64(tab + 0x160 + idx as u64 * 0x2d0), rd32(info));
+    walk.inputs(set, ctx, info, count.map(u64::from));
+    let (Some(mask), Some(count)) = (mask, count) else {
+        walk.extents(&[]);
+        return;
+    };
     if mask == 0 || count == 0 {
+        walk.extents(&[]);
         return;
     }
     let bytes = (count as u64).div_ceil(32) * 4;
+    let masks = [(mask, bytes)];
+    walk.extents(&masks);
     if mode >= 2 {
         let gr = crate::gpu::flightrec::gpu_read_begin();
-        let _ = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        let start = walk.start();
+        let caught = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
+        let elapsed = start.map(|start| obs::now().saturating_sub(start));
         crate::gpu::flightrec::guest_gpu_read(gr);
+        if let Some(elapsed) = elapsed {
+            let (elapsed, result) = match caught {
+                None => (0, vis::ALREADY_COMPLETE),
+                Some(true) => (elapsed, vis::WAITED),
+                Some(false) => (elapsed, vis::NOT_COMPLETED),
+            };
+            walk.wait(&masks, vis::QUEUE_CATCH_UP, U, elapsed, result);
+        }
     }
     if mode >= 1 {
         match crate::gpu::exec::pending_writes(mask, bytes) {
             Some(seq) if seq > crate::gpu::exec::done_now() => {
                 let t = std::time::Instant::now();
                 let gr = crate::gpu::flightrec::gpu_read_begin();
+                let start = walk.start();
                 let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+                let elapsed = start.map(|start| obs::now().saturating_sub(start));
                 crate::gpu::flightrec::guest_gpu_read(gr);
                 DECAL_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                DECAL_WAITS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let waited = t.elapsed();
+                DECAL_WAITS[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                 if !ok {
                     DECAL_WAITS[3].fetch_add(1, Ordering::Relaxed);
                 }
+                if let Some(elapsed) = elapsed {
+                    walk.wait(&masks, vis::WRITER, seq, elapsed, wait_result(ok, waited));
+                }
             }
-            Some(_) => {}
+            Some(seq) => walk.wait(&masks, vis::WRITER, seq, 0, vis::ALREADY_COMPLETE),
             None => {
                 DECAL_WAITS[4].fetch_add(1, Ordering::Relaxed);
+                walk.wait(&masks, vis::WRITER, U, 0, vis::NO_PENDING);
             }
         }
+    } else {
+        walk.wait(&masks, vis::WALK_DECISION, U, 0, vis::DISABLED);
     }
     // (Read in place: an allocation a walk, in normal play, for this counter only, and a count
     // read from guest memory unbounded; the release review of 2026-11-20 night.)
-    if mask_blank(mask, count as u64) {
+    if mask_blank(mask, count as u64, &walk) {
         DECAL_WAITS[5].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Whether the `n` bytes at `m` (at most 8 KiB) are all zero, read in place.
-fn bytes_blank(m: u64, n: u64) -> bool {
+fn bytes_blank(m: u64, n: u64, walk: &WalkObservation) -> bool {
     if n == 0 || n > 8192 || !crate::gpu::cp::guest_readable(m, n) {
         return false;
     }
     let b = unsafe { std::slice::from_raw_parts(m as *const u8, n as usize) };
-    b.iter().all(|&x| x == 0)
+    if walk.entry == 0 {
+        return b.iter().all(|&x| x == 0);
+    }
+    let first = b.iter().position(|&x| x != 0);
+    walk.port_read(vis::PORT_BYTES_BLANK, m, first.map_or(n, |i| i as u64 + 1));
+    first.is_none()
 }
 
 /// Whether the first `count` bits at `m` (at most 65,536) are all clear, read in place.
-fn mask_blank(m: u64, count: u64) -> bool {
+fn mask_blank(m: u64, count: u64, walk: &WalkObservation) -> bool {
     if count == 0 || count > 1 << 16 {
         return false;
     }
@@ -447,7 +620,15 @@ fn mask_blank(m: u64, count: u64) -> bool {
         return false;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
-    w.iter().enumerate().all(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 } == 0)
+    let clear = |(k, &x): (usize, &u64)| {
+        x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 } == 0
+    };
+    if walk.entry == 0 {
+        return w.iter().enumerate().all(clear);
+    }
+    let first = w.iter().enumerate().position(|item| !clear(item));
+    walk.port_read(vis::PORT_MASK_BLANK, m, 8 * first.map_or(words, |i| i + 1) as u64);
+    first.is_none()
 }
 
 /// Diagnosis (`DS_CULLREAD_DIAG`): per view mask (its address), the bits the culls' walk found;
@@ -460,22 +641,26 @@ static MASK_CMP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static WALKED_WORDS: parking_lot::Mutex<Option<std::collections::HashMap<u64, (Vec<u64>, f64)>>> = parking_lot::Mutex::new(None);
 static MASK_CMP_DRAW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn mask_words(m: u64, count: u64) -> Option<Vec<u64>> {
+fn mask_words(m: u64, count: u64, walk: &WalkObservation) -> Option<Vec<u64>> {
     let words = count.div_ceil(64) as usize;
     if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return None;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
-    Some(w.iter().enumerate().map(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).collect())
+    let values = w.iter().enumerate().map(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).collect();
+    walk.port_read(vis::PORT_DIAG_WORDS, m, 8 * words as u64);
+    Some(values)
 }
 
-fn mask_bits(m: u64, count: u64) -> u64 {
+fn mask_bits(m: u64, count: u64, walk: &WalkObservation) -> u64 {
     let words = count.div_ceil(64) as usize;
     if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return 0;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
-    w.iter().enumerate().map(|(k, &x)| (x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).count_ones() as u64).sum()
+    let bits = w.iter().enumerate().map(|(k, &x)| (x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).count_ones() as u64).sum();
+    walk.port_read(vis::PORT_DIAG_BITS, m, 8 * words as u64);
+    bits
 }
 
 fn diag_on() -> bool {
@@ -486,15 +671,23 @@ fn diag_on() -> bool {
 /// The title's index culls of one object set (eboot+0xa1f560, its entry: rdi the set, rsi the
 /// render context, rdx the cull pass's descriptor): the view mask they walk.
 pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::VIEW_CULL);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, desc) = (r(7), r(6), r(2));
-    let (Some(kind), Some(idx)) = (rd32(desc + 0x44), rd32(desc + 0x48)) else { return };
+    let (Some(kind), Some(idx)) = (rd32(desc + 0x44), rd32(desc + 0x48)) else {
+        walk.inputs(set, ctx, desc, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32)]);
-    wait_masks(&masks);
+    walk.inputs(set, ctx, desc, count);
+    walk.extents(&masks);
+    wait_masks(&masks, &walk);
     if diag_on() {
         if let Some(&(m, _)) = masks.first() {
-            WALKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, mask_bits(m, count));
-            if let Some(w) = mask_words(m, count) {
+            WALKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, mask_bits(m, count.unwrap_or(0), &walk));
+            if let Some(w) = mask_words(m, count.unwrap_or(0), &walk) {
                 WALKED_WORDS.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, (w, crate::log::elapsed_ms()));
             }
         }
@@ -505,16 +698,29 @@ pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
 /// render context, rdx the draw pass's descriptor, whose +8 is the cull pass's): the view mask and
 /// the source pass mask they walk.
 pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::VIEW_READ);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
-    let Some(cull) = rd64(draw + 8).filter(|&c| c != 0) else { return };
-    let (Some(kind), Some(idx), Some(pass)) = (rd32(cull + 0x44), rd32(cull + 0x48), rd32(draw + 0x20)) else { return };
+    let Some(cull) = rd64(draw + 8).filter(|&c| c != 0) else {
+        walk.inputs(set, ctx, draw, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
+    let (Some(kind), Some(idx), Some(pass)) = (rd32(cull + 0x44), rd32(cull + 0x48), rd32(draw + 0x20)) else {
+        walk.inputs(set, ctx, draw, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), READ_PASS_SLOT.get(pass as usize).copied().flatten()]);
-    wait_masks(&masks);
+    walk.inputs(set, ctx, draw, count);
+    walk.extents(&masks);
+    wait_masks(&masks, &walk);
     if diag_on() {
         if let Some(&(m, _)) = masks.first() {
             if let Some(b) = WALKED.lock().as_mut().and_then(|w| w.remove(&m)) {
-                MASK_CMP[(b != mask_bits(m, count)) as usize].fetch_add(1, Ordering::Relaxed);
+                MASK_CMP[(b != mask_bits(m, count.unwrap_or(0), &walk)) as usize].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -548,17 +754,25 @@ pub(crate) extern "sysv64" fn observe_draw(regs: *const u64, _arg: u32) {
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.
 pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
+    let mut walk = WalkObservation::entry(vis::VIEW_DRAW);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
-    let (Some(kind), Some(idx)) = (rd32(draw + 0x20), rd32(draw + 0x24)) else { return };
+    let (Some(kind), Some(idx)) = (rd32(draw + 0x20), rd32(draw + 0x24)) else {
+        walk.inputs(set, ctx, draw, None);
+        walk.gap(vis::DESCRIPTOR_UNKNOWN);
+        walk.extents(&[]);
+        return;
+    };
     let cull = rd64(draw + 8).unwrap_or(0);
     let cull_slot = if cull != 0 { rd32(cull + 0x44).zip(rd32(cull + 0x48)).and_then(|(k, i)| mask_slot(k, i as i32)) } else { None };
-    let (masks, _) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), cull_slot]);
-    wait_masks(&masks);
+    let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), cull_slot]);
+    walk.inputs(set, ctx, draw, count);
+    walk.extents(&masks);
+    wait_masks(&masks, &walk);
     if diag_on() && cull_slot.is_some() {
         let (cm, count) = masks_of(set, ctx, &[cull_slot]);
-        if let Some(&(m, _)) = cm.first() {
-            let now = mask_words(m, count);
+        if let (Some(&(m, _)), Some(count)) = (cm.first(), count) {
+            let now = mask_words(m, count, &walk);
             let g = WALKED_WORDS.lock();
             if let (Some((then, at)), Some(now)) = (g.as_ref().and_then(|t| t.get(&m)), now) {
                 let changed: u32 = then.iter().zip(now.iter()).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>() + (then.len() != now.len()) as u32;
@@ -571,105 +785,303 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
     }
 }
 
-/// The code inserted before the read (registers kept, flags clobbered: the displaced `cmp`
-/// sets them; the red zone stepped over): first the wait (`read_wait`, called with every
-/// caller-saved register and the SSE state kept, only when r10 is not the known array or a
-/// batch writing it has not completed), then the hold. `counter` counts the held reads.
+/// The original hold followed by the displaced comparison on an unarmed boot.
 pub fn hold_code(counter: u64) -> Vec<u8> {
-    use iced_x86::code_asm::*;
-    let (tab, flip, one) = hold_addrs();
-    let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
-    let wait = read_wait as *const () as usize as u64;
-    let asm = || -> Result<Vec<u8>, IcedError> {
+    let assemble = || -> Result<Vec<u8>, IcedError> {
         let mut a = CodeAssembler::new(64)?;
-        let mut zero = a.create_label();
-        let mut done_l = a.create_label();
-        let mut slow = a.create_label();
-        let mut hold = a.create_label();
-        a.lea(rsp, ptr(rsp - 0x80))?;
-        a.push(rax)?;
-        a.push(rcx)?;
-        a.push(rdx)?;
-        // The wait: nothing to do while r10 is the known array and its latest writer completed.
-        a.mov(rax, array)?;
-        a.cmp(r10, qword_ptr(rax))?;
-        a.jne(slow)?;
-        a.mov(rax, array_seq)?;
-        a.mov(rax, qword_ptr(rax))?;
-        a.mov(rcx, done)?;
-        a.cmp(rax, qword_ptr(rcx))?;
-        a.jbe(hold)?;
-        a.set_label(&mut slow)?;
-        // `read_wait(r10)`: the other caller-saved registers, rbx and rbp (the stack's
-        // alignment), the SSE state.
-        for r in [rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
-            a.push(r)?;
+        hold_body(&mut a, counter, false, None)?;
+        a.assemble(0)
+    };
+    assemble().expect("culling read hold: assembly")
+}
+
+#[repr(C)]
+struct DepthObservation {
+    array: u64,
+    index: u64,
+    gate_seq: u64,
+    completed: u64,
+    pending_seq: u64,
+    elapsed: u64,
+    result: u64,
+    port_dwords: u64,
+    held: u64,
+}
+
+const DEPTH_FRAME: i32 = std::mem::size_of::<DepthObservation>() as i32;
+const GATE_SEQ: i32 = std::mem::offset_of!(DepthObservation, gate_seq) as i32;
+const COMPLETED: i32 = std::mem::offset_of!(DepthObservation, completed) as i32;
+const PENDING_SEQ: i32 = std::mem::offset_of!(DepthObservation, pending_seq) as i32;
+const ELAPSED: i32 = std::mem::offset_of!(DepthObservation, elapsed) as i32;
+const DEPTH_RESULT: i32 = std::mem::offset_of!(DepthObservation, result) as i32;
+const PORT_DWORDS: i32 = std::mem::offset_of!(DepthObservation, port_dwords) as i32;
+const HELD: i32 = std::mem::offset_of!(DepthObservation, held) as i32;
+
+// Preserve x87, SSE and any enabled AVX or AVX-512 state. Compute the standard
+// XSAVE layout at boot. Hosts without extended vector state use the old frame.
+#[derive(Clone, Copy)]
+struct VectorState {
+    mask: u32,
+    bytes: i32,
+}
+
+fn vector_state() -> Option<VectorState> {
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+
+    if __cpuid(1).ecx & (1 << 27) == 0 {
+        return None;
+    }
+    let mask = unsafe { _xgetbv(0) } as u32 & 0xe7;
+    if mask & !3 == 0 {
+        return None;
+    }
+    let mut bytes = 576;
+    for feature in [2, 5, 6, 7] {
+        if mask & (1 << feature) != 0 {
+            let layout = __cpuid_count(0xd, feature);
+            bytes = bytes.max(layout.ebx + layout.eax);
         }
-        a.mov(rbp, rsp)?;
+    }
+    Some(VectorState { mask, bytes: bytes as i32 })
+}
+
+fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+    if let Some(state) = state {
+        a.and(rsp, -64)?;
+        a.sub(rsp, (state.bytes + 63) & !63)?;
+        for offset in (512..576).step_by(8) {
+            a.mov(qword_ptr(rsp + offset), 0)?;
+        }
+        a.mov(eax, state.mask)?;
+        a.xor(edx, edx)?;
+        a.xsave64(ptr(rsp))?;
+    } else {
         a.and(rsp, -16)?;
         a.sub(rsp, 512)?;
         a.fxsave64(ptr(rsp))?;
-        a.mov(rdi, r10)?;
-        a.mov(rax, wait)?;
-        a.call(rax)?;
+    }
+    Ok(())
+}
+
+fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+    if let Some(state) = state {
+        a.mov(eax, state.mask)?;
+        a.xor(edx, edx)?;
+        a.xrstor64(ptr(rsp))?;
+    } else {
         a.fxrstor64(ptr(rsp))?;
-        a.mov(rsp, rbp)?;
-        for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
-            a.pop(r)?;
-        }
-        a.set_label(&mut hold)?;
-        a.cmp(rbx, HOLD_LEN as i32)?;
-        a.jae(done_l)?;
-        // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
-        a.mov(rax, HASH)?;
-        a.imul_2(rax, r10)?;
-        a.shr(rax, 64 - SLOT_BITS)?;
-        a.shl(rax, HOLD_BITS)?;
-        a.add(rax, rbx)?;
-        a.mov(rdx, tab)?;
-        a.lea(rdx, ptr(rdx + rax * 8))?;
-        a.mov(rcx, flip)?;
-        a.mov(ecx, dword_ptr(rcx))?;
-        a.mov(eax, dword_ptr(r10 + rbx * 4))?;
-        a.test(eax, eax)?;
-        a.jz(zero)?;
-        // Seen: (flip << 32) | r10's low half.
-        a.shl(rcx, 32)?;
-        a.mov(eax, r10d)?;
-        a.or(rax, rcx)?;
-        a.mov(qword_ptr(rdx), rax)?;
-        a.jmp(done_l)?;
-        a.set_label(&mut zero)?;
-        // Only a blank record (the clear's state; a culled object's record keeps its other
-        // words) ...
-        a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
-        a.jnz(done_l)?;
-        // ... read non-zero lately in the same array.
-        a.mov(rax, qword_ptr(rdx))?;
-        a.test(rax, rax)?;
-        a.jz(done_l)?;
-        a.cmp(eax, r10d)?;
-        a.jne(done_l)?;
-        a.shr(rax, 32)?;
-        a.sub(ecx, eax)?;
-        a.cmp(ecx, HOLD_FLIPS as i32)?;
-        a.ja(done_l)?;
-        a.mov(rax, counter)?;
-        a.lock().inc(qword_ptr(rax))?;
-        a.mov(r10, one)?;
-        a.lea(rax, ptr(rbx * 4))?;
-        a.sub(r10, rax)?;
-        a.set_label(&mut done_l)?;
-        a.pop(rdx)?;
-        a.pop(rcx)?;
-        a.pop(rax)?;
-        a.lea(rsp, ptr(rsp + 0x80))?;
-        a.assemble(0)
+    }
+    Ok(())
+}
+
+/// Replacement for the fingerprinted compare. At zero it replays the
+/// original insert and the displaced bytes.
+pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>, u64), IcedError> {
+    let mut a = CodeAssembler::new(64)?;
+    let mut original = a.create_label();
+    let mut exit = a.create_label();
+    let state = vector_state();
+
+    // Both branches overwrite the incoming flags at the title comparison.
+    a.lea(rsp, ptr(rsp - 0x80))?;
+    a.push(rax)?;
+    a.mov(rax, crate::gpu::tune::native_observe_word() as u64)?;
+    a.cmp(qword_ptr(rax), 0)?;
+    a.jz(original)?;
+    a.pop(rax)?;
+
+    a.lea(rsp, ptr(rsp - DEPTH_FRAME))?;
+    a.mov(qword_ptr(rsp), r10)?;
+    a.mov(qword_ptr(rsp + 8), rbx)?;
+    for offset in [GATE_SEQ, COMPLETED, PENDING_SEQ] {
+        a.mov(qword_ptr(rsp + offset), -1)?;
+    }
+    a.mov(qword_ptr(rsp + ELAPSED), 0)?;
+    a.mov(qword_ptr(rsp + DEPTH_RESULT), vis::FAST as i32)?;
+    a.mov(qword_ptr(rsp + PORT_DWORDS), 0)?;
+    a.mov(qword_ptr(rsp + HELD), 0)?;
+
+    hold_body(&mut a, counter, true, state)?;
+    let mut compare_ip = a.create_label();
+    a.set_label(&mut compare_ip)?;
+    a.db(compare)?;
+    a.pushfq()?;
+    for r in [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, rbp] {
+        a.push(r)?;
+    }
+    a.mov(rbp, rsp)?;
+    save_vector(&mut a, state)?;
+    a.lea(rdi, ptr(rbp + 88))?;
+    a.lea(rsi, ptr(r10 + rbx * 4))?;
+    a.mov(rdx, qword_ptr(rbp + 80))?;
+    a.shr(rdx, 6)?;
+    a.and(edx, 1)?;
+    a.mov(rax, record_depth as *const () as u64)?;
+    a.call(rax)?;
+    restore_vector(&mut a, state)?;
+    a.mov(rsp, rbp)?;
+    for r in [rbp, r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax] {
+        a.pop(r)?;
+    }
+    a.popfq()?;
+    a.lea(rsp, ptr(rsp + DEPTH_FRAME + 0x80))?;
+    a.jmp(exit)?;
+
+    a.set_label(&mut original)?;
+    a.pop(rax)?;
+    a.lea(rsp, ptr(rsp + 0x80))?;
+    hold_body(&mut a, counter, false, None)?;
+    a.db(compare)?;
+    a.set_label(&mut exit)?;
+    a.nop()?;
+    let built = a.assemble_options(0, iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)?;
+    let offset = built.label_ip(&compare_ip)?;
+    Ok((built.inner.code_buffer, offset))
+}
+
+extern "sysv64" fn record_depth(o: &DepthObservation, effective: u64, zero: u64) {
+    if !obs::detail() {
+        return;
+    }
+    let start = obs::now();
+    let logical = o.array.wrapping_add(o.index.wrapping_mul(4));
+    let id = vis::range(0, vis::DEPTH, vis::TITLE_COMPARE, logical, 4, disposition::OBSERVED);
+    if id == 0 {
+        return;
+    }
+    // Effective address, zero predicate, held flag, original array, dword index.
+    obs::words(id, vis::DEPTH_COMPARE, &[effective, zero, o.held, o.array, o.index]);
+    // Inline array sequence, checked completion bound, slow-path candidate, outcome.
+    obs::words(id, vis::DEPTH_WRITER, &[o.gate_seq, o.completed, o.pending_seq, o.result]);
+    if o.result == vis::WAITED || o.result == vis::TIMED_OUT || o.result == vis::NOT_COMPLETED {
+        obs::emit(Tag::Wait, id, [vis::WRITER, U, o.pending_seq, kind::DRAW, logical, 4, o.elapsed, o.result]);
+    }
+    if o.port_dwords != 0 {
+        vis::range(id, vis::DEPTH, vis::PORT_READ, logical, o.port_dwords * 4, disposition::OBSERVED);
+    }
+    // Callback body only. The trampoline and this row add further cost.
+    obs::words(id, vis::DEPTH_COST, &[obs::now().saturating_sub(start)]);
+}
+
+/// With an observation frame, the caller already stepped over the red zone.
+fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>) -> Result<(), IcedError> {
+    let (tab, flip, one) = hold_addrs();
+    let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
+    let wait = if observed {
+        read_wait_observed as *const () as u64
+    } else {
+        read_wait as *const () as u64
     };
-    asm().expect("culling read hold: assembly")
+    let mut zero = a.create_label();
+    let mut done_l = a.create_label();
+    let mut slow = a.create_label();
+    let mut hold = a.create_label();
+    if !observed {
+        a.lea(rsp, ptr(rsp - 0x80))?;
+    }
+    a.push(rax)?;
+    a.push(rcx)?;
+    a.push(rdx)?;
+    // The wait: nothing to do while r10 is the known array and its latest writer completed.
+    a.mov(rax, array)?;
+    a.cmp(r10, qword_ptr(rax))?;
+    a.jne(slow)?;
+    a.mov(rax, array_seq)?;
+    a.mov(rax, qword_ptr(rax))?;
+    a.mov(rcx, done)?;
+    if observed {
+        a.mov(rcx, qword_ptr(rcx))?;
+        a.mov(qword_ptr(rsp + 24 + GATE_SEQ), rax)?;
+        a.mov(qword_ptr(rsp + 24 + COMPLETED), rcx)?;
+        a.cmp(rax, rcx)?;
+    } else {
+        a.cmp(rax, qword_ptr(rcx))?;
+    }
+    a.jbe(hold)?;
+    a.set_label(&mut slow)?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + DEPTH_RESULT), -1)?;
+    }
+    // `read_wait(r10)`: the other caller-saved registers, rbx and rbp (the stack's
+    // alignment), the SSE state.
+    for r in [rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
+        a.push(r)?;
+    }
+    a.mov(rbp, rsp)?;
+    save_vector(a, xstate)?;
+    a.mov(rdi, r10)?;
+    if observed {
+        a.lea(rsi, ptr(rbp + 88))?;
+    }
+    a.mov(rax, wait)?;
+    a.call(rax)?;
+    restore_vector(a, xstate)?;
+    a.mov(rsp, rbp)?;
+    for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
+        a.pop(r)?;
+    }
+    a.set_label(&mut hold)?;
+    a.cmp(rbx, HOLD_LEN as i32)?;
+    a.jae(done_l)?;
+    // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
+    a.mov(rax, HASH)?;
+    a.imul_2(rax, r10)?;
+    a.shr(rax, 64 - SLOT_BITS)?;
+    a.shl(rax, HOLD_BITS)?;
+    a.add(rax, rbx)?;
+    a.mov(rdx, tab)?;
+    a.lea(rdx, ptr(rdx + rax * 8))?;
+    a.mov(rcx, flip)?;
+    a.mov(ecx, dword_ptr(rcx))?;
+    a.mov(eax, dword_ptr(r10 + rbx * 4))?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 1)?;
+    }
+    a.test(eax, eax)?;
+    a.jz(zero)?;
+    // Seen: (flip << 32) | r10's low half.
+    a.shl(rcx, 32)?;
+    a.mov(eax, r10d)?;
+    a.or(rax, rcx)?;
+    a.mov(qword_ptr(rdx), rax)?;
+    a.jmp(done_l)?;
+    a.set_label(&mut zero)?;
+    // Only a blank record (the clear's state; a culled object's record keeps its other
+    // words) ...
+    a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
+    a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
+    a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
+    a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 5)?;
+    }
+    a.jnz(done_l)?;
+    // ... read non-zero lately in the same array.
+    a.mov(rax, qword_ptr(rdx))?;
+    a.test(rax, rax)?;
+    a.jz(done_l)?;
+    a.cmp(eax, r10d)?;
+    a.jne(done_l)?;
+    a.shr(rax, 32)?;
+    a.sub(ecx, eax)?;
+    a.cmp(ecx, HOLD_FLIPS as i32)?;
+    a.ja(done_l)?;
+    a.mov(rax, counter)?;
+    a.lock().inc(qword_ptr(rax))?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + HELD), 1)?;
+    }
+    a.mov(r10, one)?;
+    a.lea(rax, ptr(rbx * 4))?;
+    a.sub(r10, rax)?;
+    a.set_label(&mut done_l)?;
+    a.pop(rdx)?;
+    a.pop(rcx)?;
+    a.pop(rax)?;
+    if !observed {
+        a.lea(rsp, ptr(rsp + 0x80))?;
+    }
+    Ok(())
 }
 
 /// Diagnosis: per flip, each array's reads, zeros and holds; mode 2's sampled holds (still 0,

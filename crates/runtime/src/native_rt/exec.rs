@@ -1554,6 +1554,13 @@ fn frame_bucket(subs: u64) -> u8 {
 
 fn take_owners() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_TAKE_OWNERS").ok().as_deref(), Some("1" | "2")))
+}
+
+/// `DS_NATIVE_TAKE_OWNERS=1` counts too the pages a take with no look would copy (a map entry a
+/// page read: the run slows to 6-9 flips a second); `=2` leaves that count out.
+fn take_owners_blind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_OWNERS").ok().as_deref() == Some("1"))
 }
 
@@ -2531,9 +2538,34 @@ const ARM_LEVEL_MAX: u8 = 6;
 /// The brake: past this many faults the host answered on armed pages since the last round (16
 /// flips), the title is rewriting memory armed as quiet (the boot and the level loads made ~13,000
 /// in 5 s, each stopping the whole process, runs -003339, -003749): every window disarmed and none
-/// armed for `ARM_PAUSE_FLIPS`.
-const ARM_FAULT_BRAKE: u64 = 256;
-const ARM_PAUSE_FLIPS: u64 = 600;
+/// armed for `ARM_PAUSE_FLIPS`. At 256 it fired every time arming came back in play (276-829
+/// faults in the round, the windows the title writes now and then armed again together), so
+/// arming was off for most of play; with no brake the faults in play were under one a flip and
+/// none for minutes, and the level load's ~41 a flip cost it nothing to see (NATIVE-FINDINGS.md
+/// 2026-12-02, run -114535). Now a storm's brake only (256 a flip), back soon after: the walk
+/// +11% against the old brake (256 a round, 600 flips' pause), runs -115109 and -115434.
+const ARM_FAULT_BRAKE: u64 = 4096;
+const ARM_PAUSE_FLIPS: u64 = 128;
+
+/// `DS_NATIVE_ARM_BRAKE=<n>`: the brake's limit (`ARM_FAULT_BRAKE` by default).
+fn arm_brake() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_ARM_BRAKE").ok().and_then(|v| v.parse().ok()).unwrap_or(ARM_FAULT_BRAKE))
+}
+
+/// `DS_NATIVE_ARM_CENSUS=1` (diagnosis): the faults the host answered on armed pages, drained from
+/// its ring at each arming round, counted by the engine allocator owning the page and by the
+/// faulting instruction; reported every 640 flips.
+fn arm_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_ARM_PAUSE=<n>`: the brake's pause in flips (`ARM_PAUSE_FLIPS` by default).
+fn arm_pause() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_ARM_PAUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(ARM_PAUSE_FLIPS))
+}
 
 /// Exact write-backs: a translation's store marks, in front end 2's form: a store tests its page's
 /// touched bit before setting it, and the lanes marking one map word combine their bits through
@@ -7786,8 +7818,9 @@ struct XStats {
     /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
     t_kinds: [Duration; 16],
     /// `take_owners`: the takes by the engine allocator owning their pages: looks, looks that
-    /// found pages written, pages copied.
-    take_by_owner: HashMap<(u8, u8), [u64; 5]>,
+    /// found pages written, pages copied, pages read, pages a take with no look would copy, looks
+    /// of a window looked at before in the same flip, and of those the ones finding writes.
+    take_by_owner: HashMap<(u8, u8), [u64; 7]>,
     /// The gathers' pages since the last report: summed over the gathers, and each flip's
     /// distinct ones summed.
     gath_sum: u64,
@@ -7801,6 +7834,11 @@ struct XStats {
     arms_lost: u64,
     disarms: u64,
     arm_brakes: u64,
+    /// `arm_census`: the faults by owner and by faulting instruction since the last report.
+    arm_fault_owner: HashMap<u8, u64>,
+    arm_fault_rip: HashMap<u64, u64>,
+    /// `arm_census`: the most faults in one round (16 flips) since the last report.
+    arm_fault_peak: u64,
     arm_late_pages: u64,
     /// Takes' copies that put pending labels back (`Run::pending_labels`).
     label_overlays: u64,
@@ -7833,6 +7871,8 @@ struct XStats {
     /// `DS_NATIVE_TAKE_OWNERS=1`: each page's last copy as a blind take would make it (the look
     /// clock then): the pages a take copying what its commands read, with no look, would copy.
     blind_clock: HashMap<u64, u64>,
+    /// `take_owners`: each window's flip of its last look.
+    look_frame: HashMap<u64, u64>,
     /// Submissions ended since the last flip (`take_owners`: where in its frame a take falls).
     subs_in_frame: u64,
     /// The ops' time by queue: the first 8 queues met, in the order met (`run_op`), for whether
@@ -9165,17 +9205,17 @@ impl Run {
             }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
-                let mut by: HashMap<u8, [[u64; 5]; 4]> = HashMap::new();
+                let mut by: HashMap<u8, [[u64; 7]; 4]> = HashMap::new();
                 for ((o, b), c) in self.stats.take_by_owner.drain() {
-                    let e = by.entry(o).or_insert([[0; 5]; 4]);
-                    for k in 0..5 {
+                    let e = by.entry(o).or_insert([[0; 7]; 4]);
+                    for k in 0..7 {
                         e[b as usize][k] += c[k];
                     }
                 }
-                let mut v: Vec<(u8, [[u64; 5]; 4])> = by.into_iter().collect();
+                let mut v: Vec<(u8, [[u64; 7]; 4])> = by.into_iter().collect();
                 v.sort_by_key(|(_, e)| std::cmp::Reverse(e.iter().map(|x| x[3]).sum::<u64>()));
-                let parts: Vec<String> = v.iter().take(10).map(|(o, e)| format!("{}: {}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), (0..4).map(|b| format!("{:.0}/{:.0}/{:.0}/{:.0}/{:.0}", e[b][0] as f64 / fl, e[b][1] as f64 / fl, e[b][2] as f64 / fl, e[b][3] as f64 / fl, e[b][4] as f64 / fl)).collect::<Vec<_>>().join(" | "))).collect();
-                crate::info!("native exec: the takes by allocator, a flip over the last {} flips, by the submission's place in its frame (first | 2nd-4th | 5th-11th | later: looks, of them finding writes, pages copied, pages the takes' ranges read, pages a take with no look would copy): {}", fl as u64, parts.join("; "));
+                let parts: Vec<String> = v.iter().take(10).map(|(o, e)| format!("{}: {}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), (0..4).map(|b| format!("{:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}", e[b][0] as f64 / fl, e[b][1] as f64 / fl, e[b][2] as f64 / fl, e[b][3] as f64 / fl, e[b][4] as f64 / fl, e[b][5] as f64 / fl, e[b][6] as f64 / fl)).collect::<Vec<_>>().join(" | "))).collect();
+                crate::info!("native exec: the takes by allocator, a flip over the last {} flips, by the submission's place in its frame (first | 2nd-4th | 5th-11th | later: looks, of them finding writes, pages copied, pages the takes' ranges read, pages a take with no look would copy, looks of a window looked at before in the same flip, of those finding writes): {}", fl as u64, parts.join("; "));
                 if self.stats.blind_clock.len() > 4_000_000 {
                     self.stats.blind_clock.clear();
                 }
@@ -9519,14 +9559,14 @@ impl Run {
                 }
                 let o = crate::engine::owner(p0 << 12);
                 let mut blind = 0u64;
-                for p in p0..p1.min(p0 + 65536) {
+                for p in (p0..p1.min(p0 + 65536)).filter(|_| take_owners_blind()) {
                     let c = self.stats.blind_clock.entry(p).or_insert(0);
                     if *c < req {
                         blind += 1;
                         *c = now;
                     }
                 }
-                let e = self.stats.take_by_owner.entry((o, b)).or_insert([0; 5]);
+                let e = self.stats.take_by_owner.entry((o, b)).or_insert([0; 7]);
                 e[3] += p1 - p0;
                 e[4] += blind;
             }
@@ -9611,9 +9651,15 @@ impl Run {
                 }
                 if take_owners() {
                     let b = frame_bucket(self.stats.subs_in_frame);
-                    let e = self.stats.take_by_owner.entry((crate::engine::owner(w0 << 12), b)).or_insert([0; 5]);
+                    // (A look of a window looked at before in this flip: the engine wrote it again
+                    // between two of the flip's takes when it finds writes.)
+                    let f = self.flips;
+                    let again = self.stats.look_frame.insert(w0 >> sh, f) == Some(f);
+                    let e = self.stats.take_by_owner.entry((crate::engine::owner(w0 << 12), b)).or_insert([0; 7]);
                     e[0] += 1;
                     e[1] += (!w.is_empty()) as u64;
+                    e[5] += again as u64;
+                    e[6] += (again && !w.is_empty()) as u64;
                 }
                 for p in w {
                     if p >= w0 && p < w1 {
@@ -9697,7 +9743,7 @@ impl Run {
         if take_owners() {
             for &p in &pages {
                 let b = frame_bucket(self.stats.subs_in_frame);
-                self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 5])[2] += 1;
+                self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 7])[2] += 1;
             }
         }
         let c = LOOK_CLOCK.load(Ordering::SeqCst);
@@ -10129,8 +10175,26 @@ impl Run {
         let f = crate::hosted::armed_faults();
         let df = f.saturating_sub(self.arm_faults_seen);
         self.arm_faults_seen = f;
-        if df > ARM_FAULT_BRAKE {
-            self.arm_pause_until = self.flips + ARM_PAUSE_FLIPS;
+        if arm_census() {
+            let mut got = Vec::new();
+            let whole = crate::hosted::drain_faults(&mut got);
+            self.stats.arm_fault_peak = self.stats.arm_fault_peak.max(df);
+            for &(page, _, rip) in &got {
+                *self.stats.arm_fault_owner.entry(crate::engine::owner(page)).or_insert(0) += 1;
+                *self.stats.arm_fault_rip.entry(rip).or_insert(0) += 1;
+            }
+            if self.flips % 640 == 0 {
+                let names = crate::engine::names();
+                let mut o: Vec<(u8, u64)> = self.stats.arm_fault_owner.drain().collect();
+                o.sort_by_key(|e| std::cmp::Reverse(e.1));
+                let mut r: Vec<(u64, u64)> = self.stats.arm_fault_rip.drain().collect();
+                r.sort_by_key(|e| std::cmp::Reverse(e.1));
+                let n: u64 = o.iter().map(|e| e.1).sum();
+                crate::info!("native exec: armed windows' faults in the last 640 flips: {n}, at most {} in a round of 16 ({}armed now {}); by owner: {}; by instruction: {}", std::mem::take(&mut self.stats.arm_fault_peak), if whole { "" } else { "the ring overflowed, " }, self.win_armed.iter().map(|w| w.count_ones()).sum::<u32>(), o.iter().take(10).map(|(k, c)| format!("{} {c}", names.get(k).cloned().unwrap_or_else(|| format!("owner {k}")))).collect::<Vec<_>>().join(", "), r.iter().take(16).map(|(k, c)| format!("{} {c}", if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(k) { crate::exception::describe_guest(*k) } else { crate::exception::host_symbol(*k) })).collect::<Vec<_>>().join(", "));
+            }
+        }
+        if df > arm_brake() {
+            self.arm_pause_until = self.flips + arm_pause();
             let before = self.stats.disarms;
             self.disarm_all();
             self.stats.arm_brakes += 1;

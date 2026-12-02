@@ -63,7 +63,9 @@ impl Sample {
         let epoch = word >> 32;
         let slot = &SAMPLES.get().unwrap()[word as u32 as usize];
         let _ = slot.fetch_update(Relaxed, Relaxed, |prior| {
-            (prior >> 32 == epoch && prior as u32 != Stage::WithMembers as u32)
+            // Replays can finish out of order. Keep the furthest evidence.
+            let previous = prior as u32;
+            (prior >> 32 == epoch && previous != Stage::WithMembers as u32 && previous < status as u32)
                 .then_some((epoch << 32) | status as u64)
         });
     }

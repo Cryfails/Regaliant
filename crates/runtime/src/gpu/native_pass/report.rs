@@ -68,7 +68,7 @@ fn record_late(
     counts: &[AtomicU64; LATE_FIELDS], epoch: u64, site: WriterSite, sources: u8, error: Option<Reject>,
 ) {
     let base = (site as usize) * LATE_STRIDE;
-    let bump = |i| {
+    let bump = |i: usize| {
         let _ = counts[base + i].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
             (word >> 32 == epoch && word as u32 != u32::MAX).then(|| word + 1)
         });

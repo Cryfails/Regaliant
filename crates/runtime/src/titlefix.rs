@@ -208,10 +208,14 @@ const FIXES: &[Fix] = &[
         name: "view masks walked after the GPU's writes (draws)",
         offset: 0xa1f290,
         from: (6, 0x7658a7ca3bc5a22c),
-        change: Change::Hook { at: 0, handler: crate::cullread::mask_wait_draw },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cullread::observe_draw,
+            legacy: Some(LegacyHook { handler: crate::cullread::mask_wait_draw, only_with: None }),
+        },
         kind: "title timing",
         why: "the draws walked the GPU's frustum culling masks before our GPU's writes landed",
-        only_with: None,
+        only_with: Some("@native_observe"),
     },
     // ... and the static sections' decal draws (eboot+0xa20cae, `mov eax,[rdi+198h]`, past the
     // walk's early out) wait for the GPU's writes of the section's decal mask (`cullread::
@@ -628,10 +632,14 @@ const FIXES: &[Fix] = &[
         name: "static meshes on the CPU draw path",
         offset: 0xa21e6c,
         from: (11, 0xd65451942f7c6b6b),
-        change: Change::Hook { at: 0, handler: crate::cpudraw::handoff_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cpudraw::observe_handoff,
+            legacy: Some(LegacyHook { handler: crate::cpudraw::handoff_hook, only_with: Some("DS_CPU_DRAW_PATH|DS_CPUDRAW_CENSUS") }),
+        },
         kind: "rendering path (diagnosis)",
         why: "the census of the title's static mesh hand-off, or its items on the CPU draw path (DS_CPU_DRAW_PATH=1)",
-        only_with: Some("DS_CPU_DRAW_PATH|DS_CPUDRAW_CENSUS"),
+        only_with: Some("@native_observe"),
     },
     // The same function's epilogue (`add rsp,68h; pop rbx`): `DS_CPU_DRAW_PATH` 3 and 4 give
     // an item it handed off to the CPU draw path too (`cpudraw::epilogue_hook`; 4 loses
@@ -640,10 +648,14 @@ const FIXES: &[Fix] = &[
         name: "static meshes on both draw paths",
         offset: 0xa222a8,
         from: (5, 0xf107f2dab9ac2fc1),
-        change: Change::Hook { at: 0, handler: crate::cpudraw::epilogue_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cpudraw::observe_collector,
+            legacy: Some(LegacyHook { handler: crate::cpudraw::epilogue_hook, only_with: Some("DS_CPU_DRAW_PATH") }),
+        },
         kind: "rendering path (diagnosis)",
         why: "static mesh items the title hands to its GPU-driven batches are given to its CPU draw path too",
-        only_with: Some("DS_CPU_DRAW_PATH"),
+        only_with: Some("@native_observe"),
     },
     // The end of the Agc library's command-buffer init (eboot+0x1d0a4fb,
     // `mov dword ptr [rax+30h],0`: rax the buffer object, rsi its begin, rdx
@@ -652,10 +664,14 @@ const FIXES: &[Fix] = &[
         name: "engine map (command buffers)",
         offset: 0x1d0a4fb,
         from: (7, 0xea3ec3f71d77b206),
-        change: Change::Hook { at: 0, handler: crate::engine::cb_init_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::engine::observe_cb_init,
+            legacy: Some(LegacyHook { handler: crate::engine::cb_init_hook, only_with: Some("DS_KCO") }),
+        },
         kind: "engine map (read only)",
         why: "the port learns the command buffers' extents (the GPU arena's coherence census)",
-        only_with: Some("DS_KCO"),
+        only_with: Some("@native_observe"),
     },
     // The CPU draw path's per-model adders (eboot+0xab4210 a chosen LOD's items, eboot+0xab4040
     // a model whole; both `push rbp; mov rbp,rsp; push r15`) and its loop over a pass's model
@@ -665,37 +681,53 @@ const FIXES: &[Fix] = &[
         name: "cpu draw census (LOD items)",
         offset: 0xab4210,
         from: (6, 0x82d75a35aabe38aa),
-        change: Change::Hook { at: 0, handler: crate::cpudraw::lod_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cpudraw::observe_lod,
+            legacy: Some(LegacyHook { handler: crate::cpudraw::lod_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
+        },
         kind: "diagnosis (read only)",
         why: "the port lists the models the CPU draw path walks by LOD",
-        only_with: Some("DS_CPUDRAW_CENSUS"),
+        only_with: Some("@native_observe"),
     },
     Fix {
         name: "cpu draw census (items added)",
         offset: 0xabac10,
         from: (6, 0x82d75b35aabe3a5d),
-        change: Change::Hook { at: 0, handler: crate::cpudraw::added_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cpudraw::observe_added,
+            legacy: Some(LegacyHook { handler: crate::cpudraw::added_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
+        },
         kind: "diagnosis (read only)",
         why: "the port lists the items the CPU draw path puts in its draw lists",
-        only_with: Some("DS_CPUDRAW_CENSUS"),
+        only_with: Some("@native_observe"),
     },
     Fix {
         name: "cpu draw census (listed models)",
         offset: 0xab4e7d,
         from: (8, 0xf726edfbb3111c5b),
-        change: Change::Hook { at: 0, handler: crate::cpudraw::listed_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cpudraw::observe_listed,
+            legacy: Some(LegacyHook { handler: crate::cpudraw::listed_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
+        },
         kind: "diagnosis (read only)",
         why: "the port lists the models of the CPU draw path's per-pass lists",
-        only_with: Some("DS_CPUDRAW_CENSUS"),
+        only_with: Some("@native_observe"),
     },
     Fix {
         name: "cpu draw census (whole models)",
         offset: 0xab4040,
         from: (6, 0x82d75a35aabe38aa),
-        change: Change::Hook { at: 0, handler: crate::cpudraw::whole_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::cpudraw::observe_whole,
+            legacy: Some(LegacyHook { handler: crate::cpudraw::whole_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
+        },
         kind: "diagnosis (read only)",
         why: "the port lists the models the CPU draw path takes whole",
-        only_with: Some("DS_CPUDRAW_CENSUS"),
+        only_with: Some("@native_observe"),
     },
     // A per-frame simulation stepped by 1/the display's refresh rate whatever the frame took
     // (eboot+0xe6f180: `vdivss xmm0,xmm0,[rax+28h]` at +0xe6f1f4, then `mov rax,[rbx+0F8h]`):
@@ -718,10 +750,14 @@ const FIXES: &[Fix] = &[
         name: "frame submits (diagnosis)",
         offset: 0x911d60,
         from: (6, 0x82d75b35aabe3a5d),
-        change: Change::Hook { at: 0, handler: crate::gamestep::submit_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::gamestep::observe_frame_submit,
+            legacy: Some(LegacyHook { handler: crate::gamestep::submit_hook, only_with: Some("DS_PACE_PAIR|DS_FLIGHTREC") }),
+        },
         kind: "diagnosis",
         why: "logs each frame's submit beside the frame steps",
-        only_with: Some("DS_PACE_PAIR|DS_FLIGHTREC"),
+        only_with: Some("@native_observe"),
     },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application
@@ -902,6 +938,9 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
     crate::jobidle::set_image(p.base, p.image.len());
+    if observe_boot {
+        crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
+    }
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
         let (observe, legacy, mut site) = match &f.change {

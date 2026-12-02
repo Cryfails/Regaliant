@@ -19,7 +19,8 @@
 //! public sources, see docs/PROVENANCE.md); every writer here emits exactly that
 //! many bytes, and returns the address of its first packet (0 on failure).
 
-use super::agc::{alloc_dw, pm4_hdr};
+use super::agc::{alloc_dw, alloc_dw_observed, cb as cb_field, pm4_hdr};
+use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
 
@@ -129,9 +130,74 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     if emit_census() {
         EMITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if obs::level() != 0 && obs::detail() {
+        return emit_observed(cb, dw);
+    }
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+    }
+    p
+}
+
+fn writer_kind(dw: &[u32]) -> (u64, Option<u64>) {
+    let opcode = dw.first().map_or(0, |&hdr| (hdr >> 8) & 0xff);
+    let (kind, target) = match opcode {
+        op::DRAW_INDEX_2 => (code::kind::DRAW, sceAgcDcbDrawIndex as *const ()),
+        op::DRAW_INDEX_AUTO => (code::kind::DRAW, sceAgcDcbDrawIndexAuto as *const ()),
+        op::DRAW_INDEX_OFFSET_2 => (code::kind::DRAW, sceAgcDcbDrawIndexOffset as *const ()),
+        op::DRAW_INDEX_INDIRECT => (code::kind::DRAW, sceAgcDcbDrawIndexIndirect as *const ()),
+        op::DRAW_INDIRECT => (code::kind::DRAW, sceAgcDcbDrawIndirect as *const ()),
+        op::DRAW_INDIRECT_MULTI => (code::kind::DRAW, sceAgcDcbDrawIndirectMulti as *const ()),
+        op::DRAW_INDEX_INDIRECT_MULTI => (code::kind::DRAW, sceAgcDcbDrawIndexIndirectMulti as *const ()),
+        op::NOP if matches!(dw.get(1..3), Some([DS_MAGIC, pop::DRAW_INDEX_MULTI_INSTANCED])) => {
+            (code::kind::DRAW, sceAgcDcbDrawIndexMultiInstanced as *const ())
+        }
+        op::DISPATCH_DIRECT => (code::kind::DISPATCH, sceAgcCbDispatch as *const ()),
+        op::DISPATCH_INDIRECT if dw.len() == 3 => (code::kind::DISPATCH, sceAgcDcbDispatchIndirect as *const ()),
+        op::DISPATCH_INDIRECT => (code::kind::DISPATCH, sceAgcAcbDispatchIndirect as *const ()),
+        _ => return (code::kind::SIDE_EFFECT, None),
+    };
+    (kind, Some(target as u64))
+}
+
+#[inline(never)]
+fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
+    let (kind, target) = writer_kind(dw);
+    let witness = upper::callers(target);
+    let (p, grew) = alloc_dw_observed(cb, dw.len() as u32);
+    if p != 0 {
+        unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+    }
+    let width = (dw.len() as u64).checked_mul(4).unwrap_or(U);
+    let (begin, end) = if p != 0 { (p, p.checked_add(width).unwrap_or(U)) } else { (U, U) };
+    let (parent, fields) = witness.span(cb, begin, end, kind, p != 0);
+    let id = obs::emit(Tag::Span, parent, fields);
+    if id == 0 {
+        return p;
+    }
+    witness.record(id);
+    let mut args = [U; 11];
+    args[0] = width;
+    let n = dw.len().min(args.len() - 1);
+    for (arg, &dword) in args[1..n + 1].iter_mut().zip(&dw[..n]) {
+        *arg = u64::from(dword);
+    }
+    obs::words(id, code::words::ARGUMENTS, &args[..n + 1]);
+    if !grew && p == 0 {
+        return p;
+    }
+    let (bottom, top) = upper::pair64(cb, cb_field::BOTTOM as i64);
+    upper::missing(id, witness.writer_rva, &[bottom, top]);
+    if grew {
+        let cursor = if p == 0 { upper::read64(cb, cb_field::CURSOR_UP as i64) } else { p };
+        obs::emit(Tag::Buffer, id, [cb, bottom, top, cursor, U, code::buffer::POST_GROW, witness.stack.token(), U]);
+    }
+    if p != 0 {
+        obs::emit(Tag::Buffer, id, [cb, bottom, top, end, U, code::buffer::ALLOC, witness.stack.token(), U]);
+        if kind == code::kind::DRAW || kind == code::kind::DISPATCH {
+            obs::emit(Tag::Gap, id, [code::upper::NO_ACTIVATION, witness.writer_rva, kind, U, U, begin, width, 1]);
+        }
     }
     p
 }
@@ -461,6 +527,80 @@ fn context_state_dwords(operation: u32) -> u32 {
 const OK: i32 = 0;
 const ERR_INVALID: i32 = 0x8A6C_0001u32 as i32;
 
+#[inline(never)]
+fn packet_edit(cmd: u64, offset: u64, op: u64, before: &[u64], after: &[u64]) {
+    let Some(dest) = cmd.checked_add(offset) else { return };
+    let bytes = after.len() as u64 * 4;
+    if dest.checked_add(bytes).is_none() {
+        return;
+    }
+    let before = obs::words(0, code::words::PATCH_BEFORE, before);
+    let after = obs::words(0, code::words::PATCH_AFTER, after);
+    obs::emit(Tag::Patch, 0, [cmd, U, dest, U, bytes, op,
+        if before == 0 { U } else { before }, if after == 0 { U } else { after }]);
+}
+
+#[inline(always)]
+unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
+    if cmd == 0 {
+        return ERR_INVALID;
+    }
+    let observe = obs::level() != 0 && obs::detail();
+    let before = if observe { upper::pair32(cmd, 4) } else { (U, U) };
+    let (low, high) = (lo(regs), hi(regs));
+    unsafe {
+        *dw(cmd, 1) = low;
+        *dw(cmd, 2) = high;
+    }
+    if observe {
+        packet_edit(cmd, 4, code::patch::REG_ADDRESS, &[before.0, before.1], &[u64::from(low), u64::from(high)]);
+    }
+    OK
+}
+
+#[inline(always)]
+unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
+    if cmd == 0 {
+        return ERR_INVALID;
+    }
+    let observe = obs::level() != 0 && obs::detail();
+    if add {
+        let p = unsafe { dw(cmd, 3) };
+        let before = unsafe { *p };
+        let after = before + n;
+        unsafe { *p = after };
+        if observe {
+            packet_edit(cmd, 12, code::patch::REG_ADD, &[u64::from(before)], &[u64::from(after)]);
+        }
+    } else {
+        let before = if observe { upper::read32(cmd, 12) } else { U };
+        unsafe { *dw(cmd, 3) = n };
+        if observe {
+            packet_edit(cmd, 12, code::patch::REG_COUNT, &[before], &[u64::from(n)]);
+        }
+    }
+    OK
+}
+
+#[inline(always)]
+unsafe fn write_predication(packet: u64, predicate: u32, observe: bool) -> u32 {
+    let p = unsafe { dw(packet, 0) };
+    let before = unsafe { *p };
+    if before >> 30 != 3 {
+        return before;
+    }
+    let after = (before & !1) | (predicate & 1);
+    unsafe { *p = after };
+    if observe {
+        packet_edit(packet, 0, code::patch::PREDICATION, &[u64::from(before)], &[u64::from(after)]);
+    }
+    after
+}
+
+fn payload_query(addr: u64, size: u64) {
+    obs::emit(Tag::Gap, 0, [code::upper::PAYLOAD_WRITE_UNPROVEN, U, code::kind::SIDE_EFFECT, U, U, addr, size, 1]);
+}
+
 sysv! {
     // ---- queue reset / pipeline sync
     fn sceAgcDcbResetQueue(cb: u64, operation: u32, state: u32) -> u64 {
@@ -546,15 +686,15 @@ sysv! {
     fn sceAgcCbSetUcRegistersDirect(cb: u64, regs: *const u32, n: u32) -> u64 { set_regs_direct(cb, DCB, op::SET_UCONFIG_REG, regs, n) }
     fn sceAgcCbSetUcRegistersDirectGetSize(n: u32) -> u64 { 12 * n as u64 }
 
-    fn sceAgcSetCxRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); OK }
-    fn sceAgcSetShRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); OK }
-    fn sceAgcSetUcRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); OK }
-    fn sceAgcSetCxRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; OK }
-    fn sceAgcSetShRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; OK }
-    fn sceAgcSetUcRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; OK }
-    fn sceAgcSetCxRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; OK }
-    fn sceAgcSetShRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; OK }
-    fn sceAgcSetUcRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; OK }
+    fn sceAgcSetCxRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { patch_reg_addr(cmd, regs) }
+    fn sceAgcSetShRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { patch_reg_addr(cmd, regs) }
+    fn sceAgcSetUcRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { patch_reg_addr(cmd, regs) }
+    fn sceAgcSetCxRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { patch_reg_count(cmd, n, false) }
+    fn sceAgcSetShRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { patch_reg_count(cmd, n, false) }
+    fn sceAgcSetUcRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { patch_reg_count(cmd, n, false) }
+    fn sceAgcSetCxRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { patch_reg_count(cmd, n, true) }
+    fn sceAgcSetShRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { patch_reg_count(cmd, n, true) }
+    fn sceAgcSetUcRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { patch_reg_count(cmd, n, true) }
 
     // ---- index state and draws
     /// gfx9+ form: SET_UCONFIG_REG_INDEX (index 2) on VGT_INDEX_TYPE.
@@ -700,17 +840,16 @@ sysv! {
     }
     fn sceAgcSetPacketPredication(packet: u64, predicate: u32) -> i32 {
         if packet == 0 { return ERR_INVALID; }
-        let h = dw(packet, 0);
-        if *h >> 30 == 3 { *h = (*h & !1) | (predicate & 1); }
+        write_predication(packet, predicate, obs::level() != 0 && obs::detail());
         OK
     }
     fn sceAgcSetRangePredication(start: u64, end: u64, predicate: u32) -> i32 {
         if start == 0 || end < start { return ERR_INVALID; }
+        let observe = obs::level() != 0 && obs::detail();
         let mut p = start;
         while p < end {
-            let h = dw(p, 0);
-            if *h >> 30 == 3 { *h = (*h & !1) | (predicate & 1); }
-            p += 4 * packet_dwords(*h);
+            let h = write_predication(p, predicate, observe);
+            p += 4 * packet_dwords(h);
         }
         OK
     }
@@ -814,6 +953,13 @@ sysv! {
             *range = cmd + 4;
             *range.add(1) = count4 + 4;
         }
+        if obs::level() != 0 && obs::detail() {
+            if kind != 0 {
+                payload_query(cmd.checked_add(8).unwrap_or(U), count4);
+            } else if (h >> 16) & 0x3fff != 0x3fff {
+                payload_query(cmd.checked_add(4).unwrap_or(U), count4 + 4);
+            }
+        }
         OK
     }
     /// Unnamed export V++UgBtQhn0: payload address of a data packet (type 0 =
@@ -821,7 +967,11 @@ sysv! {
     /// the title (eboot+0x1d0c64e fills reserved user-data packets through it).
     fn ds_agc_get_data_packet_payload_address(out: *mut u64, cmd: u64, kind: i32) -> i32 {
         if out.is_null() || cmd == 0 { return ERR_INVALID; }
-        *out = if kind != 0 { cmd + 8 } else { cmd + 4 };
+        let addr = if kind != 0 { cmd + 8 } else { cmd + 4 };
+        *out = addr;
+        if obs::level() != 0 && obs::detail() {
+            payload_query(addr, U);
+        }
         OK
     }
     fn sceAgcSuspendPoint() -> i32 { 0 }

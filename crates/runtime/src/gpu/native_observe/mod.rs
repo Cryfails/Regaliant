@@ -1,11 +1,27 @@
 //! Native recorder shared by the observation lanes.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::{Cell, UnsafeCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
+
+pub(crate) mod report;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn initialize(boot_level: u64) {
     BOOT_LEVEL.store(boot_level, Relaxed);
+    if boot_level != 0 {
+        start_boot(boot_level);
+    }
 }
 
 pub(crate) fn boot_level() -> u64 {
@@ -22,17 +38,8 @@ pub(super) fn set_level(value: u64) -> bool {
     if value > 2 {
         return false;
     }
-    unsafe { (*super::tune::native_observe_word()).store(value, Relaxed) };
-    true
+    record_level(value)
 }
-
-use std::cell::{Cell, UnsafeCell};
-use std::marker::PhantomData;
-use std::mem::MaybeUninit;
-use std::rc::Rc;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Release, SeqCst}};
-use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) const U: u64 = u64::MAX;
 pub(crate) const WIRE_VERSION: u32 = 1;
@@ -143,7 +150,8 @@ pub(crate) fn packed_slot(stage: u64, set: u64, binding: u64, array_index: u64) 
     if stage > 0xffff || set > 0xff || binding > 0xff_ffff || array_index > 0xffff {
         return None;
     }
-    Some((stage << 48) | (set << 40) | (binding << 16) | array_index)
+    let slot = (stage << 48) | (set << 40) | (binding << 16) | array_index;
+    (slot != U).then_some(slot)
 }
 
 #[inline]
@@ -215,6 +223,7 @@ struct Drops {
 
 struct Bank {
     next: AtomicUsize,
+    claiming: AtomicUsize,
     pages: Box<[Page]>,
     drops: Drops,
 }
@@ -223,6 +232,7 @@ impl Bank {
     fn new(pages: usize) -> Self {
         Self {
             next: AtomicUsize::new(0),
+            claiming: AtomicUsize::new(0),
             pages: (0..pages).map(|_| Page::new()).collect(),
             drops: Drops::default(),
         }
@@ -320,10 +330,7 @@ pub(crate) fn scope(parent: u64) -> Scope {
             let epoch = id_epoch(parent);
             let mut cursor = CURSOR.with(Cell::get);
             if cursor.writer == NO_SLOT {
-                if DETAIL_EPOCH.load(SeqCst) != epoch {
-                    return None;
-                }
-                cursor.writer = writer_for(storage, &storage.banks[DETAIL], cursor.writer)?;
+                cursor.writer = writer_for(storage, DETAIL, epoch, false)?;
                 CURSOR.with(|c| c.set(cursor));
             }
             let live = &storage.writers[cursor.writer].scope;
@@ -353,9 +360,17 @@ pub(crate) fn current() -> u64 {
     if level() == 0 { 0 } else { PARENT.with(Cell::get) }
 }
 
-fn writer_for(storage: &Storage, bank: &Bank, writer: usize) -> Option<usize> {
-    if writer != NO_SLOT {
-        return Some(writer);
+fn writer_for(storage: &Storage, bank_id: usize, epoch: u32, flip_admitted: bool) -> Option<usize> {
+    struct Claiming<'a>(&'a AtomicUsize);
+    impl Drop for Claiming<'_> {
+        fn drop(&mut self) { self.0.fetch_sub(1, Release); }
+    }
+    let bank = &storage.banks[bank_id];
+    bank.claiming.fetch_add(1, SeqCst);
+    let _claiming = Claiming(&bank.claiming);
+    let active = if bank_id == DETAIL { &DETAIL_EPOCH } else { &HISTORY_EPOCH };
+    if !flip_admitted && active.load(SeqCst) != epoch {
+        return None;
     }
     let claimed = claim(&storage.next_writer, WRITERS);
     if claimed.is_none() {
@@ -365,13 +380,15 @@ fn writer_for(storage: &Storage, bank: &Bank, writer: usize) -> Option<usize> {
 }
 
 struct Emission<'a> {
-    live: &'a AtomicU32,
+    live: Option<&'a AtomicU32>,
     busy: &'a Cell<bool>,
 }
 
 impl Drop for Emission<'_> {
     fn drop(&mut self) {
-        self.live.store(0, SeqCst);
+        if let Some(live) = self.live {
+            live.store(0, Release);
+        }
         self.busy.set(false);
     }
 }
@@ -385,7 +402,17 @@ fn history_context(tag: Tag) -> bool {
 }
 
 pub(crate) fn emit(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
-    if level() == 0 {
+    emit_inner(tag, parent, w, false, None)
+}
+
+/// Use for boot-lifetime roots whose history must continue inside a window.
+/// Children of a history ID automatically use the history bank.
+pub(crate) fn emit_history(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
+    emit_inner(tag, parent, w, true, None)
+}
+
+fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u32, u64)>) -> u64 {
+    if flip.is_none() && level() == 0 {
         return 0;
     }
     let Some(storage) = STORAGE.get() else { return 0 };
@@ -393,12 +420,14 @@ pub(crate) fn emit(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
     let parent_epoch = id_epoch(parent);
     let parent_history = parent & HISTORY_ID != 0;
     let recording = DETAIL_RECORD.load(Relaxed);
-    let bank_id = if history_tag(tag, &w) || parent_history || (parent == 0 && recording == 0 && history_context(tag)) {
+    let bank_id = if history || history_tag(tag, &w) || parent_history || (parent == 0 && recording == 0 && history_context(tag)) {
         HISTORY
     } else {
         DETAIL
     };
-    let epoch = if bank_id == DETAIL {
+    let epoch = if let Some((epoch, _)) = flip {
+        epoch
+    } else if bank_id == DETAIL {
         if parent != 0 { parent_epoch } else { recording }
     } else {
         HISTORY_EPOCH.load(SeqCst)
@@ -414,7 +443,7 @@ pub(crate) fn emit(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
         }
         let mut cursor = CURSOR.with(Cell::get);
         if cursor.writer == NO_SLOT {
-            let Some(writer) = writer_for(storage, bank, cursor.writer) else {
+            let Some(writer) = writer_for(storage, bank_id, epoch, flip.is_some()) else {
                 busy.set(false);
                 return 0;
             };
@@ -422,15 +451,20 @@ pub(crate) fn emit(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
             CURSOR.with(|c| c.set(cursor));
         }
         let writer = &storage.writers[cursor.writer];
-        let live = &writer.live[bank_id];
-        live.store(epoch, SeqCst);
+        let pinned = bank_id == DETAIL && (flip.is_some() || writer.scope.load(Relaxed) == epoch);
+        let live = (!pinned).then(|| {
+            let live = &writer.live[bank_id];
+            live.store(epoch, SeqCst);
+            live
+        });
         let _emission = Emission { live, busy };
-        let admitted = if bank_id == HISTORY {
+        let admitted = if pinned {
+            true
+        } else if bank_id == HISTORY {
             HISTORY_EPOCH.load(SeqCst) == epoch
         } else {
-            let pinned = writer.scope.load(Relaxed) == epoch;
             let late = parent != 0 && matches!(tag, Tag::Outcome | Tag::Batch | Tag::Gap | Tag::Words);
-            pinned || (detail_epoch == epoch && DETAIL_EPOCH.load(SeqCst) == epoch && (recording == epoch || late))
+            detail_epoch == epoch && DETAIL_EPOCH.load(SeqCst) == epoch && (recording == epoch || late)
         };
         if !admitted {
             return 0;
@@ -459,8 +493,11 @@ pub(crate) fn emit(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
             page.page = index;
             page.used = 0;
         }
+        // ID bits: writer plus one [63:56], history [55], epoch [54:32],
+        // writer-local sequence [31:0]. A writer's sequence spans both banks.
         let id = ((cursor.writer as u64 + 1) << 56) | ((bank_id as u64) << 55) | ((epoch as u64) << 32) | u64::from(seq);
-        let row = Row { tick: now(), id, parent, w, epoch, tag: tag as u16, writer: cursor.writer as u16 };
+        let tick = flip.map_or_else(now, |(_, tick)| tick);
+        let row = Row { tick, id, parent, w, epoch, tag: tag as u16, writer: cursor.writer as u16 };
         bank.pages[page.page].push(page.used, row);
         page.used += 1;
         cursor.seq = seq;
@@ -486,4 +523,897 @@ pub(crate) fn words(parent: u64, kind: u64, words: &[u64]) -> u64 {
         }
     }
     first
+}
+
+const REF_US: u64 = 500;
+const REF_GAP_US: u64 = 4 * REF_US;
+const REF_CAPACITY: usize = 65_536;
+const LEVEL_CHANGES: usize = 1_024;
+
+static FLIP_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static FLIP_COUNT: AtomicU32 = AtomicU32::new(0);
+static REQUESTED: AtomicU32 = AtomicU32::new(0);
+static SAMPLING: AtomicBool = AtomicBool::new(false);
+static FIRST_FLIP: AtomicU64 = AtomicU64::new(U);
+static LAST_FLIP: AtomicU64 = AtomicU64::new(U);
+static TRAIL_FLIP: AtomicU64 = AtomicU64::new(U);
+static FIRST_TICK: AtomicU64 = AtomicU64::new(0);
+static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+static TRAIL_TICK: AtomicU64 = AtomicU64::new(0);
+static CONTROL: OnceLock<Mutex<Control>> = OnceLock::new();
+static REFERENCE: OnceLock<Mutex<Reference>> = OnceLock::new();
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    tick_before: u64,
+    flip_before: u64,
+    counts: [u64; 4],
+    flip_after: u64,
+    tick_after: u64,
+}
+
+impl Sample {
+    fn read() -> Self {
+        let tick_before = now();
+        let flip_before = super::FRAMES.load(Relaxed);
+        let counts = [
+            super::cp::DRAWS.load(Relaxed),
+            super::cp::DISPATCHES.load(Relaxed),
+            super::exec::draw::DRAWN.load(Relaxed),
+            super::exec::EXECUTED.load(Relaxed),
+        ];
+        let flip_after = super::FRAMES.load(Relaxed);
+        Self { tick_before, flip_before, counts, flip_after, tick_after: now() }
+    }
+
+    fn fields(self) -> [u64; 8] {
+        let [draw, dispatch, executed_draw, executed_dispatch] = self.counts;
+        [self.tick_before, self.flip_before, draw, dispatch, executed_draw, executed_dispatch, self.flip_after, self.tick_after]
+    }
+
+    fn stable(self) -> bool {
+        self.flip_before == self.flip_after
+    }
+}
+
+struct StatusSample {
+    before: Sample,
+    after: Sample,
+    draw: u64,
+    dispatch: u64,
+}
+
+struct Reference {
+    samples: Vec<Sample>,
+    previous: Option<Sample>,
+    stop_tick: u64,
+    capturing: bool,
+    ended: bool,
+    dropped: u64,
+}
+
+impl Reference {
+    fn new() -> Self {
+        let mut samples = vec![Sample::default(); REF_CAPACITY];
+        // Reserve the same resident buffer for every condition.
+        for sample in samples.iter_mut().step_by(64) {
+            unsafe { std::ptr::addr_of_mut!(sample.tick_before).write_volatile(0) };
+        }
+        if let Some(last) = samples.last_mut() {
+            unsafe { std::ptr::addr_of_mut!(last.tick_after).write_volatile(0) };
+        }
+        samples.clear();
+        Self { samples, previous: None, stop_tick: 0, capturing: false, ended: false, dropped: 0 }
+    }
+
+    fn push(&mut self, sample: Sample) {
+        if self.samples.len() < REF_CAPACITY {
+            self.samples.push(sample);
+        } else {
+            self.dropped += 1;
+        }
+    }
+}
+
+fn sampler() {
+    let reference = REFERENCE.get().unwrap();
+    while SAMPLING.load(Acquire) {
+        let sample = Sample::read();
+        {
+            let mut r = reference.lock().unwrap();
+            if r.capturing {
+                r.push(sample);
+                if r.stop_tick != 0 && sample.tick_before >= r.stop_tick {
+                    r.capturing = false;
+                    r.ended = true;
+                }
+            }
+            r.previous = Some(sample);
+        }
+        thread::sleep(Duration::from_micros(REF_US));
+    }
+}
+
+pub(crate) fn reference(on: bool) -> Result<(), String> {
+    let mut control = test_boot()?;
+    if on && control.sampler.is_none() {
+        SAMPLING.store(true, Release);
+        match thread::Builder::new().name("native-reference".into()).spawn(sampler) {
+            Ok(handle) => control.sampler = Some(handle),
+            Err(e) => {
+                SAMPLING.store(false, Release);
+                return Err(e.to_string());
+            }
+        }
+    } else if !on {
+        if let Some(handle) = control.sampler.take() {
+            SAMPLING.store(false, Release);
+            handle.join().map_err(|_| "native reference sampler failed".to_owned())?;
+            let mut r = REFERENCE.get().unwrap().lock().unwrap();
+            r.previous = None;
+            r.capturing = false;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct LevelChange {
+    before: u64,
+    after: u64,
+    level: u64,
+    history_epoch: u32,
+}
+
+struct Window {
+    label: &'static str,
+    epoch: u32,
+    level: u64,
+    flips: u32,
+    reset_tick: u64,
+    report_tick: u64,
+    stop_tick: u64,
+    queues_at_reset: Vec<u32>,
+    queues_at_stop: Vec<u32>,
+    pre_status: Option<StatusSample>,
+    post_status: Option<StatusSample>,
+    invalid_level: bool,
+    dump_requested: bool,
+}
+
+struct Control {
+    epoch: u32,
+    history_epoch: u32,
+    frequency: u64,
+    boot_tick: u64,
+    pid: u32,
+    build: String,
+    revision: String,
+    revision_kind: u64,
+    changes: Vec<LevelChange>,
+    dropped_changes: u64,
+    sampler: Option<JoinHandle<()>>,
+    window: Option<Window>,
+}
+
+fn build_revision() -> (String, u64) {
+    let is_revision = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(revision) = option_env!("DS_NATIVE_OBSERVE_REVISION").filter(|s| is_revision(s)) {
+        return (revision.to_owned(), 1);
+    }
+    // The integration runner freezes its build as dsport-<git HEAD>.exe.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(revision) = exe.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("dsport-")).filter(|s| is_revision(s)) {
+            return (revision.to_owned(), 2);
+        }
+    }
+    (String::new(), 0)
+}
+
+fn start_boot(boot_level: u64) {
+    let boot_tick = now();
+    let mut frequency = 0;
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
+    let _ = STORAGE.set(Storage::new());
+    let _ = REFERENCE.set(Mutex::new(Reference::new()));
+    let (revision, revision_kind) = build_revision();
+    let mut changes = Vec::with_capacity(LEVEL_CHANGES);
+    HISTORY_EPOCH.store(1, SeqCst);
+    changes.push(LevelChange { before: boot_tick, after: now(), level: boot_level, history_epoch: 1 });
+    let _ = CONTROL.set(Mutex::new(Control {
+        epoch: 0,
+        history_epoch: 1,
+        frequency: frequency as u64,
+        boot_tick,
+        pid: std::process::id(),
+        build: crate::build_id(),
+        revision,
+        revision_kind,
+        changes,
+        dropped_changes: 0,
+        sampler: None,
+        window: None,
+    }));
+}
+
+fn test_boot() -> Result<std::sync::MutexGuard<'static, Control>, String> {
+    CONTROL.get().map(|control| control.lock().unwrap()).ok_or_else(|| {
+        "native observe was off at load; observation sites and publication history require DS_NATIVE_OBSERVE at boot".into()
+    })
+}
+
+fn record_level(value: u64) -> bool {
+    let Some(control) = CONTROL.get() else {
+        unsafe { (*super::tune::native_observe_word()).store(value, Relaxed) };
+        return true;
+    };
+    let mut c = control.lock().unwrap();
+    let old = level();
+    if old == value {
+        return true;
+    }
+    let epoch = if old == 0 && value != 0 {
+        if c.history_epoch == MAX_EPOCH {
+            return false;
+        }
+        c.history_epoch += 1;
+        c.history_epoch
+    } else if value == 0 {
+        0
+    } else {
+        c.history_epoch
+    };
+    if let Some(win) = c.window.as_mut() {
+        if win.reset_tick != 0 && win.stop_tick == 0 {
+            win.invalid_level = true;
+        }
+    }
+    let before = now();
+    HISTORY_EPOCH.store(epoch, SeqCst);
+    // Keep the gate and bounds ordered against other control writes.
+    unsafe { (*super::tune::native_observe_word()).store(value, Relaxed) };
+    let change = LevelChange { before, after: now(), level: value, history_epoch: epoch };
+    if c.changes.len() < LEVEL_CHANGES {
+        c.changes.push(change);
+    } else {
+        c.dropped_changes += 1;
+    }
+    true
+}
+
+pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
+    let mut c = test_boot()?;
+    let (label, expected_level) = match label {
+        "A" => ("A", 0),
+        "O" => ("O", 1),
+        "A2" => ("A2", 0),
+        "S" => ("S", 2),
+        _ => return Err("usage: native arm <A|O|A2|S> <flips>".into()),
+    };
+    if flips == 0 || flips > u32::MAX - 2 {
+        return Err("native arm requires a positive flip count".into());
+    }
+    if level() != expected_level {
+        return Err(format!("native arm {label} requires tune native_observe {expected_level}"));
+    }
+    if c.window.is_some() {
+        return Err("native arm requires the previous window to be dumped".into());
+    }
+    if c.epoch == MAX_EPOCH {
+        return Err("native window IDs exhausted".into());
+    }
+    c.epoch += 1;
+    c.window = Some(Window {
+        label, level: expected_level, epoch: c.epoch, flips,
+        reset_tick: 0, report_tick: 0, stop_tick: 0,
+        queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
+        pre_status: None, post_status: None,
+        invalid_level: false, dump_requested: false,
+    });
+    Ok(())
+}
+
+pub(crate) fn profile_reset() {
+    let Ok(mut c) = test_boot() else { return };
+    let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return };
+    if win.level != 0 {
+        win.queues_at_reset = super::queue_ids();
+    }
+    win.invalid_level = win.level != level();
+    win.reset_tick = now();
+
+    let mut reference = REFERENCE.get().unwrap().lock().unwrap();
+    reference.samples.clear();
+    reference.stop_tick = 0;
+    reference.ended = false;
+    reference.dropped = 0;
+    reference.capturing = SAMPLING.load(Acquire);
+    if let Some(previous) = reference.previous.filter(|_| reference.capturing) {
+        reference.push(previous);
+    }
+    drop(reference);
+
+    if win.level != 0 && !win.invalid_level {
+        FLIP_COUNT.store(0, Relaxed);
+        REQUESTED.store(win.flips, Relaxed);
+        for flip in [&FIRST_FLIP, &LAST_FLIP, &TRAIL_FLIP] {
+            flip.store(U, Relaxed);
+        }
+        for tick in [&FIRST_TICK, &LAST_TICK, &TRAIL_TICK] {
+            tick.store(0, Relaxed);
+        }
+        DETAIL_RECORD.store(win.epoch, Relaxed);
+        DETAIL_EPOCH.store(win.epoch, SeqCst);
+    }
+}
+
+pub(crate) fn profile_report() {
+    if let Ok(mut c) = test_boot() {
+        if let Some(win) = c.window.as_mut().filter(|w| w.reset_tick != 0 && w.stop_tick == 0) {
+            win.report_tick = now();
+        }
+    }
+}
+
+pub(crate) fn status_before() -> Option<impl FnOnce(&str)> {
+    let control = CONTROL.get()?;
+    let c = control.lock().unwrap();
+    let win = c.window.as_ref()?;
+    let epoch = win.epoch;
+    let before = Sample::read();
+    drop(c);
+    Some(move |status: &str| {
+        let after = Sample::read();
+        let parse = |s: &str| s.split_whitespace().next_back()?.parse().ok();
+        let Some(line) = status.lines().find_map(|line| line.trim().strip_prefix("gpu exec: ")) else { return };
+        let Some(dispatch) = line.split_once(" dispatches executed").and_then(|(s, _)| parse(s)) else { return };
+        let Some(draw) = line.split_once(" draws executed").and_then(|(s, _)| parse(s)) else { return };
+        let mut c = control.lock().unwrap();
+        let Some(win) = c.window.as_mut().filter(|w| w.epoch == epoch && w.stop_tick == 0) else { return };
+        let sample = StatusSample { before, after, draw, dispatch };
+        if win.reset_tick == 0 {
+            win.pre_status = Some(sample);
+        } else if win.report_tick != 0 {
+            win.post_status = Some(sample);
+        }
+    })
+}
+
+/// L1 calls this once on the graphics CP for each successfully accepted flip.
+pub(crate) fn flip(n: u64, submit: u64) {
+    flip_with_ticket(n, submit, U);
+}
+
+/// Use when the existing flip path supplies a proven ticket for this packet.
+pub(crate) fn flip_with_ticket(n: u64, submit: u64, ticket: u64) {
+    if level() == 0 {
+        return;
+    }
+    let epoch = DETAIL_EPOCH.load(SeqCst);
+    if epoch == 0 || DETAIL_RECORD.load(Relaxed) != epoch {
+        return;
+    }
+    struct FlipAdmission;
+    impl Drop for FlipAdmission {
+        fn drop(&mut self) { FLIP_ACTIVE.store(0, SeqCst); }
+    }
+    FLIP_ACTIVE.store(epoch, SeqCst);
+    let _admitted = FlipAdmission;
+    if DETAIL_EPOCH.load(SeqCst) != epoch {
+        return;
+    }
+
+    let tick = now();
+    let _ = emit_inner(Tag::Flip, 0, [n, submit, ticket, U, U, U, U, U], false, Some((epoch, tick)));
+    let seen = FLIP_COUNT.load(Relaxed);
+    FLIP_COUNT.store(seen + 1, Relaxed);
+    let requested = REQUESTED.load(Relaxed);
+    if seen == 0 {
+        FIRST_FLIP.store(n, Relaxed);
+        FIRST_TICK.store(tick, Relaxed);
+    } else if seen == requested {
+        LAST_FLIP.store(n, Relaxed);
+        LAST_TICK.store(tick, Relaxed);
+    } else if seen == requested + 1 {
+        TRAIL_FLIP.store(n, Relaxed);
+        TRAIL_TICK.store(tick, Relaxed);
+        DETAIL_RECORD.store(0, Relaxed);
+    }
+}
+
+pub(crate) fn stop() {
+    let Ok(mut c) = test_boot() else { return };
+    let Some(win) = c.window.as_mut().filter(|win| win.stop_tick == 0) else { return };
+    // Only the control thread closes admission. No queue or device wait.
+    DETAIL_EPOCH.store(0, SeqCst);
+    DETAIL_RECORD.store(0, Relaxed);
+    win.stop_tick = now();
+    // Pair the cutoff with the writer announcements used for the history
+    // snapshot. History keeps accepting rows for the next window.
+    std::sync::atomic::fence(SeqCst);
+    if win.level != 0 {
+        win.queues_at_stop = super::queue_ids();
+    }
+    let mut r = REFERENCE.get().unwrap().lock().unwrap();
+    r.stop_tick = win.stop_tick;
+}
+
+pub(crate) const FILE_MAGIC: [u8; 8] = *b"DSNATOBS";
+pub(crate) const FILE_END: [u8; 8] = *b"OBS-DONE";
+pub(crate) const PREFIX_BYTES: u64 = 48;
+pub(crate) const FOOTER_BYTES: u64 = 16;
+pub(crate) const SAMPLE_BYTES: u64 = 64;
+
+pub(crate) mod incomplete {
+    pub(crate) const FLIPS: u64 = 1 << 0;
+    pub(crate) const LEVEL: u64 = 1 << 1;
+    pub(crate) const REFERENCE: u64 = 1 << 2;
+    pub(crate) const BATCH: u64 = 1 << 3;
+    pub(crate) const QUEUE: u64 = 1 << 4;
+    pub(crate) const DROPS: u64 = 1 << 5;
+    pub(crate) const SITES: u64 = 1 << 6;
+    pub(crate) const REVISION: u64 = 1 << 7;
+    pub(crate) const SHARED_FRAMES: u64 = 1 << 8;
+    pub(crate) const CLOCK: u64 = 1 << 9;
+}
+
+pub(crate) struct Header {
+    pub metadata_bytes: u64,
+    pub detail_rows: u64,
+    pub history_rows: u64,
+    pub reference_samples: u64,
+}
+
+impl Header {
+    fn size(&self) -> Option<u64> {
+        let rows = self.detail_rows.checked_add(self.history_rows)?.checked_mul(ROW_BYTES as u64)?;
+        let reference = self.reference_samples.checked_mul(SAMPLE_BYTES)?;
+        PREFIX_BYTES.checked_add(self.metadata_bytes)?.checked_add(rows)?.checked_add(reference)?.checked_add(FOOTER_BYTES)
+    }
+}
+
+/// Validate framing before the reader allocates or reads records. The file
+/// must end at exactly the complete marker and its declared byte count.
+pub(crate) fn read_header(file: &mut (impl Read + Seek)) -> Result<Header, String> {
+    let mut prefix = [0u8; PREFIX_BYTES as usize];
+    let mut footer = [0u8; FOOTER_BYTES as usize];
+    let bad_io = |e: std::io::Error| e.to_string();
+    let length = file.seek(SeekFrom::End(0)).map_err(bad_io)?;
+    file.seek(SeekFrom::Start(0)).map_err(bad_io)?;
+    file.read_exact(&mut prefix).map_err(bad_io)?;
+    if prefix[..8] != FILE_MAGIC
+        || u32::from_le_bytes(prefix[8..12].try_into().unwrap()) != WIRE_VERSION
+        || u32::from_le_bytes(prefix[12..16].try_into().unwrap()) != ROW_BYTES as u32
+    {
+        return Err("invalid native observe version or record size".into());
+    }
+    let word = |i: usize| u64::from_le_bytes(prefix[i..i + 8].try_into().unwrap());
+    let header = Header { metadata_bytes: word(16), detail_rows: word(24), history_rows: word(32), reference_samples: word(40) };
+    if header.size() != Some(length) {
+        return Err("incomplete native observe file length".into());
+    }
+    file.seek(SeekFrom::Start(length - FOOTER_BYTES)).map_err(bad_io)?;
+    file.read_exact(&mut footer).map_err(bad_io)?;
+    if footer[..8] != FILE_END || u64::from_le_bytes(footer[8..].try_into().unwrap()) != length {
+        return Err("incomplete native observe file footer".into());
+    }
+    file.seek(SeekFrom::Start(PREFIX_BYTES)).map_err(bad_io)?;
+    Ok(header)
+}
+
+fn write_words(file: &mut impl Write, words: &[u64]) -> std::io::Result<()> {
+    for word in words {
+        file.write_all(&word.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_bytes(file: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    write_words(file, &[bytes.len() as u64])?;
+    file.write_all(bytes)
+}
+
+impl Drops {
+    fn fields(&self) -> [u64; 5] {
+        [&self.no_writer, &self.no_page, &self.reentrant, &self.definition, &self.no_id].map(|n| n.load(Relaxed))
+    }
+
+    fn clear(&self) {
+        for count in [&self.no_writer, &self.no_page, &self.reentrant, &self.definition, &self.no_id] {
+            count.store(0, Relaxed);
+        }
+    }
+}
+
+impl Bank {
+    fn clear(&self) {
+        let count = self.next.swap(0, Relaxed).min(self.pages.len());
+        for page in &self.pages[..count] {
+            page.committed.store(0, Relaxed);
+        }
+        self.drops.clear();
+    }
+}
+
+struct Prefixes<'a> {
+    bank: &'a Bank,
+    counts: Vec<usize>,
+    writers: [(u64, u64); WRITERS],
+    rows: u64,
+}
+
+impl<'a> Prefixes<'a> {
+    fn capture(bank: &'a Bank, cutoff: u64, include: bool) -> Self {
+        let limit = if include { bank.next.load(Relaxed).min(bank.pages.len()) } else { 0 };
+        let mut p = Self { bank, counts: Vec::with_capacity(limit), writers: [(0, 0); WRITERS], rows: 0 };
+        for page in &bank.pages[..limit] {
+            let mut writer = None;
+            let mut rows = 0;
+            for row in page.prefix().take_while(|r| r.tick <= cutoff) {
+                writer = Some(row.writer as usize);
+                rows += 1;
+            }
+            if let Some(writer) = writer {
+                p.writers[writer].0 += rows as u64;
+                p.writers[writer].1 += 1;
+            }
+            p.counts.push(rows);
+            p.rows += rows as u64;
+        }
+        p
+    }
+
+    fn rows(&self) -> impl Iterator<Item = Row> + '_ {
+        self.bank.pages.iter().zip(&self.counts).flat_map(|(page, &n)| page.prefix().take(n))
+    }
+
+    fn write<W: Write>(&self, file: &mut W) -> std::io::Result<()> {
+        for row in self.rows() {
+            file.write_all(&row.encode())?;
+        }
+        Ok(())
+    }
+}
+
+fn working_set_peak() -> u64 {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&counters) as u32;
+    counters.cb = size;
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } == 0 {
+        U
+    } else {
+        counters.PeakWorkingSetSize as u64
+    }
+}
+
+fn bracket_candidate(a: Sample, b: Sample, frequency: u64) -> bool {
+    a.stable() && b.stable()
+        && a.flip_after.checked_add(1) == Some(b.flip_before)
+        && a.counts == b.counts
+        && b.tick_after.saturating_sub(a.tick_before) <= frequency.saturating_mul(REF_GAP_US) / 1_000_000
+}
+
+#[derive(Default)]
+struct Bounds {
+    first: u64,
+    last: u64,
+    trailing: u64,
+    first_tick: u64,
+    last_tick: u64,
+    trailing_tick: u64,
+    intervals: u64,
+}
+
+impl Bounds {
+    fn from_cp() -> Self {
+        Self {
+            first: FIRST_FLIP.load(Relaxed), last: LAST_FLIP.load(Relaxed), trailing: TRAIL_FLIP.load(Relaxed),
+            first_tick: FIRST_TICK.load(Relaxed), last_tick: LAST_TICK.load(Relaxed), trailing_tick: TRAIL_TICK.load(Relaxed),
+            intervals: u64::from(FLIP_COUNT.load(Relaxed).saturating_sub(1).min(REQUESTED.load(Relaxed))),
+        }
+    }
+
+    fn from_reference(win: &Window, samples: &[Sample]) -> Self {
+        let mut bounds = Self { first: U, last: U, trailing: U, ..Self::default() };
+        for pair in samples.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if !a.stable() || !b.stable() || a.flip_after == b.flip_before
+                || b.tick_before < win.reset_tick || a.tick_after > win.stop_tick
+            {
+                continue;
+            }
+            let seen = bounds.intervals;
+            if bounds.first == U {
+                bounds.first = b.flip_before;
+                bounds.first_tick = b.tick_after;
+            } else if seen < u64::from(win.flips) {
+                bounds.intervals += 1;
+                if bounds.intervals == u64::from(win.flips) {
+                    bounds.last = b.flip_before;
+                    bounds.last_tick = b.tick_after;
+                }
+            } else {
+                bounds.trailing = b.flip_before;
+                bounds.trailing_tick = b.tick_after;
+                break;
+            }
+        }
+        bounds
+    }
+}
+
+struct QueueEvidence {
+    flags: BTreeMap<u64, u64>,
+    incomplete: u64,
+}
+
+fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> QueueEvidence {
+    // Queue flags: registered at reset, registered at stop, observed submit,
+    // observed root, observed batch.
+    let mut flags = BTreeMap::new();
+    for &queue in &win.queues_at_reset {
+        *flags.entry(u64::from(queue)).or_insert(0) |= 1;
+    }
+    for &queue in &win.queues_at_stop {
+        *flags.entry(u64::from(queue)).or_insert(0) |= 2;
+    }
+
+    let mut incomplete = 0;
+    let mut accepted = BTreeSet::new();
+    let mut roots = BTreeSet::new();
+    let mut open = BTreeSet::new();
+    let mut settled = BTreeSet::new();
+    let mut saw_flip = false;
+    for row in detail.rows() {
+        // The pre-roll can contain a submit or attempt that reaches into
+        // the measured interval. Give it the same completion check.
+        let before_end = row.tick < bounds.last_tick;
+        if row.tag == Tag::Submit as u16 {
+            *flags.entry(row.w[0]).or_insert(0) |= 4;
+            if before_end && row.w[7] == code::disposition::ACCEPTED {
+                accepted.insert((row.w[0], row.w[1], row.w[3]));
+            }
+        } else if row.tag == Tag::Root as u16 {
+            *flags.entry(row.w[0]).or_insert(0) |= 8;
+            roots.insert((row.w[0], row.w[1], row.w[2]));
+            if before_end {
+                if row.w[6] == U {
+                    incomplete |= incomplete::BATCH;
+                } else {
+                    open.insert((row.w[0], row.w[6]));
+                }
+            }
+        } else if row.tag == Tag::Batch as u16 {
+            *flags.entry(row.w[2]).or_insert(0) |= 16;
+            let key = (row.w[2], row.w[0]);
+            if matches!(row.w[3], code::disposition::COMPLETE | code::disposition::FAILED | code::disposition::DISCARDED | code::disposition::REJECTED) {
+                settled.insert(key);
+            } else if before_end {
+                open.insert(key);
+            }
+        } else if row.tag == Tag::Flip as u16 {
+            saw_flip = true;
+        }
+    }
+    if !open.is_subset(&settled) {
+        incomplete |= incomplete::BATCH;
+    }
+    if win.level != 0 && (!saw_flip || roots.is_empty() || !accepted.is_subset(&roots) || flags.contains_key(&U)) {
+        incomplete |= incomplete::QUEUE;
+    }
+    QueueEvidence { flags, incomplete }
+}
+
+fn status_words(status: &Option<StatusSample>) -> [u64; 19] {
+    let mut fields = [U; 19];
+    fields[0] = 0;
+    if let Some(s) = status {
+        fields[..3].copy_from_slice(&[1, s.draw, s.dispatch]);
+        fields[3..11].copy_from_slice(&s.before.fields());
+        fields[11..].copy_from_slice(&s.after.fields());
+    }
+    fields
+}
+
+fn status_consistent(status: &Option<StatusSample>) -> bool {
+    status.as_ref().is_some_and(|s| {
+        (s.before.counts[2]..=s.after.counts[2]).contains(&s.draw)
+            && (s.before.counts[3]..=s.after.counts[3]).contains(&s.dispatch)
+    })
+}
+
+/// Metadata in version 1 follows the order written here. All metadata scalars
+/// and lengths are u64. Strings are byte count followed by UTF-8 bytes.
+/// Each section count precedes its fixed-width records.
+fn metadata(
+    control: &Control, win: &Window, bounds: &Bounds, detail: &Prefixes<'_>,
+    history: &Prefixes<'_>, reference: &Reference,
+) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let queues = queue_evidence(win, detail, bounds);
+    let detail_drops = if win.level == 0 { [0; 5] } else { detail.bank.drops.fields() };
+    let history_drops = if win.level == 0 { [0; 5] } else { history.bank.drops.fields() };
+    let sites = crate::titlefix::native_sites().unwrap_or(&[]);
+    let candidate_count = reference.samples.windows(2)
+        .filter(|p| p[1].tick_after >= bounds.first_tick
+            && p[0].tick_before <= bounds.last_tick
+            && bracket_candidate(p[0], p[1], control.frequency))
+        .count() as u64;
+    // FRAMES has both graphics CP increments and VideoOut stores. None
+    // of its brackets alone can establish the accepted-flip controls.
+    let mut flags = queues.incomplete | incomplete::SHARED_FRAMES;
+    if bounds.intervals != u64::from(win.flips) || bounds.trailing == U || win.reset_tick == 0 || win.report_tick == 0 {
+        flags |= incomplete::FLIPS;
+    }
+    if win.invalid_level {
+        flags |= incomplete::LEVEL;
+    }
+    if !reference.ended || candidate_count <= u64::from(win.flips) || !status_consistent(&win.pre_status) || !status_consistent(&win.post_status) {
+        flags |= incomplete::REFERENCE;
+    }
+    if detail_drops.into_iter().chain(history_drops).chain([reference.dropped, control.dropped_changes]).any(|n| n != 0) {
+        flags |= incomplete::DROPS;
+    }
+    if win.level != 0 && (sites.is_empty() || sites.iter().any(|s| !s.installed || s.actual_hash != Some(s.expected_hash))) {
+        flags |= incomplete::SITES;
+    }
+    if control.revision_kind == 0 {
+        flags |= incomplete::REVISION;
+    }
+    if control.frequency == 0 {
+        flags |= incomplete::CLOCK;
+    }
+
+    write_words(&mut data, &[
+        control.frequency, control.boot_tick, u64::from(control.pid), boot_level(),
+        u64::from(win.epoch), win.level, u64::from(win.flips), bounds.intervals,
+        win.reset_tick, win.report_tick, win.stop_tick, bounds.first, bounds.last, bounds.trailing,
+        bounds.first_tick, bounds.last_tick, bounds.trailing_tick, flags,
+        (DETAIL_PAGES * PAGE_ROWS * ROW_BYTES) as u64, (HISTORY_PAGES * PAGE_ROWS * ROW_BYTES) as u64,
+        REF_CAPACITY as u64 * SAMPLE_BYTES, working_set_peak(),
+        REF_US, REF_GAP_US, super::tune::cmd_trim() as u64, candidate_count, control.revision_kind,
+    ])?;
+    write_bytes(&mut data, win.label.as_bytes())?;
+    write_bytes(&mut data, control.revision.as_bytes())?;
+    write_bytes(&mut data, control.build.as_bytes())?;
+    write_words(&mut data, &detail_drops)?;
+    write_words(&mut data, &history_drops)?;
+    write_words(&mut data, &[reference.dropped, control.dropped_changes])?;
+
+    write_words(&mut data, &[queues.flags.len() as u64])?;
+    for (queue, evidence) in queues.flags {
+        write_words(&mut data, &[queue, evidence])?;
+    }
+
+    write_words(&mut data, &[WRITERS as u64])?;
+    for (i, (d, h)) in detail.writers.iter().zip(&history.writers).enumerate() {
+        write_words(&mut data, &[i as u64, d.0, d.1, h.0, h.1])?;
+    }
+
+    write_words(&mut data, &[control.changes.len() as u64])?;
+    for change in &control.changes {
+        write_words(&mut data, &[change.before, change.after, change.level, u64::from(change.history_epoch)])?;
+    }
+
+    write_words(&mut data, &[sites.len() as u64])?;
+    for site in sites {
+        write_words(&mut data, &[
+            site.rva, site.checked_bytes as u64, site.expected_hash, site.actual_hash.unwrap_or(U),
+            site.installed as u64, site.legacy_selected as u64,
+        ])?;
+    }
+    write_words(&mut data, &status_words(&win.pre_status))?;
+    write_words(&mut data, &status_words(&win.post_status))?;
+    Ok(data)
+}
+
+fn quiescent(storage: &Storage, win: &Window) -> bool {
+    FLIP_ACTIVE.load(SeqCst) != win.epoch
+        && storage.banks[DETAIL].claiming.load(SeqCst) == 0
+        && (win.level == 0 || storage.banks[HISTORY].claiming.load(SeqCst) == 0)
+        && storage.writers.iter().all(|writer| {
+            writer.live[DETAIL].load(SeqCst) != win.epoch
+                && writer.scope.load(SeqCst) != win.epoch
+                && (win.level == 0 || writer.live[HISTORY].load(SeqCst) == 0)
+        })
+}
+
+fn publish(
+    dir: &Path, control: &Control, win: &Window, detail: &Prefixes<'_>,
+    history: &Prefixes<'_>, reference: &Reference,
+) -> Result<PathBuf, String> {
+    let bounds = if win.level == 0 { Bounds::from_reference(win, &reference.samples) } else { Bounds::from_cp() };
+    let to_error = |e: std::io::Error| e.to_string();
+    let metadata = metadata(control, win, &bounds, detail, history, reference).map_err(to_error)?;
+    let header = Header {
+        metadata_bytes: metadata.len() as u64, detail_rows: detail.rows, history_rows: history.rows,
+        reference_samples: reference.samples.len() as u64,
+    };
+    let bytes = header.size().ok_or_else(|| "native observe file length overflow".to_string())?;
+    std::fs::create_dir_all(dir).map_err(to_error)?;
+    let stem = format!("native-{}-{}-{}-{}", control.pid, control.boot_tick, win.epoch, win.label);
+    let temp = dir.join(format!("{stem}.partial"));
+    let path = dir.join(format!("{stem}.obs"));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(to_error)?;
+    let written = (|| -> std::io::Result<()> {
+        let mut file = BufWriter::with_capacity(256 * 1024, file);
+        file.write_all(&FILE_MAGIC)?;
+        file.write_all(&WIRE_VERSION.to_le_bytes())?;
+        file.write_all(&(ROW_BYTES as u32).to_le_bytes())?;
+        write_words(&mut file, &[header.metadata_bytes, header.detail_rows, header.history_rows, header.reference_samples])?;
+        file.write_all(&metadata)?;
+        detail.write(&mut file)?;
+        history.write(&mut file)?;
+        for sample in &reference.samples {
+            write_words(&mut file, &sample.fields())?;
+        }
+        file.write_all(&FILE_END)?;
+        write_words(&mut file, &[bytes])?;
+        file.flush()?;
+        file.get_ref().sync_all()
+    })();
+    let published = written.and_then(|_| std::fs::rename(&temp, &path));
+    if let Err(e) = published {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.to_string());
+    }
+    Ok(path)
+}
+
+pub(crate) fn request_dump() -> Result<(), String> {
+    let mut c = test_boot()?;
+    let win = c.window.as_mut().filter(|w| w.stop_tick != 0).ok_or_else(|| "native stop is required before dump".to_owned())?;
+    win.dump_requested = true;
+    Ok(())
+}
+
+pub(crate) fn dump(dir: &Path) -> Result<PathBuf, String> {
+    try_dump(dir, false)?.ok_or_else(|| "native capture is still closing".into())
+}
+
+pub(crate) fn poll_dump(dir: &Path) -> Result<Option<PathBuf>, String> {
+    if CONTROL.get().is_none() {
+        return Ok(None);
+    }
+    try_dump(dir, true)
+}
+
+fn try_dump(dir: &Path, requested_only: bool) -> Result<Option<PathBuf>, String> {
+    let mut c = test_boot()?;
+    let Some(win) = c.window.as_ref().filter(|w| w.stop_tick != 0 && (!requested_only || w.dump_requested)) else { return Ok(None) };
+    let storage = STORAGE.get().unwrap();
+    if !quiescent(storage, win) {
+        return Ok(None);
+    }
+    let reference_state = REFERENCE.get().unwrap();
+    let mut r = reference_state.lock().unwrap();
+    if r.capturing {
+        return Ok(None);
+    }
+    // The sampler is no longer saving this window. Let it keep sampling
+    // without holding its mutex while the file is serialized.
+    let snapshot = Reference {
+        samples: std::mem::take(&mut r.samples),
+        previous: None, stop_tick: r.stop_tick, capturing: false, ended: r.ended, dropped: r.dropped,
+    };
+    drop(r);
+    let detail = Prefixes::capture(&storage.banks[DETAIL], U, win.level != 0);
+    let history = Prefixes::capture(&storage.banks[HISTORY], win.stop_tick, win.level != 0);
+    let result = publish(dir, &c, win, &detail, &history, &snapshot);
+    reference_state.lock().unwrap().samples = snapshot.samples;
+    match result {
+        Ok(path) => {
+            storage.banks[DETAIL].clear();
+            c.window = None;
+            Ok(Some(path))
+        }
+        Err(e) => {
+            c.window.as_mut().unwrap().dump_requested = false;
+            Err(e)
+        }
+    }
 }

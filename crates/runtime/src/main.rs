@@ -445,7 +445,17 @@ pub fn keep_run(reason: &str) {
 ///   note <text>              log the text (a marker for scripted runs)
 ///   quit                     orderly shutdown
 fn poll_control(path: &Path, offset: &mut u64) {
+    use gpu::native_observe as obs;
     use std::io::{Read, Seek, SeekFrom};
+    if obs::boot_level() != 0 {
+        if let Some(dir) = run_dir() {
+            match obs::poll_dump(dir) {
+                Ok(Some(file)) => info!("control: native capture {}", file.display()),
+                Ok(None) => {}
+                Err(e) => warn!("control: native dump: {e}"),
+            }
+        }
+    }
     // Lines the title's automation asked for first (`INJECTED`).
     let mut buf: String = std::mem::take(&mut *INJECTED.lock()).into_iter().map(|l| l + "\n").collect();
     if let Ok(mut f) = std::fs::File::open(path) {
@@ -1014,16 +1024,43 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     _ => Err("usage: engine reset|report".into()),
                 }
             }
+            "native" => {
+                const USAGE: &str = "usage: native reference on|off, native arm <A|O|A2|S> <flips>, native stop, or native dump";
+                match parts.next() {
+                    Some("reference") => match (parts.next(), parts.next()) {
+                        (Some("on"), None) => obs::reference(true),
+                        (Some("off"), None) => obs::reference(false),
+                        _ => Err(USAGE.into()),
+                    },
+                    Some("arm") => match (parts.next(), parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next()) {
+                        (Some(label), Some(flips), None) => obs::arm(label, flips),
+                        _ => Err(USAGE.into()),
+                    },
+                    Some("stop") if parts.next().is_none() && obs::boot_level() != 0 => {
+                        obs::stop();
+                        Ok(())
+                    }
+                    Some("stop") => Err("native stop requires an observation boot and no extra arguments".into()),
+                    Some("dump") if parts.next().is_none() => obs::request_dump(),
+                    _ => Err(USAGE.into()),
+                }
+            }
             "profile" => {
                 // `profile reset` restarts the DS_PROFILE_GPU sampling and
                 // dispatch timings; `profile report` logs them.
                 match parts.next() {
                     Some("reset") => {
                         gpu::reset_profile();
+                        if obs::boot_level() != 0 {
+                            obs::profile_reset();
+                        }
                         Ok(())
                     }
                     Some("report") => {
                         info!("profile at flip {flip}:\n{}", gpu::profile_report());
+                        if obs::boot_level() != 0 {
+                            obs::profile_report();
+                        }
                         Ok(())
                     }
                     _ => Err("usage: profile reset|report".into()),
@@ -1078,7 +1115,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
             "status" => {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
-                info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                if let Some(save_status) = obs::status_before() {
+                    let summary = thread_summary();
+                    info!("status at flip {flip}:\n{summary}{}", hle::libs::agc_cmd::emit_status());
+                    save_status(&summary);
+                } else {
+                    info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                }
                 Ok(())
             }
             "flightrec" => {
@@ -2359,11 +2402,28 @@ pub(crate) unsafe fn set_unless_given(k: &str, v: &str) {
 }
 
 fn main() {
-    // `--probe-streamline <dir>`: a start's separate check that Streamline loads (`gpu::upscale::
-    // probe_streamline`), before anything else: no log, no window, no error popups.
+    // Offline entries avoid normal title initialization.
     {
-        let mut args = std::env::args().skip(1);
-        if args.next().as_deref() == Some("--probe-streamline") {
+        let mut args = std::env::args_os().skip(1);
+        let first = args.next();
+        if first.as_deref() == Some(std::ffi::OsStr::new("--native-observe-report")) {
+            let result = match (args.next(), args.next(), args.next(), args.next()) {
+                (Some(view42), Some(view11), Some(checks), None) => {
+                    gpu::native_observe::report::report(Path::new(&view42), Path::new(&view11), Path::new(&checks))
+                }
+                _ => Err("usage: --native-observe-report <view42-dir> <view11-dir> <checks.tsv>".into()),
+            };
+            match result {
+                Ok(text) => print!("{text}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        // Separate Streamline loader check with no log, window or error popups.
+        if first.as_deref() == Some(std::ffi::OsStr::new("--probe-streamline")) {
             unsafe {
                 use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
                 SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);

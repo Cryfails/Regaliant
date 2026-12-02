@@ -12,9 +12,9 @@ mod predict;
 pub(super) mod span;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, LIFETIMES, cancel_fiber, cb_init_hook, exposed,
-    gate_address, grow_attempt, lifetimes_active, new_fiber_lifetime,
-    publish_section_hook, mapping_changed, retire_section_hook, walk_entry_hook, walk_exit_hook, SubmitEntry, sealing_active,
+    ACTIVE_WALKS, ADMISSION, SubmitEntry, cancel_fiber, exposed, gate_address,
+    lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active,
+    walk_entry_hook, walk_exit_hook,
 };
 pub(crate) mod report;
 

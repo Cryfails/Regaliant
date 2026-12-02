@@ -966,67 +966,36 @@ mod observe_tests {
     }
 }
 
-const NATIVE_PASS_SITES: [(u64, usize, u64); 5] = [
+const NATIVE_PASS_SITES: [(u64, usize, u64); 2] = [
     (0xad8bc0, 6, 0x82d75a35aabe38aa),
     (0xad8fc0, 7, 0xc6a2811b419823ca),
-    (0xa1edcb, 8, 0x2f5dda6f0679465f),
-    (0xa1eba0, 6, 0x82d75a35aabe38aa),
-    (0x1d0a4fb, 7, 0xea3ec3f71d77b206),
 ];
 
-const CB_INIT_SITE: usize = 0x1d0a4fb;
-const CB_OBSERVE: u32 = 1;
-const CB_KCO: u32 = 2;
-
-extern "sysv64" fn shared_cb_init(regs: *const u64, consumers: u32) {
-    crate::gpu::native_pass::cb_init_hook(regs, 0);
-    if consumers & CB_OBSERVE != 0 && obs::history(group::HISTORY) {
-        crate::engine::observe_cb_init(regs, 0);
-    }
-    if consumers & CB_KCO != 0 {
-        crate::engine::cb_init_hook(regs, 0);
-    }
-}
-
-fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], observe_boot: bool) -> bool {
+fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_pass as np;
     use crate::patch::GatedHook;
 
     if !np::requested_at_boot() {
-        return false;
+        return;
     }
     for &(rva, len, expected) in &NATIVE_PASS_SITES {
         let rel = rva as usize;
         if p.image.get(rel..rel + len).map(fnv1a) != Some(expected) {
             np::reject_site(rva, "fingerprint mismatch");
-            return false;
+            return;
         }
     }
 
-    let mut consumers = 0;
-    if observe_boot { consumers |= CB_OBSERVE; }
-    if selected(Some("DS_KCO")) { consumers |= CB_KCO; }
-    let handlers: [HookHandler; 5] = [
-        np::walk_entry_hook, np::walk_exit_hook, np::publish_section_hook,
-        np::retire_section_hook, shared_cb_init,
-    ];
-    let masks = [np::ADMISSION, np::ACTIVE_WALKS, np::LIFETIMES, np::LIFETIMES, np::LIFETIMES];
+    let handlers: [HookHandler; 2] = [np::walk_entry_hook, np::walk_exit_hook];
+    let masks = [np::ADMISSION, np::ACTIVE_WALKS];
     let address = np::gate_address();
-    let hooks: [GatedHook; 5] = std::array::from_fn(|i| {
+    let hooks: [GatedHook; 2] = std::array::from_fn(|i| {
         let (rva, len, _) = NATIVE_PASS_SITES[i];
-        let shared = i == 4 && consumers != 0;
-        GatedHook { rva, len, handler: handlers[i], arg: if shared { consumers } else { 0 },
-            gate: (!shared).then_some((address, masks[i])) }
+        GatedHook { rva, len, handler: handlers[i], arg: 0, gate: Some((address, masks[i])) }
     });
     match p.hook_group(ranges, &hooks) {
-        Ok(()) => {
-            np::install_ready();
-            true
-        }
-        Err((rva, reason)) => {
-            np::reject_site(rva, &reason);
-            false
-        }
+        Ok(()) => np::install_ready(),
+        Err((rva, reason)) => np::reject_site(rva, &reason),
     }
 }
 
@@ -1061,23 +1030,9 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
-    let np_installed = install_native_pass(p, ranges, observe_boot);
+    install_native_pass(p, ranges);
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
-        if np_installed && f.offset == CB_INIT_SITE {
-            let legacy = selected(Some("DS_KCO"));
-            if observe_boot {
-                sites.push(NativeSite {
-                    rva: CB_INIT_SITE as u64, expected_hash: f.from.1, actual_hash: Some(f.from.1),
-                    checked_bytes: f.from.0, installed: true, legacy_selected: legacy,
-                });
-            }
-            if legacy {
-                APPLIED[i].store(true, Ordering::Relaxed);
-                crate::info!("title fix '{}' at eboot+{:#x} ({}): {}", f.name, f.offset, f.kind, f.why);
-            }
-            continue;
-        }
         let (observe, legacy, mut site) = match &f.change {
             Change::ObserveDepth { at } => {
                 let legacy = selected(f.only_with);

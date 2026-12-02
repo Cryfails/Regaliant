@@ -1,4 +1,4 @@
-//! Lifetime receipts and upper walk capture. The old CP still owns every packet.
+//! Checked upper walk capture. The old CP still owns every packet.
 
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -13,7 +13,7 @@ use super::report;
 use crate::mem::{MAP_GEN, copy_checked_diagnostic};
 
 pub(crate) const ADMISSION: u32 = 1;
-pub(crate) const LIFETIMES: u32 = 2;
+const LIFETIMES: u32 = 2;
 const WITNESSES: u32 = 4;
 pub(crate) const ACTIVE_WALKS: u32 = !7;
 const ONE_WALK: u32 = 8;
@@ -22,7 +22,6 @@ const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
 const CLOSED_CAP: usize = 4096;
 const SECTION_CAP: usize = 65536;
-const CB_CAP: usize = 16384;
 const WRITER_CAP: usize = 32768;
 const MAP_CAP: usize = 4096;
 const FRAME_BYTES: u64 = 0xc8;
@@ -30,6 +29,7 @@ const SAVED_RSP_BIAS: u64 = 0x80 + 11 * 8;
 
 static GATE: AtomicU32 = AtomicU32::new(0);
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+static CLOSED_PENDING: AtomicU64 = AtomicU64::new(0);
 static OPEN_RESET: AtomicU64 = AtomicU64::new(1);
 static BOOK: OnceLock<Book> = OnceLock::new();
 
@@ -117,16 +117,25 @@ impl<T> Mailbox<T> {
     }
 
     fn put(&self, value: T) -> Result<(), T> {
+        self.put_with(value, || {})
+    }
+
+    fn put_with(&self, value: T, publish: impl FnOnce()) -> Result<(), T> {
         if self.state.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
             return Err(value);
         }
         // The claim starts from an empty slot and excludes all readers.
         unsafe { *self.value.get() = Some(value) };
+        publish();
         self.state.store(2, Release);
         Ok(())
     }
 
     fn take_if(&self, predicate: impl FnOnce(&T) -> bool) -> Option<T> {
+        self.take_with(predicate, || {})
+    }
+
+    fn take_with(&self, predicate: impl FnOnce(&T) -> bool, unpublish: impl FnOnce()) -> Option<T> {
         if self.state.compare_exchange(2, 1, Acquire, Relaxed).is_err() {
             return None;
         }
@@ -137,6 +146,7 @@ impl<T> Mailbox<T> {
             .is_some_and(predicate)
             .then(|| value.take())
             .flatten();
+        if out.is_some() { unpublish(); }
         self.state.store(if out.is_some() { 0 } else { 2 }, Release);
         out
     }
@@ -235,10 +245,27 @@ pub(super) struct WalkId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CbId {
-    object: u64,
-    construction: u64,
-    backing: u64,
+struct SectionWords {
+    address: u64,
+    metadata: u64,
+    counts: u64,
+}
+
+impl SectionWords {
+    fn read(address: u64, mapping: u64) -> Option<Self> {
+        let words = read::<22>(address.checked_add(0x50)?, mapping)?;
+        let mut counts = [0; 8];
+        counts[..6].copy_from_slice(&words[16..22]);
+        Some(Self {
+            address,
+            metadata: u64::from_le_bytes(words[..8].try_into().unwrap()),
+            counts: u64::from_le_bytes(counts),
+        })
+    }
+
+    fn agrees(self, end: Self) -> Result<(), Reject> {
+        (self == end).then_some(()).ok_or(Reject::SectionChanged)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,21 +298,23 @@ impl Cursor {
             down,
         })
     }
-}
 
-#[derive(PartialEq, Eq)]
-struct WalkStamp {
-    section: [u64; 6],
-    cb: CbId,
-    mapping: u64,
-    inputs: WalkInputs,
+    fn span_to(self, end: Self) -> Result<Range<u64>, Reject> {
+        if self.object != end.object || self.bottom != end.bottom || self.top != end.top {
+            return Err(Reject::Grow);
+        }
+        if self.encoder != end.encoder || self.up > end.up {
+            return Err(Reject::CursorChanged);
+        }
+        Ok(self.up..end.up)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reject {
     Section,
     Cursor,
-    Cb,
+    SectionChanged,
     Mapping,
     ReadChanged,
     CursorChanged,
@@ -302,7 +331,7 @@ impl Reject {
     const ALL: [Self; 13] = [
         Self::Section,
         Self::Cursor,
-        Self::Cb,
+        Self::SectionChanged,
         Self::Mapping,
         Self::ReadChanged,
         Self::CursorChanged,
@@ -317,9 +346,9 @@ impl Reject {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Section => "section_untracked",
+            Self::Section => "section_first_sight_or_unreadable",
             Self::Cursor => "cursor_unreadable",
-            Self::Cb => "cb_untracked_or_changed",
+            Self::SectionChanged => "section_words_changed",
             Self::Mapping => "mapping_changed",
             Self::ReadChanged => "title_inputs_changed",
             Self::CursorChanged => "cursor_changed",
@@ -334,34 +363,19 @@ impl Reject {
     }
 }
 
-fn accept_walk(start: &WalkStamp, end: &WalkStamp) -> Result<(), Reject> {
-    if start.mapping != end.mapping {
-        return Err(Reject::Mapping);
-    }
-    if start.section != end.section {
-        return Err(Reject::Section);
-    }
-    if start.cb != end.cb {
-        return Err(Reject::Cb);
-    }
-    if start.inputs != end.inputs {
-        return Err(Reject::ReadChanged);
-    }
-    Ok(())
-}
-
 struct Open {
     id: WalkId,
     rsp: u64,
     ctx: u64,
-    section: u64,
+    section: SectionWords,
     mask: u64,
     draw: u64,
     reset: u64,
     cursor: Cursor,
-    sample: bool,
     index_cache: Option<IndexCache>,
-    stamp: WalkStamp,
+    mapping: u64,
+    writer_start: u64,
+    inputs: Option<WalkInputs>,
     _active: Active,
 }
 
@@ -370,7 +384,6 @@ pub(in crate::gpu) struct Closed {
     pub(super) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
     members: u64,
-    cb: CbId,
     writer_end: u64,
     mapping: u64,
     reset: u64,
@@ -398,8 +411,6 @@ pub(in crate::gpu) struct Submitted {
 }
 
 const WRITER_EXPOSE: u64 = 1;
-const WRITER_GROW: u64 = 2;
-const WRITER_INIT: u64 = 3;
 
 pub(super) const HITS: usize = 0;
 pub(super) const EXITS: usize = 1;
@@ -413,13 +424,11 @@ pub(super) const SEALED: usize = 8;
 pub(super) const COUNTERS: usize = 9 + 3 * Reject::ALL.len();
 
 struct Book {
-    sections: Versions<6>,
-    cbs: Versions<9>,
+    sections: Versions<4>,
     open: Box<[Mailbox<Open>]>,
     closed: Box<[Mailbox<Closed>]>,
     closed_next: AtomicU64,
-    section_fault: AtomicU64,
-    cb_fault: AtomicU64,
+    closed_bits: [AtomicU64; CLOSED_CAP / 64],
     writers: Box<[Record<4>]>,
     writer_next: AtomicU64,
     maps: Box<[Record<3>]>,
@@ -430,12 +439,10 @@ impl Book {
     fn new() -> Self {
         Self {
             sections: Versions::new(SECTION_CAP),
-            cbs: Versions::new(CB_CAP),
             open: (0..OPEN_CAP).map(|_| Mailbox::new()).collect(),
             closed: (0..CLOSED_CAP).map(|_| Mailbox::new()).collect(),
             closed_next: AtomicU64::new(0),
-            section_fault: AtomicU64::new(0),
-            cb_fault: AtomicU64::new(0),
+            closed_bits: std::array::from_fn(|_| AtomicU64::new(0)),
             writers: (0..WRITER_CAP).map(|_| Record::new()).collect(),
             writer_next: AtomicU64::new(1),
             maps: (0..MAP_CAP).map(|_| Record::new()).collect(),
@@ -490,11 +497,8 @@ impl Book {
                 return Err(Reject::WriterGap);
             }
             if lo < range.end && range.start < hi {
-                return Err(match kind {
-                    WRITER_EXPOSE => Reject::LateFill,
-                    WRITER_GROW => Reject::Grow,
-                    _ => Reject::Overlap,
-                });
+                debug_assert_eq!(kind, WRITER_EXPOSE);
+                return Err(Reject::LateFill);
             }
         }
         Ok(())
@@ -519,74 +523,51 @@ impl Book {
         true
     }
 
-    fn section(&self, section: u64, mapping: u64) -> Option<[u64; 6]> {
-        let found = self.sections.get(section)?;
-        let [_, owner, stamp, mapped, fault, _] = found;
-        let owner_field = owner.checked_add(0x38)?;
-        let extents = [
-            section..section.checked_add(0x68)?,
-            owner_field..owner_field.checked_add(8)?,
-        ];
-        if stamp == 0
-            || !self.mappings_unchanged(mapped, mapping, &extents)
-            || fault != self.section_fault.load(Acquire)
-            || read64(owner_field, mapping)? != section
-        {
-            return None;
+    // Two sightings qualify the live words for one diagnostic walk. They do
+    // not establish an allocation generation or a reusable definition key.
+    fn section_seen(&self, words: SectionWords, mapping: u64) -> Result<(), Reject> {
+        let SectionWords { address, metadata, counts } = words;
+        let prior = self.sections.get(address);
+        if let Some([_, old_metadata, old_counts, old_mapping]) = prior {
+            let end = address.checked_add(0x66).ok_or(Reject::Section)?;
+            if metadata == old_metadata && counts == old_counts
+                && self.mappings_unchanged(old_mapping, mapping, &[address..end])
+            {
+                return Ok(());
+            }
         }
-        Some(found)
+        if !self.sections.change(address, |_| [address, metadata, counts, mapping]) {
+            return Err(Reject::Full);
+        }
+        Err(if prior.is_some() { Reject::SectionChanged } else { Reject::Section })
     }
 
-    fn claim_cb(&self, id: CbId, producer: u64) -> bool {
-        let mut valid = false;
-        let changed = self.cbs.change(id.object, |mut record| {
-            if record[1] != id.construction || record[2] != id.backing {
-                return record;
-            }
-            valid = record[8] == 0 || record[8] == producer;
-            if valid {
-                record[8] = producer;
-            } else {
-                record[2] = 0;
-            }
-            record
-        });
-        valid && changed
+    fn take_closed(&self, slot: usize, predicate: impl FnOnce(&Closed) -> bool) -> Option<Closed> {
+        let mask = 1u64 << (slot % 64);
+        self.closed[slot].take_with(predicate, || {
+            self.closed_bits[slot / 64].fetch_and(!mask, Relaxed);
+            CLOSED_PENDING.fetch_sub(1, Relaxed);
+        })
     }
 
-    fn cb(&self, cursor: Cursor, mapping: u64) -> Option<(CbId, u64)> {
-        let [
-            object,
-            construction,
-            backing,
-            bottom,
-            top,
-            mapped,
-            writer,
-            fault,
-            _,
-        ] = self.cbs.get(cursor.object)?;
-        if construction == 0
-            || backing == 0
-            || !self.mappings_unchanged(
-                mapped,
-                mapping,
-                &[object..object.checked_add(0x20)?, bottom..top],
-            )
-            || bottom != cursor.bottom
-            || top != cursor.top
-            || self.cb_fault.load(Acquire) != fault
-        {
-            return None;
-        }
-        Some((
-            CbId {
-                object,
-                construction,
-                backing,
-            },
-            writer,
-        ))
+    fn put_closed(&self, slot: usize, closed: Closed) -> Result<(), Closed> {
+        let mask = 1u64 << (slot % 64);
+        self.closed[slot].put_with(closed, || {
+            self.closed_bits[slot / 64].fetch_or(mask, Release);
+            CLOSED_PENDING.fetch_add(1, Release);
+        })
+    }
+
+    fn occupied_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.closed_bits.iter().enumerate().flat_map(|(word, bits)| {
+            let mut bits = bits.load(Acquire);
+            std::iter::from_fn(move || {
+                if bits == 0 { return None; }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word * 64 + bit)
+            })
+        })
     }
 }
 
@@ -657,105 +638,10 @@ pub(crate) fn cancel_fiber(producer: u64) {
     }
 }
 
-pub(crate) extern "sysv64" fn publish_section_hook(regs: *const u64, _: u32) {
-    let Some(book) = BOOK.get() else { return };
-    book.count(LIFECYCLE, 1);
-    let owner = saved(regs, 14);
-    let mapping = MAP_GEN.load(Acquire);
-    let Some(section) = owner.checked_add(0x38).and_then(|at| read64(at, mapping)) else {
-        book.section_fault.fetch_add(1, AcqRel);
-        return;
-    };
-    if !book.sections.change(section, |old| {
-        let stamp = if old[2] != 0 && old[1] != owner {
-            0
-        } else {
-            serial()
-        };
-        [
-            section,
-            owner,
-            stamp,
-            mapping,
-            book.section_fault.load(Acquire),
-            0,
-        ]
-    }) {
-        book.section_fault.fetch_add(1, AcqRel);
-    }
-}
-
-pub(crate) extern "sysv64" fn retire_section_hook(regs: *const u64, _: u32) {
-    let Some(book) = BOOK.get() else { return };
-    book.count(LIFECYCLE, 1);
-    let owner = saved(regs, 7);
-    let mapping = MAP_GEN.load(Acquire);
-    let Some(section) = owner.checked_add(0x38).and_then(|at| read64(at, mapping)) else {
-        book.section_fault.fetch_add(1, AcqRel);
-        return;
-    };
-    if section != 0
-        && !book.sections.change(section, |mut old| {
-            old[0] = section;
-            old[2] = 0;
-            old
-        })
-    {
-        book.section_fault.fetch_add(1, AcqRel);
-    }
-}
-
-pub(crate) extern "sysv64" fn cb_init_hook(regs: *const u64, _: u32) {
-    if !lifetimes_active() {
-        return;
-    }
-    let Some(book) = BOOK.get() else { return };
-    book.count(LIFECYCLE, 1);
-    let (object, bottom, top) = (saved(regs, 0), saved(regs, 6), saved(regs, 2));
-    let mapping = MAP_GEN.load(Acquire);
-    if object == 0 || bottom == 0 || bottom > top || (bottom | top) & 3 != 0 {
-        return;
-    }
-    let writer = book.writer(bottom, top, WRITER_INIT) + 1;
-    let construction = serial();
-    let backing = serial();
-    let fault = book.cb_fault.load(Acquire);
-    if !book.cbs.change(object, |_| {
-        [
-            object,
-            construction,
-            backing,
-            bottom,
-            top,
-            mapping,
-            writer,
-            fault,
-            0,
-        ]
-    }) {
-        book.cb_fault.fetch_add(1, AcqRel);
-    }
-}
-
-pub(crate) fn grow_attempt(object: u64) {
-    if !lifetimes_active() {
-        return;
-    }
-    let Some(book) = BOOK.get() else { return };
-    let Some([_, _, _, bottom, top, _, _, _, _]) = book.cbs.get(object) else {
-        return;
-    };
-    book.writer(bottom, top, WRITER_GROW);
-    if !book.cbs.change(object, |mut record| {
-        record[2] = 0;
-        record
-    }) {
-        book.cb_fault.fetch_add(1, AcqRel);
-    }
-}
-
 pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
-    if !lifetimes_active() {
+    if GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0
+        && CLOSED_PENDING.load(Relaxed) == 0
+    {
         return;
     }
     let Some(book) = BOOK.get() else { return };
@@ -772,16 +658,6 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let reset = OPEN_RESET.load(Acquire);
     let epoch = report::scored_epoch().unwrap_or(0);
     book.count(HITS, 1);
-    let Some(producer) = producer() else { return };
-    book.cancel(producer, Reject::Overlap);
-    if !admit() {
-        book.reject(Reject::Full, 0, 0);
-        return;
-    }
-    let active = Active;
-    let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else {
-        return;
-    };
     let (section, mask, draw, ctx) = (
         saved(regs, 7),
         saved(regs, 6),
@@ -795,33 +671,35 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         book.count(WRONG_KIND, 1);
         return;
     };
-    let Some(section_stamp) = book.section(section, mapping) else {
+    let Some(section) = SectionWords::read(section, mapping) else {
         book.reject(Reject::Section, 0, 0);
         return;
     };
+    if let Err(reason) = book.section_seen(section, mapping) {
+        book.reject(reason, 0, 0);
+        return;
+    }
+    if epoch == 0 {
+        return;
+    }
+    let Some(producer) = producer() else { return };
+    let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else { return };
+    let writer_start = book.writer_next.load(Acquire);
     let Some(cursor) = cursor(ctx, mapping) else {
         book.reject(Reject::Cursor, 0, 0);
         return;
     };
-    let Some((cb, _)) = book.cb(cursor, mapping) else {
-        book.reject(Reject::Cb, 0, 0);
-        return;
-    };
-    if !book.claim_cb(cb, producer) {
-        book.reject(Reject::Overlap, 0, 0);
-        return;
-    }
     if reset != OPEN_RESET.load(Acquire) {
         book.reject(Reject::Cancelled, 0, 0);
         return;
     }
+    book.cancel(producer, Reject::Overlap);
+    if !admit() {
+        book.reject(Reject::Full, 0, 0);
+        return;
+    }
+    let active = Active;
     let sample = report::select_walk(epoch) && witnesses_active();
-    let stamp = WalkStamp {
-        section: section_stamp,
-        cb,
-        mapping,
-        inputs: read_walk(&game, &memory),
-    };
     let id = WalkId {
         epoch,
         producer,
@@ -836,11 +714,12 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         draw,
         reset,
         cursor,
-        sample,
         index_cache: sample
             .then(|| read_index_cache(&memory, cursor.encoder))
             .and_then(|field| field.get().ok().copied()),
-        stamp,
+        mapping,
+        writer_start,
+        inputs: sample.then(|| read_walk(&game, &memory)),
         _active: active,
     };
     for slot in book.open_slots(producer) {
@@ -865,18 +744,16 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     let open = book
         .open_slots(producer)
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
-    let Some(open) = open else {
-        book.cancel(producer, Reject::Cancelled);
-        return;
-    };
+    let Some(open) = open else { return };
+    book.count(CLOSED, 1);
     match close_walk(book, &open) {
         Ok(None) => {}
         Ok(Some(mut closed)) => {
             let first = book.closed_next.fetch_add(1, Relaxed) as usize;
             for step in 0..PROBES {
-                let slot = &book.closed[(first + step) & (CLOSED_CAP - 1)];
-                slot.take_if(|item| item.reset < closed.reset);
-                match slot.put(closed) {
+                let slot = (first + step) & (CLOSED_CAP - 1);
+                book.take_closed(slot, |item| item.reset < closed.reset);
+                match book.put_closed(slot, closed) {
                     Ok(()) => return,
                     Err(value) => closed = value,
                 }
@@ -896,58 +773,46 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
         return Err(Reject::Cancelled);
     }
     let mapping = MAP_GEN.load(Acquire);
-    if mapping != open.stamp.mapping {
+    if mapping != open.mapping {
         return Err(Reject::Mapping);
     }
     let end = cursor(open.ctx, mapping).ok_or(Reject::Cursor)?;
-    let (cb, writer_start) = book.cb(end, mapping).ok_or(Reject::Cb)?;
-    if end.encoder != open.cursor.encoder
-        || end.object != open.cursor.object
-        || end.bottom != open.cursor.bottom
-        || end.top != open.cursor.top
-        || end.up < open.cursor.up
-    {
-        return Err(Reject::CursorChanged);
-    }
-    let section = book.section(open.section, mapping).ok_or(Reject::Section)?;
+    let bytes = open.cursor.span_to(end)?;
+    let address = open.section.address;
+    let section = SectionWords::read(address, mapping).ok_or(Reject::Section)?;
+    open.section.agrees(section)?;
     let reader = |at, bytes: &mut [u8]| copy_checked_diagnostic(at, bytes, mapping);
     let memory = GameMemory::new(&reader);
     let game =
-        GameScope::single_mask_kind_zero(open.section, open.mask, open.draw, open.ctx, &memory)
+        GameScope::single_mask_kind_zero(address, open.mask, open.draw, open.ctx, &memory)
             .ok_or(Reject::ReadChanged)?;
-    let stamp = WalkStamp {
-        section,
-        cb,
-        mapping,
-        inputs: read_walk(&game, &memory),
-    };
-    accept_walk(&open.stamp, &stamp)?;
-    let bytes = open.cursor.up..end.up;
-    let members = stamp.inputs.members.get().map_or(0, |items| items.len() as u64);
-    book.count(CLOSED, 1);
+    let inputs = read_walk(&game, &memory);
+    if open.inputs.as_ref().is_some_and(|start| start != &inputs) {
+        return Err(Reject::ReadChanged);
+    }
+    let members = inputs.members.get().map_or(0, |items| items.len() as u64);
     book.count(CANDIDATES, members);
     if bytes.is_empty() {
-        if matches!(stamp.inputs.indirect_base, GameField::Read(None)) {
+        if matches!(inputs.indirect_base, GameField::Read(None)) {
             book.count(EMPTY, 1);
         }
         return Ok(None);
     }
     let writer_end = book.writer_next.load(Acquire);
-    book.scan_writers(writer_start, writer_end, &bytes)?;
-    let predicted = (open.sample && witnesses_active()).then(|| {
+    book.scan_writers(open.writer_start, writer_end, &bytes)?;
+    let predicted = (open.inputs.is_some() && witnesses_active()).then(|| {
         let verified_cache = open.index_cache.filter(|start| {
             read_index_cache(&memory, end.encoder)
                 .get()
                 .is_ok_and(|finish| start.force == finish.force)
         });
-        predict_with_cache(&stamp.inputs, &GameMaps, verified_cache)
+        predict_with_cache(&inputs, &GameMaps, verified_cache)
     });
     Ok(Some(Closed {
         id: open.id,
         bytes,
         predicted,
         members,
-        cb,
         writer_end,
         mapping,
         reset: open.reset,
@@ -960,7 +825,7 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 
 #[inline(always)]
 pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
-    if GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0 || queue != crate::gpu::GFX {
+    if queue != crate::gpu::GFX || CLOSED_PENDING.load(Acquire) == 0 {
         return false;
     }
     if entries > MAX_SUBMIT_ENTRIES {
@@ -985,9 +850,6 @@ pub(in crate::gpu) fn seal_submission(
     let Some(book) = BOOK.get() else {
         return Vec::new();
     };
-    let Some(producer) = producer() else {
-        return Vec::new();
-    };
     let reset = OPEN_RESET.load(Acquire);
     let mapping = MAP_GEN.load(Acquire);
     let accepted: Vec<_> = entries
@@ -1003,8 +865,8 @@ pub(in crate::gpu) fn seal_submission(
         })
         .collect();
     let mut spans = Vec::new();
-    for slot in &book.closed {
-        let Some(walk) = slot.take_if(|closed| {
+    for slot in book.occupied_slots() {
+        let Some(walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
                 || (closed.reset == reset && accepted
                     .iter()
@@ -1018,32 +880,8 @@ pub(in crate::gpu) fn seal_submission(
             book.reject(Reject::Cancelled, members, bytes);
             continue;
         }
-        let Some(cb_end) = walk.cb.object.checked_add(0x20) else {
-            book.reject(Reject::Cb, members, bytes);
-            continue;
-        };
-        if !book.mappings_unchanged(
-            walk.mapping,
-            mapping,
-            &[walk.bytes.clone(), walk.cb.object..cb_end],
-        ) {
+        if !book.mappings_unchanged(walk.mapping, mapping, std::slice::from_ref(&walk.bytes)) {
             book.reject(Reject::Mapping, members, bytes);
-            continue;
-        }
-        if walk.id.producer != producer {
-            book.reject(Reject::WriterGap, members, bytes);
-            continue;
-        }
-        let Some([_, construction, backing, _, _, _, _, fault, _]) = book.cbs.get(walk.cb.object)
-        else {
-            book.reject(Reject::Cb, members, bytes);
-            continue;
-        };
-        if construction != walk.cb.construction
-            || backing != walk.cb.backing
-            || fault != book.cb_fault.load(Acquire)
-        {
-            book.reject(Reject::Grow, members, bytes);
             continue;
         }
         let mut hits = accepted
@@ -1106,23 +944,8 @@ pub(in crate::gpu) fn seal_submission(
 
 pub(super) fn writer_still_known(walk: &Closed) -> bool {
     let Some(book) = BOOK.get() else { return false };
-    let Some([_, construction, backing, _, _, _, _, fault, producer]) =
-        book.cbs.get(walk.cb.object)
-    else {
-        return false;
-    };
-    let Some(cb_end) = walk.cb.object.checked_add(0x20) else {
-        return false;
-    };
-    book.mappings_unchanged(
-        walk.mapping,
-        MAP_GEN.load(Acquire),
-        &[walk.bytes.clone(), walk.cb.object..cb_end],
-    ) && walk.reset == OPEN_RESET.load(Acquire)
-        && construction == walk.cb.construction
-        && backing == walk.cb.backing
-        && fault == book.cb_fault.load(Acquire)
-        && producer == walk.id.producer
+    book.mappings_unchanged(walk.mapping, MAP_GEN.load(Acquire), std::slice::from_ref(&walk.bytes))
+        && walk.reset == OPEN_RESET.load(Acquire)
         && book
             .scan_writers(walk.writer_end, book.writer_next.load(Acquire), &walk.bytes)
             .is_ok()
@@ -1283,13 +1106,30 @@ mod tests {
     }
 
     #[test]
-    fn version_slots_keep_retirement_and_republication_distinct() {
-        let table = Versions::<4>::new(32);
-        assert!(table.change(0x1000, |_| [0x1000, 17, 3, 0x8000]));
-        assert!(table.change(0x1000, |old| [old[0], 0, 0, old[3]]));
-        assert_eq!(table.get(0x1000), Some([0x1000, 0, 0, 0x8000]));
-        assert!(table.change(0x1000, |_| [0x1000, 18, 4, 0x8000]));
-        assert_eq!(table.get(0x1000), Some([0x1000, 18, 4, 0x8000]));
+    fn live_cursor_bounds_must_match() {
+        let start = Cursor::checked(1, 2, [0x1000, 0x2000, 0x1800, 0x1900]).unwrap();
+        let end = Cursor::checked(1, 2, [0x1000, 0x2000, 0x1830, 0x1900]).unwrap();
+        assert_eq!(start.span_to(end), Ok(0x1800..0x1830));
+        assert_eq!(start.span_to(Cursor { top: 0x2100, ..end }), Err(Reject::Grow));
+        assert_eq!(start.span_to(Cursor { bottom: 0x1100, ..end }), Err(Reject::Grow));
+        assert_eq!(start.span_to(Cursor { object: 3, ..end }), Err(Reject::Grow));
+        assert_eq!(end.span_to(start), Err(Reject::CursorChanged));
+    }
+
+    #[test]
+    fn section_requires_two_sightings_after_each_change() {
+        let book = Book::new();
+        let start = SectionWords { address: 0x1000, metadata: 0x2000, counts: 4 };
+        assert_eq!(book.section_seen(start, 1), Err(Reject::Section));
+        assert_eq!(book.section_seen(start, 1), Ok(()));
+        let metadata = SectionWords { metadata: 0x3000, ..start };
+        assert_eq!(book.section_seen(metadata, 1), Err(Reject::SectionChanged));
+        assert_eq!(book.section_seen(metadata, 1), Ok(()));
+        let counts = SectionWords { counts: 5, ..metadata };
+        assert_eq!(metadata.agrees(counts), Err(Reject::SectionChanged));
+        assert_eq!(counts.agrees(counts), Ok(()));
+        assert_eq!(book.section_seen(counts, 1), Err(Reject::SectionChanged));
+        assert_eq!(book.section_seen(counts, 1), Ok(()));
     }
 
     #[test]

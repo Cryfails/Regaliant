@@ -1013,13 +1013,21 @@ thread_local! {
     static THREAD_LIFETIME: ThreadLifetime = ThreadLifetime(serial());
 }
 
-fn producer() -> Option<u64> {
+pub(super) fn producer() -> Option<u64> {
     let (fiber, generation) = crate::hle::libs::fiber::native_pass_lifetime();
     if fiber {
         (generation != 0).then_some(generation)
     } else {
         THREAD_LIFETIME.try_with(|thread| thread.0).ok()
     }
+}
+
+pub(super) fn reader_mapping_unchanged(old: u64, new: u64, encoder: u64, cb: u64) -> bool {
+    let Some(end_encoder) = encoder.checked_add(8) else { return false };
+    let Some(end_cb) = cb.checked_add(32) else { return false };
+    BOOK.get().is_some_and(|book| book.mappings_unchanged(
+        old, new, &[encoder..end_encoder, cb..end_cb],
+    )) && MAP_GEN.load(Acquire) == new
 }
 
 pub(super) fn sampled_walk_active(epoch: u64) -> bool {

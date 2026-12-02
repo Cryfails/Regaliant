@@ -246,6 +246,7 @@ pub(crate) fn install_sites(
             registry.refused.push(failed);
         }
     }
+    super::state::install();
     let _ = REGISTRY.set(registry);
 }
 

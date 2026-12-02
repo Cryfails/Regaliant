@@ -1,0 +1,317 @@
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+
+use parking_lot::Mutex;
+
+use super::super::game::TraceId;
+use super::super::span;
+use super::{GroupStates, sites};
+use crate::mem::{MAP_GEN, copy_checked_walk};
+
+const WAYS: usize = 4;
+const ENCODER_BUCKETS: usize = 256;
+const LIVE_VERSIONS: usize = 32_768;
+static RETAINED: AtomicUsize = AtomicUsize::new(0);
+static BOOK: OnceLock<Book<GroupStates>> = OnceLock::new();
+
+pub(super) const UNKNOWN_SINCE_ENABLE: TraceId = TraceId {
+    reason: "unknown_since_enable", next_rva: 0,
+};
+pub(super) const NO_SETTER: TraceId = TraceId {
+    reason: "no_reaching_setter", next_rva: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Loss {
+    Busy,
+    Full,
+    Mapping,
+    Encoder,
+    Writer,
+    Generation,
+}
+
+impl Loss {
+    pub(super) const ALL: [Self; 6] = [
+        Self::Busy, Self::Full, Self::Mapping, Self::Encoder, Self::Writer, Self::Generation,
+    ];
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Busy => "observation_busy",
+            Self::Full => "reader_capacity",
+            Self::Mapping => "mapping_lifetime",
+            Self::Encoder => "encoder_command_object",
+            Self::Writer => "ambiguous_writer_order",
+            Self::Generation => "encoder_generation_changed",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Observation {
+    epoch: u64,
+    encoder: u64,
+    cb: u64,
+    mapping: u64,
+    producer: u64,
+}
+
+struct Version<T>(T);
+
+impl<T> Version<T> {
+    fn reserve(value: impl FnOnce() -> T) -> Option<Arc<Self>> {
+        RETAINED.fetch_update(Relaxed, Relaxed, |used| (used < LIVE_VERSIONS).then_some(used + 1)).ok()?;
+        Some(Arc::new(Self(value())))
+    }
+}
+
+impl<T> Drop for Version<T> {
+    fn drop(&mut self) {
+        RETAINED.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Snapshot<T> {
+    pub(super) generation: u64,
+    pub(super) sequence: u64,
+    pub(super) unset: TraceId,
+    data: Option<Arc<Version<T>>>,
+}
+
+impl<T> Snapshot<T> {
+    pub(super) fn values(&self) -> Option<&T> {
+        self.data.as_ref().map(|data| &data.0)
+    }
+
+    fn unknown() -> Self {
+        Self { generation: 0, sequence: 0, unset: UNKNOWN_SINCE_ENABLE, data: None }
+    }
+}
+
+impl<T> std::fmt::Debug for Snapshot<T> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("Snapshot").field("generation", &self.generation)
+            .field("sequence", &self.sequence).field("unset", &self.unset).finish()
+    }
+}
+
+impl<T> PartialEq for Snapshot<T> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.generation, self.sequence, self.unset) == (other.generation, other.sequence, other.unset)
+    }
+}
+
+impl<T> Eq for Snapshot<T> {}
+
+struct Encoder<T> {
+    seen: Observation,
+    loss_serial: u64,
+    invalid: Option<Loss>,
+    state: Snapshot<T>,
+}
+
+struct Book<T> {
+    slots: Box<[Mutex<[Option<Encoder<T>>; WAYS]>]>,
+    sequence: AtomicU64,
+    loss: AtomicU64,
+}
+
+impl<T: Clone + Default> Book<T> {
+    fn new() -> Self {
+        Self {
+            slots: (0..ENCODER_BUCKETS).map(|_| Mutex::new(std::array::from_fn(|_| None))).collect(),
+            sequence: AtomicU64::new(1),
+            loss: AtomicU64::new(0),
+        }
+    }
+
+    fn note_loss(&self, why: Loss) -> Loss {
+        if matches!(why, Loss::Busy | Loss::Full) {
+            self.loss.fetch_add(1, AcqRel);
+        }
+        why
+    }
+
+    fn with<R>(
+        &self, now: Observation, f: impl FnOnce(&mut Option<Encoder<T>>) -> Result<R, Loss>,
+    ) -> Result<R, Loss> {
+        let key = (now.encoder >> 3).wrapping_mul(0x9e3779b97f4a7c15);
+        let index = (key >> (64 - ENCODER_BUCKETS.ilog2())) as usize;
+        let mut slots = self.slots[index].try_lock().ok_or_else(|| self.note_loss(Loss::Busy))?;
+        let found = slots.iter().position(|slot| slot.as_ref().is_some_and(|e| e.seen.encoder == now.encoder));
+        let slot = found.or_else(|| slots.iter().position(|slot| {
+            slot.as_ref().is_none_or(|e| e.seen.epoch < now.epoch)
+        })).ok_or_else(|| self.note_loss(Loss::Full))?;
+        f(&mut slots[slot])
+    }
+
+    fn begin_generation(&self, now: Observation) -> Result<(), Loss> {
+        self.with(now, |slot| {
+            if slot.as_ref().is_some_and(|old| old.seen.epoch > now.epoch) {
+                return Err(Loss::Generation);
+            }
+            let generation = self.sequence.fetch_add(1, Relaxed);
+            *slot = Some(Encoder {
+                seen: Observation { producer: 0, cb: 0, ..now },
+                loss_serial: self.loss.load(Acquire),
+                invalid: None,
+                state: Snapshot { generation, sequence: generation, unset: NO_SETTER, data: None },
+            });
+            Ok(())
+        })
+    }
+
+    fn observe<R>(
+        &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool,
+        f: impl FnOnce(&mut Snapshot<T>) -> Result<R, Loss>,
+    ) -> Result<R, Loss> {
+        self.with(now, |slot| {
+            let loss_serial = self.loss.load(Acquire);
+            if slot.as_ref().is_none_or(|old| old.seen.epoch < now.epoch || old.seen.encoder != now.encoder) {
+                let generation = self.sequence.fetch_add(1, Relaxed);
+                *slot = Some(Encoder {
+                    seen: now, loss_serial, invalid: None,
+                    state: Snapshot { generation, sequence: generation, ..Snapshot::unknown() },
+                });
+            }
+            let entry = slot.as_mut().unwrap();
+            if entry.seen.epoch != now.epoch {
+                return Err(Loss::Generation);
+            }
+            let invalid = entry.invalid.or_else(|| {
+                if entry.loss_serial != loss_serial {
+                    Some(Loss::Busy)
+                } else if !mapping_valid(entry.seen.mapping) {
+                    Some(Loss::Mapping)
+                } else if now.cb == 0 || (entry.seen.cb != 0 && entry.seen.cb != now.cb) {
+                    Some(Loss::Encoder)
+                } else if now.producer == 0 || (entry.seen.producer != 0 && entry.seen.producer != now.producer) {
+                    Some(Loss::Writer)
+                } else {
+                    None
+                }
+            });
+            if let Some(why) = invalid {
+                entry.invalid = Some(why);
+                entry.state.data = None;
+                return Err(why);
+            }
+            entry.seen = now;
+            match f(&mut entry.state) {
+                Err(why) => {
+                    entry.invalid = Some(why);
+                    entry.state.data = None;
+                    Err(why)
+                }
+                Ok(result) => Ok(result),
+            }
+        })
+    }
+
+    fn apply(
+        &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool, event: impl FnOnce(&mut T),
+    ) -> Result<(), Loss> {
+        self.observe(now, mapping_valid, |snapshot| {
+            if snapshot.data.as_mut().and_then(Arc::get_mut).is_none() {
+                snapshot.data = Some(Version::reserve(|| {
+                    snapshot.values().cloned().unwrap_or_default()
+                }).ok_or(Loss::Full)?);
+            }
+            event(&mut Arc::get_mut(snapshot.data.as_mut().unwrap()).unwrap().0);
+            snapshot.sequence = self.sequence.fetch_add(1, Relaxed);
+            Ok(())
+        })
+    }
+}
+
+pub(super) fn install() {
+    BOOK.get_or_init(Book::new);
+}
+
+pub(super) fn begin_generation(encoder: u64, epoch: u64) -> Result<(), Loss> {
+    let mapping = MAP_GEN.load(Acquire);
+    let Some(book) = BOOK.get() else { return Err(Loss::Generation) };
+    if encoder == 0 || read_cb(encoder, mapping).is_none() {
+        book.loss.fetch_add(1, AcqRel);
+        return Err(Loss::Encoder);
+    }
+    book.begin_generation(Observation { epoch, encoder, cb: 0, mapping, producer: 0 })
+}
+
+fn read_cb(encoder: u64, mapping: u64) -> Option<u64> {
+    let mut bytes = [0; 8];
+    copy_checked_walk(encoder, &mut bytes, mapping).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+pub(super) fn apply(encoder: u64, epoch: u64, event: impl FnOnce(&mut GroupStates)) -> Result<(), Loss> {
+    let Some(book) = BOOK.get() else { return Err(Loss::Generation) };
+    let mapping = MAP_GEN.load(Acquire);
+    let cb = read_cb(encoder, mapping).unwrap_or_default();
+    let producer = span::producer().unwrap_or_default();
+    let now = Observation { epoch, encoder, cb, mapping, producer };
+    book.apply(now, |old| span::reader_mapping_unchanged(old, mapping, encoder, cb), event)
+}
+
+pub(super) fn snapshot(
+    encoder: u64, cb: u64, mapping: u64, producer: u64, epoch: u64,
+) -> Result<Snapshot<GroupStates>, Loss> {
+    let Some(book) = BOOK.get() else { return Err(Loss::Generation) };
+    let now = Observation { epoch, encoder, cb, mapping, producer };
+    if sites::epoch() != epoch || MAP_GEN.load(Acquire) != mapping {
+        return Err(Loss::Generation);
+    }
+    book.observe(now, |old| span::reader_mapping_unchanged(old, mapping, encoder, cb),
+        |snapshot| Ok(snapshot.clone()))
+}
+
+pub(super) fn verify_cb(encoder: u64, cb: u64, mapping: u64) -> bool {
+    read_cb(encoder, mapping) == Some(cb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(book: &Book<u32>, at: Observation) -> Result<Snapshot<u32>, Loss> {
+        book.observe(at, |old| at.mapping == old, |state| Ok(state.clone()))
+    }
+
+    const AT: Observation = Observation { epoch: 1, encoder: 0x10, cb: 0x20, mapping: 3, producer: 4 };
+
+    #[test]
+    fn reuse_at_the_same_encoder_and_cb_forgets_the_old_fields() {
+        let book = Book::<u32>::new();
+        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        let old = snapshot(&book, AT).unwrap();
+        book.begin_generation(AT).unwrap();
+        let reset = snapshot(&book, AT).unwrap();
+        assert_ne!(old.generation, reset.generation);
+        assert_eq!(old.values(), Some(&3));
+        assert_eq!(reset.values(), None);
+        assert_eq!(reset.unset, NO_SETTER);
+    }
+
+    #[test]
+    fn another_producer_cannot_inherit_or_repair_an_unordered_generation() {
+        let book = Book::<u32>::new();
+        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        assert_eq!(snapshot(&book, Observation { producer: 8, ..AT }), Err(Loss::Writer));
+        assert_eq!(snapshot(&book, AT), Err(Loss::Writer));
+        book.begin_generation(AT).unwrap();
+        assert!(snapshot(&book, Observation { producer: 8, ..AT }).is_ok());
+    }
+
+    #[test]
+    fn a_capture_gap_starts_unknown_until_a_reaching_setter() {
+        let book = Book::<u32>::new();
+        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        let again = Observation { epoch: 2, ..AT };
+        let unknown = snapshot(&book, again).unwrap();
+        assert_eq!(unknown.unset, UNKNOWN_SINCE_ENABLE);
+        assert_eq!(unknown.values(), None);
+        book.apply(again, |_| true, |value| *value = 5).unwrap();
+        assert_eq!(snapshot(&book, again).unwrap().values(), Some(&5));
+    }
+}

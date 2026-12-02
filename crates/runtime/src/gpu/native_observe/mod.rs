@@ -15,6 +15,7 @@ use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) mod report;
 pub(crate) mod lower;
+pub(super) mod execution;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
@@ -134,6 +135,23 @@ pub(crate) mod code {
         pub(crate) const BRANCH: u64 = 14;
         // Packet: CP frame number and original error code.
         pub(crate) const FLIP_FAILURE: u64 = 15;
+        // Outcome: implementation and recorded Vulkan draw or dispatch call count.
+        pub(crate) const EXECUTION: u64 = 16;
+        // Outcome: maximum records, byte stride, index count and indexed flag.
+        pub(crate) const INDIRECT_LAYOUT: u64 = 17;
+        pub(crate) const TRANSLATION_LOOKUP: u64 = 18;
+        pub(crate) const TARGET_VIEW: u64 = 19;
+    }
+
+    pub(crate) mod implementation {
+        pub(crate) const REGULAR: u64 = 1;
+        pub(crate) const REPEAT: u64 = 2;
+        pub(crate) const RUN_OPEN: u64 = 3;
+        pub(crate) const APPEND: u64 = 4;
+        pub(crate) const INDIRECT: u64 = 5;
+        pub(crate) const FILL: u64 = 6;
+        pub(crate) const CLEAR: u64 = 7;
+        pub(crate) const HELP: u64 = 8;
     }
 
     pub(crate) mod gap {
@@ -161,7 +179,26 @@ pub(crate) mod code {
         pub(crate) const UNPROVEN: u64 = 17;
     }
 
+    pub(crate) mod resource {
+        pub(crate) const BUFFER: u64 = 1;
+        pub(crate) const IMAGE: u64 = 2;
+        pub(crate) const SAMPLER: u64 = 3;
+    }
+
+    pub(crate) mod slot_access {
+        pub(crate) const READ: u64 = 1;
+        pub(crate) const WRITE: u64 = 2;
+        pub(crate) const GPU_ADDRESS: u64 = 4;
+        pub(crate) const NULL: u64 = 8;
+        pub(crate) const UNBOUND: u64 = 16;
+        pub(crate) const DUMMY: u64 = 32;
+        pub(crate) const ATTACHMENT: u64 = 64;
+    }
+
     pub(crate) mod stage {
+        pub(crate) const VERTEX: u64 = 0;
+        pub(crate) const PIXEL: u64 = 1;
+        pub(crate) const COMPUTE: u64 = 2;
         pub(crate) const INDEX: u64 = 0xfffc;
         pub(crate) const ARGUMENTS: u64 = 0xfffd;
         pub(crate) const ATTACHMENTS: u64 = 0xfffe;

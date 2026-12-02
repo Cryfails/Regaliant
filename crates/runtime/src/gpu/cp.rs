@@ -4026,9 +4026,9 @@ impl Cp {
         r
     }
 
-    pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, part: usize) -> Option<u64> {
+    pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
         let _origin = if obs::level() != 0 {
-            run.observe_origin.map(|origin| origin.share(from, to, run.id, part))
+            run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {
             None
         };
@@ -8902,16 +8902,23 @@ impl Cp {
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
         let id_enable = p(3) & (1 << 31) != 0;
         let mut count = p(4);
+        let mut observed_count = obs::U;
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
         if p(3) & (1 << 30) != 0 {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
             let ca = addr64(p(5), p(6));
+            if obs::level() != 0 {
+                observed_count = ca;
+            }
             self.sync_reads_ind(&[(ca, 4)], IAS_MCOUNT);
             let mem = if valid(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
+            if mem.is_none() {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::INVALID);
+            }
         }
         let capturing = super::capture::capturing();
         let mut subs: Vec<String> = Vec::new();
@@ -8932,13 +8939,27 @@ impl Cp {
         }
         let size = if indexed { self.index_size() } else { Some(0) };
         let Some(sz) = size else {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);
             self.note("draws with 8-bit indices are not rendered yet");
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
+        if count == 0 && obs::level() != 0 {
+            let parent = obs::current();
+            if parent != 0 {
+                let record = obs::execution::Record { ordinal: obs::U, args: obs::U, count: observed_count, cardinality: 0 };
+                record.outcome(parent, obs::code::kind::DRAW, obs::code::disposition::NO_OP, obs::U, obs::U);
+            }
+        }
         for i in 0..count.min(1 << 16) {
             let a = self.draw_indirect_base + p(0) as u64 + i as u64 * stride;
+            let _record = if obs::level() != 0 {
+                Some(obs::execution::Record { ordinal: i.into(), args: a, count: observed_count, cardinality: count.min(1 << 16).into() }.scope())
+            } else {
+                None
+            };
             if !valid(a, rec) {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::INVALID);
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
@@ -8949,7 +8970,10 @@ impl Cp {
             let w = if indexed {
                 match self.checked_index_args(a, w) {
                     Some(w) => w,
-                    None => continue,
+                    None => {
+                        obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
+                        continue;
+                    }
                 }
             } else {
                 w
@@ -8977,6 +9001,7 @@ impl Cp {
                 ia(IA_SGPR + 2);
             }
             if args.count == 0 || args.instances == 0 {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::NO_OP);
                 ia(IA_MDI + 1);
                 continue;
             }
@@ -9871,11 +9896,13 @@ impl Cp {
             op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
             op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
             op::CLEAR_STATE => self.clear_context(),
-            op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
+            op::CONTEXT_CONTROL => {}
+            op::PFP_SYNC_ME => obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::NO_OP),
             // Partial flushes, cache actions and acquires order later work
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
             op::EVENT_WRITE | op::ACQUIRE_MEM => {
+                obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::OBSERVED);
                 self.fence_pending = true;
                 self.fence_kind = if opcode == op::ACQUIRE_MEM { 64 } else { (p(0) & 0x3F) as u8 };
                 if let Some(e) = self.exec.as_mut() {
@@ -9901,6 +9928,7 @@ impl Cp {
                 let pop = (ctl >> 16) & 7;
                 let addr = addr64(p(1), p(2));
                 self.pred = (pop != 0).then_some(Pred { op: pop, cond: (ctl >> 8) & 1, addr, count: if n >= 4 { p(3) } else { 0 } });
+                obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::UNSUPPORTED);
                 self.note("SET_PREDICATION recorded but not applied");
                 if super::capture::capturing() {
                     let what = self.pred_value().map(|(d, w)| format!("{w} -> {}", if d { "draw" } else { "skip" })).unwrap_or_else(|| "clear".into());
@@ -9945,6 +9973,7 @@ impl Cp {
                     self.ind_refused();
                     return Flow::Next;
                 }
+                let mut _indirect_record = None;
                 let args = match opcode {
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if multi.is_some() => None,
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
@@ -9954,6 +9983,9 @@ impl Cp {
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
+                        if obs::level() != 0 {
+                            _indirect_record = Some(obs::execution::Record { args: a, ..obs::execution::Record::SINGLE }.scope());
+                        }
                         let ta = super::exec::draw::trace_args_addr();
                         let traced = ta != 0 && a & !0xFFF == ta & !0xFFF;
                         super::exec::draw::TRACE_DRAW.with(|c| c.set(traced));
@@ -10055,6 +10087,7 @@ impl Cp {
                         None
                     }
                     _ => {
+                        obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);
                         self.note("multi-draw packets are not rendered yet");
                         None
                     }
@@ -10081,7 +10114,11 @@ impl Cp {
                         }
                     }
                     None if matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_INDIRECT) && self.index_size().is_none() => {
+                        obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);
                         self.note("draws with 8-bit indices are not rendered yet")
+                    }
+                    None if _indirect_record.is_some() && self.last_draw == "not executed" => {
+                        obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
                     }
                     None => {}
                 }
@@ -10159,6 +10196,11 @@ impl Cp {
                     let (a, initiator) = if n >= 3 { (addr64(p(0), p(1)), p(2)) } else { (self.dispatch_indirect_base + p(0) as u64, p(1)) };
                     // Arguments that GPU work still writes: the GPU reads them
                     // (captures and interpreter checks need the group counts).
+                    let _record = if obs::level() != 0 {
+                        Some(obs::execution::Record { args: a, ..obs::execution::Record::SINGLE }.scope())
+                    } else {
+                        None
+                    };
                     let gpu = valid(a, 12) && !super::capture::capturing() && !(super::exec::enabled() && super::emucheck::wanted(self)) && self.dispatch_gpu_indirect(a, initiator);
                     gpu_read = gpu;
                     if !gpu {
@@ -10167,6 +10209,7 @@ impl Cp {
                         self.sync_reads(&[(a, 12)]);
                         super::flipw::set_kind(usize::MAX);
                         if !valid(a, 12) {
+                            obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::INVALID);
                             crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} outside guest memory (dispatch skipped)", self.name);
                         }
                         if valid(a, 12) {
@@ -10539,6 +10582,9 @@ impl Cp {
                     crate::error!("gpu[{}]: COPY_DATA to {dst_a:#x} outside guest memory", self.name);
                     return;
                 }
+                if obs::level() != 0 {
+                    obs::execution::side_effect(op::COPY_DATA.into(), &[src.into(), dst.into(), src_v, dst_a, if wide { 8 } else { 4 }]);
+                }
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let seq = self.effect(
                     false,
@@ -10559,9 +10605,15 @@ impl Cp {
                     self.sync();
                 }
                 let v = read();
+                if obs::level() != 0 {
+                    obs::execution::side_effect(op::COPY_DATA.into(), &[src.into(), dst.into(), src_v, dst_a, 4, v]);
+                }
                 self.write_reg_addr(dst_a as u32, v as u32);
             }
-            _ => self.note("COPY_DATA to GDS/other ignored"),
+            _ => {
+                obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::UNSUPPORTED);
+                self.note("COPY_DATA to GDS/other ignored");
+            }
         }
     }
 
@@ -10590,6 +10642,9 @@ impl Cp {
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
         let range = Some((dst, if daic { 4 } else { bytes }));
+        if obs::level() != 0 {
+            obs::execution::side_effect(op::DMA_DATA.into(), &[src_sel.into(), dst_sel.into(), src, dst, bytes, c6.into()]);
+        }
         super::precache::invalidate(dst, if daic { 4 } else { bytes });
         super::exec::trace_writes(|| format!("{} DMA_DATA (src_sel {src_sel}, from {src:#x})", self.name), dst, bytes);
         if super::exec::write_journal_on() {
@@ -10698,6 +10753,10 @@ impl Cp {
             self.note("RELEASE_MEM with GDS data ignored");
         }
         let write = matches!(data_sel, 1..=4);
+        if obs::level() != 0 {
+            let bytes = match data_sel { 1 => 4, 2..=4 => 8, _ => 0 };
+            obs::execution::side_effect(op::RELEASE_MEM.into(), &[a, bytes, int_sel.into(), data_sel.into(), ctx.into()]);
+        }
         if write && !valid(a, 8) {
             crate::error!("gpu[{}]: RELEASE_MEM to {a:#x} outside guest memory", self.name);
             return;
@@ -11440,6 +11499,7 @@ impl Cp {
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);
                 self.note("multi-instanced draws are not rendered yet");
             }
             _ => {

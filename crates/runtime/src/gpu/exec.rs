@@ -17,6 +17,7 @@ use super::shaders::{self, Prepared, Resolved};
 use super::verify;
 use super::vk::ctx;
 use ash::vk;
+use crate::gpu::native_observe as obs;
 use parking_lot::Mutex;
 use rdna::translate::{BindingKind, RES_INFO_DWORDS};
 use std::collections::{HashMap, HashSet};
@@ -6104,6 +6105,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
 /// on that queue, its prologue) waits for (`push_batch`), its executor's
 /// name.
 pub(super) struct SubmitSpec {
+    observe: Option<super::native_observe::execution::BatchEvidence>,
     xpre: Option<vk::CommandBuffer>,
     pre: Option<vk::CommandBuffer>,
     cmd: vk::CommandBuffer,
@@ -6824,7 +6826,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind) {
+            let result = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind);
+            observe_submit_result(&specs[i..i + 1], result.is_ok());
+            if let Err(e) = result {
                 fail(e, &s.name);
             }
             if !s.on_c {
@@ -6840,7 +6844,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, specs[i].1.pre.is_some());
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind) {
+            let result = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind);
+            observe_submit_result(&specs[i..i + 1], result.is_ok());
+            if let Err(e) = result {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
@@ -6889,7 +6895,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             FUSED[0].fetch_add(1, Ordering::Relaxed);
             FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
-            if let Err(e) = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], vk::Fence::null()) {
+            let result = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], vk::Fence::null());
+            observe_submit_result(&specs[i..j], result.is_ok());
+            if let Err(e) = result {
                 fail(e, &specs[i].1.name);
                 return;
             }
@@ -6917,7 +6925,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         COALESCED[0].fetch_add(1, Ordering::Relaxed);
         COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
         // (No fence: these signal the batch timeline, `submit_batch`.)
-        if let Err(e) = c.submit_batches(&list, vk::Fence::null()) {
+        let result = c.submit_batches(&list, vk::Fence::null());
+        observe_submit_result(&specs[i..j], result.is_ok());
+        if let Err(e) = result {
             fail(e, &specs[i].1.name);
             return;
         }
@@ -7786,6 +7796,108 @@ struct Bound {
     /// A batched translation's uniform window of the ring (`Spec::sgpr_ubo`
     /// 3): its offset (the table and SGPR data offsets are relative to it).
     window: Option<u64>,
+}
+
+
+fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64) {
+    use ash::vk::Handle;
+    use obs::code::{resource, slot_access, words};
+    if parent == 0 {
+        return;
+    }
+    let variant = obs::words(parent, words::TRANSLATION_LOOKUP, &[p.tr.key]);
+    let row = obs::emit(obs::Tag::Stage, parent, [stage, p.addr, obs::U, p.code_hash, variant, obs::U, path, stage]);
+    if row == 0 {
+        return;
+    }
+
+    // Use the resolved guest descriptors and the actual final Vulkan writes.
+    // Descriptor resolution has already happened on the normal binding path.
+    for binding in &p.tr.out.bindings {
+        let resource_index = binding.kind_resource();
+        let descriptor = resource_index.and_then(|i| p.resources.get(i));
+        let source = resource_index.and_then(|i| p.res_addrs.get(i)).copied().flatten().unwrap_or(obs::U);
+        let access = slot_access::READ | if resource_index.and_then(|i| p.tr.plan.resources.get(i)).is_some_and(|r| r.written) {
+            slot_access::WRITE
+        } else {
+            0
+        };
+        let n = u64::from(binding.binding);
+        let get_slot = |element: usize| obs::packed_slot(stage, 0, n, element as u64).unwrap_or(obs::U);
+        let emit = |kind, element, base, offset, len, view, flags| {
+            obs::emit(obs::Tag::Slot, row, [kind, get_slot(element), obs::U, base, offset, len, view, flags])
+        };
+        match binding.kind {
+            BindingKind::Address(i) => {
+                let (base, bytes) = match descriptor {
+                    Some(Resolved::Buffer(v)) => (v.base, obs::U),
+                    Some(Resolved::Global(base, len)) => (*base, len.unwrap_or(obs::U)),
+                    _ => (obs::U, obs::U),
+                };
+                let definition = obs::words(row, words::DESCRIPTOR, &[source, i as u64]);
+                emit(resource::BUFFER, 0, base, obs::U, bytes, definition, access | slot_access::GPU_ADDRESS);
+            }
+            BindingKind::Buffer(_) | BindingKind::SgprData | BindingKind::SgprUniform | BindingKind::Gds | BindingKind::Debug
+            | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => {
+                let (base, raw) = match descriptor {
+                    Some(Resolved::Buffer(v)) => (v.base, Some(v.raw)),
+                    Some(Resolved::Global(base, _)) => (*base, None),
+                    _ => (obs::U, None),
+                };
+                if let Some((_, info)) = bound.bufs.iter().find(|(id, _)| *id == binding.binding) {
+                    let mut values = [source, info.buffer.as_raw(), obs::U, obs::U, obs::U, obs::U];
+                    if let Some(raw) = raw {
+                        values[2..].copy_from_slice(&raw.map(u64::from));
+                    }
+                    let definition = obs::words(row, words::DESCRIPTOR, &values);
+                    let flags = if info.buffer == fixed().dummy { access | slot_access::DUMMY } else { access };
+                    emit(resource::BUFFER, 0, base, info.offset, info.range, definition, flags);
+                } else {
+                    emit(resource::BUFFER, 0, base, obs::U, obs::U, obs::U, access | slot_access::UNBOUND);
+                }
+            }
+            BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => {
+                let info = bound.imgs.iter().find(|(id, _, _)| *id == binding.binding);
+                let mut data = [source, info.map_or(obs::U, |(_, _, info)| info.sampler.as_raw()), obs::U, obs::U, obs::U, obs::U];
+                if let Some(Resolved::Sampler(values)) = descriptor {
+                    data[2..].copy_from_slice(&values.map(u64::from));
+                }
+                let definition = obs::words(row, words::SAMPLER, &data);
+                let flags = if info.is_none() { access | slot_access::UNBOUND } else { access };
+                emit(resource::SAMPLER, 0, obs::U, obs::U, obs::U, definition, flags);
+            }
+            _ => {
+                let image = |element: usize, info: &vk::DescriptorImageInfo| {
+                    let desc = match descriptor {
+                        Some(Resolved::Image(v)) => Some(v),
+                        Some(Resolved::ImageTable(values)) => values.get(element).and_then(Option::as_ref),
+                        _ => None,
+                    };
+                    let base = desc.map_or(obs::U, |v| v.base);
+                    let mut data = [obs::U; 12];
+                    data[..4].copy_from_slice(&[source, info.image_view.as_raw(), info.image_layout.as_raw() as u64, element as u64]);
+                    if let Some(t) = desc {
+                        data[4..].copy_from_slice(&t.raw.map(u64::from));
+                    }
+                    let flags = if info.image_view == vk::ImageView::null() { access | slot_access::NULL } else { access };
+                    let definition = obs::words(row, words::VIEW, &data);
+                    emit(resource::IMAGE, element, base, obs::U, obs::U, definition, flags);
+                };
+                if let Some((_, _, array)) = bound.img_arrays.iter().find(|(id, _, _)| *id == binding.binding) {
+                    for (element, info) in array.iter().enumerate() {
+                        image(element, info);
+                    }
+                } else if let Some((_, _, info)) = bound.imgs.iter().find(|(id, _, _)| *id == binding.binding) {
+                    image(0, info);
+                } else {
+                    emit(resource::IMAGE, 0, obs::U, obs::U, obs::U, obs::U, access | slot_access::UNBOUND);
+                }
+            }
+        }
+    }
+    if let Some((offset, value)) = bound.sgpr_base {
+        obs::words(row, words::INLINE, &[offset.into(), value.into()]);
+    }
 }
 
 impl Bound {
@@ -8826,6 +8938,7 @@ struct Batch {
 /// batches: 10.7 of 23.0 s of slot waits in a swamp boot began with the GPU
 /// done with the slot's batch, FINDINGS.md 2026-11-01 late night).
 struct Release {
+    observe: Option<super::native_observe::execution::BatchEvidence>,
     seq: u64,
     queries: vk::QueryPool,
     /// Its batch and prologue timestamps (`Slot::bq`).
@@ -8924,6 +9037,12 @@ fn releaser_thread(q: usize) {
             let tf = std::time::Instant::now();
             let (ok, why) = wait_release_done(q, &r);
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if obs::level() != 0 {
+                if let Some(batch) = r.observe {
+                    let disposition = if ok { obs::code::disposition::COMPLETE } else { obs::code::disposition::FAILED };
+                    batch.emit(r.seq, disposition, u64::from(ok));
+                }
+            }
             if !ok && lose_device() {
                 let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
                 crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), super::vk::checkpoint_report());
@@ -12186,7 +12305,7 @@ pub fn wait_done(seq: u64) {
 /// Queues a batch: `submit` runs (the vkQueueSubmit) under the queue lock so
 /// sequence order is submission order.
 #[allow(clippy::too_many_arguments)]
-fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
+fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, observed: Option<obs::execution::BatchEvidence>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
@@ -12200,6 +12319,7 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    obs::execution::BatchEvidence::note(observed, seq, obs::code::disposition::KEPT, obs::U);
     if super::flightrec::on() {
         super::flightrec::batch_closed(seq, name, on_c);
     }
@@ -12212,10 +12332,17 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     }
     let xwait = xq.map_or(0, |x| xq_queued(seq, x, name));
     let submit = move |seq| {
-        submit(seq).map(|mut s| {
-            s.xwait = xwait;
-            s
-        })
+        match submit(seq) {
+            Some(mut s) => {
+                s.xwait = xwait;
+                s.observe = observed;
+                Some(s)
+            }
+            None => {
+                obs::execution::BatchEvidence::note(observed, seq, obs::code::disposition::FAILED, obs::U);
+                None
+            }
+        }
     };
     // The submission thread submits in sequence order; inline only while
     // nothing is queued for it (the order holds when the switch changes).
@@ -12243,7 +12370,7 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     }
     if fence != vk::Fence::null() {
         let k = on_c as usize;
-        RELEASES[k].lock().push_back(Release { seq, queries, bq, shaders, submitted: std::time::Instant::now(), name: name.to_string(), ops, segs, reset });
+        RELEASES[k].lock().push_back(Release { observe: observed, seq, queries, bq, shaders, submitted: std::time::Instant::now(), name: name.to_string(), ops, segs, reset });
         if push_held(PH_RELEASE0 << k) {
             ps_add(PS_HELD, 1);
         } else {
@@ -12617,6 +12744,16 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
     steps
 }
 
+fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
+    if obs::level() != 0 {
+        for (seq, spec) in specs {
+            if let Some(batch) = spec.observe {
+                batch.submitted(*seq, ok);
+            }
+        }
+    }
+}
+
 /// The group's submissions (`submit_specs` after the replay), in plan order.
 fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
     let fail = |e: String, name: &str| {
@@ -12631,7 +12768,9 @@ fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
         match st {
             Step::One { i, alone, .. } => {
                 let (seq, s) = &specs[i];
-                if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind) {
+                let result = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.bind);
+                observe_submit_result(&specs[i..i + 1], result.is_ok());
+                if let Err(e) = result {
                     fail(e, &s.name);
                 }
                 if alone {
@@ -12656,7 +12795,9 @@ fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
                 let last = specs[j - 1].0;
                 FUSED[0].fetch_add(1, Ordering::Relaxed);
                 FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
-                if let Err(e) = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], vk::Fence::null()) {
+                let result = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], vk::Fence::null());
+                observe_submit_result(&specs[i..j], result.is_ok());
+                if let Err(e) = result {
                     fail(e, &specs[i].1.name);
                     return;
                 }
@@ -12674,7 +12815,9 @@ fn submit_lane(specs: &mut [(u64, SubmitSpec)], steps: Vec<Step>) {
                 let list: Vec<(&[vk::CommandBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
                 COALESCED[0].fetch_add(1, Ordering::Relaxed);
                 COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
-                if let Err(e) = c.submit_batches(&list, vk::Fence::null()) {
+                let result = c.submit_batches(&list, vk::Fence::null());
+                observe_submit_result(&specs[i..j], result.is_ok());
+                if let Err(e) = result {
                     fail(e, &specs[i].1.name);
                     return;
                 }
@@ -16365,6 +16508,7 @@ pub fn shader_profile() -> String {
 }
 
 pub struct Exec {
+    observe_batch: Option<super::native_observe::execution::BatchEvidence>,
     /// The queue families of the slots' command pools (`Slot::new`): this
     /// queue's, the copy queue's (none without one).
     family: u32,
@@ -17142,6 +17286,7 @@ const BATCH_TABLE_BYTES: u64 = 16 + 4 * (rdna::translate::BATCH_ENTRY_DWORDS * B
 /// recorded as an indirect dispatch whose group count, in the SGPR ring,
 /// grows with every command appended while nothing else is recorded.
 struct CsRun {
+    observe_first: u64,
     batch: u64,
     /// `cmd_uses` right after it was recorded.
     uses: u64,
@@ -18225,6 +18370,7 @@ unsafe impl Send for Exec {}
 
 /// A batch a deferred executor closed (see `Exec::deferred`).
 struct Closed {
+    observe: Option<super::native_observe::execution::BatchEvidence>,
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
@@ -18435,6 +18581,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
     let (mut ps_pb, mut ps_loop, mut ps_n) = (0u64, 0u64, 0u64);
     for (b, ps) in p.batches {
         if super::shutting_down() {
+            obs::execution::BatchEvidence::note(b.observe, obs::U, obs::code::disposition::DISCARDED, obs::U);
             // Never submitted: free for reuse.
             seqs.push((b.slot, 0));
             continue;
@@ -18490,12 +18637,12 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
         let bind = b.bind;
         let ps_t_pb = if ps_on { super::core2::tsc() } else { 0 };
-        let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
+        let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, b.observe, move |_| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
-            Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { observe: None, xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
         if ps_on {
             ps_pb += super::core2::tsc().wrapping_sub(ps_t_pb);
@@ -19041,6 +19188,7 @@ impl Exec {
                 copy_wait: 0,
                 ring_align: c.limits.min_storage_buffer_offset_alignment.max(16),
                 ubo_align: c.limits.min_uniform_buffer_offset_alignment.max(c.limits.min_storage_buffer_offset_alignment).max(16),
+                observe_batch: None,
                 recording: false,
                 begun_at: std::time::Instant::now(),
                 clock_tick: std::sync::atomic::AtomicU32::new(0),
@@ -19968,7 +20116,26 @@ impl Exec {
 
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
-    /// Submits the recorded batch; `why` (profiling): what ended it.
+    pub(super) fn observe_execution(&mut self, kind: u64, implementation: u64, calls: u64, args: &[u64], override_record: Option<obs::execution::Record>, group: u64) -> u64 {
+        let parent = obs::current();
+        let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) else { return 0 };
+        let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(origin.queue()));
+        let disposition = match implementation {
+            obs::code::implementation::FILL | obs::code::implementation::CLEAR => obs::code::disposition::SUBSTITUTE,
+            _ => obs::code::disposition::ACCEPTED,
+        };
+        let id = override_record.unwrap_or_else(obs::execution::Record::current).outcome(parent, kind, disposition, group, batch.attempt);
+        batch.member(id);
+        if id != 0 {
+            obs::words(id, obs::code::words::EXECUTION, &[implementation, calls]);
+            if !args.is_empty() {
+                obs::words(id, obs::code::words::ARGUMENTS, args);
+            }
+        }
+        id
+    }
+
+    /// Submits the recorded batch and notes what ended it.
     pub fn submit_for(&mut self, why: &'static str) {
         // (Lane SUB, counting only: the parts of the call timed while the committer asked.)
         let sub = self.sub_on;
@@ -20196,7 +20363,9 @@ impl Exec {
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
             self.x3s_log.clear();
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
+            let observed = self.observe_batch.take();
+            obs::execution::BatchEvidence::note(observed, obs::U, obs::code::disposition::KEPT, obs::U);
+            self.closed.push(Closed { observe: observed, slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), tw_alt: std::mem::take(&mut self.pending_alt), rd: std::mem::take(&mut self.rd_claims), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), dt: std::mem::take(&mut self.dt_pending), forward_ids: std::mem::take(&mut self.forward_ids), copy_pos: std::mem::take(&mut self.copy_pos), cplan_pkts: std::mem::take(&mut self.cplan_pkts), cplan_log: std::mem::take(&mut self.cplan_log), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_reads: Vec::new(), fw_snap: Vec::new(), fw_bytes: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), bind: std::mem::take(&mut self.batch_bind), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.tw_map.clear();
             self.res_mine.clear();
@@ -20285,13 +20454,13 @@ impl Exec {
         let (fw_snap, fw_bytes) = (std::mem::take(&mut self.fw_snap), std::mem::take(&mut self.fw_bytes));
         let bind = std::mem::take(&mut self.batch_bind);
         let sub_p0 = if sub { super::core2::tsc() } else { 0 };
-        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
+        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, self.observe_batch.take(), move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+            Some(SubmitSpec { observe: None, xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
         let sub_n0 = if sub {
             let t = super::core2::tsc();
@@ -20469,6 +20638,7 @@ impl Exec {
     /// Drops the recorded batch (process shutdown: label waits were released,
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
+        obs::execution::BatchEvidence::note(self.observe_batch.take(), obs::U, obs::code::disposition::DISCARDED, obs::U);
         self.late_clear();
         self.label_close();
         if self.closed.is_empty() {
@@ -24781,7 +24951,7 @@ impl Exec {
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
+            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
@@ -24957,7 +25127,7 @@ impl Exec {
             Some(seq)
         } else if self.last_seq > done_seq() {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
+            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
@@ -28940,6 +29110,7 @@ impl Exec {
         let mut last = None;
         for b in list {
             if super::shutting_down() {
+                obs::execution::BatchEvidence::note(b.observe, obs::U, obs::code::disposition::DISCARDED, obs::U);
                 // Never submitted: free for reuse (begin resets a command
                 // buffer it records again).
                 self.slots[b.slot].seq = 0;
@@ -29008,12 +29179,12 @@ impl Exec {
             let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
             let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
             let bind = b.bind;
-            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
+            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, b.observe, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
+                Some(SubmitSpec { observe: None, xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
             });
             let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
             if !b.watch_tags.is_empty() {
@@ -29260,6 +29431,7 @@ impl Exec {
         let tail = self.closed.split_off(keep.min(self.closed.len()));
         let c = ctx();
         for b in tail {
+            obs::execution::BatchEvidence::note(b.observe, obs::U, obs::code::disposition::DISCARDED, obs::U);
             super::forward::drop_checks(&b.forward_ids);
             super::forward::drop_entries(&b.forward_ids);
             super::resident::dropped(&b.res_pages);
@@ -29297,6 +29469,7 @@ impl Exec {
             self.clear_open_writes(None);
         }
         for b in std::mem::take(&mut self.closed) {
+            obs::execution::BatchEvidence::note(b.observe, obs::U, obs::code::disposition::DISCARDED, obs::U);
             super::forward::drop_checks(&b.forward_ids);
             super::forward::drop_entries(&b.forward_ids);
             super::resident::dropped(&b.res_pages);
@@ -30343,6 +30516,16 @@ impl Exec {
         unsafe { ctx().device.update_descriptor_sets(&writes, &[]) };
     }
 
+    fn observe_dispatch(&mut self, groups: [u32; 3], start: [u32; 3], indirect: Option<u64>, implementation: u64, calls: u64, group: u64) -> u64 {
+        let record = indirect.map(|args| obs::execution::Record { args, ..obs::execution::Record::SINGLE });
+        let mut words = [obs::U; 6];
+        if indirect.is_none() {
+            words[..3].copy_from_slice(&groups.map(u64::from));
+            words[3..].copy_from_slice(&start.map(u64::from));
+        }
+        self.observe_execution(obs::code::kind::DISPATCH, implementation, calls, &words, record, group)
+    }
+
     /// Executes a dispatch of `groups` thread groups with the compute state of `cp`.
     pub fn dispatch(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
         self.join_ts[0] = tsc();
@@ -30389,6 +30572,7 @@ impl Exec {
             return;
         }
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
+            obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::REJECTED);
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -30404,6 +30588,10 @@ impl Exec {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
         if let Err(e) = r {
+            if obs::level() != 0 {
+                let disposition = if e == STOPPED { obs::code::disposition::SKIPPED } else { obs::code::disposition::REJECTED };
+                obs::execution::disposition(obs::code::kind::DISPATCH, disposition);
+            }
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
@@ -31065,6 +31253,9 @@ impl Exec {
         hot_add(Hot::Batched, 1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(addr);
+        if obs::level() != 0 {
+            self.observe_dispatch(groups, [0; 3], None, obs::code::implementation::APPEND, 0, r.observe_first);
+        }
         self.join_note(addr, true);
         true
     }
@@ -31144,6 +31335,9 @@ impl Exec {
         hot_add(Hot::Batched, 1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(g.addr);
+        if obs::level() != 0 {
+            self.observe_dispatch(groups, [0; 3], None, obs::code::implementation::APPEND, 0, r.observe_first);
+        }
         true
     }
 
@@ -31194,6 +31388,7 @@ impl Exec {
             return false;
         }
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
+            obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::REJECTED);
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -31210,6 +31405,10 @@ impl Exec {
             prog_note(self.prog_class(), cs_addr(cp), 1, t.elapsed().as_nanos() as u64);
         }
         if let Err(e) = r {
+            if obs::level() != 0 {
+                let disposition = if e == STOPPED { obs::code::disposition::SKIPPED } else { obs::code::disposition::REJECTED };
+                obs::execution::disposition(obs::code::kind::DISPATCH, disposition);
+            }
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
@@ -31240,6 +31439,7 @@ impl Exec {
         // ~7 per flip there).
         if indirect.is_none() && groups.contains(&0) {
             ZERO_GROUPS[CPU_INDIRECT.with(|c| c.get()) as usize].fetch_add(1, Ordering::Relaxed);
+            obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::NO_OP);
             return Ok(());
         }
         let kind = self.cs_kind(indirect.is_some());
@@ -31649,6 +31849,7 @@ impl Exec {
         }
         if groups.contains(&0) {
             ZERO_GROUPS[CPU_INDIRECT.with(|c| c.get()) as usize].fetch_add(1, Ordering::Relaxed);
+            obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::NO_OP);
             return Ok(());
         }
         let t_prep = since(t0);
@@ -31822,6 +32023,9 @@ impl Exec {
                     super::flipw::set_tag(0, 0);
                     if lazy_barriers() {
                         self.dispatched = true;
+                    }
+                    if obs::level() != 0 {
+                        self.observe_execution(obs::code::kind::DISPATCH, obs::code::implementation::FILL, 0, &[base, len, v.into(), u64::from(skip)], None, obs::U);
                     }
                     EXECUTED.fetch_add(1, Ordering::Relaxed);
                     FILLS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
@@ -32272,6 +32476,7 @@ impl Exec {
                 }
             }
         }
+        let mut observed_run_open = false;
         if appended {
             hot_add(Hot::Batched, 1);
             if let Some(r) = self.cs_run.as_ref() {
@@ -32400,7 +32605,10 @@ impl Exec {
                         }
                         let first = join_census_on().then(|| p.found.clone());
                         let first_user = if join_census_on() { p.sgpr_data.to_vec() } else { Vec::new() };
-                        self.cs_run = Some(CsRun { batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
+                        self.cs_run = Some(CsRun { observe_first: 0, batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
+                        if obs::level() != 0 {
+                            observed_run_open = true;
+                        }
                         BATCHED[1].fetch_add(1, Ordering::Relaxed);
                     }
                     _ => {
@@ -32458,6 +32666,26 @@ impl Exec {
             }
         }
         }
+        if obs::level() != 0 {
+            let (implementation, calls, group) = if appended {
+                (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first))
+            } else if observed_run_open {
+                (obs::code::implementation::RUN_OPEN, 1, obs::U)
+            } else if indirect.is_some() {
+                (obs::code::implementation::INDIRECT, 1, obs::U)
+            } else {
+                (obs::code::implementation::REGULAR, 1, obs::U)
+            };
+            let member = self.observe_dispatch(groups, start, indirect, implementation, calls, group);
+            observe_stage(member, obs::code::stage::COMPUTE, &p, &bound, implementation);
+            if observed_run_open {
+                if let Some(r) = self.cs_run.as_mut() {
+                    r.observe_first = member;
+                }
+            }
+        }
+        } else {
+            obs::execution::note_disposition(obs::code::kind::DISPATCH, obs::code::disposition::UNPROVEN);
         }
         // The chosen upscaler after the title's TAA (`gpu::upscale`, `gpu::upmerge`).
         if !batched && p.addr == TAA_CS && indirect.is_none() {

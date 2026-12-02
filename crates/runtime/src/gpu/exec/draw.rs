@@ -1896,7 +1896,38 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
 pub static TINY_SCISSOR: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 pub static TINY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+use crate::gpu::native_observe as obs;
+
 impl Exec {
+    fn observe_target(parent: u64, index: usize, target: &Target) {
+        use ash::vk::Handle;
+        let slot = obs::packed_slot(obs::code::stage::ATTACHMENTS, 0, index as u64, 0).unwrap_or(obs::U);
+        let definition = obs::words(parent, obs::code::words::TARGET_VIEW, &[target.image.as_raw(), target.view.as_raw(), target.format.as_raw() as u64, target.width.into(), target.height.into()]);
+        obs::emit(obs::Tag::Slot, parent, [obs::code::resource::IMAGE, slot, obs::U, target.key.base, obs::U, obs::U, definition, obs::code::slot_access::ATTACHMENT]);
+    }
+
+    fn observe_draw(&mut self, a: &DrawArgs, vertex: i32, implementation: u64, calls: u64, group: u64) -> u64 {
+        let (index, width) = a.index.map_or((obs::U, obs::U), |(addr, size)| (addr, size.into()));
+        let words = [a.count.into(), a.instances.into(), index, width, u64::from(vertex as u32), a.first_instance.into(), a.base_inst.map_or(obs::U, u64::from)];
+        let record = a.card.map(|c| obs::execution::Record {
+            ordinal: if c.count == 1 && c.count_addr == 0 { 0 } else { obs::U },
+            args: c.record, count: if c.count_addr == 0 { obs::U } else { c.count_addr },
+            cardinality: obs::U,
+        });
+        let row = self.observe_execution(obs::code::kind::DRAW, implementation, calls, &words, record, group);
+        if row != 0 {
+            if let Some((base, width)) = a.index {
+                let slot = obs::packed_slot(obs::code::stage::INDEX, 0, 0, 0).unwrap_or(obs::U);
+                let count = a.card.map_or(a.count, |c| c.index_count);
+                obs::emit(obs::Tag::Slot, row, [obs::code::resource::BUFFER, slot, obs::U, base, 0, u64::from(width) * u64::from(count), obs::U, obs::code::slot_access::READ]);
+            }
+            if let Some(c) = a.card {
+                obs::words(row, obs::code::words::INDIRECT_LAYOUT, &[c.count.into(), c.stride.into(), c.index_count.into(), u64::from(c.indexed)]);
+            }
+        }
+        row
+    }
+
     /// Executes a draw with the graphics state of `cp`; returns what
     /// happened (frame captures).
     pub fn draw(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
@@ -1904,10 +1935,12 @@ impl Exec {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());
         }
         if DEVICE_LOST.load(Ordering::Relaxed) {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::FAILED);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (device lost)".into();
         }
         if super::super::tune::skip_cmds() & 1 != 0 {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`tune skip_cmds`)".into();
         }
@@ -1915,6 +1948,7 @@ impl Exec {
         // (Forlorn Outpost's odd-flip culls: the occluders' 1024x512 depth, 0x10f6470000).
         if let Some(d) = skip_depth() {
             if depth_surface(cp).is_some_and(|s| s.base == d) {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return "skipped (`DS_SKIP_DEPTH`)".into();
             }
@@ -1924,6 +1958,7 @@ impl Exec {
         // triangles' bisection by program: code hashes are the same in every boot, the
         // programs' addresses are not).
         if skip_progs_on() && skip_by_program(cp) {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`DS_SKIP_NGG` / `DS_SKIP_PS`)".into();
         }
@@ -2010,6 +2045,7 @@ impl Exec {
                 "drawn".into()
             }
             Ok(false) => {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::NO_OP);
                 super::hot_add(super::Hot::DrawNoop, 1);
                 // (Nothing recorded: the last recorded draw is no longer this state's, so the
                 // next draw is not its repeat (`draw_repeat_cpu`); a dropped absurd draw's
@@ -2017,9 +2053,13 @@ impl Exec {
                 self.repeat = None;
                 "no effect".into()
             }
-            Err(e) if e == super::STOPPED => "stopped (parallel run)".into(),
+            Err(e) if e == super::STOPPED => {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::SKIPPED);
+                "stopped (parallel run)".into()
+            }
             Err(e) if e == NEEDS_CPU_ARGS => NEEDS_CPU_ARGS.into(),
             Err(e) => {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 let s = format!("skipped: {e}");
                 self.report(e);
@@ -2225,6 +2265,9 @@ impl Exec {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         }
+        if obs::level() != 0 {
+            self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
+        }
         restore(bounds, &swapped);
         // (The pipeline stays bound; the descriptors and dynamic state are ours now.)
         self.dyncache = Default::default();
@@ -2246,6 +2289,7 @@ impl Exec {
         }
         if count == 0 || instances == 0 {
             // Nothing to draw (the full path's "no effect").
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::NO_OP);
             super::hot_add(super::Hot::DrawNoop, 1);
             self.repeat = Some(r);
             return true;
@@ -2255,6 +2299,7 @@ impl Exec {
             if ABSURD_DROPPED.fetch_add(1, Ordering::Relaxed) < 16 {
                 crate::warn!("gpu[{}]: a repeated draw of {count} x {instances} vertex invocations: dropped", self.name);
             }
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
             self.repeat = Some(r);
             return true;
         }
@@ -2275,6 +2320,10 @@ impl Exec {
                 r.index_off = ih.1;
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
+        }
+        if obs::level() != 0 {
+            let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
+            self.observe_execution(obs::code::kind::DRAW, obs::code::implementation::REPEAT, 1, &args, None, obs::U);
         }
         super::hot_add(super::Hot::RepeatDraws, 1);
         super::hot_add(super::Hot::Drawn, 1);
@@ -2398,6 +2447,10 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
+            if obs::level() != 0 {
+                let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
+                self.observe_draw(&args, 0, obs::code::implementation::INDIRECT, 1, obs::U);
+            }
         }
         super::hot_add(super::Hot::RepeatDraws, 1);
         super::hot_add(super::Hot::Drawn, 1);
@@ -3987,6 +4040,9 @@ impl Exec {
                     };
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
+                        if obs::level() != 0 {
+                            self.observe_draw(a, a.base_vertex.unwrap_or(0), obs::code::implementation::CLEAR, 0, obs::U);
+                        }
                         return Ok(true);
                     }
                 }
@@ -4282,6 +4338,30 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
+            if obs::level() != 0 {
+                let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
+                    else if a.card.is_some() { obs::code::implementation::INDIRECT } else { obs::code::implementation::REGULAR };
+                let member = self.observe_draw(a, base_vertex, implementation, 1, obs::U);
+                if member != 0 {
+                    super::observe_stage(member, obs::code::stage::VERTEX, &vs, &bounds[0], implementation);
+                    if let (Some(ps), Some(bound)) = (&ps, bounds.get(1)) {
+                        super::observe_stage(member, obs::code::stage::PIXEL, ps, bound, implementation);
+                    }
+                    for (index, target) in colors.iter().enumerate() {
+                        if let Some(target) = target {
+                            Self::observe_target(member, index, target);
+                        }
+                    }
+                    if let Some(target) = &depth {
+                        Self::observe_target(member, MAX_RT, target);
+                    }
+                }
+                if run_index.is_some() {
+                    if let Some(run) = self.draw_run.as_mut() {
+                        run.observe_first = member;
+                    }
+                }
+            }
             if timed {
                 for k in 2..4 {
                     c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
@@ -4459,6 +4539,7 @@ const DRAW_RUN_MAX: u32 = 64;
 /// from the SGPR data ring, which draws right after it with the same
 /// context state, translations, images and index buffer append to.
 pub(crate) struct DrawRun {
+    observe_first: u64,
     batch: u64,
     /// `cmd_uses` right after it (or its last append) was recorded; `fresh`
     /// until the full draw that opened it was recorded to its end.
@@ -4738,6 +4819,7 @@ impl Exec {
                 self.repeat = None;
             }
             self.draw_run = Some(DrawRun {
+                observe_first: 0,
                 batch: self.batch_count,
                 uses: 0,
                 fresh: true,
@@ -4951,6 +5033,9 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
+        if obs::level() != 0 {
+            self.observe_draw(a, base_vertex, obs::code::implementation::APPEND, 0, r.observe_first);
+        }
         super::hot_add(super::Hot::DrawAppends, 1);
         super::hot_add(super::Hot::Drawn, 1);
         mark(4);

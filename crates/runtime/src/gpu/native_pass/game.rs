@@ -131,10 +131,47 @@ impl InstanceBinding {
         Self(GameField::Unreadable(INSTANCE_BINDING))
     }
 
+    pub(super) fn select_material(
+        &mut self,
+        memory: &GameMemory<'_>,
+        encoder: u64,
+        cb: u64,
+        vertex: u64,
+        pixel: u64,
+        shader_version: impl Fn() -> u64,
+    ) {
+        match Self::selected_header(memory, encoder, vertex, pixel) {
+            Ok(Some(header)) => self.bind(memory, cb, header, shader_version),
+            Ok(None) => {}
+            Err(trace) => self.0 = GameField::Unreadable(trace),
+        }
+    }
+
+    // Match the title's force, dirty and wrapper checks at +0x91420a.
+    // A cache hit skips the wrapper loads. Its retained header is still
+    // checked against the actual stage slot when the draw is issued.
+    fn selected_header(
+        memory: &GameMemory<'_>,
+        encoder: u64,
+        vertex: u64,
+        pixel: u64,
+    ) -> Result<Option<u64>, TraceId> {
+        let flags = memory.scalar::<7>(encoder, 8).ok_or(INSTANCE_BINDING)?;
+        if flags[0] & 1 == 0 && flags[6] & 2 == 0 {
+            let cached = memory.scalar::<16>(encoder, 0x1b0).ok_or(INSTANCE_BINDING)?;
+            if u64::from_le_bytes(cached[..8].try_into().unwrap()) == pixel
+                && u64::from_le_bytes(cached[8..].try_into().unwrap()) == vertex
+            {
+                return Ok(None);
+            }
+        }
+        memory.scalar(vertex, 0).map(u64::from_le_bytes).map(Some).ok_or(INSTANCE_BINDING)
+    }
+
     // At the ordinary pair cache miss, the vertex wrapper supplies the header
     // published by the successful CSDR loader. The slot setter skips equal
     // pointers, so that case can only keep a declaration we already proved.
-    pub(super) fn bind(
+    fn bind(
         &mut self,
         memory: &GameMemory<'_>,
         cb: u64,

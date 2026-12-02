@@ -1011,34 +1011,26 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
     note_exposure(book, address, extent, if typed { WriterKind::ShValues } else { WriterKind::PayloadAddress });
 }
 
-// At +0x91423a, rdx is the selected vertex header, rdi is CB and
+// At +0xa84e1f, the material selector has loaded the two wrappers and
 // rbx is the encoder. The gated hook bypasses this callback while off.
 pub(crate) extern "sysv64" fn instance_bind_hook(regs: *const u64, _: u32) {
     let Some(book) = BOOK.get() else { return };
     let Some(producer) = producer() else { return };
-    let (header, cb, encoder) = (saved(regs, 2), saved(regs, 7), saved(regs, 3));
-    let frame = saved(regs, 5);
-    let issue_return = super::INDEXED_ISSUE_RETURN.load(Relaxed);
-    let Some(material_return) = issue_return.checked_sub(0xad8f16 - 0xa84e2f) else { return };
+    let (vertex, pixel, encoder, ctx) = (
+        saved(regs, 6), saved(regs, 2), saved(regs, 3), saved(regs, 15),
+    );
     for slot in book.open_slots(producer) {
         if slot.update(|open| {
-            if open.id.producer != producer || open.cursor.object != cb || open.cursor.encoder != encoder {
+            if open.id.producer != producer || open.ctx != ctx || open.cursor.encoder != encoder {
                 return false;
             }
             if open.inputs.is_some() {
                 let reader = WalkMemory::new(book, open.mapping, None);
-                let caller = frame.checked_add(8)
-                    .and_then(|address| reader.read(address))
-                    .map(u64::from_le_bytes);
-                if caller == Some(material_return) {
-                    let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
-                    open.instance_binding.bind(
-                        &GameMemory::new(&read), cb, header,
-                        crate::hle::libs::agc::shader_registrations,
-                    );
-                } else {
-                    open.instance_binding = InstanceBinding::new();
-                }
+                let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+                open.instance_binding.select_material(
+                    &GameMemory::new(&read), encoder, open.cursor.object, vertex, pixel,
+                    crate::hle::libs::agc::shader_registrations,
+                );
             }
             true
         }) {

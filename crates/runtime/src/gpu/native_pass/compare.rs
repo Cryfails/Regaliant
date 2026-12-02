@@ -594,7 +594,12 @@ mod tests {
         const CB: u64 = 0x1000;
         const HEADER: u64 = 0x2000;
         const SPECIALS: u64 = 0x3000;
+        const ENCODER: u64 = 0x4000;
+        const VERTEX: u64 = 0x5000;
+        const PIXEL: u64 = 0x6000;
         let bound = Cell::new(0u64);
+        let cache_hit = Cell::new(false);
+        let wrapper_reads = Cell::new(0);
         let selector = Cell::new(0);
         let version = Cell::new(5);
         let modifier = Cell::new(0x4010_0004u64);
@@ -602,6 +607,18 @@ mod tests {
         let declarations = Cell::new(0);
         let read = |address, dest: &mut [u8]| {
             match address {
+                0x4008 => dest.fill(0),
+                0x41b0 => {
+                    dest.fill(0);
+                    if cache_hit.get() {
+                        dest[..8].copy_from_slice(&PIXEL.to_le_bytes());
+                        dest[8..].copy_from_slice(&VERTEX.to_le_bytes());
+                    }
+                }
+                VERTEX => {
+                    wrapper_reads.set(wrapper_reads.get() + 1);
+                    dest.copy_from_slice(&HEADER.to_le_bytes());
+                }
                 0x1118 => dest.copy_from_slice(&bound.get().to_le_bytes()),
                 0x11e0 => dest[0] = selector.get(),
                 0x2028 => {
@@ -621,14 +638,20 @@ mod tests {
         let memory = GameMemory::new(&read);
         let mut binding = InstanceBinding::new();
         let generation = || version.get();
-        binding.bind(&memory, CB, HEADER, generation);
+        let select = |binding: &mut InstanceBinding| {
+            binding.select_material(&memory, ENCODER, CB, VERTEX, PIXEL, generation);
+        };
+        select(&mut binding);
         bound.set(HEADER);
         let first = binding.at_issue(&memory, CB, generation);
-        binding.bind(&memory, CB, HEADER, generation);
+        cache_hit.set(true);
+        select(&mut binding);
         let inherited = binding.at_issue(&memory, CB, generation);
         assert_eq!(first, GameField::Read(0x8e));
         assert_eq!(inherited, first);
         assert_eq!(declarations.get(), 1);
+        assert_eq!(wrapper_reads.get(), 1);
+        cache_hit.set(false);
 
         let mut shown = lower(0);
         shown.operands.instance_location = Some(0x8e);
@@ -643,7 +666,7 @@ mod tests {
         selector.set(0);
         version.set(6);
         assert!(binding.at_issue(&memory, CB, generation).get().is_err());
-        binding.bind(&memory, CB, HEADER, generation);
+        select(&mut binding);
         assert!(binding.at_issue(&memory, CB, generation).get().is_err());
         assert_eq!(declarations.get(), 1);
 
@@ -651,13 +674,13 @@ mod tests {
         // bit and for an out-of-range declaration.
         bound.set(0);
         modifier.set(0x4000_0000);
-        binding.bind(&memory, CB, HEADER, generation);
+        select(&mut binding);
         bound.set(HEADER);
         assert_eq!(binding.at_issue(&memory, CB, generation), GameField::Read(0));
         bound.set(0);
         modifier.set(0x4010_0004);
         end.set(33);
-        binding.bind(&memory, CB, HEADER, generation);
+        select(&mut binding);
         bound.set(HEADER);
         assert_eq!(binding.at_issue(&memory, CB, generation), GameField::Read(0));
         assert_eq!(declarations.get(), 3);

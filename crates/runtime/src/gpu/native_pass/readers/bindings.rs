@@ -1,9 +1,14 @@
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use super::super::game::TraceId;
-use super::sites::{Abi, Fingerprint, HookArgs};
-use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value};
 use super::Loss;
+use super::sites::{Abi, Fingerprint, HookArgs};
+use super::types::{
+    Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value,
+};
 
 const ROOT_SITE: u64 = 0x9819d0;
 const ROOT_RETURN: u64 = 0xad8e38;
@@ -14,6 +19,9 @@ const FORWARD_RETURN: u64 = 0x9131ce;
 const FORWARD_OUTER_RETURN: u64 = 0x20;
 const STATIC_MASK: u32 = 0x14b;
 const OPTIONAL_MASK: u32 = 0x290;
+const MATERIAL_BIT: u8 = 4;
+const MATERIAL_POOL_BYTES: u32 = 0x400000;
+const TEXTURE_DESCRIPTOR_BYTES: u32 = 32;
 
 const ROOT_FRAME: TraceId = trace("bindings_material_run", 0xad8dd3);
 const ROOT_MASK: TraceId = trace("bindings_static_root_mask", 0xa839b2);
@@ -21,6 +29,9 @@ const ROOT_ZERO: TraceId = trace("bindings_g8_root_identity", 0xa23059);
 const SUBMITTED_ORDER: TraceId = trace("bindings_g1_submitted_order", 0xa08ae0);
 const RESOURCE_COPY_GAP: TraceId = trace("bindings_g2_resource_copy_receipt", 0xa00d6b);
 const MATERIAL_COPY_GAP: TraceId = trace("bindings_g3_material_copy_receipt", 0xaac8dd);
+const MATERIAL_BLOCK: TraceId = trace("bindings_g3_material_block_bounds", 0xa82567);
+const MATERIAL_ABSENT: TraceId = trace("bindings_no_material_textures", 0xa8241d);
+const DESCRIPTOR_OFFSET: TraceId = trace("bindings_g5_g9_reload_descriptor_offset", 0xa857a2);
 const VERTEX_STREAM: TraceId = trace("bindings_g6_vertex_stream", 0xa23318);
 
 const fn trace(reason: &'static str, next_rva: u32) -> TraceId {
@@ -37,7 +48,19 @@ struct Root {
     epoch: u64,
     section: u64,
     sequence: u64,
-    layout: FieldState<u32>,
+    layout: Result<Layout, TraceId>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    mask: u32,
+    material: Result<MaterialBlock, TraceId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaterialBlock {
+    address: u64,
+    bytes: u32,
 }
 
 pub(super) const SITES: &[ReaderSite<State>] = &[
@@ -55,7 +78,10 @@ const fn site(
 ) -> ReaderSite<State> {
     ReaderSite {
         code: Fingerprint { rva, len, hash },
-        abi: Abi { xmm: 0, prologue_stack_bytes: 0 },
+        abi: Abi {
+            xmm: 0,
+            prologue_stack_bytes: 0,
+        },
         handler,
     }
 }
@@ -63,21 +89,65 @@ const fn site(
 pub(super) const CALLERS: &[Fingerprint] = &[
     // The walk prologue, run selection and root call establish the live
     // section, material ordinal, metadata and root arguments.
-    Fingerprint { rva: 0xad8bc0, len: 0x278, hash: 0x849424f828990224 },
+    Fingerprint {
+        rva: 0xad8bc0,
+        len: 0x278,
+        hash: 0x849424f828990224,
+    },
     // Argument setup and calls. The wrapper also proves the nested stack
     // offset and the unchanged arguments at its call into the copy body.
-    Fingerprint { rva: 0xa00d24, len: 0x4c, hash: 0xfb6cd11741ca5bce },
-    Fingerprint { rva: 0xa04788, len: 0x5b, hash: 0xb4a7281a28fd8252 },
-    Fingerprint { rva: 0xaac8b8, len: 0x2a, hash: 0x18c6a95970d3b08c },
-    Fingerprint { rva: 0xaad298, len: 0x2a, hash: 0xdca23f8c7d6b8b0a },
-    Fingerprint { rva: COPY_WRAPPER, len: 0x0e, hash: 0xa3a7e67ae841ebd9 },
+    Fingerprint {
+        rva: 0xa00d24,
+        len: 0x4c,
+        hash: 0xfb6cd11741ca5bce,
+    },
+    Fingerprint {
+        rva: 0xa04788,
+        len: 0x5b,
+        hash: 0xb4a7281a28fd8252,
+    },
+    Fingerprint {
+        rva: 0xaac8b8,
+        len: 0x2a,
+        hash: 0x18c6a95970d3b08c,
+    },
+    Fingerprint {
+        rva: 0xaad298,
+        len: 0x2a,
+        hash: 0xdca23f8c7d6b8b0a,
+    },
+    Fingerprint {
+        rva: COPY_WRAPPER,
+        len: 0x0e,
+        hash: 0xa3a7e67ae841ebd9,
+    },
 ];
 
 pub(super) const FIELDS: &[Field] = &[
-    leaf("slot.layout", Source::Title, ROOT_MASK, "no_binding_layout_receipt"),
-    leaf("stream.selection", Source::CardData, VERTEX_STREAM, "no_vertex_stream_receipt"),
-    leaf("slot.sampler_constants", Source::CardData, SUBMITTED_ORDER, "no_sampler_constants_receipt"),
-    leaf("slot.generation", Source::CardData, SUBMITTED_ORDER, "no_material_generation_receipt"),
+    leaf(
+        "slot.layout",
+        Source::Title,
+        ROOT_MASK,
+        "no_binding_layout_receipt",
+    ),
+    leaf(
+        "stream.selection",
+        Source::CardData,
+        VERTEX_STREAM,
+        "no_vertex_stream_receipt",
+    ),
+    leaf(
+        "slot.sampler_constants",
+        Source::CardData,
+        SUBMITTED_ORDER,
+        "no_sampler_constants_receipt",
+    ),
+    leaf(
+        "slot.generation",
+        Source::CardData,
+        SUBMITTED_ORDER,
+        "no_material_generation_receipt",
+    ),
 ];
 
 const fn leaf(name: &'static str, source: Source, next: TraceId, lower: &'static str) -> Field {
@@ -100,12 +170,15 @@ pub(super) fn capture(
     (site.handler)(args, capture)
 }
 
-fn return_rva(
-    args: &HookArgs<'_>, capture: &Capture<State>, from_entry: u64,
-) -> Result<u64, Loss> {
-    let stack = args.entry_rsp().and_then(|sp| sp.checked_add(from_entry)).ok_or(Loss::Mapping)?;
+fn return_rva(args: &HookArgs<'_>, capture: &Capture<State>, from_entry: u64) -> Result<u64, Loss> {
+    let stack = args
+        .entry_rsp()
+        .and_then(|sp| sp.checked_add(from_entry))
+        .ok_or(Loss::Mapping)?;
     let address = u64::from_le_bytes(capture.read(stack).ok_or(Loss::Mapping)?);
-    Ok(address.checked_sub(crate::jobidle::image_base()).unwrap_or(u64::MAX))
+    Ok(address
+        .checked_sub(crate::jobidle::image_base())
+        .unwrap_or(u64::MAX))
 }
 
 fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
@@ -113,19 +186,24 @@ fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
         return Ok(());
     }
     let section = args.gpr(13);
-    let layout = match read_layout(args, capture) {
-        Ok(mask) => FieldState::Read(mask),
-        Err(why) => FieldState::Unreadable(why),
-    };
+    let layout = read_layout(args, capture);
     capture.apply(args.gpr(7), |state, sequence| {
-        state.root = Some(Root { epoch: args.epoch, section, sequence, layout });
+        state.root = Some(Root {
+            epoch: args.epoch,
+            section,
+            sequence,
+            layout,
+        });
     })
 }
 
-fn read_layout(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<u32, TraceId> {
+fn read_layout(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<Layout, TraceId> {
     // RBP is still the walk frame. R10 holds the section metadata table.
-    let ordinal = args.gpr(5).checked_sub(0x5c)
-        .and_then(|at| capture.read(at)).map(u32::from_le_bytes)
+    let ordinal = args
+        .gpr(5)
+        .checked_sub(0x5c)
+        .and_then(|at| capture.read(at))
+        .map(u32::from_le_bytes)
         .and_then(|ordinal| ordinal.checked_sub(1))
         .filter(|&ordinal| ordinal < u32::from(u16::MAX))
         .ok_or(ROOT_FRAME)?;
@@ -133,17 +211,62 @@ fn read_layout(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<u32, Tra
         let at = args.gpr(10).checked_add(0x10)?;
         let table = u64::from_le_bytes(capture.read(at)?);
         (table != 0).then_some(())?;
-        let material = u64::from_le_bytes(capture.read(table.checked_add(u64::from(ordinal) * 8)?)?);
+        let material =
+            u64::from_le_bytes(capture.read(table.checked_add(u64::from(ordinal) * 8)?)?);
         (material != 0).then_some(material)
-    })().ok_or(ROOT_FRAME)?;
-    let mask = material.checked_add(0x3f4).and_then(|at| capture.read(at))
-        .map(u32::from_le_bytes).ok_or(ROOT_MASK)?;
+    })()
+    .ok_or(ROOT_FRAME)?;
+    let mask = material
+        .checked_add(0x3f4)
+        .and_then(|at| capture.read(at))
+        .map(u32::from_le_bytes)
+        .ok_or(ROOT_MASK)?;
     let root = args.gpr(6);
-    validate_layout(mask, |offset| {
+    let read_word = |offset| {
         if root == 0 {
             return None;
         }
-        capture.read(root.checked_add(offset)?).map(u64::from_le_bytes)
+        capture
+            .read(root.checked_add(offset)?)
+            .map(u64::from_le_bytes)
+    };
+    validate_layout(mask, read_word)?;
+    let material = slot_offset(mask, MATERIAL_BIT).map_or(Err(MATERIAL_ABSENT), |offset| {
+        let dimensions = material
+            .checked_add(0x510)
+            .and_then(|at| capture.read::<8>(at))
+            .ok_or(MATERIAL_BLOCK)?;
+        let size = u32::from_le_bytes(dimensions[..4].try_into().unwrap());
+        let count = u32::from_le_bytes(dimensions[4..].try_into().unwrap());
+        let address = read_word(offset).ok_or(MATERIAL_BLOCK)?;
+        material_block(address, size, count)
+    });
+    Ok(Layout { mask, material })
+}
+
+fn material_block(address: u64, size: u32, count: u32) -> Result<MaterialBlock, TraceId> {
+    if count == 0 {
+        return Err(MATERIAL_ABSENT);
+    }
+    let descriptors = count
+        .checked_mul(TEXTURE_DESCRIPTOR_BYTES)
+        .ok_or(MATERIAL_BLOCK)?;
+    let parameter_bytes = size.checked_sub(descriptors).ok_or(MATERIAL_BLOCK)?;
+    if address == 0 || size > MATERIAL_POOL_BYTES {
+        return Err(MATERIAL_BLOCK);
+    }
+    let rounded = (size + 15) & !15;
+    // Dirty flush and periodic refresh use the exact prefix. Reload
+    // subtracts the descriptor bytes from the rounded block size.
+    if parameter_bytes != rounded - descriptors {
+        return Err(DESCRIPTOR_OFFSET);
+    }
+    address
+        .checked_add(u64::from(rounded))
+        .ok_or(MATERIAL_BLOCK)?;
+    Ok(MaterialBlock {
+        address,
+        bytes: rounded,
     })
 }
 
@@ -205,11 +328,25 @@ impl CopyCall {
         let bytes = u64::from(dwords) * 4;
         staging.checked_add(bytes)?;
         destination.checked_add(bytes)?;
-        Some(Self { encoder, staging, destination, bytes })
+        Some(Self {
+            encoder,
+            staging,
+            destination,
+            bytes,
+        })
+    }
+
+    fn staging_window(self, block: MaterialBlock) -> Option<std::ops::Range<u64>> {
+        let offset = block.address.checked_sub(self.destination)?;
+        let end = offset.checked_add(u64::from(block.bytes))?;
+        (end <= self.bytes).then(|| self.staging + offset..self.staging + end)
     }
 }
 
-fn observe_copy_wrapper(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+fn observe_copy_wrapper(
+    args: &HookArgs<'_>,
+    capture: &Capture<State>,
+) -> Result<(), CaptureFailure> {
     if forwarded_kind(return_rva(args, capture, 0)?).is_some() {
         CopyCall::from_args(args).ok_or(Loss::Encoder)?;
     }
@@ -225,7 +362,9 @@ fn capture_copy(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
     } else {
         0
     };
-    let Some(kind) = copy_kind(args.site, caller, outer) else { return Ok(()) };
+    let Some(kind) = copy_kind(args.site, caller, outer) else {
+        return Ok(());
+    };
     let receipt = CopyCall::from_args(args).ok_or(Loss::Encoder)?;
     if let Err(loss) = COPIES[kind as usize].record(args.epoch, receipt) {
         // A missing copy receipt affects bindings. It does not invalidate
@@ -254,10 +393,12 @@ impl<const N: usize> CopyLog<N> {
     const fn new() -> Self {
         Self {
             reserved: AtomicU64::new(0),
-            slots: [const { CopySlot {
-                ticket: AtomicU64::new(0),
-                words: [const { AtomicU64::new(0) }; 4],
-            } }; N],
+            slots: [const {
+                CopySlot {
+                    ticket: AtomicU64::new(0),
+                    words: [const { AtomicU64::new(0) }; 4],
+                }
+            }; N],
         }
     }
 
@@ -267,18 +408,29 @@ impl<const N: usize> CopyLog<N> {
         if previous_epoch > epoch {
             return Err(Loss::Generation);
         }
-        let index = if previous_epoch == epoch { previous as u32 as usize } else { 0 };
+        let index = if previous_epoch == epoch {
+            previous as u32 as usize
+        } else {
+            0
+        };
         let slot = self.slots.get(index).ok_or(Loss::Full)?;
         let ticket = (epoch << 32) | (index as u64 + 1);
-        self.reserved.compare_exchange(previous, ticket, Relaxed, Relaxed).map_err(|_| Loss::Busy)?;
+        self.reserved
+            .compare_exchange(previous, ticket, Relaxed, Relaxed)
+            .map_err(|_| Loss::Busy)?;
 
         let old = slot.ticket.load(Relaxed);
         if old & WRITING != 0 || old >= ticket {
             return Err(Loss::Busy);
         }
-        slot.ticket.compare_exchange(old, ticket | WRITING, Acquire, Relaxed).map_err(|_| Loss::Busy)?;
+        slot.ticket
+            .compare_exchange(old, ticket | WRITING, Acquire, Relaxed)
+            .map_err(|_| Loss::Busy)?;
         for (word, value) in slot.words.iter().zip([
-            receipt.encoder, receipt.staging, receipt.destination, receipt.bytes,
+            receipt.encoder,
+            receipt.staging,
+            receipt.destination,
+            receipt.bytes,
         ]) {
             word.store(value, Release);
         }
@@ -292,52 +444,75 @@ impl<const N: usize> CopyLog<N> {
         if slot.ticket.load(Acquire) != ticket {
             return None;
         }
-        let [encoder, staging, destination, bytes] = slot.words.each_ref().map(|word| word.load(Acquire));
+        let [encoder, staging, destination, bytes] =
+            slot.words.each_ref().map(|word| word.load(Acquire));
         // A new epoch can reuse the slot while it is read.
-        (slot.ticket.load(Acquire) == ticket).then_some(CopyCall { encoder, staging, destination, bytes })
+        (slot.ticket.load(Acquire) == ticket).then_some(CopyCall {
+            encoder,
+            staging,
+            destination,
+            bytes,
+        })
     }
 
-    fn observed(&self, epoch: u64) -> bool {
+    fn latest(&self, epoch: u64) -> Option<CopyCall> {
         let ticket = self.reserved.load(Relaxed);
-        ticket >> 32 == epoch && self.receipt(ticket).is_some()
+        (ticket >> 32 == epoch)
+            .then(|| self.receipt(ticket))
+            .flatten()
     }
 }
 
 static COPIES: [CopyLog<COPY_CAPACITY>; 3] = [const { CopyLog::new() }; 3];
 
-pub(super) fn project(field: &Field, state: Option<&State>, member: &FrozenMember<'_>) -> FieldState<Value> {
+pub(super) fn project(
+    field: &Field,
+    state: Option<&State>,
+    member: &FrozenMember<'_>,
+) -> FieldState<Value> {
+    // A material change forces a root call. Reject a root carried
+    // from an earlier walk even if it belonged to the same section.
+    let root = state.and_then(|state| state.root).filter(|root| {
+        root.section == member.walk.section && root.sequence > member.entry.sequence
+    });
     match field.name {
-        "slot.layout" => {
-            // A material change forces a root call. Reject a root carried
-            // from an earlier walk even if it belonged to the same section.
-            let Some(root) = state.and_then(|state| state.root).filter(|root| {
-                root.section == member.walk.section && root.sequence > member.entry.sequence
-            }) else {
-                return FieldState::Unseen;
-            };
-            match root.layout {
-                FieldState::Read(mask) => FieldState::Read(Value::U32(mask)),
-                FieldState::Unreadable(why) => FieldState::Unreadable(why),
-                FieldState::Unseen | FieldState::AtSubmission => FieldState::Unseen,
-            }
-        }
+        "slot.layout" => match root.map(|root| root.layout) {
+            Some(Ok(layout)) => FieldState::Read(Value::U32(layout.mask)),
+            Some(Err(why)) => FieldState::Unreadable(why),
+            None => FieldState::Unseen,
+        },
         "stream.selection" => FieldState::Unreadable(VERTEX_STREAM),
-        "slot.sampler_constants" => copy_gap(state, CopyKind::Resource, RESOURCE_COPY_GAP),
-        _ => copy_gap(state, CopyKind::Material, MATERIAL_COPY_GAP),
+        "slot.sampler_constants" => {
+            let copy = root.and_then(|root| COPIES[CopyKind::Resource as usize].latest(root.epoch));
+            FieldState::Unreadable(copy.map_or(RESOURCE_COPY_GAP, |_| SUBMITTED_ORDER))
+        }
+        _ => {
+            let reason = root.map_or(MATERIAL_COPY_GAP, |root| match root.layout {
+                Ok(layout) => material_gap(
+                    layout.material,
+                    COPIES[CopyKind::Material as usize].latest(root.epoch),
+                ),
+                Err(why) => why,
+            });
+            FieldState::Unreadable(reason)
+        }
     }
 }
 
-fn copy_gap(state: Option<&State>, kind: CopyKind, missing: TraceId) -> FieldState<Value> {
-    // Only diagnose missing evidence here. The latest observed call cannot
-    // choose the reaching value, even when its destination is unchanged.
-    let reason = if state.and_then(|state| state.root).is_some_and(|root| {
-        COPIES[kind as usize].observed(root.epoch)
-    }) {
-        SUBMITTED_ORDER
-    } else {
-        missing
-    };
-    FieldState::Unreadable(reason)
+fn material_gap(block: Result<MaterialBlock, TraceId>, copy: Option<CopyCall>) -> TraceId {
+    match block {
+        Err(why) => why,
+        Ok(block) => {
+            // The latest observation can diagnose missing capture but
+            // cannot select the reaching copy. Do not dereference staging
+            // at seal, since TRACE-5A leaves arena reuse open.
+            if copy.and_then(|copy| copy.staging_window(block)).is_some() {
+                SUBMITTED_ORDER
+            } else {
+                MATERIAL_COPY_GAP
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,13 +521,19 @@ mod tests {
 
     #[test]
     fn forwards_resource_and_constant_calls_once() {
-        let targets = [(0xa00d70, CopyKind::Resource), (0xa047e3, CopyKind::Constants)];
+        let targets = [
+            (0xa00d70, CopyKind::Resource),
+            (0xa047e3, CopyKind::Constants),
+        ];
         for (ret, kind) in targets {
             assert_eq!(copy_kind(COPY_WRAPPER, ret, 0), None);
             assert_eq!(copy_kind(COPY_BODY, FORWARD_RETURN, ret), Some(kind));
         }
         assert_eq!(copy_kind(COPY_BODY, FORWARD_RETURN, 0xa00d75), None);
-        assert_eq!(copy_kind(MATERIAL_COPY, 0xaac8e2, 0), Some(CopyKind::Material));
+        assert_eq!(
+            copy_kind(MATERIAL_COPY, 0xaac8e2, 0),
+            Some(CopyKind::Material)
+        );
         assert_eq!(copy_kind(COPY_BODY, 0xaad2c2, 0), Some(CopyKind::Material));
         assert_eq!(copy_kind(MATERIAL_COPY, 0xaad2c2, 0), None);
     }
@@ -368,8 +549,10 @@ mod tests {
         assert_eq!(log.receipt((1 << 32) | 1), Some(first));
         assert_eq!(log.receipt((1 << 32) | 2), Some(second));
         assert_eq!(log.record(1, first), Err(Loss::Full));
-        assert!(log.observed(1));
-        assert!(!log.observed(2));
+        assert_eq!(log.latest(1), Some(second));
+        assert_eq!(log.latest(2), None);
+        let block = material_block(0x4020, 32, 1);
+        assert_eq!(material_gap(block, log.latest(1)), SUBMITTED_ORDER);
     }
 
     #[test]
@@ -381,6 +564,48 @@ mod tests {
         assert_eq!(log.record(1, receipt), Err(Loss::Generation));
         assert_eq!(log.receipt((1 << 32) | 1), None);
         assert_eq!(log.receipt((2 << 32) | 1), Some(receipt));
+    }
+
+    #[test]
+    fn reused_arena_keeps_both_receipts_but_cannot_prove_bytes() {
+        let log = CopyLog::<2>::new();
+        let first = CopyCall::new(7, 0x1000, 0x4000, 0x20).unwrap();
+        let reused = CopyCall::new(8, 0x1000, 0x8000, 0x20).unwrap();
+        assert!(log.record(3, first).is_ok());
+        assert!(log.record(3, reused).is_ok());
+        assert_eq!(log.receipt((3 << 32) | 1), Some(first));
+        assert_eq!(log.receipt((3 << 32) | 2), Some(reused));
+        let block = material_block(0x4020, 32, 1);
+        assert_eq!(material_gap(block, log.latest(3)), MATERIAL_COPY_GAP);
+        assert_eq!(
+            material_gap(block, log.receipt((3 << 32) | 1)),
+            SUBMITTED_ORDER
+        );
+    }
+
+    #[test]
+    fn material_range_excludes_neighboring_blocks() {
+        let copy = CopyCall::new(7, 0x1000, 0x4000, MATERIAL_POOL_BYTES / 4).unwrap();
+        let before = material_block(0x4000, 32, 1).unwrap();
+        let selected = material_block(0x4020, 48, 1).unwrap();
+        let after = material_block(0x4050, 32, 1).unwrap();
+        assert_eq!(copy.staging_window(before), Some(0x1000..0x1020));
+        assert_eq!(copy.staging_window(selected), Some(0x1020..0x1050));
+        assert_eq!(copy.staging_window(after), Some(0x1050..0x1070));
+        let outside =
+            material_block(0x4000 + u64::from(MATERIAL_POOL_BYTES) - 0x10, 32, 1).unwrap();
+        assert_eq!(copy.staging_window(outside), None);
+    }
+
+    #[test]
+    fn unaligned_prefix_leaves_the_late_reload_descriptor_unreadable() {
+        let copy = CopyCall::new(7, 0x1000, 0x4000, MATERIAL_POOL_BYTES / 4).unwrap();
+        let unaligned = material_block(0x4020, 32 + 13, 1);
+        assert_eq!(material_gap(unaligned, Some(copy)), DESCRIPTOR_OFFSET);
+        let aligned = material_block(0x4020, 32 + 16, 1);
+        // Even an aligned live material does not establish whether its
+        // latest reload was included in the copy that reached this draw.
+        assert_eq!(material_gap(aligned, Some(copy)), SUBMITTED_ORDER);
     }
 
     #[test]
@@ -403,9 +628,15 @@ mod tests {
 
     #[test]
     fn root_layout_requires_the_static_shape_and_zero_word() {
-        assert_eq!(validate_layout(0x15b, |offset| (offset == 0).then_some(0)), Ok(0x15b));
+        assert_eq!(
+            validate_layout(0x15b, |offset| (offset == 0).then_some(0)),
+            Ok(0x15b)
+        );
         assert_eq!(validate_layout(0x15b, |_| Some(1)), Err(ROOT_ZERO));
         assert_eq!(validate_layout(0x15b, |_| None), Err(ROOT_ZERO));
-        assert_eq!(validate_layout(0x15f, |_| panic!("neighboring layout")), Err(ROOT_MASK));
+        assert_eq!(
+            validate_layout(0x15f, |_| panic!("neighboring layout")),
+            Err(ROOT_MASK)
+        );
     }
 }

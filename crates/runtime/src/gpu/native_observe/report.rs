@@ -453,7 +453,11 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
             && boot.armed_and_reset[i]
             && boot.build.as_deref() == Some(m.build.as_str())
             && !cap.faults.contains("revision");
-        window.cost = Frames::measure(dir, boot.csv[i].as_deref(), &cap);
+        window.cost = if boot.present_error[i] {
+            Cost { reason: "present_error_in_stretch", ..Cost::default() }
+        } else {
+            Frames::measure(dir, boot.csv[i].as_deref(), &cap)
+        };
         detail(info, view, label, "frame_alignment", window.cost.reason);
         if let Some((epoch, write_ms)) = boot.dumps[i].filter(|(e, n)| *e == m.epoch && n.is_finite()) {
             detail(info, view, label, "dump", &format!("epoch={epoch},write_ms={write_ms:.3}"));

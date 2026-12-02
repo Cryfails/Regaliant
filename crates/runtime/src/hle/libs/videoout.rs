@@ -127,6 +127,29 @@ pub struct Port {
     gamma: f32,
 }
 
+impl Port {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            buffers: [None; 16],
+            sets: [None; 16],
+            flip_rate: 0,
+            pending: VecDeque::new(),
+            count: 0,
+            process_time: 0,
+            tsc: 0,
+            flip_arg: 0,
+            submit_tsc: 0,
+            current: -1,
+            last_flip_vblank: 0,
+            vblanks: 0,
+            vblank_time: 0,
+            vblank_tsc: 0,
+            gamma: 1.0,
+        }
+    }
+}
+
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
 
 /// The flips shown lately, for the game's step (`gamestep`): each one's number and the
@@ -604,24 +627,12 @@ sysv! {
         let mut g = PORT.lock();
         if g.is_some() { return ERR_RESOURCE_BUSY; }
         static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        *g = Some(Port {
-            generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            buffers: [None; 16],
-            sets: [None; 16],
-            flip_rate: 0,
-            pending: VecDeque::new(),
-            count: 0,
-            process_time: 0,
-            tsc: 0,
-            flip_arg: 0,
-            submit_tsc: 0,
-            current: -1,
-            last_flip_vblank: 0,
-            vblanks: 0,
-            vblank_time: 0,
-            vblank_tsc: 0,
-            gamma: 1.0,
-        });
+        let generation = if crate::gpu::native_observe::boot_level() != 0 {
+            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
+        *g = Some(Port::new(generation));
         drop(g);
         crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
         crate::info!("sceVideoOutOpen -> 1");
@@ -975,5 +986,53 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             }
         }
         Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_exact_ordinals_after_foreign_enqueue_and_full_queue_retry() {
+        struct ResetPort;
+        impl Drop for ResetPort {
+            fn drop(&mut self) {
+                *PORT.lock() = None;
+            }
+        }
+        let _reset = ResetPort;
+        let mut p = Port::new(7);
+        p.count = 500;
+        p.buffers[0] = Some(DisplayBuffer { addr: 1, metadata: 0, set: 0 });
+        *PORT.lock() = Some(p);
+        assert_eq!(submit_flip(1, 0, 0), 0); // foreign CPU flip
+        let awaiting = reserve_flip_receipt(1, 0, 0).unwrap();
+        assert_eq!((awaiting.generation, awaiting.display_ordinal), (7, 502));
+        let ticket = awaiting.ticket.unwrap();
+        assert_ne!(ticket, awaiting.display_ordinal);
+        assert_eq!(reserve_flip_receipt(1, 16, 0), Err(ERR_INVALID_INDEX));
+        assert_eq!(reserve_flip_receipt(2, 0, 0), Err(ERR_INVALID_HANDLE));
+        for _ in 0..14 {
+            assert_eq!(submit_flip(1, 0, 0), 0);
+        }
+        assert_eq!(reserve_flip_receipt(1, 0, 0), Err(ERR_FLIP_QUEUE_FULL));
+        assert_eq!(submit_flip_receipt(1, 0, 0), Err(ERR_FLIP_QUEUE_FULL));
+        commit_flip(ticket);
+        port(1, |p| {
+            assert!(p.pending[1].ready);
+            p.pending.pop_front();
+            p.count += 1;
+        }).unwrap();
+        let retry = reserve_flip_receipt(1, 0, 0).unwrap();
+        assert_eq!(retry.display_ordinal, 517);
+        assert_eq!(retry.ticket, Some(ticket + 1));
+        port(1, |p| {
+            p.pending.pop_front();
+            p.count += 1;
+        }).unwrap();
+        let blank = submit_flip_receipt(1, -1, 0).unwrap();
+        assert_eq!(blank, FlipReceipt { generation: 7, display_ordinal: 518, ticket: None });
+        assert_eq!(port(1, |p| p.pending.back().unwrap().index), Ok(-1));
     }
 }

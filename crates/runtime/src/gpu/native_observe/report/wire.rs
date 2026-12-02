@@ -116,7 +116,7 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    fn parse(version: u32, bytes: Vec<u8>, faults: &mut BTreeSet<&'static str>) -> Result<Self, String> {
+    pub(super) fn parse(version: u32, bytes: Vec<u8>, faults: &mut BTreeSet<&'static str>) -> Result<Self, String> {
         let mut src = Cursor::new(bytes);
         let [
             frequency,

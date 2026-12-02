@@ -761,7 +761,7 @@ pub(super) fn lower(cap: &Capture) -> Lower {
     // Every accepted attempt entering the interval must settle, even when its
     // final result arrives after all counted flips.
     if cap.rows.iter().any(|r| {
-        r.tag == Tag::Root as u16 && r.tick < cap.meta.ticks[1] && r.w[6] != U && queues.disposition(r.w[0], r.w[6]).is_none()
+        r.tag == Tag::Root as u16 && r.tick < cap.meta.ticks[1] && r.w[6] != U && queues.disposition(r.w[0], r.w[6], cap.meta.version == 2).is_none()
     }) {
         out.faults.insert("unsettled_root");
     }

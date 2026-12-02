@@ -1054,7 +1054,9 @@ pub fn flip_shown(n: u64, generation: u64, image_presented: bool) {
     if f.at(n, F_P_NUM).load(Ordering::Acquire) == n {
         let tick = now();
         f.at(n, F_P_DONE).store(tick, R);
-        if image_presented && measurement_on() {
+        // The present helper can return true on an out-of-date swapchain.
+        // Keep that return in the normal recorder and reject it as an edge.
+        if image_presented && measurement_on() && !super::vk::window::RESIZED.load(R) {
             let m = MEASUREMENT.get().unwrap();
             let slot = &m.presented[n as usize % FLIPS];
             if presentation(n).is_some_and(|p| p.generation == generation) {
@@ -2213,4 +2215,21 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     }
     std::fs::write(&path, out).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+
+    #[test]
+    fn recycled_slot_cannot_supply_an_old_acceptance() {
+        let slot = MeasurementSlot::<5>::new();
+        assert!(slot.read(4).is_none());
+        slot.write(4, [17, 4100, 5100, 7, 6300]);
+        assert_eq!(slot.read(4), Some([17, 4100, 5100, 7, 6300]));
+        slot.write(FLIPS as u64 + 4, [18, 4101, 5101, 7, 6301]);
+        assert!(slot.read(4).is_none());
+        slot.sequence.store(0, R);
+        assert!(slot.read(FLIPS as u64 + 4).is_none());
+    }
 }

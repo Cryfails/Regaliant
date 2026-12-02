@@ -422,9 +422,16 @@ struct ControlPoll {
 
 impl ControlPoll {
     fn service_dump(&mut self) -> Option<bool> {
-        use gpu::native_observe::{try_dump, DumpProgress};
+        self.service_dump_with(|request| gpu::native_observe::try_dump(run_dir(), request))
+    }
+
+    fn service_dump_with(
+        &mut self,
+        attempt: impl FnOnce(&gpu::native_observe::DumpRequest) -> gpu::native_observe::DumpProgress,
+    ) -> Option<bool> {
+        use gpu::native_observe::DumpProgress;
         let Some(request) = self.dump.as_ref() else { return Some(true) };
-        let published = match try_dump(run_dir(), request) {
+        let published = match attempt(request) {
             DumpProgress::Closing => return None,
             DumpProgress::Published(path) => {
                 info!("control: native capture {}", path.display());

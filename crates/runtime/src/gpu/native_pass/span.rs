@@ -1040,6 +1040,7 @@ pub(in crate::gpu) struct Invocation {
     pub(in crate::gpu) ordinal: u32,
     pub(in crate::gpu) number: u64,
     pub(in crate::gpu) replay: u64,
+    pub(in crate::gpu) evidence: std::sync::Arc<super::witness::Execution>,
     start: u64,
 }
 
@@ -1065,6 +1066,10 @@ impl Invocation {
             ordinal,
             number,
             replay: if replay { number } else { 0 },
+            evidence: std::sync::Arc::new(super::witness::Execution::new(
+                submitted.clone(),
+                ordinal,
+            )),
             start,
         })
     }
@@ -1135,4 +1140,16 @@ pub(in crate::gpu) fn current_origin() -> Option<Invocation> {
         return None;
     }
     INVOCATION.with(|slot| slot.borrow().clone())
+}
+
+pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, usize)> {
+    if !lifetimes_active() {
+        return None;
+    }
+    INVOCATION.with(|slot| {
+        let current = slot.borrow();
+        let invocation = current.as_ref()?;
+        let index = invocation.span_index(at, words)?;
+        Some((invocation.clone(), index))
+    })
 }

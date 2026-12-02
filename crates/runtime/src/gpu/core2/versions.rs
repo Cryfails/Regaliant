@@ -310,16 +310,34 @@ impl VersionTable {
     /// Lane RCK, `tune core2_rck` 3 and up: `pre` is the recorder's pre-check, valid (`result_check` passes it
     /// only then). A version it walked the inputs of takes the recorder's hit, else the first write of the
     /// entries pushed after its walk. Level 4 walks both ways and the walk from the front stands.
-    fn why_not_inputs(&self, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>) -> Option<usize> {
+    ///
+    /// Level 6 and up: `pw` is the committer's one walk of the piece. A version in `pre.vin` takes the recorder's
+    /// hit, else the walk's, over the inputs the recorder kept (not rebuilt), then the position write log.
+    fn why_not_inputs(&self, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>, pw: Option<&exec::PieceWalk>) -> Option<usize> {
         if v.p0 == 0 {
             return Some(VR_UNPLANNED);
+        }
+        if let (Some(c), Some(w)) = (pre, pw) {
+            if let Some(k) = c.vin.iter().position(|e| e.0 == v.id) {
+                if let Some(inp) = c.vinp.get(k) {
+                    w.used.set(w.used.get() + 1);
+                    if c.vin[k].1.or(w.vin.get(k).copied().flatten()).is_some() {
+                        return Some(VR_INPUTS);
+                    }
+                    if wlog.iter().any(|&(pos, a, n)| pos < v.pos && inp.overlaps(a, n)) {
+                        return Some(VR_INPUTS_PIECE);
+                    }
+                    return None;
+                }
+            }
         }
         let inp = version_inputs(v);
         if !inp.is_empty() {
             let lvl = super::super::tune::core2_rck();
             let rec = if lvl >= 3 { pre.and_then(|c| c.vin.iter().find(|e| e.0 == v.id).map(|e| (c, e.1))) } else { None };
             let hit = match rec {
-                Some((c, h)) if lvl < 4 => {
+                // (Level 4 alone walks both ways to compare; at 3 and at 5 and up the recorder's walk decides.)
+                Some((c, h)) if lvl != 4 => {
                     exec::rck_add(exec::K_VIN_PRE_USED, 1);
                     h.or_else(|| exec::hist_hit_from(&inp, v.p0, c.start))
                 }
@@ -346,8 +364,8 @@ impl VersionTable {
     }
 
     /// Why a version a recorder recorded cannot be confirmed (None: it can).
-    fn why_not(&self, p: &Piece, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>) -> Option<usize> {
-        if let Some(r) = self.why_not_inputs(v, wlog, pre) {
+    fn why_not(&self, p: &Piece, v: &Version, wlog: &WLog, pre: Option<&exec::PreCheck>, pw: Option<&exec::PieceWalk>) -> Option<usize> {
+        if let Some(r) = self.why_not_inputs(v, wlog, pre, pw) {
             return Some(r);
         }
         for t in &v.through {
@@ -376,15 +394,19 @@ impl VersionTable {
 
     /// Confirms the versions a recorder recorded, those of `p` at packets before `upto` (the
     /// committer runs the rest): each that passes is pending until its batch is dated.
-    pub(super) fn confirm_recorded(&mut self, p: &Piece, upto: u64, wlog: &Arc<WLog>, pre: Option<&exec::PreCheck>) {
+    pub(super) fn confirm_recorded(&mut self, p: &Piece, upto: u64, wlog: &Arc<WLog>, pre: Option<&exec::PreCheck>, pw: Option<&exec::PieceWalk>) {
         for v in p.versions.list.iter().filter(|v| v.pos < upto) {
-            match self.why_not(p, v, wlog, pre) {
+            match self.why_not(p, v, wlog, pre, pw) {
                 None => self.set_pending(v.id, v.pos, wlog.clone(), false, &v.seq),
                 Some(r) => {
                     v.seq.store(u64::MAX, Ordering::Release);
                     self.refuse(v.id, r)
                 }
             }
+        }
+        // (Level 6 and up: the versions decided from the piece's walk, counted once.)
+        if let Some(w) = pw {
+            exec::rck_add(exec::K_VIN_PRE_USED, w.used.get());
         }
     }
 
@@ -395,7 +417,7 @@ impl VersionTable {
             let why = match m.get(k).copied().unwrap_or(Match::NoExec) {
                 Match::Differ => Some(VR_DIFFER),
                 Match::NoExec => Some(VR_NO_EXEC),
-                Match::Agree => self.why_not_inputs(v, log, None),
+                Match::Agree => self.why_not_inputs(v, log, None, None),
             };
             match why {
                 None => self.set_pending(v.id, v.pos, log.clone(), true, &v.seq),

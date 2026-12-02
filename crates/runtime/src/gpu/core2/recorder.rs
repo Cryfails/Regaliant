@@ -164,7 +164,13 @@ fn precheck(out: &mut RecOut, s0: u64, piece: &Piece) {
             }
         }
     }
-    out.pre = Some(super::super::exec::hist_pre(&out.reads.cpu, &out.reads.placed, s0, &vins));
+    let mut pre = super::super::exec::hist_pre(&out.reads.cpu, &out.reads.placed, s0, &vins);
+    // (Lane RCK, `tune core2_rck` 6 and up: the inputs stay with the pre-check for the committer's one walk of the piece.)
+    if super::super::tune::core2_rck() >= 6 {
+        pre.vp0 = vins.iter().map(|e| e.2).collect();
+        pre.vinp = vins.into_iter().map(|(_, r, _)| r).collect();
+    }
+    out.pre = Some(pre);
 }
 
 /// Records the packets of `p` into batches of this recorder's executor.

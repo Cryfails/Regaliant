@@ -410,6 +410,145 @@ fn sh_acq() {
     SH_ACQ.fetch_add(1, Ordering::Relaxed);
 }
 
+// Lane TAKE (`tune core2_take` 1 and up, counting only): who held `SH` when the committer missed it and for how
+// long, how long each kind of holder held it, and the committer's take rest by part. The holder tag is one
+// relaxed store after each acquisition; the times are TSC cycles.
+const HD_COMMITTER: u8 = 0;
+const HD_SCAN: u8 = 1;
+const HD_COMPLETE: u8 = 2;
+const HD_PLANNER: u8 = 3;
+const HD_FEED: u8 = 4;
+const HD_OTHER: u8 = 5;
+const HD_N: usize = 6;
+/// The names of the holders, in the order the report prints them (indexes of `HD_*`).
+const HD_ORDER: [(usize, &str); HD_N] = [(1, "recorder scan"), (2, "recorder complete"), (3, "planner"), (4, "title feed"), (0, "committer"), (5, "other")];
+static SH_HOLDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(HD_OTHER);
+/// The committer's `SH` waits at a miss, by the holder tag then (cycles and count).
+static HW_NS: [AtomicU64; HD_N] = [const { AtomicU64::new(0) }; HD_N];
+static HW_N: [AtomicU64; HD_N] = [const { AtomicU64::new(0) }; HD_N];
+// `SH` held (cycles and count) by site: recorder scans that claimed, that found nothing, recorder results, the planner.
+const HS_CLAIMED: usize = 0;
+const HS_EMPTY: usize = 1;
+const HS_COMPLETE: usize = 2;
+const HS_PLANNER: usize = 3;
+static HELD_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static HELD_N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The committer's take rest by part (cycles): `fused_front` less its wakes and floor, the wakes, the floor, the
+/// batch build (level 2), the unlock.
+static TK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const TK_FRONT: usize = 0;
+const TK_WAKES: usize = 1;
+const TK_FLOOR: usize = 2;
+const TK_BATCH: usize = 3;
+const TK_UNLOCK: usize = 4;
+
+#[inline]
+fn take_lvl() -> u64 {
+    super::super::tune::core2_take()
+}
+
+/// Just after an acquisition of `SH` by holder `h`: at level 1 and up the tag is stored and the TSC returned
+/// (0 at level 0).
+#[inline]
+fn hold(h: u8) -> u64 {
+    if take_lvl() == 0 {
+        return 0;
+    }
+    SH_HOLDER.store(h, Ordering::Relaxed);
+    super::tsc()
+}
+
+/// Just before a release of `SH` held since `t` (from `hold`; 0: not timed): the hold is counted at `site`.
+#[inline]
+fn held(site: usize, t: u64) {
+    if t != 0 {
+        HELD_NS[site].fetch_add(super::tsc().wrapping_sub(t), Ordering::Relaxed);
+        HELD_N[site].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A scope-long hold of `SH` timed at its end (declare it after the guard: it drops first).
+struct HeldTimer {
+    t: u64,
+    site: usize,
+}
+
+impl HeldTimer {
+    #[inline]
+    fn new(h: u8, site: usize) -> HeldTimer {
+        HeldTimer { t: hold(h), site }
+    }
+}
+
+impl Drop for HeldTimer {
+    #[inline]
+    fn drop(&mut self) {
+        held(self.site, self.t);
+    }
+}
+
+/// The committer's lock of `SH`. At level 0 of `tune core2_take` the committer's counted lock; at 1 and up
+/// a miss also counts the wait by the holder tag read at the miss, and the committer tags itself.
+fn lock_sh_c() -> parking_lot::MutexGuard<'static, Shared> {
+    if take_lvl() == 0 {
+        return flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    }
+    if let Some(g) = SH.try_lock() {
+        SH_HOLDER.store(HD_COMMITTER, Ordering::Relaxed);
+        return g;
+    }
+    let h = SH_HOLDER.load(Ordering::Relaxed) as usize;
+    let t = super::tsc();
+    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    HW_NS[h.min(HD_N - 1)].fetch_add(super::tsc().wrapping_sub(t), Ordering::Relaxed);
+    HW_N[h.min(HD_N - 1)].fetch_add(1, Ordering::Relaxed);
+    SH_HOLDER.store(HD_COMMITTER, Ordering::Relaxed);
+    g
+}
+
+/// The committer's take rest by part, cycles: front, wakes, floor, batch, unlock (`tune core2_take` 1 and up).
+pub fn take_parts() -> [u64; 5] {
+    std::array::from_fn(|i| TK[i].load(Ordering::Relaxed))
+}
+
+/// The `tune core2_take` segments of the `core2` line, joined by "; " (None while the tune is 0 and nothing
+/// counted). `rest_ms`: the committer's take rest ms a flip.
+pub fn take_report(flips: f64, hz: f64, rest_ms: f64) -> Option<String> {
+    let lvl = take_lvl();
+    let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let counted = HW_N.iter().chain(HELD_N.iter()).chain(TK.iter()).any(|a| c(a) != 0);
+    if lvl == 0 && !counted {
+        return None;
+    }
+    let ms = |cyc: u64| cyc as f64 * 1e3 / hz / flips;
+    let tp = take_parts();
+    let other = (rest_ms - tp.iter().map(|&x| ms(x)).sum::<f64>()).max(0.0);
+    let mut out = format!(
+        "committer take rest ms a flip by part (tune core2_take {}): front {:.2}, wakes {:.2}, floor {:.2}, batch {:.2}, unlock {:.2}, other {:.2}",
+        lvl,
+        ms(tp[TK_FRONT]),
+        ms(tp[TK_WAKES]),
+        ms(tp[TK_FLOOR]),
+        ms(tp[TK_BATCH]),
+        ms(tp[TK_UNLOCK]),
+        other
+    );
+    let w: Vec<String> = HD_ORDER.iter().map(|&(k, name)| format!("{} {:.2} (n {:.1})", name, ms(c(&HW_NS[k])), c(&HW_N[k]) as f64 / flips)).collect();
+    out.push_str(&format!("; committer SH waits by holder at the miss: {}", w.join(", ")));
+    let h = |k: usize, name: &str| {
+        let n = c(&HELD_N[k]);
+        format!("{} {:.2} (n {:.1}, mean {:.1} us)", name, ms(c(&HELD_NS[k])), n as f64 / flips, if n == 0 { 0.0 } else { c(&HELD_NS[k]) as f64 * 1e6 / hz / n as f64 })
+    };
+    out.push_str(&format!(
+        "; SH held ms a flip by site: {}, {}, {}, {}",
+        h(HS_CLAIMED, "recorder scans that claimed"),
+        h(HS_EMPTY, "recorder scans that found nothing"),
+        h(HS_COMPLETE, "recorder complete"),
+        h(HS_PLANNER, "planner")
+    ));
+    Some(out)
+}
+
 /// "committer SH acquisitions a flip X.X (tune core2_fuse N)" (`core2` line).
 pub fn fuse_report(flips: f64) -> String {
     format!("committer SH acquisitions a flip {:.1} (tune core2_fuse {})", SH_ACQ.load(Ordering::Relaxed) as f64 / flips, super::super::tune::core2_fuse())
@@ -434,6 +573,7 @@ fn wake() {
 pub fn feed(index: u64, bufs: Vec<(u64, u32)>) {
     {
         let mut g = SH.lock();
+        hold(HD_FEED);
         if g.inbox.len() > 4096 {
             g.inbox.clear();
         }
@@ -445,7 +585,7 @@ pub fn feed(index: u64, bufs: Vec<(u64, u32)>) {
 /// The committer takes submission `index`.
 pub fn offer(index: u64, bufs: &[(u64, u32)]) {
     {
-        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        let mut g = lock_sh_c();
         sh_acq();
         g.inbox.entry(index).or_insert_with(|| bufs.to_vec());
         g.popped = g.popped.max(index);
@@ -457,7 +597,7 @@ pub fn offer(index: u64, bufs: &[(u64, u32)]) {
 /// state at that submission's start. Returns the new generation.
 pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
     let gn = {
-        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        let mut g = lock_sh_c();
         sh_acq();
         g.gn += 1;
         g.active = true;
@@ -478,6 +618,7 @@ pub fn start(state: WalkState, index: u64, bufs: &[(u64, u32)]) -> u64 {
 pub fn leave() {
     {
         let mut g = SH.lock();
+        hold(HD_OTHER);
         g.gn += 1;
         g.active = false;
         drop_entries(std::mem::take(&mut g.pieces));
@@ -524,6 +665,9 @@ pub struct Fused {
     pub floor: Option<u64>,
     pub lifted: u8,
     pub behind: u64,
+    /// `tune core2_take` 1 and up: the cycles `fused_front` spent in its wakes and in the floor (this take).
+    pub tw: u64,
+    pub tl: u64,
 }
 
 /// `take` for `tune core2_fuse` 1: the redo, the pop, the floor and the take of the front in one lock.
@@ -595,19 +739,27 @@ fn fused_front(g: &mut Shared, gn: u64, f: &mut Fused) {
         }
         let recorders = popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier || e.cpk);
         drop(popped);
+        let tw = if take_lvl() >= 1 { super::tsc() } else { 0 };
         finish_wake(recorders, g.pieces.len());
+        if tw != 0 {
+            f.tw += super::tsc().wrapping_sub(tw);
+        }
     }
     if let Some(now) = f.now {
+        let tl = if take_lvl() >= 1 { super::tsc() } else { 0 };
         f.floor = Some(floor_of(g, now));
+        if tl != 0 {
+            f.tl += super::tsc().wrapping_sub(tl);
+        }
     }
 }
 
 /// `tune core2_fuse` 1: the committer is done with its last piece and takes no more (a stop): the redo,
 /// the pop and, when `now` is given, the floor, in one lock. The floor.
 pub fn finish_done(gn: u64, done: Done, now: Option<u64>) -> Option<u64> {
-    let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    let mut g = lock_sh_c();
     sh_acq();
-    let mut f = Fused { done: Some(done), now, floor: None, lifted: 0, behind: 0 };
+    let mut f = Fused { done: Some(done), now, floor: None, lifted: 0, behind: 0, tw: 0, tl: 0 };
     fused_front(&mut g, gn, &mut f);
     f.floor
 }
@@ -633,11 +785,20 @@ fn flightrec_span(span: &mut (u8, u64), col: u8) {
 fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8, u64), mut fz: Option<&mut Fused>) -> Take {
     let t0 = Instant::now();
     let tl = super::tsc();
-    let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    let mut g = lock_sh_c();
     sh_acq();
     super::pt_add(super::PT_LOCK, tl);
+    let lv = take_lvl() >= 1;
     if let Some(f) = fz.as_deref_mut() {
+        f.tw = 0;
+        f.tl = 0;
+        let tf = if lv { super::tsc() } else { 0 };
         fused_front(&mut g, gn, f);
+        if lv {
+            TK[TK_FRONT].fetch_add(super::tsc().wrapping_sub(tf).saturating_sub(f.tw + f.tl), Ordering::Relaxed);
+            TK[TK_WAKES].fetch_add(f.tw, Ordering::Relaxed);
+            TK[TK_FLOOR].fetch_add(f.tl, Ordering::Relaxed);
+        }
     }
     loop {
         if g.gn != gn || !g.active {
@@ -651,7 +812,11 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                     if let Some(f) = fz.as_deref_mut() {
                         fused_info(&g, &p, f);
                     }
+                    let tu = if lv { super::tsc() } else { 0 };
                     drop(g);
+                    if lv {
+                        TK[TK_UNLOCK].fetch_add(super::tsc().wrapping_sub(tu), Ordering::Relaxed);
+                    }
                     *wait_ns += t0.elapsed().as_nanos() as u64;
                     return Take::Got(p, None, 0);
                 }
@@ -661,7 +826,11 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                     if let Some(f) = fz.as_deref_mut() {
                         fused_info(&g, &p, f);
                     }
+                    let tu = if lv { super::tsc() } else { 0 };
                     drop(g);
+                    if lv {
+                        TK[TK_UNLOCK].fetch_add(super::tsc().wrapping_sub(tu), Ordering::Relaxed);
+                    }
                     *wait_ns += t0.elapsed().as_nanos() as u64;
                     return Take::Got(p, Some(out), s0);
                 }
@@ -757,7 +926,7 @@ fn fused_info(g: &Shared, p: &Piece, f: &mut Fused) {
 /// The committer is done with the piece `take` gave it.
 pub fn finish(gn: u64) {
     let (recorders, left) = {
-        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        let mut g = lock_sh_c();
         sh_acq();
         if g.gn != gn {
             return;
@@ -1078,6 +1247,7 @@ pub fn lift_report(flips: f64) -> String {
 /// None after `give_up` returned true.
 pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
     let mut g = SH.lock();
+    let mut th = hold(HD_SCAN);
     let mut woke = WK_OTHER;
     loop {
         if give_up() {
@@ -1200,6 +1370,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 if behind {
                     lc(LC_BEHIND_LIFTED);
                 }
+                held(HS_CLAIMED, th);
                 return Some(Claim { gn, piece: e.piece.clone(), s0, view, foreign: e.foreign.clone() });
             }
             if lead_skipped {
@@ -1208,9 +1379,11 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
             let term = stopped_at.unwrap_or_else(|| if lead_skipped { CS_LEAD } else { claim_stop(&g.pieces) });
             CLAIM_NONE[term].fetch_add(1, Ordering::Relaxed);
             EMPTY_BY[woke as usize].fetch_add(1, Ordering::Relaxed);
+            held(HS_EMPTY, th);
         }
         let r = if super::super::tune::core2_wake() == 0 { CV.wait_for(&mut g, Duration::from_millis(2)) } else { CV_R.wait_for(&mut g, Duration::from_millis(2)) };
         woke = if r.timed_out() { WK_TIMEOUT } else { WAKE_LAST.load(Ordering::Relaxed) };
+        th = hold(HD_SCAN);
     }
 }
 
@@ -1219,7 +1392,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
 /// behind it still unclaimed. Returns how a scan lifted its hold (0 not, 1 memory, 2 promise).
 pub fn blocking_reached(gn: u64, p: &Piece) -> u8 {
     let (all_ready, all_mem) = blocking_waits(p);
-    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    let g = lock_sh_c();
     sh_acq();
     if g.gn != gn {
         return 0;
@@ -1281,7 +1454,7 @@ fn blocking_tally(all_mem: bool, n: u64) {
 /// dropped when it completes. Returns the entries redone.
 pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
     let n = {
-        let mut g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+        let mut g = lock_sh_c();
         sh_acq();
         if g.gn != gn {
             return 0;
@@ -1328,7 +1501,7 @@ fn redo_note(n: u64, cause: usize, lifted: u8) {
 /// The oldest `s0` of the pieces recorders took and the committer has not finished, or `now` when none, and
 /// the oldest `p0` of the versions queued pieces hold: the write history before it is no longer needed.
 pub fn history_floor(now: u64) -> u64 {
-    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    let g = lock_sh_c();
     sh_acq();
     floor_of(&g, now)
 }
@@ -1414,6 +1587,7 @@ pub fn floor_report() -> String {
 /// A recorder is done with piece `id` of generation `gn`.
 pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
     let mut g = SH.lock();
+    let th = hold(HD_COMPLETE);
     if g.gn == gn {
         if let Some(e) = g.pieces.iter_mut().find(|e| e.piece.id == id) {
             if std::mem::take(&mut e.stale) {
@@ -1421,6 +1595,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
                 // `redo_after`. The result is dropped and the piece is claimed again.)
                 e.st = St::Planned;
                 e.s0 = 0;
+                held(HS_COMPLETE, th);
                 drop(g);
                 out.release();
                 wake_all(WK_COMPLETE);
@@ -1432,12 +1607,14 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
                 e.ep = 0;
             }
             e.st = St::Done(out);
+            held(HS_COMPLETE, th);
             drop(g);
             // (`tune core2_wake` 1: a result matters to the committer only.)
             wake_committer(WK_COMPLETE);
             return;
         }
     }
+    held(HS_COMPLETE, th);
     drop(g);
     // (K5, `core2_pcount` 1: the recorder time a restart threw away.)
     if super::super::tune::core2_pcount() != 0 {
@@ -1450,7 +1627,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
 
 /// Whether the planner has begun planning submission `index` in generation `gn`.
 pub fn planned(gn: u64, index: u64) -> bool {
-    let g = flightrec::lock_c2_k(&SH, flightrec::L_PLANNER);
+    let g = lock_sh_c();
     sh_acq();
     g.gn == gn && g.planned >= index
 }
@@ -1482,6 +1659,9 @@ pub fn reset() {
         c.store(0, Ordering::Relaxed);
     }
     for c in FL_BY.iter().chain([&FL_AGE, &FL_N, &OLDV_AGE, &OLDV_DST, &OLDV_LEN, &OLDV_N, &OLD8_N, &OLD8_HELD, &OLD8_DONE]) {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in HW_NS.iter().chain(HW_N.iter()).chain(HELD_NS.iter()).chain(HELD_N.iter()).chain(TK.iter()) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -1699,6 +1879,7 @@ pub fn cycle() -> bool {
     let cap = super::super::tune::core2_cap().max(1) as usize;
     let (sub, bufs) = {
         let mut g = SH.lock();
+        let _ht = HeldTimer::new(HD_PLANNER, HS_PLANNER);
         if g.gn != pl.gn {
             pl.gn = g.gn;
             pl.halted = false;
@@ -1766,6 +1947,7 @@ pub fn cycle() -> bool {
     add(C_PLAN_NS, t.elapsed().as_nanos() as u64);
     {
         let mut g = SH.lock();
+        let _ht = HeldTimer::new(HD_PLANNER, HS_PLANNER);
         if g.gn == pl.gn {
             let before = g.pieces.len();
             g.pieces.extend(pl.out.drain(..).map(new_entry));
@@ -2104,6 +2286,7 @@ impl Planner {
         let n = self.out.len() as u64;
         let published = {
             let mut g = SH.lock();
+            let _ht = HeldTimer::new(HD_PLANNER, HS_PLANNER);
             if g.gn == self.gn {
                 let before = g.pieces.len();
                 g.pieces.extend(self.out.drain(..).map(new_entry));

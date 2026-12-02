@@ -586,13 +586,18 @@ pub fn report() -> String {
     if !abs.is_empty() {
         extra.push_str(&format!("; {abs}"));
     }
+    let take_rest = (parts[0] - tk.iter().sum::<f64>()).max(0.0);
     extra.push_str(&format!(
         "; committer take ms a flip by part: wait planner {:.2}, wait recorders {:.2}, lock {:.2}, rest {:.2}",
         tk[PT_PLANNER],
         tk[PT_RECORDERS],
         tk[PT_LOCK],
-        (parts[0] - tk.iter().sum::<f64>()).max(0.0)
+        take_rest
     ));
+    // (Lane TAKE: only while `tune core2_take` is 1 or more or a counter is not 0.)
+    if let Some(s) = planner::take_report(flips, hz, take_rest) {
+        extra.push_str(&format!("; {s}"));
+    }
     extra.push_str(&format!("; {}", super::flightrec::c2lock_report(flips)));
     extra.push_str(&format!("; {}", super::exec::hist_stat_report()));
     extra.push_str(&format!("; {}", planner::floor_report()));

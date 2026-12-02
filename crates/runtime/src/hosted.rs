@@ -1060,9 +1060,10 @@ pub fn run_host() -> ! {
                 let exc = rec.ExceptionCode as u32;
                 // A read racing a protection change must fail without the
                 // debugger unarming, retrying, or servicing the guest page.
-                if e.dwFirstChance != 0 && rec.NumberParameters >= 2
+                let copy_ip = s.walk_copy_ip.load(Ordering::Acquire);
+                if copy_ip != 0 && copy_ip == rec.ExceptionAddress as u64
+                    && e.dwFirstChance != 0 && rec.NumberParameters >= 2
                     && crate::mem::walk_read_fault(exc, rec.ExceptionInformation[0] as u64)
-                    && s.walk_copy_ip.load(Ordering::Acquire) == rec.ExceptionAddress as u64
                 {
                     s.events[kind].fetch_add(1, Ordering::Relaxed);
                     s.event_ns[kind].fetch_add(t_event.elapsed().as_nanos() as u64, Ordering::Relaxed);

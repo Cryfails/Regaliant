@@ -99,7 +99,7 @@ pub fn c42_report(flips: f64) -> String {
 /// Lane PUSH (`tune core2_push` 1 and up, counting): the committer's push phase by part (TSC cycles), and the
 /// pre-resolve batch-slot waits. Parts: deps, pre-resolve record, pre-resolve submit, forward publish,
 /// `push_packed`, adopt; then pieces pushed, pre-resolves, slot wait ns, slot waits.
-static PU: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static PU: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PU_DEPS: usize = 0;
 const PU_PREREC: usize = 1;
 const PU_PRESUB: usize = 2;
@@ -110,6 +110,17 @@ const PU_PIECES: usize = 6;
 const PU_PRES: usize = 7;
 const PU_WAIT_NS: usize = 8;
 const PU_WAIT_N: usize = 9;
+/// Segments pushed by the segment loop (a mixed piece counts once in `PU_PIECES`, its segments here).
+const PU_SEGS: usize = 10;
+
+/// Lane PUSH: a mixed piece's `n` segments were pushed by the segment loop (`segment::commit`).
+#[inline]
+pub(super) fn pu_segs(n: u64) {
+    if n != 0 && super::super::tune::core2_push() != 0 {
+        PU[PU_PIECES].fetch_add(1, Ordering::Relaxed);
+        PU[PU_SEGS].fetch_add(n, Ordering::Relaxed);
+    }
+}
 
 /// Adds the cycles since `*mark` to push part `i` and moves the mark to now.
 #[inline]
@@ -124,13 +135,13 @@ pub fn push_report(flips: f64, hz: f64) -> String {
     let c = |i: usize| PU[i].load(Ordering::Relaxed);
     let s = exec::push_split();
     let lvl = super::super::tune::core2_push();
-    if lvl == 0 && (0..10).all(|i| c(i) == 0) && s.iter().all(|&v| v == 0) {
+    if lvl == 0 && (0..11).all(|i| c(i) == 0) && s.iter().all(|&v| v == 0) {
         return String::new();
     }
     let ms = |cyc: u64| cyc as f64 * 1e3 / hz / flips;
     let per = |n: u64| n as f64 / flips;
     let mut line = format!(
-        "push ms a flip by part (tune core2_push {}): deps {:.3}, pre-resolve record {:.3}, pre-resolve submit {:.3}, forward {:.3}, push_packed {:.3} (push_batch {:.3}, batch notes {:.3}, mailbox {:.3}), adopt {:.3}; pre-resolve slot waits ms a flip {:.3} in {:.1} waits; pieces pushed a flip {:.1}, batches pushed a flip {:.1} (pieces with 1 batch {:.1}, 2 {:.1}, 3-4 {:.1}, 5+ {:.1}); pre-resolves a flip {:.1}",
+        "push ms a flip by part (tune core2_push {}): deps {:.3}, pre-resolve record {:.3}, pre-resolve submit {:.3}, forward {:.3}, push_packed {:.3} (push_batch {:.3}, batch notes {:.3}, mailbox {:.3}), adopt {:.3}; pre-resolve slot waits ms a flip {:.3} in {:.1} waits; pieces pushed a flip {:.1}, segments pushed a flip {:.1}, batches pushed a flip {:.1} (pieces with 1 batch {:.1}, 2 {:.1}, 3-4 {:.1}, 5+ {:.1}); pre-resolves a flip {:.1}",
         lvl,
         ms(c(PU_DEPS)),
         ms(c(PU_PREREC)),
@@ -144,6 +155,7 @@ pub fn push_report(flips: f64, hz: f64) -> String {
         c(PU_WAIT_NS) as f64 / 1e6 / flips,
         per(c(PU_WAIT_N)),
         per(c(PU_PIECES)),
+        per(c(PU_SEGS)),
         per(s[exec::PS_BATCHES]),
         per(s[exec::PS_H1]),
         per(s[exec::PS_H2]),

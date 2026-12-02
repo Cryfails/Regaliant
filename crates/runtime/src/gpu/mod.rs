@@ -632,10 +632,20 @@ pub mod tune {
         get(299)
     }
 
+    /// Core2 (lane PASS, part A): mixed pieces. 0 (default): as before, a barrier packet ends a piece. 1:
+    /// a piece may hold committer-packet runs between recorded segments; the recorder records the
+    /// segments, the committer runs the packets between them. 2: as 1, and the committer compares the
+    /// command processor state before and after each run and counts a change. Read once a submission by
+    /// the planner. Needs `core2` 1 and `core2_rec` above 0. Env `DS_CORE2_PASS`. (Entry 300.)
+    #[inline]
+    pub fn core2_pass() -> u64 {
+        get(300)
+    }
+
     /// Core2 (lane DCL, S4): a piece the recorder recorded over an `ImagePending` hit (an image with a
     /// pending shared clear, first used at a resolving site) is not given back for it: the committer
     /// resolves the clear before the piece's batches. 0 (default): gives back as before. 1: on. Needs
-    /// `core2` 1. Env `DS_CORE2_X3I`. (Entry 300, `core2_pass`, is held for the pass lane's accessor.)
+    /// `core2` 1. Env `DS_CORE2_X3I`.
     #[inline]
     pub fn core2_x3i() -> u64 {
         get(301)

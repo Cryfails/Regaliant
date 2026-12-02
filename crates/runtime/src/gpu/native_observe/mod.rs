@@ -44,6 +44,88 @@ pub(crate) mod group {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Condition {
+    pub(crate) label: &'static str,
+    pub(crate) level: u64,
+    pub(crate) mask: u64,
+    pub(crate) quiet: bool,
+}
+
+impl Condition {
+    const fn off(label: &'static str) -> Self {
+        Self { label, level: 0, mask: 0, quiet: false }
+    }
+
+    const fn quiet(label: &'static str) -> Self {
+        Self { quiet: true, ..Self::off(label) }
+    }
+
+    const fn probe(label: &'static str, bit: u32) -> Self {
+        Self { label, level: 1, mask: bit as u64, quiet: false }
+    }
+
+    const fn normal(label: &'static str, level: u64) -> Self {
+        Self { label, level, ..Self::off(label) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Series {
+    #[default]
+    Undecided = 0,
+    Normal = 1,
+    Diagnostic = 2,
+}
+
+impl Series {
+    pub(crate) const fn entries(self) -> &'static [Condition] {
+        match self {
+            Self::Undecided => &FIRST_ARM,
+            Self::Normal => &NORMAL_SERIES,
+            Self::Diagnostic => &DIAGNOSTIC_SERIES,
+        }
+    }
+
+    pub(crate) fn label_index(self, label: &str) -> Option<usize> {
+        self.entries().iter().position(|c| c.label == label)
+    }
+
+    pub(crate) const fn decode(value: u64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Undecided),
+            1 => Some(Self::Normal),
+            2 => Some(Self::Diagnostic),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) const fn has_accepted_edges(version: u32) -> bool {
+    matches!(version, 2 | 3)
+}
+
+pub(crate) const fn has_bounded_layout(version: u32) -> bool {
+    matches!(version, 3)
+}
+
+const FIRST_ARM: [Condition; 1] = [Condition::off("A")];
+const NORMAL_SERIES: [Condition; 5] = [
+    Condition::off("A"), Condition::normal("O", 1), Condition::off("A2"),
+    Condition::normal("S", 2), Condition::off("A3"),
+];
+const DIAGNOSTIC_SERIES: [Condition; 18] = [
+    Condition::off("A"), Condition::probe("C", group::CALLERS),
+    Condition::off("A2"), Condition::probe("U", group::UPPER),
+    Condition::off("A3"), Condition::probe("P", group::PACKETS),
+    Condition::off("A4"), Condition::probe("V", group::VISIBILITY),
+    Condition::off("A5"), Condition::probe("R", group::RESOURCES),
+    Condition::off("A6"), Condition::probe("H", group::HISTORY),
+    Condition::off("A7"), Condition::probe("L", group::LOWER),
+    Condition::off("A8"), Condition::quiet("Q0"),
+    Condition::probe("B", group::BURST), Condition::quiet("Q1"),
+];
+
 const SIGNATURE_INPUTS: u32 = 1 << 8;
 pub(crate) const ISOLATED: u32 = 1 << 9;
 static EFFECTIVE: AtomicU32 = AtomicU32::new(0);
@@ -94,7 +176,7 @@ pub(crate) fn history(groups: u32) -> bool {
 #[inline(always)]
 pub(crate) fn signatures() -> bool {
     // A full signature needs an admitted watched occurrence.
-    false
+    capture(SIGNATURE_INPUTS) && current() != 0
 }
 
 #[inline(always)]
@@ -138,7 +220,7 @@ pub(super) fn set_level(value: u64) -> bool {
 }
 
 pub(crate) const U: u64 = u64::MAX;
-pub(crate) const WIRE_VERSION: u32 = 2;
+pub(crate) const WIRE_VERSION: u32 = 3;
 pub(crate) const ROW_BYTES: usize = 96;
 
 #[repr(u16)]
@@ -1003,6 +1085,7 @@ struct Reference {
     burst_cycles: u64,
     stop_tick: u64,
     capturing: bool,
+    end_sequence: Option<u64>,
     ended: bool,
     dropped: u64,
 }
@@ -1020,7 +1103,7 @@ impl Reference {
         samples.clear();
         Self {
             samples, previous: None, burst: None, brackets: [Bracket::UNSEEN; BOUNDARY_COUNT],
-            burst_cycles: 0, stop_tick: 0, capturing: false, ended: false, dropped: 0,
+            burst_cycles: 0, stop_tick: 0, capturing: false, end_sequence: None, ended: false, dropped: 0,
         }
     }
 
@@ -1046,10 +1129,8 @@ impl Reference {
             if let Some(flip) = accepted {
                 bracket.reason = if bracket.sample_indices.contains(&U) {
                     5 // reference bank full
-                } else if !bracket_candidate(a, b, flip, frequency) {
-                    4 // changed counters, unordered samples or too wide
                 } else {
-                    0
+                    bracket_miss(a, b, flip, frequency)
                 };
             }
         } else {
@@ -1126,7 +1207,8 @@ fn sampler() {
             }
             if r.capturing {
                 r.push(sample);
-                if r.stop_tick != 0 && sample.tick_before >= r.stop_tick {
+                let guard = sample.stable() && r.end_sequence.is_some_and(|n| sample.flip_before >= n);
+                if guard || (r.stop_tick != 0 && sample.tick_before >= r.stop_tick) {
                     r.capturing = false;
                     r.ended = true;
                 }
@@ -1180,6 +1262,8 @@ struct Window {
     label: &'static str,
     epoch: u32,
     level: u64,
+    mask: u64,
+    quiet: bool,
     flips: u32,
     reset_tick: u64,
     reset_sequence: Option<u64>,
@@ -1193,6 +1277,7 @@ struct Window {
 }
 
 struct Control {
+    series: Series,
     epoch: u32,
     history_epoch: u32,
     frequency: u64,
@@ -1239,6 +1324,7 @@ fn start_boot(boot_level: u64) {
     HISTORY_EPOCH.store(1, SeqCst);
     changes.push(LevelChange { before: boot_tick, after: now(), level: boot_level, history_epoch: 1 });
     let _ = CONTROL.set(Mutex::new(Control {
+        series: Series::Undecided,
         epoch: 0,
         history_epoch: 1,
         frequency: frequency as u64,
@@ -1304,19 +1390,19 @@ fn record_level(value: u64) -> bool {
 
 pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     let mut c = test_boot()?;
-    let (label, expected_level) = match label {
-        "A" => ("A", 0),
-        "O" => ("O", 1),
-        "A2" => ("A2", 0),
-        "S" => ("S", 2),
-        "A3" => ("A3", 0),
-        _ => return Err("usage: native arm <A|O|A2|S|A3> <flips>".into()),
+    let series = match (c.series, c.epoch, label) {
+        (Series::Undecided, 1, "O") => Series::Normal,
+        (Series::Undecided, 1, "C") => Series::Diagnostic,
+        (series, _, _) => series,
     };
-    if flips == 0 || flips > u32::MAX - 2 {
-        return Err("native arm requires a positive flip count".into());
+    let Some(condition) = series.entries().get(c.epoch as usize).filter(|c| c.label == label) else {
+        return Err("native arm label is out of sequence".into());
+    };
+    if flips != 8 {
+        return Err("native arm requires exactly eight measured flips".into());
     }
-    if level() != expected_level {
-        return Err(format!("native arm {label} requires tune native_observe {expected_level}"));
+    if level() != condition.level || super::tune::native_observe_mask() != condition.mask {
+        return Err(format!("native arm {label} requires native_observe {} and native_observe_mask {}", condition.level, condition.mask));
     }
     if c.window.is_some() {
         return Err("native arm requires the previous window to be dumped".into());
@@ -1324,9 +1410,11 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     if c.epoch == MAX_EPOCH {
         return Err("native window IDs exhausted".into());
     }
+    c.series = series;
     c.epoch += 1;
     c.window = Some(Window {
-        label, level: expected_level, epoch: c.epoch, flips,
+        label: condition.label, level: condition.level, mask: condition.mask,
+        quiet: condition.quiet, epoch: c.epoch, flips,
         reset_tick: 0, reset_sequence: None, report_tick: 0, stop_tick: 0,
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
         pre_status: None, post_status: None,
@@ -1343,7 +1431,7 @@ pub(crate) fn profile_reset() -> bool {
     if enabled(group::LOWER) {
         win.queues_at_reset = super::observe_queue_marks();
     }
-    win.invalid_level = win.level != level();
+    win.invalid_level = win.level != level() || win.mask != super::tune::native_observe_mask();
     let origin = super::flightrec::measurement_origin();
     win.reset_tick = origin.map_or_else(now, |(_, tick)| tick);
     win.reset_sequence = origin.map(|(sequence, _)| sequence);
@@ -1356,7 +1444,9 @@ pub(crate) fn profile_reset() -> bool {
     reference.ended = false;
     reference.dropped = 0;
     reference.capturing = SAMPLING.load(Acquire);
-    reference.burst = win.reset_sequence.map(|reset_sequence| Burst { epoch: win.epoch, reset_sequence, frequency });
+    reference.end_sequence = win.reset_sequence.and_then(|base| base.checked_add(BOUNDARY_COUNT as u64));
+    reference.burst = win.reset_sequence.filter(|_| !win.quiet)
+        .map(|reset_sequence| Burst { epoch: win.epoch, reset_sequence, frequency });
     if reference.burst.is_some() && reference.capturing {
         REFERENCE_BURST.store(win.epoch, Release);
     }
@@ -1365,7 +1455,7 @@ pub(crate) fn profile_reset() -> bool {
         sampler.unpark();
     }
 
-    if group::effective(win.level, super::tune::native_observe_mask()) != 0 && !win.invalid_level {
+    if group::effective(win.level, win.mask) != 0 && !win.invalid_level {
         FLIP_COUNT.store(0, Relaxed);
         REQUESTED.store(win.flips, Relaxed);
         DETAIL_FROM.store(win.reset_sequence.unwrap_or(U), Relaxed);
@@ -1551,7 +1641,7 @@ pub(crate) fn read_header(file: &mut (impl Read + Seek)) -> Result<Header, Strin
     file.read_exact(&mut prefix).map_err(bad_io)?;
     let version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
     if prefix[..8] != FILE_MAGIC
-        || !matches!(version, 1 | WIRE_VERSION)
+        || !matches!(version, 1 | 2 | WIRE_VERSION)
         || u32::from_le_bytes(prefix[12..16].try_into().unwrap()) != ROW_BYTES as u32
     {
         return Err("invalid native observe version or record size".into());
@@ -1659,15 +1749,23 @@ fn working_set_peak() -> u64 {
     }
 }
 
-fn bracket_candidate(a: Sample, b: Sample, flip: super::flightrec::AcceptedFlip, frequency: u64) -> bool {
-    a.stable() && b.stable()
+fn bracket_miss(a: Sample, b: Sample, flip: super::flightrec::AcceptedFlip, frequency: u64) -> u64 {
+    if !(a.stable() && b.stable()
         && a.flip_after.checked_add(1) == Some(flip.sequence)
         && b.flip_before == flip.sequence
         && a.tick_before <= a.tick_after && a.tick_after <= flip.tick
         && flip.tick <= b.tick_before && b.tick_before <= b.tick_after
-        && a.tick_after < b.tick_before
-        && a.counts == b.counts
-        && b.tick_after - a.tick_before <= frequency.saturating_mul(REF_GAP_US) / 1_000_000
+        && a.tick_after < b.tick_before)
+    {
+        return 8;
+    }
+    if a.counts != b.counts {
+        return 7;
+    }
+    if u128::from(b.tick_after - a.tick_before) * 1_000_000 > u128::from(frequency) * u128::from(REF_GAP_US) {
+        return 9;
+    }
+    0
 }
 
 #[derive(Default)]
@@ -1820,16 +1918,17 @@ fn metadata(
     if win.reset_sequence.is_none() {
         flags |= incomplete::SHARED_FRAMES;
     }
-    if bounds.intervals != u64::from(win.flips) || bounds.trailing == U || win.reset_tick == 0 || win.report_tick == 0 {
+    if bounds.intervals != u64::from(win.flips) || bounds.trailing == U || win.reset_tick == 0 || win.report_tick < bounds.trailing_tick || win.report_tick == 0 {
         flags |= incomplete::FLIPS;
     }
     if win.invalid_level {
         flags |= incomplete::LEVEL;
     }
-    if win.level != 0 && super::tune::native_observe_mask() == 0 {
+    if win.level != 0 && win.mask == 0 {
         flags |= incomplete::WATCH;
     }
-    if !reference.ended || candidate_count <= u64::from(win.flips) || !status_consistent(&win.pre_status) || !status_consistent(&win.post_status) {
+    if !reference.ended || (!win.quiet && (candidate_count <= u64::from(win.flips)
+        || !status_consistent(&win.pre_status) || !status_consistent(&win.post_status))) {
         flags |= incomplete::REFERENCE;
     }
     if detail_drops.into_iter().chain(history_drops).chain([reference.dropped, control.dropped_changes]).any(|n| n != 0) {
@@ -1891,7 +1990,7 @@ fn metadata(
         let mut fields = [U; 14];
         fields[0] = role as u64;
         fields[1] = sequence;
-        fields[13] = bracket.reason;
+        fields[13] = if win.quiet { 6 } else { bracket.reason };
         let accepted = bracket.accepted.or_else(|| super::flightrec::accepted(sequence))
             .filter(|f| f.sequence == sequence && f.tick >= win.reset_tick && f.tick <= win.stop_tick);
         if let Some(f) = accepted {
@@ -1904,7 +2003,9 @@ fn metadata(
                 fields[8] = p.tick;
                 fields[9] = if p.shown == 0 { U } else { p.shown };
             }
-            fields[10..13].copy_from_slice(&[bracket.sample_indices[0], bracket.sample_indices[1], bracket.width]);
+            if !win.quiet {
+                fields[10..13].copy_from_slice(&[bracket.sample_indices[0], bracket.sample_indices[1], bracket.width]);
+            }
         } else {
             fields[13] = 3;
         }
@@ -1924,6 +2025,22 @@ fn metadata(
             } else {
                 write_words(&mut data, &[0, 0, 0, 0])?;
             }
+        }
+    }
+    let storage = STORAGE.get().unwrap();
+    let [submission_slots, submission_bytes, submission_drops] = lower::submission_footprint();
+    let counter_bytes = execution::account_bytes() as u64 + std::mem::size_of_val(&storage.writers) as u64;
+    let storage_control = (std::mem::size_of::<Storage>() - std::mem::size_of_val(&storage.writers)
+        + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
+        + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>()) as u64;
+    write_words(&mut data, &[
+        control.series as u64, win.mask, group::effective(win.level, win.mask).into(), win.quiet as u64,
+        counter_bytes, submission_slots, submission_bytes, submission_drops, storage_control,
+    ])?;
+    write_words(&mut data, &[WRITERS as u64, execution::SOURCE_SLOTS as u64])?;
+    for writer in &storage.writers {
+        for kind in &writer.caller_counts {
+            write_words(&mut data, &kind.each_ref().map(|n| n.load(Relaxed)))?;
         }
     }
     Ok(data)
@@ -2045,7 +2162,7 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
     let snapshot = Reference {
         samples: std::mem::take(&mut r.samples),
         previous: None, burst: None, brackets: r.brackets, burst_cycles: r.burst_cycles,
-        stop_tick: r.stop_tick, capturing: false, ended: r.ended, dropped: r.dropped,
+        stop_tick: r.stop_tick, capturing: false, end_sequence: None, ended: r.ended, dropped: r.dropped,
     };
     drop(r);
     let detail = Prefixes::capture(&storage.banks[DETAIL], U, win.level != 0);
@@ -2057,6 +2174,11 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
         Ok(path) => {
             crate::info!("native dump {} epoch {} write_ms={:.3}", request.label, request.epoch, write_start.elapsed().as_secs_f64() * 1000.0);
             storage.banks[DETAIL].clear();
+            for writer in &storage.writers {
+                for count in writer.caller_counts.iter().flatten() {
+                    count.store(0, Relaxed);
+                }
+            }
             c.published_epoch = Some(request.epoch);
             c.window = None;
             DumpProgress::Published(path)
@@ -2071,7 +2193,7 @@ mod control_tests {
 
     fn closed_window(epoch: u32) -> Window {
         Window {
-            label: "A", epoch, level: 0, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
+            label: "A", epoch, level: 0, mask: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
             stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(), pre_status: None,
             post_status: None, invalid_level: false,
         }
@@ -2116,7 +2238,7 @@ mod control_tests {
     #[test]
     fn only_a_successful_last_epoch_can_acknowledge_repeated_end_lines() {
         let mut c = Control {
-            epoch: 0, history_epoch: 1, frequency: 1_000_000, boot_tick: 1, pid: 1,
+            series: Series::Undecided, epoch: 0, history_epoch: 1, frequency: 1_000_000, boot_tick: 1, pid: 1,
             build: String::new(), revision: String::new(), revision_kind: 0, changes: Vec::new(),
             dropped_changes: 0, sampler: None, window: None, published_epoch: None,
         };

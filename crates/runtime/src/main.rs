@@ -455,7 +455,7 @@ impl ControlPoll {
         match (words.next(), words.next()) {
             (Some("native"), Some("arm")) | (Some("profile"), _) => true,
             (Some("native"), Some("reference")) => words.next() == Some("on"),
-            (Some("tune"), Some("native_observe")) => words.next().is_some_and(|value| value != "0"),
+            (Some("tune"), Some("native_observe" | "native_observe_mask")) => words.next().is_some_and(|value| value != "0"),
             (Some("note"), Some("ak")) => words.next() == Some("done"),
             _ => false,
         }
@@ -1084,7 +1084,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 }
             }
             "native" => {
-                const USAGE: &str = "usage: native reference on|off, native arm <A|O|A2|S|A3> <flips>, native stop, or native dump";
+                const USAGE: &str = "usage: native reference on|off, native arm <label> 8, native stop, or native dump";
                 match parts.next() {
                     Some("reference") => match (parts.next(), parts.next()) {
                         (Some("on"), None) => obs::reference(true),

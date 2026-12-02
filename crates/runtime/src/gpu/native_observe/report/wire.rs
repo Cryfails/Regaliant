@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
+#[cfg(test)]
 pub(super) const WINDOWS: [&str; 5] = ["A", "O", "A2", "S", "A3"];
-pub(super) const LEVELS: [u64; 5] = [0, 1, 0, 2, 0];
 const HISTORY: u64 = 1 << 55;
 const MAX_EPOCH: u64 = (1 << 23) - 1;
 
@@ -113,6 +113,13 @@ pub(super) struct Metadata {
     pub burst_cycles: u64,
     pub boundaries: Vec<Boundary>,
     pub audit: [Audit; 4],
+    pub series: obs::Series,
+    pub mask: u64,
+    pub producers: u32,
+    pub quiet: bool,
+    pub allocation: [u64; 5],
+    pub source_slots: u64,
+    pub callers: Vec<[u64; 12]>,
 }
 
 pub(super) fn valid_build_id(id: &str) -> bool {
@@ -162,13 +169,16 @@ impl Metadata {
         let levels = section::<4>(&mut src, 1_024)?;
         let sites = section::<6>(&mut src, 65_536)?;
         let status = [words(&mut src)?, words(&mut src)?];
-        let (reset_sequence, burst_cycles, boundaries, audit) = if version == 2 {
+        let bounded = obs::has_bounded_layout(version);
+        let accepted_edges = obs::has_accepted_edges(version);
+        let (reset_sequence, burst_cycles, boundaries, audit) = if accepted_edges {
             let [base, cycles] = words(&mut src)?;
             let boundaries = section::<14>(&mut src, 10)?.into_iter().map(Boundary::parse).collect();
             let mut audit: [Audit; 4] = std::array::from_fn(|_| Audit::default());
             for a in &mut audit {
                 let [present, precise] = words(&mut src)?;
-                a.writers = section(&mut src, 128)?;
+                let capacity = if bounded { 128 * (obs::execution::SOURCE_SLOTS as u64 + 1) } else { 128 };
+                a.writers = section(&mut src, capacity)?;
                 a.logical = section(&mut src, 128)?;
                 if present > 1 || precise > present || present == 0 && (!a.writers.is_empty() || !a.logical.is_empty()) {
                     faults.insert("counter_manifest");
@@ -181,23 +191,45 @@ impl Metadata {
             faults.insert("legacy_diagnostic_only");
             (U, 0, Vec::new(), std::array::from_fn(|_| Audit::default()))
         };
+        let (series, mask, producers, quiet, allocation, source_slots, callers) = if bounded {
+            let [series, mask, producers, quiet, counters, slots, desc_bytes, lost, overhead] = words(&mut src)?;
+            let [writers, source_slots] = words(&mut src)?;
+            let series = obs::Series::decode(series).ok_or("invalid capture series")?;
+            if !obs::group::valid(mask) || producers != u64::from(obs::group::effective(level, mask)) || quiet > 1
+                || detail_budget != (obs::DETAIL_ROWS * obs::ROW_BYTES) as u64
+                || history_budget != (obs::HISTORY_ROWS * obs::ROW_BYTES) as u64
+                || ref_budget != 4 * 1024 * 1024
+                || counters.checked_add(desc_bytes).is_none_or(|bytes| bytes > 16 * 1024 * 1024)
+                || slots != obs::lower::SUBMISSION_SLOTS as u64 || writers != 128
+                || source_slots != obs::execution::SOURCE_SLOTS as u64
+            {
+                return Err("invalid bounded capture manifest".into());
+            }
+            let callers = (0..writers).map(|_| words(&mut src)).collect::<Result<Vec<[u64; 12]>, _>>()?;
+            (series, mask, producers as u32, quiet == 1, [counters, slots, desc_bytes, lost, overhead], source_slots, callers)
+        } else {
+            (obs::Series::Normal, 0, obs::group::effective(level, 0), false, [0; 5], 0, Vec::new())
+        };
         if src.position() != src.get_ref().len() as u64 {
             return Err("trailing metadata bytes".into());
         }
         if frequency == 0 || sample_us == 0 || gap_us < sample_us || boot_tick == 0 || pid == 0 {
             faults.insert("clock_or_boot");
         }
-        if boot_level != 1
-            || epoch == 0
-            || epoch > MAX_EPOCH
-            || !WINDOWS.iter().zip(LEVELS).any(|(&name, want)| label == name && level == want)
+        let condition = if bounded {
+            epoch.checked_sub(1).and_then(|i| series.entries().get(i as usize))
+        } else {
+            series.entries().iter().find(|c| c.label == label)
+        };
+        if boot_level != 1 || epoch == 0 || epoch > MAX_EPOCH
+            || condition.is_none_or(|c| label != c.label || level != c.level || mask != c.mask || quiet != c.quiet)
         {
             faults.insert("window_level_or_epoch");
         }
         // The offline reader runs from the frozen executable. Match its
         // build-time checkout stamp and RSDS before trusting a measurement.
         // The report also compares RSDS independently with the boot log.
-        let valid_stamp = if version == 2 {
+        let valid_stamp = if accepted_edges {
             revision_kind == 1
                 && obs::full_revision(&revision)
                 && option_env!("DS_NATIVE_OBSERVE_REVISION").is_some_and(|head| head.eq_ignore_ascii_case(&revision))
@@ -283,6 +315,7 @@ impl Metadata {
             burst_cycles,
             boundaries,
             audit,
+            series, mask, producers, quiet, allocation, source_slots, callers,
         })
     }
 
@@ -323,9 +356,14 @@ impl Capture {
     pub fn load(path: &Path) -> Result<Self, String> {
         let mut file = BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
         let h = obs::read_header(&mut file)?;
+        let (detail_cap, history_cap) = if obs::has_bounded_layout(h.version) {
+            (obs::DETAIL_ROWS as u64, obs::HISTORY_ROWS as u64)
+        } else {
+            (4_096 * 1_024, (32 << 20) / obs::ROW_BYTES as u64)
+        };
         if h.metadata_bytes > 2 * 1024 * 1024
-            || h.detail_rows > 4_096 * 1_024
-            || h.history_rows > (32 << 20) / obs::ROW_BYTES as u64
+            || h.detail_rows > detail_cap
+            || h.history_rows > history_cap
             || h.reference_samples > 65_536
         {
             return Err("native observe section exceeds capture capacity".into());
@@ -334,6 +372,9 @@ impl Capture {
         file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
         let mut faults = BTreeSet::new();
         let meta = Metadata::parse(h.version, bytes, &mut faults)?;
+        if obs::has_bounded_layout(h.version) && faults.contains("window_level_or_epoch") {
+            return Err("invalid bounded window label, level, mask or epoch".into());
+        }
         let row_count = h.detail_rows + h.history_rows;
         let mut rows = Vec::with_capacity(row_count as usize);
         let mut index = HashMap::with_capacity(row_count as usize);
@@ -618,11 +659,12 @@ impl Capture {
                 && end < tail
                 && end <= self.meta.report
                 && self.meta.report <= self.meta.stop
-                && tail <= self.meta.stop)
+                && tail <= self.meta.stop
+                && (!obs::has_bounded_layout(self.meta.version) || tail <= self.meta.report))
         {
             self.faults.insert("flip_bounds");
         }
-        if self.meta.version == 2 {
+        if obs::has_accepted_edges(self.meta.version) {
             let m = &self.meta;
             let ordered = m.boundaries.len() == 10
                 && m.reset_sequence != U
@@ -632,7 +674,8 @@ impl Capture {
                         && b.queue == u64::from(crate::gpu::GFX)
                         && ![b.sequence, b.submission, b.tick, b.ordinal, b.generation].contains(&U)
                         && (m.reset..=m.stop).contains(&b.tick)
-                        && b.miss <= 5
+                        && if m.quiet { b.miss == 6 && b.samples == [U; 2] && b.width == U && m.burst_cycles == 0 }
+                            else { b.miss <= 5 || obs::has_bounded_layout(m.version) && matches!(b.miss, 7..=9) }
                 })
                 && m.boundaries.windows(2).all(|p| p[0].tick < p[1].tick)
                 && [0, 8, 9].into_iter().zip(m.numbers.into_iter().zip(m.ticks)).all(|(i, (n, t))| {
@@ -645,10 +688,14 @@ impl Capture {
                     n: pair[1].sequence, begin: pair[0].tick, end: pair[1].tick, ticket: pair[1].ticket,
                 }));
             }
-            flip_rows.sort_unstable_by_key(|r| r.tick);
-            if m.level != 0 && (flip_rows.len() != 10 || !ordered || flip_rows.iter().zip(&m.boundaries).any(|(r, b)| {
-                (r.tick, r.w[0], r.w[1], r.w[2], r.w[3], r.w[4]) != (b.tick, b.sequence, b.submission, b.ticket, b.ordinal, b.generation)
-            })) {
+            let mut seen = BTreeSet::new();
+            let contradictory = flip_rows.iter().any(|r| !seen.insert(r.w[0]) || !m.boundaries.iter().any(|b| {
+                (r.tick, r.w[0], r.w[1], r.w[2], r.w[3], r.w[4]) == (b.tick, b.sequence, b.submission, b.ticket, b.ordinal, b.generation)
+            }));
+            if contradictory {
+                self.faults.insert("contradictory_detail_flip");
+            }
+            if !obs::has_bounded_layout(m.version) && m.level != 0 && (flip_rows.len() != 10 || !ordered || contradictory) {
                 self.faults.insert("accepted_flip_sequence");
             }
         } else if self.meta.level != 0 {

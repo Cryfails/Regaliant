@@ -679,7 +679,8 @@ pub mod tune {
     }
 
     /// Core2 (lane C42): the committer's own batch-slot waits. 0 (default): nothing. 1: count only (the
-    /// wait time in the run phase by source, and elsewhere). Env `DS_CORE2_C42`. (Entry 305.)
+    /// wait time in the run phase by source, and elsewhere). 2: also the slot waits by holder (lane SLT);
+    /// 3: also the committer's slots grow to 24; 4: to 40. Env `DS_CORE2_C42`. (Entry 305.)
     #[inline]
     pub fn core2_c42() -> u64 {
         get(305)

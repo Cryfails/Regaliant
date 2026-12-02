@@ -342,6 +342,7 @@ struct Packet {
     start: u64,
     end: u64,
     opcode: u32,
+    unmodeled_order: bool,
     operands: Option<IndirectOperands>,
     emitted: u32,
     zero_record: bool,
@@ -363,6 +364,7 @@ pub(in crate::gpu) fn begin_packet(opcode: u32, at: u64, words: u64) -> Option<S
         start: at,
         end,
         opcode,
+        unmodeled_order: matches!(opcode, crate::hle::libs::agc_cmd::op::COND_EXEC | crate::hle::libs::agc_cmd::op::INDIRECT_BUFFER),
         operands: None,
         emitted: 0,
         zero_record: false,
@@ -372,8 +374,27 @@ pub(in crate::gpu) fn begin_packet(opcode: u32, at: u64, words: u64) -> Option<S
 
 /// Existing decoder cuts for known padding and successfully handled kept
 /// state. Their footprints close byte gaps without supplying member values.
+#[inline]
 pub(in crate::gpu) fn footprint_only(opcode: u32, at: u64, words: u64) {
+    if recording_packets() {
+        record_footprint(opcode, at, words);
+    }
+}
+
+#[cold]
+fn record_footprint(opcode: u32, at: u64, words: u64) {
     let _ = begin_packet(opcode, at, words);
+}
+
+#[inline]
+pub(in crate::gpu) fn unmodeled_packet_order() {
+    if recording_packets() {
+        PACKET.with(|slot| {
+            if let Some(packet) = slot.borrow_mut().as_mut() {
+                packet.unmodeled_order = true;
+            }
+        });
+    }
 }
 
 impl Drop for Scope {
@@ -392,7 +413,8 @@ impl Drop for Scope {
             end: packet.end,
             span: packet.span,
             indexed,
-            other_draw: !indexed && crate::gpu::core2::rcsc::is_draw(packet.opcode),
+            other_draw: packet.unmodeled_order
+                || (!indexed && crate::gpu::core2::rcsc::is_draw(packet.opcode)),
             shader_values: packet.opcode == crate::hle::libs::agc_cmd::op::SET_SH_REG,
             zero_record: indexed && packet.zero_record && packet.emitted == 0,
             not_recorded: indexed && packet.emitted == 0,

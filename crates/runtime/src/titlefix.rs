@@ -943,6 +943,18 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
     }
 }
 
+extern "sysv64" fn cb_init_dispatch(regs: *const u64, flags: u32) {
+    if crate::gpu::native_pass::handover::tracking() {
+        crate::engine::handover_cb_init(regs, 0);
+    }
+    if flags & 1 != 0 && obs::history(group::HISTORY) {
+        crate::engine::observe_cb_init(regs, 0);
+    }
+    if flags & 2 != 0 {
+        crate::engine::cb_init_hook(regs, 0);
+    }
+}
+
 fn dispatch_native_and_legacy(active: bool, native: &HookHandler, legacy: &HookHandler, regs: *const u64, arg: u32) {
     if active {
         native(regs, arg);
@@ -1156,7 +1168,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }
             _ => (false, selected(f.only_with), None),
         };
-        if !observe && !legacy {
+        let handover_init = f.offset == 0x1d0a4fb && crate::gpu::native_pass::requested_at_boot();
+        if !observe && !legacy && !handover_init {
             sites.extend(site);
             continue;
         }
@@ -1170,7 +1183,25 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             continue;
         }
         let mut observe_applied = observe;
-        let done = match &f.change {
+        let done = if handover_init {
+            let rva = f.offset as u64;
+            let result = if observe {
+                p.hook_native_shared(rva, ranges, cb_init_dispatch as *const () as u64, 1 | (u32::from(legacy) << 1))
+                    .map(|_| ())
+            } else if legacy {
+                p.hook(rva, ranges, cb_init_dispatch as *const () as u64, 2).map(|_| ())
+            } else {
+                p.hook_group(ranges, &[crate::patch::GatedHook {
+                    rva, len: f.from.0, handler: crate::engine::handover_cb_init, arg: 0,
+                    gate: Some((crate::gpu::native_pass::handover::init_gate_address(), u32::MAX)),
+                    timing: None,
+                }]).map_err(|(_, reason)| reason)
+            };
+            if result.is_ok() {
+                crate::gpu::native_pass::cb_init_ready();
+            }
+            result
+        } else { match &f.change {
             Change::ObserveDepth { at } => {
                 let rva = (f.offset + at) as u64;
                 let counter = RUNS[i].as_ptr() as u64;
@@ -1210,7 +1241,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                     (false, None) => unreachable!(),
                 }.map(|_| ())
             }
-        };
+        }};
         if let Some(site) = site.as_mut() {
             site.installed = observe_applied && done.is_ok();
         }
@@ -1224,6 +1255,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
         }
     }
+    crate::gpu::native_pass::finish_startup_handover();
     if observe_boot {
         let _ = NATIVE_SITES.set(sites);
     }

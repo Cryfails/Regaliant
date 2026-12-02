@@ -1,4 +1,4 @@
-//! Control for the strict, diagnostic-only native pass.
+//! Control for native-pass diagnostics and the LEGACY hand-over.
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -8,6 +8,7 @@ use super::desc;
 mod compare;
 pub(crate) mod cost;
 mod game;
+pub(crate) mod handover;
 mod members;
 pub(super) mod witness;
 mod predict;
@@ -20,7 +21,7 @@ pub(super) mod span;
 pub(crate) mod statefn;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, exposed, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
+    ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
     instance_bind_hook, instance_gate_address, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };
@@ -40,9 +41,16 @@ static REJECTED_SITE: OnceLock<u64> = OnceLock::new();
 pub(super) const MAX_SAMPLE_RATE: u64 = 64;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static CB_INIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+const CB_INIT_RVA: u64 = 0x1d0a4fb;
+
+pub(crate) fn cb_init_ready() {
+    CB_INIT_INSTALLED.store(true, Ordering::Release);
+}
+
 
 pub(super) const fn valid_level(level: u64) -> bool {
-    level <= 1
+    matches!(level, 0 | 1 | 3)
 }
 
 fn parse_level(raw: &str) -> Option<u64> {
@@ -54,11 +62,11 @@ fn boot_request() -> &'static BootRequest {
         let level = match std::env::var("DS_NATIVE_PASS") {
             Err(std::env::VarError::NotPresent) => None,
             raw => Some(raw.ok().and_then(|raw| parse_level(&raw)).unwrap_or_else(|| {
-                crate::warn!("native_pass: invalid DS_NATIVE_PASS (expected 0 or 1). Starting off.");
+                crate::warn!("native_pass: invalid DS_NATIVE_PASS (expected 0, 1 or 3). Starting off.");
                 0
             })),
         };
-        let prepare = level == Some(1) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+        let prepare = matches!(level, Some(1 | 3)) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
         BootRequest { level, prepare }
     })
 }
@@ -97,6 +105,14 @@ pub(crate) fn install_ready(issue_return: Option<u64>) {
     }
 }
 
+pub(crate) fn finish_startup_handover() {
+    if boot_request().level == Some(3) && INSTALLED.load(Ordering::Acquire)
+        && let Err(error) = set_level(3)
+    {
+        crate::warn!("{error}");
+    }
+}
+
 pub(super) fn release_measurement() {
     use super::flightrec::{self, MeasurementOwner::NativePass};
 
@@ -118,10 +134,10 @@ impl fmt::Display for LevelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Reserved => "native_pass level 2 is reserved",
-            Self::Invalid => "native_pass accepts 0 or 1",
-            Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1 or DS_NATIVE_PASS=1 at startup",
+            Self::Invalid => "native_pass accepts 0, 1 or 3",
+            Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1, DS_NATIVE_PASS=1 or DS_NATIVE_PASS=3 at startup",
             Self::Site(rva) => return write!(f, "native_pass startup preflight failed at eboot+{rva:#x}"),
-            Self::CheckUnavailable => "native_pass check is unavailable because the required hooks are not installed",
+            Self::CheckUnavailable => "native_pass is unavailable because the required hooks are not installed",
         })
     }
 }
@@ -130,19 +146,27 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
     if !valid_level(level) {
         return Err(if level == 2 { LevelError::Reserved } else { LevelError::Invalid });
     }
-    if level == 1 {
+    if level != 0 {
         if let Some(&rva) = REJECTED_SITE.get() {
             return Err(LevelError::Site(rva));
         }
         if !INSTALLED.load(Ordering::Acquire) {
             return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
         }
-        super::tune::store_native_pass(1);
-        span::admission(true);
+        if level == 3 {
+            if !CB_INIT_INSTALLED.load(Ordering::Acquire) {
+                return Err(LevelError::Site(CB_INIT_RVA));
+            }
+            price::stop();
+            cost::stop_diversions();
+            report::stop_legacy_timing();
+        }
+        span::admission(level);
+        super::tune::store_native_pass(level);
     } else {
         report::readers_off(|| {
             if INSTALLED.load(Ordering::Relaxed) {
-                span::admission(false);
+                span::admission(0);
                 price::stop();
                 cost::stop_diversions();
                 statefn::stop();
@@ -175,10 +199,11 @@ mod tests {
     };
 
     #[test]
-    fn startup_parser_accepts_only_zero_and_one() {
+    fn startup_parser_accepts_zero_one_and_three() {
         assert_eq!(parse_level("0"), Some(0));
         assert_eq!(parse_level(" 1 "), Some(1));
-        for invalid in ["2", "3", "-1", "on", "", "18446744073709551615"] {
+        assert_eq!(parse_level("3"), Some(3));
+        for invalid in ["2", "-1", "on", "", "18446744073709551615"] {
             assert_eq!(parse_level(invalid), None);
         }
     }

@@ -1834,6 +1834,11 @@ pub(crate) extern "sysv64" fn observe_cb_init(regs: *const u64, _arg: u32) {
     crate::gpu::native_observe::upper::buffer_init(cb, begin, end);
 }
 
+pub(crate) extern "sysv64" fn handover_cb_init(regs: *const u64, _arg: u32) {
+    let (cb, begin, end) = unsafe { (*regs, *regs.add(6), *regs.add(2)) };
+    crate::gpu::native_pass::handover::init_intent(cb, begin, end);
+}
+
 /// At the end of the library's command-buffer init (eboot+0x1d0a4fb, `mov
 /// dword ptr [rax+30h],0`: rax the object, rsi its begin, rdx its end).
 pub extern "sysv64" fn cb_init_hook(regs: *const u64, _arg: u32) {

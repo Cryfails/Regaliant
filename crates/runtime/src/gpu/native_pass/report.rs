@@ -47,6 +47,9 @@ const COST_CUT: usize = FIXED_CUT + super::span::COUNTERS;
 const CUT_FIELDS: usize = COST_CUT + cost::FIELDS;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+const HANDOVER_WINDOW: u64 = 1 << 63;
+const NO_LEGACY_TIMING: u64 = 1 << 62;
+const EPOCH_NUMBER: u64 = u32::MAX as u64;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -132,6 +135,7 @@ struct Window {
     intervals: usize,
     pair_ticks: f64,
     price: Option<&'static price::Bank>,
+    handover: Option<std::sync::Arc<super::handover::Score>>,
     origin: Option<(u64, u64)>,
 }
 
@@ -166,6 +170,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
 fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'static [u64])> {
     Some(match label {
         "X" => ("X", 0, 0, 8, false, &[]),
+        "S" => ("S", 3, 0, 0, false, &[]),
         "A" => ("A", 0, 0, 8, false, &[]),
         "H" => ("H", 1, 0, 0, false, &[]),
         "A2" => ("A2", 0, 0, 8, false, &[]),
@@ -207,15 +212,15 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         return Err("npass arm requires the previous window to be reported or reset");
     }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
-    if level != 0 && sample != 0 {
+    if level == 1 && sample != 0 {
         members::prepare();
         super::compare::prepare();
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    if epoch > readers::MAX_EPOCH {
+    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) {
         return Err("npass window epoch exhausted");
     }
-    cost::arm(epoch, level != 0);
+    cost::arm(epoch, level == 1);
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
     }
@@ -237,15 +242,17 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         reader_disables,
         tsc_pair_ticks,
         intervals,
-        pair_ticks: cost::pair_ticks_per_hit(),
+        pair_ticks: if level == 3 { 0.0 } else { cost::pair_ticks_per_hit() },
         price: if rcs == 2 { price::arm(epoch) } else { None },
+        handover: (level == 3).then(|| super::handover::Score::arm(epoch)),
         origin: None,
     });
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
-    EPOCH.store(epoch, Ordering::Release);
+    let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
+    EPOCH.store(epoch | mode, Ordering::Release);
     super::statefn::arm(epoch, level);
-    readers::arm(epoch, reader_capture && level >= 1, level != 0, reader_disables);
+    readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     Ok(())
 }
 
@@ -257,7 +264,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3> <8|128> | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -289,8 +296,16 @@ pub(crate) fn profile_reset() -> bool {
 /// The admitting epoch from the first boundary up to the last. A caller keeps this
 /// value on the attempt when it settles after the admission window closes.
 pub(super) fn scored_epoch() -> Option<u64> {
+    scored_epoch_for(false)
+}
+
+pub(super) fn handover_epoch() -> Option<u64> {
+    scored_epoch_for(true)
+}
+
+fn scored_epoch_for(handover: bool) -> Option<u64> {
     let epoch = EPOCH.load(Ordering::Acquire);
-    if epoch == 0 {
+    if epoch & EPOCH_NUMBER == 0 || (epoch & HANDOVER_WINDOW != 0) != handover {
         return None;
     }
     let last = LAST.load(Ordering::Acquire);
@@ -299,7 +314,7 @@ pub(super) fn scored_epoch() -> Option<u64> {
         && completed >= FIRST.load(Ordering::Relaxed)
         && completed < last
         && EPOCH.load(Ordering::Acquire) == epoch)
-        .then_some(epoch)
+        .then_some(epoch & EPOCH_NUMBER)
 }
 
 fn sampled(ordinal: u64, rate: u64) -> bool {
@@ -345,12 +360,17 @@ pub(super) fn select_walk(epoch: u64, eligible: bool) -> (bool, Option<Sample>) 
 /// The CP publishes four diagnostic counters and the current settings at the
 /// acceptance cut. These relaxed samples carry no async settlement guarantee.
 pub(super) fn timing_armed() -> bool {
-    EPOCH.load(Ordering::Relaxed) != 0
+    let epoch = EPOCH.load(Ordering::Relaxed);
+    epoch & EPOCH_NUMBER != 0 && epoch & NO_LEGACY_TIMING == 0
+}
+
+pub(super) fn stop_legacy_timing() {
+    EPOCH.fetch_or(NO_LEGACY_TIMING, Ordering::Relaxed);
 }
 
 pub(in crate::gpu) fn capture_cut(sequence: u64) {
     let epoch = EPOCH.load(Ordering::Acquire);
-    if epoch == 0 {
+    if epoch & EPOCH_NUMBER == 0 {
         return;
     }
     let last = LAST.load(Ordering::Acquire);
@@ -359,8 +379,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     }
     let _cost = TickPair::start(Group::FlipCut);
     if sequence == last {
-        super::statefn::end(epoch);
-        readers::end(epoch);
+        super::statefn::end(epoch & EPOCH_NUMBER);
+        readers::end(epoch & EPOCH_NUMBER);
         cost::stop_diversions();
     }
     let cuts = CUTS.get().unwrap();
@@ -378,7 +398,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         FAMILY_DECODED[0].load(Ordering::Relaxed),
         FAMILY_DECODED[1].load(Ordering::Relaxed),
     ];
-    let fam2_enabled = legacy[4] != 0;
+    let fam2_enabled = legacy[4] == 1;
     let upper = super::span::capture_counts(fam2_enabled);
     let mut fields = [0; CUT_FIELDS];
     fields[..FIXED_CUT].copy_from_slice(&legacy);
@@ -386,10 +406,10 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled));
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
     if fam2_enabled {
-        reader_cost::capture_cut(epoch, sequence);
+        reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence);
     }
-    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
-        cost::start_diversions(EPOCH.load(Ordering::Relaxed));
+    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
+        cost::start_diversions(epoch & EPOCH_NUMBER);
     }
 }
 
@@ -413,10 +433,10 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let result = window.render(eligible, entered, closed);
         reader_cost::stop();
         crate::info!("{result}");
-        control.result = Some(result);
+        control.result = Some(if window.level == 3 { String::new() } else { result });
     } else if explicit {
         if let Some(result) = &control.result {
-            crate::info!("{result}");
+            if !result.is_empty() { crate::info!("{result}"); }
         } else {
             crate::info!("NPASS WINDOW_GAP reason=no_window");
         }
@@ -528,13 +548,16 @@ impl Window {
         };
         let decoded_draws = per_flip(0);
         let decoded_dispatches = per_flip(1);
-        let (family_draws, family_dispatches) = if self.level != 0 {
+        let (family_draws, family_dispatches) = if self.level == 1 {
             (per_flip(FAMILY_DRAW), per_flip(FAMILY_DISPATCH))
         } else {
             ("unavailable".to_owned(), "unavailable".to_owned())
         };
-        let uploads = per_flip(UPLOADS);
-        let pipelines = per_flip(PIPELINES);
+        let (uploads, pipelines) = if self.level == 3 {
+            ("unavailable".to_owned(), "unavailable".to_owned())
+        } else {
+            (per_flip(UPLOADS), per_flip(PIPELINES))
+        };
         let mut out = format!(
             "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete={} uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,
@@ -559,6 +582,10 @@ impl Window {
             shown.iter().flatten().count()
         );
         out.push_str(&rows);
+        if let Some(handover) = &self.handover {
+            handover.render(&mut out, intervals, flightrec::frequency_hz());
+            return out;
+        }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
@@ -694,6 +721,7 @@ mod tests {
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {
+        assert_eq!(arm_settings("S"), Some(("S", 3, 0, 0, false, &[][..])));
         assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false, &[][..])));
         assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false, &[][..])));
         assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false, &[][..])));

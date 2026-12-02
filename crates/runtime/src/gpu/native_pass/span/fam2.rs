@@ -511,6 +511,8 @@ pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
         return;
     }
     let mut closed = Closed {
+        attempt: None,
+        construction: None,
         id: WalkId { epoch, producer, activation: serial() },
         bytes,
         predicted: None,

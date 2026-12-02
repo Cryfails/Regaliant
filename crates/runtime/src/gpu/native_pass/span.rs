@@ -13,7 +13,7 @@ use super::game::{
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedMember, PredictedWalk, predict_with_projection};
 use super::readers::{Projection, WalkVersions};
-use super::report;
+use super::{handover, report};
 use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 
 pub(super) mod fam2;
@@ -21,8 +21,9 @@ pub(super) mod fam2;
 pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
 pub(crate) const WITNESSES: u32 = 4;
-pub(crate) const ACTIVE_WALKS: u32 = !7;
-const ONE_WALK: u32 = 8;
+const HANDOVER: u32 = 8;
+pub(crate) const ACTIVE_WALKS: u32 = !15;
+const ONE_WALK: u32 = 16;
 const PROBES: usize = 16;
 const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
@@ -57,13 +58,13 @@ pub(crate) fn witnesses_active() -> bool {
 }
 
 pub(in crate::gpu) fn set_sample_rate(rate: u64) {
-    if lifetimes_active() {
-        if rate == 0 {
-            GATE.fetch_and(!WITNESSES, AcqRel);
+    let _ = GATE.fetch_update(AcqRel, Relaxed, |gate| {
+        (gate & LIFETIMES != 0).then_some(if gate & HANDOVER != 0 || rate == 0 {
+            gate & !WITNESSES
         } else {
-            GATE.fetch_or(WITNESSES, Release);
-        }
-    }
+            gate | WITNESSES
+        })
+    });
 }
 
 pub(crate) fn new_fiber_lifetime() -> u64 {
@@ -72,7 +73,7 @@ pub(crate) fn new_fiber_lifetime() -> u64 {
     serial()
 }
 
-fn serial() -> u64 {
+pub(super) fn serial() -> u64 {
     SERIAL.fetch_add(1, Relaxed)
 }
 
@@ -83,13 +84,42 @@ pub(super) fn install() {
     set_sample_rate(crate::gpu::tune::native_pass_sample());
 }
 
-pub(super) fn admission(on: bool) {
-    if on {
-        GATE.fetch_or(ADMISSION, Release);
-    } else if GATE.fetch_and(!ADMISSION, AcqRel) & ADMISSION != 0 {
-        // Writers are unobserved while off. Old spans cannot cross that gap.
+pub(super) fn admission(level: u64) {
+    let before = GATE.load(Acquire) & (ADMISSION | HANDOVER);
+    let after = match level {
+        1 => ADMISSION,
+        3 => ADMISSION | HANDOVER,
+        _ => 0,
+    };
+    if before == after {
+        return;
+    }
+    if before != 0 {
+        GATE.fetch_and(!(ADMISSION | HANDOVER | WITNESSES), AcqRel);
+        handover::set_capture(false);
+        // A capture cannot cross a gap in writer or construction history.
         reset();
     }
+    if after != 0 {
+        handover::set_capture(level == 3);
+        let witnesses = if level == 1 && crate::gpu::tune::native_pass_sample() != 0 {
+            WITNESSES
+        } else {
+            0
+        };
+        let _ = GATE.fetch_update(AcqRel, Relaxed, |gate| {
+            Some((gate & !WITNESSES) | after | witnesses)
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn handover_active() -> bool {
+    GATE.load(Relaxed) & HANDOVER != 0
+}
+
+pub(super) fn capture_generation() -> u64 {
+    OPEN_RESET.load(Acquire)
 }
 
 pub(super) fn reset() {
@@ -97,9 +127,10 @@ pub(super) fn reset() {
     // The title reclaims old mailboxes. The control thread does not claim them.
 }
 
-fn admit() -> bool {
+fn admit(handover: bool) -> bool {
     let current = GATE.load(Acquire);
     current & ADMISSION != 0
+        && (current & HANDOVER != 0) == handover
         && current / ONE_WALK < OPEN_CAP as u32
         && GATE
             .compare_exchange(current, current + ONE_WALK, AcqRel, Relaxed)
@@ -298,8 +329,8 @@ impl<const N: usize> Versions<N> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct WalkId {
-    pub(super) epoch: u64,
+pub(in crate::gpu) struct WalkId {
+    pub(in crate::gpu) epoch: u64,
     pub(super) producer: u64,
     pub(super) activation: u64,
 }
@@ -507,6 +538,10 @@ fn live_inputs(game: &GameScope, memory: &GameMemory<'_>, section: SectionWords)
 
 struct Open {
     id: WalkId,
+    handover: bool,
+    invalid_nested: bool,
+    attempt: Option<handover::Attempt>,
+    construction: Option<(handover::Construction, u64)>,
     rsp: u64,
     ctx: u64,
     section: SectionWords,
@@ -532,8 +567,10 @@ struct Open {
 }
 
 pub(in crate::gpu) struct Closed {
-    pub(super) id: WalkId,
-    pub(super) bytes: Range<u64>,
+    pub(in crate::gpu) id: WalkId,
+    pub(super) attempt: Option<handover::Attempt>,
+    pub(super) construction: Option<(handover::Construction, u64)>,
+    pub(in crate::gpu) bytes: Range<u64>,
     pub(super) predicted: Option<ClosedPrediction>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
@@ -570,6 +607,7 @@ pub(in crate::gpu) struct Sealed {
     edited: bool,
     writer_end: u64,
     pub(in crate::gpu) walk: Closed,
+    pub(in crate::gpu) digest: Option<handover::Digest>,
 }
 
 pub(crate) struct SubmitEntry {
@@ -724,14 +762,36 @@ impl Book {
     }
 
     fn cancel(&self, producer: u64, reason: Reject) {
+        let current = capture_generation();
         for slot in self.open_slots(producer) {
             if let Some(item) = slot.take_if(|item| item.id.producer == producer) {
+                if item.handover && item.reset == current {
+                    preseal(&item.attempt, reason);
+                }
                 if let Some(sample) = item.sample {
                     sample.reject(reason);
                 }
                 self.reject(reason, 0, 0);
             }
         }
+    }
+
+    fn handover_nested(&self, producer: u64, reset: u64) -> bool {
+        for slot in self.open_slots(producer) {
+            if slot.update(|outer| {
+                if outer.id.producer != producer || outer.reset != reset || !outer.handover {
+                    return false;
+                }
+                // Keep the outer activation until its matched exit. A later
+                // nested call cannot become a fresh candidate in that scope.
+                outer.invalid_nested = true;
+                true
+            }) {
+                return true;
+            }
+            let _ = slot.take_if(|outer| outer.id.producer == producer && outer.reset < reset);
+        }
+        false
     }
 
     fn writer(&self, begin: u64, end: u64, kind: WriterKind) -> u64 {
@@ -1070,7 +1130,7 @@ pub(crate) fn cancel_fiber(producer: u64) {
 }
 
 fn payload_tracking() -> Option<&'static Book> {
-    if GATE.load(Relaxed) & ADMISSION == 0 {
+    if GATE.load(Relaxed) & (ADMISSION | HANDOVER) != ADMISSION {
         return None;
     }
     BOOK.get()
@@ -1083,10 +1143,14 @@ fn note_exposure(book: &Book, address: u64, bytes: Option<u64>, kind: WriterKind
     }
 }
 
-pub(crate) fn exposed(address: u64, bytes: Option<u64>, kind: WriterKind) {
-    let Some(book) = payload_tracking() else { return };
-    let _cost = TickPair::start(Group::PayloadReceipt);
-    note_exposure(book, address, bytes, kind);
+#[inline]
+pub(crate) fn patch_mode(address: u64, bytes: u64, kind: WriterKind) -> bool {
+    let gate = GATE.load(Relaxed) & (ADMISSION | HANDOVER);
+    if gate == ADMISSION && let Some(book) = BOOK.get() {
+        let _cost = TickPair::start(Group::PayloadReceipt);
+        note_exposure(book, address, Some(bytes), kind);
+    }
+    gate & HANDOVER != 0
 }
 
 pub(crate) fn exposed_payload_range(header: u32, kind: i32, address: u64, bytes: u64) {
@@ -1242,10 +1306,11 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
-    let _cost = TickPair::start(Group::WalkEntry);
+    let handover = handover_active();
+    let _cost = (!handover).then(|| TickPair::start(Group::WalkEntry)).flatten();
     let Some(book) = BOOK.get() else { return };
     let reset = OPEN_RESET.load(Acquire);
-    let epoch = report::scored_epoch().unwrap_or(0);
+    let epoch = if handover { report::handover_epoch() } else { report::scored_epoch() }.unwrap_or(0);
     book.count(HITS, 1);
     let (section, mask, draw, ctx) = (
         saved(regs, 7),
@@ -1264,35 +1329,57 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         }
         return;
     };
-    let Some(section) = SectionWords::read(section, &reader) else {
-        book.reject(Reject::Section, 0, 0);
+    let section = if handover {
+        SectionWords { address: section, metadata: 0, counts: 0 }
+    } else {
+        let Some(section) = SectionWords::read(section, &reader) else {
+            book.reject(Reject::Section, 0, 0);
+            return;
+        };
+        if let Err(reason) = book.section_seen(section, mapping) {
+            book.reject(reason, 0, 0);
+            return;
+        }
+        if epoch == 0 {
+            return;
+        }
+        section
+    };
+    let attempt = handover.then(|| handover::Attempt::begin(epoch)).flatten();
+    let Some(producer) = producer() else {
+        preseal(&attempt, Reject::Unmatched);
         return;
     };
-    if let Err(reason) = book.section_seen(section, mapping) {
-        book.reject(reason, 0, 0);
+    let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else {
+        preseal(&attempt, Reject::Cursor);
         return;
-    }
-    if epoch == 0 {
-        return;
-    }
-    let Some(producer) = producer() else { return };
-    let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else { return };
+    };
     let writer_start = book.writer_next.load(Acquire);
     let Some(cursor) = cursor(ctx, &reader) else {
+        preseal(&attempt, Reject::Cursor);
         book.reject(Reject::Cursor, 0, 0);
         return;
     };
+    let construction = handover.then(|| handover::confirm(cursor.object, cursor.bottom..cursor.top, reset)).flatten();
     if reset != OPEN_RESET.load(Acquire) {
         book.reject(Reject::Cancelled, 0, 0);
         return;
     }
-    book.cancel(producer, Reject::Overlap);
-    if !admit() {
+    if handover {
+        if book.handover_nested(producer, reset) {
+            preseal(&attempt, Reject::Overlap);
+            return;
+        }
+    } else {
+        book.cancel(producer, Reject::Overlap);
+    }
+    if !admit(handover) {
+        preseal(&attempt, Reject::Full);
         book.reject(Reject::Full, 0, 0);
         return;
     }
     let active = Active;
-    let eligible = if witnesses_active() {
+    let eligible = if !handover && witnesses_active() {
         let visible = visible_at_entry(&game, &memory, (section.counts >> 32) as u16);
         if visible.is_none() {
             book.count(ELIGIBILITY_UNREADABLE, 1);
@@ -1309,7 +1396,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     } else {
         None
     };
-    let (sampled, sample) = report::select_walk(epoch, eligible);
+    let (sampled, sample) = if handover { (false, None) } else { report::select_walk(epoch, eligible) };
     let id = WalkId {
         epoch,
         producer,
@@ -1348,6 +1435,10 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let instance_locations = Vec::with_capacity(issues.capacity());
     let mut opening = Open {
         id,
+        handover,
+        invalid_nested: false,
+        attempt,
+        construction,
         rsp,
         ctx,
         section,
@@ -1374,12 +1465,13 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     for slot in book.open_slots(producer) {
         match slot.put(opening) {
             Ok(()) => {
-                report::note_walk(epoch, false);
+                if !handover { report::note_walk(epoch, false); }
                 return;
             }
             Err(returned) => opening = returned,
         }
     }
+    preseal(&opening.attempt, Reject::Full);
     if let Some(sample) = sample { sample.reject(Reject::Full); }
     book.reject(Reject::Full, 0, 0);
 }
@@ -1399,7 +1491,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     drop(matching);
     let Some(mut open) = open else { return };
-    report::note_walk(open.id.epoch, true);
+    if !open.handover { report::note_walk(open.id.epoch, true); }
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
     match close_walk(book, &mut open, meter) {
         Ok(None) => {
@@ -1420,6 +1512,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
                     Err(value) => closed = value,
                 }
             }
+            preseal(&closed.attempt, Reject::Full);
             if let Some(sample) = closed.sample { sample.reject(Reject::Full); }
             book.reject(
                 Reject::Full,
@@ -1428,6 +1521,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
             );
         }
         Err(reason) => {
+            if reason != Reject::Cancelled { preseal(&open.attempt, reason); }
             if let Some(sample) = open.sample { sample.reject(reason); }
             book.reject(reason, 0, 0);
         }
@@ -1447,6 +1541,28 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let reader = WalkMemory::new(book, mapping, meter);
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
+    if open.handover {
+        if open.invalid_nested { return Err(Reject::Overlap); }
+        if bytes.is_empty() { return Ok(None); }
+        let construction = open.construction.filter(|&(id, stamp)| handover::unsubmitted(id, stamp)).ok_or(Reject::Grow)?;
+        return Ok(Some(Closed {
+            id: open.id,
+            attempt: open.attempt.take(),
+            construction: Some(construction),
+            bytes,
+            predicted: None,
+            sample: None,
+            issues: Vec::new(),
+            issues_full: false,
+            members: 0,
+            edited: false,
+            data: DataRanges::default(),
+            writer_start: open.writer_start,
+            mapping,
+            reset: open.reset,
+            fam2: None,
+        }));
+    }
     let address = open.section.address;
     let section = SectionWords::read(address, &reader).ok_or(Reject::Section)?;
     open.section.agrees(section)?;
@@ -1535,6 +1651,8 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     });
     Ok(Some(Closed {
         id: open.id,
+        construction: None,
+        attempt: None,
         bytes,
         predicted: predicted.map(|walk| ClosedPrediction { walk, run_members }),
         sample: open.sample,
@@ -1556,9 +1674,9 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 
 #[inline(always)]
 pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
-    if queue != crate::gpu::GFX
-        || GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0
-    {
+    if queue != crate::gpu::GFX { return false; }
+    let gate = GATE.load(Relaxed);
+    if gate & (ADMISSION | ACTIVE_WALKS) == 0 {
         return false;
     }
     if entries > MAX_SUBMIT_ENTRIES {
@@ -1570,6 +1688,21 @@ pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
         return false;
     }
     CLOSED_PENDING.load(Acquire) != 0
+}
+
+pub(super) fn accepted_extents(buffers: &[(u64, u32)], entries: &[SubmitEntry]) -> Vec<(usize, u32, Range<u64>)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let i = entry.accepted? as usize;
+            let &(base, dw) = buffers.get(i)?;
+            if entry.address != base || entry.words != dw {
+                return None;
+            }
+            let end = base.checked_add(u64::from(dw) * 4)?;
+            (end > base).then_some((i, entry.original, base..end))
+        })
+        .collect()
 }
 
 pub(in crate::gpu) fn seal_submission(
@@ -1586,18 +1719,7 @@ pub(in crate::gpu) fn seal_submission(
     let _cost = TickPair::start(Group::SealSubmit);
     let reset = OPEN_RESET.load(Acquire);
     let mapping = MAP_GEN.load(Acquire);
-    let accepted: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            let i = entry.accepted? as usize;
-            let &(base, dw) = buffers.get(i)?;
-            if entry.address != base || entry.words != dw {
-                return None;
-            }
-            let end = base.checked_add(u64::from(dw) * 4)?;
-            (end > base).then_some((i, entry.original, base..end))
-        })
-        .collect();
+    let accepted = accepted_extents(buffers, entries);
     let mut spans = Vec::new();
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
@@ -1618,6 +1740,7 @@ pub(in crate::gpu) fn seal_submission(
                 record.rejected();
                 return;
             }
+            if reason != Reject::Cancelled { preseal(&walk.attempt, reason); }
             if let Some(sample) = walk.sample { sample.reject(reason); }
             book.reject(reason, members, bytes);
         };
@@ -1638,6 +1761,17 @@ pub(in crate::gpu) fn seal_submission(
         };
         if hits.next().is_some() || walk.bytes.start < range.start || walk.bytes.end > range.end {
             reject(Reject::Overlap);
+            continue;
+        }
+        if let Some((id, stamp)) = walk.construction {
+            if !id.contains_submission(range) || !handover::unsubmitted(id, stamp) {
+                reject(Reject::Grow);
+                continue;
+            }
+            spans.push(Sealed {
+                original_ordinal: *original, accepted_ordinal: *i as u32,
+                accepted: range.clone(), edited: false, writer_end, walk, digest: None,
+            });
             continue;
         }
         let sampled = walk.predicted.is_some();
@@ -1676,6 +1810,7 @@ pub(in crate::gpu) fn seal_submission(
             edited,
             writer_end,
             walk,
+            digest: None,
         });
     }
     // An occupied slot may have overlapped this submit while another thread
@@ -1699,6 +1834,31 @@ pub(in crate::gpu) fn seal_submission(
     // the second family existed. The second family joins the list afterwards.
     let (extra, mut spans): (Vec<_>, Vec<_>) = spans.into_iter().partition(|span| span.walk.fam2.is_some());
     spans.sort_unstable_by_key(|span| (span.accepted_ordinal, span.walk.bytes.start));
+    let mut flags = exclusive_spans(&spans).into_iter();
+    spans.retain(|span| {
+        let keep = flags.next().unwrap_or(false);
+        if !keep {
+            preseal(&span.walk.attempt, Reject::Overlap);
+            if let Some(sample) = span.walk.sample { sample.reject(Reject::Overlap); }
+            book.reject(
+                Reject::Overlap,
+                span.walk.members,
+                span.walk.bytes.end - span.walk.bytes.start,
+            );
+        }
+        keep
+    });
+    for span in &spans {
+        if let Some(sample) = span.walk.sample { sample.mark(Stage::NoExecution); }
+    }
+    let field_scopes = spans.iter().filter(|span| span.edited).count();
+    book.count(SEALED, spans.iter().filter(|span| span.walk.construction.is_none()).count() as u64);
+    book.count(FIELD_SCOPES, field_scopes as u64);
+    fam2::merge(&mut spans, extra);
+    spans
+}
+
+pub(super) fn exclusive_spans(spans: &[Sealed]) -> Vec<bool> {
     let mut start = 0;
     let mut exclusive = vec![true; spans.len()];
     while start < spans.len() {
@@ -1716,27 +1876,64 @@ pub(in crate::gpu) fn seal_submission(
         }
         start = end;
     }
-    let mut flags = exclusive.into_iter();
-    spans.retain(|span| {
-        let keep = flags.next().unwrap_or(false);
-        if !keep {
-            if let Some(sample) = span.walk.sample { sample.reject(Reject::Overlap); }
-            book.reject(
-                Reject::Overlap,
-                span.walk.members,
-                span.walk.bytes.end - span.walk.bytes.start,
-            );
-        }
-        keep
-    });
-    for span in &spans {
-        if let Some(sample) = span.walk.sample { sample.mark(Stage::NoExecution); }
+    exclusive
+}
+
+#[cfg(test)]
+pub(super) fn fixture_exposure_refused(range: Range<u64>) -> bool {
+    let book = Book::new();
+    let before = book.writer_next.load(Relaxed);
+    note_exposure(&book, range.start, None, WriterKind::PayloadAddress);
+    book.scan_writers(before, book.writer_next.load(Relaxed), &range, None).error == Some(Reject::LateFill)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, bytes: Range<u64>,
+    digest: handover::Digest, attempt: Option<handover::Attempt>,
+) -> Sealed {
+    Sealed {
+        original_ordinal: original, accepted_ordinal: ordinal, accepted, edited: false, writer_end: 0,
+        digest: Some(digest),
+        walk: Closed {
+            id: WalkId { epoch: 0, producer: 2, activation: serial() }, attempt, bytes,
+            construction: None, predicted: None, sample: None, issues: Vec::new(),
+            issues_full: false, members: 0, edited: false, data: DataRanges::default(),
+            writer_start: 0, mapping: 0, reset: 0, fam2: None,
+        },
     }
-    let field_scopes = spans.iter().filter(|span| span.edited).count();
-    book.count(SEALED, spans.len() as u64);
-    book.count(FIELD_SCOPES, field_scopes as u64);
-    fam2::merge(&mut spans, extra);
-    spans
+}
+
+pub(in crate::gpu) fn finalize_submission(spans: &mut Vec<Sealed>) {
+    let generation = capture_generation();
+    spans.retain_mut(|span| {
+        let Some((id, stamp)) = span.walk.construction else { return true; };
+        if span.walk.reset != generation { return false; }
+        let mapping = MAP_GEN.load(Acquire);
+        let counts = span.walk.attempt.as_ref().map(handover::Attempt::seal_hash);
+        span.digest = handover::Digest::seal(id, stamp, span.walk.bytes.clone(), mapping, counts).ok();
+        if span.walk.reset != capture_generation() { return false; }
+        if span.digest.is_none() { preseal(&span.walk.attempt, Reject::Mapping); }
+        span.digest.is_some()
+    });
+}
+
+fn handover_reason(reason: Reject) -> handover::Refusal {
+    match reason {
+        Reject::Overlap => handover::Refusal::Nesting,
+        _ => handover::Refusal::NoSeal,
+    }
+}
+
+fn preseal(attempt: &Option<handover::Attempt>, reason: Reject) {
+    if let Some(attempt) = attempt {
+        attempt.preseal(handover_reason(reason));
+    }
+}
+
+pub(super) fn mapping_unchanged(old: u64, range: Range<u64>) -> bool {
+    BOOK.get().is_some_and(|book| {
+        book.mappings_unchanged(old, MAP_GEN.load(Acquire), &[range])
+    })
 }
 
 pub(super) fn check_settled_writers(span: &Sealed) -> Result<(), Reject> {
@@ -1798,7 +1995,7 @@ impl Invocation {
         let first = spans.partition_point(|span| span.accepted_ordinal < ordinal);
         let end = spans.partition_point(|span| span.accepted_ordinal <= ordinal);
         let spans = &spans[first..end];
-        if submitted.sequence == 0 || spans.is_empty() {
+        if submitted.sequence == 0 || spans.iter().all(|span| span.digest.is_some()) {
             return None;
         }
         let number = serial();
@@ -1857,6 +2054,8 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
     let bytes = 0x1000..0x1014;
     let writer_end = book.writer_next.load(Relaxed);
     let walk = Closed {
+        construction: None,
+        attempt: None,
         id: WalkId { epoch: 0, producer: 2, activation: 3 },
         bytes: bytes.clone(),
         predicted: Some(ClosedPrediction { walk: predicted, run_members: None }),
@@ -1878,6 +2077,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
         edited: true,
         writer_end,
         walk,
+        digest: None,
     };
     book.writer(0x1008, 0x100c, WriterKind::RegCount);
     check_settled_writers_in(&book, &span).unwrap();

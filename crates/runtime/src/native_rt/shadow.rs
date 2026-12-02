@@ -885,10 +885,10 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 }
             }
             match (kind, &r, cmd) {
-                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
-                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, &user, addr, &buf[..n], o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
+                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, user.to_vec(), addr, buf[..n].to_vec(), o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
+                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, user.to_vec(), addr, buf[..n].to_vec(), o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
                 (0, _, _) => f.no_program(addr, || match &r { Err(e) => format!("its record not written: {e:?}"), Ok(_) => "not a dispatch command".to_string() }),
-                _ => f.stage(kind, prog, w, &user, addr, &buf[..n], r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
+                _ => f.stage(kind, prog, w, user.to_vec(), addr, buf[..n].to_vec(), r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
             }
         }
         st.buf = buf;
@@ -1295,9 +1295,16 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
             if let Some(f) = st.exec.as_mut() {
                 f.image_owners(&rec.owners);
                 views(f);
+                // (The pre-walk's record moved into the op where the walk holds its last reference,
+                // not copied: the walk's copies and allocations were ~35% of its thread at the
+                // level load, run -155750.)
+                let (user, words, srcs, outcome) = match std::sync::Arc::try_unwrap(rec) {
+                    Ok(r) => (r.user, r.rec, r.srcs, r.outcome),
+                    Err(r) => (r.user.clone(), r.rec.clone(), r.srcs.clone(), r.outcome),
+                };
                 match disp {
-                    Some((groups, initiator, local, rsrc2)) => f.dispatch(local, rsrc2, prog, w, &rec.user, addr, &rec.rec, &rec.outcome, groups, initiator, rec.srcs.clone()),
-                    None => f.stage(kind, prog, w, &rec.user, addr, &rec.rec, Some(&rec.outcome), None, rec.srcs.clone()),
+                    Some((groups, initiator, local, rsrc2)) => f.dispatch(local, rsrc2, prog, w, user, addr, words, &outcome, groups, initiator, srcs),
+                    None => f.stage(kind, prog, w, user, addr, words, Some(&outcome), None, srcs),
                 }
             }
         }
@@ -1328,9 +1335,9 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
                 f.image_owners(&owners);
                 views(f);
                 match (disp, &r) {
-                    (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, &user, addr, &buf, o, groups, initiator, srcs),
+                    (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, user, addr, buf, o, groups, initiator, srcs),
                     (Some(_), Err(e)) => f.no_program(addr, || format!("its record not written: {e:?}")),
-                    (None, _) => f.stage(kind, prog, w, &user, addr, &buf, r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
+                    (None, _) => f.stage(kind, prog, w, user, addr, buf, r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
                 }
             }
         }

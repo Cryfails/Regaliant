@@ -26,6 +26,103 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
+
+pub(crate) extern "sysv64" fn observe_handoff(regs: *const u64, _arg: u32) {
+    let r = |i: usize| unsafe { *regs.add(i) };
+    let site = code::upper::HANDOFF;
+    let id = upper::invocation(site, r(4), false, U, U, true);
+    if id == 0 {
+        return;
+    }
+    let (part, bp) = (r(3), r(5));
+    let prog = upper::read64(part, 0x20);
+    let kind = upper::read32(prog, 0x3d8);
+    let table = upper::read64(prog, 0x60);
+    let flags = upper::read32(prog, 0x3f0);
+    let control = upper::read32(prog, 0x3e4);
+    let item = upper::read64(bp, -0x70);
+    let model = upper::read64(upper::read64(upper::read64(bp, -0x68), 0), 0);
+    let eligibility = if (kind != U && kind != 4) || (table != U && table != 0)
+        || (flags != U && flags & 0x10 != 0) || (control != U && control != 0)
+    {
+        code::disposition::REJECTED
+    } else if [kind, table, flags, control].contains(&U) {
+        code::disposition::UNPROVEN
+    } else {
+        code::disposition::CONDITIONAL
+    };
+    obs::emit(Tag::Identity, id, [U, model, part, item, U, U, U, U]);
+    obs::words(id, code::words::SITE, &[prog, kind, table, flags, control, eligibility]);
+    upper::missing(id, site, &[prog, kind, table, flags, control, item, model]);
+    upper::gap(id, site, code::upper::MATERIAL_UNKNOWN, 1);
+}
+
+pub(crate) extern "sysv64" fn observe_collector(regs: *const u64, _arg: u32) {
+    let r = |i: usize| unsafe { *regs.add(i) };
+    let site = code::upper::COLLECTOR;
+    let id = upper::invocation(site, r(4), false, U, U, true);
+    if id == 0 {
+        return;
+    }
+    let collector = upper::read64(r(5), -0x30);
+    let item = upper::read64(r(5), -0x70);
+    let (begin, end) = upper::read::<16>(collector, 0x58).map_or((U, U), |b| {
+        let (begin, end) = b.split_at(8);
+        (u64::from_le_bytes(begin.try_into().unwrap()), u64::from_le_bytes(end.try_into().unwrap()))
+    });
+    obs::emit(Tag::Identity, id, [U, U, U, item, U, U, U, U]);
+    obs::words(id, code::words::SITE, &[collector, begin, end]);
+    upper::missing(id, site, &[collector, begin, end, item]);
+    upper::gap(id, site, code::upper::COLLECTOR_EXTENT_UNKNOWN, 1);
+}
+
+pub(crate) extern "sysv64" fn observe_listed(regs: *const u64, _arg: u32) {
+    if !obs::detail() {
+        return;
+    }
+    let r = |i: usize| unsafe { *regs.add(i) };
+    let site = code::upper::LISTED;
+    let id = upper::invocation(site, r(4), false, U, U, false);
+    if id != 0 {
+        let model = upper::read64(r(13), 0);
+        let pass = upper::read64(r(15), 0x70);
+        let kind = upper::read16(pass, 0x30);
+        obs::emit(Tag::Identity, id, [U, model, U, U, U, pass, U, U]);
+        obs::words(id, code::words::SITE, &[kind, code::disposition::PENDING]);
+        upper::missing(id, site, &[model, pass, kind]);
+    }
+}
+
+pub(crate) extern "sysv64" fn observe_lod(regs: *const u64, _arg: u32) {
+    if obs::detail() {
+        let r = |i: usize| unsafe { *regs.add(i) };
+        observe_list_input(code::upper::LOD, r(4), r(6), U, u64::from(r(2) as u32));
+    }
+}
+
+pub(crate) extern "sysv64" fn observe_whole(regs: *const u64, _arg: u32) {
+    if obs::detail() {
+        let r = |i: usize| unsafe { *regs.add(i) };
+        observe_list_input(code::upper::WHOLE, r(4), r(7), U, 0);
+    }
+}
+
+pub(crate) extern "sysv64" fn observe_added(regs: *const u64, _arg: u32) {
+    if obs::detail() {
+        let r = |i: usize| unsafe { *regs.add(i) };
+        observe_list_input(code::upper::ADDED, r(4), U, r(7), U);
+    }
+}
+
+fn observe_list_input(site: u64, rsp: u64, model: u64, item: u64, lod: u64) {
+    let id = upper::invocation(site, rsp, true, U, U, false);
+    if id != 0 {
+        obs::emit(Tag::Identity, id, [U, model, U, item, U, U, U, U]);
+        obs::words(id, code::words::SITE, &[lod, code::disposition::PENDING]);
+    }
+}
+
 /// Models whose items were handed off: (item count, an item's address, the model's flags
 /// (+0x198) and +0x158 at its first hand-off).
 static HANDED: Mutex<Option<HashMap<u64, (u32, u64, u64, u64)>>> = Mutex::new(None);

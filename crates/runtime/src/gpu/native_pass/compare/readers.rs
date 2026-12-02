@@ -1,0 +1,159 @@
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use super::{FIELDS, Outcome, Total, stronger};
+use crate::gpu::native_pass::game::{GameField, TraceId};
+use crate::gpu::native_pass::predict::PredictedMember;
+use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, Projection, Value};
+use crate::gpu::native_pass::span::WalkId;
+use crate::gpu::native_pass::witness::{Member, Occurrence};
+
+#[derive(Clone, Copy)]
+struct First {
+    walk: WalkId,
+    generation: Option<u64>,
+    bit: u16,
+    occurrence: Option<Occurrence>,
+}
+
+struct Row {
+    field: &'static Field,
+    members: Total,
+    walks: Total,
+    reasons: BTreeMap<(&'static str, u32), (u64, First)>,
+    difference: Option<(First, Value, Value)>,
+}
+
+#[derive(Default)]
+pub(super) struct Rows {
+    rows: Vec<Row>,
+}
+
+impl Rows {
+    pub(super) fn enable(&mut self) {
+        self.rows = readers::fields().map(|field| Row {
+            field, members: Total::default(), walks: Total::default(),
+            reasons: BTreeMap::new(), difference: None,
+        }).collect();
+    }
+
+    pub(super) fn migrated(&self) -> [bool; FIELDS.len()] {
+        std::array::from_fn(|i| self.migrates(FIELDS[i].name))
+    }
+
+    pub(super) fn migrates(&self, name: &str) -> bool {
+        self.rows.iter().any(|row| row.field.name == name)
+    }
+
+    pub(super) fn rollup(&self) -> Vec<Option<Outcome>> {
+        vec![None; self.rows.len()]
+    }
+
+    pub(super) fn member(
+        &mut self, rollup: &mut [Option<Outcome>], walk: WalkId,
+        expected: &PredictedMember<Option<Projection>>, actual: Option<&Member>,
+    ) {
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            let next_rva = row.field.next_rva;
+            let first = First {
+                walk, generation: expected.reader.as_ref().and_then(|p| p.generation), bit: expected.bit(),
+                occurrence: actual.map(|member| member.occurrence),
+            };
+            let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
+                .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
+            let (result, trace) = match game {
+                Err(trace) if trace.reason == "unknown_since_enable" => (Outcome::UnknownSinceEnable, Some(trace)),
+                Err(trace) => (Outcome::NotReadable, Some(trace)),
+                Ok(game) => match lower_value(row.field.lower, actual) {
+                    Err(reason) => (Outcome::Gap, Some(TraceId { reason, next_rva })),
+                    Ok(witness) if witness == *game => (Outcome::Equal, None),
+                    Ok(witness) if std::mem::discriminant(&witness) != std::mem::discriminant(game) => {
+                        (Outcome::Gap, Some(TraceId { reason: "witness_representation_mismatch", next_rva }))
+                    }
+                    Ok(witness) => {
+                        row.difference.get_or_insert((first, *game, witness));
+                        (Outcome::Different, None)
+                    }
+                },
+            };
+            if let Some(trace) = trace {
+                row.reasons.entry((trace.reason, trace.next_rva)).or_insert((0, first)).0 += 1;
+            }
+            row.members.count(result);
+            let walk = &mut rollup[i];
+            *walk = Some(walk.map_or(result, |prior| stronger(prior, result)));
+        }
+    }
+
+    pub(super) fn finish_walk(&mut self, rollup: Vec<Option<Outcome>>) {
+        for (row, outcome) in self.rows.iter_mut().zip(rollup) {
+            if let Some(outcome) = outcome {
+                row.walks.count(outcome);
+            }
+        }
+    }
+
+    pub(super) fn unresolved(&self) -> bool {
+        self.rows.iter().any(|row| row.members.required() == 0
+            || row.members.not_readable != 0 || row.members.unknown_since_enable != 0
+            || row.members.different != 0)
+    }
+
+    pub(super) fn render(self, out: &mut String) {
+        for row in self.rows {
+            let Field { name, source, slot, face, next_rva, .. } = *row.field;
+            let (reason, next) = match row.reasons.len() {
+                0 => ("none", next_rva),
+                1 => *row.reasons.first_key_value().unwrap().0,
+                _ => ("multiple", next_rva),
+            };
+            for (unit, value) in [("member", row.members), ("walk", row.walks)] {
+                let _ = writeln!(out,
+                    "NPASS FIELD unit={unit} field={name} class={} reason={reason} next_rva={next:#x} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0 unknown_since_enable={} slot={slot:?} face={face:?}",
+                    source.label(), value.required(), value.equal, value.different,
+                    value.not_readable, value.coverage_gap, value.unknown_since_enable);
+            }
+            for ((reason, next), (count, first)) in row.reasons {
+                let _ = writeln!(out,
+                    "NPASS TRACE field={name} reason={reason} count={count} next_rva={next:#x} slot={slot:?} face={face:?} generation={:?} key={:?} bit={} occurrence={:?}",
+                    first.generation, first.walk, first.bit, first.occurrence);
+            }
+            if let Some((first, game, witness)) = row.difference {
+                let _ = writeln!(out,
+                    "NPASS DIFF field={name} key={:?} occurrence={:?} game={game:?} witness={witness:?} count={} slot={slot:?} face={face:?} generation={:?} bit={}",
+                    first.walk, first.occurrence, row.members.different, first.generation, first.bit);
+            }
+        }
+    }
+}
+
+fn lower_value(leaf: LowerLeaf, member: Option<&Member>) -> Result<Value, &'static str> {
+    let member = member.ok_or("no_joined_member")?;
+    let render = || member.draw.rendering.ok_or("no_rendering_receipt");
+    let operands = &member.operands;
+    match leaf {
+        LowerLeaf::Missing(reason) => Err(reason),
+        LowerLeaf::ColorFormats => Ok(Value::Formats(render()?.colors)),
+        LowerLeaf::ColorFormat(slot) => render()?.colors.get(slot as usize).copied()
+            .map(Value::Format).ok_or("invalid_color_slot"),
+        LowerLeaf::DepthStencilFormat => Ok(Value::Format(render()?.depth_stencil)),
+        LowerLeaf::RenderingExtent => {
+            let (width, height) = render()?.area;
+            Ok(Value::Extent(width, height))
+        }
+        LowerLeaf::IndexBase => Ok(Value::Address(operands.index_base)),
+        LowerLeaf::IndexCount => Ok(Value::U32(operands.index_count)),
+        LowerLeaf::IndexWidth => operands.index_width.map(Value::U32).ok_or("no_index_width_receipt"),
+        LowerLeaf::ArgumentBase => Ok(Value::Address(operands.base)),
+        LowerLeaf::ArgumentOffset => Ok(Value::U32(operands.offset)),
+        LowerLeaf::RawArgument(index) => {
+            let words = operands.words.ok_or("no_cpu_argument_read")?;
+            let word = *words.get(index as usize).ok_or("invalid_indirect_word")?;
+            Ok(if index == 3 { Value::I32(word as i32) } else { Value::U32(word) })
+        }
+        LowerLeaf::InstanceLocation => operands.instance_location.map(Value::U32)
+            .ok_or("no_instance_location_receipt"),
+        LowerLeaf::WriteMasks => member.draw.pipeline.map(|p| Value::U32(p.write_masks))
+            .ok_or("no_pipeline_receipt"),
+    }
+}

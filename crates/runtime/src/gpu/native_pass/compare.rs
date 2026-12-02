@@ -1,5 +1,7 @@
 //! One-way comparison of frozen title predictions with terminal old-core receipts.
 
+mod readers;
+
 use std::fmt::{Debug, Write};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -146,6 +148,7 @@ struct Total {
     different: u64,
     not_readable: u64,
     coverage_gap: u64,
+    unknown_since_enable: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +157,7 @@ enum Outcome {
     Different,
     NotReadable,
     Gap,
+    UnknownSinceEnable,
 }
 
 impl Total {
@@ -163,11 +167,12 @@ impl Total {
             Outcome::Different => self.different += 1,
             Outcome::NotReadable => self.not_readable += 1,
             Outcome::Gap => self.coverage_gap += 1,
+            Outcome::UnknownSinceEnable => self.unknown_since_enable += 1,
         }
     }
 
     fn required(self) -> u64 {
-        self.equal + self.different + self.not_readable + self.coverage_gap
+        self.equal + self.different + self.not_readable + self.coverage_gap + self.unknown_since_enable
     }
 }
 
@@ -183,6 +188,7 @@ pub(super) struct Counts {
     walks: [Total; FIELDS.len()],
     trace: [Option<TraceId>; FIELDS.len()],
     diff: [Option<Example>; FIELDS.len()],
+    readers: readers::Rows,
     partial: usize,
     issued: u64,
     executed: u64,
@@ -208,6 +214,7 @@ impl Counts {
             walks: [Total::default(); FIELDS.len()],
             trace: [None; FIELDS.len()],
             diff: std::array::from_fn(|_| None),
+            readers: readers::Rows::default(),
             partial: 0,
             issued: 0,
             executed: 0,
@@ -279,8 +286,12 @@ pub(super) fn publish(submitted: Arc<Submitted>, span: usize, mut settled: Settl
 fn drain(
     epoch: u64,
     mut witness_counts: Option<&mut (super::rank::Ranking, super::runs::Runs)>,
+    reader_capture: bool,
 ) -> Counts {
     let mut counts = Counts::new();
+    if reader_capture {
+        counts.readers.enable();
+    }
     let Some(inbox) = INBOX.get() else { return counts };
     let mut completed: Vec<_> = inbox.iter().filter_map(|slot| {
         slot.take_if(|completion| completion.settled.id().epoch <= epoch)
@@ -318,13 +329,13 @@ fn drain(
             }
         }
         if let Some(predicted) = &walk.predicted {
-            compare(predicted, &record.settled, &mut counts);
+            compare(&predicted.walk, &record.settled, &mut counts);
         }
     }
     counts
 }
 
-fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
+fn compare(predicted: &PredictedWalk<Option<super::readers::Projection>>, settled: &SettledWalk, out: &mut Counts) {
     out.issued += settled.issued();
     out.executed += settled.executed();
     out.partial_seen += settled.executed();
@@ -350,6 +361,8 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     let mut pairs = join.pairs.iter().peekable();
     let mut rollup = [None; FIELDS.len()];
     let pipeline = predicted.pipeline();
+    let migrated = out.readers.migrated();
+    let mut reader_rollup = out.readers.rollup();
     let missing_blend = BlendInputs::unreadable(
         pipeline.blend_runs.get().err().unwrap_or(FIELDS[BLEND_RECORD].trace),
     );
@@ -357,7 +370,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     let mut blend_runs = pipeline.blend_runs.get().map(|runs| runs.iter()).unwrap_or_default().peekable();
     // Fields without a reader contribute the same outcome for every member.
     for i in (2..PIPELINE_KEY_CHECK).chain(PIPELINE_KEY_CHECK + 1..20).chain(PIPELINE_UNTRACED) {
-        if ARGUMENT_RECORD_FIELDS.contains(&i) || i == INSTANCE_LOCATION {
+        if migrated[i] || ARGUMENT_RECORD_FIELDS.contains(&i) || i == INSTANCE_LOCATION {
             continue;
         }
         out.leaves[i].not_readable += members.len() as u64;
@@ -374,7 +387,8 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         if blend_runs.peek().is_some_and(|run| run.first == ordinal) {
             blend = blend_runs.next().unwrap().inputs;
         }
-        compare_pipeline(pipeline, blend, paired, settled, &mut rollup, out);
+        out.readers.member(&mut reader_rollup, settled.id(), member, paired);
+        compare_pipeline(pipeline, blend, paired, settled, &migrated, &mut rollup, out);
         let arg = member.argument();
         let base = arg.base().get().copied();
         let offset = Ok(u64::from(arg.byte_offset()));
@@ -423,6 +437,9 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         .into_iter()
         .chain(argument_fields)
         {
+            if migrated[index] {
+                continue;
+            }
             let result = match (game, witness) {
                 (Err(trace), _) => {
                     out.trace[index].get_or_insert(trace);
@@ -458,6 +475,9 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         .enumerate()
         {
             let i = CONFIGURED_ATTACHMENTS + offset;
+            if migrated[i] {
+                continue;
+            }
             let result = match game {
                 Ok(()) => {
                     out.leaves[i].coverage_gap += members.len() as u64;
@@ -472,6 +492,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
             rollup[i] = Some(result);
         }
     }
+    out.readers.finish_walk(reader_rollup);
     rollup[EXIT_STATE] = Some(Outcome::NotReadable);
     for (i, result) in rollup.into_iter().enumerate() {
         if let Some(result) = result {
@@ -519,6 +540,7 @@ fn compare_pipeline(
     blend: BlendInputs,
     paired: Option<&Member>,
     settled: &SettledWalk,
+    migrated: &[bool; FIELDS.len()],
     rollup: &mut [Option<Outcome>; FIELDS.len()],
     out: &mut Counts,
 ) {
@@ -541,14 +563,18 @@ fn compare_pipeline(
         let walk = &mut rollup[index];
         *walk = Some(walk.map_or(outcome, |previous| stronger(previous, outcome)));
     };
-    note(BLEND_RECORD, compare_pipeline_field(
-        controls, actual_controls, paired, settled, &mut out.trace[BLEND_RECORD],
-        &mut out.diff[BLEND_RECORD], value_hash,
-    ));
-    note(WRITE_MASKS, compare_pipeline_field(
-        blend.write_masks.get().copied(), lower.map(|actual| actual.write_masks), paired, settled,
-        &mut out.trace[WRITE_MASKS], &mut out.diff[WRITE_MASKS], |&word| u64::from(word),
-    ));
+    if !migrated[BLEND_RECORD] {
+        note(BLEND_RECORD, compare_pipeline_field(
+            controls, actual_controls, paired, settled, &mut out.trace[BLEND_RECORD],
+            &mut out.diff[BLEND_RECORD], value_hash,
+        ));
+    }
+    if !migrated[WRITE_MASKS] {
+        note(WRITE_MASKS, compare_pipeline_field(
+            blend.write_masks.get().copied(), lower.map(|actual| actual.write_masks), paired, settled,
+            &mut out.trace[WRITE_MASKS], &mut out.diff[WRITE_MASKS], |&word| u64::from(word),
+        ));
+    }
     note(PIPELINE_KEY_CHECK, compare_pipeline_field(
         pipeline_key_check(pipeline, blend), lower.map(|actual| actual.key), paired, settled,
         &mut out.trace[PIPELINE_KEY_CHECK], &mut out.diff[PIPELINE_KEY_CHECK], value_hash,
@@ -594,14 +620,20 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
         (Outcome::Different, _) | (_, Outcome::Different) => Outcome::Different,
         (Outcome::NotReadable, _) | (_, Outcome::NotReadable) => Outcome::NotReadable,
         (Outcome::Gap, _) | (_, Outcome::Gap) => Outcome::Gap,
+        (Outcome::UnknownSinceEnable, _) | (_, Outcome::UnknownSinceEnable) => Outcome::UnknownSinceEnable,
         _ => Outcome::Equal,
     }
 }
 
-pub(super) fn render(epoch: u64, label: &str, enabled: bool, rows: &mut String) -> u64 {
+pub(super) struct ReportCost {
+    pub(super) ticks: u64,
+    pub(super) reader_gaps: bool,
+}
+
+pub(super) fn render(epoch: u64, label: &str, enabled: bool, reader_capture: bool, rows: &mut String) -> ReportCost {
     let start = crate::gpu::flightrec::now();
     let mut witness_counts = enabled.then(|| (super::rank::Ranking::new(), super::runs::Runs::default()));
-    let counts = drain(epoch, witness_counts.as_mut());
+    let counts = drain(epoch, witness_counts.as_mut(), reader_capture);
     if let Some((ranking, runs)) = witness_counts {
         ranking.render(label, rows);
         runs.render(label, rows);
@@ -644,6 +676,9 @@ pub(super) fn render(epoch: u64, label: &str, enabled: bool, rows: &mut String) 
         pipeline_members - counts.pipeline_known,
     );
     for (i, field) in FIELDS.iter().enumerate() {
+        if i != PIPELINE_KEY_CHECK && counts.readers.migrates(field.name) {
+            continue;
+        }
         let trace = counts.trace[i].unwrap_or(field.trace);
         for (unit, value) in [("member", counts.leaves[i]), ("walk", counts.walks[i])] {
             let reason = if value.not_readable != 0 || field.class != SourceClass::Title {
@@ -696,7 +731,9 @@ pub(super) fn render(epoch: u64, label: &str, enabled: bool, rows: &mut String) 
             );
         }
     }
-    report_ticks
+    let reader_gaps = counts.readers.unresolved();
+    counts.readers.render(rows);
+    ReportCost { ticks: report_ticks, reader_gaps }
 }
 
 #[cfg(test)]
@@ -704,7 +741,8 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use crate::gpu::native_pass::game::{ConfiguredAttachments, GameField, GameMemory, GameScope, InstanceBinding, read_attachments, read_walk};
-    use crate::gpu::native_pass::predict::{GameMaps, predict_with_cache};
+    use crate::gpu::native_pass::predict::{GameMaps, predict_with_projection};
+    use crate::gpu::native_pass::readers::Projection;
     use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
 
     #[test]
@@ -762,11 +800,11 @@ mod tests {
         assert_eq!(FIELDS[PIPELINE_KEY_CHECK].class.label(), "check");
     }
 
-    fn prediction(base_available: bool) -> PredictedWalk {
+    fn prediction(base_available: bool) -> PredictedWalk<Option<Projection>> {
         prediction_with_members(base_available, 1)
     }
 
-    fn prediction_with_members(base_available: bool, count: u16) -> PredictedWalk {
+    fn prediction_with_members(base_available: bool, count: u16) -> PredictedWalk<Option<Projection>> {
         prediction_with_locations(base_available, count, &[])
     }
 
@@ -774,7 +812,7 @@ mod tests {
         base_available: bool,
         count: u16,
         locations: &[(u16, GameField<u32>)],
-    ) -> PredictedWalk {
+    ) -> PredictedWalk<Option<Projection>> {
         let read = |address, dest: &mut [u8]| {
             match address {
                 0x10020 => dest.copy_from_slice(&[0; 8]),
@@ -795,7 +833,7 @@ mod tests {
         let memory = GameMemory::new(&read);
         let scope =
             GameScope::single_mask_kind_zero(0x20000, 0x30000, 0x10000, 0x40000, &memory).unwrap();
-        predict_with_cache(&read_walk(&scope, &memory), &GameMaps, None, locations)
+        predict_with_projection(&read_walk(&scope, &memory), &GameMaps, None, locations, |_| None)
     }
 
     fn lower(offset: u32) -> Member {

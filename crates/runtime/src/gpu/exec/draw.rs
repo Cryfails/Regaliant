@@ -466,6 +466,16 @@ pub(super) struct Rendering {
     pub ds_sampled: [bool; 2],
 }
 
+impl Rendering {
+    fn evidence(&self) -> crate::gpu::native_pass::witness::RenderingEvidence {
+        crate::gpu::native_pass::witness::RenderingEvidence {
+            colors: self.colors.map(|target| target.map(|target| target.format.as_raw())),
+            depth_stencil: self.depth.map(|target| target.format.as_raw()),
+            area: self.area,
+        }
+    }
+}
+
 /// Arguments of one draw packet.
 pub struct DrawArgs {
     /// Vertices (non-indexed) or indices.
@@ -2440,6 +2450,7 @@ impl Exec {
             np::DrawEvidence {
                 pipeline,
                 rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                rendering: self.rendering.as_ref().map(Rendering::evidence),
                 ..np::DrawEvidence::cached(Some(index))
             }
         });
@@ -2584,6 +2595,7 @@ impl Exec {
                 np::DrawEvidence {
                     pipeline,
                     rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                    rendering: self.rendering.as_ref().map(Rendering::evidence),
                     ..np::DrawEvidence::cached(index)
                 }
             });
@@ -4227,6 +4239,7 @@ impl Exec {
                         np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                             target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,
                             pipeline: pipeline_receipt,
+                            rendering: self.rendering.as_ref().map(Rendering::evidence),
                             ..np::DrawEvidence::cached(a.index)
                         });
                         if obs::history(obs::group::LOWER) {
@@ -4543,6 +4556,7 @@ impl Exec {
                 target0: colors.first().and_then(Option::as_ref).map(|rt| rt.key.base),
                 clear_substitution: false,
                 pipeline: pipeline_receipt,
+                rendering: self.rendering.as_ref().map(Rendering::evidence),
                 rank: witness_rank(&self.dyncache, pipeline_receipt, self.rendering.as_ref()),
             });
             if obs::history(obs::group::LOWER) {
@@ -5272,6 +5286,7 @@ impl Exec {
             np::DrawEvidence {
                 pipeline,
                 rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                rendering: self.rendering.as_ref().map(Rendering::evidence),
                 ..np::DrawEvidence::cached(a.index)
             }
         });

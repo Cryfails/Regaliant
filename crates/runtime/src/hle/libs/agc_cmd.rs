@@ -146,7 +146,7 @@ fn writer_kind(dw: &[u32]) -> (u64, Option<u64>) {
         op::DRAW_INDEX_2 => (code::kind::DRAW, sceAgcDcbDrawIndex as *const ()),
         op::DRAW_INDEX_AUTO => (code::kind::DRAW, sceAgcDcbDrawIndexAuto as *const ()),
         op::DRAW_INDEX_OFFSET_2 => (code::kind::DRAW, sceAgcDcbDrawIndexOffset as *const ()),
-        op::DRAW_INDEX_INDIRECT => (code::kind::DRAW, sceAgcDcbDrawIndexIndirect as *const ()),
+        op::DRAW_INDEX_INDIRECT => (code::kind::DRAW, draw_index_indirect_import() as *const ()),
         op::DRAW_INDIRECT => (code::kind::DRAW, sceAgcDcbDrawIndirect as *const ()),
         op::DRAW_INDIRECT_MULTI => (code::kind::DRAW, sceAgcDcbDrawIndirectMulti as *const ()),
         op::DRAW_INDEX_INDIRECT_MULTI => (code::kind::DRAW, sceAgcDcbDrawIndexIndirectMulti as *const ()),
@@ -1042,13 +1042,17 @@ unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u
     )
 }
 
-pub fn register(r: &mut Registry) {
-    let entry = if crate::gpu::native_pass::requested_at_boot() {
+fn draw_index_indirect_import() -> unsafe extern "sysv64" fn(u64, u32, u64) -> u64 {
+    if crate::gpu::native_pass::requested_at_boot() {
         draw_index_indirect_entry
     } else {
         sceAgcDcbDrawIndexIndirect
-    };
-    r.func("libSceAgc", "sceAgcDcbDrawIndexIndirect", entry as *const () as usize as u64);
+    }
+}
+
+pub fn register(r: &mut Registry) {
+    let entry = draw_index_indirect_import() as *const () as usize as u64;
+    r.func("libSceAgc", "sceAgcDcbDrawIndexIndirect", entry);
     reg!(r, "libSceAgc", [
         sceAgcDcbResetQueue, sceAgcAcbResetQueue, sceAgcDcbStallCommandBufferParser, sceAgcDcbStallCommandBufferParserGetSize,
         sceAgcDcbContextStateOpGetSize,

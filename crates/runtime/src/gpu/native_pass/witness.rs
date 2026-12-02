@@ -131,12 +131,13 @@ pub(super) enum JoinGap {
     WriterHistory,
     ReceiptFull,
     RepeatedInvocation,
+    ReportMemberFull,
 }
 
 impl JoinGap {
-    pub(super) const NAMES: [&'static str; 8] = [
+    pub(super) const NAMES: [&'static str; 9] = [
         "no_title_issue", "no_lower_packet", "no_committed_draw", "zero_record",
-        "ambiguous_position", "writer_history", "receipt_full", "repeated_invocation",
+        "ambiguous_position", "writer_history", "receipt_full", "repeated_invocation", "report_member_full",
     ];
 }
 
@@ -155,6 +156,7 @@ pub(super) struct SettledWalk {
     id: WalkId,
     issued: u64,
     zero_records: u64,
+    executed: u64,
     members: Vec<Member>,
     join: Join,
 }
@@ -172,6 +174,7 @@ impl SettledWalk {
             id: WalkId { epoch: 1, producer: 2, activation: 3 },
             issued: members.len() as u64,
             zero_records: 0,
+            executed: members.len() as u64,
             members,
             join,
         }
@@ -197,9 +200,18 @@ impl SettledWalk {
         &self.join
     }
 
-    pub(super) fn reject_repeated_invocation(&mut self) {
-        self.join.gaps[JoinGap::RepeatedInvocation as usize] += self.join.pairs.len() as u64;
-        self.join.pairs.clear();
+    pub(super) fn executed(&self) -> u64 {
+        self.executed
+    }
+
+    pub(super) fn withhold_pairs(&mut self, reason: JoinGap) {
+        self.join.gaps[reason as usize] += self.join.pairs.len() as u64;
+        self.join.pairs = Vec::new();
+    }
+
+    pub(super) fn release_report_members(&mut self) {
+        self.withhold_pairs(JoinGap::ReportMemberFull);
+        self.members = Vec::new();
     }
 }
 
@@ -396,7 +408,9 @@ impl Drop for Execution {
                     });
                 }
             }
-            let settled = SettledWalk { id: span.walk.id, issued, zero_records, members, join };
+            let settled = SettledWalk {
+                id: span.walk.id, issued, zero_records, executed: members.len() as u64, members, join,
+            };
             super::compare::publish(self.submitted.clone(), index, settled);
         }
     }

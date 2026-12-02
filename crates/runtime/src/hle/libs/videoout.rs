@@ -452,7 +452,7 @@ fn vblank_thread() {
                     show = p.buffers[f.index as usize];
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
-                if crate::gpu::flightrec::on() {
+                if crate::gpu::flightrec::on() || crate::gpu::flightrec::measurement_on() {
                     crate::gpu::flightrec::flip_presented(p.count as u64, p.generation);
                 }
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
@@ -480,7 +480,7 @@ fn vblank_thread() {
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             crate::displayclock::note_present();
             let shown = present_buffer(&b);
-            if crate::gpu::flightrec::on() {
+            if crate::gpu::flightrec::on() || crate::gpu::flightrec::measurement_on() {
                 let matched = shown && flipped == Some((n, generation));
                 crate::gpu::flightrec::flip_shown(n as u64, generation, matched);
             }

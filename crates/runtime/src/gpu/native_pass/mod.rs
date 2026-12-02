@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use super::desc;
 mod game;
 mod predict;
+pub(crate) mod report;
 
 struct BootRequest {
     level: Option<u64>,
@@ -58,9 +59,7 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
 }
 
 pub(crate) fn preflight_complete() {
-    if super::flightrec::on() {
-        super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
-    }
+    super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
     if boot_request().level == Some(1) {
         crate::warn!("{}", LevelError::CheckUnavailable);
     }

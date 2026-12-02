@@ -43,7 +43,7 @@ impl Checks {
                 continue;
             };
             if !matches!(*view, "4-2" | "1-1")
-                || ![Series::Normal, Series::Diagnostic].into_iter().any(|s| s.label_index(window).is_some())
+                || ![Series::Normal, Series::Diagnostic, Series::EntryCoverage].into_iter().any(|s| s.label_index(window).is_some())
                 || !(0.0..=255.0).contains(&difference)
                 || !(0.0..=1.0).contains(&share)
             {
@@ -68,6 +68,14 @@ impl Checks {
         self.entries.get(&(view.into(), win.into()))
     }
 
+    pub(super) fn entry_pictures(&self, boot: &Boot, images: &[Option<Image>]) -> bool {
+        let Some(focus) = boot.focus else { return false };
+        self.faults.is_empty() && ["X", "E", "A"].into_iter().all(|label| {
+            boot.series.label_index(label).and_then(|i| images.get(i)).is_some_and(Option::is_some)
+                && self.get("4-2", label).is_some_and(|check| check.picture == "pass" && focus_value(&check.focus) == Some(focus))
+        })
+    }
+
     pub fn picture(&self, view: &str, win: &str, boot: &Boot, images: &[Option<Image>]) -> &'static str {
         if !self.faults.is_empty() {
             return "invalid";
@@ -80,7 +88,7 @@ impl Checks {
         if [a, a2, on].iter().any(|c| c.picture == "fail") {
             return "fail";
         }
-        let Some([floor, from_a, from_a2]) = picture_differences(win, images) else { return "missing" };
+        let Some([floor, from_a, from_a2]) = picture_differences(boot.series, win, images) else { return "missing" };
         if [a, a2, on].iter().all(|c| c.picture == "pass")
             && (!on.note.is_empty() || [from_a, from_a2].into_iter().all(|v| v[0] <= floor[0] && v[1] <= floor[1]))
         {
@@ -169,6 +177,11 @@ impl Boot {
             _ => return Self::new(Series::Normal),
         };
         let series = if area == "4-2" && log.lines().any(|line| {
+            line.split_once("][host] I: control: note ak start v06 X ")
+                .is_some_and(|(_, round)| round.parse::<u64>().is_ok())
+        }) {
+            Series::EntryCoverage
+        } else if area == "4-2" && log.lines().any(|line| {
             line.split_once("][host] I: control: note ak start v06 C ")
                 .is_some_and(|(_, round)| round.parse::<u64>().is_ok())
         }) {
@@ -419,10 +432,11 @@ impl Image {
     }
 }
 
-pub(super) fn picture_differences(win: &str, images: &[Option<Image>]) -> Option<[[f64; 2]; 3]> {
-    let a = images[0].as_ref()?;
-    let a2 = images[2].as_ref()?;
-    let on = images.get(Series::Normal.label_index(win)?)?.as_ref()?;
+pub(super) fn picture_differences(series: Series, win: &str, images: &[Option<Image>]) -> Option<[[f64; 2]; 3]> {
+    let get = |label| images.get(series.label_index(label)?)?.as_ref();
+    let a = get("A")?;
+    let a2 = get("A2")?;
+    let on = get(win)?;
     Some([a.compare(a2)?, on.compare(a)?, on.compare(a2)?])
 }
 

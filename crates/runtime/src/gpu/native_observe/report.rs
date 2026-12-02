@@ -379,6 +379,7 @@ struct Window {
     fingerprints: bool,
     drops: Option<u128>,
     reference_ok: bool,
+    entry_hits: Option<u128>,
     shared_frames: bool,
     hz: u64,
     identity: Option<((u64, u64), u64, u64, u64, String, String)>,
@@ -466,6 +467,9 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
         detail(info, view, label, "frame_alignment", window.cost.reason);
         if let Some((epoch, write_ms)) = boot.dumps[i].filter(|(e, n)| *e == m.epoch && n.is_finite()) {
             detail(info, view, label, "dump", &format!("epoch={epoch},write_ms={write_ms:.3}"));
+        }
+        if let Some(sections) = &m.counter_sections {
+            window.entry_hits = write_probe(info, view, label, m, sections);
         }
         if super::has_bounded_layout(m.version) {
             let [counter_bytes, submission_slots, submission_bytes, submission_drops, control_bytes] = m.allocation;
@@ -627,7 +631,7 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
                 ));
             }
         }
-        if m.level == 1 && boot.series == Series::Normal {
+        if m.level == 1 && matches!(boot.series, Series::Normal | Series::EntryCoverage) && label == "O" {
             let resources = resources::collect(&cap, &lower);
             window.summary = evaluate(&cap, &lower, &resources, info, view);
             print_lower(info, view, &cap, &lower);
@@ -639,9 +643,55 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
     }).collect()
 }
 
+fn write_probe(out: &mut String, view: &str, window: &str, m: &wire::Metadata, sections: &wire::CounterSections) -> Option<u128> {
+    use super::probe::{Kind, SITES};
+    detail(out, view, window, "counter_sections", &format!(
+        "missing_mask={:#x},entry_boot={},probe_bytes={},selection={},probe_state={}",
+        sections.missing, sections.entry_boot, sections.probe_bytes, sections.selection, num(sections.probe_state),
+    ));
+    let probe = sections.probe.as_ref()?;
+    let mut sites_complete = true;
+    if probe.kind != Kind::Packets {
+        for (i, &(rva, bytes, fingerprint)) in SITES.iter().enumerate() {
+            let site = m.sites.iter().find(|site| site[0] == rva && site[1] == bytes as u64
+                && site[2] == fingerprint && site[3] == fingerprint && site[4] == 1);
+            sites_complete &= site.is_some();
+            let control = if rva == 0xa1f290 || site.is_some_and(|s| s[5] == 1) {
+                "shared"
+            } else if site.is_some() {
+                "bypass"
+            } else {
+                "unknown"
+            };
+            let fields = probe.bins.iter().map(|r| if site.is_some() { r[i + 1] } else { U }).collect::<Vec<_>>();
+            detail(out, view, window, "entry_site", &format!(
+                "kind={},rva={rva:#x},control={control},bins={}", probe.kind.name(), describe(&fields),
+            ));
+        }
+    } else {
+        for (n, kind) in ["draw", "dispatch", "other"].into_iter().enumerate() {
+            for (i, unit) in ["attempts", "writes", "failures"].into_iter().enumerate() {
+                let fields = probe.bins.iter().map(|r| r[1 + n * 3 + i]).collect::<Vec<_>>();
+                detail(out, view, window, "packet_probe", &format!("kind={kind},unit={unit},bins={}", describe(&fields)));
+            }
+        }
+    }
+    let complete = probe.complete && sites_complete && probe.unassigned == 0 && probe.boundary == 0;
+    let _ = writeln!(out,
+        "OBS PROBE view={view} window={window} kind={} result={} origin={} cut_clock={} writers={} unassigned={} boundary={}",
+        probe.kind.name(), if complete { "complete" } else { "incomplete" }, probe.origin, num(probe.cut),
+        probe.writers, probe.unassigned, probe.boundary,
+    );
+    complete.then(|| probe.scored_hits()).flatten()
+}
+
 fn reconcile_executor(out: &mut String, view: &str, window: &str, m: &wire::Metadata) -> bool {
     if super::has_bounded_layout(m.version) {
-        return reconcile_sources(out, view, window, m);
+        let sources = reconcile_sources(out, view, window, m);
+        let interval = m.counter_sections.as_ref().is_none_or(|s| {
+            matches!(s.cuts, [Some((a, true)), Some((b, true))] if a == b)
+        });
+        return sources && interval;
     }
     let mut valid = true;
     for k in 0..2 {
@@ -794,7 +844,9 @@ fn envelope(a: &[u64], a2: &[u64], observed: &[u64]) -> (String, bool) {
 fn write_validity(out: &mut String, view: &str, windows: &mut [Window], checks: &Checks, boot: &Boot, images: &[Option<Image>], identity: bool) {
     let draw: Vec<_> = windows.iter().map(|w| values(w, 2)).collect();
     let dispatch: Vec<_> = windows.iter().map(|w| values(w, 3)).collect();
-    let controls = [0, 2].into_iter().all(|i| {
+    let a = boot.series.label_index("A").unwrap();
+    let a2 = boot.series.label_index("A2").unwrap();
+    let controls = [a, a2].into_iter().all(|i| {
         let w = &windows[i];
         w.complete && w.reference_ok && w.drops == Some(0) && w.fingerprints
     });
@@ -810,8 +862,21 @@ fn write_validity(out: &mut String, view: &str, windows: &mut [Window], checks: 
         } else {
             ("insufficient", f64::NAN)
         };
-        let _ = writeln!(out, "OBS FRAME_LIMIT view={view} window={name} result={frame_gate} ceiling_ms={} on_ms={}",
-            show_ms(ceiling), show_ms(windows[i].cost.mean));
+        let on = windows[i].cost.mean;
+        let historical = match (view, name) {
+            ("4-2", "C") => 1_105.609,
+            ("4-2", "U") => 1_471.612,
+            ("4-2", "P") => 178.246,
+            ("1-1", "O") => 146.503,
+            ("1-1", "S") => 125.894,
+            _ => f64::NAN,
+        };
+        let _ = writeln!(out, "OBS FRAME_LIMIT view={view} window={name} result={frame_gate} ceiling_ms={} on_ms={} on_over_off={} r1c_on_ms={}",
+            show_ms(ceiling), show_ms(on), show_ms(2.0 * on / ceiling), show_ms(historical));
+        if name == "E" {
+            let _ = writeln!(out, "OBS VALID view={view} window={name} result=insufficient reason=empty_entry_diagnostic");
+            continue;
+        }
         if boot.series == Series::Diagnostic {
             let (result, reason) = match frame_gate {
                 "fail" => ("fail", "observer_frame_over_2x"),
@@ -821,10 +886,12 @@ fn write_validity(out: &mut String, view: &str, windows: &mut [Window], checks: 
             let _ = writeln!(out, "OBS VALID view={view} window={name} result={result} reason={reason}");
             continue;
         }
-        let consistent = identity && control_match(windows, if i == 1 { [0, 1, 2] } else { [0, 2, i] });
+        let mut triplet = [a, a2, i];
+        triplet.sort_unstable();
+        let consistent = identity && control_match(windows, triplet);
         let picture = checks.picture(view, name, boot, images);
-        let (draw_spread, draw_ok) = envelope(&draw[0], &draw[2], &draw[i]);
-        let (dispatch_spread, dispatch_ok) = envelope(&dispatch[0], &dispatch[2], &dispatch[i]);
+        let (draw_spread, draw_ok) = envelope(&draw[a], &draw[a2], &draw[i]);
+        let (dispatch_spread, dispatch_ok) = envelope(&dispatch[a], &dispatch[a2], &dispatch[i]);
         let window = &mut windows[i];
         let (result, reason) = if frame_gate == "fail" {
             ("fail", "observer_frame_over_2x")
@@ -1031,40 +1098,57 @@ fn bracket_price(left: &Cost, on: &Cost, right: &Cost, limit_ns: u64, eligible: 
     (drift, baseline, on.mean - baseline, "matched")
 }
 
-fn write_cost(out: &mut String, view: &str, windows: &[Window], boot: &Boot, identity: bool) {
+fn write_cost(out: &mut String, view: &str, windows: &[Window], boot: &Boot, checks: &Checks, images: &[Option<Image>]) {
     let limit_ns = if view == "4-2" { 1_840_750 } else { 1_126_875 };
     let limit = limit_ns as f64 / 1_000_000.0;
     let conditions = boot.series.entries();
     let mut deltas = Vec::new();
     for i in (1..conditions.len() - 1).filter(|&i| conditions[i].level != 0) {
-        let l = i - 1;
-        let r = i + 1;
+        let name = conditions[i].label;
+        let (l, r) = match name {
+            "E" => ("X", "A"),
+            "O" => ("A", "A2"),
+            "S" => ("A2", "A3"),
+            _ => (conditions[i - 1].label, conditions[i + 1].label),
+        };
+        let [l, r] = [l, r].map(|label| boot.series.label_index(label).unwrap());
         let indices = [l, i, r];
         let [left, on, right] = indices.map(|n| &windows[n].cost);
-        let eligible = identity && boot.notes && boot.focus.is_some() && control_match(windows, indices);
+        let eligible = boot.notes && boot.focus.is_some() && control_match(windows, indices);
         let (drift, baseline, delta, reason) = bracket_price(left, on, right, limit_ns, eligible);
-        deltas.push(delta);
-        let name = conditions[i].label;
+        deltas.push((name, delta));
         let result = if delta.is_finite() { "pass" } else { "insufficient" };
         let _ = writeln!(out,
             "OBS COST view={view} window={name} result={result} reason={reason} left={} left_ms={} on_ms={} right={} right_ms={} drift_ms={} spread_ms={limit:.6} baseline_ms={} delta_ms={} delta_pct={}",
             conditions[l].label, show_ms(left.mean), show_ms(on.mean), conditions[r].label, show_ms(right.mean), show_ms(drift),
             show_ms(baseline), show_ms(delta), show_ms(delta * 100.0 / baseline)
         );
+        if name == "E" {
+            let priced = windows[i].entry_hits.filter(|_| delta.is_finite()
+                && indices.iter().all(|&n| windows[n].fingerprints)
+                && checks.entry_pictures(boot, images));
+            let ns = priced.map_or(f64::NAN, |hits| 8.0 * delta * 1_000_000.0 / hits as f64);
+            let hits = windows[i].entry_hits.map_or_else(|| "unknown".into(), |n| n.to_string());
+            let _ = writeln!(out,
+                "OBS ENTRY_COST view={view} window=E result={} scored_hits={hits} ns_per_hit={}",
+                if ns.is_finite() { "pass" } else { "insufficient" }, show_ms(ns),
+            );
+        }
     }
-    if boot.series == Series::Normal {
+    if let [Some(o), Some(s)] = ["O", "S"].map(|name| boot.series.label_index(name)) {
+        let delta = |label| deltas.iter().find(|&&(name, _)| name == label).map_or(f64::NAN, |&(_, n)| n);
         detail(out, view, "all", "frame_delta", &format!(
             "S_minus_O_ms={},incremental_signature_ms={}",
-            show_ms(windows[3].cost.mean - windows[1].cost.mean), show_ms(deltas[1] - deltas[0])
+            show_ms(windows[s].cost.mean - windows[o].cost.mean), show_ms(delta("S") - delta("O"))
         ));
     } else {
         let probes: Vec<_> = conditions.iter().zip(windows).filter(|(c, _)| c.level != 0).collect();
         let reproduced: Vec<_> = probes.iter().zip(&deltas)
-            .filter(|((_, w), delta)| delta.is_finite() && w.cost.title_late_max >= 1_000.0)
+            .filter(|((_, w), (_, delta))| delta.is_finite() && w.cost.title_late_max >= 1_000.0)
             .map(|((c, _), _)| c.label).collect();
         let outcome = if !reproduced.is_empty() {
             reproduced.join(",")
-        } else if probes.iter().zip(&deltas).all(|((_, w), delta)| delta.is_finite() && w.cost.title_late_max.is_finite()) {
+        } else if probes.iter().zip(&deltas).all(|((_, w), (_, delta))| delta.is_finite() && w.cost.title_late_max.is_finite()) {
             "none_reproduced".into()
         } else {
             "insufficient".into()
@@ -1091,7 +1175,7 @@ fn write_measurements(out: &mut String, view: &str, windows: &[Window], checks: 
             ));
         }
         if matches!(name, "O" | "S") {
-            if let Some([floor, a, a2]) = measure::picture_differences(name, images) {
+            if let Some([floor, a, a2]) = measure::picture_differences(boot.series, name, images) {
                 detail(out, view, name, "picture_differences", &format!(
                     "floor_mean={:.6},floor_share_over_8={:.6},A_mean={:.6},A_share_over_8={:.6},A2_mean={:.6},A2_share_over_8={:.6}",
                     floor[0], floor[1], a[0], a[1], a2[0], a2[1]
@@ -1199,16 +1283,20 @@ pub(crate) fn report(view42: &Path, view11: &Path, checks: &Path) -> Result<Stri
     let b_images = b_boot.images(view11);
     let mut a = load_view(view42, "4-2", &a_boot);
     let mut b = load_view(view11, "1-1", &b_boot);
-    let same_revision =
-        a[0].identity.as_ref().zip(b[0].identity.as_ref()).is_some_and(|(a, b)| a.0 != b.0 && a.4 == b.4 && a.5 == b.5);
+    let a_identity = a_boot.series.label_index("A").and_then(|i| a[i].identity.as_ref());
+    let b_identity = b_boot.series.label_index("A").and_then(|i| b[i].identity.as_ref());
+    let same_revision = a_identity.zip(b_identity).is_some_and(|(a, b)| a.0 != b.0 && a.4 == b.4 && a.5 == b.5);
     let mut output = String::new();
     write_validity(&mut output, "4-2", &mut a, &checks, &a_boot, &a_images, same_revision);
-    write_cost(&mut output, "4-2", &a, &a_boot, same_revision);
+    write_cost(&mut output, "4-2", &a, &a_boot, &checks, &a_images);
     write_validity(&mut output, "1-1", &mut b, &checks, &b_boot, &b_images, same_revision);
-    write_cost(&mut output, "1-1", &b, &b_boot, same_revision);
-    write_direction(&mut output, "4-2", &a[1]);
-    write_direction(&mut output, "1-1", &b[1]);
-    write_stage(&mut output, &a[1], &b[1]);
+    write_cost(&mut output, "1-1", &b, &b_boot, &checks, &b_images);
+    let absent = Window::default();
+    let a_o = a_boot.series.label_index("O").map_or(&absent, |i| &a[i]);
+    let b_o = b_boot.series.label_index("O").map_or(&absent, |i| &b[i]);
+    write_direction(&mut output, "4-2", a_o);
+    write_direction(&mut output, "1-1", b_o);
+    write_stage(&mut output, a_o, b_o);
     for (view, windows, boot, images) in [("4-2", a, a_boot, a_images), ("1-1", b, b_boot, b_images)] {
         for (w, condition) in windows.iter().zip(boot.series.entries()) {
             let label = condition.label;
@@ -1217,9 +1305,9 @@ pub(crate) fn report(view42: &Path, view11: &Path, checks: &Path) -> Result<Stri
             }
             output.push_str(&w.detail);
         }
-        if boot.series == Series::Normal {
-            write_detail(&mut output, view, &windows[1]);
-            write_wall(&mut output, view, &windows[1]);
+        if let Some(o) = boot.series.label_index("O") {
+            write_detail(&mut output, view, &windows[o]);
+            write_wall(&mut output, view, &windows[o]);
         }
         write_measurements(&mut output, view, &windows, &checks, &boot, &images);
     }

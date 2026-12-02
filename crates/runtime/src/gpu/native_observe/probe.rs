@@ -40,6 +40,15 @@ impl Kind {
         }
     }
 
+    pub(super) const fn decode(value: u64) -> Option<Self> {
+        match value {
+            1 => Some(Self::Entry),
+            2 => Some(Self::Hits),
+            4 => Some(Self::Packets),
+            _ => None,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Entry => "entry",
@@ -48,7 +57,7 @@ impl Kind {
         }
     }
 
-    fn columns(self) -> usize {
+    pub(super) fn columns(self) -> usize {
         match self {
             Self::Entry | Self::Hits => SITES.len(),
             Self::Packets => 9, // draw, dispatch and other, each with attempt, write and failure
@@ -252,6 +261,7 @@ impl Packet {
 pub(super) struct Counts {
     pub(super) kind: Kind,
     pub(super) origin: u64,
+    pub(super) cut: u64,
     pub(super) complete: bool,
     pub(super) unassigned: u64,
     pub(super) boundary: u64,
@@ -259,12 +269,19 @@ pub(super) struct Counts {
     pub(super) bins: [[u64; SITES.len()]; BOUNDARY_COUNT],
 }
 
+pub(super) fn allocation() -> (usize, usize) {
+    RUNS.get().map_or((0, 0), |runs| {
+        (runs.iter().map(|run| std::mem::size_of_val(&*run.writers)).sum(),
+            std::mem::size_of_val(&RUNS) + std::mem::size_of_val(&ACTIVE) + std::mem::size_of_val(&EMIT))
+    })
+}
+
 pub(super) fn snapshot(kind: Kind) -> Option<Counts> {
     let run = run(kind)?;
     let origin = run.origin.load(Relaxed).checked_sub(1)?;
     let cut = run.cut.load(Acquire);
     let mut counts = Counts {
-        kind, origin, complete: cut != u64::MAX && cut / 2 >= origin + BOUNDARY_COUNT as u64,
+        kind, origin, cut, complete: cut != u64::MAX && cut / 2 >= origin + BOUNDARY_COUNT as u64,
         unassigned: run.unassigned.load(Relaxed), boundary: 0, writers: 0,
         bins: [[0; SITES.len()]; BOUNDARY_COUNT],
     };

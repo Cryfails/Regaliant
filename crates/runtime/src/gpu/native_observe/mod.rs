@@ -116,15 +116,15 @@ impl Series {
 }
 
 pub(crate) const fn v3_producer_selection(level: u64, mask: u64) -> u32 {
-    if level == 0 { 0 } else if mask == 0 { group::PRODUCERS } else { mask as u32 & group::PRODUCERS }
+    if level == 0 { 0 } else if mask == 0 { 0x7f } else { mask as u32 & 0x7f }
 }
 
 pub(crate) const fn has_accepted_edges(version: u32) -> bool {
-    matches!(version, 2 | 3)
+    matches!(version, 2 | 3 | 4)
 }
 
 pub(crate) const fn has_bounded_layout(version: u32) -> bool {
-    matches!(version, 3)
+    matches!(version, 3 | 4)
 }
 
 const FIRST_ARM: [Condition; 1] = [Condition::off("A")];
@@ -267,7 +267,7 @@ pub(super) fn set_level(value: u64) -> bool {
 }
 
 pub(crate) const U: u64 = u64::MAX;
-pub(crate) const WIRE_VERSION: u32 = 3;
+pub(crate) const WIRE_VERSION: u32 = 4;
 pub(crate) const ROW_BYTES: usize = 96;
 
 #[repr(u16)]
@@ -1391,6 +1391,7 @@ struct Window {
     epoch: u32,
     level: u64,
     mask: u64,
+    effective: u32,
     quiet: bool,
     flips: u32,
     reset_tick: u64,
@@ -1547,6 +1548,7 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     c.epoch += 1;
     c.window = Some(Window {
         label: condition.label, level: condition.level, mask: condition.mask,
+        effective: EFFECTIVE.load(Relaxed) & group::ALL,
         quiet: condition.quiet, epoch: c.epoch, flips,
         reset_tick: 0, reset_sequence: None, report_tick: 0, stop_tick: 0,
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
@@ -1791,6 +1793,7 @@ pub(crate) mod incomplete {
     pub(crate) const SHARED_FRAMES: u64 = 1 << 8;
     pub(crate) const CLOCK: u64 = 1 << 9;
     pub(crate) const WATCH: u64 = 1 << 10;
+    pub(crate) const COUNTER_SECTIONS: u64 = 1 << 11;
 }
 
 pub(crate) struct Header {
@@ -1803,7 +1806,8 @@ pub(crate) struct Header {
 
 impl Header {
     fn size(&self) -> Option<u64> {
-        let rows = self.detail_rows.checked_add(self.history_rows)?.checked_mul(ROW_BYTES as u64)?;
+        let row_bytes = if self.version <= 3 { 96 } else { ROW_BYTES as u64 };
+        let rows = self.detail_rows.checked_add(self.history_rows)?.checked_mul(row_bytes)?;
         let reference = self.reference_samples.checked_mul(SAMPLE_BYTES)?;
         PREFIX_BYTES.checked_add(self.metadata_bytes)?.checked_add(rows)?.checked_add(reference)?.checked_add(FOOTER_BYTES)
     }
@@ -1820,8 +1824,8 @@ pub(crate) fn read_header(file: &mut (impl Read + Seek)) -> Result<Header, Strin
     file.read_exact(&mut prefix).map_err(bad_io)?;
     let version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
     if prefix[..8] != FILE_MAGIC
-        || !matches!(version, 1 | 2 | WIRE_VERSION)
-        || u32::from_le_bytes(prefix[12..16].try_into().unwrap()) != ROW_BYTES as u32
+        || !matches!(version, 1 | 2 | 3 | 4)
+        || u32::from_le_bytes(prefix[12..16].try_into().unwrap()) != if version <= 3 { 96 } else { ROW_BYTES as u32 }
     {
         return Err("invalid native observe version or record size".into());
     }
@@ -2088,8 +2092,8 @@ fn metadata(
 ) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
     let queues = queue_evidence(win, detail, bounds);
-    let detail_drops = if win.level == 0 { [0; 5] } else { detail.bank.drops.fields() };
-    let history_drops = if win.level == 0 { [0; 5] } else { history.bank.drops.fields() };
+    let detail_drops = if win.effective & group::PRODUCERS == 0 { [0; 5] } else { detail.bank.drops.fields() };
+    let history_drops = if win.effective & group::PRODUCERS == 0 { [0; 5] } else { history.bank.drops.fields() };
     let sites = crate::titlefix::native_sites().unwrap_or(&[]);
     let candidate_count = reference.brackets[..9].iter().filter(|b| b.reason == 0).count() as u64;
     let storage = STORAGE.get().unwrap();
@@ -2111,7 +2115,7 @@ fn metadata(
         flags |= incomplete::LEVEL;
     }
     if win.level != 0 && win.mask == 0 {
-        flags |= incomplete::WATCH;
+        flags |= incomplete::WATCH | incomplete::COUNTER_SECTIONS;
     }
     if !reference.ended || (!win.quiet && (candidate_count <= u64::from(win.flips)
         || !status_consistent(&win.pre_status) || !status_consistent(&win.post_status))) {
@@ -2214,12 +2218,13 @@ fn metadata(
             }
         }
     }
-    let counter_bytes = execution::account_bytes() as u64 + std::mem::size_of_val(&storage.writers) as u64;
+    let (probe_bytes, probe_control) = probe::allocation();
+    let counter_bytes = (execution::account_bytes() + std::mem::size_of_val(&storage.writers) + probe_bytes) as u64;
     let storage_control = (std::mem::size_of::<Storage>() - std::mem::size_of_val(&storage.writers)
         + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
-        + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>()) as u64;
+        + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>() + probe_control) as u64;
     write_words(&mut data, &[
-        control.series as u64, win.mask, v3_producer_selection(win.level, win.mask).into(), win.quiet as u64,
+        control.series as u64, win.mask, win.effective.into(), win.quiet as u64,
         counter_bytes, submission_slots, submission_bytes, win.submission_drops, storage_control,
     ])?;
     write_words(&mut data, &[WRITERS as u64, execution::SOURCE_SLOTS as u64])?;
@@ -2228,7 +2233,52 @@ fn metadata(
             write_words(&mut data, &kind.each_ref().map(|n| n.load(Relaxed)))?;
         }
     }
+    write_counter_sections(&mut data, win, probe_bytes)?;
     Ok(data)
+}
+
+// Unimplemented required sections are explicit unknowns. The reader must
+// refuse coverage credit for this availability mask.
+pub(super) const R1D_MISSING: u64 = 0b1_1111; // spans, capacity, queues, population/repeat, watches
+
+fn write_counter_sections(data: &mut Vec<u8>, win: &Window, probe_bytes: usize) -> std::io::Result<()> {
+    let selected = if win.label == "E" { Some(probe::Kind::Entry) } else { win.preflight };
+    write_words(data, &[R1D_MISSING, u64::from(entry_boot()), probe_bytes as u64, selected.map_or(0, |k| k as u64)])?;
+    if let Some(counts) = selected.and_then(probe::snapshot) {
+        write_words(data, &[1, counts.kind as u64, counts.origin, counts.cut, u64::from(counts.complete),
+            counts.unassigned, counts.boundary, counts.writers, BOUNDARY_COUNT as u64])?;
+        for (bin, totals) in counts.bins.iter().enumerate() {
+            write_words(data, &[bin as u64])?;
+            write_words(data, totals)?;
+        }
+    } else {
+        write_words(data, &[if selected.is_some() { U } else { 0 }])?;
+    }
+    for status in [&win.pre_status, &win.post_status] {
+        let Some(cut) = status.as_ref().and_then(|s| s.audit.as_ref()) else {
+            write_words(data, &[0])?;
+            continue;
+        };
+        write_words(data, &[1, u64::from(cut.enable_epoch), cut.value[0], cut.value[1], u64::from(cut.precise)])?;
+        for kind in 0..2 {
+            let before = &cut.before[kind];
+            let after = &cut.after[kind];
+            write_words(data, &[WRITERS as u64])?;
+            for (left, right) in before.versions.iter().zip(&after.versions) {
+                write_words(data, left)?;
+                write_words(data, right)?;
+            }
+            write_words(data, &[after.rows.len() as u64])?;
+            for row in &after.rows {
+                write_words(data, row)?;
+            }
+            write_words(data, &[after.logical.len() as u64])?;
+            for row in &after.logical {
+                write_words(data, row)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn quiescent(storage: &Storage, win: &Window) -> bool {
@@ -2350,8 +2400,9 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
         stop_tick: r.stop_tick, capturing: false, end_sequence: None, ended: r.ended, dropped: r.dropped,
     };
     drop(r);
-    let detail = Prefixes::capture(&storage.banks[DETAIL], U, win.level != 0);
-    let history = Prefixes::capture(&storage.banks[HISTORY], win.stop_tick, win.level != 0);
+    let capture_rows = win.effective & group::PRODUCERS != 0;
+    let detail = Prefixes::capture(&storage.banks[DETAIL], U, capture_rows);
+    let history = Prefixes::capture(&storage.banks[HISTORY], win.stop_tick, capture_rows);
     let write_start = std::time::Instant::now();
     let result = publish(dir, &c, win, &detail, &history, &snapshot);
     reference_state.lock().unwrap().samples = snapshot.samples;
@@ -2388,7 +2439,7 @@ mod control_tests {
 
     fn closed_window(epoch: u32) -> Window {
         Window {
-            label: "A", epoch, level: 0, mask: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
+            label: "A", epoch, level: 0, mask: 0, effective: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
             stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
             submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false, pre_status: None,
             post_status: None, invalid_level: false, preflight: None,

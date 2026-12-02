@@ -8,6 +8,11 @@ use std::path::Path;
 pub(super) const WINDOWS: [&str; 5] = ["A", "O", "A2", "S", "A3"];
 const HISTORY: u64 = 1 << 55;
 const MAX_EPOCH: u64 = (1 << 23) - 1;
+const V3_DETAIL_ROWS: u64 = 10 * 8 * 1_024;
+const V3_HISTORY_ROWS: u64 = 4 * 4_096;
+const V3_WRITERS: u64 = 128;
+const V3_SOURCE_SLOTS: u64 = 8;
+const V3_SUBMISSIONS: u64 = 512;
 
 fn read<const N: usize>(src: &mut impl Read) -> Result<[u8; N], String> {
     let mut bytes = [0; N];
@@ -120,6 +125,121 @@ pub(super) struct Metadata {
     pub allocation: [u64; 5],
     pub source_slots: u64,
     pub callers: Vec<[u64; 12]>,
+    pub counter_sections: Option<CounterSections>,
+}
+
+pub(super) struct Probe {
+    pub kind: obs::probe::Kind,
+    pub origin: u64,
+    pub cut: u64,
+    pub complete: bool,
+    pub unassigned: u64,
+    pub boundary: u64,
+    pub writers: u64,
+    pub bins: Vec<[u64; 17]>,
+}
+
+impl Probe {
+    pub(super) fn scored_hits(&self) -> Option<u128> {
+        (self.kind == obs::probe::Kind::Entry && self.complete && self.unassigned == 0 && self.boundary == 0)
+            .then(|| self.bins[1..9].iter().flat_map(|row| &row[1..]).map(|&n| u128::from(n)).sum())
+            .filter(|&n| n != 0)
+    }
+}
+
+pub(super) struct CounterSections {
+    pub missing: u64,
+    pub entry_boot: bool,
+    pub probe_bytes: u64,
+    pub selection: u64,
+    pub probe_state: u64,
+    pub probe: Option<Probe>,
+    pub cuts: [Option<(u64, bool)>; 2],
+}
+
+impl CounterSections {
+    fn valid_selection(&self, series: obs::Series, label: &str, mask: u64, reset: u64) -> bool {
+        use obs::probe::Kind;
+        let before_reset = || self.probe.as_ref().is_none_or(|p| p.origin <= reset && (p.cut == U || p.cut / 2 <= reset));
+        match Kind::decode(self.selection) {
+            None => self.selection == 0 && label != "E",
+            Some(selected) if self.entry_boot => match selected {
+                Kind::Entry => label == "E" && mask == u64::from(obs::group::ENTRY_PROBE)
+                    && self.probe.as_ref().is_none_or(|p| p.origin == reset),
+                Kind::Hits => series == obs::Series::Normal && label == "O" && mask == 0 && before_reset(),
+                Kind::Packets => matches!(series, obs::Series::Normal | obs::Series::EntryCoverage)
+                    && label == "S" && mask == 0 && before_reset(),
+            },
+            Some(_) => false,
+        }
+    }
+
+    fn read(src: &mut Cursor<Vec<u8>>, source_slots: u64, status: &[[u64; 19]; 2], audit: &[Audit; 4]) -> Result<Self, String> {
+        let [missing, boot, probe_bytes, selection, state] = words(src)?;
+        if missing != obs::R1D_MISSING || boot > 1 || (probe_bytes != 0) != (boot == 1)
+            || (selection == 0 && state != 0) || (selection != 0 && !matches!(state, 1 | U))
+        {
+            return Err("invalid version four section manifest".into());
+        }
+        let probe = if state == 1 {
+            let [kind, origin, cut, complete, unassigned, boundary, writers] = words(src)?;
+            let kind = obs::probe::Kind::decode(kind).filter(|k| *k as u64 == selection).ok_or("invalid probe kind")?;
+            let bins = section::<17>(src, 10)?;
+            let guard = origin.checked_add(10).ok_or("probe origin overflow")?;
+            let possible_complete = cut != U && guard <= cut / 2;
+            if bins.len() != 10 || complete > 1 || (complete == 1 && !possible_complete)
+                || writers > V3_WRITERS || (cut != U && cut / 2 < origin)
+                || !bins.iter().enumerate().all(|(bin, row)| row[0] == bin as u64 && row[kind.columns() + 1..].iter().all(|&n| n == 0))
+            {
+                return Err("invalid probe bins".into());
+            }
+            let attempts = |row: &[u64; 17]| row[1..10].chunks_exact(3).map(|c| u128::from(c[0])).sum::<u128>();
+            let entries = if kind == obs::probe::Kind::Packets {
+                if !bins.iter().all(|row| row[1..10].chunks_exact(3).all(|c| {
+                    c[1].checked_add(c[2]).is_some_and(|n| n <= c[0] && (complete == 0 || n == c[0]))
+                })) {
+                    return Err("invalid packet probe conservation".into());
+                }
+                bins.iter().map(attempts).sum::<u128>()
+            } else {
+                bins.iter().flat_map(|r| &r[1..]).map(|&n| u128::from(n)).sum::<u128>()
+            };
+            if u128::from(boundary) > entries || (writers == 0) != (entries == 0) {
+                return Err("invalid probe writer or boundary total".into());
+            }
+            Some(Probe { kind, origin, cut, complete: complete == 1, unassigned, boundary, writers, bins })
+        } else {
+            None
+        };
+        let mut cuts = [None; 2];
+        for (slot, cut) in cuts.iter_mut().enumerate() {
+            let [present] = words(src)?;
+            let legacy = &audit[slot * 2..slot * 2 + 2];
+            if present > 1 || legacy.iter().any(|a| a.present != (present == 1)) {
+                return Err("invalid counter cut presence".into());
+            }
+            if present == 0 {
+                continue;
+            }
+            let [epoch, draw, dispatch, precise] = words(src)?;
+            if epoch > MAX_EPOCH || epoch == 0 || precise > 1 || status[slot][..3] != [1, draw, dispatch] {
+                return Err("invalid coherent status cut".into());
+            }
+            for old in legacy {
+                let versions = section::<6>(src, V3_WRITERS)?;
+                let after = section::<8>(src, V3_WRITERS * (source_slots + 1))?;
+                let logical = section::<6>(src, V3_WRITERS)?;
+                if versions.len() != V3_WRITERS as usize || old.precise != (precise == 1)
+                    || (precise == 1 && (after != old.writers || logical != old.logical
+                        || versions.iter().any(|v| v[..3] != v[3..] || v.iter().any(|&n| n & 1 != 0))))
+                {
+                    return Err("invalid versioned executor endpoints".into());
+                }
+            }
+            *cut = Some((epoch, precise == 1));
+        }
+        Ok(Self { missing, entry_boot: boot == 1, probe_bytes, selection, probe_state: state, probe, cuts })
+    }
 }
 
 pub(super) fn valid_build_id(id: &str) -> bool {
@@ -177,7 +297,11 @@ impl Metadata {
             let mut audit: [Audit; 4] = std::array::from_fn(|_| Audit::default());
             for a in &mut audit {
                 let [present, precise] = words(&mut src)?;
-                let capacity = if bounded { 128 * (obs::execution::SOURCE_SLOTS as u64 + 1) } else { 128 };
+                let capacity = match version {
+                    3 => V3_WRITERS * (V3_SOURCE_SLOTS + 1),
+                    4 => V3_WRITERS * (obs::execution::SOURCE_SLOTS as u64 + 1),
+                    _ => 128,
+                };
                 a.writers = section(&mut src, capacity)?;
                 a.logical = section(&mut src, 128)?;
                 if present > 1 || precise > present || present == 0 && (!a.writers.is_empty() || !a.logical.is_empty()) {
@@ -195,13 +319,21 @@ impl Metadata {
             let [series, mask, producers, quiet, counters, slots, desc_bytes, lost, overhead] = words(&mut src)?;
             let [writers, source_slots] = words(&mut src)?;
             let series = obs::Series::decode(series).ok_or("invalid capture series")?;
-            if mask & !0xff != 0 || producers != u64::from(obs::v3_producer_selection(level, mask)) || quiet > 1
-                || detail_budget != (obs::DETAIL_ROWS * obs::ROW_BYTES) as u64
-                || history_budget != (obs::HISTORY_ROWS * obs::ROW_BYTES) as u64
+            let (valid, expected, detail, history, descriptors, sources) = if version == 3 {
+                (mask & !0xff == 0 && series != obs::Series::EntryCoverage,
+                    obs::v3_producer_selection(level, mask), V3_DETAIL_ROWS * 96, V3_HISTORY_ROWS * 96,
+                    V3_SUBMISSIONS, V3_SOURCE_SLOTS)
+            } else {
+                (obs::group::valid(mask), obs::group::effective(level, mask),
+                    (obs::DETAIL_ROWS * obs::ROW_BYTES) as u64, (obs::HISTORY_ROWS * obs::ROW_BYTES) as u64,
+                    obs::lower::SUBMISSION_SLOTS as u64, obs::execution::SOURCE_SLOTS as u64)
+            };
+            if !valid || producers != u64::from(expected) || quiet > 1
+                || detail_budget != detail
+                || history_budget != history
                 || ref_budget != 4 * 1024 * 1024
                 || counters.checked_add(desc_bytes).is_none_or(|bytes| bytes > 16 * 1024 * 1024)
-                || slots != obs::lower::SUBMISSION_SLOTS as u64 || writers != 128
-                || source_slots != obs::execution::SOURCE_SLOTS as u64
+                || slots != descriptors || writers != V3_WRITERS || source_slots != sources
             {
                 return Err("invalid bounded capture manifest".into());
             }
@@ -209,6 +341,22 @@ impl Metadata {
             (series, mask, producers as u32, quiet == 1, [counters, slots, desc_bytes, lost, overhead], source_slots, callers)
         } else {
             (obs::Series::Normal, 0, obs::v3_producer_selection(level, 0), false, [0; 5], 0, Vec::new())
+        };
+        let counter_sections = if version == 4 {
+            let sections = CounterSections::read(&mut src, source_slots, &status, &audit)?;
+            if sections.probe_bytes > allocation[0]
+                || (series == obs::Series::EntryCoverage && !sections.entry_boot)
+                || !sections.valid_selection(series, &label, mask, reset_sequence)
+                || (level != 0 && mask == 0 && ((flags & obs::incomplete::COUNTER_SECTIONS != 0) != (sections.missing != 0)))
+            {
+                return Err("invalid version four selection or budget".into());
+            }
+            if level != 0 && mask == 0 && sections.missing != 0 {
+                faults.insert("v4_required_sections_unknown");
+            }
+            Some(sections)
+        } else {
+            None
         };
         if src.position() != src.get_ref().len() as u64 {
             return Err("trailing metadata bytes".into());
@@ -315,7 +463,7 @@ impl Metadata {
             burst_cycles,
             boundaries,
             audit,
-            series, mask, producers, quiet, allocation, source_slots, callers,
+            series, mask, producers, quiet, allocation, source_slots, callers, counter_sections,
         })
     }
 
@@ -356,10 +504,10 @@ impl Capture {
     pub fn load(path: &Path) -> Result<Self, String> {
         let mut file = BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
         let h = obs::read_header(&mut file)?;
-        let (detail_cap, history_cap) = if obs::has_bounded_layout(h.version) {
-            (obs::DETAIL_ROWS as u64, obs::HISTORY_ROWS as u64)
-        } else {
-            (4_096 * 1_024, (32 << 20) / obs::ROW_BYTES as u64)
+        let (detail_cap, history_cap) = match h.version {
+            3 => (V3_DETAIL_ROWS, V3_HISTORY_ROWS),
+            4 => (obs::DETAIL_ROWS as u64, obs::HISTORY_ROWS as u64),
+            _ => (4_096 * 1_024, (32 << 20) / 96),
         };
         if h.metadata_bytes > 2 * 1024 * 1024
             || h.detail_rows > detail_cap

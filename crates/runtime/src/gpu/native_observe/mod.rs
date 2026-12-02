@@ -1242,7 +1242,8 @@ pub(crate) fn profile_reset() -> bool {
         DETAIL_RECORD.store(win.epoch, Relaxed);
         DETAIL_EPOCH.store(win.epoch, SeqCst);
     }
-    origin.is_some()
+    // A contended measurement reset still consumes the paired recorder reset.
+    super::flightrec::measurement_on()
 }
 
 pub(crate) fn profile_report() {

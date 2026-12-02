@@ -135,11 +135,14 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     }
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
+        use crate::gpu::native_pass::{handover_active, handover::{WriteOp, prepare_write}};
+        let write = if handover_active() {
+            prepare_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy)
+        } else {
+            None
+        };
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
-        if crate::gpu::native_pass::handover_active() {
-            use crate::gpu::native_pass::handover::{WriteOp, complete_write};
-            complete_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy);
-        }
+        if let Some(write) = write { write.complete(); }
     }
     p
 }
@@ -183,11 +186,14 @@ fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
     let (p, grew) = if packets { alloc_dw_observed(cb, dw.len() as u32) }
         else { (alloc_dw(cb, dw.len() as u32), false) };
     if p != 0 {
+        use crate::gpu::native_pass::{handover_active, handover::{WriteOp, prepare_write}};
+        let write = if handover_active() {
+            prepare_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy)
+        } else {
+            None
+        };
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
-        if crate::gpu::native_pass::handover_active() {
-            use crate::gpu::native_pass::handover::{WriteOp, complete_write};
-            complete_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy);
-        }
+        if let Some(write) = write { write.complete(); }
     }
     if !packets {
         return p;
@@ -575,15 +581,18 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     let observe = obs::capture(obs::group::PACKETS);
     let before = if observe { upper::pair32(cmd, 4) } else { (U, U) };
     let (low, high) = (lo(regs), hi(regs));
-    let record = crate::gpu::native_pass::patch_mode(cmd.saturating_add(4), 8, crate::gpu::native_pass::WriterKind::RegAddr);
+    use crate::gpu::native_pass::{WriterKind, patch_mode, handover::{WriteOp, prepare_write}};
+    let address = cmd.saturating_add(4);
+    let write = if patch_mode(address, 8, WriterKind::RegAddr) {
+        prepare_write(None, address, 8, WriteOp::Address)
+    } else {
+        None
+    };
     unsafe {
         *dw(cmd, 1) = low;
         *dw(cmd, 2) = high;
     }
-    if record {
-        use crate::gpu::native_pass::handover::{WriteOp, complete_write};
-        complete_write(None, cmd.saturating_add(4), 8, WriteOp::Address);
-    }
+    if let Some(write) = write { write.complete(); }
     if observe {
         packet_edit(cmd, 4, code::patch::REG_ADDRESS, &[before.0, before.1], &[u64::from(low), u64::from(high)]);
     }
@@ -596,26 +605,27 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         return ERR_INVALID;
     }
     let observe = obs::capture(obs::group::PACKETS);
-    let record = crate::gpu::native_pass::patch_mode(cmd.saturating_add(12), 4, crate::gpu::native_pass::WriterKind::RegCount);
+    use crate::gpu::native_pass::{WriterKind, patch_mode, handover::{WriteOp, prepare_write}};
+    let address = cmd.saturating_add(12);
+    let write = if patch_mode(address, 4, WriterKind::RegCount) {
+        let operation = if add { WriteOp::CountAdd } else { WriteOp::CountSet };
+        prepare_write(None, address, 4, operation)
+    } else {
+        None
+    };
     if add {
         let p = unsafe { dw(cmd, 3) };
         let before = unsafe { *p };
         let after = before + n;
         unsafe { *p = after };
-        if record {
-            use crate::gpu::native_pass::handover::{WriteOp, complete_write};
-            complete_write(None, cmd.saturating_add(12), 4, WriteOp::CountAdd);
-        }
+        if let Some(write) = write { write.complete(); }
         if observe {
             packet_edit(cmd, 12, code::patch::REG_ADD, &[u64::from(before)], &[u64::from(after)]);
         }
     } else {
         let before = if observe { upper::read32(cmd, 12) } else { U };
         unsafe { *dw(cmd, 3) = n };
-        if record {
-            use crate::gpu::native_pass::handover::{WriteOp, complete_write};
-            complete_write(None, cmd.saturating_add(12), 4, WriteOp::CountSet);
-        }
+        if let Some(write) = write { write.complete(); }
         if observe {
             packet_edit(cmd, 12, code::patch::REG_COUNT, &[before], &[u64::from(n)]);
         }

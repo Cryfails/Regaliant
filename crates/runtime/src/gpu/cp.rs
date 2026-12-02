@@ -665,12 +665,16 @@ pub(super) fn chunk_command_ends(from: u64, to: u64, compute: bool) -> Vec<u64> 
 /// starts (`Cp::plan_chunks`): the start state of a share split off at `to` (`tune
 /// chunk_steal`).
 pub(super) fn walk_chunk_state(st: &mut ChunkState, from: u64, to: u64, checked: bool) -> bool {
-    let mut f = Fetched::new(from, 0);
-    f.checked = checked;
+    if checked { walk_chunk_state_in::<true>(st, from, to) }
+    else { walk_chunk_state_in::<false>(st, from, to) }
+}
+
+fn walk_chunk_state_in<const CHECKED: bool>(st: &mut ChunkState, from: u64, to: u64) -> bool {
+    let f = Fetched::new(from, 0);
     let mut c = from;
     while c < to && valid(c, 4) {
         let h = f.rd(c);
-        if checked && (h >> 30 == 0 || !planner_packet_fits(c, to, h)) { return false; }
+        if CHECKED && (h >> 30 == 0 || !planner_packet_fits(c, to, h)) { return false; }
         if h >> 30 == 2 {
             c += 4;
             continue;
@@ -698,12 +702,12 @@ pub(super) fn walk_chunk_state(st: &mut ChunkState, from: u64, to: u64, checked:
                 };
                 put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, &f, at + 8, (n - 1) as usize);
             }
-            _ if Cp::acts_on_state(opc) => Cp::apply_state::<false>(st, opc, n, &|i: u64| planner_word(&f, at, n, i)),
+            _ if Cp::acts_on_state(opc) => Cp::apply_state::<false>(st, opc, n, &|i: u64| planner_word::<CHECKED>(&f, at, n, i)),
             _ => {}
         }
         c += 4 * (n + 1);
     }
-    !checked || c == to
+    !CHECKED || c == to
 }
 
 /// The context registers' clear-state values: zero, except the registers
@@ -2397,8 +2401,8 @@ fn planner_payload_min(opcode: u32) -> u64 {
 
 /// The range for a speculative payload is local to its own header.
 #[inline]
-fn planner_word(f: &Fetched, at: u64, n: u64, i: u64) -> u32 {
-    if f.checked && i >= n {
+fn planner_word<const CHECKED: bool>(f: &Fetched, at: u64, n: u64, i: u64) -> u32 {
+    if CHECKED && i >= n {
         return 0;
     }
     f.rd(at + 4 * (1 + i))
@@ -4180,7 +4184,7 @@ impl Cp {
                 super::core2::rcsc::lap(super::core2::rcsc::C_LOOP);
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let p = |i: u64| planner_word(&f, cur, n, i);
+            let p = |i: u64| planner_word::<BOUNDED>(&f, cur, n, i);
             // (Lane PASS: a title timestamp the planner wrote in stream order, data_sel 3 or 4 without an
             // interrupt: nothing to record; the packet only orders, as `chunk_pass` does it.)
             if self.core2_seg && opcode == op::RELEASE_MEM && !self.compute {
@@ -5446,6 +5450,11 @@ impl Cp {
     /// the first packet a run cannot hold. Label waits' reads are prepared and runs'
     /// timestamps written as it passes them (`run_pass`).
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64) -> PlanScan {
+        if f.checked { self.plan_scan_in::<true>(f, from, end) }
+        else { self.plan_scan_in::<false>(f, from, end) }
+    }
+
+    fn plan_scan_in<const CHECKED: bool>(&mut self, f: &Fetched, from: u64, end: u64) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
         // (Sized as the last long scan's, so they do not grow by doubling.)
         let (ends_hint, args_hint) = SCAN_HINT.with(|h| h.get());
@@ -5507,7 +5516,7 @@ impl Cp {
                 break c;
             }
             let h = f.rd(c);
-            if f.checked && !planner_packet_fits(c, end, h) {
+            if CHECKED && !planner_packet_fits(c, end, h) {
                 break c;
             }
             sig = (sig ^ h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -5540,7 +5549,7 @@ impl Cp {
                 continue;
             }
             let at = c;
-            let p = |i: u64| planner_word(f, at, n, i);
+            let p = |i: u64| planner_word::<CHECKED>(f, at, n, i);
             if x3 && opc == op::EVENT_WRITE && n == 1 && matches!(p(0) & 0x3F, 0x2A | 0x2C) {
                 rt_ev = true;
             }
@@ -5708,7 +5717,7 @@ impl Cp {
         };
         if self.scout {
             self.scan_brk = run_end;
-        } else if from < end && c == end {
+        } else if CHECKED && from < end && c == end {
             super::native_pass::handover::bounded_lookahead(f.fence_epoch);
         }
         // (`tune run_events`: events after its last command are left to this command processor,
@@ -5750,6 +5759,12 @@ impl Cp {
     /// walks the states at its starts) and the walk's memory reads kept for the scout (`REC`).
     #[allow(clippy::too_many_arguments)]
     fn plan_chunks_at<const REC: bool>(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, forced: Option<&[usize]>, ctx: bool) -> Option<PlanChunks> {
+        if f.checked { self.plan_chunks_in::<REC, true>(f, from, ends, run_end, n, chunks, chunk_min, sig, held_run, timing, forced, ctx) }
+        else { self.plan_chunks_in::<REC, false>(f, from, ends, run_end, n, chunks, chunk_min, sig, held_run, timing, forced, ctx) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_chunks_in<const REC: bool, const CHECKED: bool>(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, forced: Option<&[usize]>, ctx: bool) -> Option<PlanChunks> {
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
         let m = chunks - 1;
@@ -5844,7 +5859,7 @@ impl Cp {
         for &s in &starts {
             while c < s {
                 let h = f.rd(c);
-                if f.checked && (h >> 30 == 0 || !planner_packet_fits(c, s, h)) {
+                if CHECKED && (h >> 30 == 0 || !planner_packet_fits(c, s, h)) {
                     return None;
                 }
                 if h >> 30 == 2 {
@@ -5884,19 +5899,19 @@ impl Cp {
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
-                        Self::apply_state::<REC>(&mut st, opc, n, &|i: u64| planner_word(f, at, n, i));
+                        Self::apply_state::<REC>(&mut st, opc, n, &|i: u64| planner_word::<CHECKED>(f, at, n, i));
                         PLAN_WALK[1].fetch_add(1, Ordering::Relaxed);
                         PLAN_WALK[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     // (Draws, dispatches, NOPs and events change no chunk state.)
-                    _ if Self::acts_on_state(opc) => Self::apply_state::<REC>(&mut st, opc, n, &|i: u64| planner_word(f, at, n, i)),
+                    _ if Self::acts_on_state(opc) => Self::apply_state::<REC>(&mut st, opc, n, &|i: u64| planner_word::<CHECKED>(f, at, n, i)),
                     _ => {}
                 }
                 if timing {
                     PLAN_WALK[0].fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(st2) = check.as_mut() {
-                    Self::apply_state::<REC>(st2, opc, n, &|i: u64| planner_word(f, at, n, i));
+                    Self::apply_state::<REC>(st2, opc, n, &|i: u64| planner_word::<CHECKED>(f, at, n, i));
                 }
                 c += 4 * (n + 1);
             }
@@ -5930,7 +5945,7 @@ impl Cp {
             let mut c = c;
             while c < run_end {
                 let h = f.rd(c);
-                if f.checked && (h >> 30 == 0 || !planner_packet_fits(c, run_end, h)) {
+                if CHECKED && (h >> 30 == 0 || !planner_packet_fits(c, run_end, h)) {
                     return None;
                 }
                 if h >> 30 == 2 {
@@ -5945,7 +5960,7 @@ impl Cp {
                 let n = count as u64 + 1;
                 let at = c;
                 let opc = (h >> 8) & 0xFF;
-                let p = |i: u64| planner_word(f, at, n, i);
+                let p = |i: u64| planner_word::<CHECKED>(f, at, n, i);
                 if ctx && opc == op::NOP && n >= 3 && p(0) == DS_MAGIC && p(1) == pop::CONTEXT_STATE {
                     walk_ctx_op(&mut st, &mut stack, p(2));
                 }
@@ -6537,7 +6552,7 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
         run.handover_bounds = f.checked;
-        if run_end == end {
+        if f.checked && run_end == end {
             super::native_pass::handover::split_chunk_plan(f.fence_epoch);
         }
         if obs::enabled(obs::group::LOWER) {
@@ -7987,6 +8002,11 @@ impl Cp {
     /// The scan of `scan_through` (`whole`: also through runs the parallel
     /// workers would record): the commands, why it ended, its nanoseconds.
     fn scan_commands(&self, f: &Fetched, from: u64, end: u64, whole: bool, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
+        if f.checked { self.scan_commands_in::<true>(f, from, end, whole, want_gfx) }
+        else { self.scan_commands_in::<false>(f, from, end, whole, want_gfx) }
+    }
+
+    fn scan_commands_in<const CHECKED: bool>(&self, f: &Fetched, from: u64, end: u64, whole: bool, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
         use super::ahead::{END_ARGS, END_BUFFER, END_HEADER, END_INVALID, END_MAX, END_PREDICATED};
         const WAIT_SCAN_MAX: usize = 1024;
         let t0 = Instant::now();
@@ -8032,7 +8052,7 @@ impl Cp {
                 break;
             }
             let h = f.rd(cur);
-            if f.checked && !planner_packet_fits(cur, end, h) {
+            if CHECKED && !planner_packet_fits(cur, end, h) {
                 why = END_BUFFER;
                 break;
             }
@@ -8065,7 +8085,7 @@ impl Cp {
                 break;
             }
             let at = cur;
-            let p = |i: u64| planner_word(&f, at, n, i);
+            let p = |i: u64| planner_word::<CHECKED>(f, at, n, i);
             let set = |v: &mut Vec<u32>, first: u32| {
                 for i in 1..n {
                     if let Some(r) = v.get_mut((first + (i - 1) as u32) as usize) {
@@ -8258,7 +8278,7 @@ impl Cp {
             cmds.truncate(run_first);
         }
         *self.scan_regs.borrow_mut() = (sh, ctx);
-        if cur == end && from < end && why == END_BUFFER {
+        if CHECKED && cur == end && from < end && why == END_BUFFER {
             super::native_pass::handover::bounded_lookahead(f.fence_epoch);
         }
         (cmds, why, t0.elapsed().as_nanos() as u64)
@@ -8617,7 +8637,7 @@ impl Cp {
                 return Err("packet outside guest memory");
             }
             let at = cur;
-            let p = |i: u64| planner_word(&f, at, n, i);
+            let p = |i: u64| f.rd(at + 4 * (1 + i));
             if Self::walk_packet::<false>(w, opcode, n, at, &p)? {
                 return Ok(true);
             }
@@ -9335,8 +9355,9 @@ impl Cp {
             let Some(item) = Occurrence::new(submission, ordinal, start, !replay && start == base) else { return false; };
             item
         };
-        if replay && super::tune::ingest_scout() != 0 {
-            super::scout::state_jumped();
+        if replay {
+            self.clear_handover_plans();
+            if super::tune::ingest_scout() != 0 { super::scout::state_jumped(); }
         }
         self.run_body::<true>(start, remaining, Some(&mut occurrence));
         if self.rewind_sub.is_some_and(|(sub, buf, _)| sub == self.sub_index && buf == ordinal)
@@ -11957,6 +11978,12 @@ impl Cp {
     /// the walk passed that were not released.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scout_buffer(&mut self, w: &mut WalkState, sub: u64, buf: usize, addr: u64, size: u32, from: u64, fence: Option<u64>, waits: &mut Vec<(u64, bool, u32, u64, u64)>) -> ScoutStop {
+        if fence.is_some() { self.scout_buffer_in::<true>(w, sub, buf, addr, size, from, fence, waits) }
+        else { self.scout_buffer_in::<false>(w, sub, buf, addr, size, from, fence, waits) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scout_buffer_in<const CHECKED: bool>(&mut self, w: &mut WalkState, sub: u64, buf: usize, addr: u64, size: u32, from: u64, fence: Option<u64>, waits: &mut Vec<(u64, bool, u32, u64, u64)>) -> ScoutStop {
         let real_end = addr + 4 * size as u64;
         let end = fence.unwrap_or(real_end);
         let handover_generation = fence.map(|_| super::scout::generation());
@@ -11967,19 +11994,20 @@ impl Cp {
         if from < addr || from > end {
             return ScoutStop::Break("position outside its buffer");
         }
-        let mut f = if fence.is_some() {
-            // The scout must not snapshot even opaque bytes past the fence.
-            // It never changes the main CP's fetch source.
-            Fetched::new(addr, ((end - addr) / 4) as u32)
+        let mut f = if CHECKED {
+            // Copy at most the scout's prefix and retain the original
+            // size threshold for live buffers.
+            let words = if size <= FETCH_DWORDS { ((end - addr) / 4) as u32 } else { 0 };
+            Fetched::new(addr, words)
         } else {
             Fetched::new(addr, size)
         };
-        f.checked = fence.is_some();
-        let big = f.words.is_empty() && (fence.is_none() || size as usize > FETCH_DWORDS as usize);
+        f.checked = CHECKED;
+        let big = f.words.is_empty();
         let mut cur = from;
         while cur < end {
             let h = f.rd(cur);
-            if fence.is_some() && !planner_packet_fits(cur, end, h) {
+            if CHECKED && !planner_packet_fits(cur, end, h) {
                 return ScoutStop::Fence;
             }
             match h >> 30 {
@@ -12005,7 +12033,7 @@ impl Cp {
                 return ScoutStop::Break("packet overruns its buffer");
             }
             let at = cur;
-            let p = |i: u64| planner_word(&f, at, n, i);
+            let p = |i: u64| planner_word::<CHECKED>(&f, at, n, i);
             let skip = self.par_skip.0 == end && cur < self.par_skip.1;
             if !skip && big && is_command(opcode) && h & 1 == 0 && super::par::workers() > 0 && !super::capture::capturing() {
                 if let Some(plan) = self.scout_plan(&f, w, sub, buf, cur, end, handover_generation, waits) {
@@ -12174,7 +12202,7 @@ impl Cp {
         let spec = plan.check.spec;
         if plan.end != end || f.checked && (
             plan.scan.run_end > end || plan.check.range.1 > end
-                || plan.handover_generation.is_some_and(|gen| gen != super::scout::generation())
+                || plan.handover_generation.is_some_and(|generation| generation != super::scout::generation())
         ) {
             sc::note_rej(sc::R_END, spec);
             return None;
@@ -12256,6 +12284,16 @@ impl Cp {
     /// command processor's own scan later than the plan, so the plan is refused.
     fn scout_end_wait_fails(&mut self, f: &Fetched, chk: &ScoutCheck) -> bool {
         let Some((at, wide)) = chk.end_wait else { return true };
+        if f.checked {
+            if at.checked_add(4).is_none_or(|next| next > chk.range.1) { return false; }
+            let header = f.rd(at);
+            let expected = if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM };
+            if header >> 30 != 3 || (header >> 8) & 0xff != expected
+                || !planner_packet_fits(at, chk.range.1, header)
+            {
+                return false;
+            }
+        }
         let p = |i: u64| f.rd(at + 4 * (1 + i));
         let a = addr64(p(1), p(2));
         if valid(a, 8) {

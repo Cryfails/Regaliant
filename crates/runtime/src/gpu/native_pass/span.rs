@@ -699,11 +699,12 @@ impl Book {
 
     fn cancel(&self, producer: u64, reason: Reject) -> bool {
         let mut nested = false;
+        let current = capture_generation();
         for slot in self.open_slots(producer) {
             if let Some(item) = slot.take_if(|item| item.id.producer == producer) {
-                nested |= item.handover;
-                if let Some(attempt) = &item.attempt {
-                    attempt.preseal(handover_reason(reason));
+                if item.handover && item.reset == current {
+                    nested = true;
+                    preseal(&item.attempt, reason);
                 }
                 if let Some(sample) = item.sample {
                     sample.reject(reason);
@@ -1546,9 +1547,9 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 
 #[inline(always)]
 pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
-    if queue != crate::gpu::GFX
-        || GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0
-    {
+    if queue != crate::gpu::GFX { return false; }
+    let gate = GATE.load(Relaxed);
+    if gate & (ADMISSION | ACTIVE_WALKS) == 0 {
         return false;
     }
     if entries > MAX_SUBMIT_ENTRIES {
@@ -1560,6 +1561,7 @@ pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
         return false;
     }
     CLOSED_PENDING.load(Acquire) != 0
+        || gate & HANDOVER != 0 && gate & ACTIVE_WALKS != 0
 }
 
 pub(super) fn accepted_extents(buffers: &[(u64, u32)], entries: &[SubmitEntry]) -> Vec<(usize, u32, Range<u64>)> {
@@ -1592,6 +1594,16 @@ pub(in crate::gpu) fn seal_submission(
     let reset = OPEN_RESET.load(Acquire);
     let mapping = MAP_GEN.load(Acquire);
     let accepted = accepted_extents(buffers, entries);
+    if handover_active() && let Some(producer) = producer() {
+        for slot in book.open_slots(producer) {
+            if let Some(open) = slot.take_if(|open| {
+                open.handover && open.id.producer == producer && open.reset == reset
+                    && accepted.iter().any(|(_, _, range)| range.contains(&open.cursor.up))
+            }) {
+                preseal(&open.attempt, Reject::Unmatched);
+            }
+        }
+    }
     let mut spans = Vec::new();
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
@@ -1631,7 +1643,7 @@ pub(in crate::gpu) fn seal_submission(
             continue;
         }
         if let Some(id) = walk.construction {
-            if !handover::construction_is_live(id) {
+            if !id.contains_submission(range) || !handover::construction_is_live(id) {
                 reject(Reject::Grow);
                 continue;
             }
@@ -1731,6 +1743,14 @@ pub(super) fn exclusive_spans(spans: &[Sealed]) -> Vec<bool> {
         start = end;
     }
     exclusive
+}
+
+#[cfg(test)]
+pub(super) fn fixture_exposure_refused(range: Range<u64>) -> bool {
+    let book = Book::new();
+    let before = book.writer_next.load(Relaxed);
+    note_exposure(&book, range.start, None, WriterKind::PayloadAddress);
+    book.scan_writers(before, book.writer_next.load(Relaxed), &range, None).error == Some(Reject::LateFill)
 }
 
 #[cfg(test)]

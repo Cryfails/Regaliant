@@ -56,6 +56,12 @@ pub(super) struct Construction {
     invalidated: u64,
 }
 
+impl Construction {
+    pub(super) fn contains_submission(self, range: &Range<u64>) -> bool {
+        range.start & 3 == 0 && self.begin <= range.start && range.end <= self.end
+    }
+}
+
 struct Intent {
     id: Construction,
     confirmed: bool,
@@ -126,11 +132,21 @@ impl ConstructionBook {
         self.by_backing.get(&id.begin).is_some_and(|entry| entry.confirmed && entry.id == id)
     }
 
-    fn complete_write(&mut self, object: Option<u64>, start: u64, bytes: u64, op: WriteOp, invalidated: u64) {
-        let Some(end) = start.checked_add(bytes).filter(|&end| end > start) else { return };
-        let Some((_, intent)) = self.by_backing.range(..=start).next_back() else { return };
+    fn prepare_write(&self, object: Option<u64>, start: u64, bytes: u64, op: WriteOp, invalidated: u64) -> Option<WriteTicket> {
+        let end = start.checked_add(bytes).filter(|&end| end > start)?;
+        let (_, intent) = self.by_backing.range(..=start).next_back()?;
         let id = intent.id;
-        if end > id.end || id.invalidated != invalidated || object.is_some_and(|o| o != id.object) { return; }
+        if end > id.end || id.invalidated != invalidated || object.is_some_and(|o| o != id.object) {
+            return None;
+        }
+        Some(WriteTicket { id, start, end, op })
+    }
+
+    fn complete_write(&mut self, write: WriteTicket, invalidated: u64) {
+        let WriteTicket { id, start, end, op } = write;
+        if id.invalidated != invalidated || self.by_backing.get(&id.begin).is_none_or(|entry| entry.id != id) {
+            return;
+        }
         if self.receipts.len() == WRITE_CAP { self.receipts.pop_front(); }
         self.receipts.push_back(WriteReceipt { id, start, end, op, sequence: super::span::serial() });
     }
@@ -179,9 +195,22 @@ pub(super) fn construction_is_live(id: Construction) -> bool {
         && super::span::mapping_unchanged(id.mapping, id.begin..id.end)
 }
 
-pub(crate) fn complete_write(object: Option<u64>, start: u64, bytes: u64, op: WriteOp) {
-    if let Some(mut book) = CONSTRUCTIONS.try_lock() {
-        book.complete_write(object, start, bytes, op, INVALIDATED.load(Acquire));
+pub(crate) struct WriteTicket {
+    id: Construction,
+    start: u64,
+    end: u64,
+    op: WriteOp,
+}
+
+pub(crate) fn prepare_write(object: Option<u64>, start: u64, bytes: u64, op: WriteOp) -> Option<WriteTicket> {
+    CONSTRUCTIONS.try_lock()?.prepare_write(object, start, bytes, op, INVALIDATED.load(Acquire))
+}
+
+impl WriteTicket {
+    pub(crate) fn complete(self) {
+        if let Some(mut book) = CONSTRUCTIONS.try_lock() {
+            book.complete_write(self, INVALIDATED.load(Acquire));
+        }
     }
 }
 
@@ -216,19 +245,18 @@ fn hash(
         let mut scratch = scratch.try_borrow_mut().map_err(|_| HashError::Unreadable)?;
         let mut address = range.start;
         let mut value = super::super::BUFFER_HASH_SEED;
+        let mut image_changed = false;
         while address < range.end {
             let n = (range.end - address).min(SCRATCH_BYTES as u64) as usize;
             read(address, &mut scratch[..n])?;
             for (i, word) in scratch[..n].chunks_exact(4).enumerate() {
                 let word = u32::from_le_bytes(word.try_into().unwrap());
-                if image.is_some_and(|words| words[((address - range.start) / 4) as usize + i] != word) {
-                    return Err(HashError::ExecutionImage);
-                }
+                image_changed |= image.is_some_and(|words| words[((address - range.start) / 4) as usize + i] != word);
                 value = super::super::fold_buffer_hash(value, word);
             }
             address += n as u64;
         }
-        Ok(value)
+        if image_changed { Err(HashError::ExecutionImage) } else { Ok(value) }
     })
 }
 
@@ -605,7 +633,7 @@ impl Drop for Occurrence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::span::{SubmitEntry, accepted_extents, exclusive_spans, fixture_marker};
+    use super::super::span::{SubmitEntry, accepted_extents, exclusive_spans, fixture_exposure_refused, fixture_marker};
     use crate::gpu::{GFX, cp::planner_packet_fits};
 
     const BASE: u64 = 0x1000;
@@ -662,15 +690,19 @@ mod tests {
         book.intent(id);
         let mut bytes = [0, 0, 0, 0, NOP];
         bytes[1..3].copy_from_slice(&[123, 456]);
-        book.complete_write(None, BASE + 4, 8, WriteOp::Address, 0);
+        let write = book.prepare_write(None, BASE + 4, 8, WriteOp::Address, 0).unwrap();
+        book.complete_write(write, 0);
         bytes[3] = 10;
-        book.complete_write(None, BASE + 12, 4, WriteOp::CountSet, 0);
+        let write = book.prepare_write(None, BASE + 12, 4, WriteOp::CountSet, 0).unwrap();
+        book.complete_write(write, 0);
         bytes[3] += 5;
-        book.complete_write(None, BASE + 12, 4, WriteOp::CountAdd, 0);
+        let write = book.prepare_write(None, BASE + 12, 4, WriteOp::CountAdd, 0).unwrap();
+        book.complete_write(write, 0);
         bytes[4] = 0xc0000000;
-        book.complete_write(Some(id.object), BASE + 16, 4, WriteOp::PacketCopy, 0);
-        book.complete_write(Some(id.object + 1), BASE + 16, 4, WriteOp::PacketCopy, 0);
-        book.complete_write(None, BASE + 16, 0, WriteOp::Address, 0);
+        let write = book.prepare_write(Some(id.object), BASE + 16, 4, WriteOp::PacketCopy, 0).unwrap();
+        book.complete_write(write, 0);
+        assert!(book.prepare_write(Some(id.object + 1), BASE + 16, 4, WriteOp::PacketCopy, 0).is_none());
+        assert!(book.prepare_write(None, BASE + 16, 0, WriteOp::Address, 0).is_none());
         let receipts: Vec<_> = book.receipts.iter().map(|r| (r.id, r.start, r.end, r.op)).collect();
         assert_eq!(receipts, [
             (id, BASE + 4, BASE + 12, WriteOp::Address),
@@ -695,7 +727,10 @@ mod tests {
         let second = construction(3);
         book.intent(first);
         assert_eq!(book.confirm(first.object, first.begin..first.end, 1, 0), Some(first));
+        let stale = book.prepare_write(None, BASE + 4, 8, WriteOp::Address, 0).unwrap();
         book.intent(second);
+        book.complete_write(stale, 0);
+        assert!(book.receipts.is_empty());
         assert!(!book.contains(first));
         assert_eq!(book.confirm(first.object, first.begin..first.end, 2, 0), None);
         assert_eq!(book.confirm(first.object, first.begin..first.end, 1, 0), Some(second));
@@ -717,6 +752,7 @@ mod tests {
 
     #[test]
     fn retained_pointer_and_preseal_fill_need_no_write_receipt() {
+        assert!(fixture_exposure_refused(BASE..BASE + 12));
         for filled in [false, true] {
             let score = test_score();
             let mut words = [STATE, 0, 4];
@@ -759,6 +795,7 @@ mod tests {
         }
         assert_eq!(hash_words(&[STATE], BASE..BASE + 12, None), Err(HashError::Unreadable));
         assert_eq!(hash_words(&[STATE], BASE + 1..BASE + 4, None), Err(HashError::InvalidRange));
+        assert_eq!(hash_words(&[], BASE..BASE, None), Err(HashError::InvalidRange));
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -820,7 +857,21 @@ mod tests {
             marker(&words, BASE + 16..BASE + 28, &score),
             marker(&words, BASE + 28..end, &score),
         ]);
-        assert!(planner_packet_fits(entry, end, STATE));
+        let plan = |limit| {
+            let mut at = BASE;
+            let mut headers = Vec::new();
+            while at < limit {
+                let header = words[((at - BASE) / 4) as usize];
+                if !planner_packet_fits(at, limit, header) { break; }
+                headers.push(at);
+                at += if header == NOP { 4 } else { 4 * (u64::from((header >> 16) & 0x3fff) + 2) };
+            }
+            headers
+        };
+        let unfenced = plan(end);
+        assert!(unfenced.contains(&entry));
+        let prefix = plan(submission.first_entry(0, BASE).unwrap());
+        assert_eq!(prefix, [BASE]);
         assert!(!planner_packet_fits(entry, entry, STATE));
         assert!(!planner_packet_fits(entry, BASE + 12, STATE));
         assert!(!planner_packet_fits(entry, end, 0xc0003800)); // Short multi-draw payload.

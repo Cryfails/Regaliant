@@ -61,7 +61,7 @@ const PASSED_LOG: usize = 16;
 const HELD_RING: usize = 4096;
 /// Runs one hold request carries (`hold_by_host`).
 pub const HOLD_RUNS: usize = 1024;
-const MAGIC: u64 = 0x6473_706f_7274_4833; // "dsportH3"
+const MAGIC: u64 = 0x6473_706f_7274_4834; // "dsportH4"
 
 /// The shared mapping.
 #[repr(C)]
@@ -142,6 +142,7 @@ struct Shared {
     /// the host adds a line there when the game ends at an exception nothing handled.
     log_path_len: AtomicU32,
     log_path: [std::sync::atomic::AtomicU16; 520],
+    walk_copy_ip: AtomicU64,
 }
 
 /// dsport's view of the mapping (hosted), or null.
@@ -601,6 +602,37 @@ pub fn armed(a: u64) -> bool {
     shared().and_then(|s| bit(s, a, false)).is_some_and(|(w, m)| w.load(Ordering::Acquire) & m != 0)
 }
 
+/// Every examined page belongs to the caller's checked guest extent.
+pub(crate) fn range_armed(start: u64, end: u64) -> bool {
+    let Some(s) = shared() else { return false };
+    let mut page = start & !(PAGE - 1);
+    while page < end {
+        let word = page & !(64 * PAGE - 1);
+        let next = end.min(word + 64 * PAGE);
+        if let Some((bits, _)) = bit(s, page, false) {
+            let lo = (page - word) / PAGE;
+            let hi = (next - word).div_ceil(PAGE);
+            let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
+            if bits.load(Ordering::Acquire) & mask != 0 {
+                return true;
+            }
+        }
+        page = next;
+    }
+    false
+}
+
+pub(crate) fn register_walk_copy(ip: u64) -> bool {
+    if let Some(s) = shared() {
+        s.walk_copy_ip.store(ip, Ordering::Release);
+        true
+    } else {
+        // If the debugger failed to share its state, it cannot forward a
+        // probe fault without first trying to service it as a title fault.
+        std::env::var_os("DS_HOSTED").is_none()
+    }
+}
+
 /// Guest [base, base+len) changed its mapping or protection: its pages are
 /// no longer armed (bits cleared, protection left as the change set it).
 pub fn forget(base: u64, len: u64) {
@@ -1026,6 +1058,17 @@ pub fn run_host() -> ! {
                 let e = ev.u.Exception;
                 let rec = e.ExceptionRecord;
                 let exc = rec.ExceptionCode as u32;
+                // A read racing a protection change must fail without the
+                // debugger unarming, retrying, or servicing the guest page.
+                if e.dwFirstChance != 0 && rec.NumberParameters >= 2
+                    && crate::mem::walk_read_fault(exc, rec.ExceptionInformation[0] as u64)
+                    && s.walk_copy_ip.load(Ordering::Acquire) == rec.ExceptionAddress as u64
+                {
+                    s.events[kind].fetch_add(1, Ordering::Relaxed);
+                    s.event_ns[kind].fetch_add(t_event.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+                    continue;
+                }
                 let (write, addr) = (rec.ExceptionInformation[0] == 1, rec.ExceptionInformation[1] as u64);
                 let held = exc == 0xC000_0005 && e.dwFirstChance != 0 && is_held(s, addr);
                 let armed = exc == 0xC000_0005 && e.dwFirstChance != 0 && bit(s, addr, false).is_some_and(|(w, m)| w.load(Ordering::Acquire) & m != 0);

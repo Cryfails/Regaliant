@@ -73,6 +73,7 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
 }
 
 pub(crate) fn install_ready() {
+    crate::mem::enable_walk_copy();
     span::install();
     super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
     INSTALLED.store(true, Ordering::Release);

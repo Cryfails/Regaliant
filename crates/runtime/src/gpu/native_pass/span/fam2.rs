@@ -268,7 +268,7 @@ impl Span {
         self.outcome.store(SEALED_STATE, Relaxed);
     }
 
-    fn rejected(&self) {
+    pub(super) fn rejected(&self) {
         self.outcome.store(REJECTED_STATE, Relaxed);
     }
 }
@@ -800,9 +800,9 @@ mod tests {
         join[J_ROWS_2] = 6;
         join[J_DRAWS] = 12;
         let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(800), join });
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=1");
-        assert_eq!(lines[1], "NPASS FAM2 SHARE label=L fam2_draws_per_flip=12.500 all_draws_per_flip=100.000 share=0.125000 spans_per_flip=20.000 rows_per_flip=100.000");
+        let rows: Vec<_> = text.lines().collect();
+        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=1");
+        assert_eq!(rows[1], "NPASS FAM2 SHARE label=L fam2_draws_per_flip=12.500 all_draws_per_flip=100.000 share=0.125000 spans_per_flip=20.000 rows_per_flip=100.000");
         assert_eq!(share(0, 0), None);
         assert_eq!(share(1, 4), Some(0.25));
         let none = lines("L", &Totals { flips: 8, cut: false, cumulative: [0; FIELDS], all_draws: None, join: [0; J_FIELDS] });

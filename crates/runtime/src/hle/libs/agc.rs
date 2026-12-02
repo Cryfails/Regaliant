@@ -154,6 +154,22 @@ static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// instance-offset slots (`instance_offset_slot`) hold while it is unchanged.
 static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+use crate::gpu::native_observe as publish_obs;
+use crate::gpu::native_observe::code::{disposition as shader_disposition, publication};
+
+// Advanced only while the existing SHADERS guard is held. REGISTRATIONS
+// is allocated before the guard and can disagree with the insert order.
+static OBS_SHADER_INSERT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn observe_shader_create_gap(reason: u64, base: u64, bytes: u64, create: &[u64]) {
+    let id = publish_obs::emit_history(publish_obs::Tag::Gap, 0, [
+        reason, publish_obs::U, publish_obs::code::kind::HOST_HELPER, publish_obs::U, publish_obs::U, base, bytes, publish_obs::U,
+    ]);
+    if id != 0 {
+        publish_obs::words(id, publication::SHADER_CREATE, create);
+    }
+}
+
 /// Code size of the program at `addr` (from its shader object), if known.
 pub fn shader_code_size(addr: u64) -> Option<usize> {
     SHADERS.lock().get(&addr).map(|&(_, n, _, _)| n).filter(|&n| n > 0 && n < 1 << 20)
@@ -421,13 +437,24 @@ sysv! {
     /// the program-address registers; returns the object through `out`.
     fn sceAgcCreateShader(out: *mut u64, h: u64, code: u64) -> i32 {
         use shader::*;
-        if out.is_null() || h == 0 || code == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        let observe = publish_obs::level() != 0;
+        let failed = |stage| {
+            observe_shader_create_gap(publication::SHADER_CREATE_FAILED, code, publish_obs::U, &[
+                h, stage, publish_obs::U, publish_obs::U, shader_disposition::FAILED,
+            ]);
+        };
+        if out.is_null() || h == 0 || code == 0 {
+            if observe { failed(publish_obs::U); }
+            return ERR_INVALID_SHADER_PROGRAM;
+        }
         if rd32(h) != MAGIC || rd32(h + 4) != VERSION {
             crate::error!("agc: shader object {h:#x} has magic {:#x} version {:#x}", rd32(h), rd32(h + 4));
+            if observe { failed(publish_obs::U); }
             return ERR_INVALID_SHADER_PROGRAM;
         }
         if code & 0xFF != 0 {
             crate::error!("agc: shader code {code:#x} is not 256-byte aligned");
+            if observe { failed(publish_obs::U); }
             return ERR_INVALID_SHADER_PROGRAM;
         }
         for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
@@ -440,6 +467,7 @@ sysv! {
         }
         wr64(h + CODE, code);
         let stage = *((h + TYPE) as *const u8);
+        let mut programmed_addr = publish_obs::U;
         if let Some(lo_reg) = program_register(stage) {
             let regs = rd64(h + SH_REGS);
             let n = *((h + NUM_SH) as *const u8) as u64;
@@ -453,11 +481,13 @@ sysv! {
                     *((e + 4) as *mut u32) = (addr >> 8) as u32;
                     *((e + 12) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
                     patched = true;
+                    if observe { programmed_addr = addr; }
                     break;
                 }
             }
             if !patched {
                 crate::error!("agc: shader {h:#x} (stage {stage}) has no program address register pair {lo_reg:#x}");
+                if observe { failed(u64::from(stage)); }
                 return ERR_INVALID_SHADER_PROGRAM;
             }
         }
@@ -471,10 +501,36 @@ sysv! {
                 let e = regs + 8 * i;
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
-                    let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr);
+                    let code_bytes = u64::from(rd32(h + SHADER_SIZE));
+                    let size = (code + code_bytes).saturating_sub(addr);
                     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
+                    let mut shaders = SHADERS.lock();
+                    let previous = shaders.insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
+                    let commit = observe.then(|| {
+                        let order = OBS_SHADER_INSERT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        (order, previous.map_or(0, |(_, _, _, registration)| registration))
+                    });
+                    drop(shaders);
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if let Some((order, previous)) = commit {
+                        // Registration scans for the low register alone. Require
+                        // the actual relocated pair and a nonempty in-bounds range.
+                        if addr == programmed_addr && addr >= code && code.checked_add(code_bytes).is_some()
+                            && size != 0 && crate::gpu::cp::valid(addr, size)
+                        {
+                            let id = publish_obs::emit(publish_obs::Tag::Publish, 0, [
+                                publication::SHADER, h, r, addr, size, u64::from(stage), code, addr - code,
+                            ]);
+                            if id != 0 {
+                                publish_obs::words(id, publication::SHADER_INSERT, &[order, shader_disposition::COMPLETE, previous]);
+                            }
+                        } else {
+                            observe_shader_create_gap(publication::SHADER_RANGE_INVALID, addr, size, &[
+                                h, u64::from(stage), r, order, shader_disposition::COMPLETE,
+                                code, previous, programmed_addr,
+                            ]);
+                        }
+                    }
                     if matches!(stage, 1 | 2) && crate::gpu::tune::precompile() > 0 {
                         crate::gpu::precompile::created_graphics(addr);
                     }
@@ -490,6 +546,10 @@ sysv! {
                     break;
                 }
             }
+        } else if observe {
+            observe_shader_create_gap(publication::SHADER_STAGE_UNREGISTERED, code, publish_obs::U, &[
+                h, u64::from(stage), publish_obs::U, publish_obs::U, shader_disposition::COMPLETE,
+            ]);
         }
         *out = h;
         0

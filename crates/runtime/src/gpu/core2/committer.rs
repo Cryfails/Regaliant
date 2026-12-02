@@ -91,6 +91,76 @@ pub fn c42_report(flips: f64) -> String {
     if holder.is_empty() { line } else { format!("{line}; {holder}") }
 }
 
+/// Lane PUSH (`tune core2_push` 1 and up, counting): the committer's push phase by part (TSC cycles), and the
+/// pre-resolve batch-slot waits. Parts: deps, pre-resolve record, pre-resolve submit, forward publish,
+/// `push_packed`, adopt; then pieces pushed, pre-resolves, slot wait ns, slot waits.
+static PU: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+const PU_DEPS: usize = 0;
+const PU_PREREC: usize = 1;
+const PU_PRESUB: usize = 2;
+const PU_FWD: usize = 3;
+const PU_PP: usize = 4;
+const PU_ADOPT: usize = 5;
+const PU_PIECES: usize = 6;
+const PU_PRES: usize = 7;
+const PU_WAIT_NS: usize = 8;
+const PU_WAIT_N: usize = 9;
+
+/// Adds the cycles since `*mark` to push part `i` and moves the mark to now.
+#[inline]
+fn pu_part(i: usize, mark: &mut u64) {
+    let t = tsc();
+    PU[i].fetch_add(t.wrapping_sub(*mark), Ordering::Relaxed);
+    *mark = t;
+}
+
+/// Lane PUSH for the `core2` line. Empty while `core2_push` is 0 and nothing was counted.
+pub fn push_report(flips: f64, hz: f64) -> String {
+    let c = |i: usize| PU[i].load(Ordering::Relaxed);
+    let s = exec::push_split();
+    let lvl = super::super::tune::core2_push();
+    if lvl == 0 && (0..10).all(|i| c(i) == 0) && s.iter().all(|&v| v == 0) {
+        return String::new();
+    }
+    let ms = |cyc: u64| cyc as f64 * 1e3 / hz / flips;
+    let per = |n: u64| n as f64 / flips;
+    let mut line = format!(
+        "push ms a flip by part (tune core2_push {}): deps {:.3}, pre-resolve record {:.3}, pre-resolve submit {:.3}, forward {:.3}, push_packed {:.3} (push_batch {:.3}, batch notes {:.3}, mailbox {:.3}), adopt {:.3}; pre-resolve slot waits ms a flip {:.3} in {:.1} waits; pieces pushed a flip {:.1}, batches pushed a flip {:.1} (pieces with 1 batch {:.1}, 2 {:.1}, 3-4 {:.1}, 5+ {:.1}); pre-resolves a flip {:.1}",
+        lvl,
+        ms(c(PU_DEPS)),
+        ms(c(PU_PREREC)),
+        ms(c(PU_PRESUB)),
+        ms(c(PU_FWD)),
+        ms(c(PU_PP)),
+        ms(s[exec::PS_PB]),
+        ms(s[exec::PS_NOTE]),
+        ms(s[exec::PS_MAIL]),
+        ms(c(PU_ADOPT)),
+        c(PU_WAIT_NS) as f64 / 1e6 / flips,
+        per(c(PU_WAIT_N)),
+        per(c(PU_PIECES)),
+        per(s[exec::PS_BATCHES]),
+        per(s[exec::PS_H1]),
+        per(s[exec::PS_H2]),
+        per(s[exec::PS_H34]),
+        per(s[exec::PS_H5]),
+        per(c(PU_PRES))
+    );
+    if lvl == 2 || lvl == 4 || s[exec::PS_SIDE_MADE] != 0 || s[exec::PS_SIDE_WAIT_N] != 0 || s[exec::PS_SIDE_REFUSED] != 0 {
+        line.push_str(&format!(
+            "; side slots made {}, side slot waits ms a flip {:.3} in {:.1}, refused {}",
+            s[exec::PS_SIDE_MADE],
+            s[exec::PS_SIDE_WAIT_NS] as f64 / 1e6 / flips,
+            per(s[exec::PS_SIDE_WAIT_N]),
+            s[exec::PS_SIDE_REFUSED]
+        ));
+    }
+    if lvl == 3 || lvl == 4 || s[exec::PS_HELD] != 0 || s[exec::PS_GIVEN] != 0 {
+        line.push_str(&format!("; wakes held a flip {:.1}, given {:.1}", per(s[exec::PS_HELD]), per(s[exec::PS_GIVEN])));
+    }
+    line
+}
+
 fn sc_add(i: usize, t0: u64) {
     SC_CYCLES[i].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
 }
@@ -210,10 +280,11 @@ pub fn reset() {
     for c in SC_CYCLES.iter().chain(RC_PARTS.iter()).chain([&SUBMIT_CALLS, &SUBMIT_EMPTY, &SC_DISAGREE, &SUBMIT_EMPTY_CYC]) {
         c.store(0, Ordering::Relaxed);
     }
-    for c in C42.iter() {
+    for c in C42.iter().chain(PU.iter()) {
         c.store(0, Ordering::Relaxed);
     }
     exec::c42x_reset();
+    exec::push_split_reset();
 }
 
 /// K6 for the `core2` line: the time of the submits on an empty open batch (their count is in
@@ -833,7 +904,9 @@ impl Committer {
         // pushed (a barrier piece that recorded no command left no open batch to carry it), and, while
         // the latest CP effect with a write is not done, that batch waits for it on the GPU (the cpu_fx
         // rule): the recorded batches are not ordered after it otherwise.
+        let lvl = super::super::tune::core2_push();
         let tpu = tsc();
+        let mut pu_t = tpu;
         if packed.has_batches() {
             if packed.add_deps(cp.core2_take_deps()) {
                 planner::note_deps_moved();
@@ -853,19 +926,51 @@ impl Committer {
         }
         // (Lane DCL: the clears the commit took for the piece, deferred or S4, come before its batches: recorded by the
         // committer's executor between batches and submitted alone. With none, nothing here runs.)
+        if lvl != 0 {
+            pu_part(PU_DEPS, &mut pu_t);
+            PU[PU_PIECES].fetch_add(1, Ordering::Relaxed);
+        }
         if !pre_clears.is_empty() {
-            cp.core2_pre_resolve(std::mem::take(&mut pre_clears));
-            cp.core2_submit();
+            let clears = std::mem::take(&mut pre_clears);
+            if lvl == 0 {
+                cp.core2_pre_resolve(clears);
+                cp.core2_submit();
+            } else {
+                // (Counting: the slot waits this thread made over the pre-resolve and its submit.)
+                let w0 = exec::c42_slot();
+                if lvl == 2 || lvl == 4 {
+                    cp.core2_pre_resolve_submit(clears);
+                    pu_part(PU_PREREC, &mut pu_t);
+                } else {
+                    cp.core2_pre_resolve(clears);
+                    pu_part(PU_PREREC, &mut pu_t);
+                    cp.core2_submit();
+                    pu_part(PU_PRESUB, &mut pu_t);
+                }
+                let w1 = exec::c42_slot();
+                PU[PU_WAIT_NS].fetch_add(w1.0.wrapping_sub(w0.0), Ordering::Relaxed);
+                PU[PU_WAIT_N].fetch_add(w1.1.wrapping_sub(w0.1), Ordering::Relaxed);
+                PU[PU_PRES].fetch_add(1, Ordering::Relaxed);
+            }
         }
         {
             let _who = exec::who_scope(Who::Piece(p.id));
             // The forward entries its writes ended go, before its batches are queued (`forward::
             // submitted` dates the entries the push adds; a recorder adds none).
             super::super::forward::publish_chunk(out.fwd.take(), || std::borrow::Cow::Borrowed(&out.writes.gpu), |_| 0);
+            if lvl != 0 {
+                pu_part(PU_FWD, &mut pu_t);
+            }
             let c42 = c42_mark();
             let (_, last) = super::super::exec::push_packed(packed);
             c42_add(C42_ELSE, c42);
+            if lvl != 0 {
+                pu_part(PU_PP, &mut pu_t);
+            }
             cp.core2_adopt(&state, last);
+            if lvl != 0 {
+                pu_part(PU_ADOPT, &mut pu_t);
+            }
         }
         ph_add(PH_PUSH, tpu);
         if serve {

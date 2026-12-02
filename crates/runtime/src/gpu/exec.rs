@@ -10151,6 +10151,41 @@ pub(super) fn rck_add(i: usize, v: u64) {
     RCK_N[i].fetch_add(v, Ordering::Relaxed);
 }
 
+// Lane PUSH (`tune core2_push` 1 and up, counting): `push_packed` by part (TSC cycles) and its batches, and the
+// side ring and held wakes of the higher levels.
+pub(super) const PS_PB: usize = 0;
+pub(super) const PS_NOTE: usize = 1;
+pub(super) const PS_BATCHES: usize = 2;
+pub(super) const PS_H1: usize = 3;
+pub(super) const PS_H2: usize = 4;
+pub(super) const PS_H34: usize = 5;
+pub(super) const PS_H5: usize = 6;
+pub(super) const PS_MAIL: usize = 7;
+pub(super) const PS_SIDE_MADE: usize = 8;
+pub(super) const PS_SIDE_WAIT_NS: usize = 9;
+pub(super) const PS_SIDE_WAIT_N: usize = 10;
+pub(super) const PS_HELD: usize = 11;
+pub(super) const PS_GIVEN: usize = 12;
+pub(super) const PS_SIDE_REFUSED: usize = 13;
+pub(super) const PS_N: usize = 14;
+static PUSH_SPLIT: [AtomicU64; PS_N] = [const { AtomicU64::new(0) }; PS_N];
+
+pub(super) fn ps_add(i: usize, v: u64) {
+    PUSH_SPLIT[i].fetch_add(v, Ordering::Relaxed);
+}
+
+/// Lane PUSH: the counters of `push_packed` and of the higher levels.
+pub(super) fn push_split() -> [u64; PS_N] {
+    std::array::from_fn(|i| PUSH_SPLIT[i].load(Ordering::Relaxed))
+}
+
+/// Lane PUSH: `profile reset`.
+pub(super) fn push_split_reset() {
+    for c in PUSH_SPLIT.iter() {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Where a committer walk may start (C3b): the entries ever pushed when a recorder's walk of the same
 /// ranges ended, and the epoch of the history then.
 #[derive(Clone, Copy)]
@@ -18181,12 +18216,16 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
     let count = p.batches.len();
     let mut gens: Vec<u32> = Vec::new();
     let census = super::runcensus::on();
+    // (Lane PUSH, counting: cycles in `push_batch`, in the whole loop body, and batches pushed.)
+    let ps_on = super::tune::core2_push() >= 1;
+    let (mut ps_pb, mut ps_loop, mut ps_n) = (0u64, 0u64, 0u64);
     for (b, ps) in p.batches {
         if super::shutting_down() {
             // Never submitted: free for reuse.
             seqs.push((b.slot, 0));
             continue;
         }
+        let ps_t_it = if ps_on { super::core2::tsc() } else { 0 };
         debug_assert!(b.fallback.is_none() && b.eager_action.is_none(), "a packed batch with CPU effects");
         let rc0 = census.then(std::time::Instant::now);
         let (cmd, fence, queries, bq) = (ps.cmd, ps.fence, ps.queries, ps.bq);
@@ -18236,6 +18275,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         let (fw_ups, fw_reads, fw_shaders) = if super::tune::fuse_war() != 0 { (b.fe2_up.clone(), b.fe2_reads.clone(), b.shaders.clone()) } else { (Vec::new(), Vec::new(), Vec::new()) };
         let (fw_snap, fw_bytes) = (b.fw_snap, b.fw_bytes);
         let bind = b.bind;
+        let ps_t_pb = if ps_on { super::core2::tsc() } else { 0 };
         let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &p.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
@@ -18243,6 +18283,9 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
             // (Deferred recording: `submit_specs` plays the lists.)
             Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, bind, name, ups: fw_ups, reads: fw_reads, shaders: fw_shaders, snap: fw_snap, snap_bytes: fw_bytes })
         });
+        if ps_on {
+            ps_pb += super::core2::tsc().wrapping_sub(ps_t_pb);
+        }
         let rc2 = rc1.map(|(b4, t)| (b4, t.elapsed().as_nanos() as u64, std::time::Instant::now()));
         if !b.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}] (closed): {}", p.name, b.watch_tags.join("; "));
@@ -18315,9 +18358,31 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         if let Some((b4, pu, t)) = rc2 {
             super::runcensus::note_commit_split(b4, pu, t.elapsed().as_nanos() as u64);
         }
+        if ps_on {
+            ps_loop += super::core2::tsc().wrapping_sub(ps_t_it);
+            ps_n += 1;
+        }
     }
     if count != 0 {
+        let ps_t_mb = if ps_on { super::core2::tsc() } else { 0 };
         p.mailbox.lock().push(Applied::Pushed { seqs, writes, batches: count, last });
+        if ps_on {
+            ps_add(PS_MAIL, super::core2::tsc().wrapping_sub(ps_t_mb));
+        }
+    }
+    if ps_on && ps_n != 0 {
+        ps_add(PS_PB, ps_pb);
+        ps_add(PS_NOTE, ps_loop.saturating_sub(ps_pb));
+        ps_add(PS_BATCHES, ps_n);
+        ps_add(
+            match ps_n {
+                1 => PS_H1,
+                2 => PS_H2,
+                3 | 4 => PS_H34,
+                _ => PS_H5,
+            },
+            1,
+        );
     }
     (first, last)
 }

@@ -276,7 +276,7 @@ fn unfocused_stretches_match_but_mixed_or_unsampled_do_not() {
     for stretch in wire::WINDOWS {
         writeln!(focus, "v06|{stretch}|1,0,3").unwrap();
     }
-    let decide = |text: &str| super::measure::read_focus(text, "v06", &[1; 5]);
+    let decide = |text: &str| super::measure::read_focus(text, "v06", super::Series::Normal, &[1; 5]);
     assert_eq!(decide(&focus), Some(false));
     assert_eq!(decide(&focus.replace("v06|O|1,0,3", "v06|O|1,1,3")), None);
     assert_eq!(decide(&focus.replace("v06|A3|1,0,3", "v06|A3|1,0,0")), None);
@@ -284,17 +284,17 @@ fn unfocused_stretches_match_but_mixed_or_unsampled_do_not() {
 
 #[test]
 fn a3_does_not_expand_counts_and_a3_drift_only_blocks_s_price() {
-    let cost = |sum_us: i64| super::measure::Cost {
-        n: 8, mean: sum_us as f64 / 8_000.0, interval_sum_us: Some(sum_us), ..Default::default()
+    let cost = |sum_us: u128| super::measure::Cost {
+        n: 8, mean: sum_us as f64 / 8_000.0, interval_sum_ticks: Some(sum_us), frequency: 1_000_000, ..Default::default()
     };
     let [a, o, a2, s, a3] = [160_000, 164_000, 160_000, 165_000, 180_000].map(cost);
-    let (_, _, o_delta, o_status) = super::bracket_price(&a, &o, &a2, 1.840750, true);
-    let (_, _, s_delta, s_status) = super::bracket_price(&a2, &s, &a3, 1.840750, true);
+    let (_, _, o_delta, o_status) = super::bracket_price(&a, &o, &a2, 1_840_750, true);
+    let (_, _, s_delta, s_status) = super::bracket_price(&a2, &s, &a3, 1_840_750, true);
     assert_eq!((o_delta, o_status), (0.5, "matched"));
     assert!(s_delta.is_nan());
     assert_eq!(s_status, "off_drift");
     let exact_ceiling = cost(160_000 + 14_726);
-    assert_eq!(super::bracket_price(&a, &o, &exact_ceiling, 1.840750, true).3, "matched");
+    assert_eq!(super::bracket_price(&a, &o, &exact_ceiling, 1_840_750, true).3, "matched");
 
     let controls = [[20; 8], [22; 8]];
     let a3_counts = [250; 8];
@@ -385,4 +385,80 @@ fn published_counter_identity_uses_both_local_residuals() {
     m.status[1][1] += 1;
     assert!(!super::reconcile_executor(&mut report, "4-2", "O", &m));
     assert!(report.contains("kind=draw,status_delta=11,accounted_delta=10,residual=1,status=insufficient"));
+}
+
+#[test]
+fn display_gate_compares_integer_sums_at_the_boundary() {
+    let cost = |ticks| super::measure::Cost {
+        n: 8, interval_sum_ticks: Some(ticks), frequency: 10_000_000, ..Default::default()
+    };
+    let off = [cost(900_000), cost(800_000), cost(700_000)];
+    assert_eq!(super::frame_ceiling(&cost(1_600_000), off.each_ref()).0, "pass");
+    assert_eq!(super::frame_ceiling(&cost(1_600_001), off.each_ref()).0, "fail");
+    assert_eq!(super::frame_ceiling(&cost(1_600_001), [&off[0], &off[1], &Default::default()]).0, "insufficient");
+}
+
+#[test]
+fn fixed_timing_survives_optional_flip_loss() {
+    let mut cap = measured_window();
+    cap.faults.insert("accepted_flip_sequence");
+    assert!(cap.rows.is_empty());
+    let csv = measured_csv(&cap);
+    assert_eq!(super::measure::Frames::from_csv(&csv, &cap).ok().unwrap().n, 8);
+    cap.faults.insert("contradictory_detail_flip");
+    assert_eq!(super::measure::Frames::from_csv(&csv, &cap).err(), Some("invalid_fixed_display_window"));
+}
+
+#[test]
+fn quiet_control_keeps_exact_receipts_without_count_brackets() {
+    let mut cap = measured_window();
+    cap.meta.version = 3;
+    cap.meta.level = 0;
+    cap.meta.quiet = true;
+    cap.meta.label = "Q0".into();
+    cap.meta.series = super::Series::Diagnostic;
+    for b in &mut cap.meta.boundaries {
+        b.samples = [U; 2];
+        b.width = U;
+        b.miss = 6;
+    }
+    cap.reference.clear();
+    let csv = measured_csv(&cap);
+    assert!(super::measure::reference(&cap).is_empty());
+    assert_eq!(super::measure::Frames::from_csv(&csv, &cap).ok().unwrap().n, 8);
+    cap.meta.boundaries[9].shown = U;
+    assert_eq!(super::measure::Frames::from_csv(&csv, &cap).err(), Some("missing_accepted_to_shown_edge"));
+}
+
+#[test]
+fn changed_counter_breaks_only_its_adjacent_differences() {
+    let mut cap = measured_window();
+    let i = cap.meta.boundaries[4].samples[1] as usize;
+    cap.reference[i][5] += 1;
+    let result = super::measure::reference(&cap);
+    assert_eq!(result.iter().filter(|r| r.status != "bracketed").map(|r| r.flip).collect::<Vec<_>>(), [95, 96]);
+    assert_eq!(result[0].counts, [17, 13, 7, 3]);
+}
+
+#[test]
+fn source_publication_sums_writer_balances_instead_of_current_queue() {
+    let mut m = wire::Metadata { version: 3, ..Default::default() };
+    m.status[0][..3].copy_from_slice(&[1, 100, 200]);
+    m.status[1][..3].copy_from_slice(&[1, 110, 210]);
+    for (i, a) in m.audit.iter_mut().enumerate() {
+        a.present = true;
+        a.precise = true;
+        if i < 2 {
+            a.writers.push([0, 5, 0, 6, 6, 0, 0, 0]);
+            a.logical.push([0, 6, 6, 0, 0, 0]);
+        } else {
+            a.writers.push([0, 5, 0, 6, 0, 0, 0, 0]);
+            a.writers.push([0, 8, 0, 4, 0, 4, 0, 0]);
+            a.logical.push([0, 10, 10, 0, 0, 0]);
+        }
+    }
+    let mut report = String::new();
+    assert!(super::reconcile_executor(&mut report, "4-2", "L", &m));
+    assert!(report.contains("queue=5,site=0,unpublished_start=6,unpublished_end=0,direct=0,published=6"));
+    assert!(report.contains("queue=8,site=4,unpublished_start=0,unpublished_end=0,direct=4,published=4"));
 }

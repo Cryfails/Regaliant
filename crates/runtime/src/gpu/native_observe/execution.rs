@@ -289,19 +289,22 @@ pub(in crate::gpu) enum CounterSite {
     Flush,
 }
 
-pub(in crate::gpu) struct CounterUpdate {
-    entry: &'static Counter,
+pub(in crate::gpu) struct CounterUpdate<'a> {
+    entry: &'a Counter,
     serial: u64,
-    source: Option<&'static Source>,
+    source: Option<&'a Source>,
     site: CounterSite,
 }
 
-pub(in crate::gpu) fn counter_update(kind: usize, prior: u64, site: CounterSite) -> Option<CounterUpdate> {
+pub(in crate::gpu) fn counter_update(kind: usize, prior: u64, site: CounterSite) -> Option<CounterUpdate<'static>> {
     let c = &writer()?.counters[kind];
+    Some(begin_counter(c, u64::from(super::history_epoch()), prior, site, source_queue))
+}
+
+fn begin_counter(c: &Counter, epoch: u64, prior: u64, site: CounterSite, queue: impl FnOnce() -> u64) -> CounterUpdate<'_> {
     let serial = c.serial.load(Relaxed);
     c.serial.store(serial + 1, Relaxed);
     std::sync::atomic::fence(Release);
-    let epoch = u64::from(super::history_epoch());
     if c.epoch.load(Relaxed) != epoch {
         for s in c.sources() {
             s.clear();
@@ -319,12 +322,12 @@ pub(in crate::gpu) fn counter_update(kind: usize, prior: u64, site: CounterSite)
     }
     let source = match site {
         CounterSite::Flush => None,
-        CounterSite::Local | CounterSite::Direct => Some(c.source(source_queue())),
+        CounterSite::Local | CounterSite::Direct => Some(c.source(queue())),
     };
-    Some(CounterUpdate { entry: c, serial, source, site })
+    CounterUpdate { entry: c, serial, source, site }
 }
 
-impl CounterUpdate {
+impl CounterUpdate<'_> {
     pub(in crate::gpu) fn finish(self, increment: u64) {
         let c = self.entry;
         if let Some(s) = self.source {
@@ -428,4 +431,25 @@ pub(in crate::gpu) fn status_counter(kind: usize, counter: &AtomicU64) -> u64 {
         record[kind] = Some(before);
         value
     })
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn flush_publishes_the_original_sources_without_consulting_tls() {
+        let counter = Counter::new();
+        begin_counter(&counter, 1, 0, CounterSite::Local, || 0x50).finish(3);
+        begin_counter(&counter, 1, 3, CounterSite::Local, || 0x51).finish(2);
+        let mut before = Vec::new();
+        assert!(counter.read(1, 0, &mut before));
+        assert_eq!(before.iter().map(|r| (r[1], r[4])).collect::<Vec<_>>(), [(0x50, 3), (0x51, 2)]);
+
+        begin_counter(&counter, 1, 5, CounterSite::Flush, || panic!("flush queried the current source")).finish(0);
+        let mut after = Vec::new();
+        assert!(counter.read(1, 0, &mut after));
+        assert_eq!(projection(&after), [((0, 0x50), 3), ((0, 0x51), 2)]);
+        assert!(after.iter().all(|r| r[4] == 0));
+    }
 }

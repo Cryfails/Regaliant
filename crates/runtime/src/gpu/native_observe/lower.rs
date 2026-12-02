@@ -355,3 +355,24 @@ impl Drop for Operands {
         self.flush();
     }
 }
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn retained_submission_copy_keeps_original_identity_after_dequeue() {
+        init_submissions();
+        let entries = [
+            SubmitEntry { base: 0, dw: 0, accepted: U },
+            SubmitEntry { base: 0x20000, dw: 96, accepted: 0 },
+        ];
+        let lease = SubmissionLease::capture(0x50, 802, 101, Some(SubmitInfo { api: 0, entries: &entries }), 1).unwrap();
+        let held = lease.clone();
+        drop(lease);
+        assert!(held.incoming(0, 0x20004, 96).is_none());
+        let incoming = held.incoming(0, 0x20000, 96).unwrap();
+        assert_eq!((incoming.queue, incoming.submission, incoming.original_ordinal), (0x50, 802, 1));
+        assert_eq!((incoming.accepted_ordinal, incoming.base, incoming.bytes, incoming.graphics_sequence), (0, 0x20000, 384, 101));
+    }
+}

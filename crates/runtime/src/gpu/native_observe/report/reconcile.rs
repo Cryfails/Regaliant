@@ -254,11 +254,20 @@ fn packet_origin(cap: &Capture, evidence: &QueueIndex<'_>, packet: &Row, occurre
         let mut r = cap.get(p.parent).filter(|r| r.tag == Tag::Root as u16)?;
         let [rq, rs, ro, base, bytes, invocation, _, parent] = r.w;
         let [va, offset, dw, header, mut private, replay, kind, sequence] = p.w;
+        let origin_ok = !measured || match single_definition(cap, r.id, ROOT_ORIGIN).as_deref() {
+            Some([original, _, cohort, original_ordinal, original_bytes]) if super::super::has_bounded_layout(cap.meta.version) => {
+                *original == submit_row.w[4] && *cohort == enqueue_sequence && *original_ordinal == submit_row.w[2]
+                    && Some(*original_bytes) == submit_row.w[5].checked_mul(4)
+            }
+            Some([original, _, cohort]) if !super::super::has_bounded_layout(cap.meta.version) => {
+                *original == submit_row.w[4] && *cohort == enqueue_sequence
+            }
+            _ => false,
+        };
         if (rq, rs, ro) != (q, submit, ordinal)
             || [invocation, sequence, offset, dw, header].contains(&U)
             || !measured && replay == U
-            || measured && !matches!(single_definition(cap, r.id, ROOT_ORIGIN).as_deref(), Some([original, _, cohort])
-                if *original == submit_row.w[4] && *cohort == enqueue_sequence)
+            || !origin_ok
             || base.checked_add(offset) != Some(va)
             || !within(&range(base, bytes)?, &range(va, dw.checked_mul(4)?)?)
         {

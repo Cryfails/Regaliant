@@ -939,10 +939,30 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
         } else {
             obs::capture(*group)
         };
-        if active {
-            handler(regs, arg);
-        }
-        (legacy.handler)(regs, arg);
+        dispatch_native_and_legacy(active, handler, &legacy.handler, regs, arg);
+    }
+}
+
+fn dispatch_native_and_legacy(active: bool, native: &HookHandler, legacy: &HookHandler, regs: *const u64, arg: u32) {
+    if active {
+        native(regs, arg);
+    }
+    legacy(regs, arg);
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_observer_does_not_suppress_the_legacy_callback() {
+        static NATIVE: AtomicU64 = AtomicU64::new(0);
+        static LEGACY: AtomicU64 = AtomicU64::new(0);
+        extern "sysv64" fn native(_: *const u64, _: u32) { NATIVE.fetch_add(1, Ordering::Relaxed); }
+        extern "sysv64" fn legacy(_: *const u64, _: u32) { LEGACY.fetch_add(1, Ordering::Relaxed); }
+        dispatch_native_and_legacy(false, &(native as HookHandler), &(legacy as HookHandler), std::ptr::null(), 0);
+        assert_eq!(NATIVE.load(Ordering::Relaxed), 0);
+        assert_eq!(LEGACY.load(Ordering::Relaxed), 1);
     }
 }
 

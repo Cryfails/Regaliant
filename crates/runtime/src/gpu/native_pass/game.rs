@@ -400,7 +400,14 @@ fn visible_bits(words: &[u64]) -> Vec<Visible> {
     visible
 }
 
-pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInputs {
+struct Membership {
+    count: GameField<u16>,
+    mask: GameField<Vec<u64>>,
+    metadata: Option<[u8; 40]>,
+    passes: Result<Vec<PassWord>, TraceId>,
+}
+
+fn read_membership(input: &GameScope, memory: &GameMemory<'_>) -> Membership {
     let count = GameField::sampled(
         memory.scalar(input.section, 0x64).map(u16::from_le_bytes),
         COUNT,
@@ -422,17 +429,6 @@ pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInput
     let (visible, mask) = match sampled_mask {
         Ok((bits, words)) => (Ok(bits), GameField::Read(words)),
         Err(trace) => (Err(trace), GameField::Unreadable(trace)),
-    };
-    let indirect = match &visible {
-        Ok(bits) if bits.is_empty() => GameField::Read(None),
-        Ok(_) => GameField::sampled(
-            memory
-                .scalar(input.section, 0x40)
-                .map(u64::from_le_bytes)
-                .map(Some),
-            ARGUMENT,
-        ),
-        Err(trace) => GameField::Unreadable(*trace),
     };
     let metadata = visible
         .as_ref()
@@ -458,6 +454,26 @@ pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInput
             })
             .collect::<Vec<_>>())
     });
+    Membership { count, mask, metadata, passes }
+}
+
+pub(super) fn count_candidates(input: &GameScope, memory: &GameMemory<'_>) -> Option<(u64, bool)> {
+    let list = read_membership(input, memory);
+    let count = list.passes.ok()?.iter().filter(|entry| entry.word & 1 != 0).count();
+    let empty = list.mask.get().ok()?.iter().all(|&word| word == 0);
+    Some((count as u64, empty))
+}
+
+pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInputs {
+    let Membership { count, mask, metadata, passes } = read_membership(input, memory);
+    let indirect = match mask.get() {
+        Ok(words) if words.iter().all(|&word| word == 0) => GameField::Read(None),
+        Ok(_) => GameField::sampled(
+            memory.scalar(input.section, 0x40).map(u64::from_le_bytes).map(Some),
+            ARGUMENT,
+        ),
+        Err(trace) => GameField::Unreadable(trace),
+    };
     let (members, runs) = match &passes {
         Ok(passes) if passes.iter().any(|pass| pass.word & 1 != 0) => match &metadata {
             Some(metadata) => {

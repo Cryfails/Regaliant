@@ -943,6 +943,8 @@ pub(crate) fn measurement_origin() -> Option<(u64, u64)> {
 
 /// Called by the owning graphics CP only, after VideoOut accepted the packet.
 pub(crate) fn cp_accepted(submission: u64, receipt: crate::hle::libs::videoout::FlipReceipt) -> AcceptedFlip {
+    use super::native_pass::cost::{Group, TickPair};
+    let cost = TickPair::start(Group::FlipAccept);
     let m = MEASUREMENT.get().unwrap();
     let clock = m.acceptance_clock.load(R);
     m.acceptance_clock.store(clock + 1, Ordering::SeqCst);
@@ -951,6 +953,7 @@ pub(crate) fn cp_accepted(submission: u64, receipt: crate::hle::libs::videoout::
     m.accepted[sequence as usize % FLIPS].write(sequence, [
         submission, receipt.ticket.unwrap_or(0), receipt.display_ordinal, receipt.generation, tick,
     ]);
+    drop(cost);
     if measurement_owned_by(MeasurementOwner::NativePass) {
         super::native_pass::report::capture_cut(sequence);
     }
@@ -1063,6 +1066,8 @@ pub fn flip_ready(n: u64, seq: u64) {
 pub fn flip_presented(n: u64, generation: u64) {
     let tick = now();
     if measurement_on() {
+        use super::native_pass::cost::{Group, TickPair};
+        let _cost = TickPair::start(Group::FlipPresented);
         let m = MEASUREMENT.get().unwrap();
         m.presented[n as usize % FLIPS].write(tick, [n, generation, 0]);
     }
@@ -1077,8 +1082,10 @@ pub fn flip_presented(n: u64, generation: u64) {
 
 /// Flip `n`'s present call returned.
 pub fn flip_shown(n: u64, generation: u64, image_presented: bool) {
-    let presented = image_presented && measurement_on()
-        && presentation(n).is_some_and(|p| p.generation == generation);
+    use super::native_pass::cost::{Group, TickPair};
+    let measuring = image_presented && measurement_on();
+    let _cost = if measuring { TickPair::start(Group::FlipShown) } else { None };
+    let presented = measuring && presentation(n).is_some_and(|p| p.generation == generation);
     let recorder = on().then(|| &rings().flips)
         .filter(|f| f.at(n, F_P_NUM).load(Ordering::Acquire) == n);
     if presented || recorder.is_some() {

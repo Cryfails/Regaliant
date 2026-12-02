@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 use parking_lot::Mutex;
 
+use super::cost::{Group, TickPair};
 use super::span::{self, Invocation, Submitted, WalkId};
 
 pub(super) const MAX_MEMBERS: u64 = 32_768;
@@ -215,6 +216,7 @@ impl Drop for Execution {
         if !span::witnesses_active() {
             return;
         }
+        let _cost = TickPair::start(Group::Comparison);
         let receipts = self.receipts.get_mut();
         receipts.packets.sort_unstable_by_key(|p| (p.span, p.start));
         receipts
@@ -282,6 +284,7 @@ pub(in crate::gpu) struct Scope(Option<Packet>);
 
 pub(in crate::gpu) fn begin_packet(opcode: u32, at: u64, words: u64) -> Option<Scope> {
     let (invocation, span) = span::packet_origin(at, words)?;
+    let _cost = TickPair::start(Group::PacketReceipt);
     let end = at.checked_add(words.checked_mul(4)?)?;
     let packet = Packet {
         invocation,
@@ -304,6 +307,7 @@ impl Drop for Scope {
         if !span::witnesses_active() {
             return;
         }
+        let _cost = TickPair::start(Group::PacketReceipt);
         let indexed = packet.opcode == crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT;
         packet.invocation.evidence.packet(PacketFootprint {
             start: packet.start,
@@ -386,6 +390,7 @@ impl Batch {
             let Some(p) = current.as_mut().filter(|p| p.operands.is_some()) else {
                 return;
             };
+            let _cost = TickPair::start(Group::BindingReceipt);
             let execution = &p.invocation.evidence;
             let pending = PENDING.load(Relaxed);
             if pending >= MAX_MEMBERS
@@ -431,6 +436,7 @@ impl Batch {
         if self.terminal.swap(true, AcqRel) {
             return;
         }
+        let _cost = TickPair::start(Group::BatchReceipt);
         match result {
             BatchDisposition::Submitted if span::witnesses_active() => {
                 for pending in &self.members {

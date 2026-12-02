@@ -5,8 +5,9 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
+use super::cost::{Group, TickPair};
 use super::game::{
-    GameField, GameMemory, GameScope, IndexCache, WalkInputs, read_index_cache, read_walk,
+    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk,
 };
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
 use super::report;
@@ -58,7 +59,9 @@ pub(in crate::gpu) fn set_sample_rate(rate: u64) {
 }
 
 pub(crate) fn new_fiber_lifetime() -> u64 {
-    if lifetimes_active() { serial() } else { 0 }
+    if !lifetimes_active() { return 0; }
+    let _cost = TickPair::start(Group::Lifecycle);
+    serial()
 }
 
 fn serial() -> u64 {
@@ -577,6 +580,7 @@ pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
     if !lifetimes_active() {
         return;
     }
+    let _cost = TickPair::start(Group::Lifecycle);
     if let Some(book) = BOOK.get() {
         let slot = &book.maps[generation as usize & (MAP_CAP - 1)];
         if let Some((sequence, _)) = slot.load() {
@@ -633,6 +637,7 @@ fn producer() -> Option<u64> {
 pub(crate) fn cancel_fiber(producer: u64) {
     if producer != 0 {
         if let Some(book) = BOOK.get() {
+            let _cost = TickPair::start(Group::Lifecycle);
             book.cancel(producer, Reject::Cancelled);
         }
     }
@@ -645,6 +650,7 @@ pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
         return;
     }
     let Some(book) = BOOK.get() else { return };
+    let _cost = TickPair::start(Group::PayloadReceipt);
     let end = bytes
         .and_then(|len| address.checked_add(len))
         .unwrap_or(u64::MAX);
@@ -654,6 +660,7 @@ pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
+    let _cost = TickPair::start(Group::WalkEntry);
     let Some(book) = BOOK.get() else { return };
     let reset = OPEN_RESET.load(Acquire);
     let epoch = report::scored_epoch().unwrap_or(0);
@@ -735,6 +742,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
 }
 
 pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
+    let _cost = TickPair::start(Group::WalkExit);
     let Some(book) = BOOK.get() else { return };
     book.count(EXITS, 1);
     let Some(producer) = producer() else { return };
@@ -786,21 +794,27 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
     let game =
         GameScope::single_mask_kind_zero(address, open.mask, open.draw, open.ctx, &memory)
             .ok_or(Reject::ReadChanged)?;
-    let inputs = read_walk(&game, &memory);
-    if open.inputs.as_ref().is_some_and(|start| start != &inputs) {
+    let inputs = open.inputs.as_ref().map(|_| read_walk(&game, &memory));
+    if open.inputs != inputs {
         return Err(Reject::ReadChanged);
     }
-    let members = inputs.members.get().map_or(0, |items| items.len() as u64);
+    let (members, empty) = match &inputs {
+        Some(inputs) => (
+            inputs.members.get().map_or(0, |items| items.len() as u64),
+            matches!(inputs.indirect_base, GameField::Read(None)),
+        ),
+        None => count_candidates(&game, &memory).unwrap_or((0, false)),
+    };
     book.count(CANDIDATES, members);
     if bytes.is_empty() {
-        if matches!(inputs.indirect_base, GameField::Read(None)) {
+        if empty {
             book.count(EMPTY, 1);
         }
         return Ok(None);
     }
     let writer_end = book.writer_next.load(Acquire);
     book.scan_writers(open.writer_start, writer_end, &bytes)?;
-    let predicted = (open.inputs.is_some() && witnesses_active()).then(|| {
+    let predicted = inputs.filter(|_| witnesses_active()).map(|inputs| {
         let verified_cache = open.index_cache.filter(|start| {
             read_index_cache(&memory, end.encoder)
                 .get()
@@ -850,6 +864,7 @@ pub(in crate::gpu) fn seal_submission(
     let Some(book) = BOOK.get() else {
         return Vec::new();
     };
+    let _cost = TickPair::start(Group::SealSubmit);
     let reset = OPEN_RESET.load(Acquire);
     let mapping = MAP_GEN.load(Acquire);
     let accepted: Vec<_> = entries
@@ -990,6 +1005,7 @@ impl Invocation {
         {
             return None;
         }
+        let _cost = TickPair::start(Group::OriginReceipt);
         let number = serial();
         Some(Self {
             submitted: submitted.clone(),

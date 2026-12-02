@@ -53,7 +53,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use iced_x86::code_asm::*;
+use iced_x86::code_asm::{CodeAssembler, IcedError};
 
 use crate::gpu::native_observe::{self as obs, U, Tag, code::{disposition, kind}, visibility as vis};
 
@@ -851,6 +851,8 @@ pub(crate) fn vector_state() -> Option<VectorState> {
 }
 
 pub(crate) fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+    use iced_x86::code_asm::{eax, edx, ptr, qword_ptr, rsp};
+
     if let Some(state) = state {
         a.and(rsp, -64)?;
         a.sub(rsp, (state.bytes + 63) & !63)?;
@@ -869,6 +871,8 @@ pub(crate) fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> 
 }
 
 pub(crate) fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+    use iced_x86::code_asm::{eax, edx, ptr, rsp};
+
     if let Some(state) = state {
         a.mov(eax, state.mask)?;
         a.xor(edx, edx)?;
@@ -882,6 +886,8 @@ pub(crate) fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) 
 /// Replacement for the fingerprinted compare. At zero it replays the
 /// original insert and the displaced bytes.
 pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>, u64), IcedError> {
+    use iced_x86::code_asm::*;
+
     let mut a = CodeAssembler::new(64)?;
     let mut original = a.create_label();
     let mut exit = a.create_label();
@@ -970,6 +976,8 @@ extern "sysv64" fn record_depth(o: &DepthObservation, effective: u64, zero: u64)
 
 /// With an observation frame, the caller already stepped over the red zone.
 fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>) -> Result<(), IcedError> {
+    use iced_x86::code_asm::*;
+
     let (tab, flip, one) = hold_addrs();
     let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
     let wait = if observed {

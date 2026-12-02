@@ -61,6 +61,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
 
 fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64)> {
     Some(match label {
+        "X" => ("X", 0, 0, 8),
         "A" => ("A", 0, 0, 8),
         "H" => ("H", 1, 0, 0),
         "A2" => ("A2", 0, 0, 8),
@@ -114,7 +115,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <A|H|A2|L|A3|P|A4> 8 | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4> 8 | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -381,6 +382,7 @@ mod tests {
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {
+        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8)));
         assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0)));
         assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8)));
         assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8)));

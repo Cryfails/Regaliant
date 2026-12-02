@@ -7799,18 +7799,19 @@ struct Bound {
 }
 
 
-fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64) {
+fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64) -> u64 {
     use ash::vk::Handle;
     use obs::code::{resource, slot_access, words};
     if parent == 0 {
-        return;
+        return 0;
     }
     let _excluded = obs::timing::exclude();
     let variant = obs::words(parent, words::TRANSLATION_LOOKUP, &[p.tr.key]);
     let row = obs::emit(obs::Tag::Stage, parent, [stage, p.addr, obs::U, p.code_hash, variant, obs::U, path, stage]);
     if row == 0 {
-        return;
+        return 0;
     }
+    let mut slots = 0;
 
     // Use the resolved guest descriptors and the actual final Vulkan writes.
     // Descriptor resolution has already happened on the normal binding path.
@@ -7825,13 +7826,18 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
         };
         let n = u64::from(binding.binding);
         let get_slot = |element: usize| obs::packed_slot(stage, 0, n, element as u64).unwrap_or(obs::U);
-        let emit = |kind, element, base, offset, len, view, flags| {
+        let mut emit = |kind, element, base, offset, len, view, flags| {
+            slots += 1;
             obs::emit(obs::Tag::Slot, row, [kind, get_slot(element), obs::U, base, offset, len, view, flags])
         };
         match binding.kind {
             BindingKind::Address(i) => {
+                if i < 64 && p.tr.spec.gpu_res & (1u64 << i) != 0 {
+                    emit(resource::BUFFER, 0, obs::U, obs::U, obs::U, obs::U, access | slot_access::GPU_RESOLVED);
+                    continue;
+                }
                 let (base, bytes) = match descriptor {
-                    Some(Resolved::Buffer(v)) => (v.base, obs::U),
+                    Some(Resolved::Buffer(v)) => (v.base, v.byte_size().unwrap_or(obs::U)),
                     Some(Resolved::Global(base, len)) => (*base, len.unwrap_or(obs::U)),
                     _ => (obs::U, obs::U),
                 };
@@ -7851,7 +7857,13 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
                         values[2..].copy_from_slice(&raw.map(u64::from));
                     }
                     let definition = obs::words(row, words::DESCRIPTOR, &values);
-                    let flags = if info.buffer == fixed().dummy { access | slot_access::DUMMY } else { access };
+                    let flags = if info.buffer == vk::Buffer::null() {
+                        access | slot_access::NULL
+                    } else if info.buffer == fixed().dummy {
+                        access | slot_access::DUMMY
+                    } else {
+                        access
+                    };
                     emit(resource::BUFFER, 0, base, info.offset, info.range, definition, flags);
                 } else {
                     emit(resource::BUFFER, 0, base, obs::U, obs::U, obs::U, access | slot_access::UNBOUND);
@@ -7868,7 +7880,7 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
                 emit(resource::SAMPLER, 0, obs::U, obs::U, obs::U, definition, flags);
             }
             _ => {
-                let image = |element: usize, info: &vk::DescriptorImageInfo| {
+                let mut image = |element: usize, info: &vk::DescriptorImageInfo| {
                     let desc = match descriptor {
                         Some(Resolved::Image(v)) => Some(v),
                         Some(Resolved::ImageTable(values)) => values.get(element).and_then(Option::as_ref),
@@ -7899,6 +7911,10 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
     if let Some((offset, value)) = bound.sgpr_base {
         obs::words(row, words::INLINE, &[offset.into(), value.into()]);
     }
+    if obs::level() == 2 {
+        obs::signature::inline(row, stage, &p.sgpr_data);
+    }
+    slots
 }
 
 impl Bound {
@@ -17295,7 +17311,7 @@ const BATCH_TABLE_BYTES: u64 = 16 + 4 * (rdna::translate::BATCH_ENTRY_DWORDS * B
 /// recorded as an indirect dispatch whose group count, in the SGPR ring,
 /// grows with every command appended while nothing else is recorded.
 struct CsRun {
-    observe_first: u64,
+    observe_first: obs::signature::Selection,
     batch: u64,
     /// `cmd_uses` right after it was recorded.
     uses: u64,
@@ -18763,6 +18779,7 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
 pub(super) fn drop_packed(p: Packed) {
     let mut slots = Vec::with_capacity(p.batches.len());
     for (b, ps) in &p.batches {
+        obs::execution::BatchEvidence::note(b.observe, obs::U, obs::code::disposition::DISCARDED, obs::U);
         super::forward::drop_checks(&b.forward_ids);
         super::forward::drop_entries(&b.forward_ids);
         super::resident::dropped(&b.res_pages);
@@ -20140,13 +20157,20 @@ impl Exec {
             obs::code::implementation::FILL | obs::code::implementation::CLEAR => obs::code::disposition::SUBSTITUTE,
             _ => obs::code::disposition::ACCEPTED,
         };
-        let id = override_record.unwrap_or_else(obs::execution::Record::current).outcome(parent, kind, disposition, group, batch.attempt);
+        let record = override_record.unwrap_or_else(obs::execution::Record::current);
+        let id = record.outcome(parent, kind, disposition, group, batch.attempt);
         batch.member(id);
         if matches!(kind, obs::code::kind::DRAW | obs::code::kind::DISPATCH) {
             obs::timing::member(id, batch.attempt);
         }
         if id != 0 {
             obs::words(id, obs::code::words::EXECUTION, &[implementation, calls]);
+            for (binding, (base, bytes)) in [(record.args, record.arg_bytes), (record.count, 4)].into_iter().enumerate() {
+                if base != obs::U {
+                    let slot = obs::packed_slot(obs::code::stage::ARGUMENTS, 0, binding as u64, 0).unwrap_or(obs::U);
+                    obs::emit(obs::Tag::Slot, id, [obs::code::resource::BUFFER, slot, obs::U, base, 0, bytes, obs::U, obs::code::slot_access::READ]);
+                }
+            }
             if !args.is_empty() {
                 obs::words(id, obs::code::words::ARGUMENTS, args);
             }
@@ -23475,6 +23499,9 @@ impl Exec {
         // The touched-page list (its header is the dispatch's arguments).
         push(c, [0, cap, 0, 1]);
         unsafe { c.device.cmd_dispatch_indirect(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4) };
+        if obs::level() != 0 {
+            self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
+        }
         // Ranges an earlier gather left marks in, by range (after the list:
         // its pages' records come first).
         if !regather.is_empty() {
@@ -23489,6 +23516,9 @@ impl Exec {
                     let first = (a - res::MIRROR_BASE) / res::PAGE + at;
                     push(c, [n as u32, cap, first as u32, 0]);
                     unsafe { c.device.cmd_dispatch(cmd, n as u32, 1, 1) };
+                    if obs::level() != 0 {
+                        self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[n, 1, 1], None, obs::U);
+                    }
                     at += n;
                 }
             }
@@ -24593,6 +24623,11 @@ impl Exec {
             self.barrier();
             FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
             self.ops[OP_FAST_CLEARS] += 1;
+            if obs::level() != 0 && obs::detail() {
+                let _excluded = obs::timing::exclude();
+                // The pending clear does not carry the packet that wrote its metadata.
+                obs::emit(obs::Tag::Gap, 0, [obs::code::gap::CLEAR_PRODUCER, obs::U, obs::code::kind::SIDE_EFFECT, obs::U, obs::code::resource::IMAGE, k.base, obs::U, obs::U]);
+            }
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(k.base) {
                 crate::info!("images: fast clear of {:#x} {}x{} {:?} ({what}; metadata {:#x})", k.base, k.width, k.height, k.format, c.meta);
@@ -27412,6 +27447,9 @@ impl Exec {
                             c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &[set], &[]);
                             c.device.cmd_push_constants(cmd, m.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                             c.device.cmd_dispatch(cmd, end.saturating_sub(first).div_ceil(rdna::kernels::MERGE_LOCAL_SIZE).max(1), 1, 1);
+                        }
+                        if obs::level() != 0 {
+                            self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[sh.guest, own], None, obs::U);
                         }
                     }
                     None => unsafe {
@@ -30583,7 +30621,7 @@ impl Exec {
     }
 
     fn observe_dispatch(&mut self, groups: [u32; 3], start: [u32; 3], indirect: Option<u64>, implementation: u64, calls: u64, group: u64) -> u64 {
-        let record = indirect.map(|args| obs::execution::Record { args, ..obs::execution::Record::SINGLE });
+        let record = indirect.map(|args| obs::execution::Record { args, arg_bytes: 12, ..obs::execution::Record::SINGLE });
         let mut words = [obs::U; 6];
         if indirect.is_none() {
             words[..3].copy_from_slice(&groups.map(u64::from));
@@ -31328,7 +31366,13 @@ impl Exec {
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(addr);
         if obs::level() != 0 {
-            self.observe_dispatch(groups, [0; 3], None, obs::code::implementation::APPEND, 0, r.observe_first);
+            let implementation = obs::code::implementation::APPEND;
+            let member = self.observe_dispatch(groups, [0; 3], None, implementation, 0, r.observe_first.member);
+            if obs::level() == 2 {
+                let program = obs::signature::inherited(member, r.observe_first);
+                obs::signature::inline(member, obs::code::stage::COMPUTE, &self.join_block);
+                obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
+            }
         }
         self.join_note(addr, true);
         true
@@ -31413,7 +31457,13 @@ impl Exec {
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(g.addr);
         if obs::level() != 0 {
-            self.observe_dispatch(groups, [0; 3], None, obs::code::implementation::APPEND, 0, r.observe_first);
+            let implementation = obs::code::implementation::APPEND;
+            let member = self.observe_dispatch(groups, [0; 3], None, implementation, 0, r.observe_first.member);
+            if obs::level() == 2 {
+                let program = obs::signature::inherited(member, r.observe_first);
+                obs::signature::inline(member, obs::code::stage::COMPUTE, &user[..g.users.min(16)]);
+                obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
+            }
         }
         true
     }
@@ -32102,7 +32152,12 @@ impl Exec {
                         self.dispatched = true;
                     }
                     if obs::level() != 0 {
-                        self.observe_execution(obs::code::kind::DISPATCH, obs::code::implementation::FILL, 0, &[base, len, v.into(), u64::from(skip)], None, obs::U);
+                        let implementation = obs::code::implementation::FILL;
+                        let member = self.observe_execution(obs::code::kind::DISPATCH, implementation, 0, &[base, len, v.into(), u64::from(skip)], None, obs::U);
+                        if obs::level() == 2 {
+                            let program = obs::signature::program(member, &[], Some(&[obs::code::signature::REPLACEMENT, implementation]));
+                            obs::signature::member(member, implementation, program, 0, obs::U, false);
+                        }
                     }
                     EXECUTED.fetch_add(1, Ordering::Relaxed);
                     FILLS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
@@ -32682,7 +32737,7 @@ impl Exec {
                         }
                         let first = join_census_on().then(|| p.found.clone());
                         let first_user = if join_census_on() { p.sgpr_data.to_vec() } else { Vec::new() };
-                        self.cs_run = Some(CsRun { observe_first: 0, batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
+                        self.cs_run = Some(CsRun { observe_first: obs::signature::Selection::UNKNOWN, batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
                         if obs::level() != 0 {
                             observed_run_open = true;
                         }
@@ -32745,7 +32800,7 @@ impl Exec {
         }
         if obs::level() != 0 {
             let (implementation, calls, group) = if appended {
-                (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first))
+                (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first.member))
             } else if observed_run_open {
                 (obs::code::implementation::RUN_OPEN, 1, obs::U)
             } else if indirect.is_some() {
@@ -32754,10 +32809,21 @@ impl Exec {
                 (obs::code::implementation::REGULAR, 1, obs::U)
             };
             let member = self.observe_dispatch(groups, start, indirect, implementation, calls, group);
-            observe_stage(member, obs::code::stage::COMPUTE, &p, &bound, implementation);
+            let stage = obs::code::stage::COMPUTE;
+            let slots = observe_stage(member, stage, &p, &bound, implementation);
+            let program = if obs::level() == 2 {
+                let program = obs::signature::program(member, &[(stage, obs::signature::Stage::Guest(&p))], Some(&[obs::code::signature::COMPUTE_PIPE, p.tr.key, push_key(p.tr.key, push), u64::from(push)]));
+                let cpu_args = obs::execution::Record::current().args != obs::U;
+                let slots = slots + u64::from(indirect.is_some() || cpu_args);
+                let empty = slots == 0 && !appended && p.tr.out.bindings.is_empty() && bound.sgpr_base.is_none();
+                obs::signature::member(member, implementation, program, if appended { group } else { 0 }, slots, empty);
+                program
+            } else {
+                obs::signature::Definition::UNKNOWN
+            };
             if observed_run_open {
                 if let Some(r) = self.cs_run.as_mut() {
-                    r.observe_first = member;
+                    r.observe_first = obs::signature::Selection { member, program };
                 }
             }
         }

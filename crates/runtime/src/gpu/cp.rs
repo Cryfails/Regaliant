@@ -8952,7 +8952,7 @@ impl Cp {
             let parent = obs::current();
             if parent != 0 {
                 let _excluded = obs::timing::exclude();
-                let record = obs::execution::Record { ordinal: obs::U, args: obs::U, count: observed_count, cardinality: 0 };
+                let record = obs::execution::Record { ordinal: obs::U, args: obs::U, arg_bytes: obs::U, count: observed_count, cardinality: 0 };
                 record.outcome(parent, obs::code::kind::DRAW, obs::code::disposition::NO_OP, obs::U, obs::U);
             }
         }
@@ -8965,7 +8965,7 @@ impl Cp {
             };
             let a = self.draw_indirect_base + p(0) as u64 + i as u64 * stride;
             let _record = if obs::level() != 0 {
-                Some(obs::execution::Record { ordinal: i.into(), args: a, count: observed_count, cardinality: count.min(1 << 16).into() }.scope())
+                Some(obs::execution::Record { ordinal: i.into(), args: a, arg_bytes: rec, count: observed_count, cardinality: count.min(1 << 16).into() }.scope())
             } else {
                 None
             };
@@ -10000,7 +10000,8 @@ impl Cp {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
                         if obs::level() != 0 {
-                            _indirect_record = Some(obs::execution::Record { args: a, ..obs::execution::Record::SINGLE }.scope());
+                            let arg_bytes = if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 };
+                            _indirect_record = Some(obs::execution::Record { args: a, arg_bytes, ..obs::execution::Record::SINGLE }.scope());
                         }
                         let ta = super::exec::draw::trace_args_addr();
                         let traced = ta != 0 && a & !0xFFF == ta & !0xFFF;
@@ -10217,7 +10218,7 @@ impl Cp {
                     // Arguments that GPU work still writes: the GPU reads them
                     // (captures and interpreter checks need the group counts).
                     let _record = if obs::level() != 0 {
-                        Some(obs::execution::Record { args: a, ..obs::execution::Record::SINGLE }.scope())
+                        Some(obs::execution::Record { args: a, arg_bytes: 12, ..obs::execution::Record::SINGLE }.scope())
                     } else {
                         None
                     };
@@ -10882,6 +10883,10 @@ impl Cp {
     fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
         // (P2: a wait ends this thread's draw-join run, `joins::cp_event`.)
         super::joins::cp_event();
+        if obs::level() != 0 {
+            let opcode = if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM };
+            obs::execution::side_effect(opcode.into(), &[a, if wide { 8 } else { 4 }, reference, mask, control.into()]);
+        }
         if self.held.is_some() {
             return self.held_wait(control, a, wide, reference, mask);
         }
@@ -11115,6 +11120,7 @@ impl Cp {
         // (Checked again once the wait has stalled, when one step on may pass too.)
         let waited_from = Instant::now();
         let counter_stalled = std::cell::Cell::new(false);
+        let observed = obs::sync::WaitClock::start();
         let r = self.poll_until_wake(
             at,
             &what,
@@ -11136,6 +11142,9 @@ impl Cp {
             &mut work,
             (gpu_label && a % if wide { 8 } else { 4 } == 0).then_some((a, wide)),
         );
+        if let Some(wait) = observed {
+            wait.finish(&[(a, if wide { 8 } else { 4 })], obs::U, obs::code::sync::LABEL, func.into(), u64::from(matches!(r, Flow::Next)));
+        }
         if probe {
             super::xwait::wait_end();
         }
@@ -11424,6 +11433,9 @@ impl Cp {
                 // at 0x40 + 8 * bank: bits 56..59 the finest mip sampled (15:
                 // none), bits 32..55 a count (eboot+0xac90b0).
                 let (buf, size, flags) = (addr64(a(0), a(1)), a(2) as u64, a(3));
+                if obs::level() != 0 {
+                    obs::execution::side_effect(u64::from(pop::LOD_STATS), &[buf, size, flags.into()]);
+                }
                 let mode = super::tune::lod_stats();
                 if buf != 0 {
                     static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub(in crate::gpu) struct Record {
     pub(in crate::gpu) ordinal: u64,
     pub(in crate::gpu) args: u64,
+    pub(in crate::gpu) arg_bytes: u64,
     pub(in crate::gpu) count: u64,
     pub(in crate::gpu) cardinality: u64,
 }
 
 impl Record {
-    pub(in crate::gpu) const SINGLE: Self = Self { ordinal: 0, args: U, count: U, cardinality: 1 };
+    pub(in crate::gpu) const SINGLE: Self = Self { ordinal: 0, args: U, arg_bytes: U, count: U, cardinality: 1 };
 }
 
 thread_local! {

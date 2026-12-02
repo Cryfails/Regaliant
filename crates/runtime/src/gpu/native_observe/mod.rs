@@ -18,6 +18,7 @@ pub(crate) mod lower;
 pub(super) mod execution;
 pub(super) mod timing;
 pub(super) mod sync;
+pub(super) mod signature;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
@@ -148,6 +149,21 @@ pub(crate) mod code {
         // Sync: the executor's existing SYNC_* access path.
         pub(crate) const SYNC_PATH: u64 = 21;
         pub(crate) const TIMING_CLOCKS: u64 = 22;
+        // Length, ordered (stage, stage definition) pairs, pipeline definition.
+        pub(crate) const PROGRAM: u64 = 23;
+        // Stage and actual dword count, then dword pairs.
+        pub(crate) const CONSTANTS: u64 = 24;
+        // Before-window encoder price: component, slots, changing, iterations, ticks.
+        pub(crate) const PRICE: u64 = 25;
+        pub(crate) const GENERATED_STAGE: u64 = 26;
+    }
+
+    pub(crate) mod signature {
+        pub(crate) const PROGRAM: u64 = 1;
+        pub(crate) const BOUND: u64 = 2;
+        pub(crate) const GRAPHICS_PIPE: u64 = 1;
+        pub(crate) const COMPUTE_PIPE: u64 = 2;
+        pub(crate) const REPLACEMENT: u64 = 3;
     }
 
     pub(crate) mod sync {
@@ -162,6 +178,7 @@ pub(crate) mod code {
         pub(crate) const GPU_ORDER: u64 = 0x108;
         pub(crate) const OPEN_BATCH: u64 = 0x109;
         pub(crate) const COMMITTED_WRITE: u64 = 0x10a;
+        pub(crate) const LABEL: u64 = 0x10b;
     }
 
     pub(crate) mod implementation {
@@ -173,11 +190,13 @@ pub(crate) mod code {
         pub(crate) const FILL: u64 = 6;
         pub(crate) const CLEAR: u64 = 7;
         pub(crate) const HELP: u64 = 8;
+        pub(crate) const FALLBACK: u64 = 9;
     }
 
     pub(crate) mod gap {
         // Packet reached before its root was admitted.
         pub(crate) const ROOT: u64 = 1;
+        pub(crate) const CLEAR_PRODUCER: u64 = 2;
     }
 
     pub(crate) mod disposition {
@@ -214,12 +233,14 @@ pub(crate) mod code {
         pub(crate) const UNBOUND: u64 = 16;
         pub(crate) const DUMMY: u64 = 32;
         pub(crate) const ATTACHMENT: u64 = 64;
+        pub(crate) const GPU_RESOLVED: u64 = 128;
     }
 
     pub(crate) mod stage {
         pub(crate) const VERTEX: u64 = 0;
         pub(crate) const PIXEL: u64 = 1;
         pub(crate) const COMPUTE: u64 = 2;
+        pub(crate) const GEOMETRY: u64 = 3;
         pub(crate) const INDEX: u64 = 0xfffc;
         pub(crate) const ARGUMENTS: u64 = 0xfffd;
         pub(crate) const ATTACHMENTS: u64 = 0xfffe;
@@ -591,6 +612,12 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
     })
 }
 
+fn definition_overflow() {
+    if let Some(storage) = STORAGE.get() {
+        storage.banks[DETAIL].drops.definition.fetch_add(1, Relaxed);
+    }
+}
+
 /// Emit a full definition without heap storage. The first row belongs to
 /// parent. Every continuation names the first row instead.
 pub(crate) fn words(parent: u64, kind: u64, words: &[u64]) -> u64 {
@@ -819,6 +846,7 @@ fn start_boot(boot_level: u64) {
         sampler: None,
         window: None,
     }));
+    signature::price();
 }
 
 fn test_boot() -> Result<std::sync::MutexGuard<'static, Control>, String> {

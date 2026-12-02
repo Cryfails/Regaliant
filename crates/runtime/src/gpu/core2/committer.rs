@@ -53,7 +53,13 @@ const SW_FLAT: usize = 11;
 const SW_RUN: usize = 14;
 /// Runs read from an address that is not 4-aligned (expected 0).
 const SW_UNAL: usize = 16;
-const SW_N: usize = 17;
+/// The check mode (level 6): pieces compared, pieces where the two verdicts differ, planted misses, planted
+/// misses found.
+const SW_CMPD: usize = 17;
+const SW_DIS: usize = 18;
+const SW_PLANT: usize = 19;
+const SW_CAUGHT: usize = 20;
+const SW_N: usize = 21;
 static SW: [std::sync::atomic::AtomicU64; SW_N] = [const { std::sync::atomic::AtomicU64::new(0) }; SW_N];
 /// What the planner read, by the packet that read it (context, sh, uconfig, other): packets in slots 0 to 3,
 /// words in slots 4 to 7.
@@ -132,6 +138,23 @@ fn sw_count(runs: &[(u64, u32, u32)], vals: &[u32]) {
     }
     SW[SW_DUP_RUNS].fetch_add(dr, Ordering::Relaxed);
     SW[SW_DUP_WORDS].fetch_add(dw, Ordering::Relaxed);
+}
+
+/// The check mode text of the `core2` line (lane SCK2, `tune core2_scheck` 6): empty while the level is not 6
+/// and nothing counted.
+pub fn walk_check_report(flips: f64) -> String {
+    let c = |i: usize| SW[i].load(Ordering::Relaxed) as f64 / flips;
+    let any = (SW_CMPD..=SW_CAUGHT).any(|i| SW[i].load(Ordering::Relaxed) != 0);
+    if super::super::tune::core2_scheck() != 6 && !any {
+        return String::new();
+    }
+    format!(
+        "walk reads level 6: compared a flip {:.1}, disagreements a flip {:.2}, planted a flip {:.1}, caught a flip {:.1}",
+        c(SW_CMPD),
+        c(SW_DIS),
+        c(SW_PLANT),
+        c(SW_CAUGHT)
+    )
 }
 
 /// The walk-read text of the `core2` line (lane SCK2): empty while `core2_scheck` is under 4 and nothing counted.
@@ -1663,7 +1686,7 @@ impl Committer {
             let mut split = [0u64; 3];
             let mut rs = [0u64; 2];
             let bad = if p.wrun == 1 {
-                Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, &mut rs).is_some()
+                Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, None, &mut rs).is_some()
             } else if cnt {
                 let tb = tsc();
                 let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
@@ -1690,6 +1713,25 @@ impl Committer {
                     sw_count(&runs, &vals);
                 } else {
                     sw_count(&p.walk_runs, &p.walk_vals);
+                }
+            }
+            if p.wrun == 2 {
+                // (Lane SCK2, level 6, a check mode: the run compare too, timed apart; the flat verdict wins. Then
+                // the run compare once more with the last stored word taken as its value xor 1: it must find it.)
+                let mut r2 = [0u64; 2];
+                let run_bad = Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, None, &mut r2).is_some();
+                SW[SW_RUN].fetch_add(r2[0], Ordering::Relaxed);
+                SW[SW_RUN + 1].fetch_add(r2[1], Ordering::Relaxed);
+                SW[SW_CMPD].fetch_add(1, Ordering::Relaxed);
+                if run_bad != bad {
+                    SW[SW_DIS].fetch_add(1, Ordering::Relaxed);
+                }
+                if !p.walk_vals.is_empty() {
+                    let planted = Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, Some(p.walk_vals.len() - 1), &mut [0u64; 2]).is_some();
+                    SW[SW_PLANT].fetch_add(1, Ordering::Relaxed);
+                    if planted {
+                        SW[SW_CAUGHT].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             if bad {

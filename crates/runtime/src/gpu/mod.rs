@@ -500,7 +500,9 @@ pub mod tune {
     /// walk-read checks stay for every piece. 3: a check mode: both comparisons run for every piece, the
     /// old verdict wins, and the pieces where they disagree are counted. 4: as 2, and the walk reads are
     /// counted (lane SCK2). 5: 4, and the planner keeps the walk reads as runs of words that the committer
-    /// compares to the stored values in one pass. Read at every piece (the planner reads 4 and up once a submission). Needs
+    /// compares to the stored values in one pass. 6: a check mode: both walk-read checks for every piece, the
+    /// flat verdict wins, disagreements and a planted miss a piece are counted (`WALK_PASSES` counts two or
+    /// three passes a piece). Read at every piece (the planner reads 4 and up once a submission). Needs
     /// `core2` 1. Env `DS_CORE2_SCHECK`.
     #[inline]
     pub fn core2_scheck() -> u64 {

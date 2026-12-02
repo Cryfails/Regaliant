@@ -1464,7 +1464,7 @@ pub fn float_stats(format: vk::Format, raw: &[u8]) -> Option<String> {
 }
 
 /// A render target or depth/stencil attachment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct Target {
     pub key: ImageKey,
     pub image: vk::Image,
@@ -1477,6 +1477,15 @@ pub struct Target {
     /// Size of the attached mip level.
     pub width: u32,
     pub height: u32,
+}
+
+// Observer metadata does not participate in rendering-instance reuse.
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.image == other.image && self.view == other.view
+            && self.used == other.used && self.format == other.format
+            && self.width == other.width && self.height == other.height
+    }
 }
 
 /// Color or depth surface described by CB/DB registers.

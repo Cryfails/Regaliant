@@ -1973,7 +1973,7 @@ impl Exec {
             args: c.record,
             arg_bytes: if c.count_addr == 0 && c.count > 0 { u64::from(c.count - 1) * u64::from(c.stride) + if c.indexed { 20 } else { 16 } } else { obs::U },
             count: if c.count_addr == 0 { obs::U } else { c.count_addr },
-            cardinality: obs::U,
+            cardinality: if c.count_addr == 0 { c.count.into() } else { obs::U },
         });
         let row = self.observe_execution(obs::code::kind::DRAW, implementation, calls, &words, record, group);
         if row != 0 {
@@ -2388,6 +2388,10 @@ impl Exec {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
             let member = self.observe_execution(obs::code::kind::DRAW, implementation, 1, &args, None, r.observed.member);
+            if member != 0 {
+                let slot = obs::packed_slot(obs::code::stage::INDEX, 0, 0, 0).unwrap_or(obs::U);
+                obs::emit(obs::Tag::Slot, member, [obs::code::resource::BUFFER, slot, obs::U, index.0, 0, bytes, obs::U, obs::code::slot_access::READ]);
+            }
             if obs::level() == 2 {
                 let program = obs::signature::inherited(member, r.observed);
                 obs::signature::member(member, implementation, program, r.observed.member, obs::U, false);

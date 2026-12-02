@@ -984,7 +984,7 @@ pub(in crate::gpu) struct Invocation {
     pub(in crate::gpu) ordinal: u32,
     pub(in crate::gpu) number: u64,
     pub(in crate::gpu) replay: u64,
-    pub(in crate::gpu) evidence: std::sync::Arc<super::witness::Execution>,
+    pub(in crate::gpu) evidence: Option<std::sync::Arc<super::witness::Execution>>,
     start: u64,
 }
 
@@ -996,26 +996,23 @@ impl Invocation {
         replay: bool,
     ) -> Option<Self> {
         let ordinal = u32::try_from(ordinal).ok()?;
-        if !witnesses_active()
-            || submitted.sequence == 0
-            || !submitted
-                .spans
-                .iter()
-                .any(|span| span.accepted_ordinal == ordinal && span.walk.predicted.is_some())
-        {
+        let spans = &submitted.spans;
+        let first = spans.partition_point(|span| span.accepted_ordinal < ordinal);
+        let end = spans.partition_point(|span| span.accepted_ordinal <= ordinal);
+        let spans = &spans[first..end];
+        if submitted.sequence == 0 || spans.is_empty() {
             return None;
         }
         let _cost = TickPair::start(Group::OriginReceipt);
         let number = serial();
+        let evidence = (witnesses_active() && spans.iter().any(|span| span.walk.predicted.is_some()))
+            .then(|| std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal)));
         Some(Self {
             submitted: submitted.clone(),
             ordinal,
             number,
             replay: if replay { number } else { 0 },
-            evidence: std::sync::Arc::new(super::witness::Execution::new(
-                submitted.clone(),
-                ordinal,
-            )),
+            evidence,
             start,
         })
     }
@@ -1030,7 +1027,6 @@ impl Invocation {
             .checked_sub(1)?;
         let span = &spans[index];
         if span.accepted_ordinal != self.ordinal
-            || span.walk.predicted.is_none()
             || self.start > span.walk.bytes.start
             || !span.accepted.contains(&packet)
             || words == 0
@@ -1046,11 +1042,42 @@ thread_local! {
     static INVOCATION: std::cell::RefCell<Option<Invocation>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(in crate::gpu) struct OriginGuard(Option<Invocation>);
+static LIVE_ORIGINS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn origins_active() -> bool {
+    LIVE_ORIGINS.load(Relaxed) != 0
+}
+
+/// Shares the established byte-range origin with the witness transport.
+pub(in crate::gpu) fn count_decoded(at: u64, words: u64, draw: bool) {
+    if !origins_active() {
+        return;
+    }
+    INVOCATION.with(|slot| {
+        let current = slot.borrow();
+        let Some(invocation) = current.as_ref() else { return };
+        let _cost = TickPair::start(Group::FamilyDecode);
+        let Some(index) = invocation.span_index(at, words) else { return };
+        let epoch = invocation.submitted.spans[index].walk.id.epoch;
+        if report::scored_epoch() == Some(epoch) {
+            report::note_family_decode(draw);
+        }
+    });
+}
+
+pub(in crate::gpu) struct OriginGuard {
+    prior: Option<Invocation>,
+    counted: bool,
+}
 
 impl OriginGuard {
     fn enter(invocation: Option<Invocation>) -> Self {
-        Self(INVOCATION.with(|slot| slot.replace(invocation)))
+        let counted = invocation.is_some();
+        if counted {
+            LIVE_ORIGINS.fetch_add(1, Relaxed);
+        }
+        Self { prior: INVOCATION.with(|slot| slot.replace(invocation)), counted }
     }
 
     pub(in crate::gpu) fn buffer(
@@ -1067,23 +1094,26 @@ impl OriginGuard {
     }
 
     pub(in crate::gpu) fn unproved_child() -> Option<Self> {
-        if !super::witness::recording_packets() {
+        if !origins_active() {
             return None;
         }
-        INVOCATION.with(|slot| slot.replace(None).map(|previous| Self(Some(previous))))
+        INVOCATION.with(|slot| slot.replace(None).map(|prior| Self { prior: Some(prior), counted: false }))
     }
 }
 
 impl Drop for OriginGuard {
     fn drop(&mut self) {
         INVOCATION.with(|slot| {
-            slot.replace(self.0.take());
+            slot.replace(self.prior.take());
         });
+        if self.counted {
+            LIVE_ORIGINS.fetch_sub(1, Relaxed);
+        }
     }
 }
 
 pub(in crate::gpu) fn current_origin() -> Option<Invocation> {
-    if !super::witness::recording_packets() {
+    if !origins_active() {
         return None;
     }
     INVOCATION.with(|slot| slot.borrow().clone())
@@ -1096,7 +1126,9 @@ pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, 
     INVOCATION.with(|slot| {
         let current = slot.borrow();
         let invocation = current.as_ref()?;
+        invocation.evidence.as_ref()?;
         let index = invocation.span_index(at, words)?;
+        invocation.submitted.spans[index].walk.predicted.as_ref()?;
         Some((invocation.clone(), index))
     })
 }

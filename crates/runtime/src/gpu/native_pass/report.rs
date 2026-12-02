@@ -13,7 +13,14 @@ const BOUNDARIES: usize = INTERVALS + 3;
 const CUT_SLOTS: usize = 16;
 const UPLOADS: usize = 8;
 const PIPELINES: usize = 9;
-const FIXED_CUT: usize = 10;
+const FAMILY_DRAW: usize = 10;
+const FAMILY_DISPATCH: usize = 11;
+const FIXED_CUT: usize = 12;
+static FAMILY_DECODED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn note_family_decode(draw: bool) {
+    FAMILY_DECODED[usize::from(!draw)].fetch_add(1, Ordering::Relaxed);
+}
 static UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
 static PIPELINE_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -227,6 +234,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         tune::native_pass_sample(),
         UPLOAD_COUNT.load(Ordering::Relaxed),
         PIPELINE_COUNT.load(Ordering::Relaxed),
+        FAMILY_DECODED[0].load(Ordering::Relaxed),
+        FAMILY_DECODED[1].load(Ordering::Relaxed),
     ];
     let upper = super::span::capture_counts();
     let mut fields = [0; CUT_FIELDS];
@@ -334,10 +343,17 @@ impl Window {
             cuts.and_then(|(a, b)| b[i].checked_sub(a[i]))
                 .map_or_else(|| "unavailable".to_owned(), |n| format!("{:.3}", n as f64 / INTERVALS as f64))
         };
+        let decoded_draws = per_flip(0);
+        let decoded_dispatches = per_flip(1);
+        let (family_draws, family_dispatches) = if self.level != 0 {
+            (per_flip(FAMILY_DRAW), per_flip(FAMILY_DISPATCH))
+        } else {
+            ("unavailable".to_owned(), "unavailable".to_owned())
+        };
         let uploads = per_flip(UPLOADS);
         let pipelines = per_flip(PIPELINES);
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={walks} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines}\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={walks} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,
             self.epoch,
             self.level,

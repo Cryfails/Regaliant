@@ -309,7 +309,8 @@ impl Drop for Scope {
         }
         let _cost = TickPair::start(Group::PacketReceipt);
         let indexed = packet.opcode == crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT;
-        packet.invocation.evidence.packet(PacketFootprint {
+        let Some(execution) = packet.invocation.evidence.as_ref() else { return };
+        execution.packet(PacketFootprint {
             start: packet.start,
             end: packet.end,
             span: packet.span,
@@ -391,7 +392,7 @@ impl Batch {
                 return;
             };
             let _cost = TickPair::start(Group::BindingReceipt);
-            let execution = &p.invocation.evidence;
+            let Some(execution) = p.invocation.evidence.as_ref() else { return };
             let pending = PENDING.load(Relaxed);
             if pending >= MAX_MEMBERS
                 || PENDING

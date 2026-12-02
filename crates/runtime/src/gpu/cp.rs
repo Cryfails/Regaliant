@@ -9989,6 +9989,7 @@ impl Cp {
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
+                super::native_pass::span::count_decoded(at, n + 1, true);
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
                     op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),
@@ -10228,6 +10229,7 @@ impl Cp {
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
                 DISPATCHES.fetch_add(1, Ordering::Relaxed);
+                super::native_pass::span::count_decoded(at, n + 1, false);
                 let mut indirect_groups = None;
                 let mut indirect_extra: Option<[u32; 2]> = None;
                 let mut gpu_read = false;
@@ -11601,6 +11603,7 @@ impl Cp {
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
+                super::native_pass::span::count_decoded(at, n + 1, true);
                 obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);
                 self.note("multi-instanced draws are not rendered yet");
             }

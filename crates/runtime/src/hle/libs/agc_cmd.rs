@@ -164,7 +164,7 @@ fn writer_kind(dw: &[u32]) -> (u64, Option<u64>) {
 #[inline(never)]
 fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
     let (kind, target) = writer_kind(dw);
-    let collect = obs::capture(obs::group::CALLERS);
+    let collect = obs::isolated(obs::group::CALLERS);
     let counter = obs::CallerProbe::begin(collect);
     let packets = obs::capture(obs::group::PACKETS);
     let witness = if collect {
@@ -188,7 +188,7 @@ fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
     let (begin, end) = if p != 0 { (p, p.checked_add(width).unwrap_or(U)) } else { (U, U) };
     let (parent, fields) = witness.span(cb, begin, end, kind, p != 0);
     let id = obs::emit(Tag::Span, parent, fields);
-    if id == 0 {
+    if id == 0 && !obs::isolated(obs::group::PACKETS) {
         return p;
     }
     witness.record(id);

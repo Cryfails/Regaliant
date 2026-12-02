@@ -93,7 +93,14 @@ pub(crate) fn history(groups: u32) -> bool {
 
 #[inline(always)]
 pub(crate) fn signatures() -> bool {
-    capture(SIGNATURE_INPUTS)
+    // A full signature needs an admitted watched occurrence.
+    false
+}
+
+#[inline(always)]
+pub(crate) fn isolated(groups: u32) -> bool {
+    let state = EFFECTIVE.load(Relaxed);
+    state & ISOLATED != 0 && state & groups != 0 && detail()
 }
 
 pub(crate) fn group_word() -> u64 {
@@ -459,8 +466,12 @@ pub(crate) fn now() -> u64 {
 
 const WRITERS: usize = 128;
 const PAGE_ROWS: usize = 1024;
-const DETAIL_PAGES: usize = 4096;
-const HISTORY_PAGES: usize = (32 << 20) / (PAGE_ROWS * ROW_BYTES);
+pub(crate) const CAPTURE_SLICES: usize = 10;
+pub(crate) const EXAMPLES_PER_SLICE: usize = 8;
+pub(crate) const DETAIL_ROWS: usize = CAPTURE_SLICES * EXAMPLES_PER_SLICE * PAGE_ROWS;
+pub(crate) const HISTORY_ROWS: usize = 4 * 4 * PAGE_ROWS;
+const DETAIL_PAGES: usize = DETAIL_ROWS / PAGE_ROWS;
+const HISTORY_PAGES: usize = HISTORY_ROWS / PAGE_ROWS;
 const NO_SLOT: usize = usize::MAX;
 const MAX_EPOCH: u32 = 0x7f_ffff;
 const HISTORY_ID: u64 = 1 << 55;
@@ -773,6 +784,11 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, admitted_stamp:
     if admitted_stamp.is_none() && level() == 0 {
         return 0;
     }
+    // A root needs a generation-qualified watch key. The existing upper
+    // and lower sites still lack a proven connection to these watch keys.
+    if parent == 0 {
+        return 0;
+    }
     let Some(storage) = STORAGE.get() else { return 0 };
     let detail_epoch = DETAIL_EPOCH.load(SeqCst);
     let parent_epoch = id_epoch(parent);
@@ -874,6 +890,9 @@ fn definition_overflow() {
 /// Emit a full definition without heap storage. The first row belongs to
 /// parent. Every continuation names the first row instead.
 pub(crate) fn words(parent: u64, kind: u64, words: &[u64]) -> u64 {
+    if parent == 0 {
+        return 0;
+    }
     let mut first = 0;
     for (i, chunk) in words.chunks(5).enumerate() {
         let mut w = [U; 8];
@@ -1416,7 +1435,7 @@ pub(crate) fn accepted_flip(accepted: super::flightrec::AcceptedFlip) {
     );
 }
 
-fn record_flip(n: u64, submit: u64, ticket: u64, display: u64, generation: u64, boundary_tick: Option<u64>) {
+fn record_flip(n: u64, _submit: u64, _ticket: u64, _display: u64, _generation: u64, boundary_tick: Option<u64>) {
     if !capture(group::PRODUCERS) {
         return;
     }
@@ -1449,7 +1468,6 @@ fn record_flip(n: u64, submit: u64, ticket: u64, display: u64, generation: u64, 
         FLIP_COUNT.load(Relaxed)
     };
     let tick = boundary_tick.unwrap_or_else(now);
-    let _ = emit_inner(Tag::Flip, 0, [n, submit, ticket, display, generation, U, U, U], false, Some((epoch, tick)));
     FLIP_COUNT.store(seen + 1, Relaxed);
     if seen == 0 {
         FIRST_FLIP.store(n, Relaxed);
@@ -1502,6 +1520,7 @@ pub(crate) mod incomplete {
     pub(crate) const REVISION: u64 = 1 << 7;
     pub(crate) const SHARED_FRAMES: u64 = 1 << 8;
     pub(crate) const CLOCK: u64 = 1 << 9;
+    pub(crate) const WATCH: u64 = 1 << 10;
 }
 
 pub(crate) struct Header {
@@ -1723,7 +1742,6 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
     let mut open = BTreeSet::new();
     let mut member_attempts = BTreeSet::new();
     let mut settled = BTreeSet::new();
-    let mut saw_flip = false;
     for row in detail.rows() {
         // The pre-roll can contain a submit or attempt that reaches into
         // the measured interval. Give it the same completion check.
@@ -1752,16 +1770,16 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
             } else if before_end {
                 open.insert(key);
             }
-        } else if row.tag == Tag::Flip as u16 {
-            saw_flip = true;
         }
     }
     let settled_ids = settled.iter().map(|&(_, attempt)| attempt).collect();
     if !open.is_subset(&settled) || !member_attempts.is_subset(&settled_ids) {
         incomplete |= incomplete::BATCH;
     }
-    if win.level != 0 && (!saw_flip || roots.is_empty() || !accepted.is_subset(&roots) || flags.contains_key(&U)) {
-        incomplete |= incomplete::QUEUE;
+    if roots.is_empty() || !accepted.is_subset(&roots) || flags.contains_key(&U) {
+        if !win.queues_at_reset.is_empty() || !win.queues_at_stop.is_empty() {
+            incomplete |= incomplete::QUEUE;
+        }
     }
     QueueEvidence { flags, incomplete }
 }
@@ -1806,6 +1824,9 @@ fn metadata(
     }
     if win.invalid_level {
         flags |= incomplete::LEVEL;
+    }
+    if win.level != 0 && super::tune::native_observe_mask() == 0 {
+        flags |= incomplete::WATCH;
     }
     if !reference.ended || candidate_count <= u64::from(win.flips) || !status_consistent(&win.pre_status) || !status_consistent(&win.post_status) {
         flags |= incomplete::REFERENCE;

@@ -9086,6 +9086,20 @@ impl Cp {
     /// the GPU reaches the patched packets (copying them at submission broke
     /// rendering).
     pub fn run(&mut self, addr: u64, size: u32) {
+        // (Lane RCS2, `tune core2_rcs` 2: the old core's main graphics command processor closes record
+        // classes on its packets. A nested run, an indirect buffer, keeps the outer span. Counting only.)
+        if !self.rcs_cls && super::core2::rcsc::want_serial(self.main_gfx, self.compute) {
+            self.rcs_cls = true;
+            let g = super::core2::rcsc::serial_begin();
+            self.run_body(addr, size);
+            drop(g);
+            self.rcs_cls = false;
+        } else {
+            self.run_body(addr, size);
+        }
+    }
+
+    fn run_body(&mut self, addr: u64, size: u32) {
         if self.depth > 8 {
             crate::error!("gpu[{}]: indirect buffer nesting too deep at {addr:#x}", self.name);
             return;
@@ -9548,7 +9562,14 @@ impl Cp {
                 let tag = if self.par_skip.0 == end && cur < self.par_skip.1 { "serial" } else if self.held.is_some() { "held" } else if self.past_wait.is_some() { "pastwait" } else { "walk" };
                 self.dump_packet(f.base, cur, opcode, n, &p, tag, 0);
             }
+            let rcs_pkt = self.rcs_cls && opcode != op::INDIRECT_BUFFER;
+            if rcs_pkt {
+                super::core2::rcsc::pkt_pre_serial();
+            }
             let flow = self.packet(opcode, h, cur, n, &p);
+            if rcs_pkt {
+                super::core2::rcsc::pkt_post(opcode, command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI), super::core2::rcsc::is_draw(opcode));
+            }
             self.wait_ctx = None;
             self.compile_ctx.set(None);
             class_end(class, t);

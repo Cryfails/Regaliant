@@ -7,6 +7,11 @@ use crate::titlefix::fnv1a;
 use super::super::{cost::reader, statefn};
 
 pub(super) const CAPTURE: u32 = 1;
+pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90];
+
+pub(super) fn optional(rva: u64) -> bool {
+    DEFAULT_OFF.contains(&rva)
+}
 const COUNTER: u32 = 2;
 const ENABLES: u32 = CAPTURE | COUNTER;
 const FLAGS: u32 = 2;
@@ -66,6 +71,7 @@ pub(super) struct Site {
     pub(super) code: Fingerprint,
     pub(super) abi: Abi,
     pub(super) handler: Handler,
+    pub(super) optional: bool,
 }
 
 pub(super) struct Sites {
@@ -79,6 +85,7 @@ pub(in crate::gpu::native_pass) struct Refusal {
     pub(in crate::gpu::native_pass) group: &'static str,
     pub(in crate::gpu::native_pass) rva: u64,
     pub(in crate::gpu::native_pass) reason: String,
+    pub(in crate::gpu::native_pass) optional: bool,
 }
 
 struct Physical {
@@ -86,6 +93,7 @@ struct Physical {
     abi: Abi,
     gate: AtomicU32,
     counter: Option<u32>,
+    optional: bool,
     subscribers: Vec<(&'static str, Handler)>,
 }
 
@@ -104,19 +112,31 @@ pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
 }
 
 impl Registry {
-    pub(in crate::gpu::native_pass) fn sites(&self) -> impl Iterator<Item = (usize, u64, bool)> + '_ {
-        self.physical.iter().enumerate().map(|(i, site)| (i, site.code.rva, !site.subscribers.is_empty()))
+    pub(in crate::gpu::native_pass) fn sites(&self) -> impl Iterator<Item = (usize, u64, bool, bool)> + '_ {
+        self.physical.iter().enumerate().map(|(i, site)| (i, site.code.rva, !site.subscribers.is_empty(), site.optional))
     }
 
     pub(super) fn group_installed(&self, group: &str) -> bool {
-        !self.refused.iter().any(|failed| failed.group == group)
+        !self.refused.iter().any(|failed| failed.group == group && !failed.optional)
+    }
+
+    pub(in crate::gpu::native_pass) fn optional_owner(&self, rva: u64) -> Option<&'static str> {
+        self.physical.iter().find(|site| site.optional && site.code.rva == rva)?
+            .subscribers.first().map(|(group, _)| *group)
+    }
+
+    pub(super) fn optional_enabled(&self, rva: u64) -> bool {
+        let disabled = DISABLED.load(Ordering::Relaxed);
+        self.physical.iter().enumerate().any(|(index, site)| {
+            site.optional && site.code.rva == rva && disabled & (1 << index) == 0
+        })
     }
 
     pub(super) fn group_enabled(&self, group: &str) -> bool {
         let mut disabled = DISABLED.load(Ordering::Relaxed);
         while disabled != 0 {
             let site = &self.physical[disabled.trailing_zeros() as usize];
-            if site.subscribers.iter().any(|(name, _)| *name == group) {
+            if !site.optional && site.subscribers.iter().any(|(name, _)| *name == group) {
                 return false;
             }
             disabled &= disabled - 1;
@@ -142,7 +162,9 @@ fn overlaps(a: Fingerprint, b: (u64, usize)) -> bool {
 fn validate(
     image: &[u8], reserved: &[(u64, usize)], group: &Sites,
 ) -> Result<(), Refusal> {
-    let fail = |rva, reason: &str| Refusal { group: group.name, rva, reason: reason.into() };
+    let fail = |rva, reason: &str| Refusal {
+        group: group.name, rva, reason: reason.into(), optional: group.hooks.iter().any(|s| s.optional),
+    };
     for &caller in group.callers {
         if !matches(image, caller) {
             return Err(fail(caller.rva, "caller fingerprint mismatch"));
@@ -181,10 +203,31 @@ fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
 
 pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     let mut plan = Plan { admitted: Vec::new(), refused: Vec::new() };
-    for group in super::site_groups() {
+    let mut optional = Vec::new();
+    for mut group in super::site_groups() {
+        let name = group.name;
+        let (optionals, required): (Vec<_>, Vec<_>) = group.hooks.into_iter().partition(|site| site.optional);
+        group.hooks = required;
+        optional.extend(optionals.into_iter().map(|site| Sites {
+            name, callers: super::optional_callers(site.code.rva), hooks: vec![site],
+        }));
         match validate(image, reserved, &group) {
             Ok(()) => plan.admitted.push(group),
             Err(failed) => plan.refused.push(failed),
+        }
+    }
+    // Optional diversions cannot block any required installation.
+    for group in optional {
+        let rva = group.hooks[0].code.rva;
+        match validate(image, reserved, &group) {
+            Ok(()) => plan.admitted.push(group),
+            Err(mut failed) => {
+                if failed.rva != rva {
+                    failed.reason = format!("{} at {:#x}", failed.reason, failed.rva);
+                    failed.rva = rva;
+                }
+                plan.refused.push(failed);
+            }
         }
     }
     plan
@@ -207,13 +250,18 @@ fn add_group(
     let mut additions = Vec::new();
     let mut subscriptions = Vec::new();
     let start = registry.physical.len();
-    let fail = |rva, reason| Refusal { group: group.name, rva, reason };
+    let fail = |rva, reason| Refusal {
+        group: group.name, rva, reason, optional: group.hooks.iter().any(|s| s.optional),
+    };
     for site in &group.hooks {
         let code = site.code;
         let existing = registry.physical.iter().position(|prior|
             overlaps(code, (prior.code.rva, prior.code.len)));
         let index = if let Some(index) = existing {
             let prior = &registry.physical[index];
+            if prior.optional != site.optional {
+                return Err(fail(code.rva, "incompatible shared hook enable".into()));
+            }
             if let Some(reason) = conflict(site, prior.code, prior.abi) {
                 return Err(fail(code.rva, reason.into()));
             }
@@ -224,7 +272,7 @@ fn add_group(
                 return Err(fail(code.rva, "physical site capacity exhausted".into()));
             }
             additions.push(Box::new(Physical {
-                code, abi: site.abi, gate: AtomicU32::new(0), counter: None, subscribers: Vec::new(),
+                code, abi: site.abi, gate: AtomicU32::new(0), counter: None, optional: site.optional, subscribers: Vec::new(),
             }));
             index
         };
@@ -250,7 +298,7 @@ pub(crate) fn install_sites(
             let abi = plan.admitted.iter().flat_map(|group| &group.hooks)
                 .find(|site| site.code.rva == rva && site.code.len == 6 && site.code.hash == code.hash)
                 .map_or(Abi::default(), |site| site.abi);
-            Box::new(Physical { code, abi, gate: AtomicU32::new(0), counter: Some(index as u32), subscribers: Vec::new() })
+            Box::new(Physical { code, abi, gate: AtomicU32::new(0), counter: Some(index as u32), optional: false, subscribers: Vec::new() })
         }).collect();
         let hooks: Vec<_> = physical.iter().enumerate().map(|(i, site)| hook(site, i, true)).collect();
         if p.hook_group(ranges, &hooks).is_ok() {
@@ -465,15 +513,15 @@ mod tests {
         fn handler(_: &HookArgs<'_>) -> Result<(), super::super::state::Loss> { Ok(()) }
         static HOOKS: [Site; 2] = [
             Site { code: Fingerprint { rva: 0, len: 5, hash: 0xe4bc4fd9252be94f },
-                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler) },
+                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler), optional: false },
             Site { code: Fingerprint { rva: 5, len: 5, hash: 1 },
-                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler) },
+                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler), optional: false },
         ];
         let mut hooks = HOOKS;
         hooks[0].code.hash = fnv1a(&[0; 5]);
         let group = Sites { name: "test", hooks: hooks.to_vec(), callers: &[] };
         assert_eq!(validate(&[0; 10], &[], &group), Err(Refusal {
-            group: "test", rva: 5, reason: "site fingerprint mismatch".into(),
+            group: "test", rva: 5, reason: "site fingerprint mismatch".into(), optional: false,
         }));
     }
 }

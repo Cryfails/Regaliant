@@ -169,18 +169,18 @@ pub(crate) fn reset() -> Result<(), &'static str> {
 
 fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'static [u64])> {
     Some(match label {
-        "X" => ("X", 0, 0, 8, false, &[]),
-        "S" => ("S", 3, 0, 0, false, &[]),
-        "A" => ("A", 0, 0, 8, false, &[]),
-        "H" => ("H", 1, 0, 0, false, &[]),
-        "A2" => ("A2", 0, 0, 8, false, &[]),
-        "L" => ("L", 1, 0, 8, true, &[]),
-        "A3" => ("A3", 0, 0, 8, false, &[]),
-        "P" => ("P", 1, 2, 8, false, &[]),
-        "A4" => ("A4", 0, 0, 8, false, &[]),
-        "O1" => ("O1", 0, 0, 8, false, &[]),
-        "O2" => ("O2", 0, 0, 8, false, &[]),
-        "O3" => ("O3", 0, 0, 8, false, &[]),
+        "X" => ("X", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "S" => ("S", 3, 0, 0, false, readers::DEFAULT_OFF),
+        "A" => ("A", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "H" => ("H", 1, 0, 0, false, readers::DEFAULT_OFF),
+        "A2" => ("A2", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
+        "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "P" => ("P", 1, 2, 8, false, readers::DEFAULT_OFF),
+        "A4" => ("A4", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "O1" => ("O1", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "O2" => ("O2", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "O3" => ("O3", 0, 0, 8, false, readers::DEFAULT_OFF),
         _ => return None,
     })
 }
@@ -721,14 +721,14 @@ mod tests {
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {
-        assert_eq!(arm_settings("S"), Some(("S", 3, 0, 0, false, &[][..])));
-        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false, &[][..])));
-        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false, &[][..])));
-        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false, &[][..])));
-        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8, true, &[][..])));
-        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8, false, &[][..])));
+        assert_eq!(arm_settings("S"), Some(("S", 3, 0, 0, false, readers::DEFAULT_OFF)));
+        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false, readers::DEFAULT_OFF)));
+        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false, readers::DEFAULT_OFF)));
+        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false, readers::DEFAULT_OFF)));
+        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8, true, readers::DEFAULT_OFF)));
+        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8, false, readers::DEFAULT_OFF)));
         for label in ["X", "O1", "A", "A2", "A3", "A4", "O2", "O3"] {
-            assert_eq!(arm_settings(label), Some((label, 0, 0, 8, false, &[][..])));
+            assert_eq!(arm_settings(label), Some((label, 0, 0, 8, false, readers::DEFAULT_OFF)));
             assert!(USAGE.contains(label));
         }
         assert!(arm_settings("A5").is_none());

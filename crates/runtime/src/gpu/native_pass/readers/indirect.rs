@@ -31,7 +31,7 @@ pub(super) fn install() {
     let _ = &*diagnostic::SITE;
 }
 
-pub(super) static SITES: LazyLock<[ReaderSite<State>; 1]> = LazyLock::new(|| {
+pub(super) static SITES: LazyLock<[ReaderSite<State>; 2]> = LazyLock::new(|| {
     // Site planning happens before callbacks can run. Capture only uses get().
     PUBLICATIONS.get_or_init(Publications::new);
     [ReaderSite {
@@ -42,7 +42,7 @@ pub(super) static SITES: LazyLock<[ReaderSite<State>; 1]> = LazyLock::new(|| {
         },
         abi: SCALAR_ABI,
         handler: capture_publication,
-    }]
+    }, *diagnostic::SITE]
 });
 
 pub(super) const CALLERS: &[Fingerprint] = &[
@@ -95,9 +95,6 @@ pub(super) const CALLERS: &[Fingerprint] = &[
     },
 ];
 
-// Register this separately once the shared planner accepts optional sites.
-// In the current registry, disabling a physical site disables its whole group.
-#[allow(dead_code)]
 pub(super) mod diagnostic {
     use super::*;
 
@@ -176,7 +173,7 @@ pub(super) mod diagnostic {
     #[cfg(test)]
     #[test]
     fn separate_site_retains_one_epoch_without_overwrite() {
-        assert!(SITES.iter().all(|site| site.code.rva != SITE.code.rva));
+        assert_eq!(SITES.iter().filter(|site| site.code.rva == SITE.code.rva).count(), 1);
         let mut slot = None;
         let first = Record {
             epoch: 1,

@@ -450,7 +450,7 @@ impl<const N: usize> Registry<N> {
     }
 
     fn lookup(
-        &self, header: u64, wrapper: u64, epoch: u64,
+        &self, header: u64, wrapper: Option<u64>, epoch: u64,
     ) -> Result<(Ticket, Declaration), TraceId> {
         self.bucket(header).update(|entries| {
             let entry = entries.iter().flatten().find(|entry| {
@@ -459,7 +459,7 @@ impl<const N: usize> Registry<N> {
             if entry.ticket.loss != self.loss.load(Ordering::Acquire) {
                 return Err(trace("shader_registry_observation_lost", CREATE));
             }
-            if entry.creation.wrapper != wrapper {
+            if wrapper.is_some_and(|wrapper| entry.creation.wrapper != wrapper) {
                 return Err(trace("shader_wrapper_mismatch", BIND));
             }
             let declaration = entry.declaration.ok_or(trace("shader_create_incomplete", CREATED))??;
@@ -495,6 +495,8 @@ impl<const N: usize> Registry<N> {
 
 thread_local! {
     static PENDING: Cell<Option<(Creation, Ticket)>> = const { Cell::new(None) };
+    static SLOT_UPDATES: Cell<[Option<(u64, Ticket)>; 16]> = const { Cell::new([None; 16]) };
+    static SELECTION: Cell<Option<(u64, u64, Ticket, u64)>> = const { Cell::new(None) };
 }
 
 fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
@@ -610,7 +612,7 @@ fn load_stage(capture: &Capture<State>, epoch: u64, wrapper: u64, stage: u8) -> 
         if header == 0 {
             return Ok(None);
         }
-        let (ticket, declaration) = REGISTRY.lookup(header, wrapper, epoch)?;
+        let (ticket, declaration) = REGISTRY.lookup(header, Some(wrapper), epoch)?;
         let data = capture.read(header).ok_or(HEADER_READ)?;
         let layout = Layout::decode(header, &data).ok_or(HEADER_READ)?;
         if layout.stage != stage {
@@ -734,6 +736,49 @@ fn bind(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFail
     }
 }
 
+pub(super) fn take_modifier(epoch: u64, cb: u64, mapping: u64) -> Option<u64> {
+    SELECTION.take().and_then(|(selected_cb, selected_mapping, ticket, value)| {
+        (selected_cb == cb && selected_mapping == mapping && ticket.epoch == epoch
+            && REGISTRY.current(ticket)).then_some(value)
+    })
+}
+
+fn slot_index(slot: u64) -> usize {
+    ((slot >> 4) as usize) % 16
+}
+
+fn slot_update(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
+    let slot = args.gpr(3);
+    let header = args.gpr(14);
+    let ticket = REGISTRY.lookup(header, None, args.epoch).ok().map(|(ticket, _)| ticket);
+    let mut slots = SLOT_UPDATES.get();
+    slots[slot_index(slot)] = ticket.map(|ticket| (slot, ticket));
+    SLOT_UPDATES.set(slots);
+    Ok(())
+}
+
+fn issue_selection(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    SELECTION.set(None);
+    let selection = || {
+        let ret = u64::from_le_bytes(capture.read(args.entry_rsp()?)?);
+        if ret.checked_sub(crate::jobidle::image_base()) != Some(0xad8f08) {
+            return None;
+        }
+        let slot = args.gpr(0);
+        let cb = args.gpr(3).checked_sub(CB_STAGES)?;
+        let header = u64::from_le_bytes(capture.read(slot)?);
+        let (saved_slot, ticket) = SLOT_UPDATES.get()[slot_index(slot)]?;
+        if saved_slot != slot || ticket.header != header || ticket.epoch != args.epoch || !REGISTRY.current(ticket) {
+            return None;
+        }
+        let specials = u64::from_le_bytes(capture.read(header.checked_add(0x28)?)?);
+        let modifier = u64::from_le_bytes(capture.read(specials.checked_add(0x18)?)?);
+        Some((cb, capture.mapping(), ticket, modifier))
+    };
+    SELECTION.set(selection());
+    Ok(())
+}
+
 const fn fingerprint(rva: u32, len: usize, hash: u64) -> Fingerprint {
     Fingerprint { rva: rva as u64, len, hash }
 }
@@ -757,13 +802,12 @@ pub(super) const SITES: &[ReaderSite<State>] = &[
     hook(FREE, 5, 0x0c3a1f7669bc43c3, retire_bundle),
     hook(BIND, 6, 0x82d75a35aabe38aa, bind),
     hook(VERTEX_ONLY, 6, 0x82d75b35aabe3a5d, bind),
-];
-
-// Install these only with independently gated diagnostic subscribers.
-// The ordinary reader arm in this revision enables every hook in SITES.
-pub(super) const DIAGNOSTIC_SITES: &[Fingerprint] = &[
-    fingerprint(SLOT_UPDATE, 6, 0xa2a1eef510af3339),
-    fingerprint(ISSUE_SELECTION, 7, 0x0ecf3a41a7380345),
+    hook(SLOT_UPDATE, 6, 0xa2a1eef510af3339, slot_update),
+    ReaderSite {
+        code: fingerprint(ISSUE_SELECTION, 7, 0x0ecf3a41a7380345),
+        abi: Abi { xmm: 0, prologue_stack_bytes: 24 },
+        handler: issue_selection,
+    },
 ];
 
 pub(super) const CALLERS: &[Fingerprint] = &[
@@ -837,8 +881,25 @@ fn header_pair(present: bool) -> FieldState<Value> {
 pub(super) fn project(
     field: &Field, state: Option<&State>, member: &FrozenMember<'_>,
 ) -> FieldState<Value> {
-    let Some(state) = state else { return FieldState::Unseen };
     let name = field.name;
+    let argument = matches!(name, "argument.modifier" | "argument.instance_location");
+    if argument && let Some(modifier) = member.shader_modifier {
+        return FieldState::Read(if name == "argument.modifier" {
+            Value::U64(modifier)
+        } else {
+            Value::U32(instance_location(modifier))
+        });
+    }
+    let optional_reason = |trace: TraceId| {
+        if argument && matches!(trace.next_rva, SLOT_UPDATE | ISSUE_SELECTION)
+            && super::optional_site_disabled(u64::from(trace.next_rva))
+        {
+            unreadable("optional_site_disabled", trace.next_rva)
+        } else {
+            FieldState::Unreadable(trace)
+        }
+    };
+    let Some(state) = state else { return FieldState::Unseen };
     let pixel = name.starts_with("stage.pixel") || name.starts_with("spec.pixel");
     let stage = if pixel { state.pixel } else { state.vertex };
     let bound = match stage {
@@ -846,7 +907,7 @@ pub(super) fn project(
         FieldState::Read(Some(_)) => return FieldState::Unreadable(GENERATION),
         FieldState::Read(None) if name == "stage.pixel" => return FieldState::Read(Value::Address(0)),
         FieldState::Read(None) => return unreadable("no_bound_shader_stage", field.next_rva),
-        FieldState::Unreadable(why) => return FieldState::Unreadable(why),
+        FieldState::Unreadable(why) => return optional_reason(why),
         _ => return FieldState::Unseen,
     };
     if !pixel {
@@ -854,12 +915,12 @@ pub(super) fn project(
         // index and stencil state. No slot selection is changed there.
         // A pre-walk binding needs its own issue-side receipt.
         if state.bind_at <= member.entry.sequence {
-            return FieldState::Unreadable(ISSUE_UNSEEN);
+            return optional_reason(ISSUE_UNSEEN);
         }
         match state.selected {
             FieldState::Read(()) => {}
-            FieldState::Unreadable(why) => return FieldState::Unreadable(why),
-            _ => return FieldState::Unreadable(ISSUE_UNSEEN),
+            FieldState::Unreadable(why) => return optional_reason(why),
+            _ => return optional_reason(ISSUE_UNSEEN),
         }
     }
     match name {
@@ -1114,11 +1175,11 @@ mod tests {
         let first = creation(1);
         let old = book.begin(first).unwrap();
         let original = Header::new(VERTEX).decode().unwrap();
-        assert_eq!(book.lookup(H, first.wrapper, 1).unwrap_err().reason, "shader_create_incomplete");
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap_err().reason, "shader_create_incomplete");
         book.publish(old, Ok(original)).unwrap();
         assert!(book.current(old));
-        assert_eq!(book.lookup(H, first.wrapper, 1).unwrap(), (old, original));
-        assert_eq!(book.lookup(H, first.wrapper, 2).unwrap_err().reason, "unknown_since_enable");
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (old, original));
+        assert_eq!(book.lookup(H, Some(first.wrapper), 2).unwrap_err().reason, "unknown_since_enable");
         let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }).unwrap();
         book.publish(other, Err(HEADER_READ)).unwrap();
         assert!(!book.discard(H, 1, |owner| owner.bundle == first.bundle + 16).unwrap());
@@ -1134,7 +1195,7 @@ mod tests {
         assert_ne!(old.generation, new.generation);
         assert_eq!(book.publish(old, Ok(original)), Err(Loss::Generation));
         book.publish(new, Ok(updated)).unwrap();
-        assert_eq!(book.lookup(H, first.wrapper, 1).unwrap(), (new, updated));
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (new, updated));
         assert_eq!(
             rebind(Some(H), FieldState::Read(Some(bound(old, original))), FieldState::Read(Some(bound(new, updated)))),
             FieldState::Unreadable(SLOT_INHERITED),

@@ -2,7 +2,7 @@ mod sites;
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites};
-pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES};
+pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF};
 pub(super) use state::Loss;
 use super::cost::reader::{self as metrics, Phase, PhaseTimer};
 
@@ -18,11 +18,13 @@ fn lifetime_sites() -> Sites {
                 code: Fingerprint { rva: 0x910f7e, len: 5, hash: 0x28b9eeab7ef4fad8 },
                 abi: Abi { xmm: 0, prologue_stack_bytes: 0 },
                 handler: sites::Handler::Lifetime(encoder_generation),
+                optional: false,
             },
             Site {
                 code: Fingerprint { rva: 0x911100, len: 6, hash: 0x82d75a35aabe38aa },
                 abi: Abi { xmm: 0, prologue_stack_bytes: 0 },
                 handler: sites::Handler::Lifetime(encoder_generation),
+                optional: false,
             },
         ],
         callers: &[
@@ -66,6 +68,7 @@ macro_rules! reader_groups {
                     hooks: $group::SITES.iter().enumerate().map(|(index, site)| Site {
                         code: site.code,
                         abi: site.abi,
+                        optional: sites::optional(site.code.rva),
                         handler: sites::Handler::Group {
                             index,
                             call: |index, args| $group::capture(
@@ -95,6 +98,24 @@ fn site_groups() -> impl Iterator<Item = Sites> {
     std::iter::once(lifetime_sites()).chain(GROUPS.iter().map(|group| (group.sites)()))
 }
 
+fn optional_callers(rva: u64) -> &'static [Fingerprint] {
+    match rva {
+        0xa23f00 => indirect::diagnostic::CALLERS,
+        _ => &[],
+    }
+}
+
+fn optional_site_disabled(rva: u64) -> bool {
+    sites::registry().is_none_or(|registry| !registry.optional_enabled(rva))
+}
+
+fn field_gate(field: &Field, group_error: Option<&'static str>, enabled: impl FnOnce(u64) -> bool) -> Option<TraceId> {
+    group_error.or_else(|| {
+        (field.name == "pipeline.topology" && !enabled(u64::from(field.next_rva)))
+            .then_some("optional_site_disabled")
+    }).map(|reason| TraceId { reason, next_rva: field.next_rva })
+}
+
 fn encoder_generation(args: &HookArgs<'_>) -> Result<(), Loss> {
     state::begin_generation(args.gpr(7), args.epoch)
 }
@@ -104,8 +125,9 @@ pub(super) type MemberState = Result<state::Snapshot<GroupStates>, TraceId>;
 pub(super) struct WalkVersions {
     epoch: u64,
     title: WalkTitle,
+    shader_diagnostics: bool,
     pub(super) entry: MemberState,
-    pub(super) members: Vec<(u16, MemberState)>,
+    pub(super) members: Vec<(u16, MemberState, Option<u64>)>,
 }
 
 use super::game::{GameField, TraceId};
@@ -121,7 +143,9 @@ impl WalkVersions {
         }
         let _cost = PhaseTimer::start(Phase::EntrySnapshot, epoch);
         let entry = snapshot(epoch, title.encoder, title.cb, mapping, producer, 0xad8bc0);
-        Some(Self { epoch, title, entry, members: Vec::new() })
+        Some(Self {
+            epoch, title, entry, members: Vec::new(), shader_diagnostics: !optional_site_disabled(0x1d10b90),
+        })
     }
 
     pub(super) fn project_members(walk: Option<&Self>) -> impl FnMut(u16) -> Option<Projection> + '_ {
@@ -130,7 +154,7 @@ impl WalkVersions {
             while versions.peek().is_some_and(|row| row.0 < bit) {
                 versions.next();
             }
-            let matching = versions.next_if(|row| row.0 == bit).map(|row| &row.1);
+            let matching = versions.next_if(|row| row.0 == bit).map(|row| (&row.1, row.2));
             walk.and_then(|walk| project(walk, bit, matching))
         }
     }
@@ -150,7 +174,8 @@ impl WalkVersions {
                 Ok(reaching)
             })
         };
-        self.members.push((bit, result));
+        let modifier = self.shader_diagnostics.then(|| shader::take_modifier(epoch, cb, mapping)).flatten();
+        self.members.push((bit, result, modifier));
     }
 }
 
@@ -199,7 +224,7 @@ impl Projection {
         let Some(deferred) = self.deferred.take() else { return };
         let _cost = PhaseTimer::start(Phase::Submission, deferred.epoch);
         let member = FrozenMember {
-            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry,
+            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, shader_modifier: None,
         };
         for (i, field) in fields().enumerate() {
             if deferred.fields.contains(&i) && let Some(resolve) = field.resolve {
@@ -209,14 +234,14 @@ impl Projection {
     }
 }
 
-pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState>) -> Option<Projection> {
+pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<(&MemberState, Option<u64>)>) -> Option<Projection> {
     if GROUPS.is_empty() {
         return None;
     }
     let _cost = PhaseTimer::start(Phase::Projection, walk.epoch);
     let frozen = match (member, &walk.entry) {
-        (Some(Ok(state)), Ok(entry)) => Ok(FrozenMember { walk: walk.title, bit, state, entry }),
-        (Some(Err(trace)), _) | (_, Err(trace)) => Err(*trace),
+        (Some((Ok(state), shader_modifier)), Ok(entry)) => Ok(FrozenMember { walk: walk.title, bit, state, entry, shader_modifier }),
+        (Some((Err(trace), _)), _) | (_, Err(trace)) => Err(*trace),
         (None, _) => Err(TraceId { reason: "no_title_issue", next_rva: 0xad8f11 }),
     };
     let mut deferred = Vec::new();
@@ -229,8 +254,9 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState
             _ => Some("reader_group_refused"),
         };
         for field in group.fields {
-            let value = match (group_error, &frozen) {
-                (Some(reason), _) => GameField::Unreadable(TraceId { reason, next_rva: field.next_rva }),
+            let error = field_gate(field, group_error, |rva| !optional_site_disabled(rva));
+            let value = match (error, &frozen) {
+                (Some(trace), _) => GameField::Unreadable(trace),
                 (_, Ok(member)) => {
                     let result = (group.project)(field, member);
                     if matches!(result, types::FieldState::AtSubmission) && field.resolve.is_some() {
@@ -257,5 +283,23 @@ impl super::predict::SubmissionInput for Option<Projection> {
         if let Some(projection) = self {
             projection.resolve(memory);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_optional_topology_site_leaves_index_fields_and_other_groups_enabled() {
+        let topology = assembly::FIELDS.iter().find(|field| field.name == "pipeline.topology").unwrap();
+        let disabled = |rva| rva != 0xab629c;
+        assert_eq!(field_gate(topology, None, disabled).unwrap().reason, "optional_site_disabled");
+        assert_eq!(field_gate(topology, None, |_| true), None);
+        for field in fields().filter(|field| field.name != topology.name) {
+            assert_eq!(field_gate(field, None, disabled), None);
+        }
+        let count = assembly::FIELDS.iter().find(|field| field.name == "index.count").unwrap();
+        assert_eq!(field_gate(count, Some("required_site_disabled"), disabled).unwrap().reason, "required_site_disabled");
     }
 }

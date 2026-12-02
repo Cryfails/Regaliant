@@ -78,7 +78,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
     let Some(cuts) = CUTS.get() else { return };
     let mut fields = [0; WORDS];
     if let Some(registry) = readers::registry() {
-        for (site, _, _) in registry.sites() {
+        for (site, _, _, _) in registry.sites() {
             let start = site * SITE_WORDS;
             let diversion = &DIVERSION[site];
             let handler = &HANDLER[site];
@@ -275,6 +275,15 @@ pub(super) fn render(
     let mut setters_ms = Some(0.0);
     if let Some(registry) = readers::registry() {
         for refused in &registry.refused {
+            if refused.optional {
+                let status = if window.disables.contains(&refused.rva) { "disabled" } else { "unavailable" };
+                let reason = if status == "disabled" { "default_off" } else { "site_refused" };
+                unavailable(out, label, &format!("reader_{:x}", refused.rva), status, reason);
+                if status == "disabled" {
+                    let _ = writeln!(out, "NPASS READER_INSTALL label={label} group={} rva={:#x} status=disabled reason=default_off", refused.group, refused.rva);
+                    continue;
+                }
+            }
             let _ = writeln!(out, "NPASS READER_INSTALL label={label} group={} rva={:#x} status=refused reason={:?}",
                 refused.group, refused.rva, refused.reason);
         }
@@ -282,14 +291,18 @@ pub(super) fn render(
             Ok(()) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva=0xa84e1f status=installed reason=none"); }
             Err((rva, reason)) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva={rva:#x} status=refused reason={reason:?}"); }
         }
-        if !registry.refused.is_empty() {
+        if registry.refused.iter().any(|site| !site.optional || !window.disables.contains(&site.rva)) {
             setters_ms = None;
         }
-        for (site, rva, has_reader) in registry.sites() {
+        for (site, rva, has_reader, optional) in registry.sites() {
             let name = format!("reader_{rva:x}");
             if !has_reader || window.disables.contains(&rva) {
-                unavailable(out, label, &name, "disabled", "capture_disabled");
-                if has_reader {
+                let reason = if optional { "default_off" } else { "capture_disabled" };
+                if let Some(group) = registry.optional_owner(rva) {
+                    let _ = writeln!(out, "NPASS READER_INSTALL label={label} group={group} rva={rva:#x} status=disabled reason=default_off");
+                }
+                unavailable(out, label, &name, "disabled", reason);
+                if has_reader && !optional {
                     setters_ms = None;
                 }
                 continue;

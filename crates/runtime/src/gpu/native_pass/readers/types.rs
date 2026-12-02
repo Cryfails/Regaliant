@@ -23,6 +23,7 @@ impl From<Loss> for CaptureFailure {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass) struct ReaderSite<S> {
     pub(in crate::gpu::native_pass) code: Fingerprint,
     pub(in crate::gpu::native_pass) abi: Abi,
@@ -36,6 +37,10 @@ pub(in crate::gpu::native_pass) struct Capture<S> {
 }
 
 impl<S: GroupState> Capture<S> {
+    pub(in crate::gpu::native_pass) fn mapping(&self) -> u64 {
+        self.mapping
+    }
+
     pub(in crate::gpu::native_pass) fn new(epoch: u64) -> Self {
         Self {
             epoch,
@@ -116,6 +121,7 @@ pub(in crate::gpu::native_pass) enum FieldState<T> {
 pub(in crate::gpu::native_pass) enum Value {
     Bool(bool),
     U32(u32),
+    U64(u64),
     I32(i32),
     Address(u64),
     FloatBits(u32),
@@ -197,6 +203,7 @@ pub(in crate::gpu::native_pass) struct FrozenMember<'a> {
     pub(in crate::gpu::native_pass) bit: u16,
     pub(in crate::gpu::native_pass) state: &'a Snapshot<GroupStates>,
     pub(in crate::gpu::native_pass) entry: &'a Snapshot<GroupStates>,
+    pub(in crate::gpu::native_pass) shader_modifier: Option<u64>,
 }
 
 impl FrozenMember<'_> {

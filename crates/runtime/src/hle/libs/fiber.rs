@@ -29,6 +29,7 @@
 //! sdkVersion)`, `sceFiberSwitch(fiber, argOnRunTo, &argOnRun)`,
 //! `sceFiberReturnToThread(argOnReturn, &argOnRun)`; `SceFiber` is 0x100 bytes.
 
+use crate::gpu::native_observe as obs;
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv_on_guest_stack as sysv};
 use parking_lot::Mutex;
@@ -322,6 +323,7 @@ struct Fiber {
     /// Where the value passed by the next Run/Switch to this fiber goes.
     arg_on_run_ptr: u64,
     guard_reported: bool,
+    observe_generation: u64,
 }
 
 static FIBERS: Mutex<Option<HashMap<u64, Fiber>>> = Mutex::new(None);
@@ -336,6 +338,7 @@ thread_local! {
     /// Bounds of the running fiber's own stack (0: the thread's stack).
     static STACK_LO: Cell<u64> = const { Cell::new(0) };
     static STACK_HI: Cell<u64> = const { Cell::new(0) };
+    static OBSERVED: Cell<(u64, u64, u32)> = const { Cell::new((0, obs::U, 0)) };
 }
 
 fn set_stack(lo: u64, hi: u64) {
@@ -360,7 +363,11 @@ fn teb_bounds() -> (u64, u64) {
 /// A guest thread leaves whatever fiber it runs (pthread_exit on a fiber):
 /// its own TEB stack bounds come back before it returns to its own stack.
 pub fn leave_fibers() {
-    if CURRENT.with(|c| c.get()) != 0 {
+    let fiber = CURRENT.with(Cell::get);
+    if fiber != 0 {
+        if obs::level() != 0 {
+            observe_suspend(fiber);
+        }
         let (base, limit) = THREAD_BOUNDS.with(|c| c.get());
         if base != 0 {
             unsafe {
@@ -370,6 +377,67 @@ pub fn leave_fibers() {
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
     }
+}
+
+pub(crate) struct ObserveStack {
+    pub fiber: u64,
+    pub generation: u64,
+    pub low: u64,
+    pub high: u64,
+    pub worker: u64,
+    pub saved_guest_rsp: u64,
+}
+
+impl ObserveStack {
+    pub(crate) fn contains(&self, addr: u64, size: u64) -> bool {
+        self.low != 0 && addr >= self.low && addr.checked_add(size).is_some_and(|end| end <= self.high)
+    }
+
+    pub(crate) fn token(&self) -> u64 {
+        if self.fiber == 0 { self.high } else { self.generation }
+    }
+}
+
+/// Snapshot the running stack. The saved guest RSP describes the stack switch,
+/// and can point below the HLE return slot.
+pub(crate) fn observe_stack(saved_context: bool) -> ObserveStack {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let fiber = CURRENT.with(Cell::get);
+    let worker = u64::from(unsafe { GetCurrentThreadId() });
+    let (high, low, generation) = if fiber == 0 {
+        let (high, low) = teb_bounds();
+        (high, low, obs::U)
+    } else {
+        let (object, generation, interval) = OBSERVED.with(Cell::get);
+        let generation = if object == fiber && interval != 0 && interval == obs::history_epoch() { generation } else { obs::U };
+        (STACK_HI.with(Cell::get), STACK_LO.with(Cell::get), generation)
+    };
+    let mut stack = ObserveStack { fiber, generation, low, high, worker, saved_guest_rsp: obs::U };
+    if saved_context && fiber != 0 {
+        let rsp = obs::upper::read64(fiber, OBJ_GUEST_RSP as i64);
+        if stack.contains(rsp, 8) {
+            stack.saved_guest_rsp = rsp;
+        }
+    }
+    stack
+}
+
+fn observe_migration(fiber: u64, generation: u64, op: u64) {
+    if obs::detail() {
+        let stack = observe_stack(false);
+        obs::emit(obs::Tag::Fiber, 0, [fiber, generation, stack.low, stack.high, op, stack.worker, obs::U, obs::U]);
+    }
+}
+
+fn observe_resume(fiber: u64, generation: u64) {
+    OBSERVED.with(|stamp| stamp.set((fiber, generation, obs::history_epoch())));
+    observe_migration(fiber, generation, obs::code::fiber::RESUME);
+}
+
+fn observe_suspend(fiber: u64) {
+    let (object, generation, interval) = OBSERVED.with(Cell::get);
+    let generation = if object == fiber && interval != 0 && interval == obs::history_epoch() { generation } else { obs::U };
+    observe_migration(fiber, generation, obs::code::fiber::SUSPEND);
 }
 
 /// Lowest address of the stack of the fiber running on this thread, 0 when
@@ -448,9 +516,12 @@ sysv! {
         if fiber == 0 || entry == 0 { return ERR_NULL; }
         if fiber % 8 != 0 || ctx % 16 != 0 { return ERR_ALIGN; }
         if ctx == 0 || ctx_size < 512 { return ERR_RANGE; }
+        let observe = obs::level() != 0;
+        let generation = if observe { obs::upper::serial() } else { obs::U };
         let f = Fiber {
             name: cstr(name).chars().take(31).collect(),
             entry, arg_init, ctx, ctx_size, started: false, running: false, arg_on_run_ptr: 0, guard_reported: false,
+            observe_generation: generation,
         };
         let rsp = prepare_stack(&f);
         if ctx_size >= GUARD_MIN_CONTEXT {
@@ -463,13 +534,17 @@ sysv! {
         *((fiber + OBJ_RSP) as *mut u64) = rsp;
         crate::info!("fiber {fiber:#x} '{}' entry {} ctx {ctx:#x}+{ctx_size:#x}", f.name, crate::loader::describe_addr(entry));
         with(|m| m.insert(fiber, f));
+        if observe {
+            obs::emit_history(obs::Tag::Fiber, 0, [fiber, generation, ctx, ctx.checked_add(ctx_size).unwrap_or(obs::U), obs::code::fiber::INIT, obs::U, obs::U, obs::U]);
+        }
         0
     }
     fn sceFiberFinalize(fiber: u64) -> i32 {
         if fiber == 0 { return ERR_NULL; }
         if !valid(fiber) { return ERR_INVALID; }
         if with(|m| m.get(&fiber).is_some_and(|f| f.running)) { return ERR_STATE; }
-        with(|m| m.remove(&fiber));
+        let observe = obs::level() != 0;
+        let removed = with(|m| m.remove(&fiber));
         let alt = *field(fiber, OBJ_ALT_BASE);
         if alt != 0 {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -477,25 +552,34 @@ sysv! {
             *field(fiber, OBJ_ALT_BASE) = 0;
         }
         *(fiber as *mut u64) = 0;
+        if observe {
+            if let Some(f) = removed {
+                obs::emit_history(obs::Tag::Fiber, 0, [fiber, f.observe_generation, f.ctx, f.ctx.checked_add(f.ctx_size).unwrap_or(obs::U), obs::code::fiber::FINALIZE, obs::U, obs::U, obs::U]);
+            }
+        }
         0
     }
     fn sceFiberRun(fiber: u64, arg: u64, ret_out: *mut u64) -> i32 {
         if fiber == 0 { return ERR_NULL; }
         if !valid(fiber) { return ERR_INVALID; }
         if CURRENT.with(|c| c.get()) != 0 { return ERR_PERMISSION; }
+        let observe = obs::level() != 0;
         let ok = with(|m| {
             let f = m.get_mut(&fiber).unwrap();
             if f.running { return None; }
             f.running = true;
             unsafe { deliver(fiber, f, arg) };
-            Some((f.ctx, f.ctx + f.ctx_size))
+            Some((f.ctx, f.ctx + f.ctx_size, if observe { f.observe_generation } else { obs::U }))
         });
-        let Some((lo, hi)) = ok else { return ERR_STATE };
+        let Some((lo, hi, generation)) = ok else { return ERR_STATE };
         THREAD_BOUNDS.with(|c| c.set(teb_bounds()));
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
         RUN_RESULT_PTR.with(|c| c.set(ret_out as u64));
         let rsp = claim(fiber);
+        if observe {
+            observe_resume(fiber, generation);
+        }
         ds_fiber_switch(RUN_RSP.with(|c| c.as_ptr()), rsp, std::ptr::null_mut());
         // Back on the thread: a fiber called sceFiberReturnToThread.
         0
@@ -505,22 +589,30 @@ sysv! {
         if !valid(fiber) { return ERR_INVALID; }
         let cur = CURRENT.with(|c| c.get());
         if cur == 0 { return ERR_PERMISSION; }
+        let observe = obs::level() != 0;
         let ok = with(|m| {
             if m.get(&fiber).is_none_or(|f| f.running) { return None; }
             let f = m.get_mut(&fiber).unwrap();
             f.running = true;
             unsafe { deliver(fiber, f, arg) };
             let (lo, hi) = (f.ctx, f.ctx + f.ctx_size);
+            let generation = if observe { f.observe_generation } else { obs::U };
             let c = m.get_mut(&cur).unwrap();
             c.running = false;
             c.arg_on_run_ptr = arg_on_run as u64;
-            Some((lo, hi, guard_report(cur, c)))
+            Some((lo, hi, generation, guard_report(cur, c)))
         });
-        let Some((lo, hi, report)) = ok else { return ERR_STATE };
+        let Some((lo, hi, generation, report)) = ok else { return ERR_STATE };
         if let Some(r) = report { crate::error!("{r}"); }
+        if observe {
+            observe_suspend(cur);
+        }
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
         let rsp = claim(fiber);
+        if observe {
+            observe_resume(fiber, generation);
+        }
         ds_fiber_switch((cur + OBJ_RSP) as *mut u64, rsp, (cur + OBJ_BUSY) as *mut u64);
         0
     }
@@ -536,6 +628,9 @@ sysv! {
             guard_report(cur, c)
         });
         if let Some(r) = report { crate::error!("{r}"); }
+        if obs::level() != 0 {
+            observe_suspend(cur);
+        }
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
         ds_fiber_switch((cur + OBJ_RSP) as *mut u64, RUN_RSP.with(|c| c.get()), (cur + OBJ_BUSY) as *mut u64);

@@ -57,7 +57,7 @@ pub(crate) fn read<const N: usize>(addr: u64, offset: i64) -> Option<[u8; N]> {
     Some(bytes)
 }
 
-fn read_into(addr: u64, offset: i64, bytes: &mut [u8]) -> Option<()> {
+pub(crate) fn read_into(addr: u64, offset: i64, bytes: &mut [u8]) -> Option<()> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -68,8 +68,8 @@ fn read_into(addr: u64, offset: i64, bytes: &mut [u8]) -> Option<()> {
     let start = addr.checked_add_signed(offset)?;
     let n = bytes.len();
     let end = start.checked_add(n as u64)?;
-    if addr < 0x10000 || addr == U || start < 0x10000 || n == 0 || n > 16
-        || crate::hosted::armed(start) || crate::hosted::armed(end - 1)
+    if addr < 0x10000 || addr == U || start < 0x10000 || n == 0 || n > 4096
+        || (start >> 12..=(end - 1) >> 12).any(|page| crate::hosted::armed(page << 12))
     {
         return None;
     }
@@ -116,16 +116,13 @@ pub(crate) fn stack_row(parent: u64, stack: &ObserveStack) {
 }
 
 pub(crate) fn buffer_init(cb: u64, begin: u64, end: u64) {
-    if !super::history(super::group::HISTORY) {
+    super::span::note_init(cb, begin, end);
+    if !super::history(super::group::HISTORY) || !super::isolated(super::group::HISTORY) {
         return;
     }
+    // This site precedes the two cursor stores. Record its intent only.
     let stack = observe_stack(false);
-    let cursor = read64(cb, crate::hle::libs::agc::cb::CURSOR_UP as i64);
-    let id = emit(Tag::Buffer, 0, [cb, begin, end, cursor, serial(), code::buffer::INIT, stack.token(), U]);
-    missing(id, 0x1d0a4fb, &[cursor]);
-    if id != 0 && super::detail() && end > begin && stack.contains(begin, end - begin) {
-        emit(Tag::Gap, id, [code::upper::COPY_ORIGIN_UNKNOWN, 0x1d18c80, U, U, U, begin, end - begin, 1]);
-    }
+    emit_history(Tag::Buffer, 0, [cb, begin, end, U, serial(), code::buffer::INIT, stack.token(), U]);
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

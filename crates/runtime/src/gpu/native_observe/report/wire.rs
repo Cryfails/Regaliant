@@ -269,6 +269,16 @@ impl CounterSections {
         if missing != payload.missing(effective, level) {
             return Err("counter availability disagrees with section manifest".into());
         }
+        if let Some((_, rows)) = &payload.spans {
+            if rows.iter().any(|r| {
+                let (kind, family, reason) = (r[0] & 0xff, (r[0] >> 8) & 0xff, r[0] >> 16);
+                !(1..=6).contains(&kind) || family > 4 || reason > 9
+                    || (matches!(kind, 1 | 3 | 5) && (r[8] > r[9] || r[8] & 3 != 0 || r[9] & 3 != 0))
+                    || (matches!(kind, 4 | 6) && (r[3] == 0 || family == 0))
+            }) {
+                return Err("invalid coarse span, list or translation counters".into());
+            }
+        }
         if let Some((loss, rows)) = &payload.watches {
             if rows.len() != 85 || rows[84][0] != 2 || rows[84][10..] != [0; 2]
                 || rows[..84].iter().enumerate().any(|(i, row)| {

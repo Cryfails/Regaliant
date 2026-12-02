@@ -510,6 +510,7 @@ fn packet_edit(cmd: u64, offset: u64, op: u64, before: &[u64], after: &[u64]) {
     if dest.checked_add(bytes).is_none() {
         return;
     }
+    obs::span::note_edit(dest, bytes, false);
     let before = obs::words(0, code::words::PATCH_BEFORE, before);
     let after = obs::words(0, code::words::PATCH_AFTER, after);
     obs::emit(Tag::Patch, 0, [cmd, U, dest, U, bytes, op,
@@ -574,6 +575,7 @@ unsafe fn write_predication(packet: u64, predicate: u32, observe: bool) -> u32 {
 }
 
 fn payload_query(addr: u64, size: u64) {
+    obs::span::note_edit(addr, size, true);
     obs::emit(Tag::Gap, 0, [code::upper::PAYLOAD_WRITE_UNPROVEN, U, code::kind::SIDE_EFFECT, U, U, addr, size, 1]);
 }
 
@@ -946,7 +948,9 @@ sysv! {
         let addr = if kind != 0 { cmd + 8 } else { cmd + 4 };
         *out = addr;
         if obs::capture(obs::group::TRANSLATION) {
-            payload_query(addr, U);
+            let h = upper::read32(cmd,0);
+            let len=if h == U || h>>30 != 3 {U} else {(((h>>16)&0x3fff)+u64::from(kind==0))*4};
+            payload_query(addr, len);
         }
         OK
     }

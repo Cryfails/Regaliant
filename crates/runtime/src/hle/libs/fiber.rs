@@ -364,6 +364,9 @@ fn teb_bounds() -> (u64, u64) {
 /// its own TEB stack bounds come back before it returns to its own stack.
 pub fn leave_fibers() {
     let fiber = CURRENT.with(Cell::get);
+    if obs::history(obs::group::UPPER) {
+        if let Some((token, _)) = span_identity() { obs::span::cancel(token); }
+    }
     if fiber != 0 {
         if obs::history(obs::group::HISTORY) {
             observe_suspend(fiber);
@@ -420,6 +423,14 @@ pub(crate) fn observe_stack(saved_context: bool) -> ObserveStack {
         }
     }
     stack
+}
+
+pub(crate) fn span_identity() -> Option<(u64, u64)> {
+    let thread = crate::thread::current()?.id;
+    let fiber = CURRENT.with(Cell::get);
+    if fiber == 0 { return Some((thread | (1u64 << 63), thread)); }
+    let (object, generation, interval) = OBSERVED.with(Cell::get);
+    (object == fiber && generation != obs::U && generation != 0 && interval != 0 && interval == obs::history_epoch()).then_some((generation, thread))
 }
 
 fn observe_migration(fiber: u64, generation: u64, op: u64) {
@@ -516,7 +527,7 @@ sysv! {
         if fiber == 0 || entry == 0 { return ERR_NULL; }
         if fiber % 8 != 0 || ctx % 16 != 0 { return ERR_ALIGN; }
         if ctx == 0 || ctx_size < 512 { return ERR_RANGE; }
-        let observe = obs::history(obs::group::HISTORY);
+        let observe = obs::history(obs::group::HISTORY | obs::group::UPPER);
         let generation = if observe { obs::upper::serial() } else { obs::U };
         let f = Fiber {
             name: cstr(name).chars().take(31).collect(),
@@ -543,7 +554,7 @@ sysv! {
         if fiber == 0 { return ERR_NULL; }
         if !valid(fiber) { return ERR_INVALID; }
         if with(|m| m.get(&fiber).is_some_and(|f| f.running)) { return ERR_STATE; }
-        let observe = obs::history(obs::group::HISTORY);
+        let observe = obs::history(obs::group::HISTORY | obs::group::UPPER);
         let removed = with(|m| m.remove(&fiber));
         let alt = *field(fiber, OBJ_ALT_BASE);
         if alt != 0 {
@@ -554,6 +565,7 @@ sysv! {
         *(fiber as *mut u64) = 0;
         if observe {
             if let Some(f) = removed {
+                obs::span::cancel(f.observe_generation);
                 obs::emit_history(obs::Tag::Fiber, 0, [fiber, f.observe_generation, f.ctx, f.ctx.checked_add(f.ctx_size).unwrap_or(obs::U), obs::code::fiber::FINALIZE, obs::U, obs::U, obs::U]);
             }
         }
@@ -563,13 +575,16 @@ sysv! {
         if fiber == 0 { return ERR_NULL; }
         if !valid(fiber) { return ERR_INVALID; }
         if CURRENT.with(|c| c.get()) != 0 { return ERR_PERMISSION; }
-        let observe = obs::history(obs::group::HISTORY);
+        let observe = obs::history(obs::group::HISTORY | obs::group::UPPER);
         let ok = with(|m| {
             let f = m.get_mut(&fiber).unwrap();
             if f.running { return None; }
             f.running = true;
             unsafe { deliver(fiber, f, arg) };
-            Some((f.ctx, f.ctx + f.ctx_size, if observe { f.observe_generation } else { obs::U }))
+            Some((f.ctx, f.ctx + f.ctx_size, if observe {
+                if f.observe_generation == obs::U { f.observe_generation = obs::upper::serial(); }
+                f.observe_generation
+            } else { obs::U }))
         });
         let Some((lo, hi, generation)) = ok else { return ERR_STATE };
         THREAD_BOUNDS.with(|c| c.set(teb_bounds()));
@@ -589,14 +604,17 @@ sysv! {
         if !valid(fiber) { return ERR_INVALID; }
         let cur = CURRENT.with(|c| c.get());
         if cur == 0 { return ERR_PERMISSION; }
-        let observe = obs::history(obs::group::HISTORY);
+        let observe = obs::history(obs::group::HISTORY | obs::group::UPPER);
         let ok = with(|m| {
             if m.get(&fiber).is_none_or(|f| f.running) { return None; }
             let f = m.get_mut(&fiber).unwrap();
             f.running = true;
             unsafe { deliver(fiber, f, arg) };
             let (lo, hi) = (f.ctx, f.ctx + f.ctx_size);
-            let generation = if observe { f.observe_generation } else { obs::U };
+            let generation = if observe {
+                if f.observe_generation == obs::U { f.observe_generation = obs::upper::serial(); }
+                f.observe_generation
+            } else { obs::U };
             let c = m.get_mut(&cur).unwrap();
             c.running = false;
             c.arg_on_run_ptr = arg_on_run as u64;

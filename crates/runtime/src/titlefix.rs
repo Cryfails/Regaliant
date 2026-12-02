@@ -722,7 +722,7 @@ const FIXES: &[Fix] = &[
         from: (7, 0xea3ec3f71d77b206),
         change: Change::Observe {
             at: 0,
-            group: group::HISTORY,
+            group: group::UPPER | group::HISTORY,
             handler: crate::engine::observe_cb_init,
             legacy: Some(LegacyHook { handler: crate::engine::cb_init_hook, only_with: Some("DS_KCO") }),
         },
@@ -974,13 +974,25 @@ fn install_coarse_probes(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], s
     for (slot, &(rva, checked_bytes, expected_hash)) in obs::probe::SITES.iter().enumerate().skip(8) {
         let at = rva as usize;
         let actual_hash = p.image.get(at..at + checked_bytes).map(fnv1a);
-        let installed = enabled && actual_hash == Some(expected_hash) && match p.hook_entry_probe(rva, ranges, slot as u32) {
+        let installed = enabled && actual_hash == Some(expected_hash) && match p.hook_coarse(rva, ranges, slot as u32) {
             Ok(_) => true,
             Err(e) => {
                 crate::warn!("native entry probe at {rva:#x}: {e}");
                 false
             }
         };
+        sites.push(NativeSite { rva, checked_bytes, expected_hash, actual_hash, installed, legacy_selected: false });
+    }
+    for (phase, (rva, expected_hash)) in [
+        (0x1d18d60u64, 0xbea324c80a779684u64),
+        (0x1d18d80, 0x0a250b3804004f674),
+    ].into_iter().enumerate() {
+        let checked_bytes = 7;
+        let at = rva as usize;
+        let actual_hash = p.image.get(at..at + checked_bytes).map(fnv1a);
+        let installed = enabled && actual_hash == Some(expected_hash) && p.hook_native_observe(
+            rva, ranges, obs::span::copy_hook as *const () as u64, phase as u32, group::TRANSLATION
+        ).is_ok();
         sites.push(NativeSite { rva, checked_bytes, expected_hash, actual_hash, installed, legacy_selected: false });
     }
 }
@@ -1039,7 +1051,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 Change::EntryProbe { .. } if entry_boot => Some(native_site(p, f, 0, false)),
                 _ => None,
             }).collect();
-            if entry_boot {
+            if observe_boot {
                 install_coarse_probes(p, ranges, &mut sites, false);
             }
             let _ = NATIVE_SITES.set(sites);
@@ -1157,7 +1169,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
         }
     }
-    if entry_boot {
+    if observe_boot {
         install_coarse_probes(p, ranges, &mut sites, true);
     }
     if observe_boot {

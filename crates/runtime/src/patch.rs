@@ -100,6 +100,7 @@ pub struct Patcher<'a> {
 #[derive(Clone, Copy)]
 enum HookGate {
     Groups(u32),
+    Coarse,
     Word { address: u64, mask: u32 },
 }
 
@@ -281,6 +282,11 @@ impl<'a> Patcher<'a> {
         self.hook_inner(rel, ranges, handler, arg, Some(HookGate::Groups(group)), true)
     }
 
+    pub(crate) fn hook_coarse(&mut self, rel: u64, ranges: &[(u64, u64)], slot: u32) -> Result<u64, String> {
+        let handler = crate::gpu::native_observe::span::coarse as *const () as u64;
+        self.hook_inner(rel, ranges, handler, slot, Some(HookGate::Coarse), true)
+    }
+
     pub(crate) fn hook_entry_probe(&mut self, rel: u64, ranges: &[(u64, u64)], slot: u32) -> Result<u64, String> {
         use crate::gpu::native_observe::probe;
         let gate = HookGate::Word { address: probe::entry_word(), mask: probe::ENTRY_ACTIVE };
@@ -306,6 +312,19 @@ impl<'a> Patcher<'a> {
                     a.mov(rax, address)?;
                     a.test(dword_ptr(rax), mask)?;
                     a.jz(disabled)?;
+                }
+                if let HookGate::Coarse = gate {
+                    let mut ready = a.create_label();
+                    a.mov(rax, obs::group_word())?;
+                    a.test(dword_ptr(rax), obs::group::UPPER | obs::group::ENTRY_PROBE)?;
+                    a.jz(disabled)?;
+                    a.mov(rax, obs::probe::entry_word())?;
+                    a.test(dword_ptr(rax), obs::probe::ENTRY_ACTIVE)?;
+                    a.jnz(ready)?;
+                    a.mov(rax, obs::capture_word())?;
+                    a.cmp(dword_ptr(rax), 0)?;
+                    a.jz(disabled)?;
+                    a.set_label(&mut ready)?;
                 }
                 if let HookGate::Groups(group) = gate {
                     a.mov(rax, obs::group_word())?;

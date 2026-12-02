@@ -66,9 +66,14 @@ fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
                 return (0, grew);
             }
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
+            let transition = crate::gpu::native_observe::span::before_grow(buf);
             grew = OBSERVE;
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
-            if !ok || (n as u64) > avail(buf) {
+            let fits = ok && (n as u64) <= avail(buf);
+            if let Some(transition) = transition {
+                crate::gpu::native_observe::span::note_grow(transition, fits);
+            }
+            if !fits {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
                 return (0, grew);
             }
@@ -570,7 +575,7 @@ sysv! {
         interpolant_mapping(regs, gs, ps)
     }
     /// NID dbOlWdppb4o ("CreateInterpolantMapping2" in public research); the title
-    /// passes (regs, gs, ps, flag) — the flag's meaning is not known yet.
+    /// passes (regs, gs, ps, flag) â€” the flag's meaning is not known yet.
     fn ds_agc_create_interpolant_mapping2(regs: u64, gs: u64, ps: u64, flag: u64) -> i32 {
         if regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
         interpolant_mapping(regs, gs, ps)

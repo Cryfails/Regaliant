@@ -25,6 +25,7 @@ pub(super) mod signature;
 pub(crate) mod upper;
 pub(crate) mod probe;
 pub(crate) mod watch;
+pub(crate) mod span;
 
 pub(crate) mod group {
     pub(crate) const UPPER: u32 = 1;
@@ -1412,6 +1413,7 @@ struct Window {
     queues_at_stop: Vec<(u32, u64, u64)>,
     submission_drops_at_reset: u64,
     submission_drops: u64,
+    span_loss_at_reset: u64,
     queue_marks_full: bool,
     pre_status: Option<StatusSample>,
     post_status: Option<StatusSample>,
@@ -1484,6 +1486,7 @@ fn start_boot(boot_level: u64) {
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
     let _ = STORAGE.set(Storage::new());
     watch::start(boot_tick);
+    span::initialize();
     let _ = REFERENCE.set(Mutex::new(Reference::new()));
     execution::init_accounts();
     population::init();
@@ -1590,7 +1593,7 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
         quiet: condition.quiet, epoch: c.epoch, flips,
         reset_tick: 0, reset_sequence: None, report_tick: 0, stop_tick: 0,
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
-        submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false,
+        submission_drops_at_reset: 0, submission_drops: 0, span_loss_at_reset: 0, queue_marks_full: false,
         pre_status: None, post_status: None,
         invalid_level: false, preflight: None,
     });
@@ -1675,6 +1678,7 @@ pub(crate) fn profile_reset() -> bool {
     }
     if group::effective(win.level, win.mask) & group::PRODUCERS != 0 && !win.invalid_level {
         population::reset();
+        win.span_loss_at_reset = span::losses();
         FLIP_COUNT.store(0, Relaxed);
         REQUESTED.store(win.flips, Relaxed);
         DETAIL_FROM.store(win.reset_sequence.unwrap_or(U), Relaxed);
@@ -2157,6 +2161,9 @@ fn metadata(
     let storage = STORAGE.get().unwrap();
     let [submission_slots, submission_bytes, _] = lower::submission_footprint();
     let payload = CounterPayload {
+        spans: (win.effective & group::UPPER != 0).then(|| {
+            (span::losses().saturating_sub(win.span_loss_at_reset), span::snapshot(win.epoch))
+        }),
         population: (win.effective & group::LOWER != 0).then(|| population::snapshot(win.epoch)),
         watches: watch.map(|w| {
             let mut rows = w.slots.clone();
@@ -2304,7 +2311,7 @@ fn metadata(
     }
     let (probe_bytes, probe_control) = probe::allocation();
     let counter_bytes = (execution::account_bytes() + population::bytes() + std::mem::size_of_val(&storage.writers) + probe_bytes
-        + watch::bytes()) as u64;
+        + watch::bytes() + span::bytes()) as u64;
     let storage_control = (std::mem::size_of::<Storage>() - std::mem::size_of_val(&storage.writers)
         + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
         + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>() + probe_control) as u64;
@@ -2623,7 +2630,7 @@ mod control_tests {
         Window {
             label: "A", epoch, level: 0, mask: 0, effective: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
             stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
-            submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false, pre_status: None,
+            submission_drops_at_reset: 0, submission_drops: 0, span_loss_at_reset: 0, queue_marks_full: false, pre_status: None,
             post_status: None, invalid_level: false, preflight: None,
         }
     }

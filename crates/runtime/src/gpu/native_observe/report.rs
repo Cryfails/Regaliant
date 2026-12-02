@@ -712,6 +712,22 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
             }
         }
         if m.version == 4 {
+            if let Some((lost, spans)) = m.counter_sections.as_ref().and_then(|s| s.payload.spans.as_ref()) {
+                let mut totals = BTreeMap::<u64, (u64, u128)>::new();
+                for row in spans {
+                    let counts = totals.entry(row[0]).or_default();
+                    counts.0 += 1;
+                    if matches!(row[0] & 0xff, 1 | 2 | 3 | 5) {
+                        counts.1 += u128::from(row[9] - row[8]);
+                    }
+                }
+                for (key, (rows, bytes)) in totals {
+                    detail(info, view, label, "coarse_span", &format!(
+                        "record={},family={},reason={},rows={rows},bytes={bytes},section_loss={lost}",
+                        key & 0xff, (key >> 8) & 0xff, key >> 16,
+                    ));
+                }
+            }
             if let Some((lost, watches)) = m.counter_sections.as_ref().and_then(|s| s.payload.watches.as_ref()) {
                 let lifecycle = &watches[84];
                 detail(info, view, label, "watch_lifecycle", &format!(

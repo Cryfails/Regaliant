@@ -47,8 +47,9 @@ pub(crate) fn lifetimes_active() -> bool {
 }
 
 #[inline(always)]
-pub(in crate::gpu) fn witnesses_active() -> bool {
-    GATE.load(Relaxed) & WITNESSES != 0
+pub(crate) fn witnesses_active() -> bool {
+    let required = ADMISSION | WITNESSES;
+    GATE.load(Relaxed) & required == required
 }
 
 pub(in crate::gpu) fn set_sample_rate(rate: u64) {
@@ -80,8 +81,9 @@ pub(super) fn install() {
 pub(super) fn admission(on: bool) {
     if on {
         GATE.fetch_or(ADMISSION, Release);
-    } else {
-        GATE.fetch_and(!ADMISSION, AcqRel);
+    } else if GATE.fetch_and(!ADMISSION, AcqRel) & ADMISSION != 0 {
+        // Writers are unobserved while off. Old spans cannot cross that gap.
+        reset();
     }
 }
 
@@ -718,8 +720,7 @@ pub(crate) fn cancel_fiber(producer: u64) {
 }
 
 fn payload_tracking() -> Option<&'static Book> {
-    let gate = GATE.load(Relaxed);
-    if gate == 0 || (gate & (ADMISSION | ACTIVE_WALKS) == 0 && CLOSED_PENDING.load(Relaxed) == 0) {
+    if GATE.load(Relaxed) & ADMISSION == 0 {
         return None;
     }
     BOOK.get()
@@ -751,7 +752,7 @@ thread_local! {
 }
 
 pub(crate) fn reserve_sh_values(packet: u64, words: u32) {
-    if packet == 0 || !witnesses_active() || payload_tracking().is_none() {
+    if packet == 0 {
         return;
     }
     let _cost = TickPair::start(Group::PayloadReceipt);

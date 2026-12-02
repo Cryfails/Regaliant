@@ -508,7 +508,7 @@ unsafe fn set_reg_range(cb: u64, compute: bool, opcode: u32, offset: u32, values
         v.extend_from_slice(unsafe { std::slice::from_raw_parts(values, n as usize) });
     }
     let packet = emit(cb, &v);
-    if values.is_null() && opcode == op::SET_SH_REG {
+    if crate::gpu::native_pass::witnesses_active() && values.is_null() && opcode == op::SET_SH_REG {
         crate::gpu::native_pass::reserve_sh_values(packet, n);
     }
     packet

@@ -45,6 +45,7 @@ static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct BatchEvidence {
     pub(in crate::gpu) attempt: u64,
+    parent: u64,
     first: u64,
     members: u64,
     queue: u64,
@@ -52,11 +53,18 @@ pub(in crate::gpu) struct BatchEvidence {
 
 impl BatchEvidence {
     pub(in crate::gpu) fn new(queue: u64) -> Self {
-        Self { attempt: ATTEMPTS.fetch_add(1, Relaxed), first: 0, members: 0, queue }
+        Self { attempt: ATTEMPTS.fetch_add(1, Relaxed), parent: 0, first: 0, members: 0, queue }
+    }
+
+    pub(in crate::gpu) fn evidence(&mut self, row: u64) {
+        if self.parent == 0 {
+            self.parent = row;
+        }
     }
 
     pub(in crate::gpu) fn member(&mut self, id: u64) {
         if id != 0 {
+            self.evidence(id);
             if self.first == 0 {
                 self.first = id;
             }
@@ -65,8 +73,10 @@ impl BatchEvidence {
     }
 
     pub(in crate::gpu) fn emit(self, seq: u64, disposition: u64, result: u64) {
-        if self.first != 0 {
-            emit(Tag::Batch, self.first, [self.attempt, seq, self.queue, disposition, result, self.first, self.members, U]);
+        if self.parent != 0 {
+            let _excluded = super::timing::exclude();
+            let first = if self.first == 0 { U } else { self.first };
+            emit(Tag::Batch, self.parent, [self.attempt, seq, self.queue, disposition, result, first, self.members, U]);
         }
     }
 
@@ -74,6 +84,16 @@ impl BatchEvidence {
         if level() != 0 {
             if let Some(batch) = batch {
                 batch.emit(seq, disposition, result);
+            }
+        }
+    }
+
+    pub(in crate::gpu) fn committed_ranges(batch: Option<Self>, seq: u64, ranges: impl Iterator<Item = (u64, u64)>) {
+        if level() != 0 {
+            let Some(batch) = batch.filter(|b| b.parent != 0) else { return };
+            let _excluded = super::timing::exclude();
+            for (base, bytes) in ranges {
+                emit(Tag::Sync, batch.parent, [batch.queue, seq, U, U, base, bytes, batch.attempt, code::sync::COMMITTED_WRITE]);
             }
         }
     }
@@ -93,15 +113,22 @@ pub(in crate::gpu) fn note_disposition(kind: u64, result: u64) {
 pub(in crate::gpu) fn side_effect(opcode: u64, args: &[u64]) {
     let parent = super::current();
     if parent != 0 {
+        let _excluded = super::timing::exclude();
         let id = Record::SINGLE.outcome(parent, code::kind::SIDE_EFFECT, code::disposition::OBSERVED, U, U);
-        super::words(id, code::words::SITE, &[opcode]);
-        super::words(id, code::words::ARGUMENTS, args);
+        if id != 0 {
+            super::words(id, code::words::SITE, &[opcode]);
+            super::words(id, code::words::ARGUMENTS, args);
+        }
     }
 }
 
 pub(in crate::gpu) fn disposition(kind: u64, result: u64) {
     let parent = super::current();
     if parent != 0 {
-        Record::current().outcome(parent, kind, result, U, U);
+        let _excluded = super::timing::exclude();
+        let id = Record::current().outcome(parent, kind, result, U, U);
+        if matches!(kind, code::kind::DRAW | code::kind::DISPATCH) {
+            super::timing::member(id, U);
+        }
     }
 }

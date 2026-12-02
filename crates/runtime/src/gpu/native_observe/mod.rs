@@ -16,6 +16,8 @@ use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 pub(crate) mod report;
 pub(crate) mod lower;
 pub(super) mod execution;
+pub(super) mod timing;
+pub(super) mod sync;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
@@ -141,6 +143,25 @@ pub(crate) mod code {
         pub(crate) const INDIRECT_LAYOUT: u64 = 17;
         pub(crate) const TRANSLATION_LOOKUP: u64 = 18;
         pub(crate) const TARGET_VIEW: u64 = 19;
+        // Class: raw ticks, excluded ticks, recording attempt, record ordinal.
+        pub(crate) const TIMING: u64 = 20;
+        // Sync: the executor's existing SYNC_* access path.
+        pub(crate) const SYNC_PATH: u64 = 21;
+        pub(crate) const TIMING_CLOCKS: u64 = 22;
+    }
+
+    pub(crate) mod sync {
+        pub(crate) const NO_WAIT: u64 = 0x100;
+        pub(crate) const SAME_QUEUE: u64 = 0x101;
+        pub(crate) const LATEST_WRITER: u64 = 0x102;
+        pub(crate) const SLOT: u64 = 0x103;
+        pub(crate) const WRITE: u64 = 0x104;
+        pub(crate) const PUBLISH: u64 = 0x105;
+        pub(crate) const HOME: u64 = 0x106;
+        pub(crate) const DEFERRED_CP: u64 = 0x107;
+        pub(crate) const GPU_ORDER: u64 = 0x108;
+        pub(crate) const OPEN_BATCH: u64 = 0x109;
+        pub(crate) const COMMITTED_WRITE: u64 = 0x10a;
     }
 
     pub(crate) mod implementation {

@@ -161,6 +161,7 @@ impl Operands {
         if used == 0 {
             return;
         }
+        let _excluded = super::timing::exclude();
         let first = self.first.get();
         let pending = self.pending.replace([U; 5]);
         let mut row = [U; 8];

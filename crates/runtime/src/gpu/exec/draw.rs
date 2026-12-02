@@ -1901,12 +1901,14 @@ use crate::gpu::native_observe as obs;
 impl Exec {
     fn observe_target(parent: u64, index: usize, target: &Target) {
         use ash::vk::Handle;
+        let _excluded = obs::timing::exclude();
         let slot = obs::packed_slot(obs::code::stage::ATTACHMENTS, 0, index as u64, 0).unwrap_or(obs::U);
         let definition = obs::words(parent, obs::code::words::TARGET_VIEW, &[target.image.as_raw(), target.view.as_raw(), target.format.as_raw() as u64, target.width.into(), target.height.into()]);
         obs::emit(obs::Tag::Slot, parent, [obs::code::resource::IMAGE, slot, obs::U, target.key.base, obs::U, obs::U, definition, obs::code::slot_access::ATTACHMENT]);
     }
 
     fn observe_draw(&mut self, a: &DrawArgs, vertex: i32, implementation: u64, calls: u64, group: u64) -> u64 {
+        let _excluded = obs::timing::exclude();
         let (index, width) = a.index.map_or((obs::U, obs::U), |(addr, size)| (addr, size.into()));
         let words = [a.count.into(), a.instances.into(), index, width, u64::from(vertex as u32), a.first_instance.into(), a.base_inst.map_or(obs::U, u64::from)];
         let record = a.card.map(|c| obs::execution::Record {
@@ -2305,7 +2307,9 @@ impl Exec {
         }
         let bytes = count as u64 * index.1 as u64;
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
+        obs::timing::unattributed();
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
+        obs::timing::mark_if_enabled(super::super::core2::rcsc::C_IND);
         super::super::cp::idraw_part(3, laps);
         let Some(ih) = ih else { return false };
         if self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || ih.0 != r.index_buf {
@@ -4864,6 +4868,11 @@ impl Exec {
         let mut t = super::laps().then(std::time::Instant::now);
         let mut laps = [0u64; 5];
         let mut mark = |k: usize| {
+            if obs::level() != 0 {
+                use super::super::core2::rcsc::{C_DESC, C_HAZARD, C_INDEX, C_MEM};
+                let class = [u8::MAX, C_MEM, C_HAZARD, C_INDEX, C_DESC][k];
+                obs::timing::mark(class);
+            }
             if let Some(t0) = t.as_mut() {
                 let now = std::time::Instant::now();
                 laps[k] = (now - *t0).as_nanos() as u64;

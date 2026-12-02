@@ -3665,6 +3665,7 @@ pub fn shutting_down() -> bool {
 
 /// Stops command-processor waits (process shutdown).
 pub fn shutdown() {
+    native_pass::release_measurement();
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 

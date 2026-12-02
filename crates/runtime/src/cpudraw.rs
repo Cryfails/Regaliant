@@ -33,7 +33,7 @@ pub(crate) extern "sysv64" fn observe_handoff(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let site = code::upper::HANDOFF;
     let id = upper::invocation(site, r(4), false, U, U, true);
-    if id == 0 {
+    if id == 0 && !obs::isolated(obs::group::HISTORY) {
         return;
     }
     let (part, bp) = (r(3), r(5));
@@ -63,7 +63,7 @@ pub(crate) extern "sysv64" fn observe_collector(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let site = code::upper::COLLECTOR;
     let id = upper::invocation(site, r(4), false, U, U, true);
-    if id == 0 {
+    if id == 0 && !obs::isolated(obs::group::HISTORY) {
         return;
     }
     let collector = upper::read64(r(5), -0x30);
@@ -82,7 +82,7 @@ pub(crate) extern "sysv64" fn observe_listed(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let site = code::upper::LISTED;
     let id = upper::invocation(site, r(4), false, U, U, false);
-    if id != 0 {
+    if id != 0 || obs::isolated(obs::group::UPPER) {
         let model = upper::read64(r(13), 0);
         let pass = upper::read64(r(15), 0x70);
         let kind = upper::read16(pass, 0x30);

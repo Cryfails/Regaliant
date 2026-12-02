@@ -151,6 +151,30 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// The grave is woken when it holds this many.
 const WAKE_AT: usize = 32;
 
+thread_local! {
+    /// Lane SUB (`tune core2_sub` 2 or more): the graves the committer holds until it has `LOCAL_AT`, or its
+    /// submission ends. Empty at levels 0 and 1.
+    static LOCAL: std::cell::RefCell<Vec<Grave>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lane SUB: the committer hands its held graves over when it has this many.
+const LOCAL_AT: usize = 64;
+
+/// Lane SUB: the held graves go to the reaper under one lock, and the reaper is woken. Nothing held: nothing.
+fn hand_over() {
+    let moved = LOCAL.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.is_empty() {
+            return false;
+        }
+        GRAVE.lock().extend(l.drain(..));
+        true
+    });
+    if moved {
+        WAKE.notify_one();
+    }
+}
+
 /// Starts the `core2-reap` thread (level 2 and up; once).
 pub(super) fn ensure() {
     if STARTED.load(Ordering::Relaxed) {
@@ -195,6 +219,20 @@ fn reap<const N: usize>(graves: [Grave; N]) {
         drop(graves);
         return;
     }
+    if super::super::tune::core2_sub() >= 2 {
+        // (Lane SUB level 2: held here, handed over in batches.)
+        let t = tsc();
+        let full = LOCAL.with(|l| {
+            let mut l = l.borrow_mut();
+            l.extend(graves);
+            l.len() >= LOCAL_AT
+        });
+        if full {
+            hand_over();
+        }
+        po_add(PO_REAP, t);
+        return;
+    }
     let t = tsc();
     let n = {
         let mut g = GRAVE.lock();
@@ -210,6 +248,7 @@ fn reap<const N: usize>(graves: [Grave; N]) {
 /// Wakes the reaper (a submission ends, core2 leaves, the state jumped).
 pub(super) fn flush() {
     if STARTED.load(Ordering::Relaxed) {
+        hand_over();
         WAKE.notify_one();
     }
 }

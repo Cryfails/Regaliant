@@ -41,19 +41,19 @@ static SUBMIT_EMPTY_CYC: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static C42: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 const C42_OWN: usize = 0;
 const C42_UNREACHED: usize = 1;
-const C42_REST: usize = 2;
-const C42_RERECORD: usize = 3;
-const C42_ELSE: usize = 4;
+pub(super) const C42_REST: usize = 2;
+pub(super) const C42_RERECORD: usize = 3;
+pub(super) const C42_ELSE: usize = 4;
 
 /// The thread's slot wait total now, or zeros while the tune is 0.
 #[inline]
-fn c42_mark() -> (u64, u64) {
+pub(super) fn c42_mark() -> (u64, u64) {
     if super::super::tune::core2_c42() != 0 { exec::c42_slot() } else { (0, 0) }
 }
 
 /// Adds what this thread waited since `m0` to pair `i`.
 #[inline]
-fn c42_add(i: usize, m0: (u64, u64)) {
+pub(super) fn c42_add(i: usize, m0: (u64, u64)) {
     if super::super::tune::core2_c42() == 0 {
         return;
     }
@@ -556,6 +556,35 @@ impl Committer {
         Ran { wlog, m }
     }
 
+    /// Check 0 (draft 1c): the committer's own open batch is submitted, so its writes count as pushed before
+    /// what follows. `t0`: the TSC when the caller began (the empty submits' time is counted from it); `lvl`:
+    /// `tune core2_oth` as the caller read it (lane OTH: the submit noted, the open commands flag cleared).
+    /// True: the open batch was empty (`tune core2_lean` bit 4 then skips the call). Lane PASS: a mixed piece
+    /// does this before each segment after a committer-packet run (`segment::commit`).
+    pub(super) fn submit_open(&mut self, cp: &mut Cp, t0: u64, lvl: u64) -> bool {
+        SUBMIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        let empty = cp.core2_open_empty();
+        if empty {
+            SUBMIT_EMPTY.fetch_add(1, Ordering::Relaxed);
+        }
+        // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
+        if !(empty && super::super::tune::core2_lean() & 4 != 0) {
+            let c42 = c42_mark();
+            cp.core2_submit();
+            c42_add(C42_ELSE, c42);
+            if lvl >= 1 && !empty {
+                oth::note_submit(self.cmds_open, tsc().wrapping_sub(t0));
+            }
+        }
+        if lvl >= 1 {
+            self.cmds_open = false;
+        }
+        if empty && super::super::tune::core2_pcount() != 0 {
+            SUBMIT_EMPTY_CYC.fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+        }
+        empty
+    }
+
     /// The piece passed its checks: push what a recorder made of it, and record the rest.
     fn commit_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, out: Option<Box<RecOut>>, s0: u64, nbufs: usize) {
         let lvl = oth::level();
@@ -622,26 +651,7 @@ impl Committer {
         // Check 0 (draft 1c): the committer's own open batch is submitted first, so its writes count
         // as pushed after the claim. It comes first in the stream; the recorder's batches follow it.
         let tsu = tsc();
-        SUBMIT_CALLS.fetch_add(1, Ordering::Relaxed);
-        let empty = cp.core2_open_empty();
-        if empty {
-            SUBMIT_EMPTY.fetch_add(1, Ordering::Relaxed);
-        }
-        // (`tune core2_lean` bit 4: with nothing open the call does nothing.)
-        if !(empty && super::super::tune::core2_lean() & 4 != 0) {
-            let c42 = c42_mark();
-            cp.core2_submit();
-            c42_add(C42_ELSE, c42);
-            if lvl >= 1 && !empty {
-                oth::note_submit(self.cmds_open, tsc().wrapping_sub(tsu));
-            }
-        }
-        if lvl >= 1 {
-            self.cmds_open = false;
-        }
-        if empty && super::super::tune::core2_pcount() != 0 {
-            SUBMIT_EMPTY_CYC.fetch_add(tsc().wrapping_sub(tsu), Ordering::Relaxed);
-        }
+        self.submit_open(cp, tsu, lvl);
         po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
         let upto = out.stopped.unwrap_or(p.to);

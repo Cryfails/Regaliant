@@ -299,6 +299,7 @@ fn instance_location(modifier: u64) -> u32 {
 }
 
 const CREATE: u32 = 0xb8ee04;
+const CREATE_ARGS: u32 = 0xb8edfe;
 const CREATED: u32 = 0xb8ee0d;
 const FREE: u32 = 0xb8ef00;
 const BIND: u32 = 0x914200;
@@ -471,17 +472,22 @@ impl<const N: usize> Registry<N> {
             == ticket.generation && self.loss.load(Ordering::Acquire) == ticket.loss
     }
 
-    fn retire(&self, header: u64, wrapper: u64, bundle: u64, epoch: u64) -> Result<(), Loss> {
+    fn discard(
+        &self, header: u64, epoch: u64, matches_owner: impl Fn(Creation) -> bool,
+    ) -> Result<bool, Loss> {
         let bucket = self.bucket(header);
         bucket.update(|entries| {
             if let Some((way, entry)) = entries.iter_mut().enumerate().find(|(_, entry)| {
                 entry.is_some_and(|entry| {
                     entry.ticket.header == header && entry.ticket.epoch == epoch
-                        && entry.creation.bundle == bundle && entry.creation.wrapper == wrapper
+                        && matches_owner(entry.creation)
                 })
             }) {
                 bucket.live[way].store(0, Ordering::Release);
                 *entry = None;
+                true
+            } else {
+                false
             }
         }).ok_or(Loss::Busy)
     }
@@ -495,7 +501,8 @@ fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFai
     PENDING.set(None);
     let frame = args.gpr(5);
     let creation = Creation {
-        header: args.gpr(6), wrapper: args.gpr(7), code: args.gpr(2), frame, epoch: args.epoch,
+        // The displaced moves put R12 and R13 into RSI and RDX for +b8ee04.
+        header: args.gpr(12), wrapper: args.gpr(7), code: args.gpr(13), frame, epoch: args.epoch,
         // The loader saves its bundle object here at +b8ed88.
         bundle: frame.checked_sub(0x48).and_then(|at| capture.read(at))
             .map(u64::from_le_bytes).unwrap_or(0),
@@ -514,8 +521,16 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
         creation.header == args.gpr(12) && creation.frame == args.gpr(5)
             && creation.epoch == args.epoch
     }) else {
-        REGISTRY.invalidate();
-        return Err(Loss::MissedObservation.into());
+        // Capture can start while the call is in progress. The unmatched
+        // header stays unknown. Keep receipts for other headers in this arm.
+        return match REGISTRY.discard(args.gpr(12), args.epoch, |_| true) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(CaptureFailure { reason: Loss::MissedObservation, state_invalidated: true }),
+            Err(why) => {
+                REGISTRY.invalidate();
+                Err(why.into())
+            }
+        };
     };
     let checked = || {
         let output = u64::from_le_bytes(capture.read(creation.wrapper)?);
@@ -547,7 +562,9 @@ fn retire_bundle(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         while wrapper < end {
             let header = u64::from_le_bytes(capture.read(wrapper)?);
             if header != 0 {
-                REGISTRY.retire(header, wrapper, bundle, args.epoch).ok()?;
+                REGISTRY.discard(header, args.epoch, |owner| {
+                    owner.bundle == bundle && owner.wrapper == wrapper
+                }).ok()?;
             }
             wrapper += 16;
         }
@@ -733,9 +750,11 @@ const fn hook(
 }
 
 pub(super) const SITES: &[ReaderSite<State>] = &[
-    hook(CREATE, 5, 0xf31fec8eb185e615, stamp),
+    // The patcher replays bytes without relocating relative calls. Hook the
+    // final two argument moves into the create call instead.
+    hook(CREATE_ARGS, 6, 0x24bbb25c7dee1f67, stamp),
     hook(CREATED, 7, 0x25f7c451254f429f, registered),
-    hook(FREE, 6, 0x83070935aae6d2c9, retire_bundle),
+    hook(FREE, 5, 0x0c3a1f7669bc43c3, retire_bundle),
     hook(BIND, 6, 0x82d75a35aabe38aa, bind),
     hook(VERTEX_ONLY, 6, 0x82d75b35aabe3a5d, bind),
 ];
@@ -1097,10 +1116,13 @@ mod tests {
         assert!(book.current(old));
         assert_eq!(book.lookup(H, first.wrapper, 1).unwrap(), (old, original));
         assert_eq!(book.lookup(H, first.wrapper, 2).unwrap_err().reason, "unknown_since_enable");
-        book.retire(H, first.wrapper, first.bundle + 16, 1).unwrap();
+        let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }).unwrap();
+        book.publish(other, Err(HEADER_READ)).unwrap();
+        assert!(!book.discard(H, 1, |owner| owner.bundle == first.bundle + 16).unwrap());
         assert!(book.current(old));
-        book.retire(H, first.wrapper, first.bundle, 1).unwrap();
+        assert!(book.discard(H, 1, |owner| owner.wrapper == first.wrapper && owner.bundle == first.bundle).unwrap());
         assert!(!book.current(old));
+        assert!(book.current(other));
 
         let new = book.begin(first).unwrap();
         let mut header = Header::new(VERTEX);
@@ -1116,6 +1138,7 @@ mod tests {
         );
         assert!(book.current(new));
         assert!(!book.current(old));
+        assert!(book.current(other));
     }
 
     #[test]
@@ -1150,5 +1173,35 @@ mod tests {
         assert_eq!(select_primary(&read(0), 0x1000), FieldState::Read(()));
         assert_eq!(select_primary(&read(1), 0x1000), FieldState::Unreadable(ALTERNATE_SLOT));
         assert_eq!(select_primary(&|_, _| None, 0x1000), FieldState::Unreadable(ISSUE_UNSEEN));
+    }
+
+    #[test]
+    fn displaced_spans_use_whole_replayable_instructions() {
+        fn check(image: &mut [u8], length: usize) -> Result<(), String> {
+            let end = image.len() as u64;
+            let patcher = crate::patch::Patcher {
+                image, base: 0x10000, tls_slot_disp: 0, tramp_base: 0x20000,
+                tramp: &mut [], tramp_used: 0,
+            };
+            patcher.preflight_hook_span(0, length, &[(0, end)])
+        }
+        let mut rejected_call = [0xe8, 0x27, 0xb7, 0x17, 0x01];
+        assert_eq!(check(&mut rejected_call, 5).unwrap_err(),
+            "displaced instructions are RIP-relative or change control flow");
+        let snippets: [&[u8]; 7] = [
+            &[0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xea],
+            &[0x41, 0x81, 0xc7, 0xff, 0, 0, 0],
+            &[0x55, 0x48, 0x89, 0xe5, 0x53],
+            &[0x55, 0x48, 0x89, 0xe5, 0x41, 0x57],
+            &[0x55, 0x48, 0x89, 0xe5, 0x41, 0x56],
+            &[0x0f, 0xb7, 0x40, 0x14, 0x29, 0xc1],
+            &[0x48, 0x8b, 0, 0x48, 0x8b, 0x40, 0x28],
+        ];
+        for (site, bytes) in SITES.iter().map(|site| site.code)
+            .chain(DIAGNOSTIC_SITES.iter().copied()).zip(snippets)
+        {
+            assert_eq!(crate::titlefix::fnv1a(bytes), site.hash);
+            assert_eq!(check(&mut bytes.to_vec(), site.len), Ok(()));
+        }
     }
 }

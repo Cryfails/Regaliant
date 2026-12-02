@@ -196,14 +196,17 @@ pub(super) fn prepare() {
     INBOX.get_or_init(|| (0..COMPLETIONS).map(|_| Mailbox::new()).collect());
 }
 
-pub(super) fn publish(submitted: Arc<Submitted>, span: usize, settled: SettledWalk) {
+pub(super) fn publish(submitted: Arc<Submitted>, span: usize, mut settled: SettledWalk) {
     let Some(inbox) = INBOX.get() else { return };
     if HELD_MEMBERS.fetch_update(Relaxed, Relaxed, |used| {
         used.checked_add(settled.members().len()).filter(|&total| total <= witness::MAX_MEMBERS as usize)
     }).is_err() {
         FULL.fetch_add(1, Relaxed);
         witness::DROPS.fetch_add(1, Relaxed);
-        return;
+        // A full member arena still has space for a small coverage receipt.
+        // Keep issued and executed counts and remove comparisons requiring a
+        // witness that was dropped.
+        settled.release_report_members();
     }
     let epoch = settled.id().epoch;
     let mut completion = Completion { submitted, span, settled };
@@ -229,7 +232,7 @@ fn drain(epoch: u64) -> Counts {
     }).collect();
     completed.sort_unstable_by_key(|record| {
         let settled = &record.settled;
-        (settled.id().activation, settled.members().is_empty())
+        (settled.id().activation, settled.executed() == 0)
     });
     let mut completed = completed.into_iter().peekable();
     while let Some(mut record) = completed.next() {
@@ -238,13 +241,13 @@ fn drain(epoch: u64) -> Counts {
             let Some(replay) = completed.next() else { break };
             counts.repeated_invocations += 1;
             counts.issued += replay.settled.issued();
-            counts.executed += replay.settled.members().len() as u64;
+            counts.executed += replay.settled.executed();
             counts.zero_records += replay.settled.zero_records();
-            counts.lower_unmatched += replay.settled.issued().max(replay.settled.members().len() as u64);
-            if !replay.settled.members().is_empty() {
+            counts.lower_unmatched += replay.settled.issued().max(replay.settled.executed());
+            if replay.settled.executed() != 0 {
                 // Two submitted draws claim the same upper walk. Preserve all
                 // lower counts and withhold the disputed upper matches.
-                record.settled.reject_repeated_invocation();
+                record.settled.withhold_pairs(JoinGap::RepeatedInvocation);
             }
         }
         let walk = &record.submitted.spans[record.span].walk;
@@ -260,7 +263,9 @@ fn drain(epoch: u64) -> Counts {
 
 fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     out.issued += settled.issued();
-    out.executed += settled.members().len() as u64;
+    out.executed += settled.executed();
+    out.partial_seen += settled.executed();
+    out.partial_drop += settled.executed() - settled.members().len() as u64;
     out.zero_records += settled.zero_records();
     out.with_issued += u64::from(settled.issued() != 0);
     let join = settled.join();
@@ -271,7 +276,6 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     // The game attachment key is unavailable. Preserve actual lower evidence
     // in the tracing bucket without assigning a repetition/key identity.
     for witness in settled.members() {
-        out.partial_seen += 1;
         if out.partial.len() < PARTIAL_CAP {
             out.partial.push(*witness);
         } else {
@@ -283,7 +287,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         return;
     };
     out.upper_unmatched += (members.len() - join.pairs.len()) as u64;
-    let lower = settled.issued().max(settled.members().len() as u64);
+    let lower = settled.issued().max(settled.executed());
     out.lower_unmatched += lower.saturating_sub(join.pairs.len() as u64);
     let mut pairs = join.pairs.iter().peekable();
     let mut rollup = [None; FIELDS.len()];
@@ -584,6 +588,19 @@ mod tests {
         assert_eq!(counts.leaves[1].equal, 1);
         assert_eq!(FIELDS[3].class, SourceClass::CardData);
         assert_eq!(counts.leaves[3].not_readable, 1);
+    }
+
+    #[test]
+    fn report_member_overflow_preserves_field_denominators() {
+        let mut settled = SettledWalk::fixture(true, vec![lower(0)]);
+        settled.release_report_members();
+        let mut counts = Counts::new();
+        compare(&prediction(true), &settled, &mut counts);
+        assert_eq!(counts.issued, 1);
+        assert_eq!(counts.executed, 1);
+        assert_eq!(counts.unmatched[JoinGap::ReportMemberFull as usize], 1);
+        assert_eq!(counts.leaves[0].required(), 1);
+        assert_eq!(counts.leaves[0].coverage_gap, 1);
     }
 
     #[test]

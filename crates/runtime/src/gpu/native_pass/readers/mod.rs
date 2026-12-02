@@ -77,7 +77,7 @@ macro_rules! reader_groups {
 }
 
 reader_groups! {
-    // pass,
+    pass,
     // blend,
     // raster_depth,
     // view_clear,

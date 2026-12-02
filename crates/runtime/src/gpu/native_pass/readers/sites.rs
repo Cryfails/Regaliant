@@ -10,7 +10,7 @@ pub(super) const CAPTURE: u32 = 1;
 const COUNTER: u32 = 2;
 const ENABLES: u32 = CAPTURE | COUNTER;
 const FLAGS: u32 = 2;
-pub(super) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
+pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
 pub(super) const MAX_SITES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,24 +288,47 @@ pub(in crate::gpu::native_pass) fn stop() {
 
 extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) {
     let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return };
-    if gate & COUNTER != 0 && let Some(counter) = site.counter {
-        statefn::hit(regs, counter);
+    dispatch_enabled(gate, site.counter, |counter| statefn::hit(regs, counter), |tag| {
+        if epoch() != tag {
+            return;
+        }
+        // The trampoline keeps the bank and vector copies live until return.
+        let regs = unsafe { &*regs.cast::<[u64; 16]>() };
+        let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
+        for (_, handler) in &site.subscribers {
+            handler(&args);
+        }
+    });
+}
+
+fn dispatch_enabled(gate: u32, counter: Option<u32>, count: impl FnOnce(u32), capture: impl FnOnce(u64)) {
+    if gate & COUNTER != 0 && let Some(counter) = counter {
+        count(counter);
     }
-    let tag = u64::from(gate >> FLAGS);
-    if gate & CAPTURE == 0 || epoch() != tag {
-        return;
-    }
-    // The trampoline keeps the bank and vector copies live until return.
-    let regs = unsafe { &*regs.cast::<[u64; 16]>() };
-    let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
-    for (_, handler) in &site.subscribers {
-        handler(&args);
+    if gate & CAPTURE != 0 {
+        capture(u64::from(gate >> FLAGS));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_off_beside_a_live_counter() {
+        let hits = std::cell::Cell::new(0);
+        let tag = 7 << FLAGS;
+        dispatch_enabled(tag | COUNTER, Some(3), |index| {
+            assert_eq!(index, 3);
+            hits.set(hits.get() + 1);
+        }, |_| panic!("disabled reader callback"));
+        dispatch_enabled(tag | CAPTURE, Some(3), |_| panic!("disabled counter"), |epoch| {
+            assert_eq!(epoch, 7);
+            hits.set(hits.get() + 1);
+        });
+        dispatch_enabled(0, Some(3), |_| panic!("counter off"), |_| panic!("reader off"));
+        assert_eq!(hits.get(), 2);
+    }
 
     #[test]
     fn bad_fingerprint_refuses_the_entire_group_with_the_site() {

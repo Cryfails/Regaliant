@@ -8,7 +8,7 @@ use crate::gpu::{cp, exec, flightrec, tune};
 
 use super::cost::{self, Group, TickPair};
 use super::members::{self, Sample};
-use super::price;
+use super::{price, readers};
 use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
 
 const SHORT_INTERVALS: usize = 8;
@@ -126,6 +126,7 @@ struct Window {
     level: u64,
     rcs: u64,
     sample: u64,
+    reader_capture: bool,
     intervals: usize,
     pair_ticks: f64,
     price: Option<&'static price::Bank>,
@@ -150,6 +151,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     price::stop();
     cost::stop_diversions();
     super::statefn::stop();
+    readers::stop();
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
@@ -158,19 +160,19 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64)> {
+fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool)> {
     Some(match label {
-        "X" => ("X", 0, 0, 8),
-        "A" => ("A", 0, 0, 8),
-        "H" => ("H", 1, 0, 0),
-        "A2" => ("A2", 0, 0, 8),
-        "L" => ("L", 1, 0, 8),
-        "A3" => ("A3", 0, 0, 8),
-        "P" => ("P", 1, 2, 8),
-        "A4" => ("A4", 0, 0, 8),
-        "O1" => ("O1", 0, 0, 8),
-        "O2" => ("O2", 0, 0, 8),
-        "O3" => ("O3", 0, 0, 8),
+        "X" => ("X", 0, 0, 8, false),
+        "A" => ("A", 0, 0, 8, false),
+        "H" => ("H", 1, 0, 0, false),
+        "A2" => ("A2", 0, 0, 8, false),
+        "L" => ("L", 1, 0, 8, true),
+        "A3" => ("A3", 0, 0, 8, false),
+        "P" => ("P", 1, 2, 8, false),
+        "A4" => ("A4", 0, 0, 8, false),
+        "O1" => ("O1", 0, 0, 8, false),
+        "O2" => ("O2", 0, 0, 8, false),
+        "O3" => ("O3", 0, 0, 8, false),
         _ => return None,
     })
 }
@@ -186,7 +188,8 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
-    let (label, level, rcs, sample) = arm_settings(label).ok_or(USAGE)?;
+    let (label, level, rcs, sample, reader_capture) = arm_settings(label).ok_or(USAGE)?;
+    let mut control = CONTROL.lock();
     if [
         tune::native_pass(),
         tune::core2_rcs(),
@@ -197,7 +200,6 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
             "npass arm requires the label's native_pass, core2_rcs and native_pass_sample settings and core2=0",
         );
     }
-    let mut control = CONTROL.lock();
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
     }
@@ -207,7 +209,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         super::compare::prepare();
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    if epoch > u64::from(u32::MAX) {
+    if epoch > readers::MAX_EPOCH {
         return Err("npass window epoch exhausted");
     }
     cost::arm(epoch, level != 0);
@@ -222,6 +224,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         level,
         rcs,
         sample,
+        reader_capture,
         intervals,
         pair_ticks: cost::pair_ticks_per_hit(),
         price: if rcs == 2 { price::arm(epoch) } else { None },
@@ -231,7 +234,15 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     LAST.store(0, Ordering::Relaxed);
     EPOCH.store(epoch, Ordering::Release);
     super::statefn::arm(epoch, level);
+    readers::arm(epoch, reader_capture && level >= 1, level != 0, &[]);
     Ok(())
+}
+
+// Serialize a level-zero transition with window arming.
+pub(super) fn readers_off(finish: impl FnOnce()) {
+    let _control = CONTROL.lock();
+    readers::stop();
+    finish();
 }
 
 pub(crate) const USAGE: &str =
@@ -338,6 +349,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     let _cost = TickPair::start(Group::FlipCut);
     if sequence == last {
         super::statefn::end(epoch);
+        readers::end(epoch);
         cost::stop_diversions();
     }
     let cuts = CUTS.get().unwrap();
@@ -378,6 +390,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         price::stop();
         cost::stop_diversions();
         super::statefn::stop();
+        readers::stop();
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
@@ -651,13 +664,13 @@ mod tests {
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {
-        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8)));
-        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0)));
-        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8)));
-        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8)));
-        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8)));
-        for label in ["O1", "O2", "O3"] {
-            assert_eq!(arm_settings(label), Some((label, 0, 0, 8)));
+        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false)));
+        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false)));
+        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false)));
+        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8, true)));
+        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8, false)));
+        for label in ["X", "O1", "A", "A2", "A3", "A4", "O2", "O3"] {
+            assert_eq!(arm_settings(label), Some((label, 0, 0, 8, false)));
             assert!(USAGE.contains(label));
         }
         assert!(arm_settings("A5").is_none());

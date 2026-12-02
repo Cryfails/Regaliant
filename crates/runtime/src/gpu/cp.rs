@@ -2197,7 +2197,7 @@ fn compute_workers() -> usize {
     }
 }
 
-fn is_state(op: u32) -> bool {
+pub(super) fn is_state(op: u32) -> bool {
     matches!(
         op,
         op::SET_CONTEXT_REG

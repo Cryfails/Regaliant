@@ -38,13 +38,16 @@ static SUBMIT_EMPTY_CYC: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 /// Lane C42 (`tune core2_c42` 1): the committer thread's batch-slot waits (ns, count). Pairs 0 to 3: in
 /// `run_piece` by source (own pieces, unreached, give-back rests, re-records); pair 4: elsewhere (check 0
-/// submit, push, buffer end, horizon, fallback).
-static C42: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// submit, push, buffer end, horizon, fallback). Pairs 5 and 6: the segment loop's committer-packet runs and
+/// its pushes (`segment::commit`).
+static C42: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 const C42_OWN: usize = 0;
 const C42_UNREACHED: usize = 1;
 pub(super) const C42_REST: usize = 2;
 pub(super) const C42_RERECORD: usize = 3;
 pub(super) const C42_ELSE: usize = 4;
+pub(super) const C42_SEG_RUN: usize = 5;
+pub(super) const C42_SEG_PUSH: usize = 6;
 
 /// The thread's slot wait total now, or zeros while the tune is 0.
 #[inline]
@@ -68,22 +71,24 @@ pub(super) fn c42_add(i: usize, m0: (u64, u64)) {
 /// The `core2` line part of lane C42. Empty while `core2_c42` is 0 and nothing counted.
 pub fn c42_report(flips: f64) -> String {
     let c = |i: usize| C42[i].load(Ordering::Relaxed);
-    if super::super::tune::core2_c42() == 0 && (0..10).all(|i| c(i) == 0) {
+    if super::super::tune::core2_c42() == 0 && (0..14).all(|i| c(i) == 0) {
         return String::new();
     }
     let ms = |p: usize| c(2 * p) as f64 / 1e6 / flips;
-    let run = ms(C42_OWN) + ms(C42_UNREACHED) + ms(C42_REST) + ms(C42_RERECORD);
-    let waits = (0..5).map(|p| c(2 * p + 1)).sum::<u64>() as f64 / flips;
+    let run = ms(C42_OWN) + ms(C42_UNREACHED) + ms(C42_REST) + ms(C42_RERECORD) + ms(C42_SEG_RUN) + ms(C42_SEG_PUSH);
+    let waits = (0..7).map(|p| c(2 * p + 1)).sum::<u64>() as f64 / flips;
     let closed = SUBMIT_CALLS.load(Ordering::Relaxed).saturating_sub(SUBMIT_EMPTY.load(Ordering::Relaxed)) as f64 / flips;
     let holder = exec::c42x_report(flips, super::super::tune::core2_c42());
     let line = format!(
-        "committer batch-slot waits ms a flip (tune core2_c42 {}): in run {:.2} (own pieces {:.2}, unreached {:.2}, give-back rests {:.2}, re-records {:.2}), elsewhere {:.2}; waits a flip {:.1}; batches the committer closed a flip {:.1}",
+        "committer batch-slot waits ms a flip (tune core2_c42 {}): in run {:.2} (own pieces {:.2}, unreached {:.2}, give-back rests {:.2}, re-records {:.2}, segment runs {:.2}, segment pushes {:.2}), elsewhere {:.2}; waits a flip {:.1}; batches the committer closed a flip {:.1}",
         super::super::tune::core2_c42(),
         run,
         ms(C42_OWN),
         ms(C42_UNREACHED),
         ms(C42_REST),
         ms(C42_RERECORD),
+        ms(C42_SEG_RUN),
+        ms(C42_SEG_PUSH),
         ms(C42_ELSE),
         waits,
         closed

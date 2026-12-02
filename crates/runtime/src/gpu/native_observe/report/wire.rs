@@ -264,10 +264,23 @@ impl CounterSections {
             queues: optional_rows(src, 65_536, lower)?,
             population: optional_rows(src, (obs::population::SLOTS * obs::WRITERS) as u64, lower)?,
             repeats: optional_rows(src, 65_536, lower && level == 2)?,
-            watches: optional_rows(src, 84, effective & (obs::group::RESOURCES | obs::group::HISTORY) != 0)?,
+            watches: optional_rows(src, 85, effective & (obs::group::RESOURCES | obs::group::HISTORY) != 0)?,
         };
         if missing != payload.missing(effective, level) {
             return Err("counter availability disagrees with section manifest".into());
+        }
+        if let Some((loss, rows)) = &payload.watches {
+            if rows.len() != 85 || rows[84][0] != 2 || rows[84][10..] != [0; 2]
+                || rows[..84].iter().enumerate().any(|(i, row)| {
+                    let id = if i < 80 { [0, (i / 8) as u64, (i % 8) as u64, 1024] }
+                        else { [1, 0, (i - 80) as u64, 4096] };
+                    row[..4] != id || row[6] > 1 || row[7] > row[6] || row[10] > row[11] || row[11] > row[3]
+                        || (row[7] == 1) != (row[10] != 0)
+                })
+                || rows[..84].iter().try_fold(rows[84][9], |sum, r| sum.checked_add(r[9])) != Some(*loss)
+            {
+                return Err("invalid watch quota or loss counters".into());
+            }
         }
         if let Some((_, rows)) = &payload.population {
             if rows.windows(2).any(|pair| pair[0][..5] >= pair[1][..5]) || rows.iter().any(|row| {
@@ -635,6 +648,13 @@ impl Capture {
                 || !valid_pages(w[3], w[4], counts[1][i][1])
         }) {
             faults.insert("writer_row_or_page_count");
+        }
+        if let Some((_, watches)) = meta.counter_sections.as_ref().and_then(|s| s.payload.watches.as_ref()) {
+            let detail = watches[..80].iter().map(|r| r[10]).sum::<u64>();
+            let history = watches[80..84].iter().map(|r| r[10]).sum::<u64>();
+            if detail != h.detail_rows || history != h.history_rows {
+                faults.insert("watch_row_balance");
+            }
         }
         if meta.level == 0 && row_count != 0 {
             faults.insert("rows_while_off");

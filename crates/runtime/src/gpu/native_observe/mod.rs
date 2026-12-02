@@ -24,6 +24,7 @@ pub(super) mod sync;
 pub(super) mod signature;
 pub(crate) mod upper;
 pub(crate) mod probe;
+pub(crate) mod watch;
 
 pub(crate) mod group {
     pub(crate) const UPPER: u32 = 1;
@@ -1482,6 +1483,7 @@ fn start_boot(boot_level: u64) {
     let mut frequency = 0;
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
     let _ = STORAGE.set(Storage::new());
+    watch::start(boot_tick);
     let _ = REFERENCE.set(Mutex::new(Reference::new()));
     execution::init_accounts();
     population::init();
@@ -1922,6 +1924,7 @@ impl Bank {
 struct Prefixes<'a> {
     bank: &'a Bank,
     counts: Vec<usize>,
+    watched: Vec<Row>,
     writers: [(u64, u64); WRITERS],
     rows: u64,
 }
@@ -1929,7 +1932,7 @@ struct Prefixes<'a> {
 impl<'a> Prefixes<'a> {
     fn capture(bank: &'a Bank, cutoff: u64, include: bool) -> Self {
         let limit = if include { bank.next.load(Relaxed).min(bank.pages.len()) } else { 0 };
-        let mut p = Self { bank, counts: Vec::with_capacity(limit), writers: [(0, 0); WRITERS], rows: 0 };
+        let mut p = Self { bank, counts: Vec::with_capacity(limit), watched: Vec::new(), writers: [(0, 0); WRITERS], rows: 0 };
         for page in &bank.pages[..limit] {
             let mut writer = None;
             let mut rows = 0;
@@ -1947,8 +1950,21 @@ impl<'a> Prefixes<'a> {
         p
     }
 
+    fn watched(bank: &'a Bank, mut rows: Vec<Row>) -> Self {
+        rows.sort_unstable_by_key(|r| (r.writer, r.id & 0xffff_ffff));
+        let mut writers = [(0u64, 0u64); WRITERS];
+        for row in &rows {
+            writers[row.writer as usize].0 += 1;
+        }
+        for (rows, pages) in &mut writers {
+            *pages = rows.div_ceil(PAGE_ROWS as u64);
+        }
+        Self { bank, counts: Vec::new(), rows: rows.len() as u64, watched: rows, writers }
+    }
+
     fn rows(&self) -> impl Iterator<Item = Row> + '_ {
         self.bank.pages.iter().zip(&self.counts).flat_map(|(page, &n)| page.prefix().take(n))
+            .chain(self.watched.iter().copied())
     }
 
     fn write<W: Write>(&self, file: &mut W) -> std::io::Result<()> {
@@ -2130,7 +2146,7 @@ fn status_consistent(status: &Option<StatusSample>) -> bool {
 /// Each section count precedes its fixed-width records.
 fn metadata(
     control: &Control, win: &Window, bounds: &Bounds, detail: &Prefixes<'_>,
-    history: &Prefixes<'_>, reference: &Reference,
+    history: &Prefixes<'_>, reference: &Reference, watch: Option<&watch::Snapshot>,
 ) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
     let queues = queue_evidence(win, detail, bounds);
@@ -2142,6 +2158,14 @@ fn metadata(
     let [submission_slots, submission_bytes, _] = lower::submission_footprint();
     let payload = CounterPayload {
         population: (win.effective & group::LOWER != 0).then(|| population::snapshot(win.epoch)),
+        watches: watch.map(|w| {
+            let mut rows = w.slots.clone();
+            let mut lifecycle = [0; 12];
+            lifecycle[0] = 2;
+            lifecycle[1..10].copy_from_slice(&w.lifecycle);
+            rows.push(lifecycle);
+            (w.slots.iter().map(|r| r[9]).sum::<u64>() + w.lifecycle[8], rows)
+        }),
         ..CounterPayload::default()
     };
     let mut flags = queues.incomplete;
@@ -2164,7 +2188,15 @@ fn metadata(
         flags |= incomplete::LEVEL;
     }
     if win.level != 0 && win.mask == 0 {
-        flags |= incomplete::WATCH;
+        let complete_watches = watch.is_some_and(|w| {
+            (0..4).all(|example| {
+                w.slots.iter().any(|s| s[0] == HISTORY as u64 && s[2] == example && s[7] == 1 && s[8] == 0)
+                    && w.slots.iter().any(|s| s[0] == DETAIL as u64 && s[2] == example && s[7] == 1 && s[8] == 0)
+            })
+        });
+        if !complete_watches {
+            flags |= incomplete::WATCH;
+        }
         if payload.missing(win.effective, win.level) != 0 {
             flags |= incomplete::COUNTER_SECTIONS;
         }
@@ -2271,7 +2303,8 @@ fn metadata(
         }
     }
     let (probe_bytes, probe_control) = probe::allocation();
-    let counter_bytes = (execution::account_bytes() + population::bytes() + std::mem::size_of_val(&storage.writers) + probe_bytes) as u64;
+    let counter_bytes = (execution::account_bytes() + population::bytes() + std::mem::size_of_val(&storage.writers) + probe_bytes
+        + watch::bytes()) as u64;
     let storage_control = (std::mem::size_of::<Storage>() - std::mem::size_of_val(&storage.writers)
         + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
         + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>() + probe_control) as u64;
@@ -2396,11 +2429,11 @@ fn quiescent(storage: &Storage, win: &Window) -> bool {
 
 fn publish(
     dir: &Path, control: &Control, win: &Window, detail: &Prefixes<'_>,
-    history: &Prefixes<'_>, reference: &Reference,
+    history: &Prefixes<'_>, reference: &Reference, watch: Option<&watch::Snapshot>,
 ) -> Result<PathBuf, String> {
     let bounds = if win.reset_sequence.is_some() { Bounds::from_reference(win, reference) } else { Bounds::from_cp() };
     let to_error = |e: std::io::Error| e.to_string();
-    let metadata = metadata(control, win, &bounds, detail, history, reference).map_err(to_error)?;
+    let metadata = metadata(control, win, &bounds, detail, history, reference, watch).map_err(to_error)?;
     let header = Header {
         version: WIRE_VERSION, metadata_bytes: metadata.len() as u64, detail_rows: detail.rows, history_rows: history.rows,
         reference_samples: reference.samples.len() as u64,
@@ -2503,15 +2536,26 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
     };
     drop(r);
     let capture_rows = win.effective & group::PRODUCERS != 0;
-    let detail = Prefixes::capture(&storage.banks[DETAIL], U, capture_rows);
-    let history = Prefixes::capture(&storage.banks[HISTORY], win.stop_tick, capture_rows);
+    let mut watched = if win.effective & (group::RESOURCES | group::HISTORY) != 0 {
+        watch::snapshot(win.epoch, win.stop_tick)
+    } else {
+        None
+    };
+    let (detail, history) = if let Some(watch) = &mut watched {
+        (Prefixes::watched(&storage.banks[DETAIL], std::mem::take(&mut watch.details)),
+            Prefixes::watched(&storage.banks[HISTORY], std::mem::take(&mut watch.history)))
+    } else {
+        (Prefixes::capture(&storage.banks[DETAIL], U, capture_rows),
+            Prefixes::capture(&storage.banks[HISTORY], win.stop_tick, capture_rows))
+    };
     let write_start = std::time::Instant::now();
-    let result = publish(dir, &c, win, &detail, &history, &snapshot);
+    let result = publish(dir, &c, win, &detail, &history, &snapshot, watched.as_ref());
     reference_state.lock().unwrap().samples = snapshot.samples;
     match result {
         Ok(path) => {
             crate::info!("native dump {} epoch {} write_ms={:.3}", request.label, request.epoch, write_start.elapsed().as_secs_f64() * 1000.0);
             storage.banks[DETAIL].clear();
+            watch::clear_detail();
             for writer in &storage.writers {
                 for count in writer.caller_counts.iter().flatten() {
                     count.store(0, Relaxed);

@@ -712,6 +712,20 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
             }
         }
         if m.version == 4 {
+            if let Some((lost, watches)) = m.counter_sections.as_ref().and_then(|s| s.payload.watches.as_ref()) {
+                let lifecycle = &watches[84];
+                detail(info, view, label, "watch_lifecycle", &format!(
+                    "input={},output={},published={},first_use={},invalidated={},reuse={},before_ready={},missing={},busy_or_full={},loss={lost}",
+                    lifecycle[1], lifecycle[2], lifecycle[3], lifecycle[4], lifecycle[5], lifecycle[6],
+                    lifecycle[7], lifecycle[8], lifecycle[9],
+                ));
+                for &[bank, slice, example, quota, seen, counted, selected, retained, incomplete, drop, rows, high] in &watches[..84] {
+                    detail(info, view, label, "watch_quota", &format!(
+                        "bank={bank},slice={slice},example={example},quota={quota},seen={seen},counted_only={counted},selected={selected},retained={retained},incomplete={incomplete},required_drop={drop},rows={rows},bytes={},high_water={high}",
+                        rows * super::ROW_BYTES as u64,
+                    ));
+                }
+            }
             if let Some((drops, rows)) = m.counter_sections.as_ref().and_then(|sections| sections.payload.population.as_ref()) {
                 detail(info, view, label, "population_loss", &drops.to_string());
                 window.summary = counter_summary(&cap, rows, info, view);

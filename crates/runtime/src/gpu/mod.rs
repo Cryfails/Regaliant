@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 310] = [
+    static ALL: [Tunable; 311] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -349,6 +349,7 @@ pub mod tune {
     Tunable { name: "core2_take", env: "DS_CORE2_TAKE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_sub", env: "DS_CORE2_SUB", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_push", env: "DS_CORE2_PUSH", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "core2_rcs", env: "DS_CORE2_RCS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -733,6 +734,13 @@ pub mod tune {
     #[inline]
     pub fn core2_push() -> u64 {
         get(309)
+    }
+
+    /// Core2 (lane RCS): 0 nothing. 1: count a recorder's time by part (counting only). Env
+    /// `DS_CORE2_RCS`. (Entry 310.)
+    #[inline]
+    pub fn core2_rcs() -> u64 {
+        get(310)
     }
 
     /// Label promises (`Cp::wait`).

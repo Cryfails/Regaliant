@@ -114,6 +114,10 @@ pub(crate) mod code {
         pub(crate) const SAMPLER: u64 = 8;
         pub(crate) const INLINE: u64 = 9;
         pub(crate) const SITE_STACK: u64 = 0x200;
+        pub(crate) const CALLER_COLLECTION: u64 = 0x201;
+        pub(crate) const CALLER_FRAMES: u64 = 0x202;
+        pub(crate) const PATCH_BEFORE: u64 = 0x203;
+        pub(crate) const PATCH_AFTER: u64 = 0x204;
     }
 
     pub(crate) mod disposition {
@@ -158,11 +162,40 @@ pub(crate) mod code {
         pub(crate) const NO_CURSOR: u64 = 0x201;
         pub(crate) const COLLECTOR_EXTENT_UNKNOWN: u64 = 0x202;
         pub(crate) const NO_FLIP_LINK: u64 = 0x203;
-        pub(crate) const MATERIAL_UNKNOWN: u64 = 0x204;
+        pub(crate) const NO_ACTIVATION: u64 = 0x205;
+        pub(crate) const COPY_ORIGIN_UNKNOWN: u64 = 0x206;
+        pub(crate) const PAYLOAD_WRITE_UNPROVEN: u64 = 0x207;
     }
 
     pub(crate) mod buffer {
         pub(crate) const INIT: u64 = 1;
+        pub(crate) const ALLOC: u64 = 2;
+        pub(crate) const POST_GROW: u64 = 3;
+    }
+
+    pub(crate) mod fiber {
+        pub(crate) const INIT: u64 = 1;
+        pub(crate) const FINALIZE: u64 = 2;
+        pub(crate) const RESUME: u64 = 3;
+        pub(crate) const SUSPEND: u64 = 4;
+        pub(crate) const CONTEXT: u64 = 5;
+    }
+
+    pub(crate) mod span {
+        pub(crate) const WRITTEN: u64 = 1;
+        pub(crate) const CALLER_VERIFIED: u64 = 2;
+        pub(crate) const ALLOC_FAILED: u64 = 4;
+    }
+
+    pub(crate) mod patch {
+        pub(crate) const PREDICATION: u64 = 1;
+        pub(crate) const REG_ADDRESS: u64 = 2;
+        pub(crate) const REG_COUNT: u64 = 3;
+        pub(crate) const REG_ADD: u64 = 4;
+    }
+
+    pub(crate) mod copy {
+        pub(crate) const TRANSLATE: u64 = 1;
     }
 }
 
@@ -199,6 +232,10 @@ static STORAGE: OnceLock<Storage> = OnceLock::new();
 #[inline]
 pub(crate) fn detail() -> bool {
     DETAIL_RECORD.load(Relaxed) != 0
+}
+
+pub(crate) fn history_epoch() -> u32 {
+    HISTORY_EPOCH.load(Relaxed)
 }
 
 struct Page {

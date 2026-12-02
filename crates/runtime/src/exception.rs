@@ -197,6 +197,36 @@ struct UnwindTable {
     count: u32,
 }
 
+// The observer only unwinds our own executable, whose table is immutable.
+static OBSERVE_UNWIND: OnceLock<UnwindTable> = OnceLock::new();
+
+pub(crate) fn prepare_observe_unwind() {
+    let (base, end) = host_image();
+    let nt = base + u64::from(unsafe { *((base + 0x3c) as *const u32) });
+    let dir = nt + 24 + 112 + 3 * 8;
+    let (rva, bytes) = unsafe { (*(dir as *const u32), *((dir + 4) as *const u32)) };
+    let table = base + u64::from(rva);
+    if rva != 0 && bytes >= 12 && table + u64::from(bytes) <= end {
+        let _ = OBSERVE_UNWIND.set(UnwindTable { base, end, table, count: bytes / 12 });
+    }
+}
+
+pub(crate) fn observe_host_function(pc: u64) -> Option<(u64, *const IMAGE_RUNTIME_FUNCTION_ENTRY)> {
+    let t = OBSERVE_UNWIND.get()?;
+    if !(t.base..t.end).contains(&pc) {
+        return None;
+    }
+    let rva = (pc - t.base) as u32;
+    let entries = unsafe { std::slice::from_raw_parts(t.table as *const [u32; 3], t.count as usize) };
+    let at = entries.partition_point(|e| e[1] <= rva);
+    let entry = match entries.get(at).filter(|e| e[0] <= rva) {
+        Some(e) if e[2] & 1 != 0 => (t.base + u64::from(e[2] & !1)) as *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+        Some(e) => e as *const [u32; 3] as *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+        None => std::ptr::null(),
+    };
+    Some((t.base, entry))
+}
+
 /// The loaded modules' unwind tables, taken while no thread is suspended
 /// (`refresh_unwind_tables`). Sampling a suspended thread cannot use
 /// RtlLookupFunctionEntry: the loader holds its function-table lock while it

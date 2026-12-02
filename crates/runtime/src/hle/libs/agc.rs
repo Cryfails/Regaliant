@@ -40,8 +40,17 @@ unsafe fn wr64(a: u64, v: u64) {
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
 /// title's grow callback when needed) and returns their address, or 0.
 pub fn alloc_dw(buf: u64, n: u32) -> u64 {
+    alloc_dw_inner::<false>(buf, n).0
+}
+
+pub(crate) fn alloc_dw_observed(buf: u64, n: u32) -> (u64, bool) {
+    alloc_dw_inner::<true>(buf, n)
+}
+
+fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
+    let mut grew = false;
     if buf == 0 || n == 0 {
-        return 0;
+        return (0, grew);
     }
     unsafe {
         let avail = |b: u64| -> u64 {
@@ -54,18 +63,19 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
             let callback = rd64(buf + cb::CALLBACK);
             if callback == 0 {
                 crate::error!("agc: command buffer {buf:#x} full ({} dwords requested) and no grow callback", n);
-                return 0;
+                return (0, grew);
             }
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
+            grew = OBSERVE;
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
             if !ok || (n as u64) > avail(buf) {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
-                return 0;
+                return (0, grew);
             }
         }
         let p = rd64(buf + cb::CURSOR_UP);
         wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
-        p
+        (p, grew)
     }
 }
 

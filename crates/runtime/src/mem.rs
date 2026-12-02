@@ -2637,23 +2637,18 @@ mod native_pass_walk_copy_tests {
     #[test]
     fn reads_in_table_and_rejects_outside_or_changed_mapping() {
         let _mapping_lock = MEM.lock();
+        // Exercise the production grid without requiring Windows to give
+        // this test process a specific address for its backing bytes.
         let start = GUEST_END - (1 << 20);
-        let mapped = unsafe {
-            VirtualAlloc(start as _, RG_GRAN as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-        };
-        assert_eq!(mapped as u64, start);
-        struct Fixture(*mut std::ffi::c_void);
+        struct Fixture(u64);
         impl Drop for Fixture {
             fn drop(&mut self) {
-                let granule = self.0 as u64 >> RG_SHIFT;
-                rg_set_range(granule, granule + 1, false, false);
-                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+                rg_set_range(self.0, self.0 + 1, false, false);
             }
         }
-        let _fixture = Fixture(mapped);
-        rg_set_range(start >> RG_SHIFT, (start >> RG_SHIFT) + 1, true, false);
+        let fixture = Fixture(start >> RG_SHIFT);
+        rg_set_range(fixture.0, fixture.0 + 1, true, false);
         let source = [0xa5u8, 0x5a, 0x30, 0x11];
-        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), mapped.cast(), source.len()); }
         let current = Cell::new(4);
         let run = |address, expected, change, protected| {
             let mut result = [0u8; 2];
@@ -2662,7 +2657,9 @@ mod native_pass_walk_copy_tests {
                 |a, b| rg_table(a, b) == Some(true),
                 |_, _| protected,
                 || {
-                    let ok = unsafe { ds_walk_copy(result.as_mut_ptr(), address as *const u8, result.len()) };
+                    let offset = address.checked_sub(start).unwrap() as usize;
+                    let range = &source[offset..offset + result.len()];
+                    let ok = unsafe { ds_walk_copy(result.as_mut_ptr(), range.as_ptr(), result.len()) };
                     if change { current.set(5); }
                     ok == 1
                 },

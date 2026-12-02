@@ -22,9 +22,9 @@ pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>) 
     }
 }
 
-pub(crate) fn rejected_submit(queue: u32, api: u64) {
+pub(crate) fn empty_submit(queue: u32, api: u64, disposition: u64) {
     if level() != 0 && detail() {
-        emit(Tag::Submit, 0, [queue.into(), U, U, U, U, U, api, code::disposition::REJECTED]);
+        emit(Tag::Submit, 0, [queue.into(), U, U, U, U, U, api, disposition]);
     }
 }
 

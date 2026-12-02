@@ -63,10 +63,11 @@ fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
 
 unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
     if count == 0 {
+        obs::lower::empty_submit(queue, api, obs::code::disposition::NO_OP);
         return 0;
     }
     if addrs.is_null() || sizes.is_null() {
-        obs::lower::rejected_submit(queue, api);
+        obs::lower::empty_submit(queue, api, obs::code::disposition::REJECTED);
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
@@ -142,7 +143,7 @@ sysv! {
     // ---- submission. Packet = {u32* addr, u32 size in dwords, u8 flags}.
     fn sceAgcDriverSubmitDcb(packet: *const u64) -> i32 {
         if packet.is_null() {
-            obs::lower::rejected_submit(crate::gpu::GFX, obs::code::submit::DCB);
+            obs::lower::empty_submit(crate::gpu::GFX, obs::code::submit::DCB, obs::code::disposition::REJECTED);
             return ERR_EINVAL;
         }
         let addr = *packet;
@@ -155,7 +156,7 @@ sysv! {
     }
     fn sceAgcDriverSubmitAcb(queue: u32, packet: *const u64) -> i32 {
         if packet.is_null() {
-            obs::lower::rejected_submit(queue, obs::code::submit::ACB);
+            obs::lower::empty_submit(queue, obs::code::submit::ACB, obs::code::disposition::REJECTED);
             return ERR_EINVAL;
         }
         let addr = *packet;

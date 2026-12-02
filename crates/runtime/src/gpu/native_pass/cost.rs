@@ -76,20 +76,23 @@ fn update_max(prior: u64, epoch: u64, ticks: u64) -> Option<u64> {
 
 pub(crate) struct TickPair {
     group: Group,
-    start: u64,
+    start: Option<u64>,
     _price_pause: Option<super::price::Pause>,
 }
 
 impl TickPair {
     #[inline]
     pub(crate) fn start(group: Group) -> Option<Self> {
-        timing_armed().then(|| Self { group, _price_pause: super::price::Pause::begin(), start: now() })
+        timing_armed().then(|| Self { group, _price_pause: super::price::Pause::begin(), start: Some(now()) })
     }
-}
 
-impl Drop for TickPair {
-    fn drop(&mut self) {
-        let elapsed = now().saturating_sub(self.start);
+    pub(super) fn finish(mut self) -> u64 {
+        self.close()
+    }
+
+    fn close(&mut self) -> u64 {
+        let Some(start) = self.start.take() else { return 0 };
+        let elapsed = now().saturating_sub(start);
         let field = 2 * self.group as usize;
         TOTALS[field].fetch_add(1, Relaxed);
         TOTALS[field + 1].fetch_add(elapsed, Relaxed);
@@ -101,6 +104,13 @@ impl Drop for TickPair {
         if update_max(previous, epoch, elapsed).is_some() && scored_epoch() == Some(epoch) {
             let _ = maximum.fetch_update(Relaxed, Relaxed, |prior| update_max(prior, epoch, elapsed));
         }
+        elapsed
+    }
+}
+
+impl Drop for TickPair {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

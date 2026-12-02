@@ -520,7 +520,8 @@ impl Window {
         });
         let share = full_members.zip(delta(0)).filter(|(_, decoded)| *decoded != 0)
             .map(|(members, decoded)| members * scored / decoded as f64);
-        let price = price::render(self.price, &mut out, self.label, scale, INTERVALS);
+        let price_scale = scale.filter(|_| intervals == INTERVALS && left_guard && right_guard);
+        let price = price::render(self.price, &mut out, self.label, price_scale, INTERVALS);
         let price_status = if self.rcs == 2 && self.price.is_none() { "bank_full" } else { price.status };
         let class = |i: u8| share_value((price_status == "ok").then_some(price.classes[i as usize]));
         use super::super::core2::rcsc::*;

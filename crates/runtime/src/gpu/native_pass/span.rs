@@ -896,14 +896,11 @@ impl<'a> WalkMemory<'a> {
         let Some(meter) = &self.meter else { return run() };
         let Some(timer) = TickPair::start(Group::Predict) else { return run() };
         let previous = meter.ticks();
-        let start = crate::gpu::flightrec::now();
         self.transfer_ticks.set(0);
         self.measuring_predict.set(true);
         let result = run();
         self.measuring_predict.set(false);
-        let elapsed = crate::gpu::flightrec::now().saturating_sub(start);
-        drop(timer);
-        cost::note_predict_work(elapsed, meter.ticks() - previous, self.transfer_ticks.get(), validation);
+        cost::note_predict_work(timer.finish(), meter.ticks() - previous, self.transfer_ticks.get(), validation);
         result
     }
 
@@ -1158,19 +1155,19 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     };
     let (inputs, index_cache, stamp) = if sampled {
         reader.prediction(false, || {
-        let index_cache = read_index_cache(&memory, cursor.encoder).get().ok().copied();
-        let stamp = RefCell::new(TitleStamp::begin());
-        let record = |at, bytes: &mut [u8]| {
-            let result = reader.copy(at, bytes);
-            if result.is_some() {
-                stamp.borrow_mut().append(at, bytes);
-            } else {
-                stamp.borrow_mut().complete = false;
-            }
-            result
-        };
-        let inputs = live_inputs(&game, &GameMemory::new(&record), section);
-        (Some(inputs), index_cache, stamp.into_inner())
+            let index_cache = read_index_cache(&memory, cursor.encoder).get().ok().copied();
+            let stamp = RefCell::new(TitleStamp::begin());
+            let record = |at, bytes: &mut [u8]| {
+                let result = reader.copy(at, bytes);
+                if result.is_some() {
+                    stamp.borrow_mut().append(at, bytes);
+                } else {
+                    stamp.borrow_mut().complete = false;
+                }
+                result
+            };
+            let inputs = live_inputs(&game, &GameMemory::new(&record), section);
+            (Some(inputs), index_cache, stamp.into_inner())
         })
     } else {
         (None, None, TitleStamp::default())

@@ -250,6 +250,7 @@ fn drain(epoch: u64) -> Counts {
                 record.settled.withhold_pairs(JoinGap::RepeatedInvocation);
             }
         }
+        record.settled.price_matched();
         let walk = &record.submitted.spans[record.span].walk;
         if let Some(sample) = walk.sample {
             sample.record_counts(record.settled.issued(), record.settled.join().pairs.len() as u64);

@@ -313,7 +313,12 @@ pub(crate) fn install_sites(
     }
     super::state::install();
     super::install_groups();
+    super::super::witness::install_shader_origins();
     let _ = REGISTRY.set(registry);
+}
+
+pub(super) fn epoch_relaxed() -> u64 {
+    EPOCH.load(Ordering::Relaxed)
 }
 
 pub(super) fn epoch() -> u64 {

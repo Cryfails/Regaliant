@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::super::game::TraceId;
 use super::sites::{Abi, Fingerprint, HookArgs};
 use super::state::{Loss, UNKNOWN_SINCE_ENABLE};
-use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value};
+use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, HeaderInput, LowerLeaf, ProgramOrigin, ReaderSite, ShaderStage, Source, Value};
 
 const PIXEL: u8 = 1;
 const VERTEX: u8 = 2;
@@ -24,7 +24,7 @@ const Z_FORMAT: u32 = 0x1c4;
 // RPERF-D095. One group contains both export-control and Z-format inputs.
 pub(super) const HEADER_PAIR_GROUPS: usize = 5;
 pub(super) const HEADER_PAIR_REGISTERS: [u32; 6] = [
-    PS_WAVE, VS_WAVE, PS_INPUT_ADDR, COLOR_FORMAT, EXPORT_CONTROL, Z_FORMAT,
+    VS_WAVE, PS_WAVE, PS_INPUT_ADDR, COLOR_FORMAT, EXPORT_CONTROL, Z_FORMAT,
 ];
 const PS_PAIRS: [u32; 5] = [PS_WAVE, PS_INPUT_ADDR, COLOR_FORMAT, EXPORT_CONTROL, Z_FORMAT];
 
@@ -115,7 +115,7 @@ impl Pair {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ExportKinds {
+pub(in crate::gpu::native_pass) struct ExportKinds {
     depth: bool,
     stencil_test: bool,
     stencil_op: bool,
@@ -216,7 +216,7 @@ struct Interpolant {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Interpolation {
+pub(in crate::gpu::native_pass) struct Interpolation {
     slots: [Interpolant; MAX_SEMANTICS],
     count: u8,
 }
@@ -338,13 +338,14 @@ struct Creation {
     bundle: u64,
     frame: u64,
     epoch: u64,
+    start: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Registration {
     ticket: Ticket,
     creation: Creation,
-    declaration: Option<Result<Declaration, TraceId>>,
+    declaration: Option<Result<(Declaration, ProgramOrigin), TraceId>>,
 }
 
 struct Bucket {
@@ -435,7 +436,7 @@ impl<const N: usize> Registry<N> {
         })
     }
 
-    fn publish(&self, ticket: Ticket, value: Result<Declaration, TraceId>) -> Result<(), Loss> {
+    fn publish(&self, ticket: Ticket, value: Result<(Declaration, ProgramOrigin), TraceId>) -> Result<(), Loss> {
         let bucket = self.bucket(ticket.header);
         let way = usize::from(ticket.way);
         bucket.update(|entries| {
@@ -451,7 +452,7 @@ impl<const N: usize> Registry<N> {
 
     fn lookup(
         &self, header: u64, wrapper: Option<u64>, epoch: u64,
-    ) -> Result<(Ticket, Declaration), TraceId> {
+    ) -> Result<(Ticket, Declaration, ProgramOrigin), TraceId> {
         self.bucket(header).update(|entries| {
             let entry = entries.iter().flatten().find(|entry| {
                 entry.ticket.header == header && entry.ticket.epoch == epoch
@@ -462,8 +463,8 @@ impl<const N: usize> Registry<N> {
             if wrapper.is_some_and(|wrapper| entry.creation.wrapper != wrapper) {
                 return Err(trace("shader_wrapper_mismatch", BIND));
             }
-            let declaration = entry.declaration.ok_or(trace("shader_create_incomplete", CREATED))??;
-            Ok((entry.ticket, declaration))
+            let (declaration, origin) = entry.declaration.ok_or(trace("shader_create_incomplete", CREATED))??;
+            Ok((entry.ticket, declaration, origin))
         }).unwrap_or(Err(trace("shader_registry_lookup_busy", BIND)))
     }
 
@@ -503,6 +504,7 @@ fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFai
     PENDING.set(None);
     let frame = args.gpr(5);
     let creation = Creation {
+        start: crate::gpu::flightrec::now(),
         // The displaced moves put R12 and R13 into RSI and RDX for +b8ee04.
         header: args.gpr(12), wrapper: args.gpr(7), code: args.gpr(13), frame, epoch: args.epoch,
         // The loader saves its bundle object here at +b8ed88.
@@ -547,7 +549,10 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
         }
         Some(Declaration::read(layout, &data, &|at, out| capture.copy(at, out)))
     };
-    REGISTRY.publish(ticket, checked().ok_or(HEADER_READ))?;
+    let origin = ProgramOrigin {
+        header: ticket.header, from: creation.start, through: crate::gpu::flightrec::now(),
+    };
+    REGISTRY.publish(ticket, checked().map(|declaration| (declaration, origin)).ok_or(HEADER_READ))?;
     Ok(())
 }
 
@@ -582,6 +587,7 @@ fn retire_bundle(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Bound {
     ticket: Ticket,
+    origin: ProgramOrigin,
     entry: u64,
     size: u32,
     user_range: Option<UserRange>,
@@ -612,7 +618,7 @@ fn load_stage(capture: &Capture<State>, epoch: u64, wrapper: u64, stage: u8) -> 
         if header == 0 {
             return Ok(None);
         }
-        let (ticket, declaration) = REGISTRY.lookup(header, Some(wrapper), epoch)?;
+        let (ticket, declaration, origin) = REGISTRY.lookup(header, Some(wrapper), epoch)?;
         let data = capture.read(header).ok_or(HEADER_READ)?;
         let layout = Layout::decode(header, &data).ok_or(HEADER_READ)?;
         if layout.stage != stage {
@@ -622,7 +628,7 @@ fn load_stage(capture: &Capture<State>, epoch: u64, wrapper: u64, stage: u8) -> 
             return Err(GENERATION);
         }
         Ok(Some((Bound {
-            ticket, entry: layout.entry, size: layout.size, user_range: declaration.user_range,
+            ticket, origin, entry: layout.entry, size: layout.size, user_range: declaration.user_range,
             modifier: declaration.modifier, pairs: declaration.pairs,
         }, declaration.semantics)))
     };
@@ -750,7 +756,7 @@ fn slot_index(slot: u64) -> usize {
 fn slot_update(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
     let slot = args.gpr(3);
     let header = args.gpr(14);
-    let ticket = REGISTRY.lookup(header, None, args.epoch).ok().map(|(ticket, _)| ticket);
+    let ticket = REGISTRY.lookup(header, None, args.epoch).ok().map(|(ticket, _, _)| ticket);
     let mut slots = SLOT_UPDATES.get();
     slots[slot_index(slot)] = ticket.map(|ticket| (slot, ticket));
     SLOT_UPDATES.set(slots);
@@ -842,6 +848,13 @@ const fn missing(name: &'static str, next_rva: u32, witness: &'static str) -> Fi
     leaf(name, next_rva, LowerLeaf::Missing(witness))
 }
 
+const fn header_field(name: &'static str) -> Field {
+    Field {
+        source: Source::HeaderPair,
+        ..missing(name, CREATED, "shader_header_pair_same_origin")
+    }
+}
+
 pub(super) const FIELDS: &[Field] = &[
     missing("stage.vertex", BIND, "no_vertex_stage_receipt"),
     missing("stage.pixel", BIND, "no_pixel_stage_receipt"),
@@ -856,26 +869,22 @@ pub(super) const FIELDS: &[Field] = &[
     missing("spec.pixel.early_ok", 0x911ab0, "no_early_ok_receipt"),
     missing("argument.modifier", ISSUE_SELECTION, "no_argument_modifier_receipt"),
     leaf("argument.instance_location", ISSUE_SELECTION, LowerLeaf::InstanceLocation),
-    // Witness same origin. Hold these values behind a named gap until the
-    // shared renderer can print their header-pair class and annotation.
-    missing("spec.vertex.wave_size", CREATED, "shader_header_pair_same_origin"),
-    missing("spec.pixel.wave_size", CREATED, "shader_header_pair_same_origin"),
-    missing("spec.pixel.input_address", CREATED, "shader_header_pair_same_origin"),
-    missing("spec.pixel.color_export_formats", CREATED, "shader_header_pair_same_origin"),
-    missing("spec.pixel.early_tests", CREATED, "shader_header_pair_same_origin"),
-    missing("spec.pixel.export_kinds", CREATED, "shader_header_pair_same_origin"),
+    header_field("spec.vertex.wave_size"),
+    header_field("spec.pixel.wave_size"),
+    header_field("spec.pixel.input_address"),
+    header_field("spec.pixel.color_export_formats"),
+    header_field("spec.pixel.early_tests"),
 ];
 
 fn unreadable(reason: &'static str, site: u32) -> FieldState<Value> {
     FieldState::Unreadable(trace(reason, site))
 }
 
-fn header_pair(present: bool) -> FieldState<Value> {
-    if present {
-        unreadable("header_pair_reporting_unavailable", CREATED)
-    } else {
-        unreadable("shader_header_pair_not_readable", CREATED)
-    }
+fn header_pair(bound: Bound, stage: ShaderStage, input: Option<HeaderInput>) -> FieldState<Value> {
+    input.map_or_else(
+        || unreadable("shader_header_pair_not_readable", CREATED),
+        |input| FieldState::Read(Value::HeaderPair { stage, origin: bound.origin, input }),
+    )
 }
 
 pub(super) fn project(
@@ -901,11 +910,12 @@ pub(super) fn project(
     };
     let Some(state) = state else { return FieldState::Unseen };
     let pixel = name.starts_with("stage.pixel") || name.starts_with("spec.pixel");
-    let stage = if pixel { state.pixel } else { state.vertex };
-    let bound = match stage {
+    let stage = if pixel { ShaderStage::Pixel } else { ShaderStage::Vertex };
+    let binding = if pixel { state.pixel } else { state.vertex };
+    let bound = match binding {
         FieldState::Read(Some(bound)) if REGISTRY.current(bound.ticket) => bound,
         FieldState::Read(Some(_)) => return FieldState::Unreadable(GENERATION),
-        FieldState::Read(None) if name == "stage.pixel" => return FieldState::Read(Value::Address(0)),
+        FieldState::Read(None) if name == "stage.pixel" => return FieldState::Read(Value::Stage(None)),
         FieldState::Read(None) => return unreadable("no_bound_shader_stage", field.next_rva),
         FieldState::Unreadable(why) => return optional_reason(why),
         _ => return FieldState::Unseen,
@@ -924,7 +934,7 @@ pub(super) fn project(
         }
     }
     match name {
-        "stage.vertex" | "stage.pixel" => FieldState::Read(Value::Address(bound.entry)),
+        "stage.vertex" | "stage.pixel" => FieldState::Read(Value::ShaderStage { stage, header: bound.ticket.header, entry: bound.entry }),
         "stage.vertex.size" | "stage.pixel.size" => FieldState::Read(Value::U32(bound.size)),
         "spec.vertex" | "spec.pixel" => unreadable("shader_resource_versions_unproved", 0x9819d0),
         "spec.vertex.user_sgprs" | "spec.pixel.user_sgprs" => bound.user_range
@@ -933,30 +943,28 @@ pub(super) fn project(
             let proved_vertex = state.bind_at > member.entry.sequence
                 && matches!(state.selected, FieldState::Read(()))
                 && matches!(state.vertex, FieldState::Read(Some(v)) if REGISTRY.current(v.ticket));
-            if proved_vertex && state.interpolation.is_some() {
-                unreadable("shader_interpolation_value_unavailable", BIND)
-            } else {
-                unreadable("shader_semantic_pair_unproved", BIND)
+            match state.interpolation.filter(|_| proved_vertex) {
+                Some(value) => FieldState::Read(Value::Interpolation(value)),
+                None => unreadable("shader_semantic_pair_unproved", BIND),
             }
         }
         "spec.pixel.mrt_number_class" => unreadable("shader_mrt_number_class_unproved", 0x912080),
         "spec.pixel.early_ok" => unreadable("shader_early_ok_state_unproved", 0x911ab0),
-        "argument.modifier" => match bound.modifier {
-            Some(modifier) => u32::try_from(modifier).map_or_else(
-                |_| unreadable("shader_modifier_value_requires_u64", ISSUE_SELECTION),
-                |modifier| FieldState::Read(Value::U32(modifier)),
-            ),
-            None => FieldState::Unreadable(SPECIALS_READ),
-        },
+        "argument.modifier" => bound.modifier.map_or(FieldState::Unreadable(SPECIALS_READ), |modifier| {
+            FieldState::Read(Value::U64(modifier))
+        }),
         "argument.instance_location" => bound.modifier.map_or(
             FieldState::Unreadable(SPECIALS_READ),
             |modifier| FieldState::Read(Value::U32(instance_location(modifier))),
         ),
-        "spec.vertex.wave_size" | "spec.pixel.wave_size" => header_pair(bound.pairs.wave.is_some()),
-        "spec.pixel.input_address" => header_pair(bound.pairs.input_address.is_some()),
-        "spec.pixel.color_export_formats" => header_pair(bound.pairs.color_formats.is_some()),
-        "spec.pixel.early_tests" => header_pair(bound.pairs.early_tests.is_some()),
-        "spec.pixel.export_kinds" => header_pair(bound.pairs.exports.is_some()),
+        "spec.vertex.wave_size" | "spec.pixel.wave_size" =>
+            header_pair(bound, stage, bound.pairs.wave.map(HeaderInput::WaveSize)),
+        "spec.pixel.input_address" =>
+            header_pair(bound, stage, bound.pairs.input_address.map(HeaderInput::InputAddress)),
+        "spec.pixel.color_export_formats" =>
+            header_pair(bound, stage, bound.pairs.color_formats.map(HeaderInput::ColorExportFormats)),
+        "spec.pixel.early_tests" => header_pair(bound, stage, bound.pairs.early_tests.zip(bound.pairs.exports)
+            .map(|(enabled, exports)| HeaderInput::EarlyTests { enabled, exports })),
         _ => unreadable("shader_field_unrecognized", field.next_rva),
     }
 }
@@ -1158,13 +1166,15 @@ mod tests {
         assert_eq!(missing.slots[0].default_value, 1);
     }
 
+    const ORIGIN: ProgramOrigin = ProgramOrigin { header: H, from: 1, through: 2 };
+
     fn creation(epoch: u64) -> Creation {
-        Creation { header: H, wrapper: 0x8000, code: A, bundle: 0x9000, frame: 0xa000, epoch }
+        Creation { header: H, wrapper: 0x8000, code: A, bundle: 0x9000, frame: 0xa000, epoch, start: 1 }
     }
 
     fn bound(ticket: Ticket, declaration: Declaration) -> Bound {
         Bound {
-            ticket, entry: declaration.layout.entry, size: declaration.layout.size,
+            ticket, origin: ORIGIN, entry: declaration.layout.entry, size: declaration.layout.size,
             user_range: declaration.user_range, modifier: declaration.modifier, pairs: declaration.pairs,
         }
     }
@@ -1176,9 +1186,9 @@ mod tests {
         let old = book.begin(first).unwrap();
         let original = Header::new(VERTEX).decode().unwrap();
         assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap_err().reason, "shader_create_incomplete");
-        book.publish(old, Ok(original)).unwrap();
+        book.publish(old, Ok((original, ORIGIN))).unwrap();
         assert!(book.current(old));
-        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (old, original));
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (old, original, ORIGIN));
         assert_eq!(book.lookup(H, Some(first.wrapper), 2).unwrap_err().reason, "unknown_since_enable");
         let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }).unwrap();
         book.publish(other, Err(HEADER_READ)).unwrap();
@@ -1193,11 +1203,11 @@ mod tests {
         header.ptr(SPECIALS + 0x18, (7 << 19) | 4);
         let updated = header.decode().unwrap();
         assert_ne!(old.generation, new.generation);
-        assert_eq!(book.publish(old, Ok(original)), Err(Loss::Generation));
-        book.publish(new, Ok(updated)).unwrap();
-        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (new, updated));
+        assert_eq!(book.publish(old, Ok((original, ORIGIN))), Err(Loss::Generation));
+        book.publish(new, Ok((updated, ORIGIN))).unwrap();
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (new, updated, ORIGIN));
         assert_eq!(
-            rebind(Some(H), FieldState::Read(Some(bound(old, original))), FieldState::Read(Some(bound(new, updated)))),
+            rebind(Some(H), FieldState::Read(Some(bound(old, original, ORIGIN))), FieldState::Read(Some(bound(new, updated, ORIGIN)))),
             FieldState::Unreadable(SLOT_INHERITED),
         );
         assert!(book.current(new));

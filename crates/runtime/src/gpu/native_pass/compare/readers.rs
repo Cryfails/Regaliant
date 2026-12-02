@@ -4,9 +4,9 @@ use std::fmt::Write;
 use super::{FIELDS, Outcome, Total, stronger};
 use crate::gpu::native_pass::game::{GameField, TraceId};
 use crate::gpu::native_pass::predict::PredictedMember;
-use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, Projection, Value};
+use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, ProgramOrigin, Projection, ShaderStage, Source, Value};
 use crate::gpu::native_pass::span::WalkId;
-use crate::gpu::native_pass::witness::{Member, Occurrence};
+use crate::gpu::native_pass::witness::{Member, Occurrence, ShaderOrigin};
 
 #[derive(Clone, Copy)]
 struct First {
@@ -25,8 +25,40 @@ struct Row {
 }
 
 #[derive(Default)]
+struct HeaderCounts {
+    members: u64,
+    same_origin: u64,
+    other_origin: u64,
+    unreadable: u64,
+}
+
+impl HeaderCounts {
+    fn compare(&mut self, expected: Option<ProgramOrigin>, actual: Option<ShaderOrigin>)
+        -> (Outcome, Option<&'static str>)
+    {
+        self.members += 1;
+        match expected.zip(actual) {
+            Some((origin, actual)) if actual.header == origin.header
+                && (origin.from..=origin.through).contains(&actual.at) => {
+                self.same_origin += 1;
+                (Outcome::Equal, None)
+            }
+            Some(_) => {
+                self.other_origin += 1;
+                (Outcome::Different, Some("header_pair_other_origin"))
+            }
+            None => {
+                self.unreadable += 1;
+                (Outcome::Gap, Some("header_pair_origin_unavailable"))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Rows {
     rows: Vec<Row>,
+    header: HeaderCounts,
 }
 
 impl Rows {
@@ -62,6 +94,14 @@ impl Rows {
             let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
                 .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
             let (result, trace) = match game {
+                Ok(Value::HeaderPair { stage, origin, .. }) => {
+                    let witness = actual.and_then(|member| member.shader_origins[match stage {
+                        ShaderStage::Vertex => 0,
+                        ShaderStage::Pixel => 1,
+                    }]);
+                    let (outcome, reason) = self.header.compare(Some(*origin), witness);
+                    (outcome, reason.map(|reason| TraceId { reason, next_rva }))
+                }
                 Err(trace) if trace.reason == "unknown_since_enable" => (Outcome::UnknownSinceEnable, Some(trace)),
                 Err(trace) => (Outcome::NotReadable, Some(trace)),
                 Ok(game) => match lower_value(row.field.lower, actual) {
@@ -76,6 +116,9 @@ impl Rows {
                     }
                 },
             };
+            if matches!(row.field.source, Source::HeaderPair) && game.is_err() {
+                self.header.compare(None, None);
+            }
             if let Some(trace) = trace {
                 row.reasons.entry((trace.reason, trace.next_rva)).or_insert((0, first)).0 += 1;
             }
@@ -99,7 +142,13 @@ impl Rows {
             || row.members.different != 0)
     }
 
-    pub(super) fn render(self, out: &mut String) {
+    pub(super) fn render(self, label: &str, out: &mut String) {
+        if !self.rows.is_empty() {
+            let registers = readers::HEADER_PAIR_REGISTERS.map(|register| format!("{register:#x}")).join(",");
+            let HeaderCounts { members, same_origin, other_origin, unreadable } = self.header;
+            let fields = readers::HEADER_PAIR_GROUPS;
+            let _ = writeln!(out, "NPASS HEADER_PAIR label={label} fields={fields} registers={registers} members={members} same_origin={same_origin} other_origin={other_origin} unreadable={unreadable}");
+        }
         for row in self.rows {
             let Field { name, source, slot, face, next_rva, .. } = *row.field;
             let (reason, next) = match row.reasons.len() {
@@ -107,9 +156,10 @@ impl Rows {
                 1 => *row.reasons.first_key_value().unwrap().0,
                 _ => ("multiple", next_rva),
             };
+            let annotation = if matches!(source, Source::HeaderPair) { " witness=same_origin" } else { "" };
             for (unit, value) in [("member", row.members), ("walk", row.walks)] {
                 let _ = writeln!(out,
-                    "NPASS FIELD unit={unit} field={name} class={} reason={reason} next_rva={next:#x} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0 unknown_since_enable={} slot={slot:?} face={face:?}",
+                    "NPASS FIELD unit={unit} field={name} class={} reason={reason} next_rva={next:#x} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0 unknown_since_enable={} slot={slot:?} face={face:?}{annotation}",
                     source.label(), value.required(), value.equal, value.different,
                     value.not_readable, value.coverage_gap, value.unknown_since_enable);
             }
@@ -155,5 +205,24 @@ fn lower_value(leaf: LowerLeaf, member: Option<&Member>) -> Result<Value, &'stat
             .ok_or("no_instance_location_receipt"),
         LowerLeaf::WriteMasks => member.draw.pipeline.map(|p| Value::U32(p.write_masks))
             .ok_or("no_pipeline_receipt"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_header_pair_checks_origin_and_creation() {
+        let mut counts = HeaderCounts::default();
+        let origin = ProgramOrigin { header: 0x1000, from: 10, through: 20 };
+        let same = ShaderOrigin { header: 0x1000, at: 15 };
+        assert!(matches!(counts.compare(Some(origin), Some(same)), (Outcome::Equal, None)));
+        for other in [ShaderOrigin { header: 0x2000, ..same }, ShaderOrigin { at: 25, ..same }] {
+            assert!(matches!(counts.compare(Some(origin), Some(other)),
+                (Outcome::Different, Some("header_pair_other_origin"))));
+        }
+        assert!(matches!(counts.compare(Some(origin), None), (Outcome::Gap, _)));
+        assert_eq!((counts.members, counts.same_origin, counts.other_origin, counts.unreadable), (4, 1, 2, 1));
     }
 }

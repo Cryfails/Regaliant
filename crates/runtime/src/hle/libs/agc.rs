@@ -527,6 +527,7 @@ sysv! {
                     });
                     drop(shaders);
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    crate::gpu::native_pass::record_shader_origin(addr, h);
                     if let Some((order, previous)) = commit {
                         // Registration scans for the low register alone. Require
                         // the actual relocated pair and a nonempty in-bounds range.

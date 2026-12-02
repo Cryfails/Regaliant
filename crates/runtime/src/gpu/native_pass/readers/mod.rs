@@ -35,7 +35,12 @@ fn lifetime_sites() -> Sites {
 }
 
 mod types;
-pub(super) use types::{Field, LowerLeaf, Value, WalkTitle};
+pub(super) use shader::{HEADER_PAIR_GROUPS, HEADER_PAIR_REGISTERS};
+pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Value, WalkTitle};
+
+pub(super) fn capture_epoch() -> u64 {
+    sites::epoch_relaxed()
+}
 use types::{Capture, FrozenMember, Group, GroupState};
 
 macro_rules! reader_groups {

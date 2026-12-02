@@ -732,7 +732,7 @@ pub(super) fn render(epoch: u64, label: &str, enabled: bool, reader_capture: boo
         }
     }
     let reader_gaps = counts.readers.unresolved();
-    counts.readers.render(rows);
+    counts.readers.render(label, rows);
     ReportCost { ticks: report_ticks, reader_gaps }
 }
 
@@ -858,6 +858,7 @@ mod tests {
                 words: Some([9, 1, 0, (-2i32) as u32, 5]),
             },
             draw: DrawEvidence::cached(Some((0x80000, 2))),
+            shader_origins: [None; 2],
         }
     }
 

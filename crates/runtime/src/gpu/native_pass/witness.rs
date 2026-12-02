@@ -2,7 +2,7 @@
 
 use std::cell::{RefCell, UnsafeCell};
 use std::mem::MaybeUninit;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
 
@@ -136,10 +136,51 @@ impl DrawEvidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShaderOrigin {
+    pub(super) header: u64,
+    pub(super) at: u64,
+}
+
+const SHADER_ORIGIN_SLOTS: usize = 1 << 15;
+type OriginSlot = span::Mailbox<Option<(u64, u64, ShaderOrigin)>>;
+static SHADER_ORIGINS: OnceLock<Box<[OriginSlot]>> = OnceLock::new();
+
+pub(super) fn install_shader_origins() {
+    SHADER_ORIGINS.get_or_init(|| (0..SHADER_ORIGIN_SLOTS)
+        .map(|_| {
+            let slot = span::Mailbox::new();
+            let _ = slot.put(None);
+            slot
+        }).collect());
+}
+
+fn origin_slot(program: u64) -> Option<&'static OriginSlot> {
+    let key = (program >> 8).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    SHADER_ORIGINS.get()?.get((key >> (64 - SHADER_ORIGIN_SLOTS.ilog2())) as usize)
+}
+
+pub(crate) fn record_shader_origin(program: u64, header: u64) {
+    let epoch = super::readers::capture_epoch();
+    if epoch == 0 { return; }
+    let Some(slot) = origin_slot(program) else { return; };
+    let origin = ShaderOrigin { header, at: crate::gpu::flightrec::now() };
+    if slot.try_update(|slot| *slot = Some((program, epoch, origin))).is_none() {
+        super::cost::reader::note_loss(epoch, super::readers::Loss::Busy, 0xb8ee04);
+    }
+}
+
+fn shader_origin(program: u64, epoch: u64) -> Option<ShaderOrigin> {
+    origin_slot(program)?.try_update(|slot| {
+        slot.filter(|&(pc, tag, _)| pc == program && tag == epoch).map(|(_, _, origin)| origin)
+    }).flatten()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Member {
     pub(super) occurrence: Occurrence,
     pub(super) operands: IndirectOperands,
     pub(super) draw: DrawEvidence,
+    pub(super) shader_origins: [Option<ShaderOrigin>; 2],
 }
 
 impl Member {
@@ -664,11 +705,14 @@ impl Batch {
                 expanded_ordinal: p.emitted,
             };
             p.emitted += 1;
-            let value = Member {
-                occurrence,
-                operands: p.operands.unwrap(),
-                draw: value(),
+            let draw = value();
+            let epoch = span.walk.id.epoch;
+            let shader_origins = if span.walk.reader_capture {
+                [draw.vertex, draw.pixel.flatten()].map(|program| program.and_then(|pc| shader_origin(pc, epoch)))
+            } else {
+                [None; 2]
             };
+            let value = Member { occurrence, operands: p.operands.unwrap(), draw, shader_origins };
             slot.get_or_insert_with(|| Self {
                 members: Vec::new(),
                 terminal: AtomicBool::new(false),
@@ -734,6 +778,7 @@ mod tests {
                 index_width: None, instance_location: None, words: None,
             },
             draw: DrawEvidence::cached(None),
+            shader_origins: [None; 2],
         }
     }
 

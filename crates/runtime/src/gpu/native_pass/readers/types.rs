@@ -118,6 +118,27 @@ pub(in crate::gpu::native_pass) enum FieldState<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum ShaderStage {
+    Vertex,
+    Pixel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ProgramOrigin {
+    pub(in crate::gpu::native_pass) header: u64,
+    pub(in crate::gpu::native_pass) from: u64,
+    pub(in crate::gpu::native_pass) through: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum HeaderInput {
+    WaveSize(u8),
+    InputAddress(u32),
+    ColorExportFormats([u8; 8]),
+    EarlyTests { enabled: bool, exports: super::shader::ExportKinds },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) enum Value {
     Bool(bool),
     U32(u32),
@@ -130,6 +151,9 @@ pub(in crate::gpu::native_pass) enum Value {
     Extent(u32, u32),
     View(Option<BoundView>),
     Stage(Option<StageSelection>),
+    ShaderStage { stage: ShaderStage, header: u64, entry: u64 },
+    Interpolation(super::shader::Interpolation),
+    HeaderPair { stage: ShaderStage, origin: ProgramOrigin, input: HeaderInput },
     Exports(ExportMasks),
 }
 
@@ -137,6 +161,7 @@ pub(in crate::gpu::native_pass) enum Value {
 pub(in crate::gpu::native_pass) enum Source {
     Title,
     CardData,
+    HeaderPair,
 }
 
 impl Source {
@@ -144,6 +169,7 @@ impl Source {
         match self {
             Self::Title => "1",
             Self::CardData => "2",
+            Self::HeaderPair => "header_pair",
         }
     }
 }

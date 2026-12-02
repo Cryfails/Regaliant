@@ -11,6 +11,7 @@ mod game;
 pub(crate) mod handover;
 mod members;
 pub(super) mod witness;
+pub(crate) use witness::record_shader_origin;
 mod predict;
 pub(crate) mod readers;
 mod tables;

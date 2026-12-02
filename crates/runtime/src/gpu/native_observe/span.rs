@@ -486,24 +486,19 @@ pub(crate) fn note_init(cb: u64, begin: u64, end: u64) {
     if ep == 0 || !super::enabled(group::UPPER) {
         return;
     }
-    if let Some(o) = lookup_object(ep, cb, false) {
-        o.change(ep, |d| {
-            if d.open != 0 {
-                lost(ep);
-            }
-            *d = ObjectData {
-                epoch: ep,
-                key: CbKey {
-                    object: cb,
-                    construction: upper::serial(),
-                    backing: 0,
-                },
-                bottom: begin,
-                top: end,
-                ..ObjectData::default()
-            };
-        });
-    }
+    let Some(o) = object(ep, cb) else { return };
+    o.change(ep, |d| {
+        if d.open != 0 {
+            lost(ep);
+        }
+        *d = ObjectData {
+            epoch: ep,
+            key: CbKey { object: cb, construction: upper::serial(), backing: 0 },
+            bottom: begin,
+            top: end,
+            ..ObjectData::default()
+        };
+    });
 }
 
 fn qualify(d: &mut ObjectData, c: &mut Cursor) -> bool {
@@ -756,7 +751,12 @@ fn leave_walk(ep: u32, family: u8) {
             return;
         }
         let Some(i) = stack.depth.checked_sub(1) else {
-            lost(ep);
+            // The entry can precede reset. This actor owns no open span.
+            let mut unmatched = [0; 12];
+            unmatched[0] = packed(CLOSED, family, UNSEALED);
+            unmatched[1] = writer;
+            unmatched[2] = token;
+            evidence(ep, unmatched);
             return;
         };
         let mut a = stack.frames[i];
@@ -1158,7 +1158,11 @@ pub(crate) fn seal_submission(begin: u64, bytes: u64) -> Option<Lease> {
             return fail(UNSEALED);
         }
         if let Some(d) = o.snapshot(ep) {
-            if d.live && d.bottom < end && begin < d.top {
+            if d.bottom < end && begin < d.top {
+                // An init for another CB can reuse these bytes before its first live cursor.
+                if !d.live {
+                    return fail(STALE);
+                }
                 if found.is_some() || d.bottom > begin || end > d.top {
                     return fail(AMBIGUOUS);
                 }
@@ -1362,6 +1366,9 @@ pub(crate) extern "sysv64" fn copy_hook(regs: *const u64, phase: u32) {
     }
 }
 fn note_copy(ep: u32, intent: CopyIntent, dst: u64) {
+    if intent.bytes == 0 {
+        return;
+    }
     let Some(dst_end) = dst.checked_add(intent.bytes) else {
         lost(ep);
         return;

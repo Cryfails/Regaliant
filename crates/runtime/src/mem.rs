@@ -661,17 +661,15 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
 }
 
 impl MemState {
-    /// Publish newly readable granules under their new generation for walk
-    /// copies. Other boots retain the regular range-grid publication order.
+    /// Walk readers must skip the generation in which a new grid entry
+    /// becomes visible, until the map writer publishes the next generation.
     fn publish_readable(&self, start: u64, end: u64) -> Option<u64> {
-        if WALK_COPY_IP.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-            let generation = bump_gen(start, end);
-            self.rg_update(start, end);
-            generation
-        } else {
-            self.rg_update(start, end);
-            bump_gen(start, end)
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if WALK_COPY_IP.load(Relaxed) != 0 {
+            WALK_PUBLISHING_GEN.store(MAP_GEN.load(Relaxed), Release);
         }
+        self.rg_update(start, end);
+        bump_gen(start, end)
     }
 
     /// The readability map's granules over [start, end) made again from the
@@ -2513,6 +2511,10 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
 /// prepared boot so unrelated faults take their existing paths.
 static WALK_COPY_IP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Map writers hold MEM. After bump_gen, this marker belongs to the
+// previous generation and no longer excludes readers of the current one.
+static WALK_PUBLISHING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 core::arch::global_asm!(
     ".text",
     ".globl ds_walk_copy",
@@ -2578,8 +2580,7 @@ pub(crate) fn copy_checked_walk(
     checked_walk_copy(
         start,
         len,
-        expected_mapping,
-        || MAP_GEN.load(Acquire),
+        || MAP_GEN.load(Acquire) == expected_mapping && WALK_PUBLISHING_GEN.load(Acquire) != expected_mapping,
         |start, end| rg_table(start, end) == Some(true),
         crate::hosted::range_armed,
         // SAFETY: the destination is our live slice. A source read fault
@@ -2591,8 +2592,7 @@ pub(crate) fn copy_checked_walk(
 fn checked_walk_copy(
     start: u64,
     len: usize,
-    expected: u64,
-    generation: impl Fn() -> u64,
+    generation_matches: impl Fn() -> bool,
     table: impl FnOnce(u64, u64) -> bool,
     armed: impl Fn(u64, u64) -> bool,
     copy: impl FnOnce() -> bool,
@@ -2601,12 +2601,12 @@ fn checked_walk_copy(
     if len == 0 || len > 2 * 1024 * 1024 {
         return Err(GuestCopyError::Table);
     }
-    if generation() != expected {
+    if !generation_matches() {
         return Err(GuestCopyError::Generation);
     }
     let readable = table(start, end);
     let protected = readable && armed(start, end);
-    if generation() != expected {
+    if !generation_matches() {
         return Err(GuestCopyError::Generation);
     }
     if !readable {
@@ -2617,7 +2617,7 @@ fn checked_walk_copy(
     }
     let copied = copy();
     let protected = copied && armed(start, end);
-    if generation() != expected {
+    if !generation_matches() {
         return Err(GuestCopyError::Generation);
     }
     if !copied {
@@ -2653,7 +2653,7 @@ mod native_pass_walk_copy_tests {
         let run = |address, expected, change, protected| {
             let mut result = [0u8; 2];
             checked_walk_copy(
-                address, result.len(), expected, || current.get(),
+                address, result.len(), || current.get() == expected,
                 |a, b| rg_table(a, b) == Some(true),
                 |_, _| protected,
                 || {

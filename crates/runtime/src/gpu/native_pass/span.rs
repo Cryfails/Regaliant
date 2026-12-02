@@ -756,7 +756,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         return;
     }
     let active = Active;
-    let sample = report::select_walk(epoch);
+    let (sampled, sample) = report::select_walk(epoch);
     let id = WalkId {
         epoch,
         producer,
@@ -771,12 +771,12 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         draw,
         reset,
         cursor,
-        index_cache: sample.is_some()
+        index_cache: sampled
             .then(|| read_index_cache(&memory, cursor.encoder))
             .and_then(|field| field.get().ok().copied()),
         mapping,
         writer_start,
-        inputs: sample.is_some().then(|| read_walk(&game, &memory)),
+        inputs: sampled.then(|| read_walk(&game, &memory)),
         sample,
         _active: active,
     };

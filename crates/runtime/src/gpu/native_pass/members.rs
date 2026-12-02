@@ -92,3 +92,28 @@ pub(super) fn render(out: &mut String, label: &str, epoch: u64, sampled: u64) {
     }
     let _ = writeln!(out, " zero_sample_untracked={untracked} zero_sample_capacity={capacity}");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_one_outcome_per_sample_through_replay_and_epoch_reuse() {
+        prepare();
+        let rejected = Sample::start(17, 0).unwrap();
+        rejected.reject(Reject::LateFill);
+        let committed = Sample::start(17, 1).unwrap();
+        committed.mark(Stage::WithMembers);
+        committed.mark(Stage::PendingSettlement);
+        let replacement = Sample::start(18, 2).unwrap();
+        replacement.mark(Stage::NoSubmission);
+        assert!(Sample::start(17, 2).is_none());
+
+        let mut row = String::new();
+        render(&mut row, "L", 17, 3);
+        assert!(row.starts_with("NPASS MEMBERS label=L sampled=3 with_members=1 "));
+        assert!(row.contains("zero_late_fill_unwitnessed=1 "));
+        assert!(row.contains("zero_pending_settlement=0 "));
+        assert!(row.contains("zero_sample_untracked=1 "));
+    }
+}

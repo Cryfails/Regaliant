@@ -661,6 +661,19 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
 }
 
 impl MemState {
+    /// Publish newly readable granules under their new generation for walk
+    /// copies. Other boots retain the regular range-grid publication order.
+    fn publish_readable(&self, start: u64, end: u64) -> Option<u64> {
+        if WALK_COPY_IP.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let generation = bump_gen(start, end);
+            self.rg_update(start, end);
+            generation
+        } else {
+            self.rg_update(start, end);
+            bump_gen(start, end)
+        }
+    }
+
     /// The readability map's granules over [start, end) made again from the
     /// table (under the MEM lock, after a change).
     fn rg_update(&self, start: u64, end: u64) {
@@ -2623,14 +2636,30 @@ mod native_pass_walk_copy_tests {
 
     #[test]
     fn reads_in_table_and_rejects_outside_or_changed_mapping() {
+        let _mapping_lock = MEM.lock();
+        let start = GUEST_END - (1 << 20);
+        let mapped = unsafe {
+            VirtualAlloc(start as _, RG_GRAN as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert_eq!(mapped as u64, start);
+        struct Fixture(*mut std::ffi::c_void);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let granule = self.0 as u64 >> RG_SHIFT;
+                rg_set_range(granule, granule + 1, false, false);
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+            }
+        }
+        let _fixture = Fixture(mapped);
+        rg_set_range(start >> RG_SHIFT, (start >> RG_SHIFT) + 1, true, false);
         let source = [0xa5u8, 0x5a, 0x30, 0x11];
-        let start = source.as_ptr() as u64;
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), mapped.cast(), source.len()); }
         let current = Cell::new(4);
         let run = |address, expected, change, protected| {
             let mut result = [0u8; 2];
             checked_walk_copy(
                 address, result.len(), expected, || current.get(),
-                |a, b| start <= a && b <= start + source.len() as u64,
+                |a, b| rg_table(a, b) == Some(true),
                 |_, _| protected,
                 || {
                     let ok = unsafe { ds_walk_copy(result.as_mut_ptr(), address as *const u8, result.len()) };
@@ -2640,7 +2669,8 @@ mod native_pass_walk_copy_tests {
             ).map(|_| result)
         };
         assert_eq!(run(start + 1, 4, false, false), Ok([0x5a, 0x30]));
-        assert_eq!(run(start + 3, 4, false, false), Err(GuestCopyError::Table));
+        assert_eq!(run(start - 1, 4, false, false), Err(GuestCopyError::Table));
+        assert_eq!(run(start + RG_GRAN - 1, 4, false, false), Err(GuestCopyError::Table));
         assert_eq!(run(start, 4, false, true), Err(GuestCopyError::Armed));
         assert_eq!(run(start, 3, false, false), Err(GuestCopyError::Generation));
         assert_eq!(run(start, 4, true, false), Err(GuestCopyError::Generation));
@@ -3454,8 +3484,7 @@ impl MemState {
             self.flexible_used += size;
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
-        self.rg_update(addr, addr + size);
-        if let Some(generation) = bump_gen(addr, addr + size).filter(|_| kind != VmaKind::Reserved) {
+        if let Some(generation) = self.publish_readable(addr, addr + size).filter(|_| kind != VmaKind::Reserved) {
             let backing = if kind == VmaKind::Direct { phys } else { obs::U };
             observe_memory_lifetime(publication::MAPPED, generation, addr, size, backing);
         }
@@ -3499,8 +3528,7 @@ impl MemState {
             v.prot = prot;
             host_protect(v.start, v.size, prot)?;
         }
-        self.rg_update(start, end);
-        bump_gen(start, end);
+        self.publish_readable(start, end);
         Ok(())
     }
 

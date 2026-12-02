@@ -40,13 +40,29 @@ const EXIT_BASE: usize = READ_BASE + 6;
 const DATA_BASE: usize = EXIT_BASE + 4;
 const PREDICT_MEMBERS: usize = DATA_BASE + 3;
 const PREDICT_WORK: usize = PREDICT_MEMBERS + 1;
-pub(super) const FIELDS: usize = PREDICT_WORK + 3;
+const DIVERSION_BASE: usize = PREDICT_WORK + 3;
+pub(super) const FIELDS: usize = DIVERSION_BASE + 4;
+static DIVERSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+// In each inline meter: hits, cycles, maximum. The patches use these offsets.
+static DIVERSION: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+pub(crate) fn diversion_addresses(site: usize) -> (u64, u64) {
+    (DIVERSION_EPOCH.as_ptr() as u64, DIVERSION[site][0].as_ptr() as u64)
+}
+
+pub(super) fn score_diversions(epoch: u64) {
+    DIVERSION_EPOCH.store(epoch, Relaxed);
+}
 static TOTALS: [AtomicU64; FIELDS] = [const { AtomicU64::new(0) }; FIELDS];
 
 // The high word identifies the scored window, the low word holds its maximum.
 static MAXIMA: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 
 pub(super) fn arm(epoch: u64) {
+    score_diversions(0);
+    for site in &DIVERSION {
+        site[2].store(0, Relaxed);
+    }
     for maximum in &MAXIMA {
         maximum.store(epoch << 32, Relaxed);
     }
@@ -160,7 +176,14 @@ pub(super) fn note_submitted_data(bytes: u64, ranges: u64, skipped: u64) {
 }
 
 pub(super) fn capture() -> [u64; FIELDS] {
-    std::array::from_fn(|i| TOTALS[i].load(Relaxed))
+    std::array::from_fn(|i| {
+        if i < DIVERSION_BASE {
+            TOTALS[i].load(Relaxed)
+        } else {
+            let j = i - DIVERSION_BASE;
+            DIVERSION[j / 2][j % 2].load(Relaxed)
+        }
+    })
 }
 
 pub(super) fn pair_ticks_per_hit() -> f64 {
@@ -292,6 +315,21 @@ pub(super) fn render(
             }
         }
         out.push('\n');
+    }
+    for (site, name) in ["diversion_entry", "diversion_exit"].into_iter().enumerate() {
+        let hits = delta(DIVERSION_BASE + site * 2);
+        let ticks = delta(DIVERSION_BASE + site * 2 + 1);
+        let (hits, ticks, cut) = match hits.zip(ticks) {
+            Some((hits, ticks)) => (hits, ticks, 1),
+            None => (0, 0, 0),
+        };
+        let max_ticks = DIVERSION[site][2].load(Relaxed);
+        let tsc_hz = if hits != 0 { super::super::threadcpu::tsc_hz() } else { 0.0 };
+        let per_flip = if tsc_hz != 0.0 && flips != 0 {
+            ticks as f64 * 1_000_000.0 / tsc_hz / flips as f64
+        } else { 0.0 };
+        let _ = writeln!(out,
+            "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us={per_flip:.3} cut={cut} clock=tsc hz={tsc_hz:.0} coverage=vector_save_to_restore");
     }
 }
 

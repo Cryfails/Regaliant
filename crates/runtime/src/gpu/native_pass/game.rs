@@ -797,10 +797,11 @@ fn resolve_runs(
     (members, runs)
 }
 
-// The active predictor uses state runs for index setters. Material, technique
-// and packed roots have no compared fields yet. Their full readers remain
-// available for fixtures and for the next reader lanes.
+// The active predictor uses state runs for index setters. Technique and packed
+// roots have no compared fields yet. Material pointers are read for the witness
+// run summary only.
 fn resolve_index_runs(
+    input: &GameScope,
     memory: &GameMemory<'_>,
     metadata: &[u8; 40],
     passes: &[PassWord],
@@ -812,15 +813,27 @@ fn resolve_index_runs(
     let records = starts.as_ref().map_err(|&trace| trace).and_then(|starts| {
         memory.array(base, starts.len(), |record: [u8; 32]| record).ok_or(STATE)
     });
+    // Material identity only feeds the witness run summary. It is read the
+    // same way as in resolve_runs and never changes what is predicted.
+    let material_count = memory.scalar::<4>(input.section, 0x60)
+        .map(|bytes| u16::from_le_bytes(bytes[..2].try_into().unwrap()));
+    let material_starts = read_starts(
+        memory, Some(u64::from_le_bytes(metadata[0..8].try_into().unwrap())), material_count, MATERIAL,
+    );
+    let materials = material_starts.as_ref().map_err(|&trace| trace).and_then(|starts| {
+        memory.array(u64::from_le_bytes(metadata[16..24].try_into().unwrap()), starts.len(), u64::from_le_bytes)
+            .ok_or(MATERIAL)
+    });
     let mut members = Vec::with_capacity(passes.len());
     let mut runs: Vec<RunInputs> = Vec::new();
-    let mut next = 0;
+    let (mut next, mut material_next) = (0, 0);
     for pass in passes.iter().filter(|pass| pass.word & 1 != 0) {
         let state = state_run(&starts, &records, Some(base), &mut next, pass.visible.bit);
-        if runs.last().is_none_or(|run| run.state != state) {
+        let material = material_run(&material_starts, &materials, &mut material_next, pass.visible.bit);
+        if runs.last().is_none_or(|run| run.state != state || run.material != material) {
             runs.push(RunInputs {
                 state,
-                material: GameField::Unreadable(MATERIAL),
+                material,
                 root: PackedRoot {
                     address: GameField::Unreadable(ROOT),
                     selected: GameField::Unreadable(ROOT_MASK),
@@ -1056,7 +1069,7 @@ fn read_walk_fields(
         Ok(passes) if passes.iter().any(|pass| pass.word & 1 != 0) => match &metadata {
             Some(metadata) => {
                 let (members, runs) = match live {
-                    Some((_, _, state_count)) => resolve_index_runs(memory, metadata, passes, state_count),
+                    Some((_, _, state_count)) => resolve_index_runs(input, memory, metadata, passes, state_count),
                     None => resolve_runs(input, memory, metadata, passes),
                 };
                 (GameField::Read(members), runs)

@@ -650,7 +650,7 @@ pub fn report() -> String {
         extra.push_str(&format!("; {rdw}"));
     }
     // (Lane RCS: only while `tune core2_rcs` is 1 or 2 or a counter is not 0.)
-    let rcs_line = rcs::report(flips, hz, c(C_REC_PIECES), c(C_REC_CMDS), c(C_REC_NS));
+    let rcs_line = rcs::report(flips, hz, c(C_REC_NS));
     if !rcs_line.is_empty() {
         extra.push_str(&format!("; {rcs_line}"));
     }

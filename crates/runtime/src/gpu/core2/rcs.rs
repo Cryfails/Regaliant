@@ -243,10 +243,9 @@ fn sum() -> [u64; N] {
     t
 }
 
-/// The text for the `core2` line: empty while the tune is 0 and nothing was counted. `rec_pieces` and
-/// `rec_cmds` are the recorders' pieces and commands (`C_REC_PIECES`, `C_REC_CMDS`), `timer_ns` busy by the
-/// timer (`C_REC_NS`).
-pub fn report(flips: f64, hz: f64, rec_pieces: u64, rec_cmds: u64, timer_ns: u64) -> String {
+/// The recorder split, normalized by the pieces and commands counted in this sample.
+/// `timer_ns` is the independent busy timer (`C_REC_NS`).
+pub fn report(flips: f64, hz: f64, timer_ns: u64) -> String {
     let lvl = super::super::tune::core2_rcs();
     let t = sum();
     if lvl == 0 && t[P_BUSY] == 0 && t[O_CLAIM] == 0 {
@@ -254,8 +253,8 @@ pub fn report(flips: f64, hz: f64, rec_pieces: u64, rec_cmds: u64, timer_ns: u64
     }
     let ms = |x: u64| x as f64 * 1e3 / hz / flips;
     let lms = |x: u64| x as f64 / 1e6 / flips;
-    let pieces = rec_pieces.max(1) as f64;
-    let cmds = rec_cmds.max(1) as f64;
+    let pieces = t[N_PIECES].max(1) as f64;
+    let cmds = t[N_CMDS].max(1) as f64;
     let up = |x: u64| x as f64 * 1e6 / hz / pieces;
     let uc = |x: u64| x as f64 * 1e6 / hz / cmds;
     let named = t[P_LOAD] + t[P_REC] + t[P_SERVE] + t[P_SET] + t[P_PRE] + t[P_LOCK] + t[P_PACK] + t[P_GIVE];
@@ -264,7 +263,7 @@ pub fn report(flips: f64, hz: f64, rec_pieces: u64, rec_cmds: u64, timer_ns: u64
     let pct = if t[P_BUSY] == 0 { 0.0 } else { named as f64 * 100.0 / t[P_BUSY] as f64 };
     let cpu = if t[P_CPU] == 0 { "n/a".to_string() } else { format!("{:.2}", ms(t[P_CPU])) };
     let off = if t[P_CPU] == 0 { "n/a".to_string() } else { format!("{:.2}", busy - ms(t[P_CPU])) };
-    let scan = t[O_CLAIM].saturating_sub(t[O_IDLE]).saturating_sub(t[O_SHW]);
+    let scan = ms(t[O_CLAIM].saturating_sub(t[O_IDLE]).saturating_sub(t[O_SHW]));
     let pairs = [
         ("load", t[P_LOAD]),
         ("record", t[P_REC]),

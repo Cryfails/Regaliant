@@ -22,6 +22,7 @@ const CLOSED_CAP: usize = 4096;
 const SECTION_CAP: usize = 65536;
 const CB_CAP: usize = 16384;
 const WRITER_CAP: usize = 32768;
+const MAP_CAP: usize = 4096;
 const FRAME_BYTES: u64 = 0xc8;
 const SAVED_RSP_BIAS: u64 = 0x80 + 11 * 8;
 
@@ -401,6 +402,7 @@ struct Book {
     cb_fault: AtomicU64,
     writers: Box<[Record<4>]>,
     writer_next: AtomicU64,
+    maps: Box<[Record<3>]>,
     counts: [AtomicU64; COUNTERS],
 }
 
@@ -416,6 +418,7 @@ impl Book {
             cb_fault: AtomicU64::new(0),
             writers: (0..WRITER_CAP).map(|_| Record::new()).collect(),
             writer_next: AtomicU64::new(1),
+            maps: (0..MAP_CAP).map(|_| Record::new()).collect(),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -477,13 +480,37 @@ impl Book {
         Ok(())
     }
 
+    fn mappings_unchanged(&self, old: u64, new: u64, ranges: &[Range<u64>]) -> bool {
+        if old == new {
+            return true;
+        }
+        if new < old || new - old > MAP_CAP as u64 {
+            return false;
+        }
+        for n in old + 1..=new {
+            let slot = &self.maps[n as usize & (MAP_CAP - 1)];
+            let Some((_, [generation, begin, end])) = slot.load() else {
+                return false;
+            };
+            if generation != n || ranges.iter().any(|range| intersects(range, &(begin..end))) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn section(&self, section: u64, mapping: u64) -> Option<[u64; 6]> {
         let found = self.sections.get(section)?;
         let [_, owner, stamp, mapped, fault, _] = found;
+        let owner_field = owner.checked_add(0x38)?;
+        let extents = [
+            section..section.checked_add(0x68)?,
+            owner_field..owner_field.checked_add(8)?,
+        ];
         if stamp == 0
-            || mapped != mapping
+            || !self.mappings_unchanged(mapped, mapping, &extents)
             || fault != self.section_fault.load(Acquire)
-            || read64(owner.checked_add(0x38)?, mapping)? != section
+            || read64(owner_field, mapping)? != section
         {
             return None;
         }
@@ -521,7 +548,11 @@ impl Book {
         ] = self.cbs.get(cursor.object)?;
         if construction == 0
             || backing == 0
-            || mapped != mapping
+            || !self.mappings_unchanged(
+                mapped,
+                mapping,
+                &[object..object.checked_add(0x20)?, bottom..top],
+            )
             || bottom != cursor.bottom
             || top != cursor.top
             || self.cb_fault.load(Acquire) != fault
@@ -536,6 +567,20 @@ impl Book {
             },
             writer,
         ))
+    }
+}
+
+/// The existing memory-map writer publishes this alongside its generation.
+#[inline]
+pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
+    if !lifetimes_active() {
+        return;
+    }
+    if let Some(book) = BOOK.get() {
+        let slot = &book.maps[generation as usize & (MAP_CAP - 1)];
+        if let Some((sequence, _)) = slot.load() {
+            slot.store(sequence, [generation, start, end]);
+        }
     }
 }
 
@@ -704,6 +749,7 @@ pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let Some(book) = BOOK.get() else { return };
+    let reset = OPEN_RESET.load(Acquire);
     let epoch = report::scored_epoch().unwrap_or(0);
     book.count(HITS, 1);
     let Some(producer) = producer() else { return };
@@ -745,7 +791,10 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         book.reject(Reject::Overlap, 0, 0);
         return;
     }
-    let reset = OPEN_RESET.load(Acquire);
+    if reset != OPEN_RESET.load(Acquire) {
+        book.reject(Reject::Cancelled, 0, 0);
+        return;
+    }
     let stamp = WalkStamp {
         section: section_stamp,
         cb,
@@ -867,7 +916,9 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
     book.count(CLOSED, 1);
     book.count(CANDIDATES, member_count(&predicted));
     if bytes.is_empty() {
-        book.count(EMPTY, 1);
+        if matches!(stamp.inputs.indirect_base, GameField::Read(None)) {
+            book.count(EMPTY, 1);
+        }
         return Ok(None);
     }
     let writer_end = book.writer_next.load(Acquire);
@@ -936,7 +987,15 @@ pub(in crate::gpu) fn seal_submission(
             book.reject(Reject::Cancelled, members, bytes);
             continue;
         }
-        if walk.mapping != mapping {
+        let Some(cb_end) = walk.cb.object.checked_add(0x20) else {
+            book.reject(Reject::Cb, members, bytes);
+            continue;
+        };
+        if !book.mappings_unchanged(
+            walk.mapping,
+            mapping,
+            &[walk.bytes.clone(), walk.cb.object..cb_end],
+        ) {
             book.reject(Reject::Mapping, members, bytes);
             continue;
         }
@@ -1021,8 +1080,14 @@ pub(super) fn writer_still_known(walk: &Closed) -> bool {
     else {
         return false;
     };
-    walk.mapping == MAP_GEN.load(Acquire)
-        && walk.reset == OPEN_RESET.load(Acquire)
+    let Some(cb_end) = walk.cb.object.checked_add(0x20) else {
+        return false;
+    };
+    book.mappings_unchanged(
+        walk.mapping,
+        MAP_GEN.load(Acquire),
+        &[walk.bytes.clone(), walk.cb.object..cb_end],
+    ) && walk.reset == OPEN_RESET.load(Acquire)
         && construction == walk.cb.construction
         && backing == walk.cb.backing
         && fault == book.cb_fault.load(Acquire)

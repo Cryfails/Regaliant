@@ -13,11 +13,13 @@ pub struct LockStat {
     /// Shared (`read`) waits, apart from the exclusive ones above.
     swaits: AtomicU64,
     sns: AtomicU64,
+    /// Lane RCS: the lock's slot in a recorder's wait split (`core2::rcs::K_*`); 255: not split.
+    slot: u8,
 }
 
 impl LockStat {
-    pub const fn new(name: &'static str) -> LockStat {
-        LockStat { name, waits: AtomicU64::new(0), ns: AtomicU64::new(0), swaits: AtomicU64::new(0), sns: AtomicU64::new(0) }
+    pub const fn new(name: &'static str, slot: u8) -> LockStat {
+        LockStat { name, waits: AtomicU64::new(0), ns: AtomicU64::new(0), swaits: AtomicU64::new(0), sns: AtomicU64::new(0), slot }
     }
 
     /// `m.lock()`, counting the wait when another thread holds it.
@@ -28,8 +30,10 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.lock();
+        let ns = t.elapsed().as_nanos() as u64;
         self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.ns.fetch_add(ns, Ordering::Relaxed);
+        super::core2::rcs::lock_wait(self.slot, ns);
         g
     }
 
@@ -41,8 +45,10 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.read();
+        let ns = t.elapsed().as_nanos() as u64;
         self.swaits.fetch_add(1, Ordering::Relaxed);
-        self.sns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.sns.fetch_add(ns, Ordering::Relaxed);
+        super::core2::rcs::lock_wait(self.slot, ns);
         g
     }
 
@@ -54,8 +60,10 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.write();
+        let ns = t.elapsed().as_nanos() as u64;
         self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.ns.fetch_add(ns, Ordering::Relaxed);
+        super::core2::rcs::lock_wait(self.slot, ns);
         g
     }
 
@@ -77,18 +85,18 @@ impl LockStat {
 }
 
 /// The batch-start copy cache (`precache`).
-pub static COPY_CACHE: LockStat = LockStat::new("copy cache");
+pub static COPY_CACHE: LockStat = LockStat::new("copy cache", 3);
 /// Video-memory homes (`homes`).
-pub static HOMES: LockStat = LockStat::new("homes");
+pub static HOMES: LockStat = LockStat::new("homes", 4);
 /// The logs of unfinished batches' and deferred CP writes
 /// (`exec::RangeLog`: reads by every read check, writes by every note).
-pub static WRITE_LOGS: LockStat = LockStat::new("write logs");
+pub static WRITE_LOGS: LockStat = LockStat::new("write logs", 2);
 /// The image cache (`images::with`: texture lookups, hazards, targets and
 /// the uploads made under it).
-pub static IMAGE_CACHE: LockStat = LockStat::new("image cache");
+pub static IMAGE_CACHE: LockStat = LockStat::new("image cache", 1);
 /// Ajm's instances (`hle::libs::ajm`: every decode and control job holds it,
 /// on the title's job workers).
-pub static AJM: LockStat = LockStat::new("ajm instances");
+pub static AJM: LockStat = LockStat::new("ajm instances", 255);
 
 const ALL: [&LockStat; 5] = [&COPY_CACHE, &HOMES, &WRITE_LOGS, &IMAGE_CACHE, &AJM];
 

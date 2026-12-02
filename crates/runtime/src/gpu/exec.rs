@@ -10373,8 +10373,10 @@ pub(super) fn hist_pre(cpu: &super::ranges::Ranges, placed: &super::ranges::Rang
         None => {
             let t = std::time::Instant::now();
             let g = CORE2_HIST.lock();
+            let ns = t.elapsed().as_nanos() as u64;
             c3b_add(B_LOCK_WAITS, 1);
-            c3b_add(B_LOCK_NS, t.elapsed().as_nanos() as u64);
+            c3b_add(B_LOCK_NS, ns);
+            super::core2::rcs::lock_wait(super::core2::rcs::K_HIST, ns);
             g
         }
     };
@@ -29107,7 +29109,21 @@ impl Exec {
         if self.parked == 0 {
             return;
         }
-        let list = std::mem::take(&mut *self.mailbox.lock());
+        // (Lane RCS, `tune core2_rcs` 1, on a recorder: a wait for the mailbox is timed.)
+        let list = if super::core2::rcs::on() {
+            let mut g = match self.mailbox.try_lock() {
+                Some(g) => g,
+                None => {
+                    let t = std::time::Instant::now();
+                    let g = self.mailbox.lock();
+                    super::core2::rcs::lock_wait(super::core2::rcs::K_MAILBOX, t.elapsed().as_nanos() as u64);
+                    g
+                }
+            };
+            std::mem::take(&mut *g)
+        } else {
+            std::mem::take(&mut *self.mailbox.lock())
+        };
         for a in list {
             match a {
                 Applied::Pushed { seqs, writes, batches, last } => {

@@ -625,7 +625,9 @@ fn lines(label: &str, t: &Totals) -> String {
     let refused: u64 = c[REFUSED..].iter().sum();
     let by: Vec<String> = Refuse::ALL.iter().map(|r| format!("{}:{}", r.name(), c[REFUSED + *r as usize])).collect();
     let j = &t.join;
-    let complete = j[J_SPANS] != 0
+    let complete = t.cut && j[J_SPANS] != 0
+        && j[J_SPANS] == c[OPENED]
+        && j[J_ROWS] == c[ROWS]
         && j[J_NO_ROW] == 0
         && j[J_OUTSIDE] == 0
         && j[J_UNEXECUTED] == 0
@@ -808,7 +810,7 @@ mod tests {
         join[J_DRAWS] = 12;
         let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(800), join });
         let rows: Vec<_> = text.lines().collect();
-        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=1");
+        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0");
         assert_eq!(rows[1], "NPASS FAM2 SHARE label=L fam2_draws_per_flip=12.500 all_draws_per_flip=100.000 share=0.125000 spans_per_flip=20.000 rows_per_flip=100.000");
         assert_eq!(share(0, 0), None);
         assert_eq!(share(1, 4), Some(0.25));
@@ -821,8 +823,17 @@ mod tests {
     fn the_join_is_incomplete_while_any_row_or_draw_is_unmatched() {
         let mut join = [0; J_FIELDS];
         join[J_SPANS] = 1;
-        let base = |join: [u64; J_FIELDS]| Totals { flips: 8, cut: true, cumulative: [0; FIELDS], all_draws: Some(1), join };
+        join[J_ROWS] = 2;
+        join[J_ROWS_0] = 2;
+        let mut cumulative = [0; FIELDS];
+        cumulative[OPENED] = 1;
+        cumulative[ROWS] = 2;
+        let base = |join: [u64; J_FIELDS]| Totals { flips: 8, cut: true, cumulative, all_draws: Some(1), join };
         assert!(lines("L", &base(join)).contains("join_complete=1"));
+        let mut pending = base(join);
+        pending.cumulative[OPENED] += 1;
+        pending.cumulative[ROWS] += 2;
+        assert!(lines("L", &pending).contains("join_complete=0"));
         for field in [J_NO_ROW, J_OUTSIDE, J_UNEXECUTED, J_UNRESOLVED] {
             let mut broken = join;
             broken[field] = 1;

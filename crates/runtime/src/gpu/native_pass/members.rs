@@ -8,7 +8,12 @@ use super::span::Reject;
 // Keep one slot per sampled ordinal. The epoch prevents a late receipt
 // from affecting the window that reused that slot.
 const CAPACITY: usize = 4096;
-static SAMPLES: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+struct Row {
+    status: AtomicU64,
+    counts: AtomicU64,
+}
+
+static SAMPLES: OnceLock<Box<[Row]>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -35,7 +40,10 @@ const REJECT_BASE: usize = Stage::WithMembers as usize + 1;
 const FIELDS: usize = REJECT_BASE + Reject::ALL.len();
 
 pub(super) fn prepare() {
-    SAMPLES.get_or_init(|| (0..CAPACITY).map(|_| AtomicU64::new(0)).collect());
+    SAMPLES.get_or_init(|| (0..CAPACITY).map(|_| Row {
+        status: AtomicU64::new(0),
+        counts: AtomicU64::new(0),
+    }).collect());
 }
 
 #[derive(Clone, Copy)]
@@ -44,9 +52,12 @@ pub(super) struct Sample(NonZeroU64);
 impl Sample {
     pub(super) fn start(epoch: u64, ordinal: u64) -> Option<Self> {
         let slot = SAMPLES.get()?.get(ordinal as usize)?;
-        slot.fetch_update(Relaxed, Relaxed, |word| {
+        slot.status.fetch_update(Relaxed, Relaxed, |word| {
             (word >> 32 < epoch).then_some((epoch << 32) | Stage::PendingExit as u64)
         }).ok()?;
+        let _ = slot.counts.fetch_update(Relaxed, Relaxed, |word| {
+            (word >> 32 < epoch).then_some(epoch << 32)
+        });
         NonZeroU64::new((epoch << 32) | ordinal).map(Self)
     }
 
@@ -58,11 +69,23 @@ impl Sample {
         self.set(REJECT_BASE + reason as usize);
     }
 
+    pub(super) fn record_counts(self, issued: u64, matched: u64) {
+        let word = self.0.get();
+        let epoch = word >> 32;
+        let slot = &SAMPLES.get().unwrap()[word as u32 as usize];
+        let value = (matched.min(0xffff) << 16) | issued.min(0xffff);
+        // Keep the best evidenced single invocation across replays.
+        let _ = slot.counts.fetch_update(Relaxed, Relaxed, |prior| {
+            (prior >> 32 == epoch && u64::from(prior as u32) < value)
+                .then_some((epoch << 32) | value)
+        });
+    }
+
     fn set(self, status: usize) {
         let word = self.0.get();
         let epoch = word >> 32;
         let slot = &SAMPLES.get().unwrap()[word as u32 as usize];
-        let _ = slot.fetch_update(Relaxed, Relaxed, |prior| {
+        let _ = slot.status.fetch_update(Relaxed, Relaxed, |prior| {
             // Replays can finish out of order. Keep the furthest evidence.
             let previous = prior as u32;
             (prior >> 32 == epoch && previous != Stage::WithMembers as u32 && previous < status as u32)
@@ -74,11 +97,25 @@ impl Sample {
 pub(super) fn render(out: &mut String, label: &str, epoch: u64, sampled: u64) {
     let mut counts = [0_u64; FIELDS];
     let mut untracked = 0;
+    let mut issued_total = 0;
+    let mut matched_total = 0;
+    let mut samples_out = String::new();
     let tracked = sampled.min(CAPACITY as u64) as usize;
     for i in 0..tracked {
-        let word = SAMPLES.get().map_or(0, |samples| samples[i].load(Relaxed));
+        let row = SAMPLES.get().map(|samples| &samples[i]);
+        let word = row.map_or(0, |row| row.status.load(Relaxed));
         if word >> 32 == epoch {
             counts[word as u32 as usize] += 1;
+            let work = row.map_or(0, |row| row.counts.load(Relaxed));
+            let (issued, matched) = if work >> 32 == epoch {
+                (work & 0xffff, (work >> 16) & 0xffff)
+            } else {
+                (0, 0)
+            };
+            issued_total += issued;
+            matched_total += matched;
+            let _ = writeln!(samples_out,
+                "NPASS MEMBER_WALK label={label} ordinal={i} issued={issued} matched={matched}");
         } else {
             untracked += 1;
         }
@@ -92,7 +129,8 @@ pub(super) fn render(out: &mut String, label: &str, epoch: u64, sampled: u64) {
     for reason in Reject::ALL {
         let _ = write!(out, " zero_{}={}", reason.name(), counts[REJECT_BASE + reason as usize]);
     }
-    let _ = writeln!(out, " zero_sample_untracked={untracked} zero_sample_capacity={capacity}");
+    let _ = writeln!(out, " zero_sample_untracked={untracked} zero_sample_capacity={capacity} issued={issued_total} matched={matched_total}");
+    out.push_str(&samples_out);
 }
 
 #[cfg(test)]
@@ -106,6 +144,8 @@ mod tests {
         rejected.reject(Reject::LateFill);
         let committed = Sample::start(17, 1).unwrap();
         committed.mark(Stage::WithMembers);
+        committed.record_counts(5, 4);
+        committed.record_counts(6, 0);
         committed.mark(Stage::PendingSettlement);
         let replacement = Sample::start(18, 2).unwrap();
         replacement.mark(Stage::NoSubmission);
@@ -117,5 +157,7 @@ mod tests {
         assert!(row.contains("zero_late_fill_unwitnessed=1 "));
         assert!(row.contains("zero_pending_settlement=0 "));
         assert!(row.contains("zero_sample_untracked=1 "));
+        assert!(row.contains("issued=5 matched=4"));
+        assert!(row.contains("ordinal=1 issued=5 matched=4"));
     }
 }

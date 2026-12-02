@@ -4072,6 +4072,7 @@ impl Cp {
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                     }
+                    super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                     cur += 4;
                     continue;
                 }
@@ -4088,6 +4089,7 @@ impl Cp {
                 if obs::history(obs::group::LOWER) {
                     Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                 }
+                super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                 cur += 4;
                 continue;
             }
@@ -4161,6 +4163,7 @@ impl Cp {
                     self.drop_ahead();
                     return Some(cur);
                 }
+                super::native_pass::witness::footprint_only(opcode, cur, n + 1);
                 // (Its CPU reads from here on are checked against the run's earlier parts' writes.)
                 if x3 {
                     if let Some(e) = self.exec.as_mut() {
@@ -9359,6 +9362,7 @@ impl Cp {
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                     }
+                    super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                     cur += 4;
                     continue;
                 }
@@ -9386,6 +9390,7 @@ impl Cp {
                 if obs::history(obs::group::LOWER) {
                     Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                 }
+                super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                 cur += 4; // header-only NOP
                 continue;
             }

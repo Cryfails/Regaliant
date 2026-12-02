@@ -426,7 +426,7 @@ impl Window {
         };
         let _ = writeln!(
             out,
-            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} lifecycle={} eligibility_unreadable={} cut={}",
+            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} index_argument_scopes={} lifecycle={} eligibility_unreadable={} cut={}",
             delta(s::HITS),
             delta(s::EXITS),
             delta(s::WRONG_KIND),
@@ -435,6 +435,7 @@ impl Window {
             delta(s::EMPTY),
             delta(s::CANDIDATES),
             delta(s::SEALED),
+            delta(s::FIELD_SCOPES),
             delta(s::LIFECYCLE),
             delta(s::ELIGIBILITY_UNREADABLE),
             u8::from(cut.is_some())

@@ -971,6 +971,15 @@ const NATIVE_PASS_SITES: [(u64, usize, u64); 2] = [
     (0xad8fc0, 7, 0xc6a2811b419823ca),
 ];
 
+// The attachment reader depends on these callers' live stack layouts.
+const NATIVE_PASS_ATTACHMENT_PATH: [(usize, usize, u64); 5] = [
+    (0xa0a630, 0x196, 0xa77024ff5e6a11eb),
+    (0xa05430, 0x236, 0x34ad2918aec78569),
+    (0xab6080, 0x28f, 0x571b2ef99456f249),
+    (0xa1f3b6, 0x11, 0x479bb4ed3053abf9),
+    (0x912080, 0x40a, 0x8bf3edb9f74ec462),
+];
+
 fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_pass as np;
     use crate::patch::GatedHook;
@@ -1025,7 +1034,13 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 let _ = p.hook_group(ranges, &[GatedHook {
                     rva: 0xa84e1f, len: 5, handler: np::instance_bind_hook, arg: 0,
                     gate: Some((address, np::ACTIVE_WALKS)),
+                    timing: None,
                 }]);
+            }
+            if NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
+                p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
+            }) {
+                np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
             np::install_ready(p.base.checked_add(0xad8f16));
         }

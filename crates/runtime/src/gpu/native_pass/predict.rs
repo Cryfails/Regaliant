@@ -2,7 +2,7 @@
 
 use super::desc;
 use super::game::{
-    ARGUMENT_RECORD, BlendInputs, BlendRun, GameField, GameMemory, INDEXED_INDIRECT_BYTES, IndexCache, TraceId, WalkInputs,
+    ARGUMENT_RECORD, AttachmentInputs, BlendInputs, BlendRun, GameField, GameMemory, INDEXED_INDIRECT_BYTES, IndexCache, TraceId, WalkInputs,
     INSTANCE_BINDING, read_argument_record,
 };
 use super::gfx_key::{GfxKey, GfxStageKey, GfxState, target_write_mask};
@@ -249,6 +249,7 @@ pub(super) struct PredictedWalk {
     members: GameField<Vec<PredictedMember>>,
     exit: GameField<Exit>,
     pipeline: PipelineInputs,
+    pub(super) attachments: AttachmentInputs,
 }
 
 impl PredictedWalk {
@@ -427,5 +428,6 @@ pub(super) fn predict_with_cache(
         members,
         exit,
         pipeline: PipelineInputs::unreadable(),
+        attachments: AttachmentInputs::UNREADABLE,
     }
 }

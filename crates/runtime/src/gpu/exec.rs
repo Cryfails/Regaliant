@@ -15211,6 +15211,12 @@ const X_SLOTS: usize = 13;
 const X_WAITS: usize = 14;
 const X_AT_CAP: usize = 15;
 const X_LEAD: usize = 16;
+const X_FREE_PICK: usize = 17;
+const X_MADE: usize = 18;
+const X_SLOTS_NOW: usize = 19;
+const X_CAP: usize = 20;
+/// Lane SLT: slots the committer made at levels 3 and 4 since the start (not reset: they stay).
+static C42_MADE_ALL: AtomicU64 = AtomicU64::new(0);
 /// The latest main-queue batch (sequence, value) that waits on the compute timeline, and the latest that
 /// waits for CPU effects (`c42_note_waits`; the latest only, so the counts they give are a lower bound).
 static C42_XW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -15253,9 +15259,20 @@ struct C42Pre {
     age_us: Option<u64>,
 }
 
-/// Lane SLT: the ring part of the line (levels 3 and 4: SLT.3).
-fn c42x_ring_report(_flips: f64, _lvl: u64) -> String {
-    String::new()
+/// Lane SLT: the ring part of the line (levels 3 and 4; empty below).
+fn c42x_ring_report(flips: f64, lvl: u64) -> String {
+    if lvl < 3 {
+        return String::new();
+    }
+    let x = |i: usize| C42X[i].load(Ordering::Relaxed);
+    format!(
+        "; committer ring (tune core2_c42 3/4): slots now {} (cap {}), free slots picked a flip {:.1}, slots made a flip {:.2}, slots made in all {}",
+        x(X_SLOTS_NOW),
+        x(X_CAP),
+        x(X_FREE_PICK) as f64 / flips,
+        x(X_MADE) as f64 / flips,
+        C42_MADE_ALL.load(Ordering::Relaxed)
+    )
 }
 
 /// Lane SLT: the part of the `core2` line for the holder counters (empty below level 2).
@@ -18961,6 +18978,34 @@ impl Exec {
             }
         }
         self.ensure_slot();
+        let c42_ring = super::tune::core2_c42();
+        if c42_ring >= 3 && self.c42_committer() && self.cur < self.slots.len() {
+            // (Lane SLT: a deeper ring for the committer. When the slot it would take is still busy, take
+            // a free one of its own, else make one up to the cap; the wait below runs only at the cap.)
+            let cap = self.c42_cap(c42_ring);
+            let len = self.slots.len();
+            let cur = self.cur;
+            let busy = self.slots[cur].seq != 0 && !slot_free(&self.slots[cur]);
+            if busy {
+                let free = (1..len).map(|j| (cur + j) % len).find(|&k| self.slots[k].seq == 0 || slot_free(&self.slots[k]));
+                if let Some(k) = free {
+                    self.cur = k;
+                    C42X[X_FREE_PICK].fetch_add(1, Ordering::Relaxed);
+                } else if len < cap {
+                    match Slot::new(self.family, self.xfamily, self.cfamily) {
+                        Ok(s) => {
+                            self.slots.push(s);
+                            self.cur = len;
+                            C42X[X_MADE].fetch_add(1, Ordering::Relaxed);
+                            C42_MADE_ALL.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => self.slot_limit = self.slots.len(),
+                    }
+                }
+            }
+            C42X[X_SLOTS_NOW].store(self.slots.len() as u64, Ordering::Relaxed);
+            C42X[X_CAP].store(cap as u64, Ordering::Relaxed);
+        }
         // The slot's previous batch must have been released before reuse: its
         // GPU work completed and the slot reset by its queue's releaser
         // (`releaser_thread`; not every earlier batch's CP effects).
@@ -19788,6 +19833,11 @@ impl Exec {
         if super::tune::slot_lead() != 0 && self.name == "gpu-gfx" && !self.held && !self.past && !self.deferred {
             // (Slots made for the lead stay in the rotation.)
             n = n.max(self.slots.len().min(MAX_SLOTS));
+        }
+        let c42_lvl = super::tune::core2_c42();
+        if c42_lvl >= 3 && self.c42_committer() {
+            // (Lane SLT: all the committer's slots rotate, up to the level's cap.)
+            n = n.max(self.slots.len().min(self.c42_cap(c42_lvl)));
         }
         self.cur = (self.cur + 1) % n;
         self.ring_used = [0; 2];

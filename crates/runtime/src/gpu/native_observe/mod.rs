@@ -681,7 +681,8 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
         } else if bank_id == HISTORY {
             HISTORY_EPOCH.load(SeqCst) == epoch
         } else {
-            let late = parent != 0 && matches!(tag, Tag::Outcome | Tag::Batch | Tag::Gap | Tag::Words);
+            let late = parent != 0 && (matches!(tag, Tag::Outcome | Tag::Batch | Tag::Gap | Tag::Words)
+                || (tag == Tag::Sync && matches!(w[7], code::sync::PUBLISH | code::sync::COMMITTED_WRITE)));
             detail_epoch == epoch && DETAIL_EPOCH.load(SeqCst) == epoch && (recording == epoch || late)
         };
         if !admitted {

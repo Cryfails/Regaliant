@@ -297,6 +297,7 @@ pub struct Run {
 /// the dwords (those the GPU write would store), the label (value, bytes) if it is one, whether it is a
 /// RELEASE_MEM (follows all GPU work) or a WRITE_DATA, the packet and the queue's name.
 pub struct LabelEntry {
+    pub(super) observation: Option<super::native_observe::sync::Publication>,
     pub a: u64,
     pub vals: Vec<u32>,
     pub label: Option<(u64, u8)>,

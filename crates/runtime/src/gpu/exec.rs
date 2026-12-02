@@ -24994,6 +24994,11 @@ impl Exec {
             // (Core2: a recorder never waits for the card or its own batch; it gives back, by
             // the kind of read, `flipw`'s kinds.)
             const WAIT_WHY: [&str; 6] = ["read wait: CP read", "read wait: dispatch stage", "read wait: dispatch texture", "read wait: draw stage", "read wait: draw texture", "read wait: draw indices"];
+            // (`tune core2_rdw` 3: the read-wait give-backs by cause, `rdw_cause`.)
+            const RDW_WHY: [[&str; 8]; 2] = [
+                ["read wait: dispatch stage (this piece's open batch)", "read wait: dispatch stage (this piece's closed batch)", "read wait: dispatch stage (an earlier piece, not pushed)", "read wait: dispatch stage (own pushed batch, not done)", "read wait: dispatch stage (another batch, not done)", "read wait: dispatch stage (an earlier piece, pushed: stale)", "read wait: dispatch stage (parked, not tracked)", "read wait: dispatch stage (no writer found)"],
+                ["read wait: draw stage (this piece's open batch)", "read wait: draw stage (this piece's closed batch)", "read wait: draw stage (an earlier piece, not pushed)", "read wait: draw stage (own pushed batch, not done)", "read wait: draw stage (another batch, not done)", "read wait: draw stage (an earlier piece, pushed: stale)", "read wait: draw stage (parked, not tracked)", "read wait: draw stage (no writer found)"],
+            ];
             // (S3b-2: the words served from planner versions leave the read first: no read wait, no
             // CPU read to check; the committer checks each version it was served, `versions_read`.)
             let left = super::forward::uncovered_served(reads);
@@ -25016,7 +25021,14 @@ impl Exec {
                 if super::tune::core2_rdw() >= 1 {
                     super::core2::copy::note_wait_ended(reads);
                 }
-                self.stop(WAIT_WHY[why.min(5)]);
+                let why_s = if super::tune::core2_rdw() >= 3 && !self.stopped && matches!(why, SYNC_CS_READS | SYNC_DRAW_READS) {
+                    let c = self.rdw_cause(reads);
+                    super::core2::copy::count(super::core2::copy::K_RDW_CAUSE + c);
+                    RDW_WHY[(why == SYNC_DRAW_READS) as usize][c]
+                } else {
+                    WAIT_WHY[why.min(5)]
+                };
+                self.stop(why_s);
                 return true;
             }
             // (Not the held pages' release, not a home's write-back: both change shared state, so
@@ -25271,6 +25283,53 @@ impl Exec {
     /// (as `would_wait` tests it).
     pub(crate) fn flipw_unfinished(&self, reads: &[(u64, u64)]) -> bool {
         self.overlaps_pending_ro(reads) || INFLIGHT.latest(reads).is_some_and(|s| s > done_seq())
+    }
+
+    /// `tune core2_rdw` 3: which term made `would_wait` true for `reads` (first match; the order is
+    /// the order of the terms in `overlaps_pending`, with the exact parked list before the union).
+    /// 0 own open batch, 1 own closed batch, 2 an earlier piece not pushed, 3 own pushed batch not
+    /// done, 4 another batch not done, 5 an earlier piece already pushed (stale union), 6 parked and
+    /// not tracked, 7 no writer found.
+    fn rdw_cause(&self, reads: &[(u64, u64)]) -> usize {
+        if self.pending.overlaps_any(reads) {
+            return 0;
+        }
+        if self.closed.iter().any(|b| b.writes.overlaps_any(reads)) || (!self.held_extra.is_empty() && self.held_extra.overlaps_any(reads)) {
+            return 1;
+        }
+        let done = done_seq();
+        if self.parked > 0 && self.parked_exact && self.parked_list.iter().any(|(_, w)| w.overlaps_any(reads)) {
+            return 2;
+        }
+        if self.inflight.latest(reads, done).is_some() {
+            return 3;
+        }
+        if INFLIGHT.latest(reads).is_some_and(|s| s > done) {
+            return 4;
+        }
+        if self.parked > 0 && self.parked_writes.overlaps_any(reads) {
+            return if self.parked_exact { 5 } else { 6 };
+        }
+        7
+    }
+
+    /// `tune core2_rdw` 3: a chunk (a piece) starts on this recorder; counts the batches it has parked.
+    pub(crate) fn rdw_start(&self) {
+        if !self.rec2 || super::tune::core2_rdw() < 3 {
+            return;
+        }
+        use super::core2::copy as cp;
+        cp::count(cp::K_RDW_START);
+        if self.parked > 0 {
+            cp::count(cp::K_RDW_START_PARKED);
+            cp::add(cp::K_RDW_PARKED_B, self.parked as u64);
+            cp::add(cp::K_RDW_UNION_R, self.parked_writes.len() as u64);
+            if self.parked_exact {
+                cp::add(cp::K_RDW_EXACT_R, self.parked_list.iter().map(|(_, w)| w.len() as u64).sum());
+            } else {
+                cp::count(cp::K_RDW_UNTRACKED);
+            }
+        }
     }
 
     /// Whether `sync_for_reads` would wait.

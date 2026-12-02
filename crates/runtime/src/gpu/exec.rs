@@ -14391,6 +14391,12 @@ pub(super) const DRAW_STEP_NAMES: [&str; 18] = [
     "index and draw", "write tracking",
 ];
 
+/// Lane RCS2 (`tune core2_rcs` 2): the record class (`core2::rcsc::C_*`) each draw step's mark closes, by step.
+pub(super) const DRAW_CLS: [u8; 18] = {
+    use super::core2::rcsc::*;
+    [C_SHADER, C_SHADER, C_MEM, C_MEM, C_INDEX, C_TARGET, C_TARGET, C_PIPE, C_HAZARD, C_DESC, C_DESC, C_DESC, C_DESC, C_DESC, C_TARGET, C_STATE, C_DRAW, C_TRACK]
+};
+
 /// The same per dispatch by kind (`CS_KINDS`), steps of `CS_STEP_NAMES`
 /// and then the count of dispatches recorded to the end.
 pub(super) static CS_STEPS: [[AtomicU64; CS_STEP_COUNT + 1]; CS_KINDS.len()] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; CS_KINDS.len()];
@@ -14407,6 +14413,11 @@ pub(super) static DRAW_STEPS_FIRST: [[AtomicU64; 19]; 3] = [const { [const { Ato
 pub(super) static DRAW_STEPS_GPU: [[AtomicU64; 19]; 3] = [const { [const { AtomicU64::new(0) }; 19] }; 3];
 pub(super) static CS_STEPS_FIRST: [[AtomicU64; CS_STEP_COUNT + 1]; CS_KINDS.len()] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; CS_KINDS.len()];
 const CS_STEP_COUNT: usize = 20;
+/// Lane RCS2: the record class each dispatch step's mark closes, by step (`CS_STEP_NAMES`).
+pub(super) const CS_CLS: [u8; CS_STEP_COUNT] = {
+    use super::core2::rcsc::*;
+    [C_SHADER, C_MEM, C_MEM, C_HAZARD, C_PIPE, C_DESC, C_DESC, C_DESC, C_DESC, C_TRACK, C_DESC, C_MEM, C_DRAW, C_MEM, C_MEM, C_TRACK, C_INDEX, C_INDEX, C_INDEX, C_TRACK]
+};
 pub(super) const CS_STEP_NAMES: [&str; CS_STEP_COUNT] = [
     "prepare", "shader-read sync", "texture sync", "image hazards", "pipeline", "reserve", "bind", "sgpr data", "set alloc",
     "image notes", "set write", "shadow copies", "dispatch", "shadows after", "mirrors", "write tracking", "argument merge",
@@ -15585,6 +15596,8 @@ pub(super) struct Laps {
     /// of slow commands (`slow`).
     local: [u64; 24],
     names: &'static [&'static str],
+    /// Lane RCS2: the record class each step's mark closes, while this command is timed (`DRAW_CLS`, `CS_CLS`).
+    rc: Option<&'static [u8]>,
 }
 
 /// Commands slower than this are logged with their steps (`Laps::slow`;
@@ -15601,11 +15614,24 @@ fn slow_limits() -> (u64, u64) {
 static SLOW_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 impl Laps {
-    pub(super) fn for_draw(kind: usize, first: bool) -> Laps {
-        Laps { last: laps().then(std::time::Instant::now), steps: if first { &DRAW_STEPS_FIRST[kind][..18] } else { &DRAW_STEPS[kind][..18] }, local: [0; 24], names: &DRAW_STEP_NAMES }
+    pub(super) fn for_draw(kind: usize, first: bool, rc: bool) -> Laps {
+        let rc = Self::rc_on(rc).then_some(&DRAW_CLS as &'static [u8]);
+        Laps { last: laps().then(std::time::Instant::now), steps: if first { &DRAW_STEPS_FIRST[kind][..18] } else { &DRAW_STEPS[kind][..18] }, local: [0; 24], names: &DRAW_STEP_NAMES, rc }
     }
-    fn for_dispatch(kind: usize, first: bool) -> Laps {
-        Laps { last: laps().then(std::time::Instant::now), steps: if first { &CS_STEPS_FIRST[kind][..CS_STEP_COUNT] } else { &CS_STEPS[kind][..CS_STEP_COUNT] }, local: [0; 24], names: &CS_STEP_NAMES }
+    fn for_dispatch(kind: usize, first: bool, rc: bool) -> Laps {
+        let rc = Self::rc_on(rc).then_some(&CS_CLS as &'static [u8]);
+        Laps { last: laps().then(std::time::Instant::now), steps: if first { &CS_STEPS_FIRST[kind][..CS_STEP_COUNT] } else { &CS_STEPS[kind][..CS_STEP_COUNT] }, local: [0; 24], names: &CS_STEP_NAMES, rc }
+    }
+    /// Lane RCS2: whether this command's marks close record classes (its group is timed). The prelude closes
+    /// the command's front.
+    #[inline]
+    fn rc_on(rc: bool) -> bool {
+        if rc && super::core2::rcsc::sampled() {
+            super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+            true
+        } else {
+            false
+        }
     }
     /// Adds the time since the last mark to step `k`.
     pub(super) fn mark(&mut self, k: usize) {
@@ -15617,6 +15643,9 @@ impl Laps {
                 self.local[k] += ns;
             }
             self.last = Some(now);
+        }
+        if let Some(&c) = self.rc.and_then(|m| m.get(k)) {
+            super::core2::rcsc::lap(c);
         }
     }
     /// A command that took 150 us (`slow_limits`) or more in its steps,
@@ -31139,7 +31168,7 @@ impl Exec {
         if [0x204, 0x205, 0x206].iter().any(|&r| cp.reg(Space::Sh, r) != 0) {
             return false;
         }
-        let mut lap = Laps::for_dispatch(self.cs_kind(true), false);
+        let mut lap = Laps::for_dispatch(self.cs_kind(true), false, cp.rcs_cls);
         let r = [(args, 12)];
         // A parallel worker cannot see writes of the run's earlier chunks
         // (not submitted yet, recorded by other threads; flushes inside a
@@ -31207,7 +31236,7 @@ impl Exec {
         super::fe2::set_first_command(first);
         // (`tune cmd_sample`: whether this dispatch's steps are timed.)
         let _sample = LapSample::begin(first, DRAW_KINDS.len() + kind);
-        let mut lap = Laps::for_dispatch(kind, first);
+        let mut lap = Laps::for_dispatch(kind, first, cp.rcs_cls);
         // Runs of direct dispatches of one program make it batchable (one
         // with a pipeline already once its batched one is made:
         // `shaders::mark_batchable`).

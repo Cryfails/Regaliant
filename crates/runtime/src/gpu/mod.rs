@@ -3656,28 +3656,35 @@ pub(crate) enum Ctl {
 /// Queues work for a queue's command processor outside the title's
 /// submission path (no throttling, no replay hold).
 pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
+    let observed = (obs::level() != 0 && obs::detail()).then(|| {
+        let mut entries = obs::lower::SubmitEntries::new();
+        for (ordinal, &(base, dw)) in bufs.iter().enumerate() {
+            entries.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal as u64 });
+        }
+        entries
+    });
     let q = queue(queue_id);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-    if obs::level() != 0 && obs::detail() {
+    let stamp = observed.as_ref().and_then(|_| obs::SubmitStamp::capture());
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, snap: None });
+    drop(g);
+    q.cv.notify_one();
+    if let (Some(entries), Some(stamp)) = (observed, stamp) {
         if let Some(ctl) = ctl {
             let (operation, slot) = match ctl {
                 Ctl::Finish => (0, obs::U),
                 Ctl::Save(k) => (1, k as u64),
                 Ctl::Restore(k) => (2, k as u64),
             };
-            let row = obs::emit(obs::Tag::Submit, 0, [q.id.into(), index, obs::U, obs::U, obs::U, obs::U, obs::code::submit::CONTROL, obs::code::disposition::OBSERVED]);
+            let row = stamp.row([q.id.into(), index, obs::U, obs::U, obs::U, obs::U, obs::code::submit::CONTROL, obs::code::disposition::OBSERVED]);
             if row != 0 {
                 obs::words(row, obs::code::words::ARGUMENTS, &[operation, slot]);
             }
         }
-        for (ordinal, &(base, dw)) in bufs.iter().enumerate() {
-            obs::emit(obs::Tag::Submit, 0, [q.id.into(), index, ordinal as u64, ordinal as u64, base, dw.into(), obs::code::submit::REPLAY, obs::code::disposition::ACCEPTED]);
-        }
+        let info = obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() };
+        obs::lower::submit_rows(q.id, index, info, &stamp);
     }
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, snap: None });
-    drop(g);
-    q.cv.notify_one();
 }
 
 /// Waits until the graphics command processor has run every title submission queued so far
@@ -4654,8 +4661,8 @@ mod fe3_probe {
 pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>) {
     crate::engine::on_submit();
     if buffers.is_empty() {
-        if let Some(info) = observed {
-            obs::lower::submit_rows(queue_id, obs::U, info);
+        if let Some((info, stamp)) = observed.and_then(|info| Some((info, obs::SubmitStamp::capture()?))) {
+            obs::lower::submit_rows(queue_id, obs::U, info, &stamp);
         }
         return;
     }
@@ -4698,9 +4705,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
         }
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some(info) = observed {
-        obs::lower::submit_rows(q.id, index, info);
-    }
+    let stamp = observed.and_then(|_| obs::SubmitStamp::capture());
     if queue_id == GFX && crate::guestprof::STARVED_MODE.load(Ordering::Relaxed) {
         let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let at = STARVED_AT.load(Ordering::Relaxed);
@@ -4748,6 +4753,9 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     drop(g);
     q.cv.notify_one();
+    if let Some((info, stamp)) = observed.zip(stamp) {
+        obs::lower::submit_rows(q.id, index, info, &stamp);
+    }
     if let Some(b) = scout_bufs {
         scout::kick(index, b);
     }

@@ -542,36 +542,54 @@ pub(crate) fn scope(parent: u64) -> Scope {
     if level() == 0 {
         return Scope { previous: None, pin: None, thread_bound: PhantomData };
     }
-    let previous = Some(PARENT.with(|p| p.replace(parent)));
-    let pin = if parent != 0 && parent & HISTORY_ID == 0 {
-        STORAGE.get().and_then(|storage| {
-            let epoch = id_epoch(parent);
-            let mut cursor = CURSOR.with(Cell::get);
-            if cursor.writer == NO_SLOT {
-                cursor.writer = writer_for(storage, DETAIL, epoch, false)?;
-                CURSOR.with(|c| c.set(cursor));
-            }
-            let live = &storage.writers[cursor.writer].scope;
-            let old = live.load(Relaxed);
-            if old == epoch {
-                return None;
-            }
-            // A nested stale parent must not release the outer scope's pin.
-            if old != 0 || epoch == 0 {
-                return None;
-            }
-            live.store(epoch, SeqCst);
-            if DETAIL_EPOCH.load(SeqCst) == epoch {
-                Some((live, old))
-            } else {
-                live.store(old, SeqCst);
-                None
-            }
-        })
-    } else {
+    let mut scope = (parent != 0 && parent & HISTORY_ID == 0).then(|| pin_detail(id_epoch(parent))).flatten()
+        .unwrap_or(Scope { previous: None, pin: None, thread_bound: PhantomData });
+    scope.previous = Some(PARENT.with(|p| p.replace(parent)));
+    scope
+}
+
+fn pin_detail(epoch: u32) -> Option<Scope> {
+    if epoch == 0 { return None; }
+    let storage = STORAGE.get()?;
+    let mut cursor = CURSOR.with(Cell::get);
+    if cursor.writer == NO_SLOT {
+        cursor.writer = writer_for(storage, DETAIL, epoch, false)?;
+        CURSOR.with(|c| c.set(cursor));
+    }
+    let live = &storage.writers[cursor.writer].scope;
+    let old = live.load(Relaxed);
+    let pin = if old == epoch {
         None
+    } else {
+        if old != 0 { return None; }
+        live.store(epoch, SeqCst);
+        if DETAIL_EPOCH.load(SeqCst) != epoch {
+            live.store(old, SeqCst);
+            return None;
+        }
+        Some((live, old))
     };
-    Scope { previous, pin, thread_bound: PhantomData }
+    Some(Scope { previous: None, pin, thread_bound: PhantomData })
+}
+
+// Capture the queue insertion time under its existing lock. The pin lets
+// this writer encode its bounded row list after releasing that lock.
+pub(in crate::gpu) struct SubmitStamp {
+    epoch: u32,
+    tick: u64,
+    _pin: Scope,
+}
+
+impl SubmitStamp {
+    pub(in crate::gpu) fn capture() -> Option<Self> {
+        let epoch = DETAIL_RECORD.load(Relaxed);
+        let pin = pin_detail(epoch)?;
+        Some(Self { epoch, tick: now(), _pin: pin })
+    }
+
+    pub(in crate::gpu) fn row(&self, words: [u64; 8]) -> u64 {
+        emit_inner(Tag::Submit, 0, words, false, Some((self.epoch, self.tick)))
+    }
 }
 
 pub(crate) fn current() -> u64 {
@@ -629,8 +647,8 @@ pub(crate) fn emit_history(tag: Tag, parent: u64, w: [u64; 8]) -> u64 {
     emit_inner(tag, parent, w, true, None)
 }
 
-fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u32, u64)>) -> u64 {
-    if flip.is_none() && level() == 0 {
+fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, admitted_stamp: Option<(u32, u64)>) -> u64 {
+    if admitted_stamp.is_none() && level() == 0 {
         return 0;
     }
     let Some(storage) = STORAGE.get() else { return 0 };
@@ -643,7 +661,7 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
     } else {
         DETAIL
     };
-    let epoch = if let Some((epoch, _)) = flip {
+    let epoch = if let Some((epoch, _)) = admitted_stamp {
         epoch
     } else if bank_id == DETAIL {
         if parent != 0 { parent_epoch } else { recording }
@@ -661,7 +679,7 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
         }
         let mut cursor = CURSOR.with(Cell::get);
         if cursor.writer == NO_SLOT {
-            let Some(writer) = writer_for(storage, bank_id, epoch, flip.is_some()) else {
+            let Some(writer) = writer_for(storage, bank_id, epoch, admitted_stamp.is_some()) else {
                 busy.set(false);
                 return 0;
             };
@@ -669,7 +687,7 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
             CURSOR.with(|c| c.set(cursor));
         }
         let writer = &storage.writers[cursor.writer];
-        let pinned = bank_id == DETAIL && (flip.is_some() || writer.scope.load(Relaxed) == epoch);
+        let pinned = bank_id == DETAIL && (admitted_stamp.is_some() || writer.scope.load(Relaxed) == epoch);
         let live = (!pinned).then(|| {
             let live = &writer.live[bank_id];
             live.store(epoch, SeqCst);
@@ -715,7 +733,7 @@ fn emit_inner(tag: Tag, parent: u64, w: [u64; 8], history: bool, flip: Option<(u
         // ID bits: writer plus one [63:56], history [55], epoch [54:32],
         // writer-local sequence [31:0]. A writer's sequence spans both banks.
         let id = ((cursor.writer as u64 + 1) << 56) | ((bank_id as u64) << 55) | ((epoch as u64) << 32) | u64::from(seq);
-        let tick = flip.map_or_else(now, |(_, tick)| tick);
+        let tick = admitted_stamp.map_or_else(now, |(_, tick)| tick);
         let row = Row { tick, id, parent, w, epoch, tag: tag as u16, writer: cursor.writer as u16 };
         bank.pages[page.page].push(page.used, row);
         page.used += 1;

@@ -9,16 +9,39 @@ pub(crate) struct SubmitEntry {
     pub(crate) accepted: u64,
 }
 
+// Only this bounded prefix is observer storage. The renderer receives every accepted buffer.
+pub(crate) struct SubmitEntries {
+    data: [SubmitEntry; 64],
+    len: usize,
+}
+
+impl SubmitEntries {
+    pub(crate) fn new() -> Self {
+        Self { data: [SubmitEntry { base: 0, dw: 0, accepted: U }; 64], len: 0 }
+    }
+
+    pub(crate) fn push(&mut self, entry: SubmitEntry) {
+        if let Some(slot) = self.data.get_mut(self.len) {
+            *slot = entry;
+            self.len += 1;
+        } else {
+            super::definition_overflow();
+        }
+    }
+
+    pub(crate) fn entries(&self) -> &[SubmitEntry] { &self.data[..self.len] }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SubmitInfo<'a> {
     pub(crate) api: u64,
     pub(crate) entries: &'a [SubmitEntry],
 }
 
-pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>) {
+pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>, stamp: &super::SubmitStamp) {
     for (original, entry) in info.entries.iter().enumerate() {
         let disposition = if entry.accepted == U { code::disposition::REJECTED } else { code::disposition::ACCEPTED };
-        emit(Tag::Submit, 0, [queue.into(), index, original as u64, entry.accepted, entry.base, entry.dw.into(), info.api, disposition]);
+        stamp.row([queue.into(), index, original as u64, entry.accepted, entry.base, entry.dw.into(), info.api, disposition]);
     }
 }
 

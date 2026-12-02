@@ -1,5 +1,5 @@
 use super::super::U;
-use super::wire::{Capture, WINDOWS};
+use super::wire::{Boundary, Capture, WINDOWS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -11,6 +11,7 @@ pub(super) struct Check {
     pub picture: String,
     pub difference: f64,
     pub share: f64,
+    pub note: String,
 }
 
 #[derive(Default)]
@@ -33,7 +34,7 @@ impl Checks {
         }
         for line in lines {
             let fields = line.split('\t').collect::<Vec<_>>();
-            let [view, window, focus, picture, diff, share, _note] = fields.as_slice() else {
+            let [view, window, focus, picture, diff, share, note] = fields.as_slice() else {
                 checks.faults.insert("checks_row");
                 continue;
             };
@@ -54,6 +55,7 @@ impl Checks {
                 picture: picture.trim().to_ascii_lowercase(),
                 difference,
                 share,
+                note: note.trim().to_owned(),
             };
             if checks.entries.insert((view.to_string(), window.to_string()), check).is_some() {
                 checks.faults.insert("checks_duplicate");
@@ -66,27 +68,293 @@ impl Checks {
         self.entries.get(&(view.into(), win.into()))
     }
 
-    pub fn picture(&self, view: &str, win: &str) -> &'static str {
+    pub fn picture(&self, view: &str, win: &str, boot: &Boot, images: &[Option<Image>; 5]) -> &'static str {
         if !self.faults.is_empty() {
             return "invalid";
         }
-        let rows = ["A", "A2", win].map(|w| self.get(view, w));
-        if rows.iter().any(Option::is_none) {
-            return "missing";
-        }
-        let [a, a2, on] = rows.map(Option::unwrap);
-        if !matches!(a.focus.as_str(), "yes" | "true" | "focused" | "1") || a.focus != a2.focus || a.focus != on.focus {
+        let Some(focus) = boot.focus else { return "focus" };
+        let [Some(a), Some(a2), Some(on)] = ["A", "A2", win].map(|w| self.get(view, w)) else { return "missing" };
+        if [a, a2, on].iter().any(|c| focus_value(&c.focus) != Some(focus)) {
             return "focus";
         }
         if [a, a2, on].iter().any(|c| c.picture == "fail") {
-            "fail"
-        } else if [a, a2, on].iter().all(|c| c.picture == "pass") {
+            return "fail";
+        }
+        let Some([floor, from_a, from_a2]) = picture_differences(win, images) else { return "missing" };
+        if [a, a2, on].iter().all(|c| c.picture == "pass")
+            && (!on.note.is_empty() || [from_a, from_a2].into_iter().all(|v| v[0] <= floor[0] && v[1] <= floor[1]))
+        {
             "pass"
         } else {
             "unknown"
         }
     }
 }
+
+fn focus_value(value: &str) -> Option<bool> {
+    match value {
+        "yes" | "true" | "focused" | "1" => Some(true),
+        "no" | "false" | "unfocused" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Boot {
+    pub csv: [Option<String>; 5],
+    pub build: Option<String>,
+    pub focus: Option<bool>,
+    pub notes: bool,
+    pub published_in_order: bool,
+    pub dumps: [Option<(u64, f64)>; 5],
+    pub final_files: [Option<String>; 5],
+    pub armed_and_reset: [bool; 5],
+    shots: [Option<String>; 5],
+}
+
+fn basename(value: &str) -> &str {
+    value.trim().rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+fn label_index(label: &str) -> Option<usize> {
+    WINDOWS.iter().position(|&name| name == label)
+}
+
+fn read_focus(contents: &str, view: &str, rounds: &[u64; 5]) -> Option<bool> {
+    let mut lines = contents.trim_start_matches('\u{feff}').lines();
+    if lines.next()? != "stretch,yes,no" {
+        return None;
+    }
+    let mut states = [None; 5];
+    for line in lines {
+        let mut cells = line.split(',');
+        let mut key = cells.next()?.split('|');
+        let actual_view = key.next()?;
+        let label = label_index(key.next()?)?;
+        let round = key.next()?.parse::<u64>().ok()?;
+        let yes = cells.next()?.parse::<u64>().ok()?;
+        let no = cells.next()?.parse::<u64>().ok()?;
+        if actual_view != view || round != rounds[label] || key.next().is_some() || cells.next().is_some() || states[label].is_some() {
+            return None;
+        }
+        states[label] = Some(match (yes, no) {
+            (1.., 0) => true,
+            (0, 1..) => false,
+            _ => return None,
+        });
+    }
+    let state = states[0]?;
+    states.iter().all(|s| *s == Some(state)).then_some(state)
+}
+
+impl Boot {
+    pub fn load(dir: &Path, area: &str) -> Self {
+        let Ok(log) = std::fs::read_to_string(dir.join("dsport.log")) else { return Self::default() };
+        let (camera, section) = match area {
+            "4-2" => ("v06", "sec6"),
+            "1-1" => ("v01", "sec1"),
+            _ => return Self::default(),
+        };
+        let mut result = Self::default();
+        result.build = log.lines().nth(1)
+            .and_then(|line| line.split_once(" (build ")?.1.split_once(')').map(|p| p.0))
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned);
+        let mut active = None;
+        let mut rounds = [0; 5];
+        let mut order = 0;
+        let mut correct_view = false;
+        let mut notes = true;
+        let mut pending_profile = None;
+        let mut pending_csv = None;
+        let mut pending_shot = None;
+        let mut final_count = 0;
+        let mut published_in_order = true;
+        let mut done = false;
+        let mut arms = [false; 5];
+        for line in log.lines() {
+            if let Some(host) = line.split_once("][host] I: ").map(|p| p.1) {
+                if let Some(note) = host.strip_prefix("control: note ak ") {
+                    let words = note.split_whitespace().collect::<Vec<_>>();
+                    match words.as_slice() {
+                        ["view", v, s] => {
+                            notes &= !correct_view && active.is_none() && order == 0 && *v == camera && *s == section;
+                            correct_view = *v == camera && *s == section;
+                        }
+                        ["start" | "end", v, name, round] => {
+                            let Some(i) = label_index(name) else { notes = false; continue };
+                            let Ok(round) = round.parse::<u64>() else { notes = false; continue };
+                            notes &= *v == camera && correct_view && round > 0;
+                            if words[0] == "start" {
+                                notes &= active.is_none() && i == order;
+                                if active.is_some() {
+                                    pending_profile = None;
+                                    pending_csv = None;
+                                    pending_shot = None;
+                                }
+                                active = Some(i);
+                                rounds[i] = round;
+                            } else {
+                                notes &= active == Some(i) && rounds[i] == round;
+                                active = None;
+                                order += 1;
+                                pending_profile = None;
+                                pending_csv = None;
+                                pending_shot = None;
+                            }
+                        }
+                        ["done"] => {
+                            published_in_order &= !done && active.is_none() && order == WINDOWS.len() && final_count == WINDOWS.len();
+                            done = true;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(path) = host.strip_prefix("control: native capture ") {
+                    let file = basename(path);
+                    if let Some(i) = file.strip_suffix(".obs").and_then(|stem| stem.rsplit('-').next()).and_then(label_index) {
+                        published_in_order &= !done && i == final_count && result.final_files[i].is_none();
+                        final_count += 1;
+                        result.final_files[i] = Some(file.to_owned());
+                    }
+                } else if let Some(rest) = host.strip_prefix("native dump ") {
+                    let words = rest.split_whitespace().collect::<Vec<_>>();
+                    if let [label, "epoch", epoch, ms] = words.as_slice() {
+                        if let Some(i) = label_index(label) {
+                            result.dumps[i] = epoch.parse::<u64>().ok().zip(ms.strip_prefix("write_ms=").and_then(|n| n.parse::<f64>().ok()));
+                        }
+                    }
+                } else if let Some(i) = active {
+                    let arm = format!("control: 'native arm {} 8' at flip ", WINDOWS[i]);
+                    if host.strip_prefix(arm.as_str()).is_some_and(|n| n.parse::<u64>().is_ok()) {
+                        arms[i] = !arms[i] && (i == 0 || result.final_files[i - 1].is_some());
+                    } else if host.strip_prefix("control: 'profile reset' at flip ").is_some_and(|n| n.parse::<u64>().is_ok()) {
+                        result.armed_and_reset[i] = !result.armed_and_reset[i] && arms[i];
+                    } else if let Some(at) = host.strip_prefix("profile at flip ").and_then(|v| v.strip_suffix(':')).and_then(|n| n.parse::<u64>().ok()) {
+                        if pending_profile.is_some() || result.csv[i].is_some() {
+                            pending_profile = None;
+                            pending_csv = None;
+                            result.csv[i] = None;
+                        } else {
+                            pending_profile = Some(at);
+                            pending_csv = None;
+                        }
+                    } else if let Some(at) = host.strip_prefix("control: 'profile report' at flip ").and_then(|n| n.parse::<u64>().ok()) {
+                        if pending_profile.take() == Some(at) {
+                            result.csv[i] = pending_csv.take();
+                        }
+                        pending_csv = None;
+                    } else if let Some(shot) = host.strip_prefix("control: 'wshot ").and_then(|s| s.split_once("' at flip ").map(|p| p.0)) {
+                        if shot == format!("{area}_{camera}_{}_{}", WINDOWS[i], rounds[i]) && result.shots[i].is_none() {
+                            pending_shot = Some(i);
+                        }
+                    }
+                }
+            } else if let Some(file) = line.trim_start().strip_prefix("flight recorder ").and_then(|s| s.split_once("raw records: ").map(|p| basename(p.1))) {
+                if let Some(at) = pending_profile {
+                    if file == format!("flightrec-{at}.csv") && pending_csv.is_none() {
+                        pending_csv = Some(file.to_owned());
+                    } else {
+                        pending_profile = None;
+                        pending_csv = None;
+                    }
+                }
+            } else if let Some(shot) = line.split_once("][vblank] I: window shot of presented frame ").map(|p| p.1) {
+                if let Some(i) = pending_shot.take() {
+                    if let Some((n, path)) = shot.split_once(": ") {
+                        let name = basename(path);
+                        if n.parse::<u64>().is_ok() && name == format!("window-{n}.png") {
+                            result.shots[i] = Some(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        result.notes = notes && correct_view && order == WINDOWS.len();
+        result.published_in_order = published_in_order && done && final_count == WINDOWS.len() && result.armed_and_reset.iter().all(|&v| v);
+        result.focus = std::fs::read_to_string(dir.join("focus-samples.csv")).ok().and_then(|s| read_focus(&s, camera, &rounds));
+        result
+    }
+
+    pub fn images(&self, dir: &Path) -> [Option<Image>; 5] {
+        std::array::from_fn(|i| self.shots[i].as_ref().and_then(|file| Image::read(&dir.join(file))))
+    }
+}
+
+pub(super) struct Image {
+    size: [usize; 2],
+    stride: usize,
+    raw: Vec<u8>,
+}
+
+impl Image {
+    // The runtime writes unfiltered RGBA8 PNGs. Bound the expansion before
+    // reading the pixels and exclude PNG scanline filter bytes from the diff.
+    fn read(path: &Path) -> Option<Self> {
+        let info = std::fs::metadata(path).ok()?;
+        if info.len() > 128 << 20 {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.get(..8)? != b"\x89PNG\r\n\x1a\n" || bytes.get(12..16)? != b"IHDR"
+            || bytes.get(8..12)? != 13u32.to_be_bytes() || bytes.get(24..29)? != [8, 6, 0, 0, 0]
+        {
+            return None;
+        }
+        let read = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
+        let size = [read(16)?, read(20)?];
+        if size.iter().any(|&v| !(1..=8192).contains(&v)) {
+            return None;
+        }
+        let stride = size[0].checked_mul(4)?.checked_add(1)?;
+        let length = stride.checked_mul(size[1])?;
+        let mut at = 33usize;
+        let mut compressed = Vec::new();
+        loop {
+            let len = read(at)?;
+            let kind = bytes.get(at + 4..at + 8)?;
+            let data_end = (at + 8).checked_add(len)?;
+            if kind == b"IDAT" {
+                compressed.extend_from_slice(bytes.get(at + 8..data_end)?);
+            }
+            at = data_end.checked_add(4)?;
+            if kind == b"IEND" {
+                if len != 0 || at != bytes.len() {
+                    return None;
+                }
+                break;
+            }
+        }
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, length).ok()?;
+        if raw.len() != length || raw.chunks_exact(stride).any(|row| row[0] != 0) {
+            return None;
+        }
+        Some(Self { size, stride, raw })
+    }
+
+    fn compare(&self, other: &Self) -> Option<[f64; 2]> {
+        if self.size != other.size {
+            return None;
+        }
+        let mut sum = 0u64;
+        let mut over = 0u64;
+        for (a, b) in self.raw.chunks_exact(self.stride).zip(other.raw.chunks_exact(self.stride)) {
+            for (&a, &b) in a[1..].iter().zip(&b[1..]) {
+                let diff = a.abs_diff(b);
+                sum += u64::from(diff);
+                over += u64::from(diff > 8);
+            }
+        }
+        let channels = ((self.stride - 1) * self.size[1]) as f64;
+        Some([sum as f64 / channels, over as f64 / channels])
+    }
+}
+
+pub(super) fn picture_differences(win: &str, images: &[Option<Image>; 5]) -> Option<[[f64; 2]; 3]> {
+    let a = images[0].as_ref()?;
+    let a2 = images[2].as_ref()?;
+    let on = images[label_index(win)?].as_ref()?;
+    Some([a.compare(a2)?, on.compare(a)?, on.compare(a2)?])
+}
+
 
 pub(super) struct Reference {
     pub flip: u64,
@@ -96,6 +364,9 @@ pub(super) struct Reference {
 }
 
 pub(super) fn reference(cap: &Capture) -> Vec<Reference> {
+    if cap.meta.version == 2 {
+        return fixed_reference(cap);
+    }
     let mut brackets = BTreeMap::<u64, Option<(u64, [u64; 4])>>::new();
     let [start, end, _] = cap.meta.ticks;
     for pair in cap.reference.windows(2) {
@@ -140,96 +411,122 @@ pub(super) fn reference(cap: &Capture) -> Vec<Reference> {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct Frame {
-    interval: f64,
-    gpu: f64,
-    cp: f64,
-    worker: f64,
-    slot: f64,
-    foreign: f64,
+fn fixed_reference(cap: &Capture) -> Vec<Reference> {
+    let endpoint = |boundary: &Boundary| {
+        if boundary.miss != 0 || cap.meta.frequency == 0 {
+            return None;
+        }
+        let [before, after] = boundary.samples;
+        let a = cap.reference.get(usize::try_from(before).ok()?)?;
+        let b = cap.reference.get(usize::try_from(after).ok()?)?;
+        let width = b[7].checked_sub(a[0])?;
+        if before >= after || a[1] != a[6] || b[1] != b[6]
+            || a[6].checked_add(1) != Some(boundary.sequence) || b[1] != boundary.sequence
+            || a[2..6] != b[2..6] || a[0] > a[7] || b[0] > b[7]
+            || a[7] > boundary.tick || boundary.tick > b[0] || a[7] >= b[0]
+            || width != boundary.width
+            || u128::from(width) * 1_000_000 > u128::from(cap.meta.frequency) * 2_000
+        {
+            return None;
+        }
+        Some((width, [b[2], b[3], b[4], b[5]]))
+    };
+    let Some(boundaries) = cap.meta.boundaries.get(..9) else { return Vec::new() };
+    boundaries.windows(2).map(|pair| {
+        let flip = pair[1].sequence;
+        if let (Some((a, before)), Some((b, after))) = (endpoint(&pair[0]), endpoint(&pair[1])) {
+            if (0..4).all(|i| before[i] <= after[i]) {
+                return Reference {
+                    flip,
+                    counts: std::array::from_fn(|i| after[i] - before[i]),
+                    us: a.max(b) as f64 * 1_000_000.0 / cap.meta.frequency as f64,
+                    status: "bracketed",
+                };
+            }
+        }
+        Reference { flip, counts: [U; 4], us: f64::NAN, status: "missing" }
+    }).collect()
 }
 
-#[derive(Default)]
-pub(super) struct Frames {
-    rows: BTreeMap<u64, Frame>,
-    duplicate: BTreeSet<u64>,
-}
+pub(super) struct Frames;
 
 impl Frames {
-    pub fn load(dir: &Path) -> Self {
-        let mut frames = Self::default();
-        let Ok(files) = std::fs::read_dir(dir) else { return frames };
-        for entry in files.flatten() {
-            let path = entry.path();
-            if !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("flightrec-")
-                    && n.ends_with(".csv")
-                    && !n[10..n.len() - 4].is_empty()
-                    && n[10..n.len() - 4].bytes().all(|b| b.is_ascii_digit())
-            }) {
-                continue;
-            }
-            let Ok(contents) = std::fs::read_to_string(path) else { continue };
-            let mut lines = contents.lines();
-            let Some(header) = lines.next() else { continue };
-            let headings = header.split(',').collect::<Vec<_>>();
-            let columns = ["flip", "interval_ms", "gpu_busy", "cp_frame", "cp_w_workers", "cp_w_slot", "cp_w_foreign"]
-                .map(|n| headings.iter().position(|&column| column == n));
-            let [Some(n), Some(i), Some(g), Some(c), Some(w), Some(s), Some(q)] = columns else { continue };
-            for line in lines {
-                let cells = line.split(',').collect::<Vec<_>>();
-                let Some(flip) = cells.get(n).and_then(|s| s.parse::<u64>().ok()) else { continue };
-                let read = |n: usize| cells.get(n).and_then(|s| s.parse::<f64>().ok()).filter(|&v| v.is_finite() && v >= 0.0);
-                let [Some(interval), Some(gpu), Some(cp), Some(worker), Some(slot), Some(foreign)] =
-                    [read(i), read(g), read(c), read(w), read(s), read(q)]
-                else {
-                    continue;
-                };
-                let next = Frame { interval, gpu, cp, worker, slot, foreign };
-                if let Some(old) = frames.rows.insert(flip, next) {
-                    if [old.interval, old.gpu, old.cp, old.worker, old.slot, old.foreign]
-                        != [interval, gpu, cp, worker, slot, foreign]
-                    {
-                        frames.duplicate.insert(flip);
-                    }
-                }
-            }
-        }
-        frames
+    pub fn measure(dir: &Path, file: Option<&str>, cap: &Capture) -> Cost {
+        Self::matched(dir, file, cap).unwrap_or_else(|reason| Cost { reason, ..Cost::default() })
     }
 
-    pub fn measure(dir: &Path, display: &[u64]) -> Cost {
-        let unique = display.iter().copied().collect::<BTreeSet<_>>();
-        if unique.len() != 8 || unique.contains(&U) || !display.windows(2).all(|p| p[0].checked_add(1) == Some(p[1])) {
-            return Cost::default();
+    fn matched(dir: &Path, file: Option<&str>, cap: &Capture) -> Result<Cost, &'static str> {
+        let boundaries = cap.meta.boundaries.get(..9).ok_or("missing_accepted_to_shown_edge")?;
+        if cap.meta.frequency == 0 || cap.faults.contains("fixed_boundary_table") {
+            return Err("invalid_fixed_display_window");
         }
-        let csv = Self::load(dir);
-        let Some(frames) =
-            display.iter().map(|n| csv.rows.get(n).filter(|_| !csv.duplicate.contains(n))).collect::<Option<Vec<_>>>()
-        else {
-            return Cost::default();
-        };
-        let mut times = frames.iter().map(|f| f.interval).collect::<Vec<_>>();
+        let edges = boundaries.iter().copied().map(Boundary::edge).collect::<Option<Vec<_>>>().ok_or("missing_accepted_to_shown_edge")?;
+        if !edges.windows(2).all(|p| p[0][0].checked_add(1) == Some(p[1][0])
+            && p[0][1] == p[1][1] && p[0][3] < p[1][3] && p[0][4] < p[1][4])
+        {
+            return Err("intervening_or_stale_presentation");
+        }
+        let contents = std::fs::read_to_string(dir.join(file.ok_or("missing_profile_csv")?)).map_err(|_| "unreadable_profile_csv")?;
+        let mut lines = contents.lines();
+        let headings = lines.next().ok_or("empty_profile_csv")?.split(',').collect::<Vec<_>>();
+        let wanted = [
+            "flip", "interval_ms", "gpu_busy", "cp_frame", "cp_w_workers", "cp_w_slot", "cp_w_foreign", "cp_cpu",
+            "native_prev_ordinal", "native_prev_generation", "native_prev_submission",
+            "native_prev_cp_tick", "native_prev_present_tick", "native_prev_shown_tick",
+            "native_end_ordinal", "native_end_generation", "native_end_submission",
+            "native_end_cp_tick", "native_end_present_tick", "native_end_shown_tick",
+        ];
+        let cols = wanted.map(|name| {
+            let mut matches = headings.iter().enumerate().filter(|(_, col)| **col == name);
+            let i = matches.next()?.0;
+            matches.next().is_none().then_some(i)
+        }).into_iter().collect::<Option<Vec<_>>>().ok_or("profile_csv_columns")?;
+        let mut values = Vec::<[f64; 7]>::with_capacity(8);
+        let mut interval_sum_us = 0i64;
+        let mut last = None;
+        for (line_no, line) in lines.enumerate() {
+            let cells = line.split(',').collect::<Vec<_>>();
+            let read = |i: usize| cells.get(cols[i]).copied();
+            let ordinal = read(0).and_then(|v| v.parse::<u64>().ok()).ok_or("profile_csv_ordinal")?;
+            let Some(i) = edges[1..].iter().position(|e| e[0] == ordinal) else { continue };
+            if i != values.len() || last.is_some_and(|n| line_no != n + 1) {
+                return Err("duplicate_or_unordered_profile_row");
+            }
+            let given = (8..20).map(|i| read(i)?.parse::<u64>().ok()).collect::<Option<Vec<_>>>().ok_or("missing_profile_edge")?;
+            if !given.into_iter().eq(edges[i..=i + 1].iter().flatten().copied()) {
+                return Err("conflicting_profile_edge");
+            }
+            let nums = (1..8).map(|i| read(i)?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0))
+                .collect::<Option<Vec<_>>>().ok_or("nonfinite_profile_value")?;
+            let expect = |field| (edges[i + 1][field] - edges[i][field]) as f64 * 1_000.0 / cap.meta.frequency as f64;
+            if nums[0] <= 0.0 || (nums[0] - expect(4)).abs() > 0.000_501 || (nums[2] - expect(3)).abs() > 0.000_501 {
+                return Err("profile_edge_interval_mismatch");
+            }
+            let us = nums[0] * 1_000.0;
+            if us >= i64::MAX as f64 || (us - us.round()).abs() > 0.000_001 {
+                return Err("profile_interval_precision");
+            }
+            interval_sum_us = interval_sum_us.checked_add(us.round() as i64).ok_or("profile_interval_overflow")?;
+            values.push(nums.try_into().unwrap());
+            last = Some(line_no);
+        }
+        if values.len() != 8 {
+            return Err("missing_ending_profile_row");
+        }
+        let mut times = values.iter().map(|v| v[0]).collect::<Vec<_>>();
         times.sort_unstable_by(f64::total_cmp);
         let n = times.len();
-        let mean = |get: fn(&Frame) -> f64| frames.iter().map(|f| get(f)).sum::<f64>() / n as f64;
-        Cost {
-            n,
-            mean: mean(|f| f.interval),
-            median: (times[(n - 1) / 2] + times[n / 2]) / 2.0,
-            p95: times[(n * 95).div_ceil(100) - 1],
-            gpu: mean(|f| f.gpu),
-            cp: mean(|f| f.cp),
-            worker: mean(|f| f.worker),
-            slot: mean(|f| f.slot),
-            foreign: mean(|f| f.foreign),
-        }
+        let mean = |i| values.iter().map(|v| v[i]).sum::<f64>() / n as f64;
+        Ok(Cost {
+            n, interval_sum_us: Some(interval_sum_us), mean: interval_sum_us as f64 / 8_000.0, median: (times[3] + times[4]) / 2.0, p95: times[(n * 95).div_ceil(100) - 1],
+            gpu: mean(1), cp: mean(2), worker: mean(3), slot: mean(4), foreign: mean(5), cp_cpu: mean(6), reason: "matched",
+        })
     }
 }
 
 pub(super) struct Cost {
     pub n: usize,
+    pub interval_sum_us: Option<i64>,
     pub mean: f64,
     pub median: f64,
     pub p95: f64,
@@ -238,20 +535,16 @@ pub(super) struct Cost {
     pub worker: f64,
     pub slot: f64,
     pub foreign: f64,
+    pub cp_cpu: f64,
+    pub reason: &'static str,
 }
 
 impl Default for Cost {
     fn default() -> Self {
         Self {
-            n: 0,
-            mean: f64::NAN,
-            median: f64::NAN,
-            p95: f64::NAN,
-            gpu: f64::NAN,
-            cp: f64::NAN,
-            worker: f64::NAN,
-            slot: f64::NAN,
-            foreign: f64::NAN,
+            n: 0, interval_sum_us: None, mean: f64::NAN, median: f64::NAN, p95: f64::NAN, gpu: f64::NAN,
+            cp: f64::NAN, worker: f64::NAN, slot: f64::NAN, foreign: f64::NAN, cp_cpu: f64::NAN,
+            reason: "missing_capture",
         }
     }
 }

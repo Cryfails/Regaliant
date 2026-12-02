@@ -50,7 +50,7 @@ pub(super) fn set_level(value: u64) -> bool {
 }
 
 pub(crate) const U: u64 = u64::MAX;
-pub(crate) const WIRE_VERSION: u32 = 1;
+pub(crate) const WIRE_VERSION: u32 = 2;
 pub(crate) const ROW_BYTES: usize = 96;
 
 #[repr(u16)]
@@ -1169,7 +1169,8 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
         "O" => ("O", 1),
         "A2" => ("A2", 0),
         "S" => ("S", 2),
-        _ => return Err("usage: native arm <A|O|A2|S> <flips>".into()),
+        "A3" => ("A3", 0),
+        _ => return Err("usage: native arm <A|O|A2|S|A3> <flips>".into()),
     };
     if flips == 0 || flips > u32::MAX - 2 {
         return Err("native arm requires a positive flip count".into());
@@ -1383,6 +1384,7 @@ pub(crate) mod incomplete {
 }
 
 pub(crate) struct Header {
+    pub version: u32,
     pub metadata_bytes: u64,
     pub detail_rows: u64,
     pub history_rows: u64,
@@ -1406,14 +1408,15 @@ pub(crate) fn read_header(file: &mut (impl Read + Seek)) -> Result<Header, Strin
     let length = file.seek(SeekFrom::End(0)).map_err(bad_io)?;
     file.seek(SeekFrom::Start(0)).map_err(bad_io)?;
     file.read_exact(&mut prefix).map_err(bad_io)?;
+    let version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
     if prefix[..8] != FILE_MAGIC
-        || u32::from_le_bytes(prefix[8..12].try_into().unwrap()) != WIRE_VERSION
+        || !matches!(version, 1 | WIRE_VERSION)
         || u32::from_le_bytes(prefix[12..16].try_into().unwrap()) != ROW_BYTES as u32
     {
         return Err("invalid native observe version or record size".into());
     }
     let word = |i: usize| u64::from_le_bytes(prefix[i..i + 8].try_into().unwrap());
-    let header = Header { metadata_bytes: word(16), detail_rows: word(24), history_rows: word(32), reference_samples: word(40) };
+    let header = Header { version, metadata_bytes: word(16), detail_rows: word(24), history_rows: word(32), reference_samples: word(40) };
     if header.size() != Some(length) {
         return Err("incomplete native observe file length".into());
     }
@@ -1673,8 +1676,10 @@ fn metadata(
     let history_drops = if win.level == 0 { [0; 5] } else { history.bank.drops.fields() };
     let sites = crate::titlefix::native_sites().unwrap_or(&[]);
     let candidate_count = reference.brackets[..9].iter().filter(|b| b.reason == 0).count() as u64;
-    // Keep legacy diagnostics conservative until the v2 boundary table is written.
-    let mut flags = queues.incomplete | incomplete::SHARED_FRAMES;
+    let mut flags = queues.incomplete;
+    if win.reset_sequence.is_none() {
+        flags |= incomplete::SHARED_FRAMES;
+    }
     if bounds.intervals != u64::from(win.flips) || bounds.trailing == U || win.reset_tick == 0 || win.report_tick == 0 {
         flags |= incomplete::FLIPS;
     }
@@ -1737,6 +1742,47 @@ fn metadata(
     }
     write_words(&mut data, &status_words(&win.pre_status))?;
     write_words(&mut data, &status_words(&win.post_status))?;
+    write_words(&mut data, &[win.reset_sequence.unwrap_or(U), reference.burst_cycles, BOUNDARY_COUNT as u64])?;
+    for (role, bracket) in reference.brackets.iter().enumerate() {
+        let sequence = win.reset_sequence.and_then(|seq| seq.checked_add(1 + role as u64)).unwrap_or(U);
+        let mut fields = [U; 14];
+        fields[0] = role as u64;
+        fields[1] = sequence;
+        fields[13] = bracket.reason;
+        let accepted = bracket.accepted.or_else(|| super::flightrec::accepted(sequence))
+            .filter(|f| f.sequence == sequence && f.tick >= win.reset_tick && f.tick <= win.stop_tick);
+        if let Some(f) = accepted {
+            let receipt = f.receipt;
+            fields[2..8].copy_from_slice(&[
+                u64::from(super::GFX), f.submission, f.tick, receipt.ticket.unwrap_or(U),
+                receipt.display_ordinal, receipt.generation,
+            ]);
+            if let Some(p) = super::flightrec::presentation(receipt.display_ordinal).filter(|p| p.generation == receipt.generation) {
+                fields[8] = p.tick;
+                fields[9] = if p.shown == 0 { U } else { p.shown };
+            }
+            fields[10..13].copy_from_slice(&[bracket.sample_indices[0], bracket.sample_indices[1], bracket.width]);
+        } else {
+            fields[13] = 3;
+        }
+        write_words(&mut data, &fields)?;
+    }
+    for status in [&win.pre_status, &win.post_status] {
+        for kind in 0..2 {
+            if let Some(a) = status.as_ref().and_then(|s| s.audit[kind].as_ref()) {
+                write_words(&mut data, &[1, a.precise as u64, a.rows.len() as u64])?;
+                for row in &a.rows {
+                    write_words(&mut data, row)?;
+                }
+                write_words(&mut data, &[a.logical.len() as u64])?;
+                for row in &a.logical {
+                    write_words(&mut data, row)?;
+                }
+            } else {
+                write_words(&mut data, &[0, 0, 0, 0])?;
+            }
+        }
+    }
     Ok(data)
 }
 
@@ -1759,7 +1805,7 @@ fn publish(
     let to_error = |e: std::io::Error| e.to_string();
     let metadata = metadata(control, win, &bounds, detail, history, reference).map_err(to_error)?;
     let header = Header {
-        metadata_bytes: metadata.len() as u64, detail_rows: detail.rows, history_rows: history.rows,
+        version: WIRE_VERSION, metadata_bytes: metadata.len() as u64, detail_rows: detail.rows, history_rows: history.rows,
         reference_samples: reference.samples.len() as u64,
     };
     let bytes = header.size().ok_or_else(|| "native observe file length overflow".to_string())?;
@@ -1771,7 +1817,7 @@ fn publish(
     let written = (|| -> std::io::Result<()> {
         let mut file = BufWriter::with_capacity(256 * 1024, file);
         file.write_all(&FILE_MAGIC)?;
-        file.write_all(&WIRE_VERSION.to_le_bytes())?;
+        file.write_all(&header.version.to_le_bytes())?;
         file.write_all(&(ROW_BYTES as u32).to_le_bytes())?;
         write_words(&mut file, &[header.metadata_bytes, header.detail_rows, header.history_rows, header.reference_samples])?;
         file.write_all(&metadata)?;
@@ -1850,10 +1896,12 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
     drop(r);
     let detail = Prefixes::capture(&storage.banks[DETAIL], U, win.level != 0);
     let history = Prefixes::capture(&storage.banks[HISTORY], win.stop_tick, win.level != 0);
+    let write_start = std::time::Instant::now();
     let result = publish(dir, &c, win, &detail, &history, &snapshot);
     reference_state.lock().unwrap().samples = snapshot.samples;
     match result {
         Ok(path) => {
+            crate::info!("native dump {} epoch {} write_ms={:.3}", request.label, request.epoch, write_start.elapsed().as_secs_f64() * 1000.0);
             storage.banks[DETAIL].clear();
             c.published_epoch = Some(request.epoch);
             c.window = None;

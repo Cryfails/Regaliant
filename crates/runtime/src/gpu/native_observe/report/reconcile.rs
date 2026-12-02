@@ -76,6 +76,9 @@ impl<T> Intervals<T> {
 pub(super) struct Origin {
     pub q: u64,
     pub submit: u64,
+    pub accepted_buffer: u64,
+    pub enqueue_sequence: u64,
+    pub packet_sequence: u64,
     pub original: u64,
     pub api: u64,
     pub attempt: u64,
@@ -83,6 +86,18 @@ pub(super) struct Origin {
     pub root: u64,
     pub path: Vec<[u64; 6]>,
     pub rank: Vec<u64>,
+}
+
+impl Origin {
+    pub fn cohort(&self, cap: &Capture) -> Option<u64> {
+        if self.enqueue_sequence == U {
+            return None;
+        }
+        let flip_submission = self.q == u64::from(crate::gpu::GFX)
+            && cap.meta.boundaries.iter().any(|b| b.queue == self.q && b.submission == self.submit);
+        let sequence = if flip_submission { self.packet_sequence } else { self.enqueue_sequence };
+        sequence.checked_add(1).filter(|&n| n != U)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +113,8 @@ pub(super) enum Join {
 pub(super) struct Command {
     pub id: u64,
     pub flip: Option<u64>,
+    pub cohort: Option<u64>,
+    pub execution_flip: Option<u64>,
     pub origin: Origin,
     pub kind: u64,
     pub ordinal: u64,
@@ -163,6 +180,9 @@ impl<'a> QueueIndex<'a> {
         if submits.iter().any(|(key, row)| row.tick < cap.meta.ticks[1] && !roots.contains(key)) {
             faults.insert("submit_without_root");
         }
+        if cap.meta.version == 2 && cap.meta.queues.values().any(|&flags| flags & 32 != 0 && flags & 28 == 0) {
+            faults.insert("active_queue_without_evidence");
+        }
         let mut next = BTreeMap::new();
         for (&(q, seq, ordinal), _) in &submits {
             let n = next.entry((q, seq)).or_insert(0);
@@ -174,9 +194,10 @@ impl<'a> QueueIndex<'a> {
         Self { submits, attempts }
     }
 
-    fn disposition(&self, q: u64, attempt: u64) -> Option<bool> {
+    fn disposition(&self, q: u64, attempt: u64, require_completion: bool) -> Option<bool> {
         let rows = self.attempts.get(&(q, attempt))?;
-        let submitted = rows.iter().any(|r| matches!(r.w[3], d::SUBMITTED | d::COMPLETE));
+        let complete = rows.iter().any(|r| r.w[3] == d::COMPLETE);
+        let submitted = complete || !require_completion && rows.iter().any(|r| r.w[3] == d::SUBMITTED);
         let discarded = rows.iter().any(|r| matches!(r.w[3], d::DISCARDED | d::REJECTED | d::FAILED));
         match (submitted, discarded) {
             (true, false) => Some(true),
@@ -203,12 +224,28 @@ fn packet_origin(cap: &Capture, evidence: &QueueIndex<'_>, packet: &Row, occurre
     let q = leaf.w[0];
     let submit = leaf.w[1];
     let ordinal = leaf.w[2];
+    let measured = cap.meta.version == 2;
+    let submit_row = evidence.submits.get(&(q, submit, ordinal))?;
+    let enqueue_sequence = if measured {
+        let [value] = *single_definition(cap, submit_row.id, code::words::SUBMIT_SEQUENCE)?.as_slice() else { return None };
+        if value == U { return None; }
+        value
+    } else {
+        U
+    };
+    let packet_sequence = if measured { packet.w[5] } else { U };
+    if measured && if q == u64::from(crate::gpu::GFX) { packet_sequence == U || packet_sequence < enqueue_sequence } else { packet_sequence != U } {
+        return None;
+    }
     for _ in 0..64 {
         let mut r = cap.get(p.parent).filter(|r| r.tag == Tag::Root as u16)?;
         let [rq, rs, ro, base, bytes, invocation, attempt, parent] = r.w;
         let [va, offset, dw, header, mut private, replay, kind, sequence] = p.w;
         if (rq, rs, ro) != (q, submit, ordinal)
-            || [invocation, sequence, offset, dw, header, replay].contains(&U)
+            || [invocation, sequence, offset, dw, header].contains(&U)
+            || !measured && replay == U
+            || measured && !matches!(single_definition(cap, r.id, ROOT_ORIGIN).as_deref(), Some([original, _, cohort])
+                if *original == submit_row.w[4] && *cohort == enqueue_sequence)
             || base.checked_add(offset) != Some(va)
             || !within(&range(base, bytes)?, &range(va, dw.checked_mul(4)?)?)
         {
@@ -233,14 +270,13 @@ fn packet_origin(cap: &Capture, evidence: &QueueIndex<'_>, packet: &Row, occurre
                 }
             }
         }
-        let replay_occurrence = if replay == sequence { *occurrences.get(&p.id)? } else { replay };
+        let replay_occurrence = if measured || replay == sequence { *occurrences.get(&p.id)? } else { replay };
         path.push([normalized_offset, dw, header, private, replay_occurrence, kind]);
         // Worker ranges record their own sequence. Their position in the
         // parent buffer supplies the shared program order.
         rank.push(if r.id == p.parent { sequence } else { normalized_offset });
         if parent == 0 {
-            let s = evidence.submits.get(&(q, submit, ordinal))?;
-            if single_definition(cap, r.id, ROOT_ORIGIN).is_some_and(|v| v.first() != Some(&s.w[4])) {
+            if single_definition(cap, r.id, ROOT_ORIGIN).is_some_and(|v| v.first() != Some(&submit_row.w[4])) {
                 return None;
             }
             path.reverse();
@@ -248,8 +284,11 @@ fn packet_origin(cap: &Capture, evidence: &QueueIndex<'_>, packet: &Row, occurre
             return Some(Origin {
                 q,
                 submit,
-                original: s.w[2],
-                api: s.w[6],
+                accepted_buffer: ordinal,
+                enqueue_sequence,
+                packet_sequence,
+                original: submit_row.w[2],
+                api: submit_row.w[6],
                 attempt: leaf.w[6],
                 packet: packet.id,
                 root: r.id,
@@ -632,10 +671,13 @@ pub(super) fn lower(cap: &Capture) -> Lower {
     for row in cap.rows.iter().filter(|r| r.tag == Tag::Outcome as u16 && cap.ancestor(r, Tag::Span).is_none()) {
         let [kind, disp, ordinal, _, _, count, _, attempt] = row.w;
         let packet = cap.ancestor(row, Tag::Packet);
-        let flip = cap.flip(row.tick);
+        let execution_flip = cap.flip(row.tick);
         let origin = packet.and_then(|p| out.origins.get(&p.id)).cloned().unwrap_or(Origin {
             q: U,
             submit: U,
+            accepted_buffer: U,
+            enqueue_sequence: U,
+            packet_sequence: U,
             original: U,
             api: U,
             attempt: U,
@@ -644,7 +686,13 @@ pub(super) fn lower(cap: &Capture) -> Lower {
             path: Vec::new(),
             rank: Vec::new(),
         });
-        let final_state = queues.disposition(origin.q, attempt);
+        let measured = cap.meta.version == 2;
+        let cohort = if measured { origin.cohort(cap) } else { execution_flip };
+        let flip = cohort.filter(|n| cap.flips.iter().any(|f| f.n == *n));
+        if measured && kind <= SIDE && (execution_flip.is_some() || flip.is_some()) && cohort.is_none() {
+            out.faults.insert("missing_or_conflicting_submission_cohort");
+        }
+        let final_state = queues.disposition(origin.q, attempt, measured);
         let is_kept = final_state == Some(true) && kept(disp) && (origin.attempt == U || attempt == origin.attempt);
         if attempt != U {
             members.entry((origin.q, attempt)).or_default().insert(row.id);
@@ -653,7 +701,7 @@ pub(super) fn lower(cap: &Capture) -> Lower {
             [_, calls] if *calls != U => Some(*calls),
             _ => None,
         });
-        if flip.is_some()
+        if (flip.is_some() || execution_flip.is_some())
             && kept(disp)
             && kind <= SIDE
             && (final_state.is_none() || (origin.attempt != U && attempt != origin.attempt) || ordinal == U)
@@ -664,6 +712,8 @@ pub(super) fn lower(cap: &Capture) -> Lower {
         let mut cmd = Command {
             id: row.id,
             flip,
+            cohort,
+            execution_flip,
             origin,
             kind,
             ordinal,
@@ -684,7 +734,7 @@ pub(super) fn lower(cap: &Capture) -> Lower {
         };
         if cmd.executed {
             let o = &cmd.origin;
-            if !seen.insert((o.q, o.submit, o.original, o.path.clone(), ordinal, kind)) {
+            if !seen.insert((o.q, o.submit, o.accepted_buffer, o.path.clone(), ordinal, kind)) {
                 out.faults.insert("multiple_kept_attempts_or_duplicate_member");
                 cmd.executed = false;
             }

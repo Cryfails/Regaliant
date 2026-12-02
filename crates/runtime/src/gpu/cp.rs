@@ -465,6 +465,9 @@ pub struct Cp {
     core2_ts_planned: bool,
     /// Core2: a recorder's command processor (`gpu::core2::recorder`).
     core2_rec: bool,
+    /// Core2 lane PASS (`tune core2_pass` 1): the recorder records a mixed piece: its loop goes through events,
+    /// acquires, register writes and the title's timestamps, and an event keeps its barrier at a batch's start.
+    core2_seg: bool,
     /// Core2: waits this command processor passed without finding the label met or promised at
     /// once: [blocked, passed on a missed write ('M'), passed on a counter that moved on ('K')].
     /// The committer redoes the results recorded ahead when it rises (`planner::redo_after`).
@@ -3719,6 +3722,7 @@ impl Cp {
             core2: false,
             core2_ts_planned: false,
             core2_rec: false,
+            core2_seg: false,
             core2_slow: [0; 3],
             scout_ts: Vec::new(),
             scan_brk: 0,
@@ -4043,7 +4047,10 @@ impl Cp {
             let crossed = !self.compute
                 && ((opcode == op::EVENT_WRITE && n == 1 && next <= to && valid(cur, 8) && run_event_kind(n, f.rd(cur + 4)).is_some())
                     || (opcode == op::ACQUIRE_MEM && super::tune::run_cross() != 0 && super::fe2::on()));
-            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || crossed) {
+            // (Lane PASS, a recorder of a mixed piece: the packets its segments go through that this loop does not
+            // take otherwise: events, acquires, and WRITE_DATA to registers.)
+            let through = self.core2_seg && !self.compute && next <= to && valid(cur, 4 * (n + 1)) && (matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM) || (opcode == op::WRITE_DATA && (f.rd(cur + 4) >> 8) & 0xF == 0));
+            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || crossed || through) {
                 return Some(cur);
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -4053,6 +4060,20 @@ impl Cp {
             }
             self.cur_opcode = opcode;
             let p = |i: u64| f.rd(cur + 4 * (1 + i));
+            // (Lane PASS: a title timestamp the planner wrote in stream order, data_sel 3 or 4 without an
+            // interrupt: nothing to record; the packet only orders, as `chunk_pass` does it.)
+            if self.core2_seg && opcode == op::RELEASE_MEM && !self.compute {
+                let c = p(1);
+                if matches!((c >> 29) & 7, 3 | 4) && matches!((c >> 24) & 7, 0 | 3) {
+                    if let Some(e) = self.exec.as_mut() {
+                        e.note_sync();
+                    }
+                    self.fence_pending = false;
+                    RUN_PASSED[2].fetch_add(1, Ordering::Relaxed);
+                    cur = next;
+                    continue;
+                }
+            }
             // A timestamp or label wait the run holds (`run_pass`); else it
             // and the rest go to the main command processor.
             if kept {
@@ -9654,7 +9675,7 @@ impl Cp {
                 if let Some(e) = self.exec.as_mut() {
                     // (`tune run_events`: an event inside a graphics run may fall on a chunk's
                     // or batch's start, where the leading barrier must stay.)
-                    if !self.compute && ((opcode == op::EVENT_WRITE && cross_level() != 0) || (opcode == op::ACQUIRE_MEM && super::tune::run_cross() != 0)) {
+                    if !self.compute && (self.core2_seg || (opcode == op::EVENT_WRITE && cross_level() != 0) || (opcode == op::ACQUIRE_MEM && super::tune::run_cross() != 0)) {
                         e.note_sync_seam();
                     } else {
                         e.note_sync();
@@ -11946,6 +11967,37 @@ impl Cp {
         if let (Some(seq), Some(e)) = (last, self.exec.as_mut()) {
             e.depend_on(seq, false);
         }
+    }
+
+    /// Lane PASS: a recorder records a mixed piece (`core2_seg`).
+    pub(super) fn core2_set_seg(&mut self, on: bool) {
+        self.core2_seg = on;
+    }
+
+    /// Lane PASS: this queue's later work follows the batches up to `seq` (the executor's half of
+    /// `core2_adopt`, with no state copy: a segment of a mixed piece was pushed).
+    pub(super) fn core2_depend(&mut self, seq: u64) {
+        if let Some(e) = self.exec.as_mut() {
+            e.depend_on(seq, false);
+        }
+    }
+
+    /// Lane PASS: the batches recorded from now carry no seamless part id (a committer-packet run came
+    /// between them and the ones before: a leading barrier must stay).
+    pub(super) fn core2_part_off(&mut self) {
+        if let Some(e) = self.exec.as_mut() {
+            e.set_core2_part(0);
+        }
+    }
+
+    /// Lane PASS, `core2_pass` 2: whether this command processor's state equals `st`.
+    pub(super) fn core2_chunk_same(&self, st: &ChunkState) -> bool {
+        chunk_states_equal(st, &self.chunk_state(), &[])
+    }
+
+    /// Lane PASS: where the recorder's lists stand (`Exec::rec2_mark`).
+    pub(super) fn core2_rec_mark(&self) -> super::exec::Rec2Mark {
+        self.exec.as_ref().map(|e| e.rec2_mark()).unwrap_or_default()
     }
 
     /// The committer submits its own open batch (a recorder's batches come after it).

@@ -12867,6 +12867,7 @@ pub(super) struct Rec2Kept {
 
 /// Lane PASS: where a recorder's lists stood at a segment cut (`Exec::rec2_mark`), and its own fast clears
 /// and overwrites then.
+#[derive(Default)]
 pub(super) struct Rec2Mark {
     pub reads: usize,
     pub placed: usize,

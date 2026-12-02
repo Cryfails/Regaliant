@@ -587,7 +587,9 @@ pub mod tune {
 
     /// Core2 (trunk lane Z, od1 C3b): recorders run the write history checks of their piece, and the
     /// committer walks only the entries pushed after the recorder's walk. 0 (default): as before. 1: on.
-    /// 2: a check mode, both walks run and disagreements are counted. Needs `core2` 1. Env `DS_CORE2_HIST`.
+    /// 2: a check mode, both walks run and disagreements are counted. Lane HFM: 3 is 1 with every history walker
+    /// reading the write log marks with the history lock held; 4 is 3 with level 2's check mode and an audit of the
+    /// sets left unmarked. Needs `core2` 1. Env `DS_CORE2_HIST`.
     #[inline]
     pub fn core2_hist() -> u64 {
         get(294)

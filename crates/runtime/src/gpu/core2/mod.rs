@@ -12,6 +12,7 @@ pub mod oth;
 pub mod piece;
 pub mod planner;
 pub mod recorder;
+pub mod rcs;
 pub mod rr3;
 pub mod segment;
 pub mod sets;

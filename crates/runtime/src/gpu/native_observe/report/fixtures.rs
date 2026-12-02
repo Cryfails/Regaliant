@@ -248,22 +248,23 @@ fn matches_eight_display_keys_with_leading_edge_and_separate_guard() {
 #[test]
 fn same_local_acb_index_has_distinct_cohort_and_late_settlement() {
     let mut f = Fixture::default();
-    for (queue, base, enqueued, execution_tick, attempt) in [(0x50, 2000, 0, 325, 8), (0x51, 4000, 1, 225, 9)] {
+    for (queue, base, enqueued, execution_tick, attempt) in [(0x50, 2000, 0, 925, 8), (0x51, 4000, 1, 225, 9)] {
         let submit = f.row(120, Tag::Submit, 0, [queue, 17, 0, 0, base, 1, code::submit::ACB, d::ACCEPTED]);
         f.words(120, submit, code::words::SUBMIT_SEQUENCE, &[enqueued]);
-        let root = f.row(125, Tag::Root, 0, [queue, 17, 0, base, 4, attempt, U, 0]);
-        f.words(125, root, code::words::ORIGIN, &[base, base, enqueued]);
+        let root = f.row(execution_tick - 1, Tag::Root, 0, [queue, 17, 0, base, 4, attempt, U, 0]);
+        f.words(execution_tick - 1, root, code::words::ORIGIN, &[base, base, enqueued]);
         let packet = f.row(execution_tick, Tag::Packet, root, [base, 0, 1, 0xc0002700, U, U, 1, 1]);
         let member = f.outcome(execution_tick + 1, packet, 1, 0, 1, attempt);
         f.row(950, Tag::Batch, member, [attempt, 81 + attempt, queue, d::COMPLETE, 1, member, 1, U]);
     }
     let mut cap = wire::fixture(f.0);
     cap.meta.version = 2;
+    cap.meta.numbers = [0, 8, 9];
     let lower = reconcile::lower(&cap);
     assert!(lower.faults.is_empty(), "{:?}", lower.faults);
     let a = &lower.commands[0];
     let b = &lower.commands[1];
-    assert_eq!((a.origin.q, a.origin.submit, a.cohort, a.execution_flip), (0x50, 17, Some(1), Some(3)));
+    assert_eq!((a.origin.q, a.origin.submit, a.cohort, a.execution_flip), (0x50, 17, Some(1), None));
     assert_eq!((b.origin.q, b.origin.submit, b.cohort, b.execution_flip), (0x51, 17, Some(2), Some(2)));
     assert!(a.executed && b.executed);
 }
@@ -275,7 +276,7 @@ fn unfocused_stretches_match_but_mixed_or_unsampled_do_not() {
     for stretch in wire::WINDOWS {
         writeln!(focus, "v06|{stretch}|1,0,3").unwrap();
     }
-    let decide = |text| super::measure::read_focus(text, "v06", &[1; 5]);
+    let decide = |text: &str| super::measure::read_focus(text, "v06", &[1; 5]);
     assert_eq!(decide(&focus), Some(false));
     assert_eq!(decide(&focus.replace("v06|O|1,0,3", "v06|O|1,1,3")), None);
     assert_eq!(decide(&focus.replace("v06|A3|1,0,3", "v06|A3|1,0,0")), None);
@@ -371,11 +372,16 @@ fn published_counter_identity_uses_both_local_residuals() {
         audit.precise = true;
         let (site, local) = if i < 2 { (3, 4) } else { (10, 1) };
         audit.writers.push([0, 5, 2, site, local, 0, 0, 0]);
+        audit.logical.push([0, site, site, 0, 0, 0]);
     }
     m.status[0][..3].copy_from_slice(&[1, 100, 200]);
     m.status[1][..3].copy_from_slice(&[1, 110, 210]);
     let mut report = String::new();
     assert!(super::reconcile_executor(&mut report, "4-2", "O", &m));
+    m.audit[2].logical[0][1] -= 1;
+    assert!(!super::reconcile_executor(&mut report, "4-2", "O", &m));
+    assert!(report.contains("logical_residual=1"));
+    m.audit[2].logical[0][1] += 1;
     m.status[1][1] += 1;
     assert!(!super::reconcile_executor(&mut report, "4-2", "O", &m));
     assert!(report.contains("kind=draw,status_delta=11,accounted_delta=10,residual=1,status=insufficient"));

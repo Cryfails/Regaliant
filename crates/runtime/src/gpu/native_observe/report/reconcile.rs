@@ -170,15 +170,28 @@ impl<'a> QueueIndex<'a> {
                         faults.insert("accepted_submit");
                     }
                 }
-                t if t == Tag::Root as u16 && w[7] == 0 && row.tick < cap.meta.ticks[1] => {
+                t if t == Tag::Root as u16 && w[7] == 0 => {
                     roots.insert((w[0], w[1], w[2]));
                 }
                 t if t == Tag::Batch as u16 => attempts.entry((w[2], w[0])).or_default().push(row),
                 _ => {}
             }
         }
-        if submits.iter().any(|(key, row)| row.tick < cap.meta.ticks[1] && !roots.contains(key)) {
-            faults.insert("submit_without_root");
+        for (key, row) in &submits {
+            let before_end = if cap.meta.version == 2 {
+                match single_definition(cap, row.id, code::words::SUBMIT_SEQUENCE).as_deref() {
+                    Some([seq]) if *seq != U => *seq < cap.meta.numbers[1],
+                    _ => {
+                        faults.insert("missing_or_conflicting_submission_cohort");
+                        continue;
+                    }
+                }
+            } else {
+                row.tick < cap.meta.ticks[1]
+            };
+            if before_end && !roots.contains(key) {
+                faults.insert("submit_without_root");
+            }
         }
         if cap.meta.version == 2 && cap.meta.queues.values().any(|&flags| flags & 32 != 0 && flags & 28 == 0) {
             faults.insert("active_queue_without_evidence");
@@ -239,7 +252,7 @@ fn packet_origin(cap: &Capture, evidence: &QueueIndex<'_>, packet: &Row, occurre
     }
     for _ in 0..64 {
         let mut r = cap.get(p.parent).filter(|r| r.tag == Tag::Root as u16)?;
-        let [rq, rs, ro, base, bytes, invocation, attempt, parent] = r.w;
+        let [rq, rs, ro, base, bytes, invocation, _, parent] = r.w;
         let [va, offset, dw, header, mut private, replay, kind, sequence] = p.w;
         if (rq, rs, ro) != (q, submit, ordinal)
             || [invocation, sequence, offset, dw, header].contains(&U)

@@ -447,17 +447,13 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> [Window; 5] {
         window.reference_ok =
             !window.shared_frames && window.reference.len() == 8 && window.reference.iter().all(|r| r.status == "bracketed");
         let name = format!("native-{}-{}-{}-{}.obs", m.boot.0, m.boot.1, m.epoch, m.label);
-        window.manifest = clean && m.version == 2 && m.label == label && m.level == LEVELS[i]
+        window.manifest = clean && boot.published_in_order && m.version == 2 && m.label == label && m.level == LEVELS[i]
             && file.file_name().and_then(|s| s.to_str()) == Some(name.as_str())
             && boot.final_files[i].as_deref() == Some(name.as_str())
             && boot.armed_and_reset[i]
             && boot.build.as_deref() == Some(m.build.as_str())
             && !cap.faults.contains("revision");
-        window.cost = if boot.present_error[i] {
-            Cost { reason: "present_error_in_stretch", ..Cost::default() }
-        } else {
-            Frames::measure(dir, boot.csv[i].as_deref(), &cap)
-        };
+        window.cost = Frames::measure(dir, boot.csv[i].as_deref(), &cap);
         detail(info, view, label, "frame_alignment", window.cost.reason);
         if let Some((epoch, write_ms)) = boot.dumps[i].filter(|(e, n)| *e == m.epoch && n.is_finite()) {
             detail(info, view, label, "dump", &format!("epoch={epoch},write_ms={write_ms:.3}"));
@@ -609,7 +605,7 @@ fn reconcile_executor(out: &mut String, view: &str, window: &str, m: &wire::Meta
             && a.len() == start.writers.len() && b.len() == end.writers.len()
             && la.len() == start.logical.len() && lb.len() == end.logical.len()
             && a.keys().all(|w| b.contains_key(w))
-            && la.keys().chain(lb.keys()).all(|&w| w < 128);
+            && la.keys().all(|w| lb.contains_key(w)) && lb.keys().all(|&w| w < 128);
         let name = kind(k as u64);
         let mut model = 0i128;
         for (&writer, last) in &b {
@@ -622,12 +618,15 @@ fn reconcile_executor(out: &mut String, view: &str, window: &str, m: &wire::Meta
             let pre = la.get(&writer).copied().unwrap_or([writer, 0, 0, 0, 0, 0]);
             let post = lb.get(&writer).copied().unwrap_or([writer, 0, 0, 0, 0, 0]);
             let deltas: [i128; 5] = std::array::from_fn(|i| i128::from(post[i + 1]) - i128::from(pre[i + 1]));
-            precise &= queue != U && m.queues.contains_key(&queue) && writer < 128
+            // These counters count a recorded command once, including replacements,
+            // appended commands and attempts that are discarded after recording.
+            let logical_residual = site - deltas[0];
+            precise &= logical_residual == 0 && queue != U && m.queues.contains_key(&queue) && writer < 128
                 && first[1] == queue && first[2] == seed && first[6..] == [0, 0] && ambiguous == 0 && reserved == 0
                 && site >= 0 && published >= 0 && (0..=site).contains(&direct_delta)
                 && deltas.iter().all(|&n| n >= 0) && deltas[4] == 0;
             detail(out, view, window, "executor_writer", &format!(
-                "kind={name},writer={writer},queue={},site={site},unpublished_start={},unpublished_end={local},direct={direct_delta},published={published},logical={},physical={},replacement={},grouped={},unknown={}",
+                "kind={name},writer={writer},queue={},site={site},unpublished_start={},unpublished_end={local},direct={direct_delta},published={published},logical={},physical={},replacement={},grouped={},unknown={},logical_residual={logical_residual}",
                 num(queue), first[4], deltas[0], deltas[1], deltas[2], deltas[3], deltas[4]
             ));
         }

@@ -155,6 +155,19 @@ pub(super) struct CounterSections {
     pub probe_state: u64,
     pub probe: Option<Probe>,
     pub cuts: [Option<(u64, bool)>; 2],
+    pub payload: obs::CounterPayload,
+}
+
+fn optional_rows<const N: usize>(src: &mut Cursor<Vec<u8>>, limit: u64, selected: bool) -> Result<Option<(u64, Vec<[u64; N]>)>, String> {
+    match words(src)? {
+        [1] if selected => {
+            let [lost] = words(src)?;
+            Ok(Some((lost, section(src, limit)?)))
+        }
+        [U] if selected => Ok(None),
+        [0] if !selected => Ok(None),
+        _ => Err("invalid counter availability".into()),
+    }
 }
 
 impl CounterSections {
@@ -178,9 +191,11 @@ impl CounterSections {
         }
     }
 
-    fn read(src: &mut Cursor<Vec<u8>>, source_slots: u64, status: &[[u64; 19]; 2], audit: &[Audit; 4]) -> Result<Self, String> {
+    fn read(
+        src: &mut Cursor<Vec<u8>>, source_slots: u64, status: &[[u64; 19]; 2], audit: &[Audit; 4], effective: u32, level: u64,
+    ) -> Result<Self, String> {
         let [missing, boot, probe_bytes, selection, state] = words(src)?;
-        if missing != obs::R1D_MISSING || boot > 1 || (boot == 1 && probe_bytes == 0)
+        if missing & !0x1f != 0 || boot > 1 || (boot == 1 && probe_bytes == 0)
             || (selection == 0 && state != 0) || (selection != 0 && !matches!(state, 1 | U))
         {
             return Err("invalid version four section manifest".into());
@@ -242,7 +257,31 @@ impl CounterSections {
             }
             *cut = Some((epoch, precise == 1));
         }
-        Ok(Self { missing, entry_boot: boot == 1, probe_bytes, selection, probe_state: state, probe, cuts })
+        let lower = effective & obs::group::LOWER != 0;
+        let payload = obs::CounterPayload {
+            spans: optional_rows(src, 32_768, effective & obs::group::UPPER != 0)?,
+            capacity: optional_rows(src, 65_536, lower)?,
+            queues: optional_rows(src, 65_536, lower)?,
+            population: optional_rows(src, (obs::population::SLOTS * obs::WRITERS) as u64, lower)?,
+            repeats: optional_rows(src, 65_536, lower && level == 2)?,
+            watches: optional_rows(src, 84, effective & (obs::group::RESOURCES | obs::group::HISTORY) != 0)?,
+        };
+        if missing != payload.missing(effective, level) {
+            return Err("counter availability disagrees with section manifest".into());
+        }
+        if let Some((_, rows)) = &payload.population {
+            if rows.windows(2).any(|pair| pair[0][..5] >= pair[1][..5]) || rows.iter().any(|row| {
+                use obs::population as p;
+                let members = row[5 + p::MEMBERS];
+                (row[1] != U && row[1] > u64::from(u32::MAX)) || row[2] > 4 || row[3] > p::SHARED
+                    || row[4] > obs::code::kind::SIDE_EFFECT
+                    || [p::UNKNOWN_CARDINALITY, p::SUBSTITUTIONS, p::GROUPED].into_iter().any(|i| row[5 + i] > members)
+                    || row[5 + p::DISPOSITIONS..].chunks_exact(5).any(|c| c[0] > members || c[2] > c[1] || c[4] > c[3])
+            }) {
+                return Err("invalid keyed population counters".into());
+            }
+        }
+        Ok(Self { missing, entry_boot: boot == 1, probe_bytes, selection, probe_state: state, probe, cuts, payload })
     }
 }
 
@@ -347,11 +386,12 @@ impl Metadata {
             (obs::Series::Normal, 0, obs::v3_producer_selection(level, 0), false, [0; 5], 0, Vec::new())
         };
         let counter_sections = if version == 4 {
-            let sections = CounterSections::read(&mut src, source_slots, &status, &audit)?;
+            let sections = CounterSections::read(&mut src, source_slots, &status, &audit, producers, level)?;
             if sections.probe_bytes > allocation[0]
                 || (series == obs::Series::EntryCoverage && !sections.entry_boot)
                 || (!sections.entry_boot && sections.probe_bytes != 0 && series != obs::Series::PacketDiagnostic)
                 || !sections.valid_selection(series, &label, mask, reset_sequence)
+                || (sections.payload.losses() != 0 && flags & obs::incomplete::DROPS == 0)
                 || (level != 0 && mask == 0 && ((flags & obs::incomplete::COUNTER_SECTIONS != 0) != (sections.missing != 0)))
             {
                 return Err("invalid version four selection or budget".into());
@@ -514,7 +554,8 @@ impl Capture {
             4 => (obs::DETAIL_ROWS as u64, obs::HISTORY_ROWS as u64),
             _ => (4_096 * 1_024, (32 << 20) / 96),
         };
-        if h.metadata_bytes > 2 * 1024 * 1024
+        let metadata_limit = if h.version == 4 { 16 } else { 2 } * 1024 * 1024;
+        if h.metadata_bytes > metadata_limit
             || h.detail_rows > detail_cap
             || h.history_rows > history_cap
             || h.reference_samples > 65_536
@@ -926,13 +967,13 @@ mod counter_section_tests {
     #[test]
     fn standalone_packets_are_a_measured_probe_without_entry_boot() {
         let sections = CounterSections {
-            missing: obs::R1D_MISSING, entry_boot: false, probe_bytes: 4096,
+            missing: 0, entry_boot: false, probe_bytes: 4096,
             selection: obs::probe::Kind::Packets as u64, probe_state: 1,
             probe: Some(Probe {
                 kind: obs::probe::Kind::Packets, origin: 20, cut: 60,
                 complete: true, unassigned: 0, boundary: 0, writers: 1, bins: vec![[0; 17]; 10],
             }),
-            cuts: [None; 2],
+            cuts: [None; 2], payload: obs::CounterPayload::default(),
         };
         let mask = u64::from(obs::group::PACKET_PROBE);
         assert!(sections.valid_selection(obs::Series::PacketDiagnostic, "K", mask, 20));
@@ -945,10 +986,11 @@ mod counter_section_tests {
         let mut window = obs::control_tests::closed_window(4);
         window.label = "S";
         let mut encoded = Vec::new();
-        obs::write_counter_sections(&mut encoded, &window, obs::Series::Normal, true, 4_096).unwrap();
+        obs::write_counter_sections(&mut encoded, &window, obs::Series::Normal, true, 4_096,
+            &obs::CounterPayload::default()).unwrap();
         let mut bytes = Cursor::new(encoded);
         let audit = std::array::from_fn(|_| Audit::default());
-        let sections = CounterSections::read(&mut bytes, V3_SOURCE_SLOTS, &[[0; 19]; 2], &audit).unwrap();
+        let sections = CounterSections::read(&mut bytes, V3_SOURCE_SLOTS, &[[0; 19]; 2], &audit, window.effective, window.level).unwrap();
         assert_eq!(bytes.position(), bytes.get_ref().len() as u64);
         assert_eq!(sections.probe_state, U);
         assert!(sections.probe.is_none() && sections.cuts == [None; 2]);

@@ -1,16 +1,16 @@
-use super::{code, emit, now, words, Tag, U};
+use super::{code, emit, now, population, words, Tag, U};
 use crate::gpu::core2::rcsc::{C_DESC, C_HAZARD, C_IND, C_MEM, C_SHADER, C_TRACK};
 use std::cell::RefCell;
 
 const CLASSES: [u8; 7] = [C_IND, C_SHADER, C_MEM, C_HAZARD, C_DESC, C_TRACK, u8::MAX];
 const UNATTRIBUTED: u8 = u8::MAX;
 
-#[derive(Clone, Copy, Default)]
-struct Total {
-    raw: u64,
-    excluded: u64,
-    reads: u64,
+#[derive(Clone, Copy)]
+struct Population {
+    key: population::Key,
+    counts: [u64; population::DISPOSITIONS],
 }
+
 
 struct State {
     packet: u64,
@@ -26,7 +26,8 @@ struct State {
     suspend_depth: u32,
     shared: bool,
     reliable: bool,
-    totals: [Total; CLASSES.len()],
+    totals: [population::Class; CLASSES.len()],
+    population: Option<Population>,
 }
 
 impl State {
@@ -41,11 +42,11 @@ impl State {
         self.reads += 1;
         self.all_reads += 1;
         let raw = self.elapsed(self.last, tick);
-        if let Some(i) = CLASSES.iter().position(|&c| c == class) {
-            self.totals[i].raw += raw;
-            self.totals[i].excluded += self.excluded.min(raw);
-            self.totals[i].reads += self.reads;
-        }
+        let i = CLASSES.iter().position(|&c| c == class).unwrap_or(CLASSES.len() - 1);
+        self.totals[i].raw += raw;
+        self.totals[i].excluded += self.excluded.min(raw);
+        self.totals[i].reads += self.reads;
+        self.totals[i].incurred = true;
         self.excluded = 0;
         self.reads = 0;
         self.last = tick;
@@ -72,6 +73,9 @@ impl State {
 
     fn emit(self) {
         let parent = if self.member == 0 { self.packet } else { self.member };
+        if parent == 0 {
+            return;
+        }
         words(parent, code::words::TIMING_CLOCKS, &[self.all_reads, self.ordinal]);
         for (class, t) in CLASSES.into_iter().zip(self.totals) {
             if t.raw == 0 && self.reliable {
@@ -100,11 +104,36 @@ thread_local! {
 /// Independent of the normal profiler and its sampling gates.
 pub(in crate::gpu) struct Timer {
     previous: Option<State>,
+    population: Option<population::Scope>,
 }
 
 impl Timer {
     pub(in crate::gpu) fn begin(packet: u64, kind: u64, ordinal: u64, shared: bool) -> Option<Self> {
-        if packet == 0 || !matches!(kind, code::kind::DRAW | code::kind::DISPATCH) {
+        let population = ACTIVE.with(|slot| {
+            let key = slot.borrow().as_ref()?.population?.key;
+            Some(Population { key, counts: [0; population::DISPOSITIONS] })
+        });
+        Self::begin_inner(packet, kind, ordinal, shared, population)
+    }
+
+    pub(in crate::gpu) fn packet(packet: u64, kind: u64, shared: bool, va: u64, bytes: u64) -> Option<Self> {
+        if !matches!(kind, code::kind::DRAW | code::kind::DISPATCH | code::kind::SIDE_EFFECT) {
+            return None;
+        }
+        let origin = super::lower::Origin::current();
+        let queue = origin.map_or(U, |o| o.queue());
+        let clock = origin.and_then(|o| o.shared_clock()).unwrap_or_else(super::super::flightrec::accepted_clock);
+        let flip = if clock & 1 == 0 { clock / 2 } else { U };
+        let (family, reason) = origin.map_or((0, population::CARRY_IN_UNKNOWN), |o| o.resolve_member(va, bytes));
+        let mut counts = [0; population::DISPOSITIONS];
+        counts[population::PACKETS] = 1;
+        let state = Population { key: population::Key { flip, queue, family, reason, kind }, counts };
+        Self::begin_inner(packet, kind, if shared { U } else { 0 }, shared, Some(state))
+    }
+
+    fn begin_inner(packet: u64, kind: u64, ordinal: u64, shared: bool, evidence: Option<Population>) -> Option<Self> {
+        let population = evidence.and_then(|_| population::Scope::begin());
+        if population.is_none() && packet == 0 {
             return None;
         }
         Some(ACTIVE.with(|slot| {
@@ -115,9 +144,11 @@ impl Timer {
             let last = now();
             let previous = slot.replace(State {
                 packet, member: 0, ordinal, attempt: U, kind, last, reads: 1, all_reads: 1, excluded: 0, suspended_at: 0,
-                suspend_depth: 0, shared, reliable: last != 0, totals: [Total::default(); CLASSES.len()],
+                suspend_depth: 0, shared, reliable: last != 0,
+                totals: [population::Class::default(); CLASSES.len()],
+                population: evidence.filter(|_| population.is_some()),
             });
-            Self { previous }
+            Self { previous, population }
         }))
     }
 }
@@ -127,6 +158,16 @@ impl Drop for Timer {
         let state = ACTIVE.with(|slot| slot.borrow_mut().take());
         if let Some(mut state) = state {
             state.close(UNATTRIBUTED, now());
+            if let (Some(scope), Some(mut evidence)) = (&self.population, state.population) {
+                if !state.reliable || evidence.key.flip == U {
+                    evidence.key.reason = population::CLOCK_UNVERIFIED;
+                } else if state.shared && evidence.counts[population::MEMBERS] == 0 {
+                    evidence.key.reason = population::SHARED;
+                } else if evidence.counts[population::MEMBERS] == 0 && evidence.key.reason == population::UNIQUE {
+                    evidence.key.reason = population::NO_EXECUTION;
+                }
+                scope.accumulate(evidence.key, evidence.counts, state.totals, state.reliable);
+            }
             state.emit();
         }
         ACTIVE.with(|slot| {
@@ -141,6 +182,22 @@ impl Drop for Timer {
 
 pub(in crate::gpu) fn kind() -> u64 {
     ACTIVE.with(|slot| slot.borrow().as_ref().map_or(U, |state| state.kind))
+}
+
+pub(in crate::gpu) fn executed(kind: u64, implementation: u64, calls: u64, cardinality: u64) {
+    ACTIVE.with(|slot| {
+        if let Some(evidence) = slot.borrow_mut().as_mut().filter(|s| s.kind == kind).and_then(|s| s.population.as_mut()) {
+            population::member_counts(&mut evidence.counts, implementation, calls, cardinality);
+        }
+    });
+}
+
+pub(super) fn rejected(kind: u64) {
+    ACTIVE.with(|slot| {
+        if let Some(evidence) = slot.borrow_mut().as_mut().filter(|s| s.kind == kind).and_then(|s| s.population.as_mut()) {
+            evidence.counts[population::REJECTS] += 1;
+        }
+    });
 }
 
 pub(in crate::gpu) fn member(row: u64, attempt: u64) {

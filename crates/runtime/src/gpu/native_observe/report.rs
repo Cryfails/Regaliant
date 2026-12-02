@@ -155,6 +155,86 @@ struct Summary {
     untimed: bool,
 }
 
+fn counter_summary(cap: &Capture, rows: &[[u64; super::population::WIDTH]], out: &mut String, view: &str) -> Summary {
+    use super::population as p;
+    let mut summary = Summary::default();
+    let [start, end, _] = cap.meta.numbers;
+    let mut class_samples = 0;
+    for row in rows {
+        let [flip, queue, family, reason, k] = <[u64; 5]>::try_from(&row[..5]).unwrap();
+        let [members, calls, packets, unknown, substitute, grouped, rejected] =
+            <[u64; p::DISPOSITIONS]>::try_from(&row[5..5 + p::DISPOSITIONS]).unwrap();
+        let family = ["unknown", "static_single", "static_dual", "cpu_list_57", "cpu_list_5d"][family as usize];
+        let why = [
+            "unique", "no_span", "ambiguous", "late_fill_unwitnessed", "stale_construction",
+            "unsealed_writer", "translation_unproven", "list_unproven", "late_edit",
+            "span_capacity", "operands_unverified", "clock_unverified", "no_execution",
+            "carry_in_unknown", "shared",
+        ][reason as usize];
+        detail(out, view, &cap.meta.label, "population", &format!(
+            "flip={},queue={},family={family},kind={},resolution={why},members={members},calls={calls},packets={packets},unknown_cardinality={unknown},substitutions={substitute},grouped={grouped},rejects={rejected}",
+            num(flip), num(queue), kind(k),
+        ));
+        if flip == U {
+            summary.untimed = true;
+        }
+        if start == U || end == U || !(start..end).contains(&flip) {
+            continue;
+        }
+        let key = (flip, queue, family.to_owned(), k);
+        let explained = reason == p::UNIQUE;
+        let ambiguous = reason == p::AMBIGUOUS;
+        let join = if explained { Join::Explained(0) } else if ambiguous { Join::Ambiguous } else { Join::Unowned };
+        let mut gap_time = 0;
+        if matches!(k, DRAW | DISPATCH) {
+            summary.unknown_cardinality |= unknown != 0;
+            if members != 0 {
+                let cover = summary.cover.entry(key.clone()).or_default();
+                let total = summary.totals.entry(k).or_default();
+                let family_cover = summary.family.entry(family.to_owned()).or_default();
+                for item in [cover, total, &mut family_cover.cover] {
+                    item.executed += members;
+                    item.explained += if explained { members } else { 0 };
+                    item.ambiguous += if ambiguous { members } else { 0 };
+                }
+                if !explained {
+                    family_cover.unchecked += members;
+                }
+            }
+        }
+        for (i, c) in row[5 + p::DISPOSITIONS..].chunks_exact(5).enumerate() {
+            let [class_members, raw, excluded, reads, unreliable] = <[u64; 5]>::try_from(c).unwrap();
+            if reads == 0 {
+                continue;
+            }
+            let class_id = TARGETS.get(i).copied().unwrap_or(U);
+            let net = raw - excluded;
+            let t = summary.classes.entry((key.clone(), class_id)).or_default();
+            t.add(net, join);
+            t.raw += u128::from(raw);
+            t.excluded += u128::from(excluded);
+            summary.untimed |= unreliable != 0;
+            detail(out, view, &cap.meta.label, "class_population", &format!(
+                "flip={flip},queue={},family={family},kind={},resolution={why},class={},members={class_members},raw_ticks={raw},excluded_ticks={excluded},net_ticks={net},clock_reads={reads},unreliable_scopes={unreliable}",
+                num(queue), kind(k), if class_id == U { "residual".to_owned() } else { class(class_id) },
+            ));
+            if class_id != U {
+                class_samples += 1;
+                summary.target.entry((k, class_id)).or_default().add(net, join);
+                summary.family.entry(family.to_owned()).or_default().target.add(net, join);
+                gap_time += u128::from(net);
+            }
+        }
+        if !explained && (members != 0 || gap_time != 0) {
+            let gap = summary.gaps.entry((queue, U, family.to_owned(), k, "recorder".into(), why.into())).or_default();
+            gap.commands += members;
+            gap.ticks += gap_time;
+        }
+    }
+    summary.untimed |= class_samples == 0;
+    summary
+}
+
 fn classify_time(cap: &Capture, lower: &Lower, report: &mut Summary, out: &mut String, view: &str) {
     let mut by_id = HashMap::new();
     let mut by_packet: HashMap<_, Vec<_>> = HashMap::new();
@@ -607,7 +687,7 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
                 r.flip, r.us, r.status
             );
         }
-        if m.producers & super::group::LOWER != 0 && super::has_accepted_edges(m.version) {
+        if m.producers & super::group::LOWER != 0 && super::has_accepted_edges(m.version) && m.version < 4 {
             for k in [DRAW, DISPATCH] {
                 let members = lower.commands.iter().filter(|c| c.kind == k && c.executed);
                 let by_execution = members.clone().filter(|c| c.execution_flip.is_some()).count();
@@ -631,7 +711,16 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
                 ));
             }
         }
-        if m.level == 1 && matches!(boot.series, Series::Normal | Series::EntryCoverage) && label == "O" {
+        if m.version == 4 {
+            if let Some((drops, rows)) = m.counter_sections.as_ref().and_then(|sections| sections.payload.population.as_ref()) {
+                detail(info, view, label, "population_loss", &drops.to_string());
+                window.summary = counter_summary(&cap, rows, info, view);
+            }
+            if m.level != 0 && m.mask == 0 {
+                let resources = resources::collect(&cap, &lower);
+                print_aux(info, view, &cap, &lower, &resources);
+            }
+        } else if m.level == 1 && matches!(boot.series, Series::Normal | Series::EntryCoverage) && label == "O" {
             let resources = resources::collect(&cap, &lower);
             window.summary = evaluate(&cap, &lower, &resources, info, view);
             print_lower(info, view, &cap, &lower);

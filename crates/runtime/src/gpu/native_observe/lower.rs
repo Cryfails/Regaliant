@@ -179,6 +179,7 @@ pub(in crate::gpu) struct Origin {
     ordinal: u64,
     graphics_sequence: u64,
     shared_packet_sequence: Option<u64>,
+    shared_clock: Option<u64>,
     incoming: Option<Incoming>,
     invocation: u64,
     effective_bytes: u64,
@@ -211,6 +212,10 @@ impl Drop for Invocation {
 impl Origin {
     pub(in crate::gpu) fn queue(self) -> u64 { self.queue }
 
+    pub(super) fn resolve_member(self, _va: u64, _bytes: u64) -> (u64, u64) {
+        (0, if self.incoming.is_some() { 1 } else { super::population::CARRY_IN_UNKNOWN })
+    }
+
     pub(in crate::gpu) fn current() -> Option<Self> {
         ORIGIN.with(Cell::get)
     }
@@ -220,7 +225,7 @@ impl Origin {
             queue: queue.into(), submit: incoming.map_or(U, |d| d.submission),
             ordinal: incoming.map_or(U, |d| d.accepted_ordinal),
             graphics_sequence: incoming.map_or(U, |d| d.graphics_sequence),
-            shared_packet_sequence: None, incoming, invocation: U, effective_bytes: 0,
+            shared_packet_sequence: None, shared_clock: None, incoming, invocation: U, effective_bytes: 0,
             effective_start: start, base, root: 0, parent_packet: 0,
         }.invoke(base, u64::from(dwords) * 4, start, 0, 0)
     }
@@ -238,8 +243,14 @@ impl Origin {
     }
 
     pub(in crate::gpu) fn for_share(mut self) -> Self {
-        self.shared_packet_sequence = Some(self.packet_sequence());
+        let raw = crate::gpu::flightrec::accepted_clock();
+        self.shared_packet_sequence = Some(if self.queue == u64::from(crate::gpu::GFX) { raw / 2 } else { U });
+        self.shared_clock = Some(raw);
         self
+    }
+
+    pub(super) fn shared_clock(self) -> Option<u64> {
+        self.shared_clock
     }
 
     pub(in crate::gpu) fn share(self, from: u64, to: u64, run: u64, part: usize) -> Invocation {

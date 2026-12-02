@@ -20200,6 +20200,8 @@ impl Exec {
     /// when it completes).
     pub(super) fn observe_execution(&mut self, kind: u64, implementation: u64, calls: u64, args: &[u64], override_record: Option<obs::execution::Record>, group: u64) -> u64 {
         obs::execution::logical(kind, implementation, calls);
+        let record = override_record.unwrap_or_else(obs::execution::Record::current);
+        obs::timing::executed(kind, implementation, calls, record.cardinality);
         let parent = obs::current();
         let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) else { return 0 };
         let _excluded = obs::timing::exclude();
@@ -20208,7 +20210,6 @@ impl Exec {
             obs::code::implementation::FILL | obs::code::implementation::CLEAR => obs::code::disposition::SUBSTITUTE,
             _ => obs::code::disposition::ACCEPTED,
         };
-        let record = override_record.unwrap_or_else(obs::execution::Record::current);
         let id = record.outcome(parent, kind, disposition, group, batch.attempt);
         batch.member(id);
         if matches!(kind, obs::code::kind::DRAW | obs::code::kind::DISPATCH) {

@@ -9866,14 +9866,15 @@ impl Cp {
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
-        if packet == 0 {
-            return self.packet_body(opcode, h, at, n, p);
-        }
-        let _scope = obs::scope(packet);
+        let _scope = (packet != 0).then(|| obs::scope(packet));
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
-        let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
-        let operands = obs::lower::Operands::new(packet);
-        let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)));
+        let _timing = obs::timing::Timer::packet(packet, kind, shared, at, (n + 1) * 4);
+        let flow = if packet == 0 {
+            self.packet_body(opcode, h, at, n, p)
+        } else {
+            let operands = obs::lower::Operands::new(packet);
+            self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)))
+        };
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),

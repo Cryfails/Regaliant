@@ -19,6 +19,7 @@ pub(crate) mod report;
 pub(crate) mod lower;
 pub(super) mod execution;
 pub(super) mod timing;
+mod population;
 pub(super) mod sync;
 pub(super) mod signature;
 pub(crate) mod upper;
@@ -1483,6 +1484,7 @@ fn start_boot(boot_level: u64) {
     let _ = STORAGE.set(Storage::new());
     let _ = REFERENCE.set(Mutex::new(Reference::new()));
     execution::init_accounts();
+    population::init();
     lower::init_submissions();
     let (revision, revision_kind) = build_revision();
     let mut changes = Vec::with_capacity(LEVEL_CHANGES);
@@ -1670,6 +1672,7 @@ pub(crate) fn profile_reset() -> bool {
         win.invalid_level = !win.reset_sequence.is_some_and(|seq| probe::start(kind, seq));
     }
     if group::effective(win.level, win.mask) & group::PRODUCERS != 0 && !win.invalid_level {
+        population::reset();
         FLIP_COUNT.store(0, Relaxed);
         REQUESTED.store(win.flips, Relaxed);
         DETAIL_FROM.store(win.reset_sequence.unwrap_or(U), Relaxed);
@@ -2137,7 +2140,14 @@ fn metadata(
     let candidate_count = reference.brackets[..9].iter().filter(|b| b.reason == 0).count() as u64;
     let storage = STORAGE.get().unwrap();
     let [submission_slots, submission_bytes, _] = lower::submission_footprint();
+    let payload = CounterPayload {
+        population: (win.effective & group::LOWER != 0).then(|| population::snapshot(win.epoch)),
+        ..CounterPayload::default()
+    };
     let mut flags = queues.incomplete;
+    if payload.losses() != 0 {
+        flags |= incomplete::DROPS;
+    }
     if win.queue_marks_full {
         flags |= incomplete::QUEUE | incomplete::DROPS;
     }
@@ -2154,7 +2164,10 @@ fn metadata(
         flags |= incomplete::LEVEL;
     }
     if win.level != 0 && win.mask == 0 {
-        flags |= incomplete::WATCH | incomplete::COUNTER_SECTIONS;
+        flags |= incomplete::WATCH;
+        if payload.missing(win.effective, win.level) != 0 {
+            flags |= incomplete::COUNTER_SECTIONS;
+        }
     }
     if !reference.ended || (!win.quiet && (candidate_count <= u64::from(win.flips)
         || !status_consistent(&win.pre_status) || !status_consistent(&win.post_status))) {
@@ -2258,7 +2271,7 @@ fn metadata(
         }
     }
     let (probe_bytes, probe_control) = probe::allocation();
-    let counter_bytes = (execution::account_bytes() + std::mem::size_of_val(&storage.writers) + probe_bytes) as u64;
+    let counter_bytes = (execution::account_bytes() + population::bytes() + std::mem::size_of_val(&storage.writers) + probe_bytes) as u64;
     let storage_control = (std::mem::size_of::<Storage>() - std::mem::size_of_val(&storage.writers)
         + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
         + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>() + probe_control) as u64;
@@ -2272,19 +2285,60 @@ fn metadata(
             write_words(&mut data, &kind.each_ref().map(|n| n.load(Relaxed)))?;
         }
     }
-    write_counter_sections(&mut data, win, control.series, entry_boot(), probe_bytes)?;
+    write_counter_sections(&mut data, win, control.series, entry_boot(), probe_bytes, &payload)?;
     Ok(data)
 }
 
-// Unimplemented required sections are explicit unknowns. The reader must
-// refuse coverage credit for this availability mask.
-pub(super) const R1D_MISSING: u64 = 0b1_1111; // spans, capacity, queues, population/repeat, watches
+#[derive(Default)]
+struct CounterPayload {
+    spans: Option<(u64, Vec<[u64; 12]>)>,
+    capacity: Option<(u64, Vec<[u64; 8]>)>,
+    queues: Option<(u64, Vec<[u64; 8]>)>,
+    population: Option<(u64, Vec<[u64; population::WIDTH]>)>,
+    repeats: Option<(u64, Vec<[u64; 12]>)>,
+    watches: Option<(u64, Vec<[u64; 12]>)>,
+}
 
-fn write_counter_sections(data: &mut Vec<u8>, win: &Window, series: Series, entry_boot: bool, probe_bytes: usize) -> std::io::Result<()> {
+impl CounterPayload {
+    fn missing(&self, effective: u32, level: u64) -> u64 {
+        let lower = effective & group::LOWER != 0;
+        let span = effective & group::UPPER != 0;
+        let watch = effective & (group::RESOURCES | group::HISTORY) != 0;
+        u64::from(span && self.spans.is_none())
+            | (u64::from(lower && self.capacity.is_none()) << 1)
+            | (u64::from(lower && self.queues.is_none()) << 2)
+            | (u64::from(lower && (self.population.is_none() || level == 2 && self.repeats.is_none())) << 3)
+            | (u64::from(watch && self.watches.is_none()) << 4)
+    }
+
+    fn losses(&self) -> u64 {
+        [
+            self.spans.as_ref().map(|s| s.0), self.capacity.as_ref().map(|s| s.0),
+            self.queues.as_ref().map(|s| s.0), self.population.as_ref().map(|s| s.0),
+            self.repeats.as_ref().map(|s| s.0), self.watches.as_ref().map(|s| s.0),
+        ].into_iter().flatten().sum()
+    }
+}
+
+fn write_optional_rows<const N: usize>(data: &mut Vec<u8>, section: &Option<(u64, Vec<[u64; N]>)>, selected: bool) -> std::io::Result<()> {
+    match section {
+        Some((lost, rows)) if selected => {
+            write_words(data, &[1, *lost, rows.len() as u64])?;
+            for row in rows {
+                write_words(data, row)?;
+            }
+        }
+        None => write_words(data, &[if selected { U } else { 0 }])?,
+        Some(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unselected native counter section")),
+    }
+    Ok(())
+}
+
+fn write_counter_sections(data: &mut Vec<u8>, win: &Window, series: Series, entry_boot: bool, probe_bytes: usize, payload: &CounterPayload) -> std::io::Result<()> {
     let selected = win.window_probe().or_else(|| {
         entry_boot.then(|| scheduled_preflight(series, win.label)).flatten()
     });
-    write_words(data, &[R1D_MISSING, u64::from(entry_boot), probe_bytes as u64, selected.map_or(0, |k| k as u64)])?;
+    write_words(data, &[payload.missing(win.effective, win.level), u64::from(entry_boot), probe_bytes as u64, selected.map_or(0, |k| k as u64)])?;
     if let Some(counts) = selected.and_then(probe::snapshot) {
         write_words(data, &[1, counts.kind as u64, counts.origin, counts.cut, u64::from(counts.complete),
             counts.unassigned, counts.boundary, counts.writers, BOUNDARY_COUNT as u64])?;
@@ -2319,6 +2373,13 @@ fn write_counter_sections(data: &mut Vec<u8>, win: &Window, series: Series, entr
             }
         }
     }
+    let lower = win.effective & group::LOWER != 0;
+    write_optional_rows(data, &payload.spans, win.effective & group::UPPER != 0)?;
+    write_optional_rows(data, &payload.capacity, lower)?;
+    write_optional_rows(data, &payload.queues, lower)?;
+    write_optional_rows(data, &payload.population, lower)?;
+    write_optional_rows(data, &payload.repeats, lower && win.level == 2)?;
+    write_optional_rows(data, &payload.watches, win.effective & (group::RESOURCES | group::HISTORY) != 0)?;
     Ok(())
 }
 
@@ -2527,12 +2588,12 @@ mod control_tests {
     fn serializes_unexercised_and_missing_preflight_separately() {
         let mut win = closed_window(1);
         let mut data = Vec::new();
-        write_counter_sections(&mut data, &win, Series::Normal, false, 0).unwrap();
-        assert_eq!(data, [R1D_MISSING, 0, 0, 0, 0, 0, 0].map(u64::to_le_bytes).concat());
+        write_counter_sections(&mut data, &win, Series::Normal, false, 0, &CounterPayload::default()).unwrap();
+        assert_eq!(data, [0u64; 13].map(u64::to_le_bytes).concat());
         win.label = "S";
         data.clear();
-        write_counter_sections(&mut data, &win, Series::Normal, true, 4_096).unwrap();
-        assert_eq!(data, [R1D_MISSING, 1, 4_096, probe::Kind::Packets as u64, U, 0, 0].map(u64::to_le_bytes).concat());
+        write_counter_sections(&mut data, &win, Series::Normal, true, 4_096, &CounterPayload::default()).unwrap();
+        assert_eq!(data, [0, 1, 4_096, probe::Kind::Packets as u64, U, 0, 0, 0, 0, 0, 0, 0, 0].map(u64::to_le_bytes).concat());
     }
 
     #[test]

@@ -125,6 +125,7 @@ pub(in crate::gpu) fn side_effect(opcode: u64, args: &[u64]) {
 }
 
 pub(in crate::gpu) fn disposition(kind: u64, result: u64) {
+    super::timing::rejected(kind);
     let parent = super::current();
     if parent != 0 {
         let _excluded = super::timing::exclude();

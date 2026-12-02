@@ -4016,7 +4016,11 @@ impl Cp {
                 let prev = self.rcs_cls;
                 self.rcs_cls = true;
                 let g = super::core2::rcsc::chunk_begin(b);
+                let price = if b == super::core2::rcsc::B_OLD_WK {
+                    super::native_pass::price::Span::begin(super::native_pass::price::WORKER)
+                } else { None };
                 let r = self.run_chunk_in(from, to, &mut split);
+                drop(price);
                 drop(g);
                 self.rcs_cls = prev;
                 r
@@ -4119,6 +4123,7 @@ impl Cp {
             self.cur_opcode = opcode;
             if self.rcs_cls {
                 super::core2::rcsc::lap(super::core2::rcsc::C_LOOP);
+                super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
             let p = |i: u64| f.rd(cur + 4 * (1 + i));
             // (Lane PASS: a title timestamp the planner wrote in stream order, data_sel 3 or 4 without an
@@ -4132,6 +4137,7 @@ impl Cp {
                     self.fence_pending = false;
                     RUN_PASSED[2].fetch_add(1, Ordering::Relaxed);
                     if self.rcs_cls {
+                        super::native_pass::price::packet_end(opcode, false);
                         super::core2::rcsc::pkt_post(opcode, false, false);
                     }
                     cur = next;
@@ -4157,6 +4163,9 @@ impl Cp {
                     self.chunk_pass(opcode, cur, &p)
                 };
                 if !ok {
+                    if self.rcs_cls {
+                        super::native_pass::price::packet_end(opcode, false);
+                    }
                     super::par::COMMANDS.fetch_add(commands, Ordering::Relaxed);
                     self.drop_ahead();
                     return Some(cur);
@@ -4168,6 +4177,7 @@ impl Cp {
                     }
                 }
                 if self.rcs_cls {
+                    super::native_pass::price::packet_end(opcode, false);
                     super::core2::rcsc::pkt_post(opcode, false, false);
                 }
                 cur = next;
@@ -4204,6 +4214,7 @@ impl Cp {
             }
             let flow = self.packet(opcode, h, cur, n, &p);
             if self.rcs_cls {
+                super::native_pass::price::packet_end(opcode, command);
                 super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
             }
             self.compile_ctx.set(None);
@@ -8427,6 +8438,7 @@ impl Cp {
         let Some(mut e) = self.exec.take() else { return false };
         if self.rcs_cls {
             super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+            super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
         }
         let taken = e.dispatch_gpu_indirect(self, args, initiator);
         self.exec = Some(e);
@@ -8456,6 +8468,7 @@ impl Cp {
         super::xwait::note_command(&self.name);
         if self.rcs_cls {
             super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+            super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
         }
         e.dispatch(self, groups, initiator);
         self.exec = Some(e);
@@ -8692,6 +8705,7 @@ impl Cp {
         e.ps_epoch = self.ps_epoch;
         if self.rcs_cls {
             super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+            super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
         }
         self.last_draw = e.draw(self, args);
         self.exec = Some(e);
@@ -8770,6 +8784,7 @@ impl Cp {
                     self.split_if_due();
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                        super::native_pass::price::lap(super::core2::rcsc::C_IND);
                     }
                     idraw_part(2, laps);
                     return std::borrow::Cow::Borrowed("drawn (repeating the draw before)");
@@ -8785,12 +8800,14 @@ impl Cp {
             self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, card: None });
             if self.rcs_cls {
                 super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                super::native_pass::price::lap(super::core2::rcsc::C_IND);
             }
             return std::mem::take(&mut self.last_draw);
         }
         self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
         if self.rcs_cls {
             super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+            super::native_pass::price::lap(super::core2::rcsc::C_IND);
         }
         std::mem::take(&mut self.last_draw)
     }
@@ -9211,7 +9228,9 @@ impl Cp {
         if !self.rcs_cls && super::core2::rcsc::want_serial(self.main_gfx, self.compute) {
             self.rcs_cls = true;
             let g = super::core2::rcsc::serial_begin();
+            let price = super::native_pass::price::Span::begin(super::native_pass::price::MAIN);
             self.run_body(addr, size);
+            drop(price);
             drop(g);
             self.rcs_cls = false;
         } else {
@@ -9705,10 +9724,13 @@ impl Cp {
             let rcs_pkt = self.rcs_cls && opcode != op::INDIRECT_BUFFER;
             if rcs_pkt {
                 super::core2::rcsc::pkt_pre_serial();
+                super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
             let flow = self.packet(opcode, h, cur, n, &p);
             if rcs_pkt {
-                super::core2::rcsc::pkt_post_serial(opcode, command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI), super::core2::rcsc::is_draw(opcode));
+                let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
+                super::native_pass::price::packet_end(opcode, command);
+                super::core2::rcsc::pkt_post_serial(opcode, command, super::core2::rcsc::is_draw(opcode));
             }
             self.wait_ctx = None;
             self.compile_ctx.set(None);
@@ -9924,6 +9946,7 @@ impl Cp {
         }
         if self.rcs_cls {
             super::core2::rcsc::lap(super::core2::rcsc::C_LOOP);
+            super::native_pass::price::lap(super::core2::rcsc::C_LOOP);
         }
         match opcode {
             op::NOP => {
@@ -10008,10 +10031,12 @@ impl Cp {
                     // (Lane RCS2: the arm's front closes before the indirect arguments begin.)
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+                        super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
                     }
                     let r = self.ind_card_single(opcode, p, native_operands);
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                        super::native_pass::price::lap(super::core2::rcsc::C_IND);
                     }
                     r
                 } else {
@@ -10064,6 +10089,7 @@ impl Cp {
                         obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                         if self.rcs_cls {
                             super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                            super::native_pass::price::lap(super::core2::rcsc::C_IND);
                         }
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
@@ -10112,6 +10138,7 @@ impl Cp {
                             let ok = sz.is_some() && self.cpu_args_base_ok(vtx_loc, inst_loc);
                             if self.rcs_cls {
                                 super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                                super::native_pass::price::lap(super::core2::rcsc::C_IND);
                             }
                             obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
                             idraw_part(1, laps);

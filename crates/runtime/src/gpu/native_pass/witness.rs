@@ -511,6 +511,7 @@ struct PendingMember {
     execution: Arc<Execution>,
     span: usize,
     value: Member,
+    price: Option<Arc<super::price::Attempt>>,
 }
 
 impl Drop for PendingMember {
@@ -576,6 +577,9 @@ impl Batch {
             .push(PendingMember {
                 execution: execution.clone(),
                 span: p.span,
+                price: if occurrence.expanded_ordinal == 0 && !value.draw.clear_substitution {
+                    super::price::attempt()
+                } else { None },
                 value,
             });
         });
@@ -586,6 +590,11 @@ impl Batch {
             return;
         }
         let _cost = TickPair::start(Group::BatchReceipt);
+        for pending in &self.members {
+            if let Some(price) = &pending.price {
+                price.settle(matches!(result, BatchDisposition::Submitted) && span::witnesses_active());
+            }
+        }
         match result {
             BatchDisposition::Submitted if span::witnesses_active() => {
                 for pending in &self.members {

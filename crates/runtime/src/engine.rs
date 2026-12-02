@@ -1910,6 +1910,55 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     e[1] += n;
 }
 
+/// Request evidence at the helper entry. The descriptor can be inaccessible
+/// to the observer, and the entry has no evidence of a completed copy.
+pub(crate) extern "sysv64" fn rb_observe_hook(regs: *const u64, _arg: u32) {
+    use crate::gpu::native_observe::{self as obs, Tag, U, code::{disposition, kind}, upper, visibility as vis};
+
+    if !obs::detail() {
+        return;
+    }
+    let r = |i: usize| unsafe { *regs.add(i) };
+    let (vs, dest, size, off) = (r(7), r(2), r(6) as u32, r(1) as u32);
+    let guest_rsp = upper::site_rsp(r(4)).unwrap_or(U);
+    let descriptor = upper::read::<16>(vs, 0).map(|bytes| {
+        let w0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let records = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        (w0 & 0xFFFF_FFFF_FFFF, ((w0 >> 48) & 0x3FFF) as u32, records)
+    });
+    let requested = descriptor.and_then(|(base, _, _)| {
+        let start = base.checked_add(u64::from(off))?;
+        start.checked_add(u64::from(size))?;
+        Some(start)
+    });
+    let request = vis::range(0, vis::READBACK, vis::HELPER_REQUEST, requested.unwrap_or(U),
+        u64::from(size), disposition::UNPROVEN);
+    if request == 0 {
+        return;
+    }
+    let (base, stride, records) = descriptor.map_or((U, U, U), |(base, stride, records)| {
+        (base, u64::from(stride), u64::from(records))
+    });
+    // V#, destination, byte offset, guest entry RSP, caller RVA, base,
+    // raw stride, record count and copied bytes.
+    obs::words(request, vis::READBACK_INPUT, &[vs, dest, u64::from(off), guest_rsp, U, base, stride, records, U]);
+    let gap = |reason| {
+        obs::emit(Tag::Gap, request, [reason, vis::READBACK, kind::HOST_HELPER, U, U,
+            requested.unwrap_or(U), u64::from(size), U]);
+    };
+
+    // The title uses at least one byte of stride and a 32-bit product.
+    // Overflow leaves the computed bound unresolved.
+    match (requested, descriptor.and_then(|(_, stride, records)| stride.max(1).checked_mul(records))) {
+        (Some(start), Some(total)) => {
+            let bytes = u64::from(size.min(total.saturating_sub(off)));
+            vis::range(request, vis::READBACK, vis::HELPER_CLAMPED, start, bytes, disposition::UNPROVEN);
+        }
+        _ => gap(if descriptor.is_none() { vis::DESCRIPTOR_UNKNOWN } else { vis::RANGE_UNKNOWN }),
+    }
+    gap(vis::RETURN_UNKNOWN);
+}
+
 /// The readback census's line (`engine report`).
 fn rb_census_line() -> String {
     if !rb_census_on() {

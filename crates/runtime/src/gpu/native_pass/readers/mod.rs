@@ -83,7 +83,7 @@ reader_groups! {
     // view_clear,
     // assembly,
     // indirect,
-    // shader,
+    shader,
 }
 
 fn site_groups() -> impl Iterator<Item = Sites> {

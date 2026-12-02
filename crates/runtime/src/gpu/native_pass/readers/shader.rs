@@ -1,5 +1,13 @@
 //! Shader declarations from the title's successful bundle registration.
 
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use super::super::game::TraceId;
+use super::sites::{Abi, Fingerprint, HookArgs};
+use super::state::{Loss, UNKNOWN_SINCE_ENABLE};
+use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value};
+
 const PIXEL: u8 = 1;
 const VERTEX: u8 = 2;
 const HEADER_BYTES: usize = 0x60;
@@ -47,6 +55,8 @@ struct Layout {
     size: u32,
     header_size: u32,
     stage: u8,
+    sh_start: u64,
+    sh_end: u64,
 }
 
 impl Layout {
@@ -65,13 +75,16 @@ impl Layout {
             return None;
         }
         header.checked_add(u64::from(header_size))?;
-        Some(Self { header, entry, size, header_size, stage })
+        let sh_start = address(data, 0x20);
+        let sh_end = sh_start.checked_add(u64::from(data[0x5c]) * 8)?;
+        Some(Self { header, entry, size, header_size, stage, sh_start, sh_end })
     }
 
     fn contains(self, ptr: u64, len: usize) -> bool {
         ptr >= self.header + HEADER_BYTES as u64
             && ptr.checked_add(len as u64).is_some_and(|end| {
                 end <= self.header + u64::from(self.header_size)
+                    && (self.sh_start == self.sh_end || end <= self.sh_start || ptr >= self.sh_end)
             })
     }
 }
@@ -285,6 +298,586 @@ fn instance_location(modifier: u64) -> u32 {
     if modifier & 0x14 == 4 { 0x8c + ((modifier >> 19) & 0x1f) as u32 } else { 0 }
 }
 
+const CREATE: u32 = 0xb8ee04;
+const CREATED: u32 = 0xb8ee0d;
+const FREE: u32 = 0xb8ef00;
+const BIND: u32 = 0x914200;
+const VERTEX_ONLY: u32 = 0x914280;
+const SLOT_UPDATE: u32 = 0x1d0cc32;
+const ISSUE_SELECTION: u32 = 0x1d10b90;
+
+const fn trace(reason: &'static str, next_rva: u32) -> TraceId {
+    TraceId { reason, next_rva }
+}
+
+const HEADER_READ: TraceId = trace("shader_header_layout_unreadable", CREATED);
+const BIND_READ: TraceId = trace("shader_bind_read_failed", BIND);
+const SLOT_INHERITED: TraceId = trace("shader_slot_generation_unproved", SLOT_UPDATE);
+const GENERATION: TraceId = trace("shader_header_generation_changed", CREATE);
+const ISSUE_UNSEEN: TraceId = trace("shader_issue_selection_unobserved", ISSUE_SELECTION);
+const ALTERNATE_SLOT: TraceId = trace("shader_alternate_slot_generation_unproved", ISSUE_SELECTION);
+const SPECIALS_READ: TraceId = trace("shader_specials_unreadable", CREATED);
+
+const WAYS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ticket {
+    header: u64,
+    epoch: u64,
+    generation: u64,
+    loss: u64,
+    way: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Creation {
+    header: u64,
+    wrapper: u64,
+    code: u64,
+    bundle: u64,
+    frame: u64,
+    epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Registration {
+    ticket: Ticket,
+    creation: Creation,
+    declaration: Option<Result<Declaration, TraceId>>,
+}
+
+struct Bucket {
+    claimed: AtomicBool,
+    entries: UnsafeCell<[Option<Registration>; WAYS]>,
+    live: [AtomicU64; WAYS],
+}
+
+// Entries are only accessed by the single successful claim. Live tickets
+// use separate atomic words and can be checked without claiming the bucket.
+unsafe impl Sync for Bucket {}
+
+struct BucketClaim<'a>(&'a AtomicBool);
+impl Drop for BucketClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Bucket {
+    const fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            entries: UnsafeCell::new([None; WAYS]),
+            live: [const { AtomicU64::new(0) }; WAYS],
+        }
+    }
+
+    fn update<R>(&self, run: impl FnOnce(&mut [Option<Registration>; WAYS]) -> R) -> Option<R> {
+        self.claimed.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        let _claim = BucketClaim(&self.claimed);
+        Some(run(unsafe { &mut *self.entries.get() }))
+    }
+}
+
+struct Registry<const N: usize> {
+    buckets: [Bucket; N],
+    sequence: AtomicU64,
+    loss: AtomicU64,
+}
+
+// Powers of two. Eight ways permit bounded collisions, even when a large
+// bundle registers many adjacent 256-byte-aligned headers.
+static REGISTRY: Registry<8192> = Registry::new();
+
+impl<const N: usize> Registry<N> {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { Bucket::new() }; N],
+            sequence: AtomicU64::new(1),
+            loss: AtomicU64::new(0),
+        }
+    }
+
+    fn bucket(&self, header: u64) -> &Bucket {
+        let key = (header >> 8).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.buckets[(key >> (64 - N.ilog2())) as usize]
+    }
+
+    fn invalidate(&self) {
+        self.loss.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn begin(&self, creation: Creation) -> Result<Ticket, Loss> {
+        let bucket = self.bucket(creation.header);
+        bucket.update(|entries| {
+            let prior = entries.iter().position(|entry| {
+                entry.is_some_and(|entry| entry.ticket.header == creation.header)
+            });
+            if prior.is_some_and(|i| entries[i].unwrap().ticket.epoch > creation.epoch) {
+                return Err(Loss::Generation);
+            }
+            let loss = self.loss.load(Ordering::Acquire);
+            let way = prior.or_else(|| entries.iter().position(|entry| {
+                entry.is_none_or(|entry| entry.ticket.epoch < creation.epoch
+                    || (entry.ticket.epoch == creation.epoch && entry.ticket.loss != loss))
+            })).ok_or(Loss::Full)?;
+            let ticket = Ticket {
+                header: creation.header, epoch: creation.epoch, loss, way: way as u8,
+                generation: self.sequence.fetch_add(1, Ordering::Relaxed),
+            };
+            bucket.live[way].store(0, Ordering::Release);
+            entries[way] = Some(Registration { ticket, creation, declaration: None });
+            Ok(ticket)
+        }).unwrap_or_else(|| {
+            self.invalidate();
+            Err(Loss::Busy)
+        })
+    }
+
+    fn publish(&self, ticket: Ticket, value: Result<Declaration, TraceId>) -> Result<(), Loss> {
+        let bucket = self.bucket(ticket.header);
+        let way = usize::from(ticket.way);
+        bucket.update(|entries| {
+            let entry = entries[way].as_mut().filter(|entry| {
+                entry.ticket == ticket && entry.declaration.is_none()
+                    && self.loss.load(Ordering::Acquire) == ticket.loss
+            }).ok_or(Loss::Generation)?;
+            entry.declaration = Some(value);
+            bucket.live[way].store(ticket.generation, Ordering::Release);
+            Ok(())
+        }).unwrap_or(Err(Loss::Busy))
+    }
+
+    fn lookup(
+        &self, header: u64, wrapper: u64, epoch: u64,
+    ) -> Result<(Ticket, Declaration), TraceId> {
+        self.bucket(header).update(|entries| {
+            let entry = entries.iter().flatten().find(|entry| {
+                entry.ticket.header == header && entry.ticket.epoch == epoch
+            }).ok_or(TraceId { next_rva: CREATE, ..UNKNOWN_SINCE_ENABLE })?;
+            if entry.ticket.loss != self.loss.load(Ordering::Acquire) {
+                return Err(trace("shader_registry_observation_lost", CREATE));
+            }
+            if entry.creation.wrapper != wrapper {
+                return Err(trace("shader_wrapper_mismatch", BIND));
+            }
+            let declaration = entry.declaration.ok_or(trace("shader_create_incomplete", CREATED))??;
+            Ok((entry.ticket, declaration))
+        }).unwrap_or(Err(trace("shader_registry_lookup_busy", BIND)))
+    }
+
+    fn current(&self, ticket: Ticket) -> bool {
+        self.bucket(ticket.header).live[usize::from(ticket.way)].load(Ordering::Acquire)
+            == ticket.generation && self.loss.load(Ordering::Acquire) == ticket.loss
+    }
+
+    fn retire(&self, header: u64, wrapper: u64, bundle: u64, epoch: u64) -> Result<(), Loss> {
+        let bucket = self.bucket(header);
+        bucket.update(|entries| {
+            if let Some((way, entry)) = entries.iter_mut().enumerate().find(|(_, entry)| {
+                entry.is_some_and(|entry| {
+                    entry.ticket.header == header && entry.ticket.epoch == epoch
+                        && entry.creation.bundle == bundle && entry.creation.wrapper == wrapper
+                })
+            }) {
+                bucket.live[way].store(0, Ordering::Release);
+                *entry = None;
+            }
+        }).ok_or(Loss::Busy)
+    }
+}
+
+thread_local! {
+    static PENDING: Cell<Option<(Creation, Ticket)>> = const { Cell::new(None) };
+}
+
+fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    PENDING.set(None);
+    let frame = args.gpr(5);
+    let creation = Creation {
+        header: args.gpr(6), wrapper: args.gpr(7), code: args.gpr(2), frame, epoch: args.epoch,
+        // The loader saves its bundle object here at +b8ed88.
+        bundle: frame.checked_sub(0x48).and_then(|at| capture.read(at))
+            .map(u64::from_le_bytes).unwrap_or(0),
+    };
+    if creation.bundle == 0 || creation.header == 0 || creation.wrapper == 0 || creation.code == 0 {
+        REGISTRY.invalidate();
+        return Err(Loss::MissedObservation.into());
+    }
+    let ticket = REGISTRY.begin(creation)?;
+    PENDING.set(Some((creation, ticket)));
+    Ok(())
+}
+
+fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let Some((creation, ticket)) = PENDING.take().filter(|(creation, _)| {
+        creation.header == args.gpr(12) && creation.frame == args.gpr(5)
+            && creation.epoch == args.epoch
+    }) else {
+        REGISTRY.invalidate();
+        return Err(Loss::MissedObservation.into());
+    };
+    let checked = || {
+        let output = u64::from_le_bytes(capture.read(creation.wrapper)?);
+        if output != ticket.header {
+            return None;
+        }
+        let data = capture.read(ticket.header)?;
+        let layout = Layout::decode(ticket.header, &data)?;
+        // R15D is the header extent actually copied by this loader.
+        if layout.entry != creation.code || u64::from(layout.header_size) > args.gpr(15) {
+            return None;
+        }
+        Some(Declaration::read(layout, &data, &|at, out| capture.copy(at, out)))
+    };
+    REGISTRY.publish(ticket, checked().ok_or(HEADER_READ))?;
+    Ok(())
+}
+
+fn retire_bundle(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let bundle = args.gpr(7);
+    let retire = || {
+        let bounds = capture.read::<16>(bundle.checked_add(0x60)?).filter(|_| bundle != 0)?;
+        let mut wrapper = address(&bounds, 0);
+        let end = address(&bounds, 8);
+        let len = end.checked_sub(wrapper)?;
+        if len & 0xf != 0 || len > 4096 * 16 {
+            return None;
+        }
+        while wrapper < end {
+            let header = u64::from_le_bytes(capture.read(wrapper)?);
+            if header != 0 {
+                REGISTRY.retire(header, wrapper, bundle, args.epoch).ok()?;
+            }
+            wrapper += 16;
+        }
+        Some(())
+    };
+    if retire().is_none() {
+        REGISTRY.invalidate();
+        return Err(Loss::MissedObservation.into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bound {
+    ticket: Ticket,
+    entry: u64,
+    size: u32,
+    user_range: Option<UserRange>,
+    modifier: Option<u64>,
+    pairs: HeaderPairs,
+}
+
+type Binding = FieldState<Option<Bound>>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct State {
+    vertex: Binding,
+    pixel: Binding,
+    interpolation: Option<Interpolation>,
+    selected: FieldState<()>,
+    bind_at: u64,
+}
+
+const CB_STAGES: u64 = 0x38;
+const STRIDE: u64 = 0x70;
+const PRIMARY_SLOT: u8 = 2;
+const PIXEL_SLOT: u8 = 1;
+const SELECTOR: u64 = CB_STAGES + 0x1a8;
+
+fn load_stage(capture: &Capture<State>, epoch: u64, wrapper: u64, stage: u8) -> (Binding, Option<Semantics>) {
+    let load = || {
+        let header = u64::from_le_bytes(capture.read(wrapper).ok_or(BIND_READ)?);
+        if header == 0 {
+            return Ok(None);
+        }
+        let (ticket, declaration) = REGISTRY.lookup(header, wrapper, epoch)?;
+        let data = capture.read(header).ok_or(HEADER_READ)?;
+        let layout = Layout::decode(header, &data).ok_or(HEADER_READ)?;
+        if layout.stage != stage {
+            return Err(trace("shader_stage_kind_mismatch", BIND));
+        }
+        if layout != declaration.layout || !REGISTRY.current(ticket) {
+            return Err(GENERATION);
+        }
+        Ok(Some((Bound {
+            ticket, entry: layout.entry, size: layout.size, user_range: declaration.user_range,
+            modifier: declaration.modifier, pairs: declaration.pairs,
+        }, declaration.semantics)))
+    };
+    match load() {
+        Ok(Some((stage, semantics))) => (FieldState::Read(Some(stage)), semantics),
+        Ok(None) => (FieldState::Read(None), None),
+        Err(why) => (FieldState::Unreadable(why), None),
+    }
+}
+
+fn cache_hit(read: &Read<'_>, encoder: u64, vertex: u64, pixel: u64) -> Option<bool> {
+    let flags = bytes::<7>(read, encoder, 8)?;
+    if flags[0] & 1 != 0 || flags[6] & 2 != 0 {
+        return Some(false);
+    }
+    let cached = bytes::<16>(read, encoder, 0x1b0)?;
+    Some(address(&cached, 0) == pixel && address(&cached, 8) == vertex)
+}
+
+fn slot_header(read: &Read<'_>, cb: u64, slot: u8) -> Option<u64> {
+    bytes(read, cb, CB_STAGES + u64::from(slot) * STRIDE).map(u64::from_le_bytes)
+}
+
+fn rebind(before: Option<u64>, prior: Binding, next: Binding) -> Binding {
+    match next {
+        // The slot update itself skips equal header pointers. A new lifetime
+        // at the same address needs proof of a write rather than that equality.
+        FieldState::Read(Some(next)) if before == Some(next.ticket.header) => match prior {
+            FieldState::Read(Some(prior)) if prior.ticket == next.ticket => FieldState::Read(Some(prior)),
+            _ => FieldState::Unreadable(SLOT_INHERITED),
+        },
+        FieldState::Read(Some(_)) if before.is_none() => FieldState::Unreadable(BIND_READ),
+        _ => next,
+    }
+}
+
+fn confirm(binding: Binding, header: Option<u64>) -> Binding {
+    match (binding, header) {
+        (FieldState::Read(bound), read) if read != Some(bound.map_or(0, |b| b.ticket.header)) => {
+            FieldState::Unreadable(SLOT_INHERITED)
+        }
+        (FieldState::Unseen, Some(0)) => FieldState::Read(None),
+        (FieldState::Unseen, Some(_)) => {
+            FieldState::Unreadable(TraceId { next_rva: CREATE, ..UNKNOWN_SINCE_ENABLE })
+        }
+        (FieldState::Unseen, None) => FieldState::Unreadable(BIND_READ),
+        _ => binding,
+    }
+}
+
+fn select_primary(read: &Read<'_>, cb: u64) -> FieldState<()> {
+    match bytes::<1>(read, cb, SELECTOR) {
+        Some([selector]) if selector | 2 == PRIMARY_SLOT => FieldState::Read(()),
+        Some(_) => FieldState::Unreadable(ALTERNATE_SLOT),
+        None => FieldState::Unreadable(ISSUE_UNSEEN),
+    }
+}
+
+fn bind(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let (encoder, vertex, pixel) = (args.gpr(7), args.gpr(6), args.gpr(2));
+    let vertex_only = args.site == u64::from(VERTEX_ONLY);
+    let read = |at, out: &mut [u8]| capture.copy(at, out);
+    let hit = if vertex_only { Some(false) } else { cache_hit(&read, encoder, vertex, pixel) };
+    let cb = bytes(&read, encoder, 0).map(u64::from_le_bytes).unwrap_or(0);
+    let old_vertex = (cb != 0).then(|| slot_header(&read, cb, PRIMARY_SLOT)).flatten();
+    let old_pixel = (cb != 0 && !vertex_only).then(|| slot_header(&read, cb, PIXEL_SLOT)).flatten();
+    match hit {
+        None => capture.apply(encoder, |s, sequence| {
+            *s = State {
+                vertex: FieldState::Unreadable(BIND_READ), pixel: FieldState::Unreadable(BIND_READ),
+                bind_at: sequence, ..State::default()
+            };
+        }),
+        Some(true) => {
+            let selected = select_primary(&read, cb);
+            capture.apply(encoder, |s, sequence| {
+                // A hit never reads either wrapper. Preserve effective null
+                // PS, even when the outer cache still has an old PS wrapper.
+                let vs = confirm(s.vertex, old_vertex);
+                let ps = confirm(s.pixel, old_pixel);
+                if vs != s.vertex || ps != s.pixel {
+                    s.interpolation = None;
+                }
+                s.vertex = vs;
+                s.pixel = ps;
+                s.selected = selected;
+                s.bind_at = sequence;
+            })
+        }
+        Some(false) => {
+            let (vs, outputs) = load_stage(capture, args.epoch, vertex, VERTEX);
+            let (ps, inputs) = if vertex_only { (FieldState::Read(None), None) } else {
+                load_stage(capture, args.epoch, pixel, PIXEL)
+            };
+            capture.apply(encoder, |s, sequence| {
+                let vertex = rebind(old_vertex, s.vertex, vs);
+                let pixel = rebind(old_pixel, s.pixel, ps);
+                let interpolation = match (vertex, pixel) {
+                    (FieldState::Read(Some(_)), FieldState::Read(Some(_))) => {
+                        outputs.zip(inputs).map(|(vs, ps)| interpolation(vs, ps))
+                    }
+                    _ => None,
+                };
+                *s = State {
+                    vertex, pixel, interpolation,
+                    // +1d0ed60 installs slot 2 and clears slot 3 for this pair.
+                    selected: FieldState::Read(()), bind_at: sequence,
+                };
+            })
+        }
+    }
+}
+
+const fn fingerprint(rva: u32, len: usize, hash: u64) -> Fingerprint {
+    Fingerprint { rva: rva as u64, len, hash }
+}
+
+const fn hook(
+    rva: u32, len: usize, hash: u64,
+    handler: fn(&HookArgs<'_>, &Capture<State>) -> Result<(), CaptureFailure>,
+) -> ReaderSite<State> {
+    ReaderSite {
+        code: fingerprint(rva, len, hash),
+        abi: Abi { xmm: 0, prologue_stack_bytes: 0 },
+        handler,
+    }
+}
+
+pub(super) const SITES: &[ReaderSite<State>] = &[
+    hook(CREATE, 5, 0xf31fec8eb185e615, stamp),
+    hook(CREATED, 7, 0x25f7c451254f429f, registered),
+    hook(FREE, 6, 0x83070935aae6d2c9, retire_bundle),
+    hook(BIND, 6, 0x82d75a35aabe38aa, bind),
+    hook(VERTEX_ONLY, 6, 0x82d75b35aabe3a5d, bind),
+];
+
+// Install these only with independently gated diagnostic subscribers.
+// The ordinary reader arm in this revision enables every hook in SITES.
+pub(super) const DIAGNOSTIC_SITES: &[Fingerprint] = &[
+    fingerprint(SLOT_UPDATE, 6, 0xa2a1eef510af3339),
+    fingerprint(ISSUE_SELECTION, 7, 0x0ecf3a41a7380345),
+];
+
+pub(super) const CALLERS: &[Fingerprint] = &[
+    fingerprint(0xb8ed80, 14, 0x670c2c203bf8dcac), // loader frame's bundle local
+    fingerprint(0xb8edcf, 95, 0xebcd7690d59facac), // H, create ABI and success branch
+    fingerprint(FREE, 57, 0x9a3a10c7131be44a), // wrapper bounds and release
+    fingerprint(BIND, 125, 0x5ff942dd5bdbbf91),
+    fingerprint(VERTEX_ONLY, 62, 0xdfeadae2baf502f4),
+    fingerprint(0xa84de0, 79, 0xc0ba30eccd8c0ff6), // game binds within a material run
+    fingerprint(0x1d0ed60, 75, 0x84a08392e67e0ae3), // slots 1, 2 and 3
+    fingerprint(0x1d0cbf0, 72, 0xa45e1911bf0e2480), // same-address slot skip
+    fingerprint(0x1d0f040, 10, 0x89d79db05199e749), // title's slot selector
+    fingerprint(0x1d10b70, 49, 0xa1c6aee6195f7c5b), // selected modifier source
+    fingerprint(0x1d0a820, 25, 0xeee2fed87b65659a), // start-instance slot rule
+    fingerprint(0xad8f00, 22, 0x7c556152545c744e), // family modifier-to-issue call
+];
+
+pub(super) fn capture(
+    site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
+) -> Result<(), CaptureFailure> {
+    (site.handler)(args, capture)
+}
+
+const fn leaf(name: &'static str, next_rva: u32, lower: LowerLeaf) -> Field {
+    Field { name, source: Source::Title, slot: None, face: None, next_rva, lower, resolve: None }
+}
+
+const fn missing(name: &'static str, next_rva: u32, witness: &'static str) -> Field {
+    leaf(name, next_rva, LowerLeaf::Missing(witness))
+}
+
+pub(super) const FIELDS: &[Field] = &[
+    missing("stage.vertex", BIND, "no_vertex_stage_receipt"),
+    missing("stage.pixel", BIND, "no_pixel_stage_receipt"),
+    missing("stage.vertex.size", CREATED, "no_vertex_extent_receipt"),
+    missing("stage.pixel.size", CREATED, "no_pixel_extent_receipt"),
+    missing("spec.vertex", CREATED, "no_vertex_specialization_receipt"),
+    missing("spec.pixel", CREATED, "no_pixel_specialization_receipt"),
+    missing("spec.vertex.user_sgprs", CREATED, "no_vertex_user_range_receipt"),
+    missing("spec.pixel.user_sgprs", CREATED, "no_pixel_user_range_receipt"),
+    missing("spec.pixel.interpolation", BIND, "no_paired_semantics_receipt"),
+    missing("spec.pixel.mrt_number_class", 0x912080, "no_mrt_number_class_receipt"),
+    missing("spec.pixel.early_ok", 0x911ab0, "no_early_ok_receipt"),
+    missing("argument.modifier", ISSUE_SELECTION, "no_argument_modifier_receipt"),
+    leaf("argument.instance_location", ISSUE_SELECTION, LowerLeaf::InstanceLocation),
+    // Witness same origin. Hold these values behind a named gap until the
+    // shared renderer can print their header-pair class and annotation.
+    missing("spec.vertex.wave_size", CREATED, "shader_header_pair_same_origin"),
+    missing("spec.pixel.wave_size", CREATED, "shader_header_pair_same_origin"),
+    missing("spec.pixel.input_address", CREATED, "shader_header_pair_same_origin"),
+    missing("spec.pixel.color_export_formats", CREATED, "shader_header_pair_same_origin"),
+    missing("spec.pixel.early_tests", CREATED, "shader_header_pair_same_origin"),
+    missing("spec.pixel.export_kinds", CREATED, "shader_header_pair_same_origin"),
+];
+
+fn unreadable(reason: &'static str, site: u32) -> FieldState<Value> {
+    FieldState::Unreadable(trace(reason, site))
+}
+
+fn header_pair(present: bool) -> FieldState<Value> {
+    if present {
+        unreadable("header_pair_reporting_unavailable", CREATED)
+    } else {
+        unreadable("shader_header_pair_not_readable", CREATED)
+    }
+}
+
+pub(super) fn project(
+    field: &Field, state: Option<&State>, member: &FrozenMember<'_>,
+) -> FieldState<Value> {
+    let Some(state) = state else { return FieldState::Unseen };
+    let name = field.name;
+    let pixel = name.starts_with("stage.pixel") || name.starts_with("spec.pixel");
+    let stage = if pixel { state.pixel } else { state.vertex };
+    let bound = match stage {
+        FieldState::Read(Some(bound)) if REGISTRY.current(bound.ticket) => bound,
+        FieldState::Read(Some(_)) => return FieldState::Unreadable(GENERATION),
+        FieldState::Read(None) if name == "stage.pixel" => return FieldState::Read(Value::Address(0)),
+        FieldState::Read(None) => return unreadable("no_bound_shader_stage", field.next_rva),
+        FieldState::Unreadable(why) => return FieldState::Unreadable(why),
+        _ => return FieldState::Unseen,
+    };
+    if !pixel {
+        // Between the material setter and issue, this child sets root,
+        // index and stencil state. No slot selection is changed there.
+        // A pre-walk binding needs its own issue-side receipt.
+        if state.bind_at <= member.entry.sequence {
+            return FieldState::Unreadable(ISSUE_UNSEEN);
+        }
+        match state.selected {
+            FieldState::Read(()) => {}
+            FieldState::Unreadable(why) => return FieldState::Unreadable(why),
+            _ => return FieldState::Unreadable(ISSUE_UNSEEN),
+        }
+    }
+    match name {
+        "stage.vertex" | "stage.pixel" => FieldState::Read(Value::Address(bound.entry)),
+        "stage.vertex.size" | "stage.pixel.size" => FieldState::Read(Value::U32(bound.size)),
+        "spec.vertex" | "spec.pixel" => unreadable("shader_resource_versions_unproved", 0x9819d0),
+        "spec.vertex.user_sgprs" | "spec.pixel.user_sgprs" => bound.user_range
+            .map_or(FieldState::Unreadable(SPECIALS_READ), |range| FieldState::Read(Value::U32(u32::from(range.end)))),
+        "spec.pixel.interpolation" => {
+            let proved_vertex = state.bind_at > member.entry.sequence
+                && matches!(state.selected, FieldState::Read(()))
+                && matches!(state.vertex, FieldState::Read(Some(v)) if REGISTRY.current(v.ticket));
+            if proved_vertex && state.interpolation.is_some() {
+                unreadable("shader_interpolation_value_unavailable", BIND)
+            } else {
+                unreadable("shader_semantic_pair_unproved", BIND)
+            }
+        }
+        "spec.pixel.mrt_number_class" => unreadable("shader_mrt_number_class_unproved", 0x912080),
+        "spec.pixel.early_ok" => unreadable("shader_early_ok_state_unproved", 0x911ab0),
+        "argument.modifier" => match bound.modifier {
+            Some(modifier) => u32::try_from(modifier).map_or_else(
+                |_| unreadable("shader_modifier_value_requires_u64", ISSUE_SELECTION),
+                |modifier| FieldState::Read(Value::U32(modifier)),
+            ),
+            None => FieldState::Unreadable(SPECIALS_READ),
+        },
+        "argument.instance_location" => bound.modifier.map_or(
+            FieldState::Unreadable(SPECIALS_READ),
+            |modifier| FieldState::Read(Value::U32(instance_location(modifier))),
+        ),
+        "spec.vertex.wave_size" | "spec.pixel.wave_size" => header_pair(bound.pairs.wave.is_some()),
+        "spec.pixel.input_address" => header_pair(bound.pairs.input_address.is_some()),
+        "spec.pixel.color_export_formats" => header_pair(bound.pairs.color_formats.is_some()),
+        "spec.pixel.early_tests" => header_pair(bound.pairs.early_tests.is_some()),
+        "spec.pixel.export_kinds" => header_pair(bound.pairs.exports.is_some()),
+        _ => unreadable("shader_field_unrecognized", field.next_rva),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +909,7 @@ mod tests {
             h.put(0x44, 0x180);
             h.0[0x58] = 0x30;
             h.0[0x5a] = stage;
+            h.0[0x5c] = 2;
             h.0[SPECIALS + 0x16] = if stage == VERTEX { 3 } else { 2 };
             if stage == VERTEX {
                 h.put(SPECIALS + 8, VS_WAVE);
@@ -438,6 +1032,9 @@ mod tests {
         assert_eq!(ps.decode().unwrap().pairs.wave, Some(64));
         ps.0[0x5b] = u8::MAX;
         assert_eq!(ps.decode().unwrap().pairs, HeaderPairs::default());
+        ps.0[0x5b] = 2;
+        ps.ptr(0x18, SH);
+        assert_eq!(ps.decode().unwrap().pairs, HeaderPairs::default());
         ps.ptr(0x10, A + 0x100);
         assert!(ps.decode().is_none());
     }
@@ -476,5 +1073,82 @@ mod tests {
         let missing = interpolation(vs.decode().unwrap().semantics.unwrap(), ps);
         assert_eq!(missing.slots[0].location, None);
         assert_eq!(missing.slots[0].default_value, 1);
+    }
+
+    fn creation(epoch: u64) -> Creation {
+        Creation { header: H, wrapper: 0x8000, code: A, bundle: 0x9000, frame: 0xa000, epoch }
+    }
+
+    fn bound(ticket: Ticket, declaration: Declaration) -> Bound {
+        Bound {
+            ticket, entry: declaration.layout.entry, size: declaration.layout.size,
+            user_range: declaration.user_range, modifier: declaration.modifier, pairs: declaration.pairs,
+        }
+    }
+
+    #[test]
+    fn recreation_retires_only_the_matching_generation() {
+        let book = Registry::<4>::new();
+        let first = creation(1);
+        let old = book.begin(first).unwrap();
+        let original = Header::new(VERTEX).decode().unwrap();
+        assert_eq!(book.lookup(H, first.wrapper, 1).unwrap_err().reason, "shader_create_incomplete");
+        book.publish(old, Ok(original)).unwrap();
+        assert!(book.current(old));
+        assert_eq!(book.lookup(H, first.wrapper, 1).unwrap(), (old, original));
+        assert_eq!(book.lookup(H, first.wrapper, 2).unwrap_err().reason, "unknown_since_enable");
+        book.retire(H, first.wrapper, first.bundle + 16, 1).unwrap();
+        assert!(book.current(old));
+        book.retire(H, first.wrapper, first.bundle, 1).unwrap();
+        assert!(!book.current(old));
+
+        let new = book.begin(first).unwrap();
+        let mut header = Header::new(VERTEX);
+        header.ptr(SPECIALS + 0x18, (7 << 19) | 4);
+        let updated = header.decode().unwrap();
+        assert_ne!(old.generation, new.generation);
+        assert_eq!(book.publish(old, Ok(original)), Err(Loss::Generation));
+        book.publish(new, Ok(updated)).unwrap();
+        assert_eq!(book.lookup(H, first.wrapper, 1).unwrap(), (new, updated));
+        assert_eq!(
+            rebind(Some(H), FieldState::Read(Some(bound(old, original))), FieldState::Read(Some(bound(new, updated)))),
+            FieldState::Unreadable(SLOT_INHERITED),
+        );
+        assert!(book.current(new));
+        assert!(!book.current(old));
+    }
+
+    #[test]
+    fn cache_hit_does_not_resurrect_a_pixel_stage_after_vertex_only() {
+        let mut data = [0; 0x1c0];
+        let (vertex_wrapper, stale_pixel_wrapper) = (0x8000u64, 0x8010u64);
+        data[0x1b0..0x1b8].copy_from_slice(&stale_pixel_wrapper.to_le_bytes());
+        data[0x1b8..0x1c0].copy_from_slice(&vertex_wrapper.to_le_bytes());
+        let read = |at: u64, out: &mut [u8]| {
+            let start = usize::try_from(at.checked_sub(0x1000)?).ok()?;
+            let end = start.checked_add(out.len())?;
+            out.copy_from_slice(data.get(start..end)?);
+            Some(())
+        };
+        assert_eq!(cache_hit(&read, 0x1000, vertex_wrapper, stale_pixel_wrapper), Some(true));
+        let null_ps = rebind(None, FieldState::Unseen, FieldState::Read(None));
+        assert_eq!(confirm(null_ps, Some(0)), FieldState::Read(None));
+        assert_eq!(confirm(null_ps, Some(H)), FieldState::Unreadable(SLOT_INHERITED));
+        assert_eq!(confirm(null_ps, None), FieldState::Unreadable(SLOT_INHERITED));
+        assert_eq!(confirm(FieldState::Unseen, Some(0)), FieldState::Read(None));
+        assert_eq!(confirm(FieldState::Unseen, Some(H)),
+            FieldState::Unreadable(TraceId { next_rva: CREATE, ..UNKNOWN_SINCE_ENABLE }));
+    }
+
+    #[test]
+    fn primary_selection_needs_a_read_and_distinguishes_alternate_slot() {
+        let read = |selected| move |at: u64, out: &mut [u8]| {
+            assert_eq!(at, 0x1000 + SELECTOR);
+            out.copy_from_slice(&[selected]);
+            Some(())
+        };
+        assert_eq!(select_primary(&read(0), 0x1000), FieldState::Read(()));
+        assert_eq!(select_primary(&read(1), 0x1000), FieldState::Unreadable(ALTERNATE_SLOT));
+        assert_eq!(select_primary(&|_, _| None, 0x1000), FieldState::Unreadable(ISSUE_UNSEEN));
     }
 }

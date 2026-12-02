@@ -5,8 +5,10 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
-use super::game::{GameField, GameMemory, GameScope, WalkInputs, read_walk};
-use super::predict::{GameMaps, PredictedWalk, predict};
+use super::game::{
+    GameField, GameMemory, GameScope, IndexCache, WalkInputs, read_index_cache, read_walk,
+};
+use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
 use super::report;
 use crate::mem::{MAP_GEN, copy_checked_diagnostic};
 
@@ -338,6 +340,7 @@ struct Open {
     draw: u64,
     reset: u64,
     cursor: Cursor,
+    index_cache: GameField<IndexCache>,
     stamp: WalkStamp,
     _active: Active,
 }
@@ -763,6 +766,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         draw,
         reset,
         cursor,
+        index_cache: read_index_cache(&memory, cursor.encoder),
         stamp,
         _active: active,
     };
@@ -852,7 +856,13 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
         inputs: read_walk(&game, &memory),
     };
     accept_walk(&open.stamp, &stamp)?;
-    let predicted = predict(&stamp.inputs, &GameMaps);
+    let cache = open.index_cache.get().ok().copied();
+    let verified_cache = cache.filter(|start| {
+        read_index_cache(&memory, end.encoder)
+            .get()
+            .is_ok_and(|finish| start.force == finish.force)
+    });
+    let predicted = predict_with_cache(&stamp.inputs, &GameMaps, verified_cache);
     let bytes = open.cursor.up..end.up;
     book.count(CLOSED, 1);
     book.count(CANDIDATES, member_count(&predicted));

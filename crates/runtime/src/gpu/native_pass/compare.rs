@@ -232,23 +232,33 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         let base = arg.base().get().copied();
         let offset = Ok(u64::from(arg.byte_offset()));
         let gap = WitnessField::Missing(WitnessGap::NoMember);
-        // The accepted extent and singleton identity establish correspondence
-        // on their own. Neither tested operand is used to choose the member.
-        for (index, (game, witness)) in [
+        let index_input = member.index();
+        let actual = |value: Option<u64>| value.map_or_else(|| gap.clone(), WitnessField::Resolved);
+        // The accepted extent and singleton establish correspondence on their
+        // own. None of these operands selects a lower record.
+        for (index, game, witness) in [
+            (0, base, actual(paired.map(|m| m.operands.base))),
             (
-                base,
-                paired.map_or_else(|| gap.clone(), |m| WitnessField::Resolved(m.operands.base)),
-            ),
-            (
+                1,
                 offset,
-                paired.map_or(gap, |m| {
-                    WitnessField::Resolved(u64::from(m.operands.offset))
-                }),
+                actual(paired.map(|m| u64::from(m.operands.offset))),
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+            (
+                20,
+                index_input.base.get().copied(),
+                actual(paired.map(|m| m.operands.index_base)),
+            ),
+            (
+                21,
+                index_input.count.get().map(|&v| u64::from(v)),
+                actual(paired.map(|m| u64::from(m.operands.index_count))),
+            ),
+            (
+                22,
+                index_input.width.get().map(|&v| u64::from(v)),
+                actual(paired.and_then(|m| m.operands.index_width.map(u64::from))),
+            ),
+        ] {
             leaves[index] = match (game, witness) {
                 (Err(trace), _) => {
                     out.trace[index].get_or_insert(trace);

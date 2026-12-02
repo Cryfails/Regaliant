@@ -726,7 +726,10 @@ sysv! {
         let v = (index_type & 3) | ((policy & 3) << 6) | ((disable_packing & 1) << 14);
         emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v])
     }
-    fn sceAgcDcbSetIndexBuffer(cb: u64, addr: u64) -> u64 { emit(cb, &[hdr(op::INDEX_BASE, 2, DCB), lo(addr) & !1, hi(addr)]) }
+    fn sceAgcDcbSetIndexBuffer(cb: u64, addr: u64) -> u64 {
+        let addr = crate::gpu::desc::index_buffer_address(addr);
+        emit(cb, &[hdr(op::INDEX_BASE, 2, DCB), lo(addr), hi(addr)])
+    }
     fn sceAgcDcbSetIndexBufferGetSize() -> u64 { 12 }
     fn sceAgcDcbSetIndexCount(cb: u64, n: u32) -> u64 { emit(cb, &[hdr(op::INDEX_BUFFER_SIZE, 1, DCB), n]) }
     fn sceAgcDcbSetIndexCountGetSize() -> u64 { 8 }

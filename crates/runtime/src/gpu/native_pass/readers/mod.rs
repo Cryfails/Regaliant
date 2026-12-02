@@ -81,7 +81,7 @@ reader_groups! {
     // blend,
     // raster_depth,
     // view_clear,
-    // assembly,
+    assembly,
     // indirect,
     // shader,
 }

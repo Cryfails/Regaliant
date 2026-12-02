@@ -53,9 +53,13 @@ impl Fixture {
     }
 
     fn signature(&mut self, tick: u64, id: u64, part: u64, value: u64) {
-        let subtype = if part == 0 { code::words::PIPELINE_KEY } else { code::words::BOUND_SET };
-        let definition = self.words(tick, id, subtype, &[value]);
-        self.row(tick + 1, Tag::Signature, id, [part, definition, 0xdead, 0xbeef, 1, 1, 0, U]);
+        let (component, definition, slots) = if part == 0 {
+            let pipe = self.words(tick, id, code::words::PIPELINE_KEY, &[value]);
+            (code::signature::PROGRAM, self.words(tick, id, code::words::PROGRAM, &[0, pipe]), U)
+        } else {
+            (code::signature::BOUND, self.words(tick, id, code::words::BOUND_SET, &[0]), 0)
+        };
+        self.row(tick + 1, Tag::Signature, id, [component, definition, 0xdead, 0xbeef, 1, slots, 0, U]);
     }
 }
 

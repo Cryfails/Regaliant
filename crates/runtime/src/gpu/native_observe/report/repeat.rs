@@ -117,9 +117,33 @@ struct Signatures {
     collisions: BTreeSet<(usize, u64, u64)>,
 }
 
+// Expand capture-local references before comparing across writers or flips.
+fn program_words(cap: &Capture, id: u64) -> Option<Vec<u64>> {
+    let refs = cap.definition(id, code::words::PROGRAM)?;
+    let (&n, rest) = refs.split_first()?;
+    let (&pipeline, stages) = rest.split_last()?;
+    if n > 16 || stages.len() != 2 * n as usize { return None; }
+    let mut body = vec![n];
+    for stage in stages.chunks_exact(2) {
+        body.push(stage[0]);
+        if stage[1] == 0 {
+            body.push(0);
+            continue;
+        }
+        let kind = cap.get(stage[1])?.w[0];
+        if !matches!(kind, code::words::STAGE_KEY | code::words::GENERATED_STAGE) { return None; }
+        let key = cap.definition(stage[1], kind)?;
+        body.extend([kind, key.len() as u64]);
+        body.extend(key);
+    }
+    body.extend(cap.definition(pipeline, code::words::PIPELINE_KEY)?);
+    Some(body)
+}
+
 impl Signatures {
     fn read(&mut self, cap: &Capture, cmd: &Command, part: usize) -> Option<usize> {
-        let mut rows = cap.children(cmd.id, Tag::Signature).filter(|r| r.w[0] == part as u64);
+        let component = [code::signature::PROGRAM, code::signature::BOUND][part];
+        let mut rows = cap.children(cmd.id, Tag::Signature).filter(|r| r.w[0] == component);
         let row = rows.next()?;
         if rows.next().is_some() {
             return None;
@@ -128,14 +152,15 @@ impl Signatures {
         if definition == U || flags != 1 || path == U || (part == 1 && count == U) {
             return None;
         }
-        let subtype = if part == 0 { code::words::PIPELINE_KEY } else { code::words::BOUND_SET };
         let key = (part, definition, path, count);
         let id = if let Some(&value) = self.definitions.get(&key) {
             value?
         } else {
-            let body = cap
-                .definition(definition, subtype)
-                .filter(|w| !w.contains(&U) && (!w.is_empty() || (part == 1 && count == 0)))
+            let body = if part == 0 {
+                program_words(cap, definition)
+            } else {
+                cap.definition(definition, code::words::BOUND_SET).filter(|w| count == 0 && w.as_slice() == [0])
+            }
                 .map(|mut words| {
                     if part == 1 {
                         words.insert(0, count);

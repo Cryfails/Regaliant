@@ -299,7 +299,7 @@ impl CallerWitness {
     }
 
     pub(crate) fn totals(&self) -> [u64; 3] {
-        [self.ticks, self.steps, self.count as u64]
+        [self.ticks, self.steps, u64::from(self.writer_rva != U)]
     }
 
     pub(crate) fn span(&self, cb: u64, begin: u64, end: u64, kind: u64, written: bool) -> (u64, [u64; 8]) {

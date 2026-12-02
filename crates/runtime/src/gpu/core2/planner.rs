@@ -68,6 +68,9 @@ struct Entry {
     cdist: u32,
     cfresh: bool,
     ep: u64,
+    /// `tune core2_cpw` 3 (lane CPX2): how the blocking piece ahead of it was passed at the claim: 0 no
+    /// blocking piece ahead, 1 lifted by memory, 2 by a promise, 3 already committed, 4 other.
+    chsrc: u8,
     /// The compute queues' versions its readers may be served (S3b-4): the plan's at the time the
     /// piece was planned, and those the claim-time lookup added when a hold before it lifted.
     foreign: Arc<[Arc<super::cplan::CVersion>]>,
@@ -106,6 +109,7 @@ fn new_entry(piece: Arc<Piece>) -> Entry {
         cdist: 0,
         cfresh: false,
         ep: 0,
+        chsrc: 0,
     }
 }
 
@@ -297,6 +301,24 @@ static CPW_DONE_N: AtomicU64 = AtomicU64::new(0);
 // cap made, for the first and the second piece behind a hold.
 static CPW_CMDS: AtomicU64 = AtomicU64::new(0);
 static CPX_CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+// `tune core2_cpw` 3 and up (lane CPX2), counting only. Waited front pieces (episodes) by the `BK_*` of the
+// blocking piece ahead (0: none): count and commands; those behind a liftable hold by how the claim passed
+// it (memory, promise, committed, other); by command pieces behind the blocking piece (0, 1, 2-3, 4-7,
+// 8+); by commands (under 8, 8-15, 16-31, 32+). Blocking pieces cut by kind, and those not a barrier piece.
+// The census of command pieces behind a blocking piece: [liftable, hard][position 1, 2, 3-8, 9+][pieces,
+// commands, at least 8, at least 16]. Capped cuts of levels 4 and 5 behind a liftable hold and behind a hard block.
+static EPB_N: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static EPB_C: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static EPL_N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static EPL_C: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static EPP_N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static EPP_C: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static EPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static BLK_CUT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static BLK_NOT_BAR: AtomicU64 = AtomicU64::new(0);
+static CEN: [[[AtomicU64; 4]; 4]; 2] = [const { [const { [const { AtomicU64::new(0) }; 4] }; 4] }; 2];
+static CAP_L: AtomicU64 = AtomicU64::new(0);
+static CAP_H: AtomicU64 = AtomicU64::new(0);
 
 /// "front Recording episodes a flip ..." (`core2` line); None while `core2_cpw` is 0 and nothing counted.
 pub fn cpw_report(flips: f64, hz: f64) -> Option<String> {
@@ -306,7 +328,7 @@ pub fn cpw_report(flips: f64, hz: f64) -> Option<String> {
         return None;
     }
     let us = |cyc: u64, k: u64| if k == 0 { 0.0 } else { cyc as f64 * 1e6 / hz / k as f64 };
-    Some(format!(
+    let text = format!(
         "front Recording episodes a flip {:.1} (claim distance 0-3 {:.1}, 4-15 {:.1}, 16+ {:.1}), behind a fresh lift {:.1}; claim age at arrival (mean) {:.1} us; arrival to done (mean) {:.1} us; waited front piece commands (mean) {:.1}; capped cuts behind a hold a flip (tune core2_cpw 2): first {:.2}, second {:.2}",
         n as f64 / flips,
         c(&CPW_EP[0]) as f64 / flips,
@@ -318,7 +340,61 @@ pub fn cpw_report(flips: f64, hz: f64) -> Option<String> {
         if n == 0 { 0.0 } else { c(&CPW_CMDS) as f64 / n as f64 },
         c(&CPX_CUT[0]) as f64 / flips,
         c(&CPX_CUT[1]) as f64 / flips
-    ))
+    );
+    let lvl = super::super::tune::core2_cpw();
+    Some(if lvl >= 3 { format!("(tune core2_cpw {}) {}{}", lvl, text, cpw3_text(flips)) } else { text })
+}
+
+/// The text `tune core2_cpw` 3 and up adds to the CPW line (lane CPX2). Kinds with 0 are left out.
+fn cpw3_text(flips: f64) -> String {
+    let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let mean = |cc: u64, n: u64| if n == 0 { 0.0 } else { cc as f64 / n as f64 };
+    let row = |name: &str, n: u64, cc: u64| format!("{} {:.2} ({:.1})", name, n as f64 / flips, mean(cc, n));
+    let mut kinds: Vec<String> = Vec::new();
+    for k in 1..10 {
+        if c(&EPB_N[k]) > 0 {
+            kinds.push(row(BK_NAMES[k], c(&EPB_N[k]), c(&EPB_C[k])));
+        }
+    }
+    if c(&EPB_N[0]) > 0 {
+        kinds.push(row("none", c(&EPB_N[0]), c(&EPB_C[0])));
+    }
+    let mut cut: Vec<String> = Vec::new();
+    for k in 1..10 {
+        if c(&BLK_CUT[k]) > 0 {
+            cut.push(format!("{} {:.2}", BK_NAMES[k], c(&BLK_CUT[k]) as f64 / flips));
+        }
+    }
+    let pos_names = ["first", "second", "3-4", "5-8", "9+"];
+    let pos: Vec<String> = (0..5).map(|b| row(pos_names[b], c(&EPP_N[b]), c(&EPP_C[b]))).collect();
+    let siz_names = ["under 8", "8-15", "16-31", "32+"];
+    let siz: Vec<String> = (0..4).map(|b| format!("{} {:.2}", siz_names[b], c(&EPS[b]) as f64 / flips)).collect();
+    let cpos = ["1", "2", "3-8", "9+"];
+    let cen = |s: usize| -> String {
+        (0..4)
+            .map(|p| {
+                let n = c(&CEN[s][p][0]);
+                format!("{} ({:.2}, {:.1}, {:.2}, {:.2})", cpos[p], n as f64 / flips, mean(c(&CEN[s][p][1]), n), c(&CEN[s][p][2]) as f64 / flips, c(&CEN[s][p][3]) as f64 / flips)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "; waited front pieces by the nearest blocking piece ahead (a flip, mean commands): {}; liftable ones lifted {} / {} / {} / other {:.2}; by command pieces behind it: {}; by commands: {}; blocking pieces cut a flip: {}; not barrier {:.2}; command pieces behind a liftable hold by position (pieces, mean commands, at least 8, at least 16) a flip: {}; the same behind a hard block: {}; capped cuts a flip behind a liftable hold {:.2}, behind a hard block {:.2}",
+        kinds.join(", "),
+        row("by memory", c(&EPL_N[1]), c(&EPL_C[1])),
+        row("by promise", c(&EPL_N[2]), c(&EPL_C[2])),
+        row("committed before the claim", c(&EPL_N[3]), c(&EPL_C[3])),
+        c(&EPL_N[4]) as f64 / flips,
+        pos.join(", "),
+        siz.join(", "),
+        cut.join(", "),
+        c(&BLK_NOT_BAR) as f64 / flips,
+        cen(0),
+        cen(1),
+        c(&CAP_L) as f64 / flips,
+        c(&CAP_H) as f64 / flips
+    )
 }
 
 /// Z.1 counter: how often the committer took `SH` (a take, each wake loop of a take, a finish, a floor,
@@ -599,6 +675,30 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                         }
                         CPW_AGE.fetch_add(now.wrapping_sub(e.ctsc), Ordering::Relaxed);
                         CPW_CMDS.fetch_add(e.piece.cost as u64, Ordering::Relaxed);
+                        if super::super::tune::core2_cpw() >= 3 {
+                            // (Lane CPX2, counting only: where the waited piece sits.)
+                            let cc = e.piece.cost as u64;
+                            let hk = (e.piece.hold_kind as usize).min(9);
+                            EPB_N[hk].fetch_add(1, Ordering::Relaxed);
+                            EPB_C[hk].fetch_add(cc, Ordering::Relaxed);
+                            if hk != BK_NONE as usize {
+                                if bk_liftable(e.piece.hold_kind) {
+                                    let s = (e.chsrc as usize).clamp(1, 4);
+                                    EPL_N[s].fetch_add(1, Ordering::Relaxed);
+                                    EPL_C[s].fetch_add(cc, Ordering::Relaxed);
+                                }
+                                let b = match e.piece.hold_pos {
+                                    0 => 0,
+                                    1 => 1,
+                                    2..=3 => 2,
+                                    4..=7 => 3,
+                                    _ => 4,
+                                };
+                                EPP_N[b].fetch_add(1, Ordering::Relaxed);
+                                EPP_C[b].fetch_add(cc, Ordering::Relaxed);
+                            }
+                            EPS[(cc >= 8) as usize + (cc >= 16) as usize + (cc >= 32) as usize].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     flightrec_span(span, flightrec::W_WORKERS);
                 }
@@ -1067,6 +1167,21 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                 // (One less than the next sequence: a batch handed its sequence but not yet noted in
                 // the write logs, as its push goes on, still counts as after the claim.)
                 let s0 = super::super::exec::next_seq().saturating_sub(1).max(1);
+                // (`tune core2_cpw` 3, lane CPX2, counting only: how the blocking piece ahead was passed.)
+                let chsrc = if super::super::tune::core2_cpw() >= 3 {
+                    let hid = g.pieces[i].piece.hold_id;
+                    if behind && g.pieces[last_hold].piece.id == hid {
+                        g.pieces[last_hold].lift.src
+                    } else if hid == u64::MAX {
+                        0
+                    } else if !behind {
+                        3
+                    } else {
+                        4
+                    }
+                } else {
+                    0
+                };
                 let e = &mut g.pieces[i];
                 e.st = St::Recording;
                 e.s0 = s0;
@@ -1075,6 +1190,7 @@ pub fn claim(give_up: &dyn Fn() -> bool) -> Option<Claim> {
                     e.cdist = i as u32;
                     e.cfresh = behind && i - last_hold < 16;
                     e.ep = 0;
+                    e.chsrc = chsrc;
                 }
                 CLAIMED.fetch_add(1, Ordering::Relaxed);
                 CLAIM_DIST.fetch_add(i as u64, Ordering::Relaxed);
@@ -1356,6 +1472,12 @@ pub fn reset() {
     for c in CPW_EP.iter().chain(CPX_CUT.iter()).chain([&CPW_FRESH, &CPW_AGE, &CPW_DONE, &CPW_DONE_N, &CPW_CMDS]) {
         c.store(0, Ordering::Relaxed);
     }
+    for c in EPB_N.iter().chain(EPB_C.iter()).chain(EPL_N.iter()).chain(EPL_C.iter()).chain(EPP_N.iter()).chain(EPP_C.iter()).chain(EPS.iter()).chain(BLK_CUT.iter()).chain([&BLK_NOT_BAR, &CAP_L, &CAP_H]) {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in CEN.iter().flatten().flatten() {
+        c.store(0, Ordering::Relaxed);
+    }
     for c in EMPTY_BY.iter().chain(TW_COUNT.iter()).chain(TW_CYCLES.iter()) {
         c.store(0, Ordering::Relaxed);
     }
@@ -1529,6 +1651,13 @@ struct Planner {
     piece_size: u32,
     /// `tune core2_cpw` 2 (lane CPX), read once a submission: small first pieces behind a hold.
     cpx: bool,
+    /// `tune core2_cpw`, read once a submission (lane CPX2: 3 and up count where the waited front piece sits).
+    lvl: u64,
+    /// The nearest blocking piece cut in this generation (`u64::MAX`: none), its `BK_*`, and the command
+    /// pieces cut since (saturating). Kept across submissions; reset on a new generation.
+    hb_id: u64,
+    hb_kind: u8,
+    hb_cmdp: u16,
     /// 0 normal; 2 the next command piece is the first behind a liftable hold; 1 the second.
     after_hold: u8,
     /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
@@ -1581,6 +1710,9 @@ pub fn cycle() -> bool {
             pl.snap_dirty = true;
             pl.foreign.clear();
             pl.after_hold = 0;
+            pl.hb_id = u64::MAX;
+            pl.hb_kind = BK_NONE;
+            pl.hb_cmdp = 0;
             pl.fdirty = true;
             FOREIGN_MIN_P0.store(u64::MAX, Ordering::Relaxed);
             pl.stalled = false;
@@ -1672,6 +1804,10 @@ impl Planner {
             halt: false,
             piece_size: 64,
             cpx: false,
+            lvl: 0,
+            hb_id: u64::MAX,
+            hb_kind: BK_NONE,
+            hb_cmdp: 0,
             after_hold: 0,
             pcount: false,
             sh: [Sh::default(); 2],
@@ -1700,7 +1836,8 @@ impl Planner {
         self.req = None;
         self.halt = false;
         self.piece_size = super::super::tune::core2_piece().clamp(1, 1 << 16) as u32;
-        self.cpx = super::super::tune::core2_cpw() >= 2;
+        self.lvl = super::super::tune::core2_cpw();
+        self.cpx = self.lvl == 2;
         if !self.cpx {
             self.after_hold = 0;
         }
@@ -1964,6 +2101,45 @@ impl Planner {
         }
         let id = self.next_id;
         self.next_id += 1;
+        // (`tune core2_cpw` 3 and up, lane CPX2, counting only: tag the piece with the nearest blocking piece
+        // before it, and count the command pieces behind blocking pieces.)
+        let (mut t_id, mut t_kind, mut t_pos) = (u64::MAX, BK_NONE, 0u16);
+        if self.lvl >= 3 {
+            let cmd_piece = o.cmds > 0 && !o.barrier && kind == PieceKind::Record;
+            t_id = self.hb_id;
+            t_kind = self.hb_kind;
+            t_pos = self.hb_cmdp;
+            if cmd_piece {
+                if t_kind != BK_NONE {
+                    let s = !bk_liftable(t_kind) as usize;
+                    let p = match t_pos {
+                        0 => 0,
+                        1 => 1,
+                        2..=7 => 2,
+                        _ => 3,
+                    };
+                    let ce = &CEN[s][p];
+                    ce[0].fetch_add(1, Ordering::Relaxed);
+                    ce[1].fetch_add(o.cmds as u64, Ordering::Relaxed);
+                    if o.cmds >= 8 {
+                        ce[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if o.cmds >= 16 {
+                        ce[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                self.hb_cmdp = self.hb_cmdp.saturating_add(1);
+            }
+            if o.block && kind == PieceKind::Record {
+                self.hb_id = id;
+                self.hb_kind = o.block_kind;
+                self.hb_cmdp = 0;
+                BLK_CUT[(o.block_kind as usize).min(9)].fetch_add(1, Ordering::Relaxed);
+                if !o.barrier {
+                    BLK_NOT_BAR.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         count(C_PIECES);
         add(C_CMDS, o.cmds as u64);
         let part = self.part;
@@ -2011,6 +2187,9 @@ impl Planner {
             block: o.block || kind == PieceKind::Horizon,
             block_kind: if kind == PieceKind::Horizon { BK_HORIZON } else { o.block_kind },
             hard_block: o.hard || kind == PieceKind::Horizon,
+            hold_id: t_id,
+            hold_kind: t_kind,
+            hold_pos: t_pos,
             end,
             hash: Cp::core2_hash_range(o.from, dwords),
             chk: std::mem::take(&mut self.pending_chk),

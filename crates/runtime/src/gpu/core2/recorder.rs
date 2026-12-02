@@ -9,6 +9,7 @@
 use super::piece::*;
 use super::cplan;
 use super::planner;
+use super::rcs;
 use super::sets::{Actions, ReadSet, VRead, WriteSet};
 use super::{C_REC_NS, add};
 use super::super::ranges::Ranges;
@@ -122,6 +123,7 @@ fn thread_main(i: usize, name: &str) {
         return;
     }
     cp.core2_set_rec(true);
+    rcs::set_index(i);
     loop {
         if i as u64 >= super::super::tune::core2_rec() {
             crate::thread::std_sleep(Duration::from_millis(50));
@@ -131,16 +133,41 @@ fn thread_main(i: usize, name: &str) {
         if matches!(super::super::tune::core2_nbs(), 2 | 4) {
             slot_gate(&mut cp);
         }
+        // (Lane RCS, `tune core2_rcs` 1: counting only. Read once a turn.)
+        let rc = super::super::tune::core2_rcs() == 1;
+        let c0 = if rc {
+            rcs::warm();
+            super::tsc()
+        } else {
+            0
+        };
         let Some(claim) = planner::claim(&|| false) else { continue };
+        if rc {
+            rcs::outside(rcs::O_CLAIM, super::tsc().wrapping_sub(c0));
+            rcs::begin_piece();
+        }
         let (gn, piece) = (claim.gn, claim.piece.clone());
         let t = Instant::now();
+        let (t0, cy0) = if rc { (super::tsc(), super::super::threadcpu::own_cycles()) } else { (0, 0) };
         let fr = super::super::flightrec::rec_start();
         let mut out = record(&mut cp, &piece, claim.view, claim.foreign);
         precheck(&mut out, claim.s0, &piece);
         super::super::flightrec::rec_done(fr);
+        if rc {
+            let busy = super::tsc().wrapping_sub(t0);
+            rcs::add(rcs::P_BUSY, busy);
+            rcs::add(rcs::P_CPU, super::super::threadcpu::own_cycles().wrapping_sub(cy0));
+            let none = out.stopped == Some(piece.from) && out.packed.is_none() && !out.segs.iter().any(|s| s.packed.is_some());
+            rcs::outcome(busy, none, out.stopped.is_some());
+            rcs::end_piece();
+        }
         let ns = t.elapsed().as_nanos() as u64;
         add(C_REC_NS, ns);
+        let d0 = if rc { super::tsc() } else { 0 };
         planner::complete(gn, piece.id, Box::new(out), ns);
+        if rc {
+            rcs::outside(rcs::O_DONE, super::tsc().wrapping_sub(d0));
+        }
     }
 }
 
@@ -152,6 +179,7 @@ fn precheck(out: &mut RecOut, s0: u64, piece: &Piece) {
     if super::super::tune::core2_hist() == 0 || super::super::tune::core2_prune() == 0 || !super::recording_ahead() || !ready {
         return;
     }
+    let pm = rcs::mark();
     // (Lane RCK, `tune core2_rck` 3 and up: the inputs of the versions it made, for check 4f; only a version
     // the committer confirms, a packet before where the recorder stopped, and a planned one.)
     let mut vins = Vec::new();
@@ -171,11 +199,13 @@ fn precheck(out: &mut RecOut, s0: u64, piece: &Piece) {
         pre.vinp = vins.into_iter().map(|(_, r, _)| r).collect();
     }
     out.pre = Some(pre);
+    rcs::close(rcs::P_PRE, pm);
 }
 
 /// Records the packets of `p` into batches of this recorder's executor.
 fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVersion>]>) -> RecOut {
     // (Read before anything is recorded: the committer compares them, draft 1c 4a, 4b, 4e.)
+    let r0 = rcs::mark();
     let tune_gen = super::super::tune::generation();
     // (S5: read once per piece, beside it: a change moves the generation, check 4a re-records a piece
     // recorded under the old value.)
@@ -231,7 +261,9 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
     // piece, so none is committed between this claim and this piece's commit.)
     super::super::set_frame_now(Some(super::super::FRAMES.load(Ordering::Relaxed)));
     cp.core2_set_seg(p.pass != 0);
+    rcs::close(rcs::P_LOAD, r0);
     let mut out = record_in(cp, p);
+    let r1 = rcs::mark();
     cp.core2_set_seg(false);
     super::super::set_frame_now(None);
     let vused = if view { super::super::forward::view_end() } else { Vec::new() };
@@ -250,6 +282,7 @@ fn record(cp: &mut Cp, p: &Piece, lifted_view: u64, foreign: Arc<[Arc<cplan::CVe
         out.actions = Actions { clears: kept.clears, over: kept.over, targets: surfaces, lod, stores: kept.stores };
         out.fwd = fwd;
     }
+    rcs::close(rcs::P_SET, r1);
     out
 }
 
@@ -268,28 +301,33 @@ fn record_in(cp: &mut Cp, p: &Piece) -> RecOut {
         return super::segment::record(cp, p);
     }
     let none = |why: &'static str| RecOut::nothing(p.from, why);
+    let rm = rcs::mark();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(p.from, p.to)));
+    rcs::close(rcs::P_REC, rm);
+    let pm = rcs::mark();
     cp.chunk_finish();
     let Ok(stopped) = r else {
-        cp.worker_discard();
+        rcs::discard(cp, pm);
         return none("panic");
     };
     let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
     let why = if stopped.is_some() && why.is_empty() { "stopped (packet left to the committer)" } else { why };
     let cmds = cp.chunk_cmds;
+    rcs::record_done(cmds);
     if stopped == Some(p.from) || cmds == 0 {
         // (Nothing worth keeping: the committer records the whole piece.)
-        cp.worker_discard();
+        rcs::discard(cp, pm);
         return none(why);
     }
     let state = cp.chunk_state();
     match cp.worker_pack() {
         Some(packed) => {
+            rcs::close(rcs::P_PACK, pm);
             let writes = WriteSet { gpu: packed.writes(), wlog: Vec::new() };
             RecOut { stopped, state: Some(state), packed: Some(packed), why, cmds, reads: ReadSet::default(), writes, fwd: None, actions: Actions::default(), pre: None, segs: Vec::new() }
         }
         None => {
-            cp.worker_discard();
+            rcs::discard(cp, pm);
             none("CPU effect, or an executor that cannot be packed")
         }
     }

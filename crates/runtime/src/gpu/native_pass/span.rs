@@ -16,7 +16,7 @@ use crate::mem::{MAP_GEN, copy_checked_walk};
 
 pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
-const WITNESSES: u32 = 4;
+pub(crate) const WITNESSES: u32 = 4;
 pub(crate) const ACTIVE_WALKS: u32 = !7;
 const ONE_WALK: u32 = 8;
 const PROBES: usize = 16;
@@ -31,7 +31,7 @@ const MAP_CAP: usize = 4096;
 const FRAME_BYTES: u64 = 0xc8;
 const SAVED_RSP_BIAS: u64 = 0x80 + 11 * 8;
 
-static GATE: AtomicU32 = AtomicU32::new(0);
+pub(crate) static GATE: AtomicU32 = AtomicU32::new(0);
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 static CLOSED_PENDING: AtomicU64 = AtomicU64::new(0);
 static OPEN_RESET: AtomicU64 = AtomicU64::new(1);
@@ -110,21 +110,21 @@ impl Drop for Active {
 
 // Only title hooks and title submitters use these mailboxes. The GPU gets
 // owned, immutable data. Claims are single attempts and never wait.
-struct Mailbox<T> {
+pub(super) struct Mailbox<T> {
     state: AtomicU8,
     value: UnsafeCell<Option<T>>,
 }
 unsafe impl<T: Send> Sync for Mailbox<T> {}
 
 impl<T> Mailbox<T> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: AtomicU8::new(0),
             value: UnsafeCell::new(None),
         }
     }
 
-    fn put(&self, value: T) -> Result<(), T> {
+    pub(super) fn put(&self, value: T) -> Result<(), T> {
         self.put_with(value, || {})
     }
 
@@ -139,7 +139,19 @@ impl<T> Mailbox<T> {
         Ok(())
     }
 
-    fn take_if(&self, predicate: impl FnOnce(&T) -> bool) -> Option<T> {
+    fn update(&self, update: impl FnOnce(&mut T) -> bool) -> bool {
+        if self.state.load(Relaxed) != 2
+            || self.state.compare_exchange(2, 1, Acquire, Relaxed).is_err()
+        {
+            return false;
+        }
+        // The claim excludes all other accesses to the value.
+        let updated = unsafe { &mut *self.value.get() }.as_mut().is_some_and(update);
+        self.state.store(2, Release);
+        updated
+    }
+
+    pub(super) fn take_if(&self, predicate: impl FnOnce(&T) -> bool) -> Option<T> {
         self.take_with(predicate, || {}, || {})
     }
 
@@ -379,6 +391,12 @@ impl Reject {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Issue {
+    pub(super) bit: u16,
+    pub(super) packet: u64,
+}
+
 struct Open {
     id: WalkId,
     rsp: u64,
@@ -392,6 +410,7 @@ struct Open {
     mapping: u64,
     writer_start: u64,
     inputs: Option<WalkInputs>,
+    issues: Vec<Issue>,
     sample: Option<Sample>,
     _active: Active,
 }
@@ -401,6 +420,7 @@ pub(in crate::gpu) struct Closed {
     pub(super) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
+    pub(super) issues: Vec<Issue>,
     members: u64,
     edited: bool,
     data: DataRanges,
@@ -936,6 +956,30 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
     note_exposure(book, address, extent, if typed { WriterKind::ShValues } else { WriterKind::PayloadAddress });
 }
 
+/// Called by the existing indexed-indirect import only for the selected
+/// child. The title's r12 identifies the bit without using the draw operand.
+pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
+    let Some(book) = BOOK.get() else { return };
+    let Ok(bit) = u16::try_from(bit) else { return };
+    let Some(producer) = producer() else { return };
+    let _cost = TickPair::start(Group::IssueReceipt);
+    for slot in book.open_slots(producer) {
+        if slot.update(|open| {
+            if open.id.producer != producer || open.cursor.object != cb {
+                return false;
+            }
+            if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top
+                && open.issues.len() < open.issues.capacity()
+            {
+                open.issues.push(Issue { bit, packet });
+            }
+            true
+        }) {
+            break;
+        }
+    }
+}
+
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let _cost = TickPair::start(Group::WalkEntry);
     let Some(book) = BOOK.get() else { return };
@@ -1002,6 +1046,9 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         producer,
         activation: serial(),
     };
+    let inputs = sampled.then(|| read_walk(&game, &memory));
+    let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
+        .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
     let mut opening = Open {
         id,
         rsp,
@@ -1016,7 +1063,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             .and_then(|field| field.get().ok().copied()),
         mapping,
         writer_start,
-        inputs: sampled.then(|| read_walk(&game, &memory)),
+        inputs,
+        issues,
         sample,
         _active: active,
     };
@@ -1047,10 +1095,10 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .open_slots(producer)
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     drop(matching);
-    let Some(open) = open else { return };
+    let Some(mut open) = open else { return };
     report::note_walk(open.id.epoch, true);
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
-    match close_walk(book, &open, meter) {
+    match close_walk(book, &mut open, meter) {
         Ok(None) => {
             if let Some(sample) = open.sample { sample.mark(Stage::EmptySpan); }
         }
@@ -1083,7 +1131,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     }
 }
 
-fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Option<Closed>, Reject> {
+fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<Option<Closed>, Reject> {
     let timed = meter.is_some();
     let inputs_meter = ExitMeter::start(ExitPhase::Inputs, timed);
     if open.reset != OPEN_RESET.load(Acquire) {
@@ -1148,6 +1196,7 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         bytes,
         predicted,
         sample: open.sample,
+        issues: std::mem::take(&mut open.issues),
         members,
         edited,
         data,
@@ -1383,7 +1432,10 @@ impl Invocation {
                         if let Some(sample) = span.walk.sample { sample.mark(Stage::PendingSettlement); }
                     }
                 }
-                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal, start))
+                let issues = spans.iter().filter(|span| start <= span.walk.bytes.start)
+                    .filter_map(|span| span.walk.predicted.as_ref()?.members().get().ok())
+                    .map(|members| members.len()).sum();
+                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal, start, issues))
             });
         Some(Self {
             submitted: submitted.clone(),
@@ -1426,6 +1478,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
         bytes: bytes.clone(),
         predicted: Some(predicted),
         sample: None,
+        issues: vec![Issue { bit: 0, packet: bytes.start }],
         members: 1,
         edited: false,
         data: DataRanges::default(),

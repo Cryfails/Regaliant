@@ -1,15 +1,16 @@
 //! One-way comparison of frozen title predictions with terminal old-core receipts.
 
 use std::fmt::{Debug, Write};
-use std::sync::atomic::Ordering::Relaxed;
-
-use parking_lot::Mutex;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::game::{GameField, TraceId};
 use super::predict::PredictedWalk;
-use super::witness::{self, Member, SettledWalk, WitnessField, WitnessGap};
+use super::span::{Mailbox, Submitted};
+use super::witness::{self, JoinGap, Member, SettledWalk, WitnessField, WitnessGap};
 
-const BANKS: usize = 4;
+const COMPLETIONS: usize = 4096;
+const COMPLETION_PROBES: usize = 16;
 const PARTIAL_CAP: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +148,8 @@ pub(super) struct Counts {
     partial_seen: u64,
     partial_drop: u64,
     incomplete: u64,
+    unmatched: [u64; JoinGap::NAMES.len()],
+    repeated_invocations: u64,
 }
 
 impl Counts {
@@ -166,53 +169,89 @@ impl Counts {
             partial_seen: 0,
             partial_drop: 0,
             incomplete: 0,
+            unmatched: [0; JoinGap::NAMES.len()],
+            repeated_invocations: 0,
         }
     }
 }
 
-type Bank = Option<(u64, Counts)>;
-static REPORTS: Mutex<[Bank; BANKS]> = Mutex::new([const { None }; BANKS]);
+struct Completion {
+    submitted: Arc<Submitted>,
+    span: usize,
+    settled: SettledWalk,
+}
 
-pub(super) fn fold(predicted: &PredictedWalk, settled: &SettledWalk) {
-    let Some(mut reports) = REPORTS.try_lock() else {
+impl Drop for Completion {
+    fn drop(&mut self) {
+        HELD_MEMBERS.fetch_sub(self.settled.members().len(), Relaxed);
+    }
+}
+
+static INBOX: OnceLock<Box<[Mailbox<Completion>]>> = OnceLock::new();
+static WRITE_NEXT: AtomicUsize = AtomicUsize::new(0);
+static HELD_MEMBERS: AtomicUsize = AtomicUsize::new(0);
+static FULL: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn prepare() {
+    INBOX.get_or_init(|| (0..COMPLETIONS).map(|_| Mailbox::new()).collect());
+}
+
+pub(super) fn publish(submitted: Arc<Submitted>, span: usize, settled: SettledWalk) {
+    let Some(inbox) = INBOX.get() else { return };
+    if HELD_MEMBERS.fetch_update(Relaxed, Relaxed, |used| {
+        used.checked_add(settled.members().len()).filter(|&total| total <= witness::MAX_MEMBERS as usize)
+    }).is_err() {
+        FULL.fetch_add(1, Relaxed);
         witness::DROPS.fetch_add(1, Relaxed);
         return;
-    };
+    }
     let epoch = settled.id().epoch;
-    let bank = &mut reports[epoch as usize % BANKS];
-    if bank.as_ref().is_some_and(|(current, _)| *current > epoch) {
-        witness::DROPS.fetch_add(1, Relaxed);
-        return;
+    let mut completion = Completion { submitted, span, settled };
+    let start = WRITE_NEXT.fetch_add(1, Relaxed);
+    for i in 0..COMPLETION_PROBES {
+        let slot = &inbox[start.wrapping_add(i) & (COMPLETIONS - 1)];
+        let _ = slot.take_if(|prior| prior.settled.id().epoch < epoch);
+        match slot.put(completion) {
+            Ok(()) => return,
+            Err(returned) => completion = returned,
+        }
     }
-    if bank.as_ref().is_none_or(|(current, _)| *current != epoch) {
-        *bank = Some((epoch, Counts::new()));
-    }
-    if let Some((_, counts)) = bank {
-        compare(predicted, settled, counts);
-    }
+    FULL.fetch_add(1, Relaxed);
+    witness::DROPS.fetch_add(1, Relaxed);
 }
 
-/// A qualifying title bit can issue at most one indexed packet. A complete
-/// lower range with the same multiplicity proves order without using operands
-/// as keys. A receipt's packet position also preserves any known zero record.
-fn ordered_pairs(predicted: usize, settled: &SettledWalk) -> Option<&[usize]> {
-    if !settled.covered() || settled.issued() != predicted as u64 {
-        return None;
+fn drain(epoch: u64) -> Counts {
+    let mut counts = Counts::new();
+    let Some(inbox) = INBOX.get() else { return counts };
+    let mut completed: Vec<_> = inbox.iter().filter_map(|slot| {
+        slot.take_if(|completion| completion.settled.id().epoch <= epoch)
+            .filter(|completion| completion.settled.id().epoch == epoch)
+    }).collect();
+    // A failed or discarded replay cannot replace a committed invocation.
+    // Count the additional invocations separately from the walk's field rows.
+    completed.sort_unstable_by_key(|record| {
+        let settled = &record.settled;
+        (
+            settled.id().activation,
+            std::cmp::Reverse(settled.join().pairs.len()),
+            std::cmp::Reverse(settled.members().len()),
+            std::cmp::Reverse(settled.issued()),
+            settled.members().first().map(|member| member.occurrence.invocation),
+        )
+    });
+    let mut previous = None;
+    for record in completed {
+        let id = record.settled.id();
+        if previous == Some(id) {
+            counts.repeated_invocations += 1;
+            continue;
+        }
+        previous = Some(id);
+        if let Some(predicted) = &record.submitted.spans[record.span].walk.predicted {
+            compare(predicted, &record.settled, &mut counts);
+        }
     }
-    let positions = settled.positions()?;
-    (positions.len() == settled.members().len()
-        && positions.iter().all(|&index| index < predicted)
-        && positions.windows(2).all(|pair| pair[0] < pair[1])
-        && settled.members().windows(2).all(|pair| pair[0].occurrence < pair[1].occurrence)
-        && settled.members().iter().all(|member| {
-            member.occurrence.expanded_ordinal == 0 && !member.draw.clear_substitution
-        })).then_some(positions)
-}
-
-pub(super) fn matched(predicted: &PredictedWalk, settled: &SettledWalk) -> u64 {
-    predicted.members().get().ok()
-        .and_then(|members| ordered_pairs(members.len(), settled))
-        .map_or(0, |positions| positions.len() as u64)
+    counts
 }
 
 fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
@@ -220,7 +259,11 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     out.executed += settled.members().len() as u64;
     out.zero_records += settled.zero_records();
     out.with_issued += u64::from(settled.issued() != 0);
-    out.incomplete += u64::from(!settled.covered());
+    let join = settled.join();
+    out.incomplete += u64::from(join.gaps.iter().any(|&count| count != 0));
+    for (total, gap) in out.unmatched.iter_mut().zip(join.gaps) {
+        *total += gap;
+    }
     // The game attachment key is unavailable. Preserve actual lower evidence
     // in the tracing bucket without assigning a repetition/key identity.
     for witness in settled.members() {
@@ -235,19 +278,25 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         out.lower_unmatched += settled.issued();
         return;
     };
-    let positions = ordered_pairs(members.len(), settled).unwrap_or_default();
-    out.upper_unmatched += members.len() as u64 - positions.len() as u64;
-    out.lower_unmatched += settled.issued().saturating_sub(positions.len() as u64);
-    let mut pairs = positions.iter().copied().zip(settled.members()).peekable();
+    out.upper_unmatched += (members.len() - join.pairs.len()) as u64;
+    let lower = settled.issued().max(settled.members().len() as u64);
+    out.lower_unmatched += lower.saturating_sub(join.pairs.len() as u64);
+    let mut pairs = join.pairs.iter().peekable();
     let mut rollup = [None; FIELDS.len()];
+    // Fields without a reader contribute the same outcome for every member.
+    for i in 2..20 {
+        out.leaves[i].not_readable += members.len() as u64;
+        if !members.is_empty() {
+            rollup[i] = Some(Outcome::NotReadable);
+        }
+    }
     for (ordinal, member) in members.iter().enumerate() {
-        let paired = if pairs.peek().is_some_and(|&(position, _)| position == ordinal) {
-            pairs.next().map(|(_, witness)| witness)
+        let paired = if pairs.peek().is_some_and(|&&(position, _)| position == ordinal) {
+            pairs.next().map(|&(_, lower)| &settled.members()[lower])
         } else {
             None
         };
         let arg = member.argument();
-        let mut leaves = [Outcome::NotReadable; FIELDS.len()];
         let base = arg.base().get().copied();
         let offset = Ok(u64::from(arg.byte_offset()));
         let gap = WitnessField::Missing(WitnessGap::NoMember);
@@ -277,7 +326,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
                 actual(paired.and_then(|m| m.operands.index_width.map(u64::from))),
             ),
         ] {
-            leaves[index] = match (game, witness) {
+            let result = match (game, witness) {
                 (Err(trace), _) => {
                     out.trace[index].get_or_insert(trace);
                     Outcome::NotReadable
@@ -295,10 +344,8 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
                     Outcome::Different
                 }
             };
-        }
-        for (i, result) in leaves.into_iter().enumerate().take(FIELDS.len() - 1) {
-            out.leaves[i].count(result);
-            rollup[i] = Some(rollup[i].map_or(result, |previous| stronger(previous, result)));
+            out.leaves[index].count(result);
+            rollup[index] = Some(rollup[index].map_or(result, |previous| stronger(previous, result)));
         }
     }
     rollup[FIELDS.len() - 1] = Some(Outcome::NotReadable);
@@ -319,16 +366,10 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
 }
 
 pub(super) fn render(epoch: u64, rows: &mut String) {
-    let read = REPORTS.try_lock();
-    let empty = Counts::new();
-    let counts = read
-        .as_ref()
-        .and_then(|banks| banks[epoch as usize % BANKS].as_ref())
-        .filter(|(stored, _)| *stored == epoch)
-        .map_or(&empty, |(_, counts)| counts);
-    let _ = writeln!(
+    let counts = drain(epoch);
+    let _ = write!(
         rows,
-        "NPASS LOWER epoch={epoch} issued={} zero_record={} executed={} with_issued={} upper_unmatched={} lower_unmatched={} incomplete={} pending={} drops={} discarded={} failed={}",
+        "NPASS LOWER epoch={epoch} issued={} zero_record={} executed={} with_issued={} upper_unmatched={} lower_unmatched={} incomplete={} pending={} drops={} discarded={} failed={} report_full={} extra_invocations={}",
         counts.issued,
         counts.zero_records,
         counts.executed,
@@ -339,8 +380,14 @@ pub(super) fn render(epoch: u64, rows: &mut String) {
         witness::PENDING.load(Relaxed),
         witness::DROPS.load(Relaxed),
         witness::DISCARDS.load(Relaxed),
-        witness::FAILED.load(Relaxed)
+        witness::FAILED.load(Relaxed),
+        FULL.load(Relaxed),
+        counts.repeated_invocations,
     );
+    for (name, count) in JoinGap::NAMES.into_iter().zip(counts.unmatched) {
+        let _ = write!(rows, " unmatched_{name}={count}");
+    }
+    rows.push('\n');
     let _ = writeln!(
         rows,
         "NPASS KEY complete=0 partial={} first=0 repeat=0 stable_repeat=0 changed_repeat=0 stability_unknown={} full_drop={}",
@@ -487,14 +534,13 @@ mod tests {
         let mut second = lower(400);
         second.occurrence.packet_offset = 20;
         let settled = SettledWalk::fixture(true, vec![first, second]);
-        assert_eq!(matched(&predicted, &settled), 2);
+        assert_eq!(settled.join().pairs.len(), 2);
         let mut counts = Counts::new();
         compare(&predicted, &settled, &mut counts);
         assert_eq!(counts.leaves[1].equal, 1);
         assert_eq!(counts.leaves[1].different, 1);
-        assert_eq!(matched(&predicted, &SettledWalk::fixture(true, vec![first])), 0);
-        assert_eq!(matched(&predicted, &SettledWalk::fixture(true, vec![first, first])), 0);
-        assert_eq!(matched(&predicted, &SettledWalk::fixture(false, vec![first, second])), 0);
+        assert_eq!(SettledWalk::fixture(true, vec![first, first]).join().pairs.len(), 0);
+        assert_eq!(SettledWalk::fixture(false, vec![first, second]).join().pairs.len(), 0);
     }
 
     #[test]
@@ -508,7 +554,7 @@ mod tests {
         let settled = SettledWalk::fixture(true, vec![packet]);
         let mut counts = Counts::new();
         compare(&predicted, &settled, &mut counts);
-        assert_eq!(matched(&predicted, &settled), 1);
+        assert_eq!(settled.join().pairs.len(), 1);
         assert_eq!(counts.issued, 1);
         assert_eq!(counts.leaves[1].equal, 1);
     }

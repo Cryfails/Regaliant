@@ -191,6 +191,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     CUTS.get_or_init(|| std::array::from_fn(|_| flightrec::MeasurementSlot::new()));
     if level != 0 && sample != 0 {
         members::prepare();
+        super::compare::prepare();
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     if epoch > u64::from(u32::MAX) {

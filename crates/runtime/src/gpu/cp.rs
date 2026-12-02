@@ -4072,7 +4072,6 @@ impl Cp {
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                     }
-                    super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                     cur += 4;
                     continue;
                 }
@@ -4089,7 +4088,6 @@ impl Cp {
                 if obs::history(obs::group::LOWER) {
                     Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                 }
-                super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                 cur += 4;
                 continue;
             }
@@ -4163,7 +4161,6 @@ impl Cp {
                     self.drop_ahead();
                     return Some(cur);
                 }
-                super::native_pass::witness::footprint_only(opcode, cur, n + 1);
                 // (Its CPU reads from here on are checked against the run's earlier parts' writes.)
                 if x3 {
                     if let Some(e) = self.exec.as_mut() {
@@ -9362,7 +9359,6 @@ impl Cp {
                     if obs::history(obs::group::LOWER) {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                     }
-                    super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                     cur += 4;
                     continue;
                 }
@@ -9390,7 +9386,6 @@ impl Cp {
                 if obs::history(obs::group::LOWER) {
                     Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
                 }
-                super::native_pass::witness::footprint_only(op::NOP, cur, 1);
                 cur += 4; // header-only NOP
                 continue;
             }
@@ -11586,7 +11581,6 @@ impl Cp {
                 self.markers.pop();
             }
             pop::BRANCH => {
-                super::native_pass::witness::unmodeled_packet_order();
                 self.sync();
                 let ctl = a(0);
                 let cmp = addr64(a(1), a(2));
@@ -11608,7 +11602,6 @@ impl Cp {
                 }
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
-                super::native_pass::witness::unmodeled_packet_order();
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
                 obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::UNSUPPORTED);

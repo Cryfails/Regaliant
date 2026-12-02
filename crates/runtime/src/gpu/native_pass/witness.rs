@@ -1,17 +1,18 @@
 //! Evidence owned by the executing CP and by the real Vulkan batch.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
+use std::mem::MaybeUninit;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
-use parking_lot::Mutex;
 
 use super::cost::{Group, TickPair};
 use super::members::Stage;
-use super::span::{self, Invocation, Submitted, WalkId};
+use super::span::{self, Invocation, Issue, Submitted, WalkId};
 
 pub(super) const MAX_MEMBERS: u64 = 32_768;
-const MAX_PACKETS: usize = 32_768;
+const SLOT_BUDGET: usize = MAX_MEMBERS as usize;
+static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
@@ -112,131 +113,213 @@ impl Member {
 #[derive(Clone, Copy)]
 struct PacketFootprint {
     start: u64,
-    end: u64,
     span: usize,
-    indexed: bool,
-    other_draw: bool,
     zero_record: bool,
-    not_recorded: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum JoinGap {
+    NoTitleIssue,
+    NoLowerPacket,
+    NoCommittedDraw,
+    ZeroRecord,
+    AmbiguousPosition,
+    WriterHistory,
+    ReceiptFull,
+}
+
+impl JoinGap {
+    pub(super) const NAMES: [&'static str; 7] = [
+        "no_title_issue", "no_lower_packet", "no_committed_draw", "zero_record",
+        "ambiguous_position", "writer_history", "receipt_full",
+    ];
+}
+
+pub(super) struct Join {
+    pub(super) pairs: Vec<(usize, usize)>,
+    pub(super) gaps: [u64; JoinGap::NAMES.len()],
+}
+
+impl Join {
+    fn new() -> Self {
+        Self { pairs: Vec::new(), gaps: [0; JoinGap::NAMES.len()] }
+    }
 }
 
 pub(super) struct SettledWalk {
     id: WalkId,
-    covered: bool,
     issued: u64,
     zero_records: u64,
     members: Vec<Member>,
-    positions: Option<Vec<usize>>,
+    join: Join,
 }
 
 impl SettledWalk {
     #[cfg(test)]
     pub(super) fn fixture(covered: bool, members: Vec<Member>) -> Self {
+        let mut join = Join::new();
+        if covered && members.windows(2).all(|pair| pair[0].occurrence < pair[1].occurrence)
+            && members.iter().all(|member| member.occurrence.expanded_ordinal == 0 && !member.draw.clear_substitution)
+        {
+            join.pairs.extend((0..members.len()).map(|i| (i, i)));
+        }
         Self {
-            id: WalkId {
-                epoch: 1,
-                producer: 2,
-                activation: 3,
-            },
-            covered,
+            id: WalkId { epoch: 1, producer: 2, activation: 3 },
             issued: members.len() as u64,
             zero_records: 0,
-            positions: covered.then(|| (0..members.len()).collect()),
             members,
+            join,
         }
     }
 
     pub(super) fn id(&self) -> WalkId {
         self.id
     }
-    pub(super) fn covered(&self) -> bool {
-        self.covered
-    }
+
     pub(super) fn issued(&self) -> u64 {
         self.issued
     }
+
     pub(super) fn zero_records(&self) -> u64 {
         self.zero_records
     }
+
     pub(super) fn members(&self) -> &[Member] {
         &self.members
     }
 
-    pub(super) fn positions(&self) -> Option<&[usize]> {
-        self.positions.as_deref()
+    pub(super) fn join(&self) -> &Join {
+        &self.join
     }
 }
 
-// Join committed receipts to lower packet positions before examining any
-// argument or index value. A validated zero record retains its position.
-fn receipt_positions(
-    base: u64, packets: &[PacketFootprint], members: &[Member],
-) -> Option<Vec<usize>> {
-    let mut positions = Vec::with_capacity(members.len());
-    for (position, packet) in packets.iter().filter(|packet| packet.indexed).enumerate() {
-        let offset = packet.start.checked_sub(base)?;
-        let current = members.get(positions.len());
-        if packet.zero_record {
-            if current.is_some_and(|member| member.occurrence.packet_offset <= offset) {
-                return None;
+// All inputs are ordered by this invocation's packet positions. Each HLE
+// issue must identify one title bit and one unique packet before it can pair.
+fn join_positions(
+    bits: impl Iterator<Item = u16>,
+    issues: &[Issue],
+    packets: &[PacketFootprint],
+    members: &[Member],
+    accepted_base: u64,
+    failure: Option<JoinGap>,
+) -> Join {
+    let mut joined = Join::new();
+    let mut at = 0usize;
+    let ordered = issues.windows(2).all(|p| p[0].bit <= p[1].bit);
+    for (upper, bit) in bits.enumerate() {
+        let result = (|| {
+            if let Some(reason) = failure {
+                return Err(reason);
             }
-            continue;
+            if !ordered {
+                return Err(JoinGap::AmbiguousPosition);
+            }
+            while issues.get(at).is_some_and(|issue| issue.bit < bit) {
+                at += 1;
+            }
+            let issue = issues.get(at).filter(|issue| issue.bit == bit).ok_or(JoinGap::NoTitleIssue)?;
+            if at.checked_sub(1).and_then(|i| issues.get(i)).is_some_and(|prev| prev.packet >= issue.packet)
+                || issues.get(at + 1).is_some_and(|next| next.bit == bit || next.packet <= issue.packet)
+            {
+                return Err(JoinGap::AmbiguousPosition);
+            }
+            let offset = issue.packet.checked_sub(accepted_base).ok_or(JoinGap::AmbiguousPosition)?;
+            let packet = packets.partition_point(|receipt| receipt.start < issue.packet);
+            let receipt = packets.get(packet).filter(|p| p.start == issue.packet).ok_or(JoinGap::NoLowerPacket)?;
+            if packets.get(packet + 1).is_some_and(|p| p.start == issue.packet) {
+                return Err(JoinGap::AmbiguousPosition);
+            }
+            let lower = members.partition_point(|m| m.occurrence.packet_offset < offset);
+            let receipt_member = members.get(lower).filter(|m| m.occurrence.packet_offset == offset);
+            if receipt.zero_record && receipt_member.is_none() {
+                return Err(JoinGap::ZeroRecord);
+            }
+            let member = receipt_member.ok_or(JoinGap::NoCommittedDraw)?;
+            if receipt.zero_record || member.occurrence.expanded_ordinal != 0 || member.draw.clear_substitution
+                || members.get(lower + 1).is_some_and(|m| m.occurrence.packet_offset == offset)
+            {
+                return Err(JoinGap::AmbiguousPosition);
+            }
+            Ok(lower)
+        })();
+        match result {
+            Ok(lower) => joined.pairs.push((upper, lower)),
+            Err(reason) => joined.gaps[reason as usize] += 1,
         }
-        let member = current?;
-        if packet.not_recorded || member.occurrence.packet_offset != offset
-            || member.occurrence.expanded_ordinal != 0 || member.draw.clear_substitution
-        {
-            return None;
-        }
-        positions.push(position);
     }
-    (positions.len() == members.len()).then_some(positions)
+    joined
 }
 
-#[derive(Default)]
-struct ExecutionReceipts {
-    packets: Vec<PacketFootprint>,
-    members: Vec<(usize, Member)>,
+// Every producer holds an Arc<Execution>. The final owner can read the
+// initialized prefix only after all producers have released their Arcs.
+struct Receipts<T> {
+    next: AtomicUsize,
+    slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
+}
+
+unsafe impl<T: Copy + Send> Sync for Receipts<T> {}
+
+impl<T: Copy> Receipts<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            next: AtomicUsize::new(0),
+            slots: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
+        }
+    }
+
+    fn push(&self, value: T) -> bool {
+        let index = self.next.fetch_add(1, Relaxed);
+        let Some(slot) = self.slots.get(index) else { return false };
+        // A producer owns only its reserved slot. No reader has access yet.
+        unsafe { (*slot.get()).write(value) };
+        true
+    }
+
+    fn finish(&mut self) -> Vec<T> {
+        self.slots[..(*self.next.get_mut()).min(self.slots.len())]
+            .iter_mut()
+            .map(|slot| unsafe { *slot.get_mut().assume_init_ref() })
+            .collect()
+    }
 }
 
 pub(in crate::gpu) struct Execution {
     submitted: Arc<Submitted>,
     ordinal: u32,
     start: u64,
-    receipts: Mutex<ExecutionReceipts>,
+    capacity: usize,
+    packets: Receipts<PacketFootprint>,
+    members: Receipts<(usize, Member)>,
     incomplete: AtomicBool,
 }
 
 impl Execution {
-    pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32, start: u64) -> Self {
+    pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32, start: u64, issues: usize) -> Self {
+        let capacity = issues.min(SLOT_BUDGET);
+        let reserved = LIVE_SLOTS.fetch_update(Relaxed, Relaxed, |current| {
+            current.checked_add(capacity).filter(|&sum| sum <= SLOT_BUDGET)
+        }).is_ok();
+        let capacity = if reserved { capacity } else { 0 };
         LIVE_EXECUTIONS.fetch_add(1, Relaxed);
         Self {
-            submitted,
-            ordinal,
-            start,
-            receipts: Mutex::new(ExecutionReceipts::default()),
-            incomplete: AtomicBool::new(false),
+            submitted, ordinal, start, capacity,
+            packets: Receipts::new(capacity),
+            members: Receipts::new(capacity),
+            incomplete: AtomicBool::new(!reserved),
         }
     }
 
     fn packet(&self, packet: PacketFootprint) {
-        if let Some(mut receipts) = self.receipts.try_lock() {
-            if receipts.packets.len() < MAX_PACKETS {
-                receipts.packets.push(packet);
-                return;
-            }
+        if !self.packets.push(packet) {
+            self.drop_receipt();
         }
-        self.drop_receipt();
     }
 
     fn member(&self, span: usize, member: Member) {
-        if let Some(mut receipts) = self.receipts.try_lock() {
-            if receipts.members.len() < MAX_MEMBERS as usize {
-                receipts.members.push((span, member));
-                return;
-            }
+        if !self.members.push((span, member)) {
+            self.drop_receipt();
         }
-        self.drop_receipt();
     }
 
     fn drop_receipt(&self) {
@@ -248,15 +331,15 @@ impl Execution {
 impl Drop for Execution {
     fn drop(&mut self) {
         LIVE_EXECUTIONS.fetch_sub(1, Relaxed);
+        LIVE_SLOTS.fetch_sub(self.capacity, Relaxed);
         if !span::witnesses_active() {
             return;
         }
         let _cost = TickPair::start(Group::Comparison);
-        let receipts = self.receipts.get_mut();
-        receipts.packets.sort_unstable_by_key(|p| (p.span, p.start));
-        receipts
-            .members
-            .sort_unstable_by_key(|(span, member)| (*span, member.occurrence));
+        let mut packets = self.packets.finish();
+        packets.sort_unstable_by_key(|p| (p.span, p.start));
+        let mut members = self.members.finish();
+        members.sort_unstable_by_key(|(span, member)| (*span, member.occurrence.packet_offset));
         for (index, span) in self.submitted.spans.iter().enumerate() {
             if span.accepted_ordinal != self.ordinal || span.walk.id.epoch == 0
                 || self.start > span.walk.bytes.start
@@ -264,67 +347,44 @@ impl Drop for Execution {
                 continue;
             }
             let Some(predicted) = &span.walk.predicted else { continue };
-            let lo = receipts.packets.partition_point(|p| p.span < index);
-            let hi = receipts.packets.partition_point(|p| p.span <= index);
-            let packets = &receipts.packets[lo..hi];
-            let saw_packet = !packets.is_empty();
-            let mut cursor = span.walk.bytes.start;
-            if let Err(reason) = span::check_settled_writers(span) {
+            let lo = packets.partition_point(|p| p.span < index);
+            let hi = packets.partition_point(|p| p.span <= index);
+            let packets = &packets[lo..hi];
+            let issued = packets.len() as u64;
+            let zero_records = packets.iter().filter(|p| p.zero_record).count() as u64;
+            let lo = members.partition_point(|(i, _)| *i < index);
+            let hi = members.partition_point(|(i, _)| *i <= index);
+            let members: Vec<_> = members[lo..hi].iter().map(|(_, receipt)| *receipt).collect();
+            let failure = if let Err(reason) = span::check_settled_writers(span) {
                 if let Some(sample) = span.walk.sample {
                     sample.reject(reason);
                 }
-                continue;
-            }
-            let mut covered = !self.incomplete.load(Relaxed);
-            let mut issued = 0;
-            let mut zero_records = 0;
-            for packet in &receipts.packets[lo..hi] {
-                covered &= packet.start == cursor && !packet.other_draw;
-                cursor = packet.end;
-                issued += u64::from(packet.indexed);
-                zero_records += u64::from(packet.zero_record);
-            }
-            covered &= cursor == span.walk.bytes.end;
-            let lo = receipts.members.partition_point(|(i, _)| *i < index);
-            let hi = receipts.members.partition_point(|(i, _)| *i <= index);
-            let members: Vec<Member> = receipts.members[lo..hi]
-                .iter()
-                .map(|(_, member)| *member)
-                .collect();
-            // A recorded member must match a unique executing packet. Multiple
-            // committed records for one occurrence leave the walk unproved.
-            covered &= members
-                .windows(2)
-                .all(|m| m[0].occurrence != m[1].occurrence);
-            covered &= issued == members.len() as u64 + zero_records;
-            if let Some(sample) = span.walk.sample {
-                sample.mark(if !members.is_empty() {
-                    Stage::WithMembers
-                } else if self.incomplete.load(Relaxed) {
-                    Stage::ReceiptDrop
-                } else if !saw_packet {
-                    Stage::NoPacketReceipt
-                } else if issued == 0 {
-                    Stage::NoIndexedPacket
-                } else if issued == zero_records {
-                    Stage::ZeroRecord
-                } else {
-                    Stage::NoCommittedMember
-                });
-            }
-            let positions = covered.then(|| receipt_positions(span.accepted.start, packets, &members)).flatten();
-            let settled = SettledWalk {
-                id: span.walk.id,
-                covered: covered && positions.is_some(),
-                issued,
-                zero_records,
-                members,
-                positions,
+                Some(JoinGap::WriterHistory)
+            } else if self.incomplete.load(Relaxed) {
+                Some(JoinGap::ReceiptFull)
+            } else {
+                None
             };
+            let bits = predicted.members().get().into_iter().flatten().map(|member| member.bit());
+            let join = join_positions(bits, &span.walk.issues, packets, &members, span.accepted.start, failure);
             if let Some(sample) = span.walk.sample {
-                sample.record_counts(issued, super::compare::matched(predicted, &settled));
+                if failure != Some(JoinGap::WriterHistory) {
+                    sample.mark(if !members.is_empty() {
+                        Stage::WithMembers
+                    } else if failure == Some(JoinGap::ReceiptFull) {
+                        Stage::ReceiptDrop
+                    } else if packets.is_empty() {
+                        Stage::NoPacketReceipt
+                    } else if issued == zero_records {
+                        Stage::ZeroRecord
+                    } else {
+                        Stage::NoCommittedMember
+                    });
+                }
+                sample.record_counts(issued, join.pairs.len() as u64);
             }
-            super::compare::fold(predicted, &settled);
+            let settled = SettledWalk { id: span.walk.id, issued, zero_records, members, join };
+            super::compare::publish(self.submitted.clone(), index, settled);
         }
     }
 }
@@ -333,9 +393,6 @@ struct Packet {
     invocation: Invocation,
     span: usize,
     start: u64,
-    end: u64,
-    opcode: u32,
-    unmodeled_order: bool,
     operands: Option<IndirectOperands>,
     emitted: u32,
     zero_record: bool,
@@ -348,46 +405,13 @@ thread_local! {
 pub(in crate::gpu) struct Scope(Option<Packet>);
 
 pub(in crate::gpu) fn begin_packet(opcode: u32, at: u64, words: u64) -> Option<Scope> {
+    if opcode != crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT || words != 5 {
+        return None;
+    }
     let (invocation, span) = span::packet_origin(at, words)?;
     let _cost = TickPair::start(Group::PacketReceipt);
-    let end = at.checked_add(words.checked_mul(4)?)?;
-    let packet = Packet {
-        invocation,
-        span,
-        start: at,
-        end,
-        opcode,
-        unmodeled_order: matches!(opcode, crate::hle::libs::agc_cmd::op::COND_EXEC | crate::hle::libs::agc_cmd::op::INDIRECT_BUFFER),
-        operands: None,
-        emitted: 0,
-        zero_record: false,
-    };
+    let packet = Packet { invocation, span, start: at, operands: None, emitted: 0, zero_record: false };
     Some(Scope(PACKET.with(|slot| slot.replace(Some(packet)))))
-}
-
-/// Existing decoder cuts for known padding and successfully handled kept
-/// state. Their footprints close byte gaps without supplying member values.
-#[inline]
-pub(in crate::gpu) fn footprint_only(opcode: u32, at: u64, words: u64) {
-    if recording_packets() {
-        record_footprint(opcode, at, words);
-    }
-}
-
-#[cold]
-fn record_footprint(opcode: u32, at: u64, words: u64) {
-    let _ = begin_packet(opcode, at, words);
-}
-
-#[inline]
-pub(in crate::gpu) fn unmodeled_packet_order() {
-    if recording_packets() {
-        PACKET.with(|slot| {
-            if let Some(packet) = slot.borrow_mut().as_mut() {
-                packet.unmodeled_order = true;
-            }
-        });
-    }
 }
 
 impl Drop for Scope {
@@ -395,21 +419,12 @@ impl Drop for Scope {
         let Some(packet) = PACKET.with(|slot| slot.replace(self.0.take())) else {
             return;
         };
-        if !span::witnesses_active() {
-            return;
-        }
         let _cost = TickPair::start(Group::PacketReceipt);
-        let indexed = packet.opcode == crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT;
         let Some(execution) = packet.invocation.evidence.as_ref() else { return };
         execution.packet(PacketFootprint {
             start: packet.start,
-            end: packet.end,
             span: packet.span,
-            indexed,
-            other_draw: packet.unmodeled_order
-                || (!indexed && crate::gpu::core2::rcsc::is_draw(packet.opcode)),
-            zero_record: indexed && packet.zero_record && packet.emitted == 0,
-            not_recorded: indexed && packet.emitted == 0,
+            zero_record: packet.zero_record && packet.emitted == 0,
         });
     }
 }
@@ -418,9 +433,7 @@ impl Drop for Scope {
 pub(in crate::gpu) fn wants_operands() -> bool {
     recording_packets()
         && PACKET.with(|p| {
-            p.borrow()
-                .as_ref()
-                .is_some_and(|p| p.opcode == crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT)
+            p.borrow().is_some()
         })
 }
 
@@ -485,12 +498,9 @@ impl Batch {
             };
             let _cost = TickPair::start(Group::BindingReceipt);
             let Some(execution) = p.invocation.evidence.as_ref() else { return };
-            let pending = PENDING.load(Relaxed);
-            if pending >= MAX_MEMBERS
-                || PENDING
-                    .compare_exchange(pending, pending + 1, Relaxed, Relaxed)
-                    .is_err()
-            {
+            if PENDING.fetch_update(Relaxed, Relaxed, |pending| {
+                (pending < MAX_MEMBERS).then_some(pending + 1)
+            }).is_err() {
                 execution.drop_receipt();
                 return;
             }
@@ -549,5 +559,71 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         self.settle(BatchDisposition::Discarded);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(offset: u64) -> Member {
+        Member {
+            occurrence: Occurrence {
+                queue: u32::MAX, submit: 7, original_ordinal: 2, accepted_ordinal: 1,
+                invocation: 3, replay: 0, packet_offset: offset, expanded_ordinal: 0,
+            },
+            operands: IndirectOperands {
+                base: 0, offset: 999, index_base: 0, index_count: 0,
+                index_width: None, instance_location: None, words: None,
+            },
+            draw: DrawEvidence::cached(None),
+        }
+    }
+
+    #[test]
+    fn position_join_retains_neighbors_around_missing_and_duplicate_receipts() {
+        let issues = [
+            Issue { bit: 0, packet: 100 },
+            Issue { bit: 2, packet: 120 },
+            Issue { bit: 3, packet: 140 },
+            Issue { bit: 4, packet: 160 },
+            Issue { bit: 5, packet: 180 },
+        ];
+        let packets = [
+            PacketFootprint { span: 0, start: 100, zero_record: false },
+            PacketFootprint { span: 0, start: 140, zero_record: true },
+            PacketFootprint { span: 0, start: 160, zero_record: false },
+            PacketFootprint { span: 0, start: 180, zero_record: false },
+        ];
+        let lower = [member(0), member(60), member(60), member(80)];
+        let join = join_positions(0..=5, &issues, &packets, &lower, 100, None);
+        assert_eq!(join.pairs, [(0, 0), (5, 3)]);
+        assert_eq!(join.gaps[JoinGap::NoTitleIssue as usize], 1);
+        assert_eq!(join.gaps[JoinGap::NoLowerPacket as usize], 1);
+        assert_eq!(join.gaps[JoinGap::ZeroRecord as usize], 1);
+        assert_eq!(join.gaps[JoinGap::AmbiguousPosition as usize], 1);
+
+        let blocked = join_positions(0..=5, &issues, &packets, &lower, 100, Some(JoinGap::WriterHistory));
+        assert!(blocked.pairs.is_empty());
+        assert_eq!(blocked.gaps[JoinGap::WriterHistory as usize], 6);
+    }
+
+    #[test]
+    fn distinct_receipt_writers_can_fill_slots_without_drops() {
+        let mut receipts = Receipts::new(128);
+        std::thread::scope(|scope| {
+            let shared = &receipts;
+            for producer in 0..4 {
+                scope.spawn(move || {
+                    for value in 0..32 {
+                        assert!(shared.push(producer * 32 + value));
+                    }
+                });
+            }
+        });
+        assert!(!receipts.push(128));
+        let mut results = receipts.finish();
+        results.sort_unstable();
+        assert!(results.into_iter().eq(0..128));
     }
 }

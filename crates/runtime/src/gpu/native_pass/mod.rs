@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::desc;
 mod compare;
@@ -14,7 +14,7 @@ mod predict;
 pub(super) mod span;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, SubmitEntry, WriterKind, cancel_fiber, exposed, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
+    ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, exposed, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
     lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };
@@ -73,7 +73,10 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
     }
 }
 
-pub(crate) fn install_ready() {
+pub(crate) static INDEXED_ISSUE_RETURN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn install_ready(issue_return: Option<u64>) {
+    INDEXED_ISSUE_RETURN.store(issue_return.unwrap_or(0), Ordering::Release);
     crate::mem::enable_walk_copy();
     span::install();
     super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);

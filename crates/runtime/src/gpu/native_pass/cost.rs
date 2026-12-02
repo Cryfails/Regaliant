@@ -60,12 +60,18 @@ pub(super) fn capture() -> [u64; FIELDS] {
 
 pub(super) fn pair_ticks_per_hit() -> f64 {
     const PAIRS: u32 = 256;
-    let mut ticks = 0;
+    let start = now();
     for _ in 0..PAIRS {
-        let start = now();
-        ticks += now().saturating_sub(start);
+        std::hint::black_box(0u64);
+        std::hint::black_box(0u64);
     }
-    ticks as f64 / f64::from(PAIRS)
+    let empty = now().saturating_sub(start);
+    let start = now();
+    for _ in 0..PAIRS {
+        std::hint::black_box(now());
+        std::hint::black_box(now());
+    }
+    now().saturating_sub(start).saturating_sub(empty) as f64 / f64::from(PAIRS)
 }
 
 pub(super) fn render(

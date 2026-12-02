@@ -176,6 +176,7 @@ pub(super) fn collect(cap: &Capture, lower: &Lower) -> Resources {
             let publication = commits.get(&registration).and_then(|rows| {
                 let [(p, order)] = rows.as_slice() else { return None };
                 (base != U
+                    && !cap.crosses_off(p.tick, stage.tick)
                     && p.w[3] == base
                     && range(p.w[3], p.w[4]).is_some()
                     && !insertions.get(&base).into_iter().flatten().any(|(later, seq)| seq > order && !cap.before(stage, later)))

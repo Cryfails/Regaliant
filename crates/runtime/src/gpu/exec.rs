@@ -7807,7 +7807,8 @@ fn observe_stage(parent: u64, stage: u64, p: &Prepared, bound: &Bound, path: u64
     }
     let _excluded = obs::timing::exclude();
     let variant = obs::words(parent, words::TRANSLATION_LOOKUP, &[p.tr.key]);
-    let row = obs::emit(obs::Tag::Stage, parent, [stage, p.addr, obs::U, p.code_hash, variant, obs::U, path, stage]);
+    let registration = super::shaders::observed_registration(p).unwrap_or(obs::U);
+    let row = obs::emit(obs::Tag::Stage, parent, [stage, p.addr, registration, p.code_hash, variant, obs::U, path, stage]);
     if row == 0 {
         return 0;
     }

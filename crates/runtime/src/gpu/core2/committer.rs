@@ -227,7 +227,7 @@ pub struct Committer {
     /// The planner needs a start at the next submission.
     restart: bool,
     /// The planner's versions confirmed at their pieces' commits (S3b-2).
-    vt: VersionTable,
+    pub(super) vt: VersionTable,
     /// X4H: a hard-block piece was passed and no recorded piece since (counts the unclaimed command pieces
     /// behind a hard block).
     after_hard: bool,
@@ -238,9 +238,9 @@ pub struct Committer {
 
 /// What the committer made of a piece it ran from some packet on: its position write log and what
 /// its executor made of each version at packets from there.
-struct Ran {
-    wlog: WLog,
-    m: Vec<Match>,
+pub(super) struct Ran {
+    pub(super) wlog: WLog,
+    pub(super) m: Vec<Match>,
 }
 
 impl Committer {
@@ -498,7 +498,7 @@ impl Committer {
     }
 
     /// `VersionTable::absorb`, timed as the committer's "absorb" part of "other".
-    fn absorb_t(&mut self) {
+    pub(super) fn absorb_t(&mut self) {
         let t = tsc();
         self.vt.absorb();
         po_add(PO_ABSORB, t);
@@ -517,7 +517,7 @@ impl Committer {
     /// executor's entries are compared with the planner's versions and counted (agree, differ), as
     /// before S3b-2. With `tune core2_serve` 1 the run also keeps its position write log and the
     /// comparison, for the version table (`VersionTable::add_run`).
-    fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool, src: usize) -> Ran {
+    pub(super) fn run_piece(&mut self, cp: &mut Cp, p: &Arc<Piece>, from: u64, nbufs: usize, stats: bool, src: usize) -> Ran {
         // (`tune core2_lean` bit 2: the agree and differ counting is skipped.)
         let stats = stats && super::super::tune::core2_lean() & 2 == 0;
         // (Lane OTH: `tune core2_oth`, read once for the piece. Level 1 and up: the cycles of this call outside
@@ -651,8 +651,9 @@ impl Committer {
         }
         let trc = tsc();
         let mut up_dep = 0u64;
+        let ups = packed.uploads();
         let mut pre_clears: Vec<super::super::images::FastClear> = Vec::new();
-        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &packed, &mut up_dep, &mut pre_clears, out.pre.as_ref());
+        let failed = self.result_check(p, &out.reads, &rwlog, s0, upto, serve, &ups, &mut up_dep, &mut pre_clears, out.pre.as_ref(), true);
         ph_add(PH_RESULT, trc);
         if let Some(why) = failed {
             // (The result is dropped, no action applied: the committer records the whole piece.)
@@ -676,7 +677,6 @@ impl Committer {
         // (S5, counting only: the uploads of the piece lie over a write through a write log, a batch
         // pushed, since the claim; `tune core2_lean` bit 2 skips it.)
         if super::super::tune::core2_lean() & 2 == 0 {
-            let ups = packed.uploads();
             if !ups.is_empty() {
                 let mut r = super::super::ranges::Ranges::new();
                 for &(_, a, e) in &ups {
@@ -825,12 +825,18 @@ impl Committer {
     /// own fast clears and overwrites noted (`Images::apply_held`), and its LOD bank stores, in
     /// the order a command processor would have made them.
     fn apply_actions(reads: &ReadSet, a: Actions) {
-        if !(a.targets.is_empty() && reads.metas.is_empty() && a.clears.is_empty() && a.over.is_empty() && a.stores.is_empty()) {
+        Self::apply_actions_m(&reads.metas, a)
+    }
+
+    /// `apply_actions` with the targets' metadata claims given (a mixed piece applies the notes of its last
+    /// pushed segment, which are cumulative).
+    pub(super) fn apply_actions_m(metas: &[(super::super::images::ImageKey, u64, [u32; 2])], a: Actions) {
+        if !(a.targets.is_empty() && metas.is_empty() && a.clears.is_empty() && a.over.is_empty() && a.stores.is_empty()) {
             super::super::images::with(|im| {
                 for s in &a.targets {
                     im.bind_note(s);
                 }
-                for &(k, meta, clear) in &reads.metas {
+                for &(k, meta, clear) in metas {
                     im.claim_meta(k, meta, clear);
                 }
                 if !a.stores.is_empty() {
@@ -855,7 +861,10 @@ impl Committer {
     /// `up_dep` is raised to its batch, the caller orders the first batch after it). Lane DCL: the fast clears the
     /// committer is to record before the piece's batches (deferred clears, `tune core2_aclr` 2, and ImagePending
     /// hits resolved at commit, `tune core2_x3i` 1) are put in `pre_clears`, taken from the cache.
-    fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, packed: &exec::Packed, up_dep: &mut u64, pre_clears: &mut Vec<super::super::images::FastClear>, pre: Option<&exec::PreCheck>) -> Option<Rerecord> {
+    /// Lane PASS: `ups` are the uploads of the recorded batches (`Packed::uploads`; a mixed piece gives those of
+    /// every segment), and `take` false leaves the piece's adopted fast clears untaken (the segment loop takes
+    /// each segment's own, `take_adopted_check`).
+    pub(super) fn result_check(&mut self, p: &Piece, reads: &ReadSet, wlog: &Arc<WLog>, s0: u64, upto: u64, serve: bool, ups: &[(bool, u64, u64)], up_dep: &mut u64, pre_clears: &mut Vec<super::super::images::FastClear>, pre: Option<&exec::PreCheck>, take: bool) -> Option<Rerecord> {
         let mut rc = RcTimer::start();
         if reads.tune_gen != super::super::tune::generation() {
             return Some(Rerecord::TuneChanged);
@@ -988,7 +997,7 @@ impl Committer {
             _ => exec::hist_effect_hit(&reads.placed, s0),
         };
         if found_h {
-            Self::effect_hit_count(&reads.placed, s0, packed);
+            Self::effect_hit_count(&reads.placed, s0, ups);
             if super::super::tune::core2_x3n() == 1 {
                 super::rr3::efx_split(reads, s0);
             }
@@ -1003,11 +1012,10 @@ impl Committer {
         rc.to(RC_UPLOADS);
         let level = super::super::tune::core2_up();
         if level != 0 {
-            let ups = packed.uploads();
             if ups.iter().any(|&(_, a, e)| super::super::fe2::c4_any_held(a, e)) {
                 return Some(Rerecord::UploadHeld);
             }
-            for &(on_c, a, e) in &ups {
+            for &(on_c, a, e) in ups {
                 if let Some(s) = exec::upload_other_queue(on_c, a, e) {
                     // (Level 2 orders a main-queue batch after the compute writer; any other case, and
                     // a push that would not apply the order, re-records.)
@@ -1031,6 +1039,11 @@ impl Committer {
         }
         // (Lane fclr, `tune core2_aclr` 1, last, so that nothing can fail after it: the fast clears the piece
         // adopted are checked as adopted and taken under one lock; else the piece is recorded again.)
+        // (Lane PASS: `take` false, a mixed piece: its segments' adopted clears are taken one segment at a time
+        // by the segment loop, `take_adopted_check`.)
+        if !take {
+            return None;
+        }
         if !reads.adopted.is_empty() || !reads.words.is_empty() || !s4.is_empty() {
             // (Lane DCL: a piece with deferred clears or S4 keys is taken by `Images::take_at_commit`; any other as before.)
             let res: Result<(), (super::super::images::AdoptFail, bool)> = if reads.defer.is_empty() && s4.is_empty() {
@@ -1060,22 +1073,7 @@ impl Committer {
                     exec::dcl_add(exec::D_S4_FAIL, 1);
                     return Some(Rerecord::ImagePending);
                 }
-                // (`tune core2_l2n` 1, counting only: which test failed.)
-                if super::super::tune::core2_l2n() != 0 {
-                    use super::super::images::AdoptFail as F;
-                    // (Lane DCL: `Claimed` comes only from `Images::take_at_commit`, counted on its own line.)
-                    let which = match fail {
-                        F::Gone | F::None => Some(exec::FC_CC_GONE),
-                        F::ChangedKnown => Some(exec::FC_CC_KNOWN),
-                        F::ChangedUnknown => Some(exec::FC_CC_UNKNOWN),
-                        F::Overwrite => Some(exec::FC_CC_OVERWRITE),
-                        F::Words => Some(exec::FC_CC_WORDS),
-                        F::Claimed => None,
-                    };
-                    if let Some(i) = which {
-                        exec::fclr_add(i, 1);
-                    }
-                }
+                Self::adopt_fail_count(fail);
                 return Some(Rerecord::ClearChanged);
             }
             if !reads.adopted.is_empty() || !reads.words.is_empty() {
@@ -1083,6 +1081,39 @@ impl Committer {
             }
         }
         None
+    }
+
+    /// Lane fclr, the last check of a segment of a mixed piece (lane PASS): the fast clears it adopted are
+    /// checked as adopted and taken under one lock; None: they were, or it adopted none.
+    pub(super) fn take_adopted_check(reads: &ReadSet) -> Option<Rerecord> {
+        if !reads.adopted.is_empty() || !reads.words.is_empty() {
+            let fail = super::super::images::with(|im| im.take_adopted(&reads.adopted, &reads.words));
+            if fail != super::super::images::AdoptFail::None {
+                Self::adopt_fail_count(fail);
+                return Some(Rerecord::ClearChanged);
+            }
+            exec::fclr_add(exec::FC_ADOPT_TAKEN, 1);
+        }
+        None
+    }
+
+    /// `tune core2_l2n` 1, counting only: which test of the adopted clears' take failed.
+    fn adopt_fail_count(fail: super::super::images::AdoptFail) {
+        if super::super::tune::core2_l2n() != 0 {
+            use super::super::images::AdoptFail as F;
+            // (Lane DCL: `Claimed` comes only from `Images::take_at_commit`, counted on its own line.)
+            let which = match fail {
+                F::Gone | F::None => Some(exec::FC_CC_GONE),
+                F::ChangedKnown => Some(exec::FC_CC_KNOWN),
+                F::ChangedUnknown => Some(exec::FC_CC_UNKNOWN),
+                F::Overwrite => Some(exec::FC_CC_OVERWRITE),
+                F::Words => Some(exec::FC_CC_WORDS),
+                F::Claimed => None,
+            };
+            if let Some(i) = which {
+                exec::fclr_add(i, 1);
+            }
+        }
     }
 
     /// Lane DCL (`tune core2_x3i` 1), check 4e: the images of the piece with a fast clear or an overwrite pending
@@ -1143,10 +1174,10 @@ impl Committer {
     /// other queue: a write of another queue over the placed ranges; else inside: only over the pages
     /// the piece uploaded itself. Only on a hit, which always stands (the own-upload exclusion was tried
     /// and dropped: its pass line missed).
-    fn effect_hit_count(placed: &super::super::ranges::Ranges, s0: u64, packed: &exec::Packed) {
+    fn effect_hit_count(placed: &super::super::ranges::Ranges, s0: u64, ups: &[(bool, u64, u64)]) {
         let page = super::super::resident::PAGE;
         let mut rest = placed.clone();
-        for (_, a, e) in packed.uploads() {
+        for &(_, a, e) in ups {
             let lo = a & !(page - 1);
             rest.remove(lo, e.div_ceil(page) * page - lo);
         }

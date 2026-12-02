@@ -693,7 +693,8 @@ pub mod tune {
     /// Core2 (lane RDW): read-wait give-backs after `core2_vend` 4. 0 (default): nothing. 1: count only
     /// (versions ended with an unfinished write over their destination, read-wait give-backs over an
     /// ended destination). 2: a held or dead version is not ended while an unfinished batch still
-    /// writes its destination. Env `DS_CORE2_RDW`.
+    /// writes its destination. 3: count read-wait give-backs by cause and the parked sets (lane RDW2).
+    /// 4: 3 + a recorder tests only the writes of its batches not yet pushed. Env `DS_CORE2_RDW`.
     #[inline]
     pub fn core2_rdw() -> u64 {
         get(306)

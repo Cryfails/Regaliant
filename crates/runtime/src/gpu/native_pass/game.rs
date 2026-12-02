@@ -129,7 +129,7 @@ pub(super) struct GameScope {
     section: u64,
     mask: u64,
     ctx: u64,
-    draw_index: i32,
+    pub(super) draw_index: i32,
 }
 
 impl GameScope {
@@ -384,6 +384,47 @@ fn resolve_runs(
     (members, runs)
 }
 
+// The active predictor uses state runs for index setters. Material, technique
+// and packed roots have no compared fields yet. Their full readers remain
+// available for fixtures and for the next reader lanes.
+fn resolve_index_runs(
+    memory: &GameMemory<'_>,
+    metadata: &[u8; 40],
+    passes: &[PassWord],
+    state_count: u16,
+) -> (Vec<Member>, Vec<RunInputs>) {
+    let table = u64::from_le_bytes(metadata[8..16].try_into().unwrap());
+    let base = u64::from_le_bytes(metadata[24..32].try_into().unwrap());
+    let starts = read_starts(memory, Some(table), Some(state_count), STATE);
+    let records = starts.as_ref().map_err(|&trace| trace).and_then(|starts| {
+        memory.array(base, starts.len(), |record: [u8; 32]| record).ok_or(STATE)
+    });
+    let mut members = Vec::with_capacity(passes.len());
+    let mut runs: Vec<RunInputs> = Vec::new();
+    let mut next = 0;
+    for pass in passes.iter().filter(|pass| pass.word & 1 != 0) {
+        let state = state_run(&starts, &records, Some(base), &mut next, pass.visible.bit);
+        if runs.last().is_none_or(|run| run.state != state) {
+            runs.push(RunInputs {
+                state,
+                material: GameField::Unreadable(MATERIAL),
+                root: PackedRoot {
+                    address: GameField::Unreadable(ROOT),
+                    selected: GameField::Unreadable(ROOT_MASK),
+                    unmodeled_bits: GameField::Unreadable(ROOT_MASK),
+                    low_words: GameField::Unreadable(ROOT_WORDS),
+                },
+            });
+        }
+        members.push(Member {
+            visible: pass.visible,
+            qualified: members.len() as u16,
+            run: runs.len() - 1,
+        });
+    }
+    (members, runs)
+}
+
 fn visible_bits(words: &[u64]) -> Vec<Visible> {
     let mut visible = Vec::new();
     for (ordinal, &word) in words.iter().enumerate() {
@@ -441,18 +482,18 @@ fn read_membership(
             return Ok(Vec::new());
         }
         let pointer = u64::from_le_bytes(metadata.ok_or(PASS)?[32..40].try_into().unwrap());
-        let words = memory
-            .array(pointer, usize::from(*count.get()?), u32::from_le_bytes)
-            .ok_or(PASS)?;
-        Ok(visible
-            .into_iter()
-            .map(|bit| PassWord {
-                visible: bit,
-                word: words[usize::from(bit.bit)],
-            })
-            .collect::<Vec<_>>())
+        with_bytes::<512, _>(memory, pointer, usize::from(*count.get()?) * 4, |words| {
+            visible.into_iter().map(|bit| {
+                let at = 4 * usize::from(bit.bit);
+                PassWord { visible: bit, word: u32::from_le_bytes(words[at..at + 4].try_into().unwrap()) }
+            }).collect()
+        }).ok_or(PASS)
     });
     Membership { count, mask, metadata, passes }
+}
+
+thread_local! {
+    static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_bytes<const INLINE: usize, T>(
@@ -461,16 +502,24 @@ fn with_bytes<const INLINE: usize, T>(
     if size == 0 {
         return Some(use_bytes(&[]));
     }
-    let mut local = [0u8; INLINE];
-    let mut heap;
-    let bytes = if size <= INLINE {
-        &mut local[..size]
-    } else {
-        heap = vec![0; size];
-        &mut heap
-    };
-    memory.read(address, bytes)?;
-    Some(use_bytes(bytes))
+    if size <= INLINE {
+        let mut local = [0u8; INLINE];
+        memory.read(address, &mut local[..size])?;
+        return Some(use_bytes(&local[..size]));
+    }
+    READ_SCRATCH.with(|scratch| {
+        if let Ok(mut bytes) = scratch.try_borrow_mut() {
+            if bytes.len() < size {
+                bytes.resize(size, 0);
+            }
+            memory.read(address, &mut bytes[..size])?;
+            Some(use_bytes(&bytes[..size]))
+        } else {
+            let mut bytes = vec![0; size];
+            memory.read(address, &mut bytes)?;
+            Some(use_bytes(&bytes))
+        }
+    })
 }
 
 fn mask_bits(bytes: &[u8], count: u16) -> impl Iterator<Item = usize> + '_ {
@@ -531,12 +580,26 @@ mod native_pass_visibility_tests {
 }
 
 pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInputs {
+    read_walk_fields(input, memory, None)
+}
+
+pub(super) fn read_live_walk(
+    input: &GameScope, memory: &GameMemory<'_>, count: u16, metadata: u64, state_count: u16,
+) -> WalkInputs {
+    read_walk_fields(input, memory, Some((count, metadata, state_count)))
+}
+
+fn read_walk_fields(
+    input: &GameScope, memory: &GameMemory<'_>, live: Option<(u16, u64, u16)>,
+) -> WalkInputs {
     let count = GameField::sampled(
-        memory.scalar(input.section, 0x64).map(u16::from_le_bytes),
+        live.map(|(count, _, _)| count)
+            .or_else(|| memory.scalar(input.section, 0x64).map(u16::from_le_bytes)),
         COUNT,
     );
     let Membership { count, mask, metadata, passes } = read_membership(input, memory, count, || {
-        memory.scalar(input.section, 0x50).map(u64::from_le_bytes)
+        live.map(|(_, metadata, _)| metadata)
+            .or_else(|| memory.scalar(input.section, 0x50).map(u64::from_le_bytes))
     });
     let indirect = match mask.get() {
         Ok(words) if words.iter().all(|&word| word == 0) => GameField::Read(None),
@@ -549,7 +612,10 @@ pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInput
     let (members, runs) = match &passes {
         Ok(passes) if passes.iter().any(|pass| pass.word & 1 != 0) => match &metadata {
             Some(metadata) => {
-                let (members, runs) = resolve_runs(input, memory, metadata, passes);
+                let (members, runs) = match live {
+                    Some((_, _, state_count)) => resolve_index_runs(memory, metadata, passes, state_count),
+                    None => resolve_runs(input, memory, metadata, passes),
+                };
                 (GameField::Read(members), runs)
             }
             None => (GameField::Unreadable(PASS), Vec::new()),
@@ -559,6 +625,7 @@ pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInput
     };
     let technique = match &members {
         GameField::Read(members) if members.is_empty() => GameField::Read(None),
+        GameField::Read(_) if live.is_some() => GameField::Unreadable(TECHNIQUE),
         GameField::Read(_) => GameField::sampled(
             memory
                 .scalar(input.ctx, 0x138)

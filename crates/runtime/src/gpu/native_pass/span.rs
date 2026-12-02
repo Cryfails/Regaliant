@@ -1,13 +1,13 @@
 //! Checked upper walk capture. The old CP still owns every packet.
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
 use super::cost::{self, ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
 use super::game::{
-    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk, visible_at_entry,
+    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_live_walk, visible_at_entry,
 };
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
@@ -397,6 +397,55 @@ pub(super) struct Issue {
     pub(super) packet: u64,
 }
 
+// Revalidate the exact game bytes already used by the sampled predictor.
+const MAX_TITLE_STAMP_BYTES: usize = 256 * 1024;
+const MAX_TITLE_STAMP_RANGES: usize = 16;
+
+#[derive(Default)]
+struct TitleStamp {
+    ranges: Vec<(u64, Range<usize>)>,
+    bytes: Vec<u8>,
+    complete: bool,
+}
+
+impl TitleStamp {
+    fn append(&mut self, address: u64, bytes: &[u8]) {
+        if !self.complete {
+            return;
+        }
+        if self.ranges.len() >= MAX_TITLE_STAMP_RANGES
+            || self.bytes.len() + bytes.len() > MAX_TITLE_STAMP_BYTES
+        {
+            *self = Self::default();
+            return;
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(bytes);
+        self.ranges.push((address, start..self.bytes.len()));
+    }
+
+    fn unchanged(&self, read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> bool {
+        TITLE_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            self.ranges.iter().all(|(address, range)| {
+                if scratch.len() < range.len() {
+                    scratch.resize(range.len(), 0);
+                }
+                let current = &mut scratch[..range.len()];
+                read(*address, current).is_some() && self.bytes[range.clone()] == *current
+            })
+        })
+    }
+}
+
+thread_local! {
+    static TITLE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn live_inputs(game: &GameScope, memory: &GameMemory<'_>, section: SectionWords) -> WalkInputs {
+    read_live_walk(game, memory, (section.counts >> 32) as u16, section.metadata, (section.counts >> 16) as u16)
+}
+
 struct Open {
     id: WalkId,
     rsp: u64,
@@ -410,6 +459,7 @@ struct Open {
     mapping: u64,
     writer_start: u64,
     inputs: Option<WalkInputs>,
+    stamp: TitleStamp,
     issues: Vec<Issue>,
     sample: Option<Sample>,
     _active: Active,
@@ -1046,7 +1096,24 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         producer,
         activation: serial(),
     };
-    let inputs = sampled.then(|| read_walk(&game, &memory));
+    let (inputs, index_cache, stamp) = if sampled {
+        let _predict = TickPair::start(Group::Predict);
+        let index_cache = read_index_cache(&memory, cursor.encoder).get().ok().copied();
+        let stamp = RefCell::new(TitleStamp { complete: true, ..TitleStamp::default() });
+        let record = |at, bytes: &mut [u8]| {
+            let result = reader.copy(at, bytes);
+            if result.is_some() {
+                stamp.borrow_mut().append(at, bytes);
+            } else {
+                *stamp.borrow_mut() = TitleStamp::default();
+            }
+            result
+        };
+        let inputs = live_inputs(&game, &GameMemory::new(&record), section);
+        (Some(inputs), index_cache, stamp.into_inner())
+    } else {
+        (None, None, TitleStamp::default())
+    };
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
     let mut opening = Open {
@@ -1058,12 +1125,11 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         draw,
         reset,
         cursor,
-        index_cache: sampled
-            .then(|| read_index_cache(&memory, cursor.encoder))
-            .and_then(|field| field.get().ok().copied()),
+        index_cache,
         mapping,
         writer_start,
         inputs,
+        stamp,
         issues,
         sample,
         _active: active,
@@ -1152,15 +1218,21 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let game =
         GameScope::single_mask_kind_zero(address, open.mask, open.draw, open.ctx, &memory)
             .ok_or(Reject::ReadChanged)?;
-    let inputs = open.inputs.as_ref().map(|_| read_walk(&game, &memory));
-    if open.inputs != inputs {
-        return Err(Reject::ReadChanged);
-    }
-    let (members, empty) = match &inputs {
-        Some(inputs) => (
-            inputs.members.get().map_or(0, |items| items.len() as u64),
-            matches!(inputs.indirect_base, GameField::Read(None)),
-        ),
+    let (members, empty) = match &open.inputs {
+        Some(inputs) => {
+            let _predict = TickPair::start(Group::Predict);
+            if game.draw_index != inputs.draw_index || if open.stamp.complete {
+                !open.stamp.unchanged(&read)
+            } else {
+                *inputs != live_inputs(&game, &memory, section)
+            } {
+                return Err(Reject::ReadChanged);
+            }
+            (
+                inputs.members.get().map_or(0, |items| items.len() as u64),
+                matches!(inputs.indirect_base, GameField::Read(None)),
+            )
+        }
         None => count_candidates(&game, &memory, (section.counts >> 32) as u16, section.metadata)
             .unwrap_or((0, false)),
     };
@@ -1172,7 +1244,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         }
         return Ok(None);
     }
-    let inputs = inputs.filter(|_| witnesses_active());
+    let inputs = open.inputs.as_ref().filter(|_| witnesses_active());
     let mut edited = false;
     let mut data = DataRanges::default();
     let mut writer_start = open.writer_start;
@@ -1184,12 +1256,16 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         writer_start = end;
     }
     let predicted = inputs.map(|inputs| {
+        let _predict = TickPair::start(Group::Predict);
+        if _predict.is_some() {
+            cost::note_predict_members(members);
+        }
         let verified_cache = open.index_cache.filter(|start| {
             read_index_cache(&memory, end.encoder)
                 .get()
                 .is_ok_and(|finish| start.force == finish.force)
         });
-        predict_with_cache(&inputs, &GameMaps, verified_cache)
+        predict_with_cache(inputs, &GameMaps, verified_cache)
     });
     Ok(Some(Closed {
         id: open.id,
@@ -1292,6 +1368,7 @@ pub(in crate::gpu) fn seal_submission(
             continue;
         }
         let sampled = walk.predicted.is_some();
+        let _witness_cost = sampled.then(|| TickPair::start(Group::WitnessSeal)).flatten();
         let edited = match book.scan_writers(
             walk.writer_start, writer_end, &walk.bytes, sampled.then_some(&mut walk.data),
         ).result(walk.id.epoch, WriterSite::Seal)
@@ -1423,10 +1500,10 @@ impl Invocation {
         if submitted.sequence == 0 || spans.is_empty() {
             return None;
         }
-        let _cost = TickPair::start(Group::OriginReceipt);
         let number = serial();
         let evidence = (witnesses_active() && spans.iter().any(|span| span.walk.predicted.is_some()))
             .then(|| {
+                let _cost = TickPair::start(Group::OriginReceipt);
                 for span in spans {
                     if span.walk.predicted.is_some() && start <= span.walk.bytes.start {
                         if let Some(sample) = span.walk.sample { sample.mark(Stage::PendingSettlement); }
@@ -1603,6 +1680,24 @@ pub(in crate::gpu) fn packet_origin(at: u64, words: u64) -> Option<(Invocation, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_stamp_rechecks_the_exact_captured_bytes() {
+        let mut stamp = TitleStamp { complete: true, ..TitleStamp::default() };
+        stamp.append(0x100, &[1, 2]);
+        stamp.append(0x200, &[3, 4, 5]);
+        let check = |last| stamp.unchanged(&|address, out| {
+            match address {
+                0x100 => out.copy_from_slice(&[1, 2]),
+                0x200 => out.copy_from_slice(&[3, 4, last]),
+                _ => return None,
+            }
+            Some(())
+        });
+        assert!(check(5));
+        assert!(!check(6));
+        assert!(!stamp.unchanged(&|_, _| None));
+    }
 
     #[test]
     fn cursor_checks_every_boundary_and_accepts_zero_bytes() {

@@ -197,6 +197,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if epoch > u64::from(u32::MAX) {
         return Err("npass window epoch exhausted");
     }
+    cost::arm(epoch);
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
     }
@@ -476,11 +477,18 @@ impl Window {
         out.push_str(&rows);
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
-        cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
-            cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
-        });
-        members::render(&mut out, self.label, self.epoch, sampled_count(eligible, self.sample));
-        super::compare::render(self.epoch, &mut out);
+        let sampled = sampled_count(eligible, self.sample);
+        let mut comparison = String::new();
+        let report_ticks = super::compare::render(self.epoch, &mut comparison);
+        cost::render(&mut out, self.label, cost::WindowCost {
+            epoch: self.epoch,
+            flips: INTERVALS,
+            sampled,
+            pair_ticks: self.pair_ticks,
+            report_ticks: if sampled == 0 { 0 } else { report_ticks },
+        }, |i| cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i])));
+        members::render(&mut out, self.label, self.epoch, sampled);
+        out.push_str(&comparison);
         out
     }
 

@@ -174,7 +174,7 @@ fn counter_kind(h: Hot) -> Option<usize> {
 }
 
 #[inline]
-fn counter_update(h: Hot, local: u64, site: obs::execution::CounterSite) -> Option<obs::execution::CounterUpdate> {
+fn counter_update(h: Hot, local: u64, site: obs::execution::CounterSite) -> Option<obs::execution::CounterUpdate<'static>> {
     let kind = counter_kind(h)?;
     if obs::enabled(obs::group::LOWER) {
         obs::execution::counter_update(kind, local, site)

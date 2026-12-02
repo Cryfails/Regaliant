@@ -560,10 +560,19 @@ impl Frames {
             return Err("invalid_fixed_display_window");
         }
         let edges = boundaries.iter().copied().map(Boundary::edge).collect::<Option<Vec<_>>>().ok_or("missing_accepted_to_shown_edge")?;
-        if !edges.windows(2).all(|p| p[0][0].checked_add(1) == Some(p[1][0])
-            && p[0][1] == p[1][1] && p[0][3] < p[1][3] && p[0][4] < p[1][4] && p[0][5] < p[1][5])
-        {
+        let next_edge = |a: &[u64; 6], b: &[u64; 6]| {
+            a[0].checked_add(1) == Some(b[0]) && a[1] == b[1]
+                && a[3] < b[3] && a[4] < b[4] && a[5] < b[5]
+        };
+        if !edges.windows(2).all(|p| next_edge(&p[0], &p[1])) {
             return Err("intervening_or_stale_presentation");
+        }
+        if cap.meta.quiet {
+            let guard = cap.meta.boundaries.get(9).copied().and_then(Boundary::edge)
+                .ok_or("missing_accepted_to_shown_edge")?;
+            if !next_edge(&edges[8], &guard) {
+                return Err("intervening_or_stale_presentation");
+            }
         }
         let mut lines = contents.lines();
         let headings = lines.next().ok_or("empty_profile_csv")?.split(',').collect::<Vec<_>>();

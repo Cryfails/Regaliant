@@ -1040,3 +1040,15 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
     r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ds_agc_get_data_packet_payload_address as *const () as u64);
 }
+
+#[cfg(test)]
+mod native_writer_tests {
+    use super::*;
+
+    #[test]
+    fn side_effect_packets_are_classified_with_an_unknown_target() {
+        let dw = [hdr(op::WRITE_DATA, 2, false), 0, 0];
+        assert_eq!(writer_kind(&dw), (code::kind::SIDE_EFFECT, None));
+        assert_eq!(upper::CallerWitness::unknown().totals(), [0; 3]);
+    }
+}

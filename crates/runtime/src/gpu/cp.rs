@@ -4027,7 +4027,7 @@ impl Cp {
     }
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
-        let _origin = if obs::history(obs::group::LOWER) {
+        let _origin = if obs::enabled(obs::group::LOWER) {
             run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {
             None
@@ -6450,7 +6450,7 @@ impl Cp {
         lap.mark(8);
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
-        if obs::history(obs::group::LOWER) {
+        if obs::enabled(obs::group::LOWER) {
             run.observe_origin = obs::lower::Origin::current().map(obs::lower::Origin::for_share);
         }
         run.timed = true;
@@ -9852,7 +9852,7 @@ impl Cp {
     }
 
     fn run_indirect(&mut self, base: u64, size: u32) {
-        let _root = if obs::history(obs::group::LOWER) {
+        let _root = if obs::enabled(obs::group::LOWER) {
             obs::lower::Origin::current().map(|o| o.indirect(base, size, obs::current()))
         } else {
             None

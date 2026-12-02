@@ -2191,6 +2191,16 @@ pub(crate) fn try_dump(dir: Option<&Path>, request: &DumpRequest) -> DumpProgres
 mod control_tests {
     use super::*;
 
+    #[test]
+    fn zero_level_and_mask_alone_have_no_native_recording() {
+        initialize(0);
+        assert_eq!(boot_level(), 0);
+        assert_eq!(group::effective(0, u64::from(group::ALL)), 0);
+        assert!(!enabled(group::PRODUCERS));
+        assert!(!detail());
+        assert!(STORAGE.get().is_none() && CONTROL.get().is_none() && REFERENCE.get().is_none());
+    }
+
     fn closed_window(epoch: u32) -> Window {
         Window {
             label: "A", epoch, level: 0, mask: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
@@ -2229,6 +2239,8 @@ mod control_tests {
         poll.dump = Some(DumpRequest::fixture("A", 1));
         assert_eq!(poll.service_dump_with(|_| DumpProgress::Failed("write failed".into())), Some(false));
         assert!(poll.blocked_after_dump_failure("native arm O 8"));
+        assert!(poll.blocked_after_dump_failure("tune native_observe_mask 2"));
+        assert!(!poll.blocked_after_dump_failure("tune native_observe_mask 0"));
         assert!(poll.blocked_after_dump_failure("profile reset"));
         assert!(poll.blocked_after_dump_failure("note ak done"));
         assert!(!poll.blocked_after_dump_failure("native dump"));

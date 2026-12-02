@@ -31,6 +31,24 @@ static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 static OWNERS: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
 static RESOURCES: Mutex<BTreeMap<u32, Resource>> = Mutex::new(BTreeMap::new());
 
+use crate::gpu::native_observe as publish_obs;
+use crate::gpu::native_observe::code::publication;
+
+// The caller holds the existing resource table guard.
+fn resource_observation_sequence() -> u64 {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn observe_resource_registration(op: u64, handle: u32, sequence: u64, owner: u32, addr: u64, size: u64, kind: u32) {
+    let id = publish_obs::emit(publish_obs::Tag::Lifetime, 0, [
+        op, u64::from(handle), publish_obs::U, addr, size, u64::from(owner), publish_obs::U, sequence,
+    ]);
+    if id != 0 {
+        publish_obs::words(id, publication::RESOURCE_KIND, &[u64::from(kind)]);
+    }
+}
+
 static EQ_EVENTS: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
 const ERR_EINVAL: i32 = 0x8002_0016u32 as i32;
 const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
@@ -104,6 +122,11 @@ sysv! {
     fn sceAgcDriverRegisterOwner(out: *mut u32, name: *const u8) -> i32 {
         let h = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         OWNERS.lock().insert(h, cstr(name).to_string());
+        if publish_obs::level() != 0 {
+            publish_obs::emit(publish_obs::Tag::Lifetime, 0, [
+                publication::OWNER_REGISTERED, u64::from(h), publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U,
+            ]);
+        }
         crate::debug!("agc: owner {h} '{}'", cstr(name));
         if !out.is_null() { *out = h; }
         0
@@ -112,17 +135,47 @@ sysv! {
         let h = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         let r = Resource { owner, addr, size, name: cstr(name).to_string(), kind };
         crate::debug!("agc: resource {h} '{}' type {kind:#x} {addr:#x}+{size:#x} owner {owner}", r.name);
-        RESOURCES.lock().insert(h, r);
+        let observe = publish_obs::level() != 0;
+        let mut resources = RESOURCES.lock();
+        resources.insert(h, r);
+        let sequence = observe.then(resource_observation_sequence);
+        drop(resources);
+        if let Some(sequence) = sequence {
+            observe_resource_registration(publication::RESOURCE_REGISTERED, h, sequence, owner, addr, size, kind);
+        }
         if !out.is_null() { *out = h; }
         0
     }
     fn sceAgcDriverUnregisterResource(h: u32) -> i32 {
-        RESOURCES.lock().remove(&h);
+        if publish_obs::level() != 0 {
+            let mut resources = RESOURCES.lock();
+            let removed = resources.remove(&h);
+            let sequence = resource_observation_sequence();
+            drop(resources);
+            if let Some(r) = removed {
+                observe_resource_registration(publication::RESOURCE_UNREGISTERED, h, sequence, r.owner, r.addr, r.size, r.kind);
+            } else {
+                publish_obs::emit(publish_obs::Tag::Lifetime, 0, [
+                    publication::RESOURCE_UNREGISTER_MISS, u64::from(h), publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U, publish_obs::U, sequence,
+                ]);
+            }
+        } else {
+            RESOURCES.lock().remove(&h);
+        }
         0
     }
     fn sceAgcDriverUnregisterOwnerAndResources(owner: u32) -> i32 {
         OWNERS.lock().remove(&owner);
-        RESOURCES.lock().retain(|_, r| r.owner != owner);
+        let observe = publish_obs::level() != 0;
+        let mut resources = RESOURCES.lock();
+        resources.retain(|_, r| r.owner != owner);
+        let sequence = observe.then(resource_observation_sequence);
+        drop(resources);
+        if let Some(sequence) = sequence {
+            publish_obs::emit(publish_obs::Tag::Lifetime, 0, [
+                publication::OWNER_UNREGISTERED, u64::from(owner), publish_obs::U, publish_obs::U, publish_obs::U, u64::from(owner), publish_obs::U, sequence,
+            ]);
+        }
         0
     }
     fn sceAgcDriverGetResourceName(h: u32, buf: *mut u8, size: u32) -> i32 {

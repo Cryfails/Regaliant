@@ -2975,7 +2975,7 @@ struct TimeRep {
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
     /// runs, so far.
-    counts: [u64; 22],
+    counts: [u64; 23],
 }
 
 /// The flips among `ops`.
@@ -7837,6 +7837,12 @@ struct XStats {
     /// `arm_census`: the faults by owner and by faulting instruction since the last report.
     arm_fault_owner: HashMap<u8, u64>,
     arm_fault_rip: HashMap<u64, u64>,
+    /// `DS_NATIVE_WB_OWNERS=1`: the gathers' touched pages by engine allocator over the census
+    /// flips since the last report (a list longer than its copy scaled from its first pages), each
+    /// gather's (pages, the owner of most of them), the census flips and gathers.
+    wbc_owner: HashMap<u8, f64>,
+    wbc_sizes: Vec<(u32, u8)>,
+    wbc_flips: u64,
     /// `arm_census`: the most faults in one round (16 flips) since the last report.
     arm_fault_peak: u64,
     arm_late_pages: u64,
@@ -9116,7 +9122,7 @@ impl Run {
         }
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4]] };
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -9189,7 +9195,7 @@ impl Run {
                 self.stats.tsharp_full
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
-            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21));
+            crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}; the records' ring copied to video memory {:.2} MiB", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21), per(22) / 1048576.0);
             {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
@@ -10785,6 +10791,42 @@ impl Run {
                     crate::info!("native exec: GPU loads over the last 600 flips: {} commands with them, {} sampled, {} loads compared, {} the same, {} the mirror holding guest memory's later words, {} other; passed over {} on GPU-written pages, {} outside the window or unread; differing by program: {}; record words changed since the walk under them {} (by program: {})", x.gl_cmds, x.gl_sampled, x.gl_loads, x.gl_same, x.gl_newer, x.gl_other, x.gl_passed_gpu, x.gl_passed_out, s.join(", "), x.gl_words, ws.join(", "));
                     x.gl_words = 0;
                     (x.gl_cmds, x.gl_sampled, x.gl_loads, x.gl_same, x.gl_newer, x.gl_other, x.gl_passed_gpu, x.gl_passed_out) = (0, 0, 0, 0, 0, 0, 0, 0);
+                }
+                // (`DS_NATIVE_WB_OWNERS=1`: the gathers of one flip in 16 copied, counted by owner here.)
+                if ::native::exec::wb_owners_on() {
+                    let census = self.flips % 16 == 0;
+                    if census {
+                        self.stats.wbc_flips += 1;
+                    }
+                    self.ex.wbc_on = census;
+                    let st = &mut self.stats;
+                    self.ex.wbc_drain(&mut |window, count, pages| {
+                        let mut here: HashMap<u8, u64> = HashMap::new();
+                        for &p in pages {
+                            *here.entry(crate::engine::owner(window + 4096 * p as u64)).or_insert(0) += 1;
+                        }
+                        let scale = if pages.is_empty() { 0.0 } else { count as f64 / pages.len() as f64 };
+                        for (&o, &c) in &here {
+                            *st.wbc_owner.entry(o).or_insert(0.0) += c as f64 * scale;
+                        }
+                        let top = here.iter().max_by_key(|e| *e.1).map_or(0, |e| *e.0);
+                        st.wbc_sizes.push((count, top));
+                    });
+                    if self.flips % 640 == 0 && self.stats.wbc_flips > 0 {
+                        let names = crate::engine::names();
+                        let nm = |o: u8| names.get(&o).cloned().unwrap_or_else(|| format!("owner {o}"));
+                        let fl = self.stats.wbc_flips as f64;
+                        let mut o: Vec<(u8, f64)> = self.stats.wbc_owner.drain().collect();
+                        o.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let total: f64 = o.iter().map(|e| e.1).sum();
+                        let mut z = std::mem::take(&mut self.stats.wbc_sizes);
+                        z.sort_by(|a, b| b.0.cmp(&a.0));
+                        let big = z.iter().filter(|e| e.0 >= 4096).count() as f64 / fl;
+                        let mid = z.iter().filter(|e| e.0 >= 512 && e.0 < 4096).count() as f64 / fl;
+                        let small = z.iter().filter(|e| e.0 < 512).count() as f64 / fl;
+                        crate::info!("native exec: the gathers' touched pages by engine allocator (DS_NATIVE_WB_OWNERS, {} census flips, 1 in 16): {:.0} pages a flip: {}; gathers a flip: {:.1} of 4,096 pages or more, {:.1} of 512-4,095, {:.1} smaller; the largest: {}", self.stats.wbc_flips, total / fl, o.iter().take(10).map(|(k, c)| format!("{} {:.0}", nm(*k), c / fl)).collect::<Vec<_>>().join(", "), big, mid, small, z.iter().take(12).map(|(c, k)| format!("{c} ({})", nm(*k))).collect::<Vec<_>>().join(", "));
+                        self.stats.wbc_flips = 0;
+                    }
                 }
                 if self.flips % 600 == 0 && late_words_on() && !self.stats.late_by_owner.is_empty() {
                     let names = crate::engine::names();

@@ -407,7 +407,7 @@ impl Exec {
         let mut binds = Vec::new();
         for b in &bindings {
             match b.kind {
-                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring.buffer, super::RING_BYTES)),
+                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring_gpu(), super::RING_BYTES)),
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),

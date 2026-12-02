@@ -398,6 +398,37 @@ fn ring_vram_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_VRAM").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_WB_OWNERS=1` (diagnosis for core system 2, NATIVE-DESIGN.md 7l): on the flips the
+/// runtime picks (`Exec::wbc_on`), each gather's touched-page list (its count and first `WBC_PAGES`
+/// pages) copied to the host as the gather reads it, for a census of what the gathers store by
+/// engine allocator (`Exec::wbc_drain`).
+pub fn wb_owners_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WB_OWNERS").ok().as_deref() == Some("1"))
+}
+
+/// The pages of a gather's list the census copies (a larger list counted, its first pages read).
+pub const WBC_PAGES: u64 = 16384;
+const WBC_SLOTS: u64 = 128;
+
+/// `wb_owners_on`'s copies: a host-visible slot each (the list's 4 header words and its first
+/// `WBC_PAGES` pages), the next slot, and those in flight (slot, timeline value, window).
+struct WbCensus {
+    buf: Buffer,
+    next: u64,
+    pending: VecDeque<(u64, u64, u64)>,
+}
+
+/// `DS_NATIVE_RING_COPY=1`: the records' ring copied to video memory by the GPU (`Exec::ring_dev`).
+/// The CPU writes the records in system memory as before, each submission's first command buffer
+/// copies what was written since the one before, and the shaders read them at video memory's speed
+/// (the ring in mapped video memory measured the GPU 38.7 -> 33.7 ms a flip, the executor 2-3.5 ms
+/// heavier for its writes across the bus). In place of `DS_NATIVE_RING_VRAM`.
+fn ring_copy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_BARRIER_SITES=1` (diagnosis): the full barriers counted by the code that first asked
 /// for each (`Exec::need_full`'s caller, through `order_why`'s), for `barrier_sites`.
 fn barrier_sites_on() -> bool {
@@ -514,6 +545,8 @@ pub struct Stats {
     pub conditional: u64,
     /// Record words copied from the mirror before their command (`rec_loads`).
     pub ring_loads: u64,
+    /// Bytes of the records' ring copied to video memory (`ring_dev`).
+    pub ring_copied_bytes: u64,
     /// Images cleared (`clear_image`).
     pub clears: u64,
     /// The GPU's time from each command buffer's start to its end, summed (`Exec::tq`), and the
@@ -549,6 +582,8 @@ struct LaneParts {
     pool: vk::CommandPool,
     free: Vec<vk::CommandBuffer>,
     ring: (u64, u64, u64, RingMarks),
+    /// Its region's copy to video memory (`Exec::ring_copied`, `ring_pending`).
+    ring_copy: (u64, Vec<vk::BufferCopy>),
     st: (u64, u64, u64, RingMarks),
     /// Its written-bit map and gather (`make_lane_marks`; none without exact write-backs).
     wmarks: Option<Buffer>,
@@ -907,15 +942,35 @@ pub struct Exec {
     mdi_last_sig: u64,
     /// The records' ring in mapped video memory, or why not (`ring_vram_on`).
     ring_vram: Result<(), String>,
+    /// The records' ring's copy in video memory that the shaders read and the records' slots'
+    /// copies write (`ring_copy_on`); how far the current lane's region is copied (its head at
+    /// the last submission, `flush_lane`); regions left for the next submission's copy (a lap's
+    /// end met with nothing to submit, `ring_restart`).
+    ring_dev: Option<Buffer>,
+    ring_copied: u64,
+    ring_pending: Vec<vk::BufferCopy>,
+    /// The gathers' census (`wb_owners_on`), and whether this flip's gathers are copied for it
+    /// (set by the runtime at each flip).
+    wbc: Option<WbCensus>,
+    pub wbc_on: bool,
 }
 
 impl Exec {
     /// Where the records' ring is, for the log.
     pub fn ring_place(&self) -> String {
+        if self.ring_dev.is_some() {
+            return "system memory, copied to video memory by the GPU at each submission".to_string();
+        }
         match &self.ring_vram {
             Ok(()) => "mapped video memory".to_string(),
             Err(e) => format!("system memory ({e})"),
         }
+    }
+
+    /// The records' ring as the GPU reads it and the records' slots' copies write it (`ring_dev`
+    /// when copied to video memory).
+    pub(crate) fn ring_gpu(&self) -> vk::Buffer {
+        self.ring_dev.as_ref().map_or(self.ring.buffer, |b| b.buffer)
     }
 
     /// The executor on `gpu` with a mirror of guest bytes [base, base + size).
@@ -923,7 +978,7 @@ impl Exec {
         let mirror = gpu.mirror(base, size)?;
         // (`DS_NATIVE_RING_VRAM=1`: the records' ring in video memory the CPU maps. Every command's
         // shader reads its record from it, in system memory across the bus. The CPU only writes it.)
-        let (ring, ring_vram) = if ring_vram_on() {
+        let (ring, ring_vram) = if ring_vram_on() && !ring_copy_on() {
             match gpu.buffer_vram_mapped(RING_BYTES) {
                 Ok(b) => (b, Ok(())),
                 Err(e) => (gpu.buffer(RING_BYTES, true)?, Err(e)),
@@ -931,6 +986,7 @@ impl Exec {
         } else {
             (gpu.buffer(RING_BYTES, true)?, Err("off".to_string()))
         };
+        let ring_dev = if ring_copy_on() { Some(gpu.buffer(RING_BYTES, false)?) } else { None };
         let staging = gpu.buffer(STAGING_BYTES, true)?;
         // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
         // by the first command buffer, `cb_in`.)
@@ -953,7 +1009,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -986,7 +1042,7 @@ impl Exec {
         let mut marks_at = None;
         for b in &bindings {
             match b.kind {
-                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring.buffer, RING_BYTES)),
+                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring_gpu(), RING_BYTES)),
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
@@ -1132,7 +1188,7 @@ impl Exec {
             let (rh, sh) = (RING_BYTES / 2, STAGING_BYTES / 2);
             if self.ring_head > rh {
                 self.ring_marks.wrap();
-                self.ring_head = 0;
+                self.ring_restart();
             }
             if self.st_head > sh {
                 self.st_marks.wrap();
@@ -1146,7 +1202,7 @@ impl Exec {
             } else {
                 (None, None)
             };
-            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg });
+            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg });
         }
         self.flush_lane()?;
         self.switch_lane(l)
@@ -1165,11 +1221,13 @@ impl Exec {
         let free = std::mem::replace(&mut self.free, o.free);
         let (rb, rs, rhd, rm) = o.ring;
         let ring = (std::mem::replace(&mut self.ring_base, rb), std::mem::replace(&mut self.ring_size, rs), std::mem::replace(&mut self.ring_head, rhd), std::mem::replace(&mut self.ring_marks, rm));
+        let (rcp, rpd) = o.ring_copy;
+        let ring_copy = (std::mem::replace(&mut self.ring_copied, rcp), std::mem::replace(&mut self.ring_pending, rpd));
         let (sb, ss, shd, sm) = o.st;
         let st = (std::mem::replace(&mut self.st_base, sb), std::mem::replace(&mut self.st_size, ss), std::mem::replace(&mut self.st_head, shd), std::mem::replace(&mut self.st_marks, sm));
         let wmarks = std::mem::replace(&mut self.wmarks, o.wmarks);
         let wbg = std::mem::replace(&mut self.wbg, o.wbg);
-        self.lane_other = Some(LaneParts { pool, free, ring, st, wmarks, wbg });
+        self.lane_other = Some(LaneParts { pool, free, ring, ring_copy, st, wmarks, wbg });
         self.lane = l;
         self.stats.lane_changes += 1;
         Ok(())
@@ -1357,7 +1415,7 @@ impl Exec {
     /// What recording a batch needs, made once (`gfx::RecCtx`).
     pub(crate) fn rec_ctx(&mut self) -> std::sync::Arc<gfx::RecCtx> {
         if self.rec_ctx.is_none() {
-            self.rec_ctx = Some(std::sync::Arc::new(gfx::RecCtx { device: self.gpu.device.clone(), mirror: self.mirror.buffer, ring: self.ring.buffer, heap_set: self.gpu.heap_set, ckpt: self.gpu.ckpt.clone() }));
+            self.rec_ctx = Some(std::sync::Arc::new(gfx::RecCtx { device: self.gpu.device.clone(), mirror: self.mirror.buffer, ring: self.ring_gpu(), heap_set: self.gpu.heap_set, ckpt: self.gpu.ckpt.clone() }));
         }
         self.rec_ctx.clone().unwrap()
     }
@@ -1628,6 +1686,9 @@ impl Exec {
         let list = rdna::kernels::MARK_LIST_AT as u64 * 4;
         self.order_why(5);
         let cb = self.cb()?;
+        if self.wbc_on && self.lane == 0 {
+            self.wbc_copy(cb, marks, list, window)?;
+        }
         let heap = self.gpu.heap_set;
         unsafe {
             let d = &self.gpu.device;
@@ -1651,6 +1712,42 @@ impl Exec {
         }
         self.stats.wb_gathers += 1;
         Ok(k)
+    }
+
+    /// The gathers' census (`wb_owners_on`): the touched-page list at `list` in `marks` (its header
+    /// and first `WBC_PAGES` pages) copied into the next free slot, where the gather recorded next
+    /// reads it (after the same barrier). With every slot in flight the gather is left out.
+    fn wbc_copy(&mut self, cb: vk::CommandBuffer, marks: vk::Buffer, list: u64, window: u64) -> Result<(), String> {
+        if self.wbc.is_none() {
+            let buf = self.gpu.buffer(WBC_SLOTS * (4 + WBC_PAGES) * 4, true)?;
+            self.wbc = Some(WbCensus { buf, next: 0, pending: VecDeque::new() });
+        }
+        let v = self.value + 1;
+        let w = self.wbc.as_mut().unwrap();
+        if w.pending.len() as u64 >= WBC_SLOTS {
+            return Ok(());
+        }
+        let slot = w.next % WBC_SLOTS;
+        w.next += 1;
+        let size = (4 + WBC_PAGES) * 4;
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, marks, w.buf.buffer, &[vk::BufferCopy { src_offset: list, dst_offset: slot * size, size }]) };
+        w.pending.push_back((slot, v, window));
+        Ok(())
+    }
+
+    /// The census's gathers whose copies the GPU has done, oldest first: `f(window, the list's
+    /// count, its first pages as indices from the window)`.
+    pub fn wbc_drain(&mut self, f: &mut dyn FnMut(u64, u32, &[u32])) {
+        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let Some(w) = self.wbc.as_mut() else { return };
+        while w.pending.front().is_some_and(|p| p.1 <= done) {
+            let (slot, _, window) = w.pending.pop_front().unwrap();
+            let size = (4 + WBC_PAGES) as usize;
+            let words = unsafe { std::slice::from_raw_parts((w.buf.ptr as *const u32).add(slot as usize * size), size) };
+            let count = words[0];
+            let n = (count as usize).min(WBC_PAGES as usize);
+            f(window, count, &words[4..4 + n]);
+        }
     }
 
     /// Exact write-backs (diagnosis): word `i` of the written-bit map, after the work recorded so
@@ -1716,7 +1813,7 @@ impl Exec {
     /// passes, one barrier, then the dispatches in order.
     fn record_stretch(&mut self, cb: vk::CommandBuffer, st: IStretch) {
         if !st.copies.is_empty() {
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &st.copies) };
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &st.copies) };
             self.gmark(cb, GK_COPY, 0);
         }
         self.record_guards(cb, &st.guards);
@@ -1800,7 +1897,7 @@ impl Exec {
         // write their words), then a barrier before its dispatch.)
         if !r.copies.is_empty() {
             self.full_barrier(cb);
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &r.copies) };
+            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &r.copies) };
             self.full_barrier(cb);
             self.stats.full_barriers += 2;
         }
@@ -2070,6 +2167,23 @@ impl Exec {
                 }
             }
         }
+        // (`ring_dev`: the records written since the last submission copied to video memory
+        // first, the commands' copies into their records' slots and their shaders' reads after
+        // it. Every record is written before its submission: a run's table is filled as its
+        // dispatches join, and `end_pass` above closed the run.)
+        if self.ring_dev.is_some() {
+            let mut regions = std::mem::take(&mut self.ring_pending);
+            if self.ring_copied < self.ring_head {
+                let at = self.ring_base + self.ring_copied;
+                regions.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
+                self.ring_copied = self.ring_head;
+            }
+            if !regions.is_empty() {
+                let c = self.ring_copy_cb(&regions)?;
+                all.insert(0, c);
+                own.push(c);
+            }
+        }
         // (The claimed pages' bind signals its own timeline (`bind_timeline`); the work waits for
         // it on the GPU, the thread does not: a waited bind drained the GPU, ~16 ms each in
         // gameplay. On the executor's timeline the bind, unordered against the command buffers
@@ -2206,6 +2320,38 @@ impl Exec {
         self.reclaim(true)
     }
 
+    /// The current lane's records' ring back to its start (a lap's end, the lanes' split): what of
+    /// the lap is not copied to video memory yet (`ring_dev`: nothing was submitted since) goes
+    /// with the next submission's copy.
+    fn ring_restart(&mut self) {
+        if self.ring_dev.is_some() && self.ring_copied < self.ring_head {
+            let at = self.ring_base + self.ring_copied;
+            self.ring_pending.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
+        }
+        self.ring_head = 0;
+        self.ring_copied = 0;
+    }
+
+    /// A command buffer copying `regions` of the records' ring to its copy in video memory
+    /// (`ring_dev`), then a barrier before everything after it reads them or writes their slots.
+    fn ring_copy_cb(&mut self, regions: &[vk::BufferCopy]) -> Result<vk::CommandBuffer, String> {
+        let dev = self.ring_dev.as_ref().ok_or("no copy of the records' ring")?.buffer;
+        let cb = match self.free.pop() {
+            Some(c) => c,
+            None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
+        };
+        let d = &self.gpu.device;
+        vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+        unsafe {
+            d.cmd_copy_buffer(cb, self.ring.buffer, dev, regions);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+        }
+        vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
+        self.stats.ring_copied_bytes += regions.iter().map(|r| r.size).sum::<u64>();
+        Ok(cb)
+    }
+
     fn ring_alloc(&mut self, bytes: u64) -> Result<u64, String> {
         let n = bytes.next_multiple_of(256);
         if n > self.ring_size {
@@ -2215,7 +2361,7 @@ impl Exec {
             // (The lap's last records submitted, then the next lap from the start.)
             self.flush_lane()?;
             self.ring_marks.wrap();
-            self.ring_head = 0;
+            self.ring_restart();
         }
         let (lo, hi) = (self.ring_head, self.ring_head + n);
         if let Some(v) = self.ring_marks.need(hi) {
@@ -2353,7 +2499,7 @@ impl Exec {
         if regions.is_empty() {
             return false;
         }
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring.buffer, &regions) };
+        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &regions) };
         self.stats.ring_loads += regions.iter().map(|r| r.size / 4).sum::<u64>();
         true
     }
@@ -2663,7 +2809,7 @@ impl Drop for Exec {
         // (Images themselves are their owner's to destroy first; their memory goes here.)
         self.images.free(&self.gpu.device);
         let g = &self.gpu;
-        for b in [&self.ring, &self.staging, &self.zero, &self.lod_rb, &self.gds, &self.watch, &self.debug, &self.probes] {
+        for b in [&self.ring, &self.staging, &self.zero, &self.lod_rb, &self.gds, &self.watch, &self.debug, &self.probes].into_iter().chain(self.ring_dev.as_ref()).chain(self.wbc.as_ref().map(|w| &w.buf)) {
             unsafe {
                 g.device.destroy_buffer(b.buffer, None);
                 g.device.free_memory(b.memory, None);

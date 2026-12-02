@@ -1523,10 +1523,11 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
     let v = match name {
         "stretch" => &::native::exec::AB_STRETCH,
         "loadfilter" => &AB_LOAD_FILTER,
+        "rereadcpu" => &AB_REREAD_CPU,
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, recworker, arm, armcpu)")),
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2203,6 +2204,20 @@ pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 
 fn load_filter() -> bool {
     ::native::exec::ab(&AB_LOAD_FILTER, || std::env::var("DS_NATIVE_EXEC_LOAD_FILTER").ok().as_deref() == Some("1"))
+}
+
+/// `native set rereadcpu 0|1` (A/B; core system 2): records' load words read again from guest
+/// memory at the command where the takes copied their pages after the submission's hand-over (the
+/// CPU wrote there after the walk read them). Off by default (`DS_NATIVE_REREAD_CPU=1` on): only
+/// the loads where a GPU write-back landed after the hand-over are read again (`Run::loads_changed`),
+/// the rest keep the walk's words. The CPU changed no record word after the take's last look
+/// (`DS_NATIVE_LATE_WORDS=1`, NATIVE-FINDINGS.md 2026-12-02), the words that changed were a block
+/// the CPU zeroed as freed after the walk (the walk's words the right ones), and reading every load
+/// again was ~6% of the executor's thread at the level load (run -155750).
+pub static AB_REREAD_CPU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn reread_cpu() -> bool {
+    ::native::exec::ab(&AB_REREAD_CPU, || std::env::var("DS_NATIVE_REREAD_CPU").ok().as_deref() == Some("1"))
 }
 
 /// `DS_NATIVE_LATE_WORDS=1` (diagnosis for the GPU loads, core system 2): a record's load words
@@ -10051,7 +10066,9 @@ impl Run {
     /// `h` was read by the walk as it was then or later. Reading every load again from guest
     /// memory was ~8% of the executor's thread standing at Sec01's start (run -223424).
     fn loads_changed(&mut self, loads: Vec<(u32, u64, u32)>, h: u64) -> Vec<(u32, u64, u32)> {
-        if !load_filter() || loads.is_empty() {
+        // (`reread_cpu` off: only the GPU's write-backs landed after the hand-over count.)
+        let cpu_too = reread_cpu();
+        if (cpu_too && !load_filter()) || loads.is_empty() {
             return loads;
         }
         let n0 = loads.len() as u64;
@@ -10061,7 +10078,7 @@ impl Run {
         let landed = &self.landed_at;
         let clock = |p: u64| -> u64 {
             let i = (p - base) as usize;
-            let copy = copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK]);
+            let copy = if cpu_too { copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK]) } else { 0 };
             copy.max(landed.get(i >> LANDED_SHIFT).copied().unwrap_or(0))
         };
         // (The last page's answer kept: a record's loads lie in one to three pages.)

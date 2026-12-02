@@ -23555,7 +23555,7 @@ impl Exec {
         // The touched-page list (its header is the dispatch's arguments).
         push(c, [0, cap, 0, 1]);
         unsafe { c.device.cmd_dispatch_indirect(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4) };
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
         }
         // Ranges an earlier gather left marks in, by range (after the list:
@@ -23572,7 +23572,7 @@ impl Exec {
                     let first = (a - res::MIRROR_BASE) / res::PAGE + at;
                     push(c, [n as u32, cap, first as u32, 0]);
                     unsafe { c.device.cmd_dispatch(cmd, n as u32, 1, 1) };
-                    if obs::history(obs::group::LOWER) {
+                    if obs::execution::member_gate() {
                         self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[n, 1, 1], None, obs::U);
                     }
                     at += n;
@@ -27504,7 +27504,7 @@ impl Exec {
                             c.device.cmd_push_constants(cmd, m.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                             c.device.cmd_dispatch(cmd, end.saturating_sub(first).div_ceil(rdna::kernels::MERGE_LOCAL_SIZE).max(1), 1, 1);
                         }
-                        if obs::history(obs::group::LOWER) {
+                        if obs::execution::member_gate() {
                             self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[sh.guest, own], None, obs::U);
                         }
                     }
@@ -31422,7 +31422,7 @@ impl Exec {
         let transaction = obs::execution::transaction(1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(addr);
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_dispatch(groups, [0; 3], None, implementation, 0, r.observe_first.member);
             if obs::signatures() {
@@ -31515,7 +31515,7 @@ impl Exec {
         let transaction = obs::execution::transaction(1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(g.addr);
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_dispatch(groups, [0; 3], None, implementation, 0, r.observe_first.member);
             if obs::signatures() {
@@ -32212,7 +32212,7 @@ impl Exec {
                         self.dispatched = true;
                     }
                     let transaction = obs::execution::transaction(1);
-                    if obs::history(obs::group::LOWER) {
+                    if obs::execution::member_gate() {
                         let implementation = obs::code::implementation::FILL;
                         let member = self.observe_execution(obs::code::kind::DISPATCH, implementation, 0, &[base, len, v.into(), u64::from(skip)], None, obs::U);
                         if obs::signatures() {
@@ -32861,7 +32861,7 @@ impl Exec {
         }
         }
         let transaction = obs::execution::transaction(1);
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             let (implementation, calls, group) = if appended {
                 (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first.member))
             } else if observed_run_open {

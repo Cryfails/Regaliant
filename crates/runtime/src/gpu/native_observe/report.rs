@@ -162,7 +162,7 @@ fn counter_summary(cap: &Capture, rows: &[[u64; super::population::WIDTH]], out:
     let mut class_samples = 0;
     for row in rows {
         let [flip, queue, family, reason, k] = <[u64; 5]>::try_from(&row[..5]).unwrap();
-        let [members, calls, packets, unknown, substitute, grouped, rejected] =
+        let [members, calls, packets, unknown, substitute, grouped, rejected, no_ops, skipped] =
             <[u64; p::DISPOSITIONS]>::try_from(&row[5..5 + p::DISPOSITIONS]).unwrap();
         let family = ["unknown", "static_single", "static_dual", "cpu_list_57", "cpu_list_5d"][family as usize];
         let why = [
@@ -172,7 +172,7 @@ fn counter_summary(cap: &Capture, rows: &[[u64; super::population::WIDTH]], out:
             "carry_in_unknown", "shared", "ib_extent_unverified",
         ][reason as usize];
         detail(out, view, &cap.meta.label, "population", &format!(
-            "flip={},queue={},family={family},kind={},resolution={why},members={members},calls={calls},packets={packets},unknown_cardinality={unknown},substitutions={substitute},grouped={grouped},rejects={rejected}",
+            "flip={},queue={},family={family},kind={},resolution={why},members={members},calls={calls},packets={packets},unknown_cardinality={unknown},substitutions={substitute},grouped={grouped},rejects={rejected},no_ops={no_ops},skips={skipped}",
             num(flip), num(queue), kind(k),
         ));
         if flip == U {

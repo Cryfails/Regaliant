@@ -8982,13 +8982,14 @@ impl Cp {
         }
         obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
         for i in 0..count.min(1 << 16) {
-            let _timing = if obs::history(obs::group::LOWER) {
+            let observing = obs::execution::member_gate();
+            let _timing = if observing {
                 obs::timing::Timer::begin(obs::current(), obs::code::kind::DRAW, i.into(), false)
             } else {
                 None
             };
             let a = self.draw_indirect_base + p(0) as u64 + i as u64 * stride;
-            let _record = if obs::history(obs::group::LOWER) {
+            let _record = if observing {
                 Some(obs::execution::Record { ordinal: i.into(), args: a, arg_bytes: rec, count: observed_count, cardinality: count.min(1 << 16).into() }.scope())
             } else {
                 None
@@ -9776,7 +9777,7 @@ impl Cp {
                 Flow::Next => cur = next,
                 Flow::Skip(d) => cur = next + 4 * d as u64,
                 Flow::Chain(a, s, parent) => {
-                    if obs::history(obs::group::LOWER) {
+                    if obs::execution::member_gate() {
                         let origin = obs::lower::Origin::current();
                         drop(chain.take());
                         chain = origin.map(|o| o.indirect(a, s, parent));
@@ -9854,7 +9855,7 @@ impl Cp {
     }
 
     fn run_indirect(&mut self, base: u64, size: u32) {
-        let _root = if obs::enabled(obs::group::LOWER) {
+        let _root = if obs::execution::member_gate() {
             obs::lower::Origin::current().map(|o| o.indirect(base, size, obs::current()))
         } else {
             None

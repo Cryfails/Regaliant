@@ -196,10 +196,11 @@ pub(in crate::gpu) fn executed(kind: u64, implementation: u64, calls: u64, cardi
     });
 }
 
-pub(super) fn rejected(kind: u64) {
+pub(super) fn disposition(kind: u64, result: u64) {
+    let Some(field) = population::disposition_field(result) else { return; };
     ACTIVE.with(|slot| {
         if let Some(evidence) = slot.borrow_mut().as_mut().filter(|s| s.kind == kind).and_then(|s| s.population.as_mut()) {
-            evidence.counts[population::REJECTS] += 1;
+            evidence.counts[field] += 1;
         }
     });
 }

@@ -14,7 +14,9 @@ pub(super) const UNKNOWN_CARDINALITY: usize = 3;
 pub(super) const SUBSTITUTIONS: usize = 4;
 pub(super) const GROUPED: usize = 5;
 pub(super) const REJECTS: usize = 6;
-pub(super) const DISPOSITIONS: usize = 7;
+pub(super) const NO_OPS: usize = 7;
+pub(super) const SKIPS: usize = 8;
+pub(super) const DISPOSITIONS: usize = 9;
 
 pub(super) const UNIQUE: u64 = 0;
 pub(super) const AMBIGUOUS: u64 = 2;
@@ -185,6 +187,16 @@ pub(super) fn snapshot(epoch: u32) -> (u64, Vec<[u64; WIDTH]>) {
     (drops, rows.into_values().collect())
 }
 
+pub(super) fn disposition_field(result: u64) -> Option<usize> {
+    use code::disposition::*;
+    match result {
+        REJECTED | INVALID | FAILED | UNSUPPORTED | TRUNCATED => Some(REJECTS),
+        NO_OP => Some(NO_OPS),
+        SKIPPED | CONDITIONAL => Some(SKIPS),
+        _ => None,
+    }
+}
+
 pub(super) fn member_counts(
     counts: &mut [u64; DISPOSITIONS], implementation: u64, calls: u64, cardinality: u64,
 ) {
@@ -195,4 +207,17 @@ pub(super) fn member_counts(
     counts[UNKNOWN_CARDINALITY] += u64::from(cardinality == U);
     counts[SUBSTITUTIONS] += u64::from(matches!(implementation, code::implementation::FILL | code::implementation::CLEAR));
     counts[GROUPED] += u64::from(matches!(implementation, code::implementation::RUN_OPEN | code::implementation::APPEND));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_side_effects_do_not_increment_rejections() {
+        assert_eq!(disposition_field(code::disposition::OBSERVED), None);
+        assert_eq!(disposition_field(code::disposition::FAILED), Some(REJECTS));
+        assert_eq!(disposition_field(code::disposition::NO_OP), Some(NO_OPS));
+        assert_eq!(disposition_field(code::disposition::SKIPPED), Some(SKIPS));
+    }
 }

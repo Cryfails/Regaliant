@@ -162,7 +162,7 @@ impl BatchEvidence {
 }
 
 pub(in crate::gpu) fn note_disposition(kind: u64, result: u64) {
-    if super::history(super::group::LOWER) {
+    if member_gate() {
         disposition(kind, result);
     }
 }
@@ -180,7 +180,7 @@ pub(in crate::gpu) fn side_effect(opcode: u64, args: &[u64]) {
 }
 
 pub(in crate::gpu) fn disposition(kind: u64, result: u64) {
-    super::timing::rejected(kind);
+    super::timing::disposition(kind, result);
     let parent = super::current();
     if parent != 0 {
         let _excluded = super::timing::exclude();

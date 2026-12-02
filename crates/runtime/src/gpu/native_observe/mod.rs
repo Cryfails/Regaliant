@@ -1677,10 +1677,10 @@ pub(crate) fn profile_reset() -> bool {
     if let Some(kind) = win.window_probe().filter(|_| !win.invalid_level) {
         win.invalid_level = !win.reset_sequence.is_some_and(|seq| probe::start(kind, seq));
     }
+    if win.effective & group::LOWER != 0 && !win.invalid_level {
+        win.invalid_level = !lower::provision(win.epoch, win.reset_sequence);
+    }
     if group::effective(win.level, win.mask) & group::PRODUCERS != 0 && !win.invalid_level {
-        if win.effective & group::LOWER != 0 {
-            lower::provision(win.epoch, win.reset_sequence);
-        }
         population::reset();
         win.span_loss_at_reset = span::losses();
         FLIP_COUNT.store(0, Relaxed);

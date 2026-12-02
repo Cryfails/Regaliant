@@ -278,16 +278,16 @@ fn qidx(s: &Store, key: u64) -> Option<usize> {
     None
 }
 
-pub(in crate::gpu) fn provision(epoch: u32, reset_sequence: Option<u64>) {
-    let Some(s) = STORE.get() else { return };
+pub(in crate::gpu) fn provision(epoch: u32, reset_sequence: Option<u64>) -> bool {
+    let Some(s) = STORE.get() else { return false; };
     if epoch == 0 {
-        return;
+        return false;
     }
     let w = &s.windows[epoch as usize % WINDOWS];
     // Old windows remain immutable in identity so delayed actors can settle safely.
     if w.epoch.load(Acquire) != 0 {
         loss(s, GROUP_LIMIT);
-        return;
+        return false;
     }
     for (k, (maximum, size)) in [
         (DESCRIPTORS, std::mem::size_of::<Descriptor>()),
@@ -311,6 +311,7 @@ pub(in crate::gpu) fn provision(epoch: u32, reset_sequence: Option<u64>) {
     }
     w.seq.store(reset_sequence.unwrap_or(U), Relaxed);
     w.epoch.store(epoch.into(), Release);
+    true
 }
 
 pub(in crate::gpu) fn submission_footprint() -> [u64; 3] {
@@ -870,7 +871,7 @@ mod tests {
         drop(two);
         assert_eq!(s.queues[q].gauges[0].live.load(Relaxed), 2);
         let epoch = 0x6001;
-        provision(epoch, Some(60));
+        assert!(provision(epoch, Some(60)));
         let id = 0x6666;
         let token = AttemptToken::claim(id).unwrap();
         token.member(hold.0, queue.into(), 61, epoch);

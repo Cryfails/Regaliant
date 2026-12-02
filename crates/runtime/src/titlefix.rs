@@ -8,6 +8,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+type HookHandler = extern "sysv64" fn(*const u64, u32);
+
+struct LegacyHook {
+    handler: HookHandler,
+    only_with: Option<&'static str>,
+}
+
 enum Change {
     /// Instructions that run before the ones `at` bytes into `from` (in a
     /// trampoline, `patch::Patcher::insert`), built at load time (they may
@@ -15,7 +22,10 @@ enum Change {
     Insert { at: usize, code: fn(counter: u64) -> Vec<u8> },
     /// A host function called with the registers before the instructions
     /// `at` bytes into `from` (`patch::Patcher::hook`).
-    Hook { at: usize, handler: extern "sysv64" fn(*const u64, u32) },
+    Hook { at: usize, handler: HookHandler },
+    /// An observation handler with its own selection, typically @native_observe.
+    /// A pre-existing hook keeps its original handler and predicate in legacy.
+    Observe { at: usize, handler: HookHandler, legacy: Option<LegacyHook> },
 }
 
 struct Fix {
@@ -820,10 +830,71 @@ fn cmesh_unload_code(counter: u64) -> Vec<u8> {
     c
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NativeSite {
+    pub rva: u64,
+    pub expected_hash: u64,
+    pub actual_hash: Option<u64>,
+    pub checked_bytes: usize,
+    pub installed: bool,
+    pub legacy_selected: bool,
+}
+
+static NATIVE_SITES: std::sync::OnceLock<Vec<NativeSite>> = std::sync::OnceLock::new();
+
+pub(crate) fn native_sites() -> Option<&'static [NativeSite]> {
+    NATIVE_SITES.get().map(Vec::as_slice)
+}
+
+fn selected(predicate: Option<&str>) -> bool {
+    predicate.is_none_or(|v| v.split('|').any(|n| match n.strip_prefix('!') {
+        Some(x) => std::env::var_os(x).is_none(),
+        None => match n.strip_prefix('@') {
+            Some("native_observe") => crate::gpu::native_observe::boot_level() != 0,
+            Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() != 0,
+            Some(_) => false,
+            None => match n.split_once('=') {
+                Some((k, value)) => std::env::var(k).ok().as_deref() == Some(value),
+                None => std::env::var_os(n).is_some(),
+            },
+        },
+    }))
+}
+
+fn native_site(p: &crate::patch::Patcher, f: &Fix, at: usize, legacy_selected: bool) -> NativeSite {
+    NativeSite {
+        rva: (f.offset + at) as u64,
+        expected_hash: f.from.1,
+        actual_hash: p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
+        checked_bytes: f.from.0,
+        installed: false,
+        legacy_selected,
+    }
+}
+
+// Used only when both handlers were selected at load. The original callback
+// remains live at zero and gets the same saved register bank as before.
+extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
+    if let Change::Observe { handler, legacy: Some(legacy), .. } = &FIXES[arg as usize].change {
+        if crate::gpu::native_observe::level() != 0 {
+            handler(regs, arg);
+        }
+        (legacy.handler)(regs, arg);
+    }
+}
+
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    let observe_boot = crate::gpu::native_observe::boot_level() != 0;
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
+        if observe_boot {
+            let sites = FIXES.iter().filter_map(|f| match &f.change {
+                Change::Observe { at, .. } => Some(native_site(p, f, *at, false)),
+                _ => None,
+            }).collect();
+            let _ = NATIVE_SITES.set(sites);
+        }
         crate::info!("title fixes off (DS_TITLEFIX=0)");
         return;
     }
@@ -831,38 +902,58 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
     crate::jobidle::set_image(p.base, p.image.len());
+    let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
-        // "@name": met while that tune switch is not 0 (its default counts).
-        let unmet = |n: &str| match n.strip_prefix('!') {
-            Some(x) => std::env::var_os(x).is_some(),
-            None => match n.strip_prefix('@') {
-                Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() == 0,
-                Some(_) => true,
-                // "NAME=value": met while that variable has that value.
-                None => match n.split_once('=') {
-                    Some((k, v)) => std::env::var(k).ok().as_deref() != Some(v),
-                    None => std::env::var_os(n).is_none(),
-                },
-            },
+        let (observe, legacy, mut site) = match &f.change {
+            Change::Observe { at, legacy, .. } => {
+                let observe = observe_boot && selected(f.only_with);
+                let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));
+                let site = observe_boot.then(|| native_site(p, f, *at, legacy));
+                (observe, legacy, site)
+            }
+            _ => (false, selected(f.only_with), None),
         };
-        if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {
+        if !observe && !legacy {
+            sites.extend(site);
             continue;
         }
-        if p.image.get(f.offset..f.offset + f.from.0).map(fnv1a) != Some(f.from.1) {
+        let actual_hash = match site {
+            Some(site) => site.actual_hash,
+            None => p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
+        };
+        if actual_hash != Some(f.from.1) {
             crate::warn!("title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset);
+            sites.extend(site);
             continue;
         }
         let done = match &f.change {
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
+            Change::Observe { at, handler, legacy: original } => {
+                let rva = (f.offset + at) as u64;
+                match (observe, original.as_ref().filter(|_| legacy)) {
+                    (true, None) => p.hook_native_observe(rva, ranges, *handler as usize as u64, i as u32),
+                    (true, Some(_)) => p.hook(rva, ranges, native_and_legacy as *const () as u64, i as u32),
+                    (false, Some(original)) => p.hook(rva, ranges, original.handler as usize as u64, i as u32),
+                    (false, None) => unreachable!(),
+                }.map(|_| ())
+            }
         };
+        if let Some(site) = site.as_mut() {
+            site.installed = observe && done.is_ok();
+        }
+        sites.extend(site);
         match done {
-            Ok(()) => {
+            Ok(()) if legacy => {
                 APPLIED[i].store(true, Ordering::Relaxed);
                 crate::info!("title fix '{}' at eboot+{:#x} ({}): {}", f.name, f.offset, f.kind, f.why);
             }
+            Ok(()) => {}
             Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
         }
+    }
+    if observe_boot {
+        let _ = NATIVE_SITES.set(sites);
     }
     // The idle job workers' sleep needs all three of its hooks.
     if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {

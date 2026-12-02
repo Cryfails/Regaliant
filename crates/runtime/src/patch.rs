@@ -262,6 +262,17 @@ impl<'a> Patcher<'a> {
     /// RIP-relative or branches, and no branch in the function may target their
     /// interior.
     pub fn hook(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
+        self.hook_inner(rel, ranges, handler, arg, None)
+    }
+
+    /// Observer-only hook. The zero path skips the callback and shares the
+    /// original displaced instructions with the active path.
+    pub(crate) fn hook_native_observe(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
+        let word = crate::gpu::tune::native_observe_word() as u64;
+        self.hook_inner(rel, ranges, handler, arg, Some(word))
+    }
+
+    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u64>) -> Result<u64, String> {
         use iced_x86::code_asm::*;
         let len = self.displaced_len(rel, ranges)?;
         let at = self.base + rel;
@@ -270,6 +281,18 @@ impl<'a> Patcher<'a> {
         let asm = || -> Result<Vec<u8>, IcedError> {
             let mut a = CodeAssembler::new(64)?;
             a.lea(rsp, ptr(rsp - 0x80))?; // System V red zone
+            let mut disabled = a.create_label();
+            let mut replay = a.create_label();
+            if let Some(word) = gate {
+                a.pushfq()?;
+                a.push(rax)?;
+                a.mov(rax, word)?;
+                a.mov(rax, ptr(rax))?;
+                a.test(rax, rax)?;
+                a.jz(disabled)?;
+                a.pop(rax)?;
+                a.popfq()?;
+            }
             for r in [r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rsp, rbx, rdx, rcx, rax] {
                 a.push(r)?;
             }
@@ -293,6 +316,14 @@ impl<'a> Patcher<'a> {
                 a.pop(r)?;
             }
             a.lea(rsp, ptr(rsp + 0x80))?;
+            if gate.is_some() {
+                a.jmp(replay)?;
+                a.set_label(&mut disabled)?;
+                a.pop(rax)?;
+                a.popfq()?;
+                a.lea(rsp, ptr(rsp + 0x80))?;
+                a.set_label(&mut replay)?;
+            }
             let start = (at - self.base) as usize;
             a.db(&self.image[start..start + len])?;
             a.jmp(back)?;

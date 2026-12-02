@@ -19,6 +19,7 @@ pub mod frameprobe;
 pub mod scout;
 pub mod slotcensus;
 pub mod hitch;
+pub(crate) mod native_observe;
 pub mod runprobe;
 pub mod runcensus;
 pub mod epochcensus;
@@ -38,7 +39,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 311] = [
+    static ALL: [Tunable; 312] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -350,6 +351,7 @@ pub mod tune {
     Tunable { name: "core2_sub", env: "DS_CORE2_SUB", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_push", env: "DS_CORE2_PUSH", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "core2_rcs", env: "DS_CORE2_RCS", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "native_observe", env: "DS_NATIVE_OBSERVE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -377,7 +379,8 @@ pub mod tune {
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
-        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
+        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse::<u64>().ok())
+            .filter(|&v| t.name != "native_observe" || v <= 2).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
     }
@@ -742,6 +745,15 @@ pub mod tune {
     #[inline]
     pub fn core2_rcs() -> u64 {
         get(310)
+    }
+
+    /// Native observation. 0 off, 1 coverage, 2 full signature inputs.
+    pub fn native_observe() -> u64 {
+        get(311)
+    }
+
+    pub(crate) fn native_observe_word() -> *const AtomicU64 {
+        &ALL[311].value
     }
 
     /// Label promises (`Cp::wait`).
@@ -3387,6 +3399,9 @@ pub mod tune {
 
     /// Sets a switch by name; false if unknown.
     pub fn set(name: &str, v: u64) -> bool {
+        if name == "native_observe" {
+            return super::native_observe::set_level(v);
+        }
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
                 t.value.store(v, Ordering::Relaxed);
@@ -3403,6 +3418,9 @@ pub mod tune {
     pub fn set_default(name: &str, v: u64) -> bool {
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
+                if name == "native_observe" {
+                    return v <= 2 && (std::env::var_os(t.env).is_some() || super::native_observe::set_level(v));
+                }
                 if std::env::var_os(t.env).is_none() {
                     t.value.store(v, Ordering::Relaxed);
                     GEN.fetch_add(1, Ordering::AcqRel);

@@ -1385,7 +1385,10 @@ pub(in crate::gpu) fn seal_submission(
                 continue;
             }
         };
-        if sampled {
+        if let Some(predicted) = &mut walk.predicted {
+            let reader = WalkMemory::new(book, mapping, None);
+            let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+            predicted.read_submitted_arguments(&GameMemory::new(&read));
             snapshot_submitted_data(book, &walk.data, walk.bytes.start, mapping, _cost.is_some(), walk.sample);
             // The join needs the range and the title prediction, not raw data.
             walk.data = DataRanges::default();

@@ -1,7 +1,7 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
-use super::readers::{MemberState, WalkVersions};
+use super::readers::{self, Value, WalkVersions};
 use super::game::{
     ARGUMENT_RECORD, AttachmentInputs, BlendInputs, BlendRun, GameField, GameMemory, INDEXED_INDIRECT_BYTES, IndexCache, TraceId, WalkInputs,
     INSTANCE_BINDING, read_argument_record,
@@ -127,7 +127,7 @@ pub(super) struct PredictedMember {
     source_index: GameField<IndexSource>,
     index: Index,
     instance_location: GameField<u32>,
-    pub(super) reader: Option<MemberState>,
+    pub(super) reader: Option<Vec<GameField<Value>>>,
 }
 
 impl PredictedMember {
@@ -345,7 +345,8 @@ pub(super) fn predict_with_cache(
                     while reader_versions.peek().is_some_and(|row| row.0 < bit) {
                         reader_versions.next();
                     }
-                    let reader = reader_versions.next_if(|row| row.0 == bit).map(|row| row.1.clone());
+                    let version = reader_versions.next_if(|row| row.0 == bit);
+                    let reader = versions.map(|walk| readers::project(walk, bit, version.map(|row| &row.1)));
                     PredictedMember {
                         bit,
                         visible_ordinal: member.visible.ordinal,

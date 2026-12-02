@@ -22,7 +22,7 @@ pub(super) const NO_SETTER: TraceId = TraceId {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Loss {
+pub(in crate::gpu::native_pass) enum Loss {
     Busy,
     Full,
     Mapping,
@@ -72,7 +72,7 @@ impl<T> Drop for Version<T> {
 }
 
 #[derive(Clone)]
-pub(super) struct Snapshot<T> {
+pub(in crate::gpu::native_pass) struct Snapshot<T> {
     pub(super) generation: u64,
     pub(super) sequence: u64,
     pub(super) unset: TraceId,
@@ -210,7 +210,7 @@ impl<T: Clone + Default> Book<T> {
     }
 
     fn apply(
-        &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool, event: impl FnOnce(&mut T),
+        &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool, event: impl FnOnce(&mut T, u64),
     ) -> Result<(), Loss> {
         self.observe(now, mapping_valid, |snapshot| {
             if snapshot.data.as_mut().and_then(Arc::get_mut).is_none() {
@@ -218,8 +218,9 @@ impl<T: Clone + Default> Book<T> {
                     snapshot.values().cloned().unwrap_or_default()
                 }).ok_or(Loss::Full)?);
             }
-            event(&mut Arc::get_mut(snapshot.data.as_mut().unwrap()).unwrap().0);
-            snapshot.sequence = self.sequence.fetch_add(1, Relaxed);
+            let sequence = self.sequence.fetch_add(1, Relaxed);
+            event(&mut Arc::get_mut(snapshot.data.as_mut().unwrap()).unwrap().0, sequence);
+            snapshot.sequence = sequence;
             Ok(())
         })
     }
@@ -241,13 +242,21 @@ pub(super) fn begin_generation(encoder: u64, epoch: u64) -> Result<(), Loss> {
 
 fn read_cb(encoder: u64, mapping: u64) -> Option<u64> {
     let mut bytes = [0; 8];
-    copy_checked_walk(encoder, &mut bytes, mapping).ok()?;
+    read(encoder, &mut bytes, mapping)?;
     Some(u64::from_le_bytes(bytes))
 }
 
-pub(super) fn apply(encoder: u64, epoch: u64, event: impl FnOnce(&mut GroupStates)) -> Result<(), Loss> {
+pub(super) fn read(address: u64, bytes: &mut [u8], mapping: u64) -> Option<()> {
+    if address == 0 || bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    copy_checked_walk(address, bytes, mapping).ok()
+}
+
+pub(super) fn apply(
+    encoder: u64, epoch: u64, mapping: u64, event: impl FnOnce(&mut GroupStates, u64),
+) -> Result<(), Loss> {
     let Some(book) = BOOK.get() else { return Err(Loss::Generation) };
-    let mapping = MAP_GEN.load(Acquire);
     let cb = read_cb(encoder, mapping).unwrap_or_default();
     let producer = span::producer().unwrap_or_default();
     let now = Observation { epoch, encoder, cb, mapping, producer };
@@ -283,7 +292,7 @@ mod tests {
     #[test]
     fn reuse_at_the_same_encoder_and_cb_forgets_the_old_fields() {
         let book = Book::<u32>::new();
-        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 3).unwrap();
         let old = snapshot(&book, AT).unwrap();
         book.begin_generation(AT).unwrap();
         let reset = snapshot(&book, AT).unwrap();
@@ -296,7 +305,7 @@ mod tests {
     #[test]
     fn another_producer_cannot_inherit_or_repair_an_unordered_generation() {
         let book = Book::<u32>::new();
-        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 3).unwrap();
         assert_eq!(snapshot(&book, Observation { producer: 8, ..AT }), Err(Loss::Writer));
         assert_eq!(snapshot(&book, AT), Err(Loss::Writer));
         book.begin_generation(AT).unwrap();
@@ -306,10 +315,10 @@ mod tests {
     #[test]
     fn two_member_snapshots_capture_the_setter_between_them() {
         let book = Book::<u32>::new();
-        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 3).unwrap();
         let entry = snapshot(&book, AT).unwrap();
         let first = snapshot(&book, AT).unwrap();
-        book.apply(AT, |_| true, |value| *value = 5).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 5).unwrap();
         let second = snapshot(&book, AT).unwrap();
         assert!(Arc::ptr_eq(entry.data.as_ref().unwrap(), first.data.as_ref().unwrap()));
         assert_eq!(first.generation, second.generation);
@@ -321,9 +330,9 @@ mod tests {
     #[test]
     fn a_setter_after_exit_cannot_change_the_frozen_walk() {
         let book = Book::<u32>::new();
-        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 3).unwrap();
         let frozen = vec![(2, snapshot(&book, AT).unwrap())];
-        book.apply(AT, |_| true, |value| *value = 5).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 5).unwrap();
         assert_eq!(frozen[0].1.values(), Some(&3));
         assert_eq!(snapshot(&book, AT).unwrap().values(), Some(&5));
     }
@@ -331,12 +340,12 @@ mod tests {
     #[test]
     fn a_capture_gap_starts_unknown_until_a_reaching_setter() {
         let book = Book::<u32>::new();
-        book.apply(AT, |_| true, |value| *value = 3).unwrap();
+        book.apply(AT, |_| true, |value, _| *value = 3).unwrap();
         let again = Observation { epoch: 2, ..AT };
         let unknown = snapshot(&book, again).unwrap();
         assert_eq!(unknown.unset, UNKNOWN_SINCE_ENABLE);
         assert_eq!(unknown.values(), None);
-        book.apply(again, |_| true, |value| *value = 5).unwrap();
+        book.apply(again, |_| true, |value, _| *value = 5).unwrap();
         assert_eq!(snapshot(&book, again).unwrap().values(), Some(&5));
     }
 }

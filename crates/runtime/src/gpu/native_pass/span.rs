@@ -1283,7 +1283,10 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         false
     };
     let reader_versions = if eligible {
-        super::readers::WalkVersions::enter(epoch, cursor.encoder, cursor.object, mapping, producer)
+        super::readers::WalkVersions::enter(epoch, super::readers::WalkTitle {
+            section: section.address, descriptor: draw, context: ctx,
+            encoder: cursor.encoder, cb: cursor.object,
+        }, mapping, producer)
     } else {
         None
     };

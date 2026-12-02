@@ -47,7 +47,12 @@ impl HookArgs<'_> {
     }
 }
 
-pub(super) type Handler = fn(&HookArgs<'_>);
+#[derive(Clone, Copy)]
+pub(super) enum Handler {
+    Lifetime(fn(&HookArgs<'_>)),
+    Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::state::Loss> },
+}
+
 
 #[derive(Clone, Copy)]
 pub(super) struct Fingerprint {
@@ -63,10 +68,9 @@ pub(super) struct Site {
     pub(super) handler: Handler,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Sites {
     pub(super) name: &'static str,
-    pub(super) hooks: &'static [Site],
+    pub(super) hooks: Vec<Site>,
     pub(super) callers: &'static [Fingerprint],
 }
 
@@ -123,7 +127,7 @@ fn overlaps(a: Fingerprint, b: (u64, usize)) -> bool {
 }
 
 fn validate(
-    image: &[u8], reserved: &[(u64, usize)], group: Sites,
+    image: &[u8], reserved: &[(u64, usize)], group: &Sites,
 ) -> Result<(), Refusal> {
     let fail = |rva, reason: &str| Refusal { group: group.name, rva, reason: reason.into() };
     for &caller in group.callers {
@@ -165,7 +169,7 @@ fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
 pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     let mut plan = Plan { admitted: Vec::new(), refused: Vec::new() };
     for group in super::site_groups() {
-        match validate(image, reserved, group) {
+        match validate(image, reserved, &group) {
             Ok(()) => plan.admitted.push(group),
             Err(failed) => plan.refused.push(failed),
         }
@@ -191,7 +195,7 @@ fn add_group(
     let mut subscriptions = Vec::new();
     let start = registry.physical.len();
     let fail = |rva, reason| Refusal { group: group.name, rva, reason };
-    for site in group.hooks {
+    for site in &group.hooks {
         let code = site.code;
         let existing = registry.physical.iter().position(|prior|
             overlaps(code, (prior.code.rva, prior.code.len)));
@@ -230,7 +234,7 @@ pub(crate) fn install_sites(
     if counters {
         let physical: Vec<_> = statefn::OFFSETS.iter().enumerate().map(|(index, &rva)| {
             let code = Fingerprint { rva, len: 6, hash: 0x82d75a35aabe38aa };
-            let abi = plan.admitted.iter().flat_map(|group| group.hooks)
+            let abi = plan.admitted.iter().flat_map(|group| &group.hooks)
                 .find(|site| site.code.rva == rva && site.code.len == 6 && site.code.hash == code.hash)
                 .map_or(Abi::default(), |site| site.abi);
             Box::new(Physical { code, abi, gate: AtomicU32::new(0), counter: Some(index as u32), subscribers: Vec::new() })
@@ -297,7 +301,10 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
         for (_, handler) in &site.subscribers {
-            handler(&args);
+            match *handler {
+                Handler::Lifetime(call) => call(&args),
+                Handler::Group { index, call } => { let _ = call(index, &args); }
+            }
         }
     });
 }
@@ -336,14 +343,14 @@ mod tests {
         fn handler(_: &HookArgs<'_>) {}
         static HOOKS: [Site; 2] = [
             Site { code: Fingerprint { rva: 0, len: 5, hash: 0xe4bc4fd9252be94f },
-                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler },
+                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler) },
             Site { code: Fingerprint { rva: 5, len: 5, hash: 1 },
-                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler },
+                abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler) },
         ];
         let mut hooks = HOOKS;
         hooks[0].code.hash = fnv1a(&[0; 5]);
-        let group = Sites { name: "test", hooks: Box::leak(Box::new(hooks)), callers: &[] };
-        assert_eq!(validate(&[0; 10], &[], group), Err(Refusal {
+        let group = Sites { name: "test", hooks: hooks.to_vec(), callers: &[] };
+        assert_eq!(validate(&[0; 10], &[], &group), Err(Refusal {
             group: "test", rva: 5, reason: "site fingerprint mismatch".into(),
         }));
     }

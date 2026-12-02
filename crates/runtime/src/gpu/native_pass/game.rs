@@ -104,6 +104,114 @@ impl<'a> GameMemory<'a> {
     }
 }
 
+pub(super) const INSTANCE_BINDING: TraceId =
+    TraceId::new("instance_binding_unproved", 0x914234);
+const INSTANCE_VERSION: TraceId =
+    TraceId::new("instance_shader_version_changed", 0xb8ee04);
+const INSTANCE_DECLARATION: TraceId =
+    TraceId::new("instance_declaration_unreadable", 0x1d0cc2a);
+const INSTANCE_STAGE: TraceId =
+    TraceId::new("instance_bound_stage_unproved", 0x1d10b90);
+
+// Offsets from CB, including the stage table base at +0x38.
+const PRIMITIVE_SLOT: u64 = 0x38 + 2 * 0x70;
+const STAGE_SELECTOR: u64 = 0x38 + 0x1a8;
+
+#[derive(Clone, Copy)]
+struct InstanceDeclaration {
+    header: u64,
+    version: u64,
+    location: u32,
+}
+
+pub(super) struct InstanceBinding(GameField<InstanceDeclaration>);
+
+impl InstanceBinding {
+    pub(super) fn new() -> Self {
+        Self(GameField::Unreadable(INSTANCE_BINDING))
+    }
+
+    // At the ordinary pair cache miss, the vertex wrapper supplies the header
+    // published by the successful CSDR loader. The slot setter skips equal
+    // pointers, so that case can only keep a declaration we already proved.
+    pub(super) fn bind(
+        &mut self,
+        memory: &GameMemory<'_>,
+        cb: u64,
+        header: u64,
+        shader_version: impl Fn() -> u64,
+    ) {
+        let version = shader_version();
+        let Some(old) = memory.scalar(cb, PRIMITIVE_SLOT).map(u64::from_le_bytes) else {
+            self.0 = GameField::Unreadable(INSTANCE_STAGE);
+            return;
+        };
+        if header == 0 {
+            self.0 = GameField::Unreadable(INSTANCE_BINDING);
+        } else if old == header {
+            if let GameField::Read(prior) = self.0 {
+                if prior.header != header {
+                    self.0 = GameField::Unreadable(INSTANCE_BINDING);
+                } else if prior.version != version {
+                    self.0 = GameField::Unreadable(INSTANCE_VERSION);
+                }
+            }
+        } else {
+            let declaration = (|| {
+                let fields = memory.scalar::<0x33>(header, 0x28)?;
+                if fields[0x32] != 2 {
+                    return None;
+                }
+                let specials = u64::from_le_bytes(fields[..8].try_into().unwrap());
+                let location = if specials == 0 {
+                    0
+                } else {
+                    let data = memory.scalar::<10>(specials, 0x16)?;
+                    let end = u16::from_le_bytes(data[..2].try_into().unwrap());
+                    let modifier = u64::from_le_bytes(data[2..].try_into().unwrap());
+                    if modifier & (1 << 20) != 0 && (1..=32).contains(&end) {
+                        0x8c + u32::from(end) - 1
+                    } else {
+                        0
+                    }
+                };
+                Some(InstanceDeclaration { header, version, location })
+            })();
+            self.0 = GameField::sampled(declaration, INSTANCE_DECLARATION);
+        }
+        if shader_version() != version {
+            self.0 = GameField::Unreadable(INSTANCE_VERSION);
+        }
+    }
+
+    pub(super) fn at_issue(
+        &mut self,
+        memory: &GameMemory<'_>,
+        cb: u64,
+        shader_version: impl Fn() -> u64,
+    ) -> GameField<u32> {
+        let declaration = match self.0 {
+            GameField::Read(value) => value,
+            GameField::Unreadable(reason) => return GameField::Unreadable(reason),
+        };
+        // The title uses selector | 2. Only slot 2 has the ordinary pair
+        // proof. A draw selecting an alternate slot cannot use it.
+        if !memory.scalar::<1>(cb, STAGE_SELECTOR).is_some_and(|v| v[0] | 2 == 2) {
+            return GameField::Unreadable(INSTANCE_STAGE);
+        }
+        let header = memory.scalar(cb, PRIMITIVE_SLOT).map(u64::from_le_bytes);
+        let reason = if declaration.version != shader_version() {
+            INSTANCE_VERSION
+        } else if header != Some(declaration.header) {
+            INSTANCE_STAGE
+        } else {
+            return GameField::Read(declaration.location);
+        };
+        self.0 = GameField::Unreadable(reason);
+        GameField::Unreadable(reason)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IndexCache {
     pub(super) force: bool,

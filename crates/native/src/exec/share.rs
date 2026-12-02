@@ -150,9 +150,11 @@ impl Exec {
         (self.gpu.device.clone(), self.timeline)
     }
 
-    /// The timeline value of the last submission (its work done once the timeline reaches it).
+    /// The timeline value of the last submission (its work done once the timeline reaches it). With
+    /// the lanes' join, the join's (both lanes' work), as `wait_value` and `done` take it; the shared
+    /// pictures keep lane 0's (`share_copy`, `timeline_probe`).
     pub fn submitted(&self) -> u64 {
-        self.value
+        self.guest_sem().1
     }
 
     /// Waits until the work submitted up to timeline value `v` is done.
@@ -161,7 +163,7 @@ impl Exec {
             return Ok(());
         }
         let t = Instant::now();
-        let sems = [self.timeline];
+        let sems = [self.guest_sem().0];
         let vals = [v];
         vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for a frame's work")?;
         self.stats.wait_ns += t.elapsed().as_nanos() as u64;
@@ -170,7 +172,7 @@ impl Exec {
 
     /// Whether the work submitted up to timeline value `v` is done (no wait).
     pub fn done(&self, v: u64) -> bool {
-        unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.is_ok_and(|d| d >= v)
+        unsafe { self.gpu.device.get_semaphore_counter_value(self.guest_sem().0) }.is_ok_and(|d| d >= v)
     }
 
     fn share_free(device: &ash::Device, sh: &Share) {

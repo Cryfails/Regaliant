@@ -34,6 +34,9 @@ pub struct Gpu {
     /// compute-only family beside `queue`, and the two families whose concurrent sharing the
     /// executor's buffers and its own images are made with (empty: exclusive to `family`).
     pub cqueue: Option<vk::Queue>,
+    /// A second queue of that family (where it has two), on which the executor's lanes are joined
+    /// (`Exec::join`): its submissions wait for both lanes and hold neither lane's queue.
+    pub jqueue: Option<vk::Queue>,
     pub share_families: Vec<u32>,
     pub name: String,
     pub subgroup_size: u32,
@@ -576,9 +579,12 @@ impl Gpu {
         } else {
             None
         };
+        // (A second queue of that family where it has one: the lanes' join, `jqueue`.)
+        let prio2 = [1.0f32, 1.0f32];
+        let cq2 = cfam.is_some_and(|c| families[c as usize].queue_count >= 2);
         let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         if let Some(c) = cfam {
-            qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio));
+            qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(if cq2 { &prio2 } else { &prio }));
         }
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         if want_bary {
@@ -601,6 +607,7 @@ impl Gpu {
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
+        let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
         let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         // The heap.
@@ -624,7 +631,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
     pub(crate) fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

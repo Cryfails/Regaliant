@@ -369,6 +369,25 @@ pub fn lanes_serial() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_SERIAL").ok().as_deref() == Some("1"))
 }
 
+/// With the lanes (`DS_NATIVE_LANES=1`): their join at the guest points on a queue of its own
+/// (`Exec::join`, `Gpu::jqueue`; `DS_NATIVE_LANES_JOIN=0` off). Without it lane 0's work after a
+/// guest point waited for all of lane 1's work before it (its submission waited on lane 1's
+/// timeline, so lane 0's value covered both): ~35-45 times a walking flip neither lane's work could
+/// run beside the other's past that point. With it the guest points, the retirements, the probes
+/// and the frames in flight are keyed by the join's timeline, which passes a value once both
+/// lanes have passed what was submitted before it; the lanes' queues wait only where the title's
+/// order needs it (`lane_wait`).
+fn join_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1") && std::env::var("DS_NATIVE_LANES_JOIN").ok().as_deref() != Some("0"))
+}
+
+/// The lanes' join (`join_on`): its timeline and the last value submitted.
+struct Join {
+    sem: vk::Semaphore,
+    value: u64,
+}
+
 /// `DS_NATIVE_GUARD_FOLLOW=1`: a run's indirect records laid end to end by the guard pass
 /// (`guard_alloc`'s `follow`). Off by default since 2026-12-01 ~06:25: after it came in, 3 of 6
 /// short tests drew large flat-coloured shapes over the courtyard's walls (runs -045704, -050226,
@@ -634,6 +653,8 @@ pub struct Stats {
     /// Changes of lane (`Exec::set_lane`), and waits across the lanes (`Exec::lane_wait`).
     pub lane_changes: u64,
     pub lane_waits: u64,
+    /// The lanes' joins (`Exec::submit_guest_join`).
+    pub joins: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
     pub full_barriers: u64,
     /// Full barriers by what first asked for them since the last (`order_why`): CP writes, fills,
@@ -1072,6 +1093,11 @@ pub struct Exec {
     pub wbc_on: bool,
     /// The submission thread (`submit_thread_on`), started at the first submission.
     sub: Option<Submitter>,
+    /// The lanes' join (`join_on`).
+    join: Option<Join>,
+    /// The binds' value each lane's submissions have waited for (`flush_lane`): a lane's work after
+    /// a bind the other lane's submission took waits for it too.
+    bind_waited: [u64; 2],
 }
 
 impl Exec {
@@ -1124,11 +1150,20 @@ impl Exec {
         let timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "timeline")?;
         let mut ty2 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let bind_timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty2), None) }, "the binds' timeline")?;
+        // (The lanes' join from the start: the guest thread waits on the timeline the first guest
+        // point names, `timeline_info`.)
+        let join = if join_on() && gpu.jqueue.is_some() {
+            let mut ty3 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let sem = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty3), None) }, "the lanes' join timeline")?;
+            Some(Join { sem, value: 0 })
+        } else {
+            None
+        };
         // (The GPU's own time a command buffer: the title's frame waits for the GPU's results of the
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None, join, bind_waited: [0, 0] })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1448,6 +1483,59 @@ impl Exec {
         Ok(())
     }
 
+    /// The lanes' join (`join_on`): a submission on the join's queue that waits for what both lanes
+    /// have submitted and signals its next value; the retirements asked for
+    /// since are keyed by that value (both lanes past their last use).
+    fn submit_guest_join(&mut self) -> Result<(), String> {
+        let l1 = (self.l1_timeline != vk::Semaphore::null()).then_some((self.l1_timeline, self.l1_value));
+        let (timeline, value) = (self.timeline, self.value);
+        let queue = self.gpu.jqueue.ok_or("no join queue")?;
+        let Some(j) = self.join.as_mut() else { return Ok(()) };
+        // (Each join waits for both lanes' last values, those an earlier one waited for too: no join
+        // signals its value before an earlier one's waits are met.)
+        let mut waits: Vec<(vk::Semaphore, u64)> = Vec::with_capacity(2);
+        if value > 0 {
+            waits.push((timeline, value));
+        }
+        if let Some(w) = l1.filter(|&(_, v)| v > 0) {
+            waits.push(w);
+        }
+        j.value += 1;
+        let (sem, jv) = (j.sem, j.value);
+        if submit_thread_on() {
+            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits, sem, value: jv })?;
+        } else {
+            let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
+            let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
+            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+            let (ss, sv) = ([sem], [jv]);
+            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+            let mut si0 = vk::SubmitInfo::default().signal_semaphores(&ss);
+            if !ws.is_empty() {
+                si0 = si0.wait_semaphores(&ws).wait_dst_stage_mask(&stages);
+            }
+            let si = [si0.push_next(&mut ts)];
+            vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit (the lanes' join)")?;
+        }
+        for (img, views) in self.retire_pending.drain(..) {
+            self.retire_queue.push_back((jv, img, views));
+        }
+        for m in self.retire_mem_pending.drain(..) {
+            self.retire_mem_queue.push_back((jv, m));
+        }
+        self.stats.joins += 1;
+        Ok(())
+    }
+
+    /// The value the guest's effects and the retirements are keyed by: the lanes' join's
+    /// (`join_on`), else lane 0's timeline's.
+    fn guest_sem(&self) -> (vk::Semaphore, u64) {
+        match &self.join {
+            Some(j) => (j.sem, j.value),
+            None => (self.timeline, self.value),
+        }
+    }
+
     /// Command buffers of completed submissions back to the free list (all
     /// of them, waiting for the last, when `all`).
     fn reclaim(&mut self, all: bool) -> Result<(), String> {
@@ -1459,13 +1547,25 @@ impl Exec {
                 vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the executor's work")?;
                 self.stats.wait_ns += t.elapsed().as_nanos() as u64;
             }
+            // (The join's last value: both lanes' work.)
+            if let Some((s, v)) = self.join.as_ref().map(|j| (j.sem, j.value)).filter(|&(_, v)| v > 0) {
+                let t = Instant::now();
+                let (sems, vals) = ([s], [v]);
+                vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the lanes' work")?;
+                self.stats.wait_ns += t.elapsed().as_nanos() as u64;
+            }
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
-        while self.retire_mem_queue.front().is_some_and(|r| r.0 <= done) {
+        // (Retirements keyed by the join's values when the lanes are joined there.)
+        let rdone = match self.join.as_ref() {
+            Some(j) => vkr(unsafe { self.gpu.device.get_semaphore_counter_value(j.sem) }, "the join's value")?,
+            None => done,
+        };
+        while self.retire_mem_queue.front().is_some_and(|r| r.0 <= rdone) {
             let (_, m) = self.retire_mem_queue.pop_front().unwrap();
             unsafe { self.gpu.device.free_memory(m, None) };
         }
-        while self.retire_queue.front().is_some_and(|r| r.0 <= done) {
+        while self.retire_queue.front().is_some_and(|r| r.0 <= rdone) {
             let (_, img, views) = self.retire_queue.pop_front().unwrap();
             unsafe {
                 for v in views {
@@ -1603,7 +1703,8 @@ impl Exec {
     /// and the device: for a thread that acts once the GPU has passed a value (the native line's
     /// alone mode writes the command processor's effects to guest memory so).
     pub fn timeline_info(&self) -> (ash::Device, vk::Semaphore, u64) {
-        (self.gpu.device.clone(), self.timeline, self.value)
+        let (s, v) = self.guest_sem();
+        (self.gpu.device.clone(), s, v)
     }
 
     /// Alone mode's write-backs: guest ranges of the mirror copied, after the work recorded so far,
@@ -1846,7 +1947,7 @@ impl Exec {
             let buf = self.gpu.buffer(WBC_SLOTS * (4 + WBC_PAGES) * 4, true)?;
             self.wbc = Some(WbCensus { buf, next: 0, pending: VecDeque::new() });
         }
-        let v = self.value + 1;
+        let v = self.guest_sem().1 + 1;
         let w = self.wbc.as_mut().unwrap();
         if w.pending.len() as u64 >= WBC_SLOTS {
             return Ok(());
@@ -1862,7 +1963,7 @@ impl Exec {
     /// The census's gathers whose copies the GPU has done, oldest first: `f(window, the list's
     /// count, its first pages as indices from the window)`.
     pub fn wbc_drain(&mut self, f: &mut dyn FnMut(u64, u32, &[u32])) {
-        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.guest_sem().0) }.unwrap_or(0);
         let Some(w) = self.wbc.as_mut() else { return };
         while w.pending.front().is_some_and(|p| p.1 <= done) {
             let (slot, _, window) = w.pending.pop_front().unwrap();
@@ -2243,13 +2344,20 @@ impl Exec {
             self.flush_lane()?;
             self.switch_lane(0)?;
         }
-        // (Lane 0's next submission after lane 1's last: lane 0's value covers both, so what is
-        // keyed by it (guest points, retirements) holds for lane 1's work too.)
-        if self.lane_other.is_some() && self.l1_value > self.waited_l1 {
-            self.add_wait(0, self.l1_timeline, self.l1_value);
+        if self.join.is_some() {
+            // (Lane 0's work submitted without waiting for lane 1's, then the join after both: what
+            // is keyed by the join's values holds for both lanes' work, `join_on`.)
+            self.flush_lane()?;
+            self.submit_guest_join()?;
+        } else {
+            // (Lane 0's next submission after lane 1's last: lane 0's value covers both, so what is
+            // keyed by it (guest points, retirements) holds for lane 1's work too.)
+            if self.lane_other.is_some() && self.l1_value > self.waited_l1 {
+                self.add_wait(0, self.l1_timeline, self.l1_value);
+            }
+            self.flush_lane()?;
+            self.submit_join()?;
         }
-        self.flush_lane()?;
-        self.submit_join()?;
         // (Back on the lane it was called on: an op that flushes midway goes on there.)
         if here == 1 {
             self.switch_lane(1)?;
@@ -2333,9 +2441,13 @@ impl Exec {
             self.stats.bind_ns += tb.elapsed().as_nanos() as u64;
         }
         let (mut wait_sems, mut wait_vals) = (Vec::with_capacity(2), Vec::with_capacity(2));
-        if bound {
+        // (Each lane's work after the last bind, whichever lane's submission took it: claims made
+        // while the other lane recorded may be what this lane's work reads. With one lane, the
+        // submission that took the bind, as before.)
+        if self.bind_value > self.bind_waited[self.lane] {
             wait_sems.push(self.bind_timeline);
             wait_vals.push(self.bind_value);
+            self.bind_waited[self.lane] = self.bind_value;
         }
         // (Lanes: the other lane's work this lane's waits for, `lane_wait`, `flush`.)
         if let Some((s, v)) = self.waits[self.lane].take() {
@@ -2380,17 +2492,30 @@ impl Exec {
             return Ok(());
         }
         self.in_flight.push_back(InFlight { value: self.value, cbs: own, wcbs, slot });
-        for (img, views) in self.retire_pending.drain(..) {
-            self.retire_queue.push_back((self.value, img, views));
-        }
-        for m in self.retire_mem_pending.drain(..) {
-            self.retire_mem_queue.push_back((self.value, m));
+        // (With the lanes' join the retirements wait for it instead, `submit_guest_join`.)
+        if self.join.is_none() {
+            for (img, views) in self.retire_pending.drain(..) {
+                self.retire_queue.push_back((self.value, img, views));
+            }
+            for m in self.retire_mem_pending.drain(..) {
+                self.retire_mem_queue.push_back((self.value, m));
+            }
         }
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);
         self.stats.submits += 1;
         self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
+    }
+
+    /// The value of lane `l`'s last submission (what was submitted on it is done once its timeline
+    /// reaches it).
+    pub fn lane_submitted(&self, l: usize) -> u64 {
+        if l == 0 {
+            self.value
+        } else {
+            self.l1_value
+        }
     }
 
     /// A timestamp after the commands recorded so far in `cb`, of `kind` and program `hash`, when a
@@ -2907,8 +3032,11 @@ impl Exec {
         unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * PROBE_BYTES, size: len }]) };
         self.need_full();
         // (The next submission signals the value after this one's, or the one after that when
-        // a bind comes first.)
-        Ok((slot, self.value + 2))
+        // a bind comes first. With the lanes' join, the next join's value, `done`.)
+        match &self.join {
+            Some(j) => Ok((slot, j.value + 1)),
+            None => Ok((slot, self.value + 2)),
+        }
     }
 
     /// A probe's bytes (its value done).
@@ -2950,6 +3078,9 @@ impl Drop for Exec {
             d.destroy_command_pool(self.pool, None);
             if self.l1_timeline != vk::Semaphore::null() {
                 d.destroy_semaphore(self.l1_timeline, None);
+            }
+            if let Some(j) = self.join.take() {
+                d.destroy_semaphore(j.sem, None);
             }
             if let Some(o) = self.lane_other.take() {
                 d.destroy_command_pool(o.pool, None);

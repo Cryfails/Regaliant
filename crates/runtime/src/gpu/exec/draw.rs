@@ -120,6 +120,8 @@ struct Fixed {
     refm: u32,
     refm_bf: u32,
     pipe: Pipe,
+    observe_key: Option<GfxKey>,
+    observe_lod_fallback: bool,
     /// Its stages write memory.
     writes: bool,
     /// Its image hazards were pending.
@@ -310,6 +312,7 @@ fn delta_line_base() -> String {
 /// recorded, its index size and the home's buffer and offset bound last.
 #[derive(Clone, Copy)]
 pub(crate) struct Repeat {
+    observed: obs::signature::Selection,
     batch: u64,
     uses: u64,
     index: (u64, u32, u64),
@@ -1896,7 +1899,96 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
 pub static TINY_SCISSOR: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 pub static TINY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+use crate::gpu::native_observe as obs;
+
+impl GfxKey {
+    fn observe_words(self, push: bool) -> [u64; 32] {
+        let mut words = [0u64; 32];
+        words[..8].copy_from_slice(&[
+            obs::code::signature::GRAPHICS_PIPE, self.vs, self.ps, self.rect_gs.map_or(obs::U, u64::from),
+            u64::from(self.depth as u32), self.topology_class.into(), u64::from(self.depth_clamp), u64::from(push),
+        ]);
+        words[8..16].copy_from_slice(&self.colors.map(|f| u64::from(f as u32)));
+        words[16..24].copy_from_slice(&self.blend.map(u64::from));
+        words[24..32].copy_from_slice(&self.masks.map(u64::from));
+        words
+    }
+}
+
 impl Exec {
+    fn observe_program(parent: u64, key: Option<GfxKey>, push: bool, vs: &Prepared, ps: Option<&Prepared>) -> obs::signature::Definition {
+        use obs::signature::Stage;
+        let Some(key) = key else { return obs::signature::Definition::UNKNOWN };
+        let _excluded = obs::timing::exclude();
+        let mut geometry = [0u64; 40];
+        let mut length = 0;
+        if let Some(mask) = key.rect_gs {
+            geometry[..3].copy_from_slice(&[1, vs.tr.out.param_mask.into(), mask.into()]);
+            length = 3;
+        } else if let Some((io, batch)) = bary_gs_of(&key, (&**vs.tr, vs.addr), ps.map(|p| (&**p.tr, p.addr))) {
+            if io.per_vertex.len() > (geometry.len() - 8) / 3 {
+                return obs::signature::Definition::UNKNOWN;
+            }
+            geometry[..8].copy_from_slice(&[
+                2, BARY_GS_VERSION.into(), vs.tr.out.param_mask.into(), ps.map_or(0, |p| u64::from(p.tr.out.in_mask)),
+                u64::from(batch), io.bary[0].into(), io.bary[1].into(), io.per_vertex.len() as u64,
+            ]);
+            length = 8;
+            for &(input, [a, b]) in &io.per_vertex {
+                geometry[length..length + 3].copy_from_slice(&[input.into(), a.into(), b.into()]);
+                length += 3;
+            }
+        }
+        let stages = [
+            (obs::code::stage::VERTEX, Stage::Guest(vs)),
+            (obs::code::stage::GEOMETRY, if length == 0 { Stage::Absent } else { Stage::Generated(&geometry[..length]) }),
+            (obs::code::stage::PIXEL, ps.map_or(Stage::Absent, Stage::Guest)),
+        ];
+        obs::signature::program(parent, &stages, Some(&key.observe_words(push)))
+    }
+
+    fn observe_target(parent: u64, index: usize, target: &Target) {
+        use ash::vk::Handle;
+        let _excluded = obs::timing::exclude();
+        let slot = obs::packed_slot(obs::code::stage::ATTACHMENTS, 0, index as u64, 0).unwrap_or(obs::U);
+        let (mip, layer) = target.observed_subresource.map_or((obs::U, obs::U), |(mip, layer)| (mip.into(), layer.into()));
+        let format = target.format;
+        let definition = obs::words(parent, obs::code::words::TARGET_VIEW, &[
+            target.image.as_raw(), target.view.as_raw(), format.as_raw() as u64, target.width.into(), target.height.into(),
+            mip, layer, images::aspects(format).as_raw().into(),
+        ]);
+        obs::emit(obs::Tag::Slot, parent, [obs::code::resource::IMAGE, slot, target.used.observe_token(), target.key.base, obs::U, obs::U, definition, obs::code::slot_access::ATTACHMENT]);
+    }
+
+    fn observe_draw(&mut self, a: &DrawArgs, vertex: i32, implementation: u64, calls: u64, group: u64) -> u64 {
+        let _excluded = obs::timing::exclude();
+        let (index, width) = a.index.map_or((obs::U, obs::U), |(addr, size)| (addr, size.into()));
+        let words = if a.card.is_some() {
+            [obs::U, obs::U, index, width, obs::U, obs::U, a.base_inst.map_or(obs::U, u64::from)]
+        } else {
+            [a.count.into(), a.instances.into(), index, width, u64::from(vertex as u32), a.first_instance.into(), a.base_inst.map_or(obs::U, u64::from)]
+        };
+        let record = a.card.map(|c| obs::execution::Record {
+            ordinal: if c.count == 1 && c.count_addr == 0 { 0 } else { obs::U },
+            args: c.record,
+            arg_bytes: if c.count_addr == 0 && c.count > 0 { u64::from(c.count - 1) * u64::from(c.stride) + if c.indexed { 20 } else { 16 } } else { obs::U },
+            count: if c.count_addr == 0 { obs::U } else { c.count_addr },
+            cardinality: obs::U,
+        });
+        let row = self.observe_execution(obs::code::kind::DRAW, implementation, calls, &words, record, group);
+        if row != 0 {
+            if let Some((base, width)) = a.index {
+                let slot = obs::packed_slot(obs::code::stage::INDEX, 0, 0, 0).unwrap_or(obs::U);
+                let count = a.card.map_or(a.count, |c| c.index_count);
+                obs::emit(obs::Tag::Slot, row, [obs::code::resource::BUFFER, slot, obs::U, base, 0, u64::from(width) * u64::from(count), obs::U, obs::code::slot_access::READ]);
+            }
+            if let Some(c) = a.card {
+                obs::words(row, obs::code::words::INDIRECT_LAYOUT, &[c.count.into(), c.stride.into(), c.index_count.into(), u64::from(c.indexed)]);
+            }
+        }
+        row
+    }
+
     /// Executes a draw with the graphics state of `cp`; returns what
     /// happened (frame captures).
     pub fn draw(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
@@ -1904,10 +1996,12 @@ impl Exec {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());
         }
         if DEVICE_LOST.load(Ordering::Relaxed) {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::FAILED);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (device lost)".into();
         }
         if super::super::tune::skip_cmds() & 1 != 0 {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`tune skip_cmds`)".into();
         }
@@ -1915,6 +2009,7 @@ impl Exec {
         // (Forlorn Outpost's odd-flip culls: the occluders' 1024x512 depth, 0x10f6470000).
         if let Some(d) = skip_depth() {
             if depth_surface(cp).is_some_and(|s| s.base == d) {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return "skipped (`DS_SKIP_DEPTH`)".into();
             }
@@ -1924,6 +2019,7 @@ impl Exec {
         // triangles' bisection by program: code hashes are the same in every boot, the
         // programs' addresses are not).
         if skip_progs_on() && skip_by_program(cp) {
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`DS_SKIP_NGG` / `DS_SKIP_PS`)".into();
         }
@@ -2010,6 +2106,7 @@ impl Exec {
                 "drawn".into()
             }
             Ok(false) => {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::NO_OP);
                 super::hot_add(super::Hot::DrawNoop, 1);
                 // (Nothing recorded: the last recorded draw is no longer this state's, so the
                 // next draw is not its repeat (`draw_repeat_cpu`); a dropped absurd draw's
@@ -2017,9 +2114,13 @@ impl Exec {
                 self.repeat = None;
                 "no effect".into()
             }
-            Err(e) if e == super::STOPPED => "stopped (parallel run)".into(),
+            Err(e) if e == super::STOPPED => {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::SKIPPED);
+                "stopped (parallel run)".into()
+            }
             Err(e) if e == NEEDS_CPU_ARGS => NEEDS_CPU_ARGS.into(),
             Err(e) => {
+                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 let s = format!("skipped: {e}");
                 self.report(e);
@@ -2225,6 +2326,9 @@ impl Exec {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         }
+        if obs::level() != 0 {
+            self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
+        }
         restore(bounds, &swapped);
         // (The pipeline stays bound; the descriptors and dynamic state are ours now.)
         self.dyncache = Default::default();
@@ -2246,6 +2350,7 @@ impl Exec {
         }
         if count == 0 || instances == 0 {
             // Nothing to draw (the full path's "no effect").
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::NO_OP);
             super::hot_add(super::Hot::DrawNoop, 1);
             self.repeat = Some(r);
             return true;
@@ -2255,12 +2360,15 @@ impl Exec {
             if ABSURD_DROPPED.fetch_add(1, Ordering::Relaxed) < 16 {
                 crate::warn!("gpu[{}]: a repeated draw of {count} x {instances} vertex invocations: dropped", self.name);
             }
+            obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::REJECTED);
             self.repeat = Some(r);
             return true;
         }
         let bytes = count as u64 * index.1 as u64;
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
+        obs::timing::unattributed();
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
+        obs::timing::mark_if_enabled(super::super::core2::rcsc::C_IND);
         super::super::cp::idraw_part(3, laps);
         let Some(ih) = ih else { return false };
         if self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || ih.0 != r.index_buf {
@@ -2275,6 +2383,15 @@ impl Exec {
                 r.index_off = ih.1;
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
+        }
+        if obs::level() != 0 {
+            let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
+            let implementation = obs::code::implementation::REPEAT;
+            let member = self.observe_execution(obs::code::kind::DRAW, implementation, 1, &args, None, r.observed.member);
+            if obs::level() == 2 {
+                let program = obs::signature::inherited(member, r.observed);
+                obs::signature::member(member, implementation, program, r.observed.member, obs::U, false);
+            }
         }
         super::hot_add(super::Hot::RepeatDraws, 1);
         super::hot_add(super::Hot::Drawn, 1);
@@ -2398,6 +2515,15 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
+            if obs::level() != 0 {
+                let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
+                let implementation = obs::code::implementation::INDIRECT;
+                let member = self.observe_draw(&args, 0, implementation, 1, r.observed.member);
+                if obs::level() == 2 {
+                    let program = obs::signature::inherited(member, r.observed);
+                    obs::signature::member(member, implementation, program, r.observed.member, obs::U, false);
+                }
+            }
         }
         super::hot_add(super::Hot::RepeatDraws, 1);
         super::hot_add(super::Hot::Drawn, 1);
@@ -3430,6 +3556,7 @@ impl Exec {
                     super::push_key(h, push_mode)
                 };
                 let cached = gfx_pipe_use(hkey);
+                let mut observe_lod_fallback = false;
                 let frame = crate::gpu::frame_now();
                 let Pipe { pipeline, layout, set_layout, push } = match cached {
                     Some(x) => x,
@@ -3519,6 +3646,9 @@ impl Exec {
                             ps = Some(p2);
                             key = key2;
                             hkey = hkey2;
+                            if obs::level() != 0 {
+                                observe_lod_fallback = true;
+                            }
                             ASYNC_GFX_WAITED[6].fetch_add(1, Ordering::Relaxed);
                             // (`async_gfx_queue` counted it as left out; it is drawn.)
                             ASYNC_GFX_STATS[0].fetch_sub(1, Ordering::Relaxed);
@@ -3623,13 +3753,15 @@ impl Exec {
                 }
                 self.keys_scratch = used;
                 lap.mark(8);
-                let f = Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, writes: mem_writes, hazard: pending, lookup_gen };
+                let observe_key = if obs::level() == 2 { Some(key) } else { None };
+                let f = Fixed { observe_key, observe_lod_fallback, colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, writes: mem_writes, hazard: pending, lookup_gen };
                 if expect.is_some_and(|e| !f.same_as(&e)) {
                     delta_mismatch(1, vs.addr, ps_addr);
                 }
                 (f, t_pipe)
             }
         };
+        let mut observed = obs::signature::Selection::UNKNOWN;
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
         // Resources.
         match &ps {
@@ -3987,6 +4119,19 @@ impl Exec {
                     };
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
+                        if obs::level() != 0 {
+                            let implementation = obs::code::implementation::CLEAR;
+                            let member = self.observe_draw(a, a.base_vertex.unwrap_or(0), implementation, 0, obs::U);
+                            if let Some(target) = &depth {
+                                if member != 0 {
+                                    Self::observe_target(member, MAX_RT, target);
+                                }
+                            }
+                            if obs::level() == 2 {
+                                let program = obs::signature::program(member, &[], Some(&[obs::code::signature::REPLACEMENT, implementation]));
+                                obs::signature::member(member, implementation, program, 0, obs::U, false);
+                            }
+                        }
                         return Ok(true);
                     }
                 }
@@ -4282,6 +4427,46 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
+            if obs::level() != 0 {
+                let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
+                    else if a.card.is_some() { obs::code::implementation::INDIRECT }
+                    else if fixed.observe_lod_fallback { obs::code::implementation::FALLBACK }
+                    else { obs::code::implementation::REGULAR };
+                let member = self.observe_draw(a, base_vertex, implementation, 1, obs::U);
+                if member != 0 {
+                    let vertex = obs::code::stage::VERTEX;
+                    let pixel = obs::code::stage::PIXEL;
+                    let mut slots = super::observe_stage(member, vertex, &vs, &bounds[0], implementation);
+                    if let (Some(ps), Some(bound)) = (&ps, bounds.get(1)) {
+                        slots += super::observe_stage(member, pixel, ps, bound, implementation);
+                    }
+                    for (index, target) in colors.iter().enumerate() {
+                        if let Some(target) = target {
+                            Self::observe_target(member, index, target);
+                            slots += 1;
+                        }
+                    }
+                    if let Some(target) = &depth {
+                        Self::observe_target(member, MAX_RT, target);
+                        slots += 1;
+                    }
+                    let program = if obs::level() == 2 {
+                        let program = Self::observe_program(member, fixed.observe_key, push, &vs, ps.as_ref());
+                        let extra = a.card.map_or_else(|| u64::from(obs::execution::Record::current().args != obs::U), |c| 1 + u64::from(c.count_addr != 0));
+                        let slots = slots + u64::from(a.index.is_some()) + extra;
+                        obs::signature::member(member, implementation, program, 0, slots, false);
+                        program
+                    } else {
+                        obs::signature::Definition::UNKNOWN
+                    };
+                    observed = obs::signature::Selection { member, program };
+                    if run_index.is_some() {
+                        if let Some(run) = self.draw_run.as_mut() {
+                            run.observe_first = observed;
+                        }
+                    }
+                }
+            }
             if timed {
                 for k in 2..4 {
                     c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
@@ -4312,10 +4497,10 @@ impl Exec {
             _ if batched || redone => None,
             (None, Some((_, size))) if a.card.is_some() && card_placed.as_ref().is_some_and(|p| p.idx.is_some()) && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
                 let (ib, io) = card_placed.as_ref().and_then(|p| p.idx).unwrap();
-                Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ib, index_off: io })
+                Some(Repeat { observed, batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ib, index_off: io })
             }
             (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
-                Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
+                Some(Repeat { observed, batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
             }
             _ => None,
         };
@@ -4459,6 +4644,7 @@ const DRAW_RUN_MAX: u32 = 64;
 /// from the SGPR data ring, which draws right after it with the same
 /// context state, translations, images and index buffer append to.
 pub(crate) struct DrawRun {
+    observe_first: obs::signature::Selection,
     batch: u64,
     /// `cmd_uses` right after it (or its last append) was recorded; `fresh`
     /// until the full draw that opened it was recorded to its end.
@@ -4738,6 +4924,7 @@ impl Exec {
                 self.repeat = None;
             }
             self.draw_run = Some(DrawRun {
+                observe_first: obs::signature::Selection::UNKNOWN,
                 batch: self.batch_count,
                 uses: 0,
                 fresh: true,
@@ -4782,6 +4969,11 @@ impl Exec {
         let mut t = super::laps().then(std::time::Instant::now);
         let mut laps = [0u64; 5];
         let mut mark = |k: usize| {
+            if obs::level() != 0 {
+                use super::super::core2::rcsc::{C_DESC, C_HAZARD, C_INDEX, C_MEM};
+                let class = [u8::MAX, C_MEM, C_HAZARD, C_INDEX, C_DESC][k];
+                obs::timing::mark(class);
+            }
             if let Some(t0) = t.as_mut() {
                 let now = std::time::Instant::now();
                 laps[k] = (now - *t0).as_nanos() as u64;
@@ -4951,6 +5143,17 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
+        if obs::level() != 0 {
+            let implementation = obs::code::implementation::APPEND;
+            let member = self.observe_draw(a, base_vertex, implementation, 0, r.observe_first.member);
+            if obs::level() == 2 {
+                let program = obs::signature::inherited(member, r.observe_first);
+                for (k, values) in users.iter().enumerate() {
+                    obs::signature::inline(member, k as u64, &values[..values.len().min(g.templates[k].len())]);
+                }
+                obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
+            }
+        }
         super::hot_add(super::Hot::DrawAppends, 1);
         super::hot_add(super::Hot::Drawn, 1);
         mark(4);

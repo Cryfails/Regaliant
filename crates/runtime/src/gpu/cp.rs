@@ -5708,6 +5708,8 @@ impl Cp {
         };
         if self.scout {
             self.scan_brk = run_end;
+        } else if from < end && c == end {
+            super::native_pass::handover::bounded_lookahead(f.fence_epoch);
         }
         // (`tune run_events`: events after its last command are left to this command processor,
         // with what follows them; so are label waits passed there.)
@@ -6535,6 +6537,9 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
         run.handover_bounds = f.checked;
+        if run_end == end {
+            super::native_pass::handover::split_chunk_plan(f.fence_epoch);
+        }
         if obs::enabled(obs::group::LOWER) {
             run.observe_origin = obs::lower::Origin::current().map(obs::lower::Origin::for_share);
         }
@@ -8253,6 +8258,9 @@ impl Cp {
             cmds.truncate(run_first);
         }
         *self.scan_regs.borrow_mut() = (sh, ctx);
+        if cur == end && from < end && why == END_BUFFER {
+            super::native_pass::handover::bounded_lookahead(f.fence_epoch);
+        }
         (cmds, why, t0.elapsed().as_nanos() as u64)
     }
 
@@ -9399,6 +9407,7 @@ impl Cp {
                 let occurrence = handover.as_deref_mut().unwrap();
                 occurrence.advance_past(cur);
                 if occurrence.boundary() == Some(cur) && !super::shutting_down() {
+                    let split_time = occurrence.split_time();
                     let exit = occurrence.inside();
                     let range = occurrence.span().unwrap().clone();
                     if !exit && self.handover_overlap(&range) {
@@ -9407,8 +9416,14 @@ impl Cp {
                         occurrence.refuse(Refusal::OverlappingHelper);
                     } else {
                         if self.stretch_open() {
+                            let nonempty = self.past.is_some() || self.par.is_some()
+                                || self.held.as_ref().is_some_and(|held| held.commands != 0);
                             self.held_stop("native pass boundary", cur);
-                            match self.settle_held() {
+                            let resume = self.settle_held();
+                            if nonempty && !self.stretch_open() {
+                                split_time.held_flushed();
+                            }
+                            match resume {
                                 Some(c) if c != cur => {
                                     cur = c;
                                     continue;
@@ -9428,6 +9443,7 @@ impl Cp {
                             continue;
                         }
                         occurrence.reached();
+                        drop(split_time);
                         occurrence.resolve_at_entry(super::GFX, self.sub_index, |range| {
                             if f.words.is_empty() { return Ok(None); }
                             let words = ((range.end - range.start) / 4) as usize;
@@ -9441,7 +9457,7 @@ impl Cp {
                         continue;
                     }
                 }
-                if let Some(edge) = occurrence.boundary().filter(|&edge| edge < end || cur < edge && edge == end) {
+                if let Some(edge) = occurrence.boundary().filter(|&edge| edge < end) {
                     limit = end.min(edge);
                     f.fence_epoch = Some(occurrence.epoch());
                 } else {

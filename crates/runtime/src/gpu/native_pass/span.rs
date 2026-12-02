@@ -530,6 +530,8 @@ fn live_inputs(game: &GameScope, memory: &GameMemory<'_>, section: SectionWords)
 
 struct Open {
     id: WalkId,
+    handover: bool,
+    attempt: Option<handover::Attempt>,
     construction: Option<handover::Construction>,
     rsp: u64,
     ctx: u64,
@@ -556,6 +558,7 @@ struct Open {
 
 pub(in crate::gpu) struct Closed {
     pub(in crate::gpu) id: WalkId,
+    pub(super) attempt: Option<handover::Attempt>,
     construction: Option<handover::Construction>,
     pub(in crate::gpu) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
@@ -694,15 +697,21 @@ impl Book {
         (0..PROBES).map(move |i| &self.open[(start + i) & (OPEN_CAP - 1)])
     }
 
-    fn cancel(&self, producer: u64, reason: Reject) {
+    fn cancel(&self, producer: u64, reason: Reject) -> bool {
+        let mut nested = false;
         for slot in self.open_slots(producer) {
             if let Some(item) = slot.take_if(|item| item.id.producer == producer) {
+                nested |= item.handover;
+                if let Some(attempt) = &item.attempt {
+                    attempt.preseal(handover_reason(reason));
+                }
                 if let Some(sample) = item.sample {
                     sample.reject(reason);
                 }
                 self.reject(reason, 0, 0);
             }
         }
+        nested
     }
 
     fn writer(&self, begin: u64, end: u64, kind: WriterKind) -> u64 {
@@ -1235,28 +1244,32 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         }
         section
     };
-    let Some(producer) = producer() else { return };
-    let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else { return };
+    let attempt = handover.then(|| handover::Attempt::begin(epoch)).flatten();
+    let Some(producer) = producer() else {
+        preseal(&attempt, Reject::Unmatched);
+        return;
+    };
+    let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else {
+        preseal(&attempt, Reject::Cursor);
+        return;
+    };
     let writer_start = book.writer_next.load(Acquire);
     let Some(cursor) = cursor(ctx, &reader) else {
+        preseal(&attempt, Reject::Cursor);
         book.reject(Reject::Cursor, 0, 0);
         return;
     };
-    let construction = if handover {
-        let Some(id) = handover::confirm(cursor.object, cursor.bottom..cursor.top, reset) else {
-            book.reject(Reject::Grow, 0, 0);
-            return;
-        };
-        Some(id)
-    } else {
-        None
-    };
+    let construction = handover.then(|| handover::confirm(cursor.object, cursor.bottom..cursor.top, reset)).flatten();
     if reset != OPEN_RESET.load(Acquire) {
         book.reject(Reject::Cancelled, 0, 0);
         return;
     }
-    book.cancel(producer, Reject::Overlap);
+    if book.cancel(producer, Reject::Overlap) && handover {
+        preseal(&attempt, Reject::Overlap);
+        return;
+    }
     if !admit(handover) {
+        preseal(&attempt, Reject::Full);
         book.reject(Reject::Full, 0, 0);
         return;
     }
@@ -1309,6 +1322,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let instance_locations = Vec::with_capacity(issues.capacity());
     let mut opening = Open {
         id,
+        handover,
+        attempt,
         construction,
         rsp,
         ctx,
@@ -1341,6 +1356,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             Err(returned) => opening = returned,
         }
     }
+    preseal(&opening.attempt, Reject::Full);
     if let Some(sample) = sample { sample.reject(Reject::Full); }
     book.reject(Reject::Full, 0, 0);
 }
@@ -1360,7 +1376,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     drop(matching);
     let Some(mut open) = open else { return };
-    if open.construction.is_none() { report::note_walk(open.id.epoch, true); }
+    if !open.handover { report::note_walk(open.id.epoch, true); }
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
     match close_walk(book, &mut open, meter) {
         Ok(None) => {
@@ -1381,6 +1397,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
                     Err(value) => closed = value,
                 }
             }
+            preseal(&closed.attempt, Reject::Full);
             if let Some(sample) = closed.sample { sample.reject(Reject::Full); }
             book.reject(
                 Reject::Full,
@@ -1389,6 +1406,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
             );
         }
         Err(reason) => {
+            if reason != Reject::Cancelled { preseal(&open.attempt, reason); }
             if let Some(sample) = open.sample { sample.reject(reason); }
             book.reject(reason, 0, 0);
         }
@@ -1408,10 +1426,12 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let reader = WalkMemory::new(book, mapping, meter);
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
-    if let Some(id) = open.construction {
-        if !handover::construction_is_live(id) { return Err(Reject::Grow); }
-        return Ok((!bytes.is_empty()).then_some(Closed {
+    if open.handover {
+        if bytes.is_empty() { return Ok(None); }
+        let id = open.construction.filter(|&id| handover::construction_is_live(id)).ok_or(Reject::Grow)?;
+        return Ok(Some(Closed {
             id: open.id,
+            attempt: open.attempt.take(),
             construction: Some(id),
             bytes,
             predicted: None,
@@ -1505,6 +1525,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     Ok(Some(Closed {
         id: open.id,
         construction: None,
+        attempt: None,
         bytes,
         predicted,
         sample: open.sample,
@@ -1582,6 +1603,7 @@ pub(in crate::gpu) fn seal_submission(
         let members = walk.members;
         let bytes = walk.bytes.end - walk.bytes.start;
         let reject = |reason| {
+            if reason != Reject::Cancelled { preseal(&walk.attempt, reason); }
             if let Some(sample) = walk.sample { sample.reject(reason); }
             book.reject(reason, members, bytes);
         };
@@ -1684,6 +1706,7 @@ pub(in crate::gpu) fn seal_submission(
     spans.retain(|span| {
         let keep = flags.next().unwrap_or(false);
         if !keep {
+            preseal(&span.walk.attempt, Reject::Overlap);
             if let Some(sample) = span.walk.sample { sample.reject(Reject::Overlap); }
             book.reject(
                 Reject::Overlap,
@@ -1708,9 +1731,25 @@ pub(in crate::gpu) fn finalize_submission(spans: &mut Vec<Sealed>) {
         let Some(id) = span.walk.construction else { return true; };
         if span.walk.reset != generation { return false; }
         let mapping = MAP_GEN.load(Acquire);
-        span.digest = handover::Digest::seal(id, span.walk.bytes.clone(), mapping).ok();
+        let counts = span.walk.attempt.as_ref().map(handover::Attempt::seal_hash);
+        span.digest = handover::Digest::seal(id, span.walk.bytes.clone(), mapping, counts).ok();
+        if span.walk.reset != capture_generation() { return false; }
+        if span.digest.is_none() { preseal(&span.walk.attempt, Reject::Mapping); }
         span.digest.is_some()
     });
+}
+
+fn handover_reason(reason: Reject) -> handover::Refusal {
+    match reason {
+        Reject::Overlap => handover::Refusal::Nesting,
+        _ => handover::Refusal::NoSeal,
+    }
+}
+
+fn preseal(attempt: &Option<handover::Attempt>, reason: Reject) {
+    if let Some(attempt) = attempt {
+        attempt.preseal(handover_reason(reason));
+    }
 }
 
 pub(super) fn mapping_unchanged(old: u64, range: Range<u64>) -> bool {
@@ -1825,6 +1864,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
     let writer_end = book.writer_next.load(Relaxed);
     let walk = Closed {
         construction: None,
+        attempt: None,
         id: WalkId { epoch: 0, producer: 2, activation: 3 },
         bytes: bytes.clone(),
         predicted: Some(predicted),

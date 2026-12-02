@@ -130,6 +130,7 @@ struct Window {
     sample: u64,
     pair_ticks: f64,
     price: Option<&'static price::Bank>,
+    handover: Option<std::sync::Arc<super::handover::Score>>,
     origin: Option<(u64, u64)>,
 }
 
@@ -219,6 +220,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         sample,
         pair_ticks: cost::pair_ticks_per_hit(),
         price: if rcs == 2 { price::arm(epoch) } else { None },
+        handover: (level == 3).then(|| super::handover::Score::arm(epoch)),
         origin: None,
     });
     FIRST.store(0, Ordering::Relaxed);
@@ -389,10 +391,10 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
         let result = window.render(eligible, entered, closed);
         crate::info!("{result}");
-        control.result = Some(result);
+        control.result = Some(if window.level == 3 { String::new() } else { result });
     } else if explicit {
         if let Some(result) = &control.result {
-            crate::info!("{result}");
+            if !result.is_empty() { crate::info!("{result}"); }
         } else {
             crate::info!("NPASS WINDOW_GAP reason=no_window");
         }
@@ -515,6 +517,10 @@ impl Window {
             shown.iter().flatten().count()
         );
         out.push_str(&rows);
+        if let Some(handover) = &self.handover {
+            handover.render(&mut out, intervals, flightrec::frequency_hz());
+            return out;
+        }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
         let sampled = sampled_count(eligible, self.sample);

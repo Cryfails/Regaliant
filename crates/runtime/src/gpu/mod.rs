@@ -3522,6 +3522,7 @@ pub mod pipeuse;
 pub mod preload;
 pub mod lockstat;
 pub mod exec;
+mod gfx_key;
 
 /// Whether a GPU import may cover guest [base, base+len) (`exec`).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {

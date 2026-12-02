@@ -6,6 +6,8 @@
 //! dynamic-rendering instances that last while the attachments stay the same.
 
 use super::*;
+pub(crate) use crate::gpu::gfx_key::GfxState;
+use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
@@ -328,8 +330,6 @@ pub(crate) struct Repeat {
     index_buf: vk::Buffer,
     index_off: u64,
 }
-
-const MAX_RT: usize = 8;
 
 /// Active dynamic-rendering instance of an executor.
 /// Dynamic graphics state recorded in the current command buffer: per
@@ -992,64 +992,9 @@ fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
     s
 }
 
-/// Pipeline state that is baked into a graphics pipeline.
-#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GfxKey {
-    vs: u64,
-    ps: u64,
-    rect_gs: Option<u32>,
-    colors: [i32; MAX_RT],
-    blend: [u32; MAX_RT],
-    masks: [u8; MAX_RT],
-    depth: i32,
-    topology_class: u8,
-    depth_clamp: bool,
-}
-
 thread_local! {
     /// The last graphics pipeline key this thread hashed, and its hash.
     static LAST_GFX_KEY: std::cell::Cell<Option<(GfxKey, u64)>> = const { std::cell::Cell::new(None) };
-}
-
-/// A graphics pipeline's state apart from its stages (`GfxKey` without the
-/// translation keys; `gpu::precompile` keeps it with the stages' specs).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct GfxState {
-    pub rect: bool,
-    pub colors: [i32; MAX_RT],
-    pub blend: [u32; MAX_RT],
-    pub masks: [u8; MAX_RT],
-    pub depth: i32,
-    pub topology_class: u8,
-    pub depth_clamp: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GfxStageKey {
-    pub translation: u64,
-    pub io_mask: u32,
-}
-
-impl GfxKey {
-    #[inline]
-    pub(crate) fn from_state(vs: GfxStageKey, ps: Option<GfxStageKey>, state: &GfxState) -> Self {
-        Self {
-            vs: vs.translation,
-            ps: ps.map_or(0, |stage| stage.translation),
-            rect_gs: state.rect.then(|| rect_gs_mask(vs.io_mask, ps.map_or(0, |stage| stage.io_mask))),
-            colors: state.colors,
-            blend: state.blend,
-            masks: state.masks,
-            depth: state.depth,
-            topology_class: state.topology_class,
-            depth_clamp: state.depth_clamp,
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn target_write_mask(mask: u32, target: usize) -> u8 {
-    ((mask >> (4 * target)) & 0xf) as u8
 }
 
 /// The pipeline key, its map key (the state hash) and push mode of stages' translations with
@@ -1393,14 +1338,6 @@ fn bary_gs_of<'a>(key: &GfxKey, vs: StageTr, ps: Option<StageTr<'a>>) -> Option<
     let p = ps?;
     let io = p.0.out.bary_gs.as_ref()?;
     Some((io, vs.0.out.batched && p.0.out.in_mask & (1 << rdna::translate::BATCH_VARYING) != 0))
-}
-
-/// A rect-list draw's geometry shader key: the vertex stage's outputs and
-/// the pixel stage's inputs (`rdna::translate::gs::rect_list_gs` passes the
-/// first through and writes zeros at the rest of the second: a pixel input
-/// the vertex stage does not write had no output before it).
-fn rect_gs_mask(vs_mask: u32, ps_inputs: u32) -> u32 {
-    vs_mask | ps_inputs
 }
 
 /// Graphics pipelines compiled in the background (`tune async_gfx`): the

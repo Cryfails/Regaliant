@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::desc;
+use super::{desc, gfx_key};
 mod compare;
 pub(crate) mod cost;
 mod game;

@@ -420,7 +420,7 @@ fn compare_pipeline(
     rollup: &mut [Option<Outcome>; FIELDS.len()],
     out: &mut Counts,
 ) {
-    let lower = paired.and_then(|member| member.draw.pipeline);
+    let lower = paired.and_then(|member| member.draw.pipeline.as_ref());
     if let Some(actual) = lower {
         out.pipeline_known += 1;
         out.pipeline_fired += u64::from(actual.fallback == PixelFallback::Fired);
@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn sampled_blend_and_mask_match_but_the_key_stays_unreadable() {
-        use crate::gpu::exec::draw::{GfxKey, GfxStageKey, GfxState};
+        use crate::gpu::gfx_key::{GfxKey, GfxStageKey, GfxState};
         use crate::gpu::native_pass::game::{GameField, Member as GameMember, Visible, read_blend_runs};
         use crate::gpu::native_pass::witness::PipelineEvidence;
 

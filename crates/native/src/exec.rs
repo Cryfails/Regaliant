@@ -683,6 +683,9 @@ pub struct Stats {
     pub conditional: u64,
     /// Record words copied from the mirror before their command (`rec_loads`).
     pub ring_loads: u64,
+    /// Draws drawn with records of their own in a multi-draw (`draw_items`), and their records.
+    pub item_draws: u64,
+    pub item_records: u64,
     /// Bytes of the records' ring copied to video memory (`ring_dev`).
     pub ring_copied_bytes: u64,
     /// Images cleared (`clear_image`).

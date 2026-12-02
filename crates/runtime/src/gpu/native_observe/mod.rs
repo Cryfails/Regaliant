@@ -88,6 +88,7 @@ pub(crate) enum Series {
     Normal = 1,
     Diagnostic = 2,
     EntryCoverage = 3,
+    PacketDiagnostic = 4,
 }
 
 impl Series {
@@ -97,6 +98,7 @@ impl Series {
             Self::Normal => &NORMAL_SERIES,
             Self::Diagnostic => &DIAGNOSTIC_SERIES,
             Self::EntryCoverage => &ENTRY_SERIES,
+            Self::PacketDiagnostic => &PACKET_SERIES,
         }
     }
 
@@ -110,6 +112,7 @@ impl Series {
             1 => Some(Self::Normal),
             2 => Some(Self::Diagnostic),
             3 => Some(Self::EntryCoverage),
+            4 => Some(Self::PacketDiagnostic),
             _ => None,
         }
     }
@@ -131,6 +134,9 @@ const FIRST_ARM: [Condition; 1] = [Condition::off("A")];
 const NORMAL_SERIES: [Condition; 5] = [
     Condition::off("A"), Condition::normal("O", 1), Condition::off("A2"),
     Condition::normal("S", 2), Condition::off("A3"),
+];
+const PACKET_SERIES: [Condition; 3] = [
+    Condition::off("A"), Condition::probe("K", group::PACKET_PROBE), Condition::off("A2"),
 ];
 const ENTRY_SERIES: [Condition; 7] = [
     Condition::off("X"), Condition::probe("E", group::ENTRY_PROBE),
@@ -1421,8 +1427,16 @@ impl Window {
 
     fn stop_probes(&self) {
         cancel_preflight(self);
-        if self.label == "E" {
-            probe::stop(probe::Kind::Entry);
+        if let Some(kind) = self.window_probe() {
+            probe::stop(kind);
+        }
+    }
+
+    fn window_probe(&self) -> Option<probe::Kind> {
+        match (self.label, self.effective) {
+            ("E", group::ENTRY_PROBE) => Some(probe::Kind::Entry),
+            ("K", group::PACKET_PROBE) => Some(probe::Kind::Packets),
+            _ => None,
         }
     }
 }
@@ -1543,6 +1557,7 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
         (Series::Undecided, 0, "X") if entry_boot() => Series::EntryCoverage,
         (Series::Undecided, 1, "O") => Series::Normal,
         (Series::Undecided, 1, "C") => Series::Diagnostic,
+        (Series::Undecided, 1, "K") => Series::PacketDiagnostic,
         (series, _, _) => series,
     };
     let Some(condition) = series.entries().get(c.epoch as usize).filter(|c| c.label == label) else {
@@ -1559,6 +1574,9 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     }
     if c.epoch == MAX_EPOCH {
         return Err("native window IDs exhausted".into());
+    }
+    if condition.mask == u64::from(group::PACKET_PROBE) {
+        probe::init_packets();
     }
     c.series = series;
     c.epoch += 1;
@@ -1596,6 +1614,9 @@ pub(crate) fn preflight(kind: &str) -> Result<(), String> {
         || !entry_boot() || !super::flightrec::measurement_on()
     {
         return Err("native preflight does not match the armed settle".into());
+    }
+    if expected == probe::Kind::Packets {
+        probe::init_packets();
     }
     win.preflight = Some(expected);
     let raw = super::flightrec::accepted_clock();
@@ -1645,8 +1666,8 @@ pub(crate) fn profile_reset() -> bool {
         sampler.unpark();
     }
 
-    if win.label == "E" && !win.invalid_level {
-        win.invalid_level = !win.reset_sequence.is_some_and(|seq| probe::start(probe::Kind::Entry, seq));
+    if let Some(kind) = win.window_probe().filter(|_| !win.invalid_level) {
+        win.invalid_level = !win.reset_sequence.is_some_and(|seq| probe::start(kind, seq));
     }
     if group::effective(win.level, win.mask) & group::PRODUCERS != 0 && !win.invalid_level {
         FLIP_COUNT.store(0, Relaxed);
@@ -2260,13 +2281,9 @@ fn metadata(
 pub(super) const R1D_MISSING: u64 = 0b1_1111; // spans, capacity, queues, population/repeat, watches
 
 fn write_counter_sections(data: &mut Vec<u8>, win: &Window, series: Series, entry_boot: bool, probe_bytes: usize) -> std::io::Result<()> {
-    let selected = if win.label == "E" {
-        Some(probe::Kind::Entry)
-    } else if entry_boot {
-        scheduled_preflight(series, win.label)
-    } else {
-        None
-    };
+    let selected = win.window_probe().or_else(|| {
+        entry_boot.then(|| scheduled_preflight(series, win.label)).flatten()
+    });
     write_words(data, &[R1D_MISSING, u64::from(entry_boot), probe_bytes as u64, selected.map_or(0, |k| k as u64)])?;
     if let Some(counts) = selected.and_then(probe::snapshot) {
         write_words(data, &[1, counts.kind as u64, counts.origin, counts.cut, u64::from(counts.complete),

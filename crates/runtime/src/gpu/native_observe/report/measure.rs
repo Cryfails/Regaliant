@@ -43,7 +43,7 @@ impl Checks {
                 continue;
             };
             if !matches!(*view, "4-2" | "1-1")
-                || ![Series::Normal, Series::Diagnostic, Series::EntryCoverage].into_iter().any(|s| s.label_index(window).is_some())
+                || ![Series::Normal, Series::Diagnostic, Series::EntryCoverage, Series::PacketDiagnostic].into_iter().any(|s| s.label_index(window).is_some())
                 || !(0.0..=255.0).contains(&difference)
                 || !(0.0..=1.0).contains(&share)
             {
@@ -186,6 +186,11 @@ impl Boot {
                 .is_some_and(|(_, round)| round.parse::<u64>().is_ok())
         }) {
             Series::Diagnostic
+        } else if log.lines().any(|line| {
+            let start = format!("][host] I: control: note ak start {camera} K ");
+            line.split_once(start.as_str()).is_some_and(|(_, round)| round.parse::<u64>().is_ok())
+        }) {
+            Series::PacketDiagnostic
         } else {
             Series::Normal
         };

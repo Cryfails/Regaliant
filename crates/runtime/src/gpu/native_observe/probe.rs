@@ -114,7 +114,8 @@ fn writer_id() -> Option<u64> {
     crate::thread::current().and_then(|thread| thread.id.checked_sub(1))
 }
 
-static RUNS: OnceLock<[Run; 3]> = OnceLock::new();
+static ENTRY_RUNS: OnceLock<[Run; 2]> = OnceLock::new();
+static PACKET_RUN: OnceLock<Run> = OnceLock::new();
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
 static EMIT: AtomicU32 = AtomicU32::new(0);
 pub(crate) const CALLERS: u32 = 1;
@@ -122,11 +123,19 @@ pub(crate) const PACKETS: u32 = 4;
 pub(crate) const ENTRY_ACTIVE: u32 = Kind::Entry as u32 | Kind::Hits as u32;
 
 pub(super) fn init() {
-    RUNS.get_or_init(|| std::array::from_fn(|_| Run::new()));
+    ENTRY_RUNS.get_or_init(|| std::array::from_fn(|_| Run::new()));
+}
+
+pub(super) fn init_packets() {
+    PACKET_RUN.get_or_init(Run::new);
 }
 
 fn run(kind: Kind) -> Option<&'static Run> {
-    RUNS.get().map(|runs| &runs[(kind as u32).trailing_zeros() as usize])
+    match kind {
+        Kind::Entry => ENTRY_RUNS.get().map(|runs| &runs[0]),
+        Kind::Hits => ENTRY_RUNS.get().map(|runs| &runs[1]),
+        Kind::Packets => PACKET_RUN.get(),
+    }
 }
 
 pub(super) fn start(kind: Kind, origin: u64) -> bool {
@@ -270,10 +279,14 @@ pub(super) struct Counts {
 }
 
 pub(super) fn allocation() -> (usize, usize) {
-    RUNS.get().map_or((0, 0), |runs| {
-        (runs.iter().map(|run| std::mem::size_of_val(&*run.writers)).sum(),
-            std::mem::size_of_val(&RUNS) + std::mem::size_of_val(&ACTIVE) + std::mem::size_of_val(&EMIT))
-    })
+    let runs = ENTRY_RUNS.get().into_iter().flatten().chain(PACKET_RUN.get());
+    let bytes = runs.map(|run| std::mem::size_of_val(&*run.writers)).sum();
+    if bytes == 0 {
+        (0, 0)
+    } else {
+        (bytes, std::mem::size_of_val(&ENTRY_RUNS) + std::mem::size_of_val(&PACKET_RUN)
+            + std::mem::size_of_val(&ACTIVE) + std::mem::size_of_val(&EMIT))
+    }
 }
 
 pub(super) fn snapshot(kind: Kind) -> Option<Counts> {

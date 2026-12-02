@@ -877,7 +877,7 @@ fn write_validity(out: &mut String, view: &str, windows: &mut [Window], checks: 
             let _ = writeln!(out, "OBS VALID view={view} window={name} result=insufficient reason=empty_entry_diagnostic");
             continue;
         }
-        if boot.series == Series::Diagnostic {
+        if matches!(boot.series, Series::Diagnostic | Series::PacketDiagnostic) {
             let (result, reason) = match frame_gate {
                 "fail" => ("fail", "observer_frame_over_2x"),
                 "pass" => ("insufficient", "isolated_diagnostic"),

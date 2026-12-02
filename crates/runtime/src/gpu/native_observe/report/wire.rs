@@ -162,8 +162,11 @@ impl CounterSections {
         use obs::probe::Kind;
         let before_reset = || self.probe.as_ref().is_none_or(|p| p.origin <= reset && (p.cut == U || p.cut / 2 <= reset));
         match Kind::decode(self.selection) {
-            None => self.selection == 0 && label != "E"
+            None => self.selection == 0 && !matches!(label, "E" | "K")
                 && !(self.entry_boot && obs::scheduled_preflight(series, label).is_some()),
+            Some(Kind::Packets) if series == obs::Series::PacketDiagnostic => label == "K"
+                && mask == u64::from(obs::group::PACKET_PROBE) && self.probe_bytes != 0
+                && self.probe.as_ref().is_none_or(|p| p.origin == reset),
             Some(selected) if self.entry_boot => match selected {
                 Kind::Entry => label == "E" && mask == u64::from(obs::group::ENTRY_PROBE)
                     && self.probe.as_ref().is_none_or(|p| p.origin == reset),
@@ -177,7 +180,7 @@ impl CounterSections {
 
     fn read(src: &mut Cursor<Vec<u8>>, source_slots: u64, status: &[[u64; 19]; 2], audit: &[Audit; 4]) -> Result<Self, String> {
         let [missing, boot, probe_bytes, selection, state] = words(src)?;
-        if missing != obs::R1D_MISSING || boot > 1 || (probe_bytes != 0) != (boot == 1)
+        if missing != obs::R1D_MISSING || boot > 1 || (boot == 1 && probe_bytes == 0)
             || (selection == 0 && state != 0) || (selection != 0 && !matches!(state, 1 | U))
         {
             return Err("invalid version four section manifest".into());
@@ -321,7 +324,7 @@ impl Metadata {
             let [writers, source_slots] = words(&mut src)?;
             let series = obs::Series::decode(series).ok_or("invalid capture series")?;
             let (valid, expected, detail, history, descriptors, sources) = if version == 3 {
-                (mask & !0xff == 0 && series != obs::Series::EntryCoverage,
+                (mask & !0xff == 0 && !matches!(series, obs::Series::EntryCoverage | obs::Series::PacketDiagnostic),
                     obs::v3_producer_selection(level, mask), V3_DETAIL_ROWS * 96, V3_HISTORY_ROWS * 96,
                     V3_SUBMISSIONS, V3_SOURCE_SLOTS)
             } else {
@@ -347,6 +350,7 @@ impl Metadata {
             let sections = CounterSections::read(&mut src, source_slots, &status, &audit)?;
             if sections.probe_bytes > allocation[0]
                 || (series == obs::Series::EntryCoverage && !sections.entry_boot)
+                || (!sections.entry_boot && sections.probe_bytes != 0 && series != obs::Series::PacketDiagnostic)
                 || !sections.valid_selection(series, &label, mask, reset_sequence)
                 || (level != 0 && mask == 0 && ((flags & obs::incomplete::COUNTER_SECTIONS != 0) != (sections.missing != 0)))
             {
@@ -918,6 +922,23 @@ pub(super) fn fixture(rows: Vec<Row>) -> Capture {
 #[cfg(test)]
 mod counter_section_tests {
     use super::*;
+
+    #[test]
+    fn standalone_packets_are_a_measured_probe_without_entry_boot() {
+        let sections = CounterSections {
+            missing: obs::R1D_MISSING, entry_boot: false, probe_bytes: 4096,
+            selection: obs::probe::Kind::Packets as u64, probe_state: 1,
+            probe: Some(Probe {
+                kind: obs::probe::Kind::Packets, origin: 20, cut: 60,
+                complete: true, unassigned: 0, boundary: 0, writers: 1, bins: vec![[0; 17]; 10],
+            }),
+            cuts: [None; 2],
+        };
+        let mask = u64::from(obs::group::PACKET_PROBE);
+        assert!(sections.valid_selection(obs::Series::PacketDiagnostic, "K", mask, 20));
+        assert!(!sections.valid_selection(obs::Series::PacketDiagnostic, "K", mask, 21));
+        assert!(!sections.valid_selection(obs::Series::Normal, "S", 0, 30));
+    }
 
     #[test]
     fn version_four_extension_round_trips_missing_preflight_and_no_cut() {

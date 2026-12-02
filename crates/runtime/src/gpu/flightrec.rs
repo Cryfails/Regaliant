@@ -864,7 +864,8 @@ pub(super) const MEASUREMENT_BYTES: usize =
 struct Measurement {
     accepted: Box<[MeasurementSlot<5>]>,
     presented: Box<[MeasurementSlot<3>]>,
-    sequence: AtomicU64,
+    // Even values are completed acceptances. Odd spans the next boundary timestamp.
+    acceptance_clock: AtomicU64,
     reset_after: AtomicU64,
     reset_tick: AtomicU64,
 }
@@ -877,7 +878,7 @@ pub(crate) fn measurement_enable(enabled: bool) {
         MEASUREMENT.get_or_init(|| Measurement {
             accepted: (0..FLIPS).map(|_| MeasurementSlot::new()).collect(),
             presented: (0..FLIPS).map(|_| MeasurementSlot::new()).collect(),
-            sequence: AtomicU64::new(0),
+            acceptance_clock: AtomicU64::new(0),
             reset_after: AtomicU64::new(0),
             reset_tick: AtomicU64::new(0),
         });
@@ -892,7 +893,7 @@ pub(crate) fn measurement_on() -> bool {
 
 #[inline]
 pub(crate) fn accepted_sequence() -> u64 {
-    MEASUREMENT.get().map_or(0, |m| m.sequence.load(Ordering::Acquire))
+    MEASUREMENT.get().map_or(0, |m| m.acceptance_clock.load(Ordering::Acquire) / 2)
 }
 
 pub(crate) fn accepted(sequence: u64) -> Option<AcceptedFlip> {
@@ -920,18 +921,21 @@ pub(crate) fn measurement_origin() -> Option<(u64, u64)> {
         return None;
     }
     let m = MEASUREMENT.get()?;
-    Some((m.reset_after.load(R), m.reset_tick.load(R)))
+    let tick = m.reset_tick.load(R);
+    (tick != 0).then(|| (m.reset_after.load(R), tick))
 }
 
 /// Called by the owning graphics CP only, after VideoOut accepted the packet.
 pub(crate) fn cp_accepted(submission: u64, receipt: crate::hle::libs::videoout::FlipReceipt) -> AcceptedFlip {
     let m = MEASUREMENT.get().unwrap();
-    let sequence = m.sequence.load(R) + 1;
+    let clock = m.acceptance_clock.load(R);
+    m.acceptance_clock.store(clock + 1, Ordering::SeqCst);
     let tick = now();
+    let sequence = clock / 2 + 1;
     m.accepted[sequence as usize % FLIPS].write(sequence, [
         submission, receipt.ticket.unwrap_or(0), receipt.display_ordinal, receipt.generation, tick,
     ]);
-    m.sequence.store(sequence, Ordering::Release);
+    m.acceptance_clock.store(clock + 2, Ordering::SeqCst);
     cp_flip_at(receipt.display_ordinal, submission, Some(tick));
     AcceptedFlip { sequence, submission, receipt, tick }
 }
@@ -1054,9 +1058,7 @@ pub fn flip_shown(n: u64, generation: u64, image_presented: bool) {
     if f.at(n, F_P_NUM).load(Ordering::Acquire) == n {
         let tick = now();
         f.at(n, F_P_DONE).store(tick, R);
-        // The present helper can return true on an out-of-date swapchain.
-        // Keep that return in the normal recorder and reject it as an edge.
-        if image_presented && measurement_on() && !super::vk::window::RESIZED.load(R) {
+        if image_presented && measurement_on() {
             let m = MEASUREMENT.get().unwrap();
             let slot = &m.presented[n as usize % FLIPS];
             if presentation(n).is_some_and(|p| p.generation == generation) {
@@ -1116,8 +1118,19 @@ pub fn reset_window() {
         WIN_FROM.store(LAST_P.load(R), R);
         if measurement_on() {
             let m = MEASUREMENT.get().unwrap();
-            m.reset_tick.store(now(), R);
-            m.reset_after.store(m.sequence.load(Ordering::Acquire), R);
+            // Take the reset time between published boundaries. A racing CP must
+            // not make a post-reset acceptance look like the preceding one.
+            let mut origin_tick = 0;
+            for _ in 0..8 {
+                let before = m.acceptance_clock.load(Ordering::SeqCst);
+                let tick = now();
+                if before % 2 == 0 && m.acceptance_clock.load(Ordering::SeqCst) == before {
+                    m.reset_after.store(before / 2, R);
+                    origin_tick = tick;
+                    break;
+                }
+            }
+            m.reset_tick.store(origin_tick, R);
         }
     }
 }
@@ -1209,8 +1222,6 @@ struct Flip {
     n: u64,
     p: u64,
     interval: u64,
-    // Measurement rows carry exact evidence for both ends of the interval.
-    edges: Option<[[u64; 6]; 2]>,
     path: [u64; NPC],
     /// Path pieces in the order walked (merged), the command processor part as totals.
     chain: Vec<(usize, u64)>,
@@ -1565,7 +1576,7 @@ pub fn report(at_flip: u64) -> String {
     let tsc = super::threadcpu::tsc_hz();
     let ginst = crate::ginst::on1();
     let mut flips: Vec<Flip> = Vec::new();
-    let measured = measurement_on();
+    let mut measurement_edges = measurement_on().then(Vec::new);
     for n in from..=last {
         if load(r, n, F_P_NUM) != n || load(r, n - 1, F_P_NUM) != n - 1 {
             continue;
@@ -1601,11 +1612,10 @@ pub fn report(at_flip: u64) -> String {
         let cyc = dl(F_CP_CYC);
         let lop = if cp_ok { load(r, n, F_L + 2) } else { 0 };
         let cms = |c: u64| c as f64 * 1e3 / tsc;
-        let mut row = Flip {
+        let row = Flip {
             n,
             p,
             interval: p - f,
-            edges: None,
             path,
             chain,
             cp_frame,
@@ -1652,7 +1662,7 @@ pub fn report(at_flip: u64) -> String {
             gpu_unstarted: if cen { busy_in(&gun, f, p) } else { 0 },
             gcols: if ginst && cp_ok { ginst_cols(r, &bt, n, fb) } else if ginst { ginst_empty() } else { String::new() },
         };
-        if measured {
+        if let Some(records) = &mut measurement_edges {
             let edge = |ordinal, tick| {
                 let presented = presentation(ordinal).filter(|edge| edge.tick == tick);
                 let sub = if cp_ok { load(r, ordinal, F_CP_SUB) } else { 0 };
@@ -1667,7 +1677,7 @@ pub fn report(at_flip: u64) -> String {
                     edge[3] = 0;
                 }
             }
-            row.edges = Some(edges);
+            records.push(edges);
         }
         flips.push(row);
     }
@@ -1678,7 +1688,7 @@ pub fn report(at_flip: u64) -> String {
     iv.sort_unstable();
     let median = iv[iv.len() / 2];
     let slow_cut = median + ticks(std::time::Duration::from_micros(1500));
-    let csv = write_csv(&flips, at_flip, slow_cut);
+    let csv = write_csv(&flips, measurement_edges.as_deref(), at_flip, slow_cut);
     let (rows, first_full, open) = if cen { run_rows(r, &flips) } else { (Vec::new(), 0, 0) };
     let runs_csv = if cen { Some(write_runs_csv(&rows, at_flip)) } else { None };
     let (slow, normal): (Vec<&Flip>, Vec<&Flip>) = flips.iter().partition(|x| x.interval > slow_cut);
@@ -2115,7 +2125,7 @@ fn mean(v: &[&Flip], g: &dyn Fn(&Flip) -> f64) -> f64 {
     if v.is_empty() { 0.0 } else { v.iter().map(|x| g(x)).sum::<f64>() / v.len() as f64 }
 }
 
-fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
+fn write_csv(flips: &[Flip], measurement_edges: Option<&[[[u64; 6]; 2]]>, at: u64, slow_cut: u64) -> Result<String, String> {
     use std::fmt::Write;
     let dir = crate::run_dir().ok_or("no run directory")?;
     let path = dir.join(format!("flightrec-{at}.csv"));
@@ -2152,8 +2162,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
     if ginst {
         out.push_str(",g_sub1_take,g_wait_beg,g_wait_end,g_wait_kind,g_wait_sub,g_wait_seq,g_wait_q,g_b_close,g_b_submit,g_b_gbeg,g_b_gend,g_true,g_writer,g_pv,g_pv_seq,g_pv_gend,g_flipb_gend");
     }
-    let measured = flips.iter().any(|x| x.edges.is_some());
-    if measured {
+    if measurement_edges.is_some() {
         for edge in ["native_prev", "native_end"] {
             for field in ["ordinal", "generation", "submission", "cp_tick", "present_tick", "shown_tick"] {
                 let _ = write!(out, ",{edge}_{field}");
@@ -2161,7 +2170,7 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         }
     }
     out.push('\n');
-    for x in flips {
+    for (i, x) in flips.iter().enumerate() {
         let _ = write!(out, "{},{:.3},{:.3},{}", x.n, ms(x.p - t0), ms(x.interval), (x.interval > slow_cut) as u8);
         for k in 0..NPC {
             let _ = write!(out, ",{:.3}", ms(x.path[k]));
@@ -2206,8 +2215,8 @@ fn write_csv(flips: &[Flip], at: u64, slow_cut: u64) -> Result<String, String> {
         if ginst {
             out.push_str(if x.gcols.is_empty() { GINST_EMPTY } else { x.gcols.as_str() });
         }
-        if measured {
-            for field in x.edges.unwrap_or_default().into_iter().flatten() {
+        if let Some(records) = measurement_edges {
+            for field in records[i].iter().flatten() {
                 let _ = write!(out, ",{field}");
             }
         }

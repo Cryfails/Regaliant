@@ -1266,8 +1266,8 @@ pub fn present(src: Source) -> bool {
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst),
             Err(e) => crate::error!("present: {e}"),
         }
+        presented.is_ok()
     }
-    true
 }
 
 /// Where a `sw`x`sh` frame goes in a `dw`x`dh` window (x, y, width, height):

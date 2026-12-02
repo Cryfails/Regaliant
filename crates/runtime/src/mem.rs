@@ -2490,6 +2490,60 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
     !c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)
 }
 
+/// Copies a bounded diagnostic range without directly dereferencing guest memory.
+/// The caller supplies the mapping generation for its whole snapshot.
+pub(crate) fn copy_checked_diagnostic(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+) -> Option<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    const HOST_PAGE: u64 = 4096;
+    let size = bytes.len();
+    let end = start.checked_add(size as u64)?;
+    if start < 0x10000 || size == 0 || size > MAX_BYTES
+        || MAP_GEN.load(Acquire) != expected_mapping
+    {
+        return None;
+    }
+    let armed = || {
+        (start & !(HOST_PAGE - 1)..end)
+            .step_by(HOST_PAGE as usize)
+            .any(crate::hosted::armed)
+    };
+    let mut region = start;
+    while region < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(region as *const _, &mut info, std::mem::size_of_val(&info))
+        };
+        if queried == 0 || info.State != MEM_COMMIT
+            || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        {
+            return None;
+        }
+        let base = info.BaseAddress as u64;
+        let region_end = base.checked_add(info.RegionSize as u64)?;
+        if base > region || region_end <= region {
+            return None;
+        }
+        region = region_end;
+    }
+    if MAP_GEN.load(Acquire) != expected_mapping || armed() {
+        return None;
+    }
+    let mut copied = 0;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(), start as *const _, bytes.as_mut_ptr().cast(), size, &mut copied,
+        )
+    };
+    (ok != 0 && copied == size && MAP_GEN.load(Acquire) == expected_mapping && !armed()).then_some(())
+}
+
 /// Whether every page of [a, a+len) is committed and readable now (operating
 /// system query; takes none of our locks).
 pub fn os_readable(a: u64, len: u64) -> bool {

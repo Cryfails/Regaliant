@@ -88,6 +88,7 @@ const NCELL: usize = 2 * NC + NK;
 /// One thread's cells, in one thread-local so a helper does one lookup.
 struct St {
     sampled: Cell<bool>,
+    between_serial_packets: Cell<bool>,
     first: Cell<bool>,
     in_span: Cell<bool>,
     calibrated: Cell<bool>,
@@ -112,6 +113,7 @@ thread_local! {
     static ST: St = const {
         St {
             sampled: Cell::new(false),
+            between_serial_packets: Cell::new(false),
             first: Cell::new(false),
             in_span: Cell::new(false),
             calibrated: Cell::new(false),
@@ -147,6 +149,9 @@ fn bump(s: &St, k: usize, v: u64) {
 /// Closes the interval since the last read into class `c`, less the nests inside it.
 #[inline]
 fn lap_in(s: &St, c: usize) {
+    if s.between_serial_packets.get() {
+        return;
+    }
     let t = tsc();
     let d = t.saturating_sub(s.last.get()).saturating_sub(s.nest.get());
     s.nest.set(0);
@@ -168,7 +173,7 @@ pub fn lap(c: u8) {
 /// Whether the current group is timed.
 #[inline]
 pub fn sampled() -> bool {
-    ST.with(|s| s.sampled.get())
+    ST.with(|s| s.sampled.get() && !s.between_serial_packets.get())
 }
 
 /// Whether a span is open on this thread.
@@ -180,7 +185,7 @@ pub fn in_span() -> bool {
 /// A nest's start: the counter now, or 0 when the group is not timed.
 #[inline]
 pub fn nest_mark() -> u64 {
-    ST.with(|s| if s.sampled.get() { tsc().max(1) } else { 0 })
+    ST.with(|s| if s.sampled.get() && !s.between_serial_packets.get() { tsc().max(1) } else { 0 })
 }
 
 /// A nest's end: its ticks go to class `c`, and the next `lap` takes them out of its own interval.
@@ -253,11 +258,19 @@ pub fn pkt_post(opcode: u32, command: bool, draw: bool) {
 #[inline]
 pub fn pkt_pre_serial() {
     ST.with(|s| {
+        s.between_serial_packets.set(false);
         if s.sampled.get() {
             s.last.set(tsc());
             s.nest.set(0);
         }
     });
+}
+
+/// Stop charging time after a serial packet, including while the CP collects workers.
+#[inline]
+pub fn pkt_post_serial(opcode: u32, command: bool, draw: bool) {
+    pkt_post(opcode, command, draw);
+    ST.with(|s| s.between_serial_packets.set(true));
 }
 
 /// Puts the timed group's classes into the first or later sums, with the read cost taken off.
@@ -358,6 +371,7 @@ fn begin(bucket: u8, serial: bool) -> Span {
     }
     ST.with(|s| {
         s.bucket.set(bucket);
+        s.between_serial_packets.set(serial);
         s.first.set(true);
         s.in_span.set(true);
         s.pkts.set(0);
@@ -383,7 +397,7 @@ impl Drop for Span {
     fn drop(&mut self) {
         ST.with(|s| {
             let timed = s.sampled.get();
-            if timed {
+            if timed && !self.serial {
                 lap_in(s, C_LOOP as usize);
             }
             // A group left open (a stopped command, trailing packets) ends as an 'other group'.
@@ -402,6 +416,7 @@ impl Drop for Span {
             flush_slot(s);
             s.sampled.set(false);
             s.in_span.set(false);
+            s.between_serial_packets.set(false);
             s.pkts.set(0);
             s.nest.set(0);
             for c in 0..NC {
@@ -504,7 +519,7 @@ fn row(c: &[u64; NCELL], flips: f64, hz: f64) -> Row {
 }
 
 /// The fields of a line from rows: the sum of the rows (a core's buckets).
-fn fields(rows: &[&Row]) -> String {
+fn fields(rows: &[&Row], chunk_coverage: bool) -> String {
     let mut cls = [0.0; NC];
     let (mut draws, mut disp, mut gf, mut gl, mut lt, mut pk, mut tg, mut rc, mut tk) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let (mut cost, mut nc) = (0.0, 0.0);
@@ -529,10 +544,15 @@ fn fields(rows: &[&Row]) -> String {
     let cmds = (draws + disp).max(1e-9);
     let draws_d = draws.max(1e-9);
     let sum: f64 = cls.iter().sum();
-    let pct = if rc == 0.0 { 0.0 } else { sum * 100.0 / rc };
+    let totals = if chunk_coverage {
+        let pct = if rc == 0.0 { 0.0 } else { sum * 100.0 / rc };
+        format!("run_chunk ms a flip {rc:.2}; classes sum {sum:.2} ms ({pct:.1}%)")
+    } else {
+        format!("classes sum {sum:.2} ms")
+    };
     let list: Vec<String> = (0..NC).map(|i| format!("{} {:.2} / {:.3} / {:.3}", NAMES[i], cls[i], cls[i] * 1000.0 / cmds, cls[i] * 1000.0 / draws_d)).collect();
     format!(
-        "commands a flip {:.0} (draws {:.0}, dispatches {:.0}; groups {:.0}, of them first {:.0}, later timed {:.0} of {:.0}), packets a timed group {:.1}; run_chunk ms a flip {:.2}; classes sum {:.2} ms ({:.1}%), read cost {:.1} ns, taken off {:.2} ms; by class ms a flip / us a command / us a draw: {}",
+        "commands a flip {:.0} (draws {:.0}, dispatches {:.0}; groups {:.0}, of them first {:.0}, later timed {:.0} of {:.0}), packets a timed group {:.1}; {totals}, read cost {:.1} ns, taken off {:.2} ms; by class ms a flip / us a command / us a draw: {}",
         draws + disp,
         draws,
         disp,
@@ -541,9 +561,6 @@ fn fields(rows: &[&Row]) -> String {
         lt,
         gl,
         if tg == 0.0 { 0.0 } else { pk / tg },
-        rc,
-        sum,
-        pct,
         if nc == 0.0 { 0.0 } else { cost / nc },
         tk,
         list.join(", ")
@@ -553,6 +570,9 @@ fn fields(rows: &[&Row]) -> String {
 /// The report lines (one per core): at level 2, or while a cell of the core is not 0. Empty otherwise.
 pub fn report(flips: f64) -> String {
     let lvl = super::super::tune::core2_rcs();
+    if lvl != 2 && NEXT_SLOT.load(Ordering::Relaxed) == 0 {
+        return String::new();
+    }
     let mut t = [[0u64; NCELL]; 3];
     for s in SLOTS.iter() {
         for (b, cells) in s.0.iter().enumerate() {
@@ -572,7 +592,7 @@ pub fn report(flips: f64) -> String {
     let hz = threadcpu::tsc_hz();
     if want_rec {
         let r = row(&t[B_REC as usize], flips, hz);
-        s.push_str(&format!("    record classes (tune core2_rcs {lvl}), core2 recorders: {}\n", fields(&[&r])));
+        s.push_str(&format!("    record classes (tune core2_rcs {lvl}), core2 recorders: {}\n", fields(&[&r], true)));
     }
     if want_old {
         let cp = row(&t[B_OLD_CP as usize], flips, hz);
@@ -582,7 +602,7 @@ pub fn report(flips: f64) -> String {
         let wk_pct = if wk.rc_ms == 0.0 { 0.0 } else { wk_m * 100.0 / wk.rc_ms };
         s.push_str(&format!(
             "    record classes (tune core2_rcs {lvl}), old core (gfx CP packets and its graphics workers): {}; (gfx CP: commands {:.0}, classes {:.2} ms; workers: commands {:.0}, run_chunk ms {:.2}, classes {:.2} ms ({:.1}%))\n",
-            fields(&[&cp, &wk]),
+            fields(&[&cp, &wk], false),
             cp.draws + cp.disp,
             cp_m,
             wk.draws + wk.disp,

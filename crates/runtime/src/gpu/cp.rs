@@ -9568,7 +9568,7 @@ impl Cp {
             }
             let flow = self.packet(opcode, h, cur, n, &p);
             if rcs_pkt {
-                super::core2::rcsc::pkt_post(opcode, command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI), super::core2::rcsc::is_draw(opcode));
+                super::core2::rcsc::pkt_post_serial(opcode, command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI), super::core2::rcsc::is_draw(opcode));
             }
             self.wait_ctx = None;
             self.compile_ctx.set(None);

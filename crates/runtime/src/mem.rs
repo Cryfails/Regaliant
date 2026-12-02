@@ -15,6 +15,8 @@
 //! mappings are views, physical pages keep their contents across remaps and
 //! aliases share them, and the GPU imports alias views.
 
+use crate::gpu::native_observe as obs;
+use crate::gpu::native_observe::code::publication;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use windows_sys::Win32::System::Memory::*;
@@ -329,8 +331,12 @@ pub static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static CHANGES: parking_lot::RwLock<std::collections::VecDeque<(u64, u64, u64)>> = parking_lot::RwLock::new(std::collections::VecDeque::new());
 const CHANGES_KEEP: usize = 256;
 
+fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, backing: u64) {
+    obs::emit(obs::Tag::Lifetime, 0, [op, obs::U, generation, base, bytes, obs::U, backing, obs::U]);
+}
+
 /// Notes a mapping change of [start, end) (inside the MEM lock).
-fn bump_gen(start: u64, end: u64) {
+fn bump_gen(start: u64, end: u64) -> Option<u64> {
     let mut c = CHANGES.write();
     let generation = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if c.len() >= CHANGES_KEEP {
@@ -338,9 +344,14 @@ fn bump_gen(start: u64, end: u64) {
     }
     c.push_back((generation, start, end));
     drop(c);
+    let observed = (obs::level() != 0).then(|| {
+        observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);
+        generation
+    });
     if let Some(p) = crate::gpu::fe2::traced(start, end) {
         crate::gpu::fe2::trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
     }
+    observed
 }
 
 /// Brings a thread's cached runs from generation `from` to `to`: drops the
@@ -3066,7 +3077,7 @@ impl MemState {
         trace_map("unmap", start, end, format_args!(""));
         note_unmap(self, "unmap", start, end);
         rg_clear(start, end);
-        bump_gen(start, end);
+        let observed_generation = bump_gen(start, end);
         self.split_at(start, why);
         self.split_at(end, why);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -3090,6 +3101,15 @@ impl MemState {
                     section_release(&v);
                 } else {
                     host_decommit(v.start, v.size);
+                }
+                if let Some(generation) = observed_generation {
+                    let op = if why == crate::sections::SPLIT_MAP_OVER {
+                        publication::UNMAPPED_FOR_REPLACEMENT
+                    } else {
+                        publication::UNMAPPED
+                    };
+                    let backing = if v.kind == VmaKind::Direct { v.phys } else { obs::U };
+                    observe_memory_lifetime(op, generation, v.start, v.size, backing);
                 }
             }
             if v.kind == VmaKind::Flexible {
@@ -3224,7 +3244,10 @@ impl MemState {
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
         self.rg_update(addr, addr + size);
-        bump_gen(addr, addr + size);
+        if let Some(generation) = bump_gen(addr, addr + size).filter(|_| kind != VmaKind::Reserved) {
+            let backing = if kind == VmaKind::Direct { phys } else { obs::U };
+            observe_memory_lifetime(publication::MAPPED, generation, addr, size, backing);
+        }
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)
     }
@@ -3290,11 +3313,15 @@ impl MemState {
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
         }
+        if obs::level() != 0 {
+            observe_memory_lifetime(publication::DIRECT_ALLOCATED, obs::U, obs::U, len, cand);
+        }
         Some(cand)
     }
 
     pub fn dmem_release(&mut self, start: u64, len: u64) {
         let end = start + len;
+        let observe = obs::level() != 0;
         let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
         for s in keys {
             let b = self.dmem.remove(&s).unwrap();
@@ -3303,6 +3330,13 @@ impl MemState {
             }
             if s + b.size > end {
                 self.dmem.insert(end, DmemBlock { size: s + b.size - end, mtype: b.mtype });
+            }
+            if observe {
+                let base = start.max(s);
+                let bytes = end.min(s + b.size).saturating_sub(base);
+                if bytes != 0 {
+                    observe_memory_lifetime(publication::DIRECT_FREED, obs::U, obs::U, bytes, base);
+                }
             }
         }
         // Unmap any virtual mappings of the released physical range.

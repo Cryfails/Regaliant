@@ -366,25 +366,109 @@ fn rd32(a: u64) -> Option<u32> {
     (a != 0 && crate::mem::readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
 }
 
+use crate::gpu::native_observe as publish_obs;
+use crate::gpu::native_observe::code::publication;
+
 /// The title's texture streaming (`DS_TEX_STREAM=1`): CTexture::SetCurrentStreamingChunk
 /// (eboot+0x901330) raising a texture's resident chunk has committed the chunk's part of the
 /// texture's memory and copied its data in (a memcpy); right after (eboot+0x901465, `mov
 /// [r14+0B8h],ebx`: r14 the texture, ebx the chunk index) the chunk's guest range holds its
 /// final data: [texture+0x98] plus the chunk's offset, its size (the chunk table at
 /// [texture+0x70], 0x48 bytes an entry: +4 the size, +8 the offset).
-pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
+#[derive(Clone, Copy)]
+struct TextureChunk {
+    object: u64,
+    chunk: u64,
+    base: u64,
+    offset: u64,
+    size: u64,
+}
+
+fn decode_tex_chunk(
+    regs: *const u64,
+    read_field: impl Fn(u64, u64) -> Option<u64>,
+    read_entry: impl FnOnce(u64, u64) -> Option<(u32, u64)>,
+) -> Result<TextureChunk, u64> {
     let r = |i: usize| unsafe { *regs.add(i) };
-    let (this, chunk) = (r(14), r(3) as u32 as i32);
+    let (object, chunk) = (r(14), r(3) as u32 as i32);
     if chunk < 0 {
-        return;
+        return Err(publication::TEX_CHUNK_RANGE_INVALID);
     }
-    let Some(chunks) = rd64(this + 0x70) else { return };
-    let entry = chunks + chunk as u64 * 0x48;
-    let (Some(size), Some(off), Some(base)) = (rd32(entry + 4), rd64(entry + 8), rd64(this + 0x98)) else { return };
+    let chunk = chunk as u64;
+    let missing = publication::TEX_CHUNK_FIELDS_MISSING;
+    let chunks = read_field(object, 0x70).ok_or(missing)?;
+    let (Some((size, offset)), Some(base)) = (read_entry(chunks, chunk * 0x48), read_field(object, 0x98)) else {
+        return Err(missing);
+    };
     if size == 0 || base == 0 {
-        return;
+        return Err(publication::TEX_CHUNK_RANGE_INVALID);
     }
-    crate::gpu::images::stream_chunk_done(base + off, size as u64);
+    Ok(TextureChunk { object, chunk, base, offset, size: u64::from(size) })
+}
+
+fn observe_tex_chunk(chunk: Result<TextureChunk, u64>) {
+    let reason = match chunk {
+        Ok(chunk) => {
+            if let Some(start) = chunk.base.checked_add(chunk.offset) {
+                if crate::gpu::cp::valid(start, chunk.size) {
+                    publish_obs::emit(publish_obs::Tag::Publish, 0, [
+                        publication::TEXTURE_CHUNK, chunk.object, publish_obs::U, start, chunk.size,
+                        chunk.chunk, chunk.base, chunk.offset,
+                    ]);
+                    return;
+                }
+            }
+            publication::TEX_CHUNK_RANGE_INVALID
+        }
+        Err(reason) => reason,
+    };
+    publish_obs::emit_history(publish_obs::Tag::Gap, 0, [
+        reason, publication::TEX_CHUNK_SITE, publish_obs::code::kind::HOST_HELPER, publish_obs::U, publish_obs::U,
+        publish_obs::U, publish_obs::U, publish_obs::U,
+    ]);
+}
+
+pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
+    let observe = publish_obs::level() != 0;
+    let chunk = decode_tex_chunk(regs, |object, field| rd64(object + field), |chunks, offset| {
+        let entry = chunks + offset;
+        rd32(entry + 4).zip(rd64(entry + 8))
+    });
+    if observe {
+        observe_tex_chunk(chunk);
+    }
+    if let Ok(chunk) = chunk {
+        crate::gpu::images::stream_chunk_done(chunk.base + chunk.offset, chunk.size);
+    }
+}
+
+// A fault-contained metadata read for the observer-only hook. The legacy
+// guest readability checks can enter the runtime mapping locks.
+fn read_tex_chunk_field<const N: usize>(addr: u64) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    if !crate::gpu::cp::valid(addr, N as u64) {
+        return None;
+    }
+    let mut bytes = [0; N];
+    let mut read = 0;
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), addr as _, bytes.as_mut_ptr().cast(), N, &mut read)
+    };
+    (ok != 0 && read == N).then_some(bytes)
+}
+
+// The observer-only trampoline checks the level before saving registers.
+pub extern "sysv64" fn tex_chunk_observe(regs: *const u64, _arg: u32) {
+    let chunk = decode_tex_chunk(regs, |object, field| {
+        read_tex_chunk_field(object.checked_add(field)?).map(u64::from_le_bytes)
+    }, |chunks, offset| {
+        let entry = chunks.checked_add(offset)?;
+        let words = read_tex_chunk_field::<12>(entry.checked_add(4)?)?;
+        let size = u32::from_le_bytes(words[..4].try_into().ok()?);
+        let offset = u64::from_le_bytes(words[4..].try_into().ok()?);
+        Some((size, offset))
+    });
+    observe_tex_chunk(chunk);
 }
 
 /// A NUL-terminated printable string of guest memory (at most 120 bytes).

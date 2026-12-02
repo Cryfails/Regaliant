@@ -326,7 +326,7 @@ impl Window {
     fn render_upper(&self, first: u64, last: u64, out: &mut String) {
         use super::span as s;
         let cut = self.origin.and_then(|_| cut(first).zip(cut(last)));
-        let delta = |i| {
+        let delta = |i: usize| {
             cut.and_then(|(a, b)| b[FIXED_CUT + i].checked_sub(a[FIXED_CUT + i]))
                 .unwrap_or(0)
         };

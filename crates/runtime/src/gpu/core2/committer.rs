@@ -622,6 +622,10 @@ impl Committer {
         if !p.versions.list.is_empty() {
             super::copy::add(super::copy::K_NOT_CHECKED, p.versions.list.len() as u64);
         }
+        // (Lane PASS: a piece recorded in segments, with committer-packet runs between them.)
+        if !out.segs.is_empty() {
+            return super::segment::commit(self, cp, p, out, s0, nbufs);
+        }
         let (Some(state), Some(mut packed)) = (out.state.take(), out.packed.take()) else {
             // (Nothing was recorded: the whole piece is the committer's.)
             count(C_REC_NONE);

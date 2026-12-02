@@ -217,9 +217,7 @@ enum St {
 fn drop_entries(list: VecDeque<Entry>) {
     for e in list {
         if let St::Done(out) = e.st {
-            if let Some(p) = out.packed {
-                super::super::exec::drop_packed(p);
-            }
+            out.release();
         }
     }
 }
@@ -1300,9 +1298,7 @@ fn redo_in(g: &mut Shared, id: u64) -> u64 {
     for e in g.pieces.iter_mut().filter(|e| e.piece.id > id) {
         match std::mem::replace(&mut e.st, St::Planned) {
             St::Done(out) => {
-                if let Some(p) = out.packed {
-                    super::super::exec::drop_packed(p);
-                }
+                out.release();
                 e.s0 = 0;
                 n += 1;
             }
@@ -1426,9 +1422,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
                 e.st = St::Planned;
                 e.s0 = 0;
                 drop(g);
-                if let Some(p) = out.packed {
-                    super::super::exec::drop_packed(p);
-                }
+                out.release();
                 wake_all(WK_COMPLETE);
                 return;
             }
@@ -1451,9 +1445,7 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
         DROP_N.fetch_add(1, Ordering::Relaxed);
     }
     // (Cleared meanwhile: its batches go back to their slots.)
-    if let Some(p) = out.packed {
-        super::super::exec::drop_packed(p);
-    }
+    out.release();
 }
 
 /// Whether the planner has begun planning submission `index` in generation `gn`.

@@ -506,9 +506,9 @@ impl Committer {
 
     /// A recorder's result nobody will use: its batches go back to their slots.
     fn drop_out(out: Option<Box<RecOut>>) {
-        if let Some(p) = out.and_then(|o| o.packed) {
+        if let Some(o) = out.filter(|o| o.packed.is_some() || !o.segs.is_empty()) {
             let tg = tsc();
-            super::super::exec::drop_packed(p);
+            o.release();
             po_add(PO_GIVEBACK, tg);
         }
     }

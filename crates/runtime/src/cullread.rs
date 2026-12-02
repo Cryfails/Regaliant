@@ -53,6 +53,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use iced_x86::code_asm::*;
+
+use crate::gpu::native_observe::{self as obs, U, Tag, code::{disposition, kind}, visibility as vis};
+
 /// Flips a non-zero read holds a record.
 pub const HOLD_FLIPS: u32 = 2;
 /// Records a slot covers (dword index of the first word; the title's arrays have 75,000).
@@ -119,24 +123,61 @@ pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
 /// pre-pass for a frame (a wall missing, what is behind it drawn instead: the user's 0.1.0
 /// videos of 2026-11-14).
 pub extern "sysv64" fn read_wait(r10: u64) {
+    read_wait_inner(r10, None);
+}
+
+extern "sysv64" fn read_wait_observed(r10: u64, observed: &mut DepthObservation) {
+    read_wait_inner(r10, obs::detail().then_some(observed));
+}
+
+#[inline(always)]
+fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
     if ARRAY.load(Ordering::Acquire) == 0 && ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // (Batches submitted from now on are noted; earlier ones are found by their ranges.)
         let seq = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES).unwrap_or(0);
         let _ = ARRAY_SEQ.compare_exchange(u64::MAX, seq, Ordering::AcqRel, Ordering::Acquire);
         crate::gpu::titlemap::note_title_read(r10, ARRAY_BYTES);
     }
-    let Some(seq) = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES) else { return };
-    if seq <= crate::gpu::exec::done_now() {
+    let Some(seq) = crate::gpu::exec::pending_writes(r10, ARRAY_BYTES) else {
+        if let Some(o) = observed {
+            o.result = vis::NO_PENDING;
+        }
+        return;
+    };
+    let done = crate::gpu::exec::done_now();
+    if let Some(o) = observed.as_deref_mut() {
+        o.pending_seq = seq;
+        o.completed = done;
+        o.result = vis::ALREADY_COMPLETE;
+    }
+    if seq <= done {
         return;
     }
     let t = std::time::Instant::now();
     let gr = crate::gpu::flightrec::gpu_read_begin();
+    let start = observed.is_some().then(obs::now);
     let ok = crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(100));
+    let elapsed = start.map(|start| obs::now().saturating_sub(start));
     crate::gpu::flightrec::guest_gpu_read(gr);
     READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
-    READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited = t.elapsed();
+    READ_WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if !ok {
         READ_WAITS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if let (Some(o), Some(elapsed)) = (observed, elapsed) {
+        o.elapsed = elapsed;
+        o.result = wait_result(ok, waited);
+    }
+}
+
+fn wait_result(ok: bool, waited: std::time::Duration) -> u64 {
+    if ok {
+        vis::WAITED
+    } else if waited >= std::time::Duration::from_millis(100) {
+        vis::TIMED_OUT
+    } else {
+        vis::NOT_COMPLETED
     }
 }
 
@@ -547,105 +588,303 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
     }
 }
 
-/// The code inserted before the read (registers kept, flags clobbered: the displaced `cmp`
-/// sets them; the red zone stepped over): first the wait (`read_wait`, called with every
-/// caller-saved register and the SSE state kept, only when r10 is not the known array or a
-/// batch writing it has not completed), then the hold. `counter` counts the held reads.
+/// The original hold followed by the displaced comparison on an unarmed boot.
 pub fn hold_code(counter: u64) -> Vec<u8> {
-    use iced_x86::code_asm::*;
-    let (tab, flip, one) = hold_addrs();
-    let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
-    let wait = read_wait as *const () as usize as u64;
-    let asm = || -> Result<Vec<u8>, IcedError> {
+    let assemble = || -> Result<Vec<u8>, IcedError> {
         let mut a = CodeAssembler::new(64)?;
-        let mut zero = a.create_label();
-        let mut done_l = a.create_label();
-        let mut slow = a.create_label();
-        let mut hold = a.create_label();
-        a.lea(rsp, ptr(rsp - 0x80))?;
-        a.push(rax)?;
-        a.push(rcx)?;
-        a.push(rdx)?;
-        // The wait: nothing to do while r10 is the known array and its latest writer completed.
-        a.mov(rax, array)?;
-        a.cmp(r10, qword_ptr(rax))?;
-        a.jne(slow)?;
-        a.mov(rax, array_seq)?;
-        a.mov(rax, qword_ptr(rax))?;
-        a.mov(rcx, done)?;
-        a.cmp(rax, qword_ptr(rcx))?;
-        a.jbe(hold)?;
-        a.set_label(&mut slow)?;
-        // `read_wait(r10)`: the other caller-saved registers, rbx and rbp (the stack's
-        // alignment), the SSE state.
-        for r in [rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
-            a.push(r)?;
+        hold_body(&mut a, counter, false, None)?;
+        a.assemble(0)
+    };
+    assemble().expect("culling read hold: assembly")
+}
+
+#[repr(C)]
+struct DepthObservation {
+    array: u64,
+    index: u64,
+    gate_seq: u64,
+    completed: u64,
+    pending_seq: u64,
+    elapsed: u64,
+    result: u64,
+    port_dwords: u64,
+    held: u64,
+}
+
+const DEPTH_FRAME: i32 = std::mem::size_of::<DepthObservation>() as i32;
+const GATE_SEQ: i32 = std::mem::offset_of!(DepthObservation, gate_seq) as i32;
+const COMPLETED: i32 = std::mem::offset_of!(DepthObservation, completed) as i32;
+const PENDING_SEQ: i32 = std::mem::offset_of!(DepthObservation, pending_seq) as i32;
+const ELAPSED: i32 = std::mem::offset_of!(DepthObservation, elapsed) as i32;
+const DEPTH_RESULT: i32 = std::mem::offset_of!(DepthObservation, result) as i32;
+const PORT_DWORDS: i32 = std::mem::offset_of!(DepthObservation, port_dwords) as i32;
+const HELD: i32 = std::mem::offset_of!(DepthObservation, held) as i32;
+
+// Preserve x87, SSE and any enabled AVX or AVX-512 state. Compute the standard
+// XSAVE layout at boot. Hosts without extended vector state use the old frame.
+#[derive(Clone, Copy)]
+struct VectorState {
+    mask: u32,
+    bytes: i32,
+}
+
+fn vector_state() -> Option<VectorState> {
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+
+    if __cpuid(1).ecx & (1 << 27) == 0 {
+        return None;
+    }
+    let mask = unsafe { _xgetbv(0) } as u32 & 0xe7;
+    if mask & !3 == 0 {
+        return None;
+    }
+    let mut bytes = 576;
+    for feature in [2, 5, 6, 7] {
+        if mask & (1 << feature) != 0 {
+            let layout = __cpuid_count(0xd, feature);
+            bytes = bytes.max(layout.ebx + layout.eax);
         }
-        a.mov(rbp, rsp)?;
+    }
+    Some(VectorState { mask, bytes: bytes as i32 })
+}
+
+fn save_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+    if let Some(state) = state {
+        a.and(rsp, -64)?;
+        a.sub(rsp, (state.bytes + 63) & !63)?;
+        for offset in (512..576).step_by(8) {
+            a.mov(qword_ptr(rsp + offset), 0)?;
+        }
+        a.mov(eax, state.mask)?;
+        a.xor(edx, edx)?;
+        a.xsave64(ptr(rsp))?;
+    } else {
         a.and(rsp, -16)?;
         a.sub(rsp, 512)?;
         a.fxsave64(ptr(rsp))?;
-        a.mov(rdi, r10)?;
-        a.mov(rax, wait)?;
-        a.call(rax)?;
+    }
+    Ok(())
+}
+
+fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) -> Result<(), IcedError> {
+    if let Some(state) = state {
+        a.mov(eax, state.mask)?;
+        a.xor(edx, edx)?;
+        a.xrstor64(ptr(rsp))?;
+    } else {
         a.fxrstor64(ptr(rsp))?;
-        a.mov(rsp, rbp)?;
-        for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
-            a.pop(r)?;
-        }
-        a.set_label(&mut hold)?;
-        a.cmp(rbx, HOLD_LEN as i32)?;
-        a.jae(done_l)?;
-        // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
-        a.mov(rax, HASH)?;
-        a.imul_2(rax, r10)?;
-        a.shr(rax, 64 - SLOT_BITS)?;
-        a.shl(rax, HOLD_BITS)?;
-        a.add(rax, rbx)?;
-        a.mov(rdx, tab)?;
-        a.lea(rdx, ptr(rdx + rax * 8))?;
-        a.mov(rcx, flip)?;
-        a.mov(ecx, dword_ptr(rcx))?;
-        a.mov(eax, dword_ptr(r10 + rbx * 4))?;
-        a.test(eax, eax)?;
-        a.jz(zero)?;
-        // Seen: (flip << 32) | r10's low half.
-        a.shl(rcx, 32)?;
-        a.mov(eax, r10d)?;
-        a.or(rax, rcx)?;
-        a.mov(qword_ptr(rdx), rax)?;
-        a.jmp(done_l)?;
-        a.set_label(&mut zero)?;
-        // Only a blank record (the clear's state; a culled object's record keeps its other
-        // words) ...
-        a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
-        a.jnz(done_l)?;
-        // ... read non-zero lately in the same array.
-        a.mov(rax, qword_ptr(rdx))?;
-        a.test(rax, rax)?;
-        a.jz(done_l)?;
-        a.cmp(eax, r10d)?;
-        a.jne(done_l)?;
-        a.shr(rax, 32)?;
-        a.sub(ecx, eax)?;
-        a.cmp(ecx, HOLD_FLIPS as i32)?;
-        a.ja(done_l)?;
-        a.mov(rax, counter)?;
-        a.lock().inc(qword_ptr(rax))?;
-        a.mov(r10, one)?;
-        a.lea(rax, ptr(rbx * 4))?;
-        a.sub(r10, rax)?;
-        a.set_label(&mut done_l)?;
-        a.pop(rdx)?;
-        a.pop(rcx)?;
-        a.pop(rax)?;
-        a.lea(rsp, ptr(rsp + 0x80))?;
-        a.assemble(0)
+    }
+    Ok(())
+}
+
+/// Replacement for the fingerprinted compare. At zero it replays the
+/// original insert and the displaced bytes.
+pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>, u64), IcedError> {
+    let mut a = CodeAssembler::new(64)?;
+    let mut original = a.create_label();
+    let mut exit = a.create_label();
+    let state = vector_state();
+
+    // Both branches overwrite the incoming flags at the title comparison.
+    a.lea(rsp, ptr(rsp - 0x80))?;
+    a.push(rax)?;
+    a.mov(rax, crate::gpu::tune::native_observe_word() as u64)?;
+    a.cmp(qword_ptr(rax), 0)?;
+    a.jz(original)?;
+    a.pop(rax)?;
+
+    a.lea(rsp, ptr(rsp - DEPTH_FRAME))?;
+    a.mov(qword_ptr(rsp), r10)?;
+    a.mov(qword_ptr(rsp + 8), rbx)?;
+    for offset in [GATE_SEQ, COMPLETED, PENDING_SEQ] {
+        a.mov(qword_ptr(rsp + offset), -1)?;
+    }
+    a.mov(qword_ptr(rsp + ELAPSED), 0)?;
+    a.mov(qword_ptr(rsp + DEPTH_RESULT), vis::FAST as i32)?;
+    a.mov(qword_ptr(rsp + PORT_DWORDS), 0)?;
+    a.mov(qword_ptr(rsp + HELD), 0)?;
+
+    hold_body(&mut a, counter, true, state)?;
+    let mut compare_ip = a.create_label();
+    a.set_label(&mut compare_ip)?;
+    a.db(compare)?;
+    a.pushfq()?;
+    for r in [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, rbp] {
+        a.push(r)?;
+    }
+    a.mov(rbp, rsp)?;
+    save_vector(&mut a, state)?;
+    a.lea(rdi, ptr(rbp + 88))?;
+    a.lea(rsi, ptr(r10 + rbx * 4))?;
+    a.mov(rdx, qword_ptr(rbp + 80))?;
+    a.shr(rdx, 6)?;
+    a.and(edx, 1)?;
+    a.mov(rax, record_depth as *const () as u64)?;
+    a.call(rax)?;
+    restore_vector(&mut a, state)?;
+    a.mov(rsp, rbp)?;
+    for r in [rbp, r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax] {
+        a.pop(r)?;
+    }
+    a.popfq()?;
+    a.lea(rsp, ptr(rsp + DEPTH_FRAME + 0x80))?;
+    a.jmp(exit)?;
+
+    a.set_label(&mut original)?;
+    a.pop(rax)?;
+    a.lea(rsp, ptr(rsp + 0x80))?;
+    hold_body(&mut a, counter, false, None)?;
+    a.db(compare)?;
+    a.set_label(&mut exit)?;
+    a.nop()?;
+    let built = a.assemble_options(0, iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)?;
+    let offset = built.label_ip(&compare_ip)?;
+    Ok((built.inner.code_buffer, offset))
+}
+
+extern "sysv64" fn record_depth(o: &DepthObservation, effective: u64, zero: u64) {
+    if !obs::detail() {
+        return;
+    }
+    let start = obs::now();
+    let logical = o.array.wrapping_add(o.index.wrapping_mul(4));
+    let id = vis::range(0, vis::DEPTH, vis::TITLE_COMPARE, logical, 4, disposition::OBSERVED);
+    if id == 0 {
+        return;
+    }
+    // Effective address, zero predicate, held flag, original array, dword index.
+    obs::words(id, vis::DEPTH_COMPARE, &[effective, zero, o.held, o.array, o.index]);
+    // Inline array sequence, checked completion bound, slow-path candidate, outcome.
+    obs::words(id, vis::DEPTH_WRITER, &[o.gate_seq, o.completed, o.pending_seq, o.result]);
+    if o.result == vis::WAITED || o.result == vis::TIMED_OUT || o.result == vis::NOT_COMPLETED {
+        obs::emit(Tag::Wait, id, [vis::WRITER, U, o.pending_seq, kind::DRAW, logical, 4, o.elapsed, o.result]);
+    }
+    if o.port_dwords != 0 {
+        vis::range(id, vis::DEPTH, vis::PORT_READ, logical, o.port_dwords * 4, disposition::OBSERVED);
+    }
+    // Callback body only. The trampoline and this row add further cost.
+    obs::words(id, vis::DEPTH_COST, &[obs::now().saturating_sub(start)]);
+}
+
+/// With an observation frame, the caller already stepped over the red zone.
+fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>) -> Result<(), IcedError> {
+    let (tab, flip, one) = hold_addrs();
+    let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
+    let wait = if observed {
+        read_wait_observed as *const () as u64
+    } else {
+        read_wait as *const () as u64
     };
-    asm().expect("culling read hold: assembly")
+    let mut zero = a.create_label();
+    let mut done_l = a.create_label();
+    let mut slow = a.create_label();
+    let mut hold = a.create_label();
+    if !observed {
+        a.lea(rsp, ptr(rsp - 0x80))?;
+    }
+    a.push(rax)?;
+    a.push(rcx)?;
+    a.push(rdx)?;
+    // The wait: nothing to do while r10 is the known array and its latest writer completed.
+    a.mov(rax, array)?;
+    a.cmp(r10, qword_ptr(rax))?;
+    a.jne(slow)?;
+    a.mov(rax, array_seq)?;
+    a.mov(rax, qword_ptr(rax))?;
+    a.mov(rcx, done)?;
+    if observed {
+        a.mov(rcx, qword_ptr(rcx))?;
+        a.mov(qword_ptr(rsp + 24 + GATE_SEQ), rax)?;
+        a.mov(qword_ptr(rsp + 24 + COMPLETED), rcx)?;
+        a.cmp(rax, rcx)?;
+    } else {
+        a.cmp(rax, qword_ptr(rcx))?;
+    }
+    a.jbe(hold)?;
+    a.set_label(&mut slow)?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + DEPTH_RESULT), -1)?;
+    }
+    // `read_wait(r10)`: the other caller-saved registers, rbx and rbp (the stack's
+    // alignment), the SSE state.
+    for r in [rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
+        a.push(r)?;
+    }
+    a.mov(rbp, rsp)?;
+    save_vector(a, xstate)?;
+    a.mov(rdi, r10)?;
+    if observed {
+        a.lea(rsi, ptr(rbp + 88))?;
+    }
+    a.mov(rax, wait)?;
+    a.call(rax)?;
+    restore_vector(a, xstate)?;
+    a.mov(rsp, rbp)?;
+    for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
+        a.pop(r)?;
+    }
+    a.set_label(&mut hold)?;
+    a.cmp(rbx, HOLD_LEN as i32)?;
+    a.jae(done_l)?;
+    // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
+    a.mov(rax, HASH)?;
+    a.imul_2(rax, r10)?;
+    a.shr(rax, 64 - SLOT_BITS)?;
+    a.shl(rax, HOLD_BITS)?;
+    a.add(rax, rbx)?;
+    a.mov(rdx, tab)?;
+    a.lea(rdx, ptr(rdx + rax * 8))?;
+    a.mov(rcx, flip)?;
+    a.mov(ecx, dword_ptr(rcx))?;
+    a.mov(eax, dword_ptr(r10 + rbx * 4))?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 1)?;
+    }
+    a.test(eax, eax)?;
+    a.jz(zero)?;
+    // Seen: (flip << 32) | r10's low half.
+    a.shl(rcx, 32)?;
+    a.mov(eax, r10d)?;
+    a.or(rax, rcx)?;
+    a.mov(qword_ptr(rdx), rax)?;
+    a.jmp(done_l)?;
+    a.set_label(&mut zero)?;
+    // Only a blank record (the clear's state; a culled object's record keeps its other
+    // words) ...
+    a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
+    a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
+    a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
+    a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 5)?;
+    }
+    a.jnz(done_l)?;
+    // ... read non-zero lately in the same array.
+    a.mov(rax, qword_ptr(rdx))?;
+    a.test(rax, rax)?;
+    a.jz(done_l)?;
+    a.cmp(eax, r10d)?;
+    a.jne(done_l)?;
+    a.shr(rax, 32)?;
+    a.sub(ecx, eax)?;
+    a.cmp(ecx, HOLD_FLIPS as i32)?;
+    a.ja(done_l)?;
+    a.mov(rax, counter)?;
+    a.lock().inc(qword_ptr(rax))?;
+    if observed {
+        a.mov(qword_ptr(rsp + 24 + HELD), 1)?;
+    }
+    a.mov(r10, one)?;
+    a.lea(rax, ptr(rbx * 4))?;
+    a.sub(r10, rax)?;
+    a.set_label(&mut done_l)?;
+    a.pop(rdx)?;
+    a.pop(rcx)?;
+    a.pop(rax)?;
+    if !observed {
+        a.lea(rsp, ptr(rsp + 0x80))?;
+    }
+    Ok(())
 }
 
 /// Diagnosis: per flip, each array's reads, zeros and holds; mode 2's sampled holds (still 0,

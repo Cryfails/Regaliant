@@ -396,6 +396,10 @@ fn display_gate_compares_integer_sums_at_the_boundary() {
     assert_eq!(super::frame_ceiling(&cost(1_600_000), off.each_ref()).0, "pass");
     assert_eq!(super::frame_ceiling(&cost(1_600_001), off.each_ref()).0, "fail");
     assert_eq!(super::frame_ceiling(&cost(1_600_001), [&off[0], &off[1], &Default::default()]).0, "insufficient");
+
+    let diagnostic = std::array::from_fn::<_, 10, _>(|i| cost(if i < 8 { 900_000 } else { 400_000 }));
+    assert_eq!(super::frame_ceiling(&cost(1_600_000), &diagnostic).0, "pass");
+    assert_eq!(super::frame_ceiling(&cost(1_600_001), &diagnostic).0, "fail");
 }
 
 #[test]

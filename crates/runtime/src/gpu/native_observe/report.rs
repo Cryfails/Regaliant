@@ -448,7 +448,7 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
             !window.shared_frames && window.reference.len() == 8 && window.reference.iter().all(|r| r.status == "bracketed");
         let name = format!("native-{}-{}-{}-{}.obs", m.boot.0, m.boot.1, m.epoch, m.label);
         let series_matches = m.series == boot.series || (i == 0 && m.series == Series::Undecided);
-        window.manifest = clean && boot.published_in_order && series_matches && super::has_accepted_edges(m.version)
+        let timing_identity = series_matches && super::has_accepted_edges(m.version)
             && m.flags & incomplete::LEVEL == 0
             && m.label == label && m.level == condition.level && m.mask == condition.mask && m.quiet == condition.quiet
             && m.epoch == i as u64 + 1 && !cap.faults.contains("window_level_or_epoch")
@@ -457,7 +457,12 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
             && boot.armed_and_reset[i]
             && boot.build.as_deref() == Some(m.build.as_str())
             && !cap.faults.contains("revision");
-        window.cost = Frames::measure(dir, boot.csv[i].as_deref(), &cap);
+        window.manifest = clean && boot.published_in_order && timing_identity;
+        window.cost = if timing_identity {
+            Frames::measure(dir, boot.csv[i].as_deref(), &cap)
+        } else {
+            Cost { reason: "unmatched_capture_identity", ..Cost::default() }
+        };
         detail(info, view, label, "frame_alignment", window.cost.reason);
         if let Some((epoch, write_ms)) = boot.dumps[i].filter(|(e, n)| *e == m.epoch && n.is_finite()) {
             detail(info, view, label, "dump", &format!("epoch={epoch},write_ms={write_ms:.3}"));
@@ -498,6 +503,17 @@ fn load_view(dir: &Path, view: &str, boot: &Boot) -> Vec<Window> {
                     num(b.ordinal), num(b.generation), num(b.presented), num(b.shown),
                     num(b.samples[0]), num(b.samples[1]), num(b.width), b.miss, measure::bracket_miss(b.miss)
                 ));
+                if b.miss != 0 && b.samples.iter().all(|&i| i < cap.reference.len() as u64) {
+                    let before = &cap.reference[b.samples[0] as usize];
+                    let after = &cap.reference[b.samples[1] as usize];
+                    for (i, counter) in ["cp_draw", "cp_dispatch", "exec_draw", "exec_dispatch"].iter().enumerate() {
+                        let (a, z) = (before[i + 2], after[i + 2]);
+                        let delta = i128::from(z) - i128::from(a);
+                        detail(info, view, label, "bracket_counter", &format!(
+                            "role=b{},counter={counter},before={a},after={z},delta={delta}", b.role
+                        ));
+                    }
+                }
             }
         }
         for f in &cap.flips {
@@ -776,34 +792,39 @@ fn envelope(a: &[u64], a2: &[u64], observed: &[u64]) -> (String, bool) {
 }
 
 fn write_validity(out: &mut String, view: &str, windows: &mut [Window], checks: &Checks, boot: &Boot, images: &[Option<Image>], identity: bool) {
-    if boot.series == Series::Diagnostic {
-        for condition in boot.series.entries().iter().filter(|c| c.level != 0) {
-            let _ = writeln!(out, "OBS VALID view={view} window={} result=insufficient reason=isolated_diagnostic", condition.label);
-        }
-        return;
-    }
     let draw: Vec<_> = windows.iter().map(|w| values(w, 2)).collect();
     let dispatch: Vec<_> = windows.iter().map(|w| values(w, 3)).collect();
     let controls = [0, 2].into_iter().all(|i| {
         let w = &windows[i];
         w.complete && w.reference_ok && w.drops == Some(0) && w.fingerprints
     });
-    for (i, selected) in [(1, [0, 1, 2]), (3, [0, 2, 3])] {
-        let consistent = identity && control_match(windows, selected);
-        let name = boot.series.entries()[i].label;
-        let picture = checks.picture(view, name, boot, images);
-        let (draw_spread, draw_ok) = envelope(&draw[0], &draw[2], &draw[i]);
-        let (dispatch_spread, dispatch_ok) = envelope(&dispatch[0], &dispatch[2], &dispatch[i]);
-        let same_boot = windows[i].identity.as_ref().is_some_and(|on| [0, 2, 4].into_iter().all(|j| {
-            windows[j].identity.as_ref().is_some_and(|off| on.0 == off.0)
+    let conditions = boot.series.entries();
+    for (i, condition) in conditions.iter().enumerate().filter(|(_, c)| c.level != 0) {
+        let name = condition.label;
+        let offs = conditions.iter().zip(windows.iter()).filter(|(c, _)| c.level == 0).map(|(_, w)| w);
+        let same_boot = windows[i].identity.as_ref().is_some_and(|on| offs.clone().all(|w| {
+            w.identity.as_ref().is_some_and(|off| on.0 == off.0 && on.4 == off.4 && on.5 == off.5)
         }));
         let (frame_gate, ceiling) = if same_boot {
-            frame_ceiling(&windows[i].cost, [0, 2, 4].map(|i| &windows[i].cost))
+            frame_ceiling(&windows[i].cost, offs.map(|w| &w.cost))
         } else {
             ("insufficient", f64::NAN)
         };
         let _ = writeln!(out, "OBS FRAME_LIMIT view={view} window={name} result={frame_gate} ceiling_ms={} on_ms={}",
             show_ms(ceiling), show_ms(windows[i].cost.mean));
+        if boot.series == Series::Diagnostic {
+            let (result, reason) = match frame_gate {
+                "fail" => ("fail", "observer_frame_over_2x"),
+                "pass" => ("insufficient", "isolated_diagnostic"),
+                _ => ("insufficient", "display_timing_denominator"),
+            };
+            let _ = writeln!(out, "OBS VALID view={view} window={name} result={result} reason={reason}");
+            continue;
+        }
+        let consistent = identity && control_match(windows, if i == 1 { [0, 1, 2] } else { [0, 2, i] });
+        let picture = checks.picture(view, name, boot, images);
+        let (draw_spread, draw_ok) = envelope(&draw[0], &draw[2], &draw[i]);
+        let (dispatch_spread, dispatch_ok) = envelope(&dispatch[0], &dispatch[2], &dispatch[i]);
         let window = &mut windows[i];
         let (result, reason) = if frame_gate == "fail" {
             ("fail", "observer_frame_over_2x")
@@ -970,18 +991,25 @@ fn write_stage(out: &mut String, a: &Window, b: &Window) {
     }
 }
 
-fn frame_ceiling(on: &Cost, offs: [&Cost; 3]) -> (&'static str, f64) {
+fn frame_ceiling<'a>(on: &Cost, offs: impl IntoIterator<Item = &'a Cost>) -> (&'static str, f64) {
     let hz = on.frequency;
-    if hz == 0 || on.n != 8 || offs.iter().any(|c| c.n != 8 || c.frequency != hz) {
-        return ("insufficient", f64::NAN);
-    }
-    let Some(on_ticks) = on.interval_sum_ticks else { return ("insufficient", f64::NAN) };
-    let [Some(a), Some(a2), Some(a3)] = offs.map(|c| c.interval_sum_ticks) else {
+    let Some(on_ticks) = on.interval_sum_ticks.filter(|_| hz != 0 && on.n == 8) else {
         return ("insufficient", f64::NAN);
     };
-    let off_ticks = a + a2 + a3;
-    let ceiling = 2_000.0 * off_ticks as f64 / (24.0 * hz as f64);
-    (if on_ticks * 3 <= off_ticks * 2 { "pass" } else { "fail" }, ceiling)
+    let mut off_count = 0u128;
+    let mut off_ticks = 0u128;
+    for off in offs {
+        let Some(ticks) = off.interval_sum_ticks.filter(|_| off.n == 8 && off.frequency == hz) else {
+            return ("insufficient", f64::NAN);
+        };
+        off_count += 1;
+        off_ticks += ticks;
+    }
+    if off_ticks == 0 {
+        return ("insufficient", f64::NAN);
+    }
+    let ceiling = 2_000.0 * off_ticks as f64 / (8.0 * off_count as f64 * hz as f64);
+    (if on_ticks * off_count <= off_ticks * 2 { "pass" } else { "fail" }, ceiling)
 }
 
 fn bracket_price(left: &Cost, on: &Cost, right: &Cost, limit_ns: u64, eligible: bool) -> (f64, f64, f64, &'static str) {

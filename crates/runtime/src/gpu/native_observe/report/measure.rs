@@ -665,7 +665,7 @@ impl Default for Cost {
         Self {
             n: 0, interval_sum_ticks: None, frequency: 0, mean: f64::NAN, median: f64::NAN, p95: f64::NAN, gpu: f64::NAN,
             cp: f64::NAN, worker: f64::NAN, slot: f64::NAN, foreign: f64::NAN, cp_cpu: f64::NAN,
-            reason: "missing_capture",
+            title_late: f64::NAN, title_late_max: f64::NAN, reason: "missing_capture",
         }
     }
 }

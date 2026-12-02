@@ -79,15 +79,15 @@ pub(super) fn render(
     delta: impl Fn(usize) -> Option<u64>,
 ) {
     for (i, name) in NAMES.iter().enumerate() {
-        let hits = delta(2 * i);
-        let ticks = delta(2 * i + 1);
-        let per_flip = ticks.filter(|_| flips != 0).map(|ticks| {
-            format!("{:.3}", ticks as f64 * 1_000_000.0 / frequency_hz() as f64 / flips as f64)
-        });
+        let pair = delta(2 * i).zip(delta(2 * i + 1)).filter(|_| flips != 0);
+        let (hits, ticks) = pair.unwrap_or_default();
+        let per_flip = if flips != 0 {
+            ticks as f64 * 1_000_000.0 / frequency_hz() as f64 / flips as f64
+        } else {
+            0.0
+        };
+        let cut = u8::from(pair.is_some());
         let _ = writeln!(out,
-            "NPASS COST label={label} group={name} hits={} ticks={} per_flip_us={} pair_ticks_per_hit={pair_ticks:.3}",
-            hits.map_or_else(|| "unavailable".into(), |n| n.to_string()),
-            ticks.map_or_else(|| "unavailable".into(), |n| n.to_string()),
-            per_flip.as_deref().unwrap_or("unavailable"));
+            "NPASS COST label={label} group={name} hits={hits} ticks={ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
     }
 }

@@ -95,6 +95,22 @@ impl Row {
 
 /// Version 1 wire codes. Code values are local to their field.
 pub(crate) mod code {
+    pub(crate) mod publication {
+        // Publish publishers.
+        pub(crate) const SHADER: u64 = 1;
+
+        // Words children. SHADER_INSERT: committed order, disposition, prior
+        // registration (0 for none). SHADER_CREATE: object, raw stage,
+        // registration, committed order, disposition.
+        pub(crate) const SHADER_INSERT: u64 = 0x0501;
+        pub(crate) const SHADER_CREATE: u64 = 0x0502;
+
+        // Gap reasons. A failed or unregistered create supplies no ready range.
+        pub(crate) const SHADER_CREATE_FAILED: u64 = 0x0501;
+        pub(crate) const SHADER_STAGE_UNREGISTERED: u64 = 0x0502;
+        pub(crate) const SHADER_RANGE_INVALID: u64 = 0x0503;
+    }
+
     pub(crate) mod kind {
         pub(crate) const DRAW: u64 = 0;
         pub(crate) const DISPATCH: u64 = 1;

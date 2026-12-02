@@ -895,7 +895,10 @@ pub(crate) fn report(view42: &Path, view11: &Path, checks: &Path) -> Result<Stri
     write_direction(&mut output, "1-1", &b[1]);
     write_stage(&mut output, &a[1], &b[1]);
     for (view, windows) in [("4-2", a), ("1-1", b)] {
-        for w in &windows {
+        for (w, label) in windows.iter().zip(WINDOWS) {
+            if matches!(label, "O" | "S") && !w.summary.valid {
+                detail(&mut output, view, label, "window_credit", "none_diagnostic_counts_only");
+            }
             output.push_str(&w.detail);
         }
         write_detail(&mut output, view, &windows[1]);

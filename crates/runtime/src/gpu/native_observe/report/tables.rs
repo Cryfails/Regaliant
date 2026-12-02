@@ -507,8 +507,45 @@ pub(super) fn print_repeat(out: &mut String, view: &str, cap: &Capture, lower: &
         );
     }
     detail(out, view, &cap.meta.label, "digest_collisions", &repeats.digest_collisions.to_string());
-    let _ = writeln!(
-        out,
-        "OBS PRICE view={view} slots_per_command=NaN stage_ns=NaN bound_ns=NaN projected_recorder_ms_per_flip=NaN signature_level=2"
-    );
+    let mut prices = BTreeMap::new();
+    for row in &cap.rows {
+        let [kind, start, len, component, slots, changing, rounds, ticks] = row.w;
+        if row.tag == Tag::Words as u16 && kind == code::words::PRICE && start == 0 && len == 5
+            && rounds != 0 && ticks != U && cap.meta.frequency != 0
+        {
+            let ns = ticks as f64 * 1e9 / (cap.meta.frequency as f64 * rounds as f64);
+            prices.insert((component, slots, changing), ns);
+            detail(out, view, &cap.meta.label, "encoder_price",
+                &format!("component={component},slots={slots},changing={changing},ns={ns:.2}"));
+        }
+    }
+    let mut mix = BTreeMap::<u64, u64>::new();
+    let mut commands = 0;
+    let mut unknown = 0;
+    for cmd in lower.commands.iter().filter(|c| c.executed && c.kind < code::kind::SIDE_EFFECT && c.flip.is_some()) {
+        commands += 1u64;
+        let mut rows = cap.children(cmd.id, Tag::Signature).filter(|r| r.w[0] == code::signature::BOUND);
+        match (rows.next(), rows.next()) {
+            (Some(r), None) if r.w[5] != U => *mix.entry(r.w[5]).or_default() += 1,
+            _ => unknown += 1,
+        }
+    }
+    let mean = |component| -> Option<f64> {
+        if unknown != 0 || commands == 0 { return None; }
+        let mut total = 0.0;
+        for (&slots, &count) in &mix {
+            let bucket = [1, 8, 32, 128].into_iter().find(|&n| n >= slots)?;
+            total += prices.get(&(component, bucket, 1))? * count as f64;
+        }
+        Some(total / commands as f64)
+    };
+    let stage = mean(code::signature::PROGRAM).unwrap_or(f64::NAN);
+    let bound = mean(code::signature::BOUND).unwrap_or(f64::NAN);
+    let slots = if unknown == 0 && commands != 0 {
+        mix.iter().map(|(&s, &n)| s as f64 * n as f64).sum::<f64>() / commands as f64
+    } else { f64::NAN };
+    let estimate = (stage + bound) * commands as f64 / (1e6 * cap.flips.len() as f64);
+    detail(out, view, &cap.meta.label, "price_projection",
+        &format!("changing_keys,next_measured_slot_bucket,unknown_slots={unknown},commands={commands}"));
+    let _ = writeln!(out, "OBS PRICE view={view} slots_per_command={slots:.2} stage_ns={stage:.2} bound_ns={bound:.2} projected_recorder_ms_per_flip={estimate:.3} signature_level=2");
 }

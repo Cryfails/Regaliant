@@ -133,6 +133,8 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
     } else {
         if INSTALLED.load(Ordering::Relaxed) {
             span::admission(false);
+            price::stop();
+            cost::stop_diversions();
         }
         super::tune::store_native_pass(0);
     }

@@ -52,16 +52,22 @@ pub(crate) fn diversion_addresses(site: usize) -> (u64, u64) {
     (DIVERSION_EPOCH.as_ptr() as u64, DIVERSION[site][0].as_ptr() as u64)
 }
 
-pub(super) fn score_diversions(epoch: u64) {
-    DIVERSION_EPOCH.store(epoch, Relaxed);
+// Epochs fit in 32 bits. A negative value arms the first cut, a positive
+// value times callbacks, and zero cancels both. A late cut cannot restart it.
+pub(super) fn start_diversions(epoch: u64) {
+    let _ = DIVERSION_EPOCH.compare_exchange(epoch.wrapping_neg(), epoch, Relaxed, Relaxed);
+}
+
+pub(super) fn stop_diversions() {
+    DIVERSION_EPOCH.store(0, Relaxed);
 }
 static TOTALS: [AtomicU64; FIELDS] = [const { AtomicU64::new(0) }; FIELDS];
 
 // The high word identifies the scored window, the low word holds its maximum.
 static MAXIMA: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 
-pub(super) fn arm(epoch: u64) {
-    score_diversions(0);
+pub(super) fn arm(epoch: u64, enabled: bool) {
+    DIVERSION_EPOCH.store(if enabled { epoch.wrapping_neg() } else { 0 }, Relaxed);
     for site in &DIVERSION {
         site[2].store(0, Relaxed);
     }

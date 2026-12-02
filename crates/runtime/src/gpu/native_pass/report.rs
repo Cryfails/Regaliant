@@ -146,7 +146,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     price::stop();
-    cost::score_diversions(0);
+    cost::stop_diversions();
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
@@ -201,7 +201,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if epoch > u64::from(u32::MAX) {
         return Err("npass window epoch exhausted");
     }
-    cost::arm(epoch);
+    cost::arm(epoch, level != 0);
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
     }
@@ -325,7 +325,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     }
     let _cost = TickPair::start(Group::FlipCut);
     if sequence == last {
-        cost::score_diversions(0);
+        cost::stop_diversions();
     }
     let cuts = CUTS.get().unwrap();
     let legacy = [
@@ -349,7 +349,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[COST_CUT..].copy_from_slice(&cost::capture());
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
     if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
-        cost::score_diversions(EPOCH.load(Ordering::Relaxed));
+        cost::start_diversions(EPOCH.load(Ordering::Relaxed));
     }
 }
 
@@ -362,7 +362,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
         price::stop();
-        cost::score_diversions(0);
+        cost::stop_diversions();
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);

@@ -234,6 +234,16 @@ impl Mirror {
         self.pending.len()
     }
 
+    /// The claimed pages' binds (and the released pages' unbinds) not done yet, taken for a bind
+    /// done elsewhere (the executor's submission thread, `exec::Submitter`); None when none.
+    pub fn take_binds(&mut self) -> Option<Vec<vk::SparseMemoryBind>> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+
     /// Binds the claimed pages: one `vkQueueBindSparse`, waited for.
     pub fn bind(&mut self, gpu: &Gpu) -> Result<(), String> {
         if self.pending.is_empty() {

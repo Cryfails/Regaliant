@@ -87,6 +87,18 @@ pub fn block_of(f: vk::Format) -> Option<(u32, u32, u32)> {
     }
 }
 
+/// `DS_NATIVE_ZERO_IMAGES=0` off: every image the executor makes in its own video memory begins
+/// zeroed (all its levels and layers; not block-compressed ones, which are textures filled from
+/// main's cache), as the title's memory read where it first used it. An image no fill reaches
+/// (written by the GPU alone, so main's cache never holds it) began with whatever the video memory
+/// held: the suspected root of the level load's intermittent fault (the fog's scattering volume
+/// NaN at its first frames over the level, kept by its frame-to-frame state; NATIVE.md), which
+/// main's nested blocks made more frequent.
+fn zero_images() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ZERO_IMAGES").ok().as_deref() != Some("0"))
+}
+
 impl Exec {
     /// A device image of `d` (all its levels and layers), in GENERAL layout
     /// once the work recorded next runs: sampled and copied, storage where
@@ -186,6 +198,17 @@ impl Exec {
             .new_layout(vk::ImageLayout::GENERAL)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
+        // (Zeroed after the change of layout, before any use: `zero_images`.)
+        if zero_images() && !block {
+            unsafe {
+                if depth {
+                    self.gpu.device.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                } else {
+                    self.gpu.device.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [0; 4] }, &[range]);
+                }
+            }
+            self.stats.images_zeroed += 1;
+        }
         self.need_full();
         Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false })
     }

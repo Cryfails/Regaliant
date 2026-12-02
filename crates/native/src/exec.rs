@@ -398,6 +398,117 @@ fn ring_vram_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_VRAM").ok().as_deref() == Some("1"))
 }
 
+/// The executor's queue operations, its submissions and the mirror's sparse binds, done in order on
+/// a thread of their own (`Submitter`; on, `DS_NATIVE_SUBMIT_THREAD=0` off): a submission cost the
+/// executor's thread ~70 us, ~2.7 ms of a walking flip's ~38 (NATIVE-FINDINGS.md 2026-12-02), and
+/// the lanes (NATIVE-DESIGN.md 7m) need many more. Nothing else uses the queue while the executor
+/// plays (`Gpu::run` and the waited binds are the tools' and the set-up's); the executor's end
+/// stops the thread before it waits for the device.
+fn submit_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_THREAD").ok().as_deref() != Some("0"))
+}
+
+/// A queue operation for the `Submitter`.
+enum QOp {
+    /// The mirror's binds on `buffer` (the graphics queue's), signalling `sem` at `value`.
+    Bind { buffer: vk::Buffer, binds: Vec<vk::SparseMemoryBind>, sem: vk::Semaphore, value: u64 },
+    /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
+    /// `value`.
+    Submit { queue: vk::Queue, cbs: Vec<vk::CommandBuffer>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64 },
+}
+
+/// The executor's submission thread (`submit_thread_on`): the operations sent, in order; how many
+/// are done, its own time, and the first error it met (the executor's next send returns it, as
+/// the failed submission would have).
+struct Submitter {
+    tx: Option<std::sync::mpsc::Sender<QOp>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    sent: u64,
+    done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Submitter {
+    fn start(device: ash::Device, bind_queue: vk::Queue) -> Result<Submitter, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        let (tx, rx) = std::sync::mpsc::channel::<QOp>();
+        let done = Arc::new(AtomicU64::new(0));
+        let ns = Arc::new(AtomicU64::new(0));
+        let err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (d2, n2, e2) = (done.clone(), ns.clone(), err.clone());
+        let thread = std::thread::Builder::new()
+            .name("native-submit".into())
+            .spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    let t0 = Instant::now();
+                    let r = match op {
+                        QOp::Bind { buffer, binds, sem, value } => {
+                            let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
+                            let (sems, vals) = ([sem], [value]);
+                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
+                            unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
+                        }
+                        QOp::Submit { queue, cbs, waits, sem, value } => {
+                            let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
+                            let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
+                            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+                            let (sems, vals) = ([sem], [value]);
+                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wv);
+                            let mut si0 = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems);
+                            if !ws.is_empty() {
+                                si0 = si0.wait_semaphores(&ws).wait_dst_stage_mask(&stages);
+                            }
+                            let si = [si0.push_next(&mut ts)];
+                            unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"))
+                        }
+                    };
+                    if let Err(e) = r {
+                        let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                    }
+                    n2.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    d2.fetch_add(1, Ordering::Release);
+                }
+            })
+            .map_err(|e| format!("the submission thread: {e}"))?;
+        Ok(Submitter { tx: Some(tx), thread: Some(thread), sent: 0, done, ns, err })
+    }
+
+    /// Hands `op` over; the first error the thread met before instead (a lost device).
+    fn send(&mut self, op: QOp) -> Result<(), String> {
+        if let Some(e) = self.err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Err(e);
+        }
+        self.tx.as_ref().ok_or("no submission thread")?.send(op).map_err(|_| "the submission thread ended".to_string())?;
+        self.sent += 1;
+        Ok(())
+    }
+
+    /// Waits until every operation sent is done (or the thread is gone).
+    fn drain(&self) {
+        while self.done.load(std::sync::atomic::Ordering::Acquire) < self.sent {
+            if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.drain();
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// `DS_NATIVE_WB_OWNERS=1` (diagnosis for core system 2, NATIVE-DESIGN.md 7l): on the flips the
 /// runtime picks (`Exec::wbc_on`), each gather's touched-page list (its count and first `WBC_PAGES`
 /// pages) copied to the host as the gather reads it, for a census of what the gathers store by
@@ -419,14 +530,16 @@ struct WbCensus {
     pending: VecDeque<(u64, u64, u64)>,
 }
 
-/// `DS_NATIVE_RING_COPY=1`: the records' ring copied to video memory by the GPU (`Exec::ring_dev`).
-/// The CPU writes the records in system memory as before, each submission's first command buffer
-/// copies what was written since the one before, and the shaders read them at video memory's speed
-/// (the ring in mapped video memory measured the GPU 38.7 -> 33.7 ms a flip, the executor 2-3.5 ms
-/// heavier for its writes across the bus). In place of `DS_NATIVE_RING_VRAM`.
+/// The records' ring copied to video memory by the GPU (`Exec::ring_dev`; on, `DS_NATIVE_RING_COPY=0`
+/// off). The CPU writes the records in system memory as before, each submission's first command
+/// buffer copies what was written since the one before, and the shaders read them at video memory's
+/// speed (the ring in mapped video memory measured the GPU 38.7 -> 33.7 ms a flip, the executor
+/// 2-3.5 ms heavier for its writes across the bus; this form measured in Doran's walk at +4% to
+/// +15% a boot, its GPU 1.7-4.6 ms a flip lighter, NATIVE-FINDINGS.md 2026-12-02). In place of
+/// `DS_NATIVE_RING_VRAM`.
 fn ring_copy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() != Some("0"))
 }
 
 /// `DS_NATIVE_BARRIER_SITES=1` (diagnosis): the full barriers counted by the code that first asked
@@ -535,8 +648,12 @@ pub struct Stats {
     /// Waits for all work because a ring wrapped.
     pub ring_waits: u64,
     pub readback_bytes: u64,
+    /// Images made zeroed (`images::zero_images`).
+    pub images_zeroed: u64,
     /// Time in `flush` (sparse binds and the submission), and the binds.
     pub flush_ns: u64,
+    /// The submission thread's own time (`Submitter`), as of the last submission.
+    pub submit_thread_ns: u64,
     /// Time waiting for the GPU (all work done: ring wraps, reads).
     pub wait_ns: u64,
     pub binds: u64,
@@ -953,6 +1070,8 @@ pub struct Exec {
     /// (set by the runtime at each flip).
     wbc: Option<WbCensus>,
     pub wbc_on: bool,
+    /// The submission thread (`submit_thread_on`), started at the first submission.
+    sub: Option<Submitter>,
 }
 
 impl Exec {
@@ -1009,7 +1128,7 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1306,11 +1425,16 @@ impl Exec {
             self.waited_sub[0] = self.waited_sub[0].max(v);
         }
         self.value += 1;
-        let (ws, wv, ss, sv) = ([s], [v], [self.timeline], [self.value]);
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-        let si = [vk::SubmitInfo::default().wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut ts)];
-        vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit (lanes' join)")?;
+        if submit_thread_on() {
+            let (queue, sem, value) = (self.gpu.queue, self.timeline, self.value);
+            self.sub_send(QOp::Submit { queue, cbs: Vec::new(), waits: vec![(s, v)], sem, value })?;
+        } else {
+            let (ws, wv, ss, sv) = ([s], [v], [self.timeline], [self.value]);
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+            let si = [vk::SubmitInfo::default().wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut ts)];
+            vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit (lanes' join)")?;
+        }
         self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wcbs: Vec::new(), slot: None });
         for (img, views) in self.retire_pending.drain(..) {
             self.retire_queue.push_back((self.value, img, views));
@@ -2191,7 +2315,18 @@ impl Exec {
         // ~20 gate runs once the command buffers were handed over every 2 ms, each time by a GPU
         // write past the mirror at the game's memory remaps, runs -030038, -034925, -041906.)
         let tb = Instant::now();
-        let bound = self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?;
+        let bound = if submit_thread_on() {
+            match self.mirror.take_binds() {
+                Some(binds) => {
+                    let (buffer, sem, value) = (self.mirror.buffer, self.bind_timeline, self.bind_value + 1);
+                    self.sub_send(QOp::Bind { buffer, binds, sem, value })?;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?
+        };
         if bound {
             self.bind_value += 1;
             self.stats.binds += 1;
@@ -2219,16 +2354,21 @@ impl Exec {
             self.value += 1;
             (self.gpu.queue, self.timeline, self.value)
         };
-        let vals = [val];
-        let sems = [sem];
-        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_sems.len()];
-        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wait_vals);
-        let mut si0 = vk::SubmitInfo::default().command_buffers(&all).signal_semaphores(&sems);
-        if !wait_sems.is_empty() {
-            si0 = si0.wait_semaphores(&wait_sems).wait_dst_stage_mask(&stages);
+        if submit_thread_on() {
+            let waits: Vec<(vk::Semaphore, u64)> = wait_sems.iter().copied().zip(wait_vals.iter().copied()).collect();
+            self.sub_send(QOp::Submit { queue, cbs: all, waits, sem, value: val })?;
+        } else {
+            let vals = [val];
+            let sems = [sem];
+            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_sems.len()];
+            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wait_vals);
+            let mut si0 = vk::SubmitInfo::default().command_buffers(&all).signal_semaphores(&sems);
+            if !wait_sems.is_empty() {
+                si0 = si0.wait_semaphores(&wait_sems).wait_dst_stage_mask(&stages);
+            }
+            let si = [si0.push_next(&mut ts)];
+            vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         }
-        let si = [si0.push_next(&mut ts)];
-        vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         if lane1 {
             // (Its rings' regions marked with its own values; its retirements wait for lane 0's next
             // submission, which waits for this one.)
@@ -2318,6 +2458,17 @@ impl Exec {
     pub fn wait_idle(&mut self) -> Result<(), String> {
         self.flush()?;
         self.reclaim(true)
+    }
+
+    /// A queue operation handed to the submission thread (started at the first).
+    fn sub_send(&mut self, op: QOp) -> Result<(), String> {
+        if self.sub.is_none() {
+            self.sub = Some(Submitter::start(self.gpu.device.clone(), self.gpu.queue)?);
+        }
+        let s = self.sub.as_mut().unwrap();
+        let r = s.send(op);
+        self.stats.submit_thread_ns = s.ns.load(std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     /// The current lane's records' ring back to its start (a lap's end, the lanes' split): what of
@@ -2782,6 +2933,9 @@ impl Exec {
 impl Drop for Exec {
     fn drop(&mut self) {
         let _ = self.wait_idle();
+        if let Some(mut s) = self.sub.take() {
+            s.stop();
+        }
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
         }

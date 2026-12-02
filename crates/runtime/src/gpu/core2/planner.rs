@@ -90,6 +90,10 @@ struct Entry {
     /// Lane PASS: the piece holds a committer-packet run (`Piece::cpk`): once it is committed a recorder
     /// may find a label or memory changed, as after a barrier piece.
     cpk: bool,
+    /// Exact copies of `piece.id` and `piece.min_p0` (never changed after the cut), so that `floor_of`,
+    /// `redo_in` and `complete` read no piece (`tune core2_take` 2).
+    id: u64,
+    mp0: u64,
 }
 
 /// The entry of a piece the planner publishes.
@@ -104,6 +108,8 @@ fn new_entry(piece: Arc<Piece>) -> Entry {
         barrier: piece.barrier,
         cpk: piece.cpk > 0,
         shape: claimable_shape(&piece),
+        id: piece.id,
+        mp0: piece.min_p0,
         piece,
         st: St::Planned,
         planned_at: Instant::now(),
@@ -517,6 +523,7 @@ pub fn take_report(flips: f64, hz: f64, rest_ms: f64) -> Option<String> {
     let lvl = take_lvl();
     let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
     let counted = HW_N.iter().chain(HELD_N.iter()).chain(TK.iter()).any(|a| c(a) != 0);
+    let batched = [&TB_TAKES, &TB_PIECES, &TB_BACK, &TB_WAKES, &TB_FLOORS].iter().any(|a| c(*a) != 0);
     if lvl == 0 && !counted {
         return None;
     }
@@ -546,6 +553,18 @@ pub fn take_report(flips: f64, hz: f64, rest_ms: f64) -> Option<String> {
         h(HS_COMPLETE, "recorder complete"),
         h(HS_PLANNER, "planner")
     ));
+    if lvl >= 2 || batched {
+        let (t, p) = (c(&TB_TAKES), c(&TB_PIECES));
+        out.push_str(&format!(
+            "; take batch: SH takes a flip {:.1}, pieces from the batch a flip {:.1} (mean batch {:.2}), given back {:.1}, barrier wakes outside the lock {:.1}, floors deferred {:.1}",
+            t as f64 / flips,
+            p as f64 / flips,
+            if t == 0 { 0.0 } else { (t + p) as f64 / t as f64 },
+            c(&TB_BACK) as f64 / flips,
+            c(&TB_WAKES) as f64 / flips,
+            c(&TB_FLOORS) as f64 / flips
+        ));
+    }
     Some(out)
 }
 
@@ -653,6 +672,9 @@ pub struct Done {
     pub id: u64,
     pub cause: Option<usize>,
     pub lifted: u8,
+    /// `tune core2_take` 2 and up: the committer already woke the recorders for this barrier piece (outside the
+    /// lock), so its pop does not (false at levels 0 and 1).
+    pub woke: bool,
 }
 
 /// `tune core2_fuse` 1: what one `SH` lock does for the committer, in and out. In: the piece done (its
@@ -660,7 +682,9 @@ pub struct Done {
 /// for a taken blocking piece with waits a label can lift (`lift_info_wanted`), how its hold was lifted and
 /// the claimable pieces behind it still unclaimed.
 pub struct Fused {
-    pub done: Option<Done>,
+    /// The pieces done since the last lock, in order (levels 0 and 1: at most one). Each is redone (the last
+    /// one, when it passed a slow wait) and popped by the next lock.
+    pub dones: Vec<Done>,
     pub now: Option<u64>,
     pub floor: Option<u64>,
     pub lifted: u8,
@@ -668,6 +692,25 @@ pub struct Fused {
     /// `tune core2_take` 1 and up: the cycles `fused_front` spent in its wakes and in the floor (this take).
     pub tw: u64,
     pub tl: u64,
+    /// `tune core2_take` 2 and up: how many entries one take may hand out at most (0: one, as before).
+    pub k: usize,
+    /// Out: the pieces taken behind the front, in order (the committer's batch).
+    pub batch: VecDeque<(Arc<Piece>, Option<Box<RecOut>>, u64)>,
+    /// In: the pieces of the batch the committer gives back (their ids and results), when the last piece done
+    /// passed a slow wait.
+    pub back: Vec<(u64, Option<Box<RecOut>>)>,
+}
+
+impl Fused {
+    pub fn new() -> Fused {
+        Fused { dones: Vec::new(), now: None, floor: None, lifted: 0, behind: 0, tw: 0, tl: 0, k: 0, batch: VecDeque::new(), back: Vec::new() }
+    }
+}
+
+impl Default for Fused {
+    fn default() -> Fused {
+        Fused::new()
+    }
 }
 
 /// `take` for `tune core2_fuse` 1: the redo, the pop, the floor and the take of the front in one lock.
@@ -726,19 +769,35 @@ fn finish_wake(recorders: bool, left: usize) {
 /// before any wait of the take that follows. Nothing when the generation moved (the take says Lost).
 fn fused_front(g: &mut Shared, gn: u64, f: &mut Fused) {
     if g.gn != gn {
+        for (_, out) in f.back.drain(..) {
+            drop_result(out);
+        }
         return;
     }
-    if let Some(d) = f.done.take() {
-        if let Some(cause) = d.cause {
-            let n = redo_in(g, d.id);
-            redo_note(n, cause, d.lifted);
+    if !f.dones.is_empty() {
+        let last = f.dones.len() - 1;
+        if let Some(cause) = f.dones[last].cause {
+            // (`tune core2_take` 2: the batch the committer still holds is given back first, then the entries
+            // after the last piece done are redone as before.)
+            let mut n = 0u64;
+            if !f.back.is_empty() {
+                TB_BACK.fetch_add(f.back.len() as u64, Ordering::Relaxed);
+                n += give_back(g, f.dones.len(), &mut f.back);
+            }
+            n += redo_in(g, f.dones[last].id);
+            redo_note(n, cause, f.dones[last].lifted);
         }
-        let popped = g.pieces.pop_front();
-        if popped.as_ref().is_some_and(|e| e.block && !e.hard_block && e.lift.src == 0) {
-            unlifted_sub();
+        let mut recorders = false;
+        for d in f.dones.drain(..) {
+            let popped = g.pieces.pop_front();
+            if popped.as_ref().is_some_and(|e| e.block && !e.hard_block && e.lift.src == 0) {
+                unlifted_sub();
+            }
+            if !d.woke && popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier || e.cpk) {
+                recorders = true;
+            }
+            drop(popped);
         }
-        let recorders = popped.as_ref().is_none_or(|e| e.block || e.horizon || e.barrier || e.cpk);
-        drop(popped);
         let tw = if take_lvl() >= 1 { super::tsc() } else { 0 };
         finish_wake(recorders, g.pieces.len());
         if tw != 0 {
@@ -756,12 +815,139 @@ fn fused_front(g: &mut Shared, gn: u64, f: &mut Fused) {
 
 /// `tune core2_fuse` 1: the committer is done with its last piece and takes no more (a stop): the redo,
 /// the pop and, when `now` is given, the floor, in one lock. The floor.
-pub fn finish_done(gn: u64, done: Done, now: Option<u64>) -> Option<u64> {
+///
+/// `tune core2_take` 2 and up: `dones` are all the pieces done since the last lock, `left` the batch pieces the
+/// committer did not reach (their ids and results). With a slow wait on the last piece done they are given back
+/// as in `fused_front`; without one they go back to the state they had before the take (a result: Done, none:
+/// Planned).
+pub fn finish_done(gn: u64, dones: &mut Vec<Done>, left: Vec<(u64, Option<Box<RecOut>>)>, now: Option<u64>) -> Option<u64> {
     let mut g = lock_sh_c();
     sh_acq();
-    let mut f = Fused { done: Some(done), now, floor: None, lifted: 0, behind: 0, tw: 0, tl: 0 };
+    let mut f = Fused::new();
+    f.dones = std::mem::take(dones);
+    f.now = now;
+    if !left.is_empty() {
+        if g.gn != gn {
+            for (_, out) in left {
+                drop_result(out);
+            }
+        } else if f.dones.last().is_some_and(|d| d.cause.is_some()) {
+            f.back = left;
+        } else {
+            let limit = f.dones.len() + left.len();
+            for (id, out) in left {
+                match g.pieces.iter_mut().take(limit).find(|e| e.id == id) {
+                    Some(e) => e.st = match out {
+                        Some(o) => St::Done(o),
+                        None => St::Planned,
+                    },
+                    None => drop_result(out),
+                }
+            }
+        }
+    }
     fused_front(&mut g, gn, &mut f);
     f.floor
+}
+
+/// A result nobody will use: its batches go back to their slots.
+fn drop_result(out: Option<Box<RecOut>>) {
+    if let Some(p) = out.and_then(|o| o.packed) {
+        super::super::exec::drop_packed(p);
+    }
+}
+
+/// `tune core2_take` 2 and up, under `SH`: the batch the committer gives back goes to Planned again (its
+/// results dropped); the entries are the `back.len()` after the first `skip`. The number that had a result.
+fn give_back(g: &mut Shared, skip: usize, back: &mut Vec<(u64, Option<Box<RecOut>>)>) -> u64 {
+    let limit = skip + back.len();
+    let mut n = 0u64;
+    for (id, out) in back.drain(..) {
+        if let Some(e) = g.pieces.iter_mut().take(limit).find(|e| e.id == id) {
+            e.st = St::Planned;
+            e.s0 = 0;
+            if out.is_some() {
+                n += 1;
+            }
+        }
+        drop_result(out);
+    }
+    n
+}
+
+/// `tune core2_take` 2 and up, under `SH`, with the front entry taken: the entries behind it the committer may
+/// take now, up to `f.k` in all. Stops before a horizon, a blocking piece, an entry a recorder has or the
+/// committer has, a claimable one (left to the recorders), and after a piece that ends the submission.
+fn take_batch(g: &mut Shared, f: &mut Fused) {
+    let n = g.pieces.len().min(f.k);
+    for i in 1..n {
+        let e = &mut g.pieces[i];
+        if e.horizon || e.block {
+            break;
+        }
+        let kind = match e.st {
+            St::Planned => 0,
+            St::Done(_) => 1,
+            _ => 2,
+        };
+        let item = match kind {
+            0 if !e.shape => {
+                e.st = St::Committing;
+                (e.piece.clone(), None, 0)
+            }
+            1 => match std::mem::replace(&mut e.st, St::Committing) {
+                St::Done(out) => (e.piece.clone(), Some(out), e.s0),
+                _ => break,
+            },
+            _ => break,
+        };
+        let ends = item.0.end == PieceEnd::Submission;
+        f.batch.push_back(item);
+        if ends {
+            break;
+        }
+    }
+}
+
+/// `tune core2_take` 2 and up, under `SH`, for a front piece `p` just taken: the batch, when the front is not a
+/// horizon, a blocking piece or the end of the submission. `lv`: time the build.
+fn batch_after(g: &mut Shared, p: &Piece, front_ok: bool, f: &mut Fused, lv: bool) {
+    if f.k == 0 {
+        return;
+    }
+    TB_TAKES.fetch_add(1, Ordering::Relaxed);
+    if !front_ok || p.end == PieceEnd::Submission {
+        return;
+    }
+    let tb = if lv { super::tsc() } else { 0 };
+    take_batch(g, f);
+    if lv {
+        TK[TK_BATCH].fetch_add(super::tsc().wrapping_sub(tb), Ordering::Relaxed);
+    }
+}
+
+// `tune core2_take` 2 and up: the takes under `SH`, the pieces the committer took from its batch, the pieces
+// given back, the barrier wakes made outside the lock, the floors deferred to a later take.
+static TB_TAKES: AtomicU64 = AtomicU64::new(0);
+static TB_PIECES: AtomicU64 = AtomicU64::new(0);
+static TB_BACK: AtomicU64 = AtomicU64::new(0);
+static TB_WAKES: AtomicU64 = AtomicU64::new(0);
+static TB_FLOORS: AtomicU64 = AtomicU64::new(0);
+
+/// The committer took a piece from its batch (no lock).
+pub fn note_batch_piece() {
+    TB_PIECES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The committer asked for the history floor at the next lock instead of this piece.
+pub fn note_floor_deferred() {
+    TB_FLOORS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The committer woke the recorders for a finished barrier piece, outside the lock (its pop will not).
+pub fn finish_wake_now() {
+    TB_WAKES.fetch_add(1, Ordering::Relaxed);
+    wake_recorders(WK_FINISH);
 }
 
 /// Moves the committer's wait span to column `col` (`u8::MAX`: none): the span going on ends when the
@@ -809,8 +995,10 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
             match std::mem::replace(&mut e.st, St::Committing) {
                 St::Planned => {
                     let p = e.piece.clone();
+                    let front_ok = !e.horizon && !e.block;
                     if let Some(f) = fz.as_deref_mut() {
                         fused_info(&g, &p, f);
+                        batch_after(&mut g, &p, front_ok, f, lv);
                     }
                     let tu = if lv { super::tsc() } else { 0 };
                     drop(g);
@@ -823,8 +1011,10 @@ fn take_in(gn: u64, sub: u64, restarted: bool, wait_ns: &mut u64, span: &mut (u8
                 St::Done(out) => {
                     let p = e.piece.clone();
                     let s0 = e.s0;
+                    let front_ok = !e.horizon && !e.block;
                     if let Some(f) = fz.as_deref_mut() {
                         fused_info(&g, &p, f);
+                        batch_after(&mut g, &p, front_ok, f, lv);
                     }
                     let tu = if lv { super::tsc() } else { 0 };
                     drop(g);
@@ -1468,7 +1658,8 @@ pub fn redo_after(gn: u64, id: u64, cause: usize, lifted: u8) -> u64 {
 /// `redo_after`, under `SH`: the entries after piece `id` are given back (their results dropped); the number.
 fn redo_in(g: &mut Shared, id: u64) -> u64 {
     let mut n = 0u64;
-    for e in g.pieces.iter_mut().filter(|e| e.piece.id > id) {
+    let l2 = take_lvl() >= 2;
+    for e in g.pieces.iter_mut().filter(|e| (if l2 { e.id } else { e.piece.id }) > id) {
         match std::mem::replace(&mut e.st, St::Planned) {
             St::Done(out) => {
                 out.release();
@@ -1512,11 +1703,12 @@ fn floor_of(g: &Shared, now: u64) -> u64 {
     // queued piece may take or make, the oldest compute queue version a queued piece may be served.)
     let (mut claimed, mut versions, mut foreign) = (now, u64::MAX, u64::MAX);
     let mut oldest_claim = u64::MAX;
+    let l2 = take_lvl() >= 2;
     for e in g.pieces.iter() {
         if e.s0 != 0 && e.s0 < oldest_claim && matches!(e.st, St::Recording | St::Done(_) | St::Committing) {
             oldest_claim = e.s0;
         }
-        versions = versions.min(e.piece.min_p0);
+        versions = versions.min(if l2 { e.mp0 } else { e.piece.min_p0 });
         foreign = foreign.min(e.fmin);
     }
     if oldest_claim != u64::MAX {
@@ -1589,7 +1781,15 @@ pub fn complete(gn: u64, id: u64, out: Box<RecOut>, rec_ns: u64) {
     let mut g = SH.lock();
     let th = hold(HD_COMPLETE);
     if g.gn == gn {
-        if let Some(e) = g.pieces.iter_mut().find(|e| e.piece.id == id) {
+        // (`tune core2_take` 2: the entry is `id` less the front's id from the front, when ids run in steps of one.)
+        let at = if take_lvl() >= 2 {
+            let fast = g.pieces.front().and_then(|fr| id.checked_sub(fr.id)).map(|d| d as usize).filter(|&i| i < g.pieces.len() && g.pieces[i].id == id);
+            fast.or_else(|| g.pieces.iter().position(|e| e.id == id))
+        } else {
+            g.pieces.iter().position(|e| e.piece.id == id)
+        };
+        if let Some(i) = at {
+            let e = &mut g.pieces[i];
             if std::mem::take(&mut e.stale) {
                 // (A wait the committer passed did not pass at once after this piece was taken:
                 // `redo_after`. The result is dropped and the piece is claimed again.)
@@ -1661,7 +1861,7 @@ pub fn reset() {
     for c in FL_BY.iter().chain([&FL_AGE, &FL_N, &OLDV_AGE, &OLDV_DST, &OLDV_LEN, &OLDV_N, &OLD8_N, &OLD8_HELD, &OLD8_DONE]) {
         c.store(0, Ordering::Relaxed);
     }
-    for c in HW_NS.iter().chain(HW_N.iter()).chain(HELD_NS.iter()).chain(HELD_N.iter()).chain(TK.iter()) {
+    for c in HW_NS.iter().chain(HW_N.iter()).chain(HELD_NS.iter()).chain(HELD_N.iter()).chain(TK.iter()).chain([&TB_TAKES, &TB_PIECES, &TB_BACK, &TB_WAKES, &TB_FLOORS]) {
         c.store(0, Ordering::Relaxed);
     }
 }

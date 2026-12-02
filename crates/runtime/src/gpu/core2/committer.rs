@@ -310,43 +310,81 @@ impl Committer {
         // (`tune core2_fuse` 1, read once for the submission: one planner lock a piece. The piece done is
         // handed to the next take, which redoes, pops, finds the floor and takes the front in that lock.)
         let fuse = super::super::tune::core2_fuse() != 0;
-        let mut done: Option<planner::Done> = None;
+        // (`tune core2_take` 2 and up, with `core2_fuse` 1 and `core2_wake` 1 or more, read once for the submission:
+        // one lock hands out up to 16 pieces; the pieces done are passed to the next lock together.)
+        let batch_on = fuse && super::super::tune::core2_take() >= 2 && super::super::tune::core2_wake() >= 1;
+        let mut fz = planner::Fused::new();
+        fz.k = if batch_on { 16 } else { 0 };
+        if batch_on {
+            fz.batch.reserve(16);
+        }
+        // (A floor asked for while the next piece came from the batch: whether it is the `core2_prune` 0 kind.)
+        let mut floor_due: Option<bool> = None;
         let mut end_floor: Option<u64> = None;
         if lvl >= 1 {
             po_add(PO_SUB, tc0);
         }
         loop {
-            let mut fz = planner::Fused { done: None, now: None, floor: None, lifted: 0, behind: 0, tw: 0, tl: 0 };
+            fz.now = None;
+            fz.floor = None;
+            fz.lifted = 0;
+            fz.behind = 0;
             let taken = if fuse {
                 // (The floor is found only when the prune below would run, as the other way finds it.)
                 let mut every0 = false;
+                let mut due = false;
                 if super::recording_ahead() {
                     let every = super::super::tune::core2_prune();
                     if every == 0 {
                         every0 = true;
-                        fz.now = Some(exec::next_seq());
+                        due = true;
                     } else {
                         since_prune += 1;
                         if since_prune >= every {
                             since_prune = 0;
-                            fz.now = Some(exec::next_seq());
+                            due = true;
                         }
                     }
                 }
-                fz.done = done.take();
-                let tt = tsc();
-                let taken = planner::take_fused(self.gn, index, restarted, &mut wait_ns, &mut fz);
-                ph_add(PH_TAKE, tt);
-                if let Some(f) = fz.floor.take() {
-                    let tp = tsc();
-                    if every0 {
-                        exec::hist_prune(f);
-                    } else {
-                        exec::hist_prune_front(f);
+                // (`tune core2_take` 2: the next piece comes from the batch unless it is empty or the last piece
+                // done passed a slow wait.)
+                let from_batch = !fz.batch.is_empty() && fz.dones.last().is_some_and(|d| d.cause.is_none());
+                if from_batch {
+                    if due {
+                        floor_due = Some(every0);
+                        planner::note_floor_deferred();
                     }
-                    po_add(PO_PRUNE, tp);
+                    planner::note_batch_piece();
+                    match fz.batch.pop_front() {
+                        Some((p, out, s0)) => Take::Got(p, out, s0),
+                        None => Take::Lost,
+                    }
+                } else {
+                    if !fz.batch.is_empty() {
+                        let left: Vec<(u64, Option<Box<RecOut>>)> = fz.batch.drain(..).map(|(p, o, _)| (p.id, o)).collect();
+                        fz.back = left;
+                    }
+                    if due {
+                        fz.now = Some(exec::next_seq());
+                        floor_due = None;
+                    } else if let Some(e0) = floor_due.take() {
+                        every0 = e0;
+                        fz.now = Some(exec::next_seq());
+                    }
+                    let tt = tsc();
+                    let taken = planner::take_fused(self.gn, index, restarted, &mut wait_ns, &mut fz);
+                    ph_add(PH_TAKE, tt);
+                    if let Some(f) = fz.floor.take() {
+                        let tp = tsc();
+                        if every0 {
+                            exec::hist_prune(f);
+                        } else {
+                            exec::hist_prune_front(f);
+                        }
+                        po_add(PO_PRUNE, tp);
+                    }
+                    taken
                 }
-                taken
             } else {
                 if super::recording_ahead() {
                     // (Entries before the oldest claim a recorder still holds are no longer needed.)
@@ -452,12 +490,19 @@ impl Committer {
             if fuse {
                 // (The redo and the pop come with the next take; at a stop, here, with the floor for the
                 // prune at the submission's end.)
-                done = Some(planner::Done { id: p.id, cause, lifted });
+                let mut woke = false;
+                if batch_on && !stop && cause.is_none() && (p.barrier || p.cpk > 0) && !fz.batch.is_empty() {
+                    // (A barrier or committer-packet piece with more pieces in the batch: the recorders are woken now, outside the
+                    // lock, as its pop would have woken them.)
+                    planner::finish_wake_now();
+                    woke = true;
+                }
+                fz.dones.push(planner::Done { id: p.id, cause, lifted, woke });
                 if stop {
-                    if let Some(d) = done.take() {
-                        let now = (super::recording_ahead() && super::super::tune::core2_prune() != 0).then(exec::next_seq);
-                        end_floor = planner::finish_done(self.gn, d, now);
-                    }
+                    // (Pieces of the batch not reached: given back with a slow wait, else as they were.)
+                    let left: Vec<(u64, Option<Box<RecOut>>)> = fz.batch.drain(..).map(|(p, o, _)| (p.id, o)).collect();
+                    let now = (super::recording_ahead() && super::super::tune::core2_prune() != 0).then(exec::next_seq);
+                    end_floor = planner::finish_done(self.gn, &mut fz.dones, left, now);
                 }
             } else {
                 if let Some(cause) = cause {

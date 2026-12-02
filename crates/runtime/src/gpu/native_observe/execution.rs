@@ -202,10 +202,10 @@ impl Counter {
         &self.unowned
     }
 
-    fn read(&self, epoch: u64, writer: u64, rows: &mut Vec<[u64; 8]>) -> bool {
+    fn read(&self, epoch: u64, writer: u64, rows: &mut Vec<[u64; 8]>) -> Option<u64> {
         let begin = self.serial.load(Acquire);
         if begin % 2 != 0 {
-            return false;
+            return None;
         }
         let mark = rows.len();
         if self.epoch.load(Relaxed) == epoch {
@@ -223,15 +223,16 @@ impl Counter {
         std::sync::atomic::fence(Acquire);
         if self.serial.load(Relaxed) != begin {
             rows.truncate(mark);
-            return false;
+            return None;
         }
-        true
+        Some(begin)
     }
 }
 
 struct Writer {
     counters: [Counter; 2],
     logical_serial: [AtomicU64; 2],
+    transaction: [AtomicU64; 2],
     logical: [[AtomicU64; 5]; 2],
 }
 
@@ -252,6 +253,7 @@ pub(super) fn init_accounts() {
         writers: (0..super::WRITERS).map(|_| Writer {
             counters: std::array::from_fn(|_| Counter::new()),
             logical_serial: std::array::from_fn(|_| AtomicU64::new(0)),
+            transaction: std::array::from_fn(|_| AtomicU64::new(0)),
             logical: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
         }).collect(),
         next: AtomicUsize::new(0),
@@ -261,7 +263,7 @@ pub(super) fn init_accounts() {
 
 thread_local! {
     static ACCOUNT_WRITER: Cell<usize> = const { Cell::new(usize::MAX) };
-    static STATUS: std::cell::RefCell<Option<[Option<CounterSnapshot>; 2]>> = const { std::cell::RefCell::new(None) };
+    static STATUS: std::cell::RefCell<Option<StatusCut>> = const { std::cell::RefCell::new(None) };
 }
 
 fn writer() -> Option<&'static Writer> {
@@ -377,22 +379,58 @@ pub(in crate::gpu) fn logical(kind: u64, implementation: u64, calls: u64) {
     serial.store(begin + 2, Release);
 }
 
+/// An executor can account for the logical member before or after publishing
+/// the original site. A status reader must see both or neither.
+pub(in crate::gpu) struct CounterTransaction {
+    version: &'static AtomicU64,
+    next: u64,
+}
+
+impl Drop for CounterTransaction {
+    fn drop(&mut self) {
+        self.version.store(self.next, Release);
+    }
+}
+
+#[inline]
+pub(in crate::gpu) fn transaction(kind: usize) -> Option<CounterTransaction> {
+    if !super::enabled(super::group::LOWER) {
+        return None;
+    }
+    let version = &writer()?.transaction[kind];
+    let serial = version.load(Relaxed);
+    if serial & 1 != 0 {
+        return None; // this writer's outer operation owns the transaction
+    }
+    version.store(serial + 1, Relaxed);
+    std::sync::atomic::fence(Release);
+    Some(CounterTransaction { version, next: serial + 2 })
+}
+
 pub(super) struct CounterSnapshot {
     pub(super) rows: Vec<[u64; 8]>,
     pub(super) logical: Vec<[u64; 6]>,
+    pub(super) versions: [[u64; 3]; super::WRITERS],
     pub(super) precise: bool,
 }
 
 fn snapshot(kind: usize, epoch: u64) -> CounterSnapshot {
     let a = ACCOUNTS.get().unwrap();
-    let mut result = CounterSnapshot { rows: Vec::new(), logical: Vec::new(), precise: a.overflow.load(Acquire) == 0 };
+    let mut result = CounterSnapshot {
+        rows: Vec::new(), logical: Vec::new(), versions: [[0; 3]; super::WRITERS],
+        precise: a.overflow.load(Acquire) == 0,
+    };
     for (writer, entry) in a.writers.iter().enumerate() {
-        result.precise &= entry.counters[kind].read(epoch, writer as u64, &mut result.rows);
+        let transaction = &entry.transaction[kind];
+        let outer = transaction.load(Acquire);
+        let sites = entry.counters[kind].read(epoch, writer as u64, &mut result.rows);
         let serial = &entry.logical_serial[kind];
         let begin = serial.load(Acquire);
         let [total, calls, replaced, grouped, unknown] = std::array::from_fn(|i| entry.logical[kind][i].load(Relaxed));
         std::sync::atomic::fence(Acquire);
-        result.precise &= begin % 2 == 0 && serial.load(Relaxed) == begin;
+        result.precise &= sites.is_some() && begin & 1 == 0 && serial.load(Relaxed) == begin
+            && outer & 1 == 0 && transaction.load(Relaxed) == outer;
+        result.versions[writer] = [sites.unwrap_or(U), begin, outer];
         if total != 0 {
             result.logical.push([writer as u64, total, calls, replaced, grouped, unknown]);
         }
@@ -400,37 +438,47 @@ fn snapshot(kind: usize, epoch: u64) -> CounterSnapshot {
     result
 }
 
-fn projection(rows: &[[u64; 8]]) -> Vec<((u64, u64), i128)> {
-    rows.iter().filter_map(|row| {
-        let published = i128::from(row[2]) + i128::from(row[3]) - i128::from(row[4]);
-        (published != 0).then_some(((row[0], row[1]), published))
-    }).collect()
+pub(super) struct StatusCut {
+    pub(super) value: [u64; 2],
+    pub(super) before: [CounterSnapshot; 2],
+    pub(super) after: [CounterSnapshot; 2],
+    pub(super) enable_epoch: u32,
+    pub(super) precise: bool,
+}
+
+fn capture_cut(independent: [&AtomicU64; 2]) -> StatusCut {
+    let enable_epoch = super::history_epoch();
+    let before = std::array::from_fn(|k| snapshot(k, u64::from(enable_epoch)));
+    let value = independent.map(|counter| counter.load(Relaxed));
+    std::sync::atomic::fence(Acquire);
+    let after = std::array::from_fn(|k| snapshot(k, u64::from(enable_epoch)));
+    let precise = enable_epoch != 0 && enable_epoch == super::history_epoch()
+        && before.iter().zip(&after).all(|(a, b)| a.precise && b.precise && a.versions == b.versions);
+    StatusCut { value, before, after, enable_epoch, precise }
 }
 
 pub(super) fn prepare_status() {
-    STATUS.with(|slot| slot.replace(Some([None, None])));
+    const RETRIES: usize = 3;
+    let counters = [&crate::gpu::exec::draw::DRAWN, &crate::gpu::exec::EXECUTED];
+    let mut cut = capture_cut(counters);
+    for _ in 0..RETRIES {
+        if cut.precise {
+            break;
+        }
+        cut = capture_cut(counters);
+    }
+    STATUS.with(|slot| slot.replace(Some(cut)));
 }
 
-pub(super) fn take_status() -> [Option<CounterSnapshot>; 2] {
-    STATUS.with(|slot| slot.take().unwrap_or_default())
+pub(super) fn take_status() -> Option<StatusCut> {
+    STATUS.with(|slot| slot.take())
 }
 
 pub(in crate::gpu) fn status_counter(kind: usize, counter: &AtomicU64) -> u64 {
     if !super::enabled(super::group::LOWER) {
         return counter.load(Relaxed);
     }
-    STATUS.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(record) = slot.as_mut() else { return counter.load(Relaxed) };
-        let epoch = u64::from(super::history_epoch());
-        let mut before = snapshot(kind, epoch);
-        let value = counter.load(Relaxed);
-        let after = snapshot(kind, epoch);
-        before.precise &= after.precise && projection(&before.rows) == projection(&after.rows)
-            && before.logical == after.logical;
-        record[kind] = Some(before);
-        value
-    })
+    STATUS.with(|slot| slot.borrow().as_ref().map_or_else(|| counter.load(Relaxed), |cut| cut.value[kind]))
 }
 
 #[cfg(test)]
@@ -443,13 +491,13 @@ mod source_tests {
         begin_counter(&counter, 1, 0, CounterSite::Local, || 0x50).finish(3);
         begin_counter(&counter, 1, 3, CounterSite::Local, || 0x51).finish(2);
         let mut before = Vec::new();
-        assert!(counter.read(1, 0, &mut before));
+        assert_eq!(counter.read(1, 0, &mut before), Some(4));
         assert_eq!(before.iter().map(|r| (r[1], r[4])).collect::<Vec<_>>(), [(0x50, 3), (0x51, 2)]);
 
         begin_counter(&counter, 1, 5, CounterSite::Flush, || panic!("flush queried the current source")).finish(0);
         let mut after = Vec::new();
-        assert!(counter.read(1, 0, &mut after));
-        assert_eq!(projection(&after), [((0, 0x50), 3), ((0, 0x51), 2)]);
+        assert_eq!(counter.read(1, 0, &mut after), Some(6));
+        assert_eq!(after.iter().map(|r| (r[1], r[2] + r[3] - r[4])).collect::<Vec<_>>(), [(0x50, 3), (0x51, 2)]);
         assert!(after.iter().all(|r| r[4] == 0));
     }
 }

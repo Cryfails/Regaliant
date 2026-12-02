@@ -2082,6 +2082,7 @@ impl Exec {
             };
             self.dt = Some(Box::new(super::super::drawtrace::Draw::new(self.race_name.clone(), args.count, args.instances, first, args.first_instance, args.index.is_some(), verts)));
         }
+        let transaction = obs::execution::transaction(0);
         let r = self.draw_inner(cp, &args);
         if let Some(d) = self.dt.take() {
             if matches!(r, Ok(true)) {
@@ -2129,6 +2130,7 @@ impl Exec {
                 s.into()
             }
         };
+        drop(transaction);
         if sync_mode() {
             self.flush();
             if DEVICE_LOST.load(Ordering::Relaxed) {
@@ -2386,6 +2388,7 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
+        let transaction = obs::execution::transaction(0);
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
@@ -2401,6 +2404,7 @@ impl Exec {
         }
         super::hot_add(super::Hot::RepeatDraws, 1);
         super::hot_add(super::Hot::Drawn, 1);
+        drop(transaction);
         self.repeat = Some(r);
         true
     }
@@ -2516,6 +2520,7 @@ impl Exec {
             return false;
         }
         let cmd = self.slots[self.cur].cmd;
+        let transaction = obs::execution::transaction(0);
         if let (Some((_, o)), Some((_, sz))) = (p.idx, index) {
             if o != r.index_off {
                 r.index_off = o;
@@ -2533,6 +2538,7 @@ impl Exec {
         }
         super::hot_add(super::Hot::RepeatDraws, 1);
         super::hot_add(super::Hot::Drawn, 1);
+        drop(transaction);
         self.repeat = Some(r);
         true
     }

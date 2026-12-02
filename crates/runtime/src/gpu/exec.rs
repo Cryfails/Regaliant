@@ -234,9 +234,10 @@ fn hot_flush() {
     TRIM_STATS[0].fetch_add(e, Ordering::Relaxed);
     HOT_LOCAL.with(|l| {
         for (h, c) in HOTS.iter().zip(l.iter()) {
-            let v = c.replace(0);
+            let v = c.get();
             if v != 0 {
                 let audit = counter_update(*h, v, obs::execution::CounterSite::Flush);
+                c.set(0);
                 hot_counter(*h).fetch_add(v, Ordering::Relaxed);
                 if let Some(audit) = audit {
                     audit.finish(0);
@@ -31413,6 +31414,7 @@ impl Exec {
             self.join_cnt = [0; 2];
         }
         hot_add(Hot::Batched, 1);
+        let transaction = obs::execution::transaction(1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(addr);
         if obs::history(obs::group::LOWER) {
@@ -31424,6 +31426,7 @@ impl Exec {
                 obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
             }
         }
+        drop(transaction);
         self.join_note(addr, true);
         true
     }
@@ -31504,6 +31507,7 @@ impl Exec {
         obs::timing::mark_if_enabled(super::core2::rcsc::C_DESC);
         hot_add(Hot::GpuAppends, 1);
         hot_add(Hot::Batched, 1);
+        let transaction = obs::execution::transaction(1);
         hot_add(Hot::Executed, 1);
         self.batch_shaders.push(g.addr);
         if obs::history(obs::group::LOWER) {
@@ -31515,6 +31519,7 @@ impl Exec {
                 obs::signature::member(member, implementation, program, r.observe_first.member, obs::U, false);
             }
         }
+        drop(transaction);
         true
     }
 
@@ -32201,6 +32206,7 @@ impl Exec {
                     if lazy_barriers() {
                         self.dispatched = true;
                     }
+                    let transaction = obs::execution::transaction(1);
                     if obs::history(obs::group::LOWER) {
                         let implementation = obs::code::implementation::FILL;
                         let member = self.observe_execution(obs::code::kind::DISPATCH, implementation, 0, &[base, len, v.into(), u64::from(skip)], None, obs::U);
@@ -32210,6 +32216,7 @@ impl Exec {
                         }
                     }
                     direct_exec_increment(Hot::Executed, 1);
+                    drop(transaction);
                     FILLS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
                     // `DS_GPU_VERIFY=1` compares the result as for the kernel.
                     if let Some(mut ch) = verify::check_for(&p, groups, local) {
@@ -32848,6 +32855,7 @@ impl Exec {
             }
         }
         }
+        let transaction = obs::execution::transaction(1);
         if obs::history(obs::group::LOWER) {
             let (implementation, calls, group) = if appended {
                 (obs::code::implementation::APPEND, 0, self.cs_run.as_ref().map_or(obs::U, |r| r.observe_first.member))
@@ -33077,6 +33085,7 @@ impl Exec {
         }
         lap.mark(19);
         hot_add(Hot::Executed, 1);
+        drop(transaction);
         self.batch_shaders.push(p.addr);
         let total = t_start.elapsed();
         if profiling() {

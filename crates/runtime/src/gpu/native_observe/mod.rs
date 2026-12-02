@@ -1092,38 +1092,43 @@ static REFERENCE: OnceLock<Mutex<Reference>> = OnceLock::new();
 #[derive(Clone, Copy, Default)]
 struct Sample {
     tick_before: u64,
-    flip_before: u64,
+    clock_before: u64,
     counts: [u64; 4],
-    flip_after: u64,
+    clock_after: u64,
     tick_after: u64,
 }
 
 impl Sample {
     fn read() -> Self {
         let tick_before = now();
-        let flip_before = super::flightrec::accepted_sequence();
+        let clock_before = super::flightrec::accepted_clock();
         let counts = [
             super::cp::DRAWS.load(Relaxed),
             super::cp::DISPATCHES.load(Relaxed),
             super::exec::draw::DRAWN.load(Relaxed),
             super::exec::EXECUTED.load(Relaxed),
         ];
-        let flip_after = super::flightrec::accepted_sequence();
-        Self { tick_before, flip_before, counts, flip_after, tick_after: now() }
+        std::sync::atomic::fence(Acquire);
+        let clock_after = super::flightrec::accepted_clock();
+        Self { tick_before, clock_before, counts, clock_after, tick_after: now() }
     }
 
     fn fields(self) -> [u64; 8] {
         let [draw, dispatch, executed_draw, executed_dispatch] = self.counts;
-        [self.tick_before, self.flip_before, draw, dispatch, executed_draw, executed_dispatch, self.flip_after, self.tick_after]
+        [self.tick_before, self.clock_before / 2, draw, dispatch, executed_draw, executed_dispatch, self.clock_after / 2, self.tick_after]
     }
 
     fn stable(self) -> bool {
-        self.flip_before == self.flip_after
+        self.clock_before & 1 == 0 && self.clock_before == self.clock_after
+    }
+
+    fn sequence(self) -> Option<u64> {
+        self.stable().then_some(self.clock_before / 2)
     }
 }
 
 struct StatusSample {
-    audit: [Option<execution::CounterSnapshot>; 2],
+    audit: Option<execution::StatusCut>,
     before: Sample,
     after: Sample,
     draw: u64,
@@ -1212,52 +1217,99 @@ impl Reference {
     }
 }
 
+const SIDE_SAMPLES: usize = SCRATCH / 2;
+
+struct EdgeSamples {
+    ring: [Sample; SIDE_SAMPLES],
+    written: usize,
+}
+
+impl EdgeSamples {
+    const EMPTY: Self = Self { ring: [Sample { tick_before: 0, clock_before: 0,
+        counts: [0; 4], clock_after: 0, tick_after: 0 }; SIDE_SAMPLES], written: 0 };
+
+    fn push(&mut self, sample: Sample) {
+        self.ring[self.written % SIDE_SAMPLES] = sample;
+        self.written += 1;
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = Sample> + '_ {
+        (self.written.saturating_sub(SIDE_SAMPLES)..self.written).map(|i| self.ring[i % SIDE_SAMPLES])
+    }
+}
+
+fn enclosing_samples(
+    prior: &EdgeSamples, current: &EdgeSamples, receipt: super::flightrec::AcceptedFlip,
+) -> (Option<Sample>, Option<Sample>) {
+    let mut left = prior.iter().rev().filter(|s| {
+        s.sequence().and_then(|n| n.checked_add(1)) == Some(receipt.sequence) && s.tick_after <= receipt.tick
+    });
+    let mut right = current.iter().filter(|s| {
+        s.sequence() == Some(receipt.sequence) && s.tick_before >= receipt.tick
+    });
+    let (before, after) = (left.next(), right.next());
+    let (Some(before), Some(after)) = (before, after) else { return (before, after) };
+    if before.tick_after < after.tick_before {
+        return (Some(before), Some(after));
+    }
+    let earlier = left.find(|s| s.tick_after < receipt.tick).map(|s| (s, after));
+    let later = right.find(|s| s.tick_before > receipt.tick).map(|s| (before, s));
+    [later, earlier].into_iter().flatten()
+        .min_by_key(|(a, b)| b.tick_after.saturating_sub(a.tick_before))
+        .map_or((Some(before), None), |(a, b)| (Some(a), Some(b)))
+}
+
 fn sample_boundaries(reference: &Mutex<Reference>, burst: Burst, previous: Option<Sample>, first: Sample) {
     let start_cycles = super::threadcpu::own_cycles();
-    let mut scratch = [Sample::default(); SCRATCH];
-    let mut written = 0usize;
+    let mut prior = EdgeSamples::EMPTY;
+    let mut current = EdgeSamples::EMPTY;
+    let mut sequence = None;
     if let Some(s) = previous.filter(|s| s.stable()) {
-        scratch[0] = s;
-        written += 1;
+        sequence = s.sequence();
+        current.push(s);
     }
+    let mut local = [(None, None, None); BOUNDARY_COUNT];
     let mut role = 0;
     let mut last = previous;
     let mut first = Some(first);
     while role < BOUNDARY_COUNT && REFERENCE_BURST.load(Acquire) == burst.epoch {
         let sample = first.take().unwrap_or_else(Sample::read);
-        if !sample.stable() {
-            continue;
-        }
+        let Some(n) = sample.sequence() else { continue };
         last = Some(sample);
-        // Seal every crossed role, including roles never sampled. A later
-        // useful pair cannot take the place of a missed fixed endpoint.
+        if sequence != Some(n) {
+            std::mem::swap(&mut prior, &mut current);
+            current.written = 0;
+            sequence = Some(n);
+        }
+        current.push(sample);
+
         while role < BOUNDARY_COUNT {
-            let sequence = burst.reset_sequence + 1 + role as u64;
-            if sample.flip_before < sequence {
+            let expected = burst.reset_sequence + 1 + role as u64;
+            if n < expected {
                 break;
             }
-            let accepted = super::flightrec::accepted(sequence);
-            if sample.flip_before == sequence && accepted.is_some_and(|f| sample.tick_before < f.tick) {
-                break;
+            let accepted = super::flightrec::accepted(expected);
+            if n == expected {
+                // Keep equal-QPC samples. Confirm this sequence also has a
+                // sample strictly after the receipt before finalizing the pair.
+                let Some(receipt) = accepted.filter(|f| sample.tick_before > f.tick) else { break };
+                let (before, mut after) = enclosing_samples(&prior, &current, receipt);
+                if current.written > SIDE_SAMPLES {
+                    // A tie may have overwritten a closer eligible sample.
+                    after = None;
+                }
+                local[role] = (accepted, before, after);
+            } else {
+                local[role] = (accepted, None, None);
             }
-            let after = (sample.flip_before == sequence).then_some(sample);
-            let before = accepted.and_then(|f| {
-                (written.saturating_sub(SCRATCH)..written).rev()
-                    .map(|i| scratch[i % SCRATCH])
-                    .find(|s| s.flip_after == sequence - 1 && s.tick_after <= f.tick)
-            });
-            let mut r = reference.lock().unwrap();
-            if REFERENCE_BURST.load(Acquire) != burst.epoch {
-                break;
-            }
-            r.bracket(role, accepted, before, after, burst.frequency);
             role += 1;
         }
-        scratch[written % SCRATCH] = sample;
-        written += 1;
     }
     let mut r = reference.lock().unwrap();
     if r.burst.is_some_and(|b| b.epoch == burst.epoch) {
+        for (role, (receipt, before, after)) in local.into_iter().take(role).enumerate() {
+            r.bracket(role, receipt, before, after, burst.frequency);
+        }
         r.burst_cycles = super::threadcpu::own_cycles().saturating_sub(start_cycles);
         r.previous = last;
         r.burst = None;
@@ -1278,14 +1330,18 @@ fn sampler() {
                 continue;
             }
             if r.capturing {
-                r.push(sample);
-                let guard = sample.stable() && r.end_sequence.is_some_and(|n| sample.flip_before >= n);
+                if sample.stable() {
+                    r.push(sample);
+                }
+                let guard = r.end_sequence.zip(sample.sequence()).is_some_and(|(end, n)| n >= end);
                 if guard || (r.stop_tick != 0 && sample.tick_before >= r.stop_tick) {
                     r.capturing = false;
                     r.ended = true;
                 }
             }
-            r.previous = Some(sample);
+            if sample.stable() {
+                r.previous = Some(sample);
+            }
         }
         thread::park_timeout(Duration::from_micros(REF_US));
     }
@@ -1873,9 +1929,8 @@ fn working_set_peak() -> u64 {
 }
 
 fn bracket_miss(a: Sample, b: Sample, flip: super::flightrec::AcceptedFlip, frequency: u64) -> u64 {
-    if !(a.stable() && b.stable()
-        && a.flip_after.checked_add(1) == Some(flip.sequence)
-        && b.flip_before == flip.sequence
+    if !(a.sequence().and_then(|n| n.checked_add(1)) == Some(flip.sequence)
+        && b.sequence() == Some(flip.sequence)
         && a.tick_before <= a.tick_after && a.tick_after <= flip.tick
         && flip.tick <= b.tick_before && b.tick_before <= b.tick_after
         && a.tick_after < b.tick_before)
@@ -2144,8 +2199,9 @@ fn metadata(
     }
     for status in [&win.pre_status, &win.post_status] {
         for kind in 0..2 {
-            if let Some(a) = status.as_ref().and_then(|s| s.audit[kind].as_ref()) {
-                write_words(&mut data, &[1, a.precise as u64, a.rows.len() as u64])?;
+            if let Some(cut) = status.as_ref().and_then(|s| s.audit.as_ref()) {
+                let a = &cut.before[kind];
+                write_words(&mut data, &[1, cut.precise as u64, a.rows.len() as u64])?;
                 for row in &a.rows {
                     write_words(&mut data, row)?;
                 }
@@ -2342,7 +2398,12 @@ mod control_tests {
     #[test]
     fn closing_writer_holds_later_commands_and_a_failed_sequence_cannot_resume() {
         use crate::ControlPoll;
-        let storage = Storage { next_writer: AtomicUsize::new(0), writers: [const { Writer::new() }; WRITERS], banks: [Bank::new(0), Bank::new(0)] };
+        let storage = Storage {
+            queues: [const { AtomicPtr::new(std::ptr::null_mut()) }; QUEUE_MARK_SLOTS],
+            queue_overflow: AtomicBool::new(false),
+            next_writer: AtomicUsize::new(0), writers: [const { Writer::new() }; WRITERS],
+            banks: [Bank::new(0), Bank::new(0)],
+        };
         let window = closed_window(1);
         storage.writers[0].scope.store(window.epoch, SeqCst);
         let suffix = "tune native_observe 1\nnative arm O 8\nprofile reset\nnote ak done\nquit\n";

@@ -752,6 +752,7 @@ pub mod tune {
         get(311)
     }
 
+    #[inline(always)]
     pub(crate) fn native_observe_word() -> *const AtomicU64 {
         &ALL[311].value
     }

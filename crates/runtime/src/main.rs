@@ -2924,20 +2924,6 @@ This happens when other software takes that range. Restart the PC and try again.
             }
         }
     }
-    if gpu::native_observe::caller_boot() {
-        let image = unsafe { std::slice::from_raw_parts(eboot.base as *const u8, eboot.image_size as usize) };
-        let view = ehframe::Image { base: eboot.base, bytes: image };
-        let ranges = eboot.eh_frame_hdr
-            .ok_or_else(|| "the title has no function index".to_owned())
-            .and_then(|(hdr, _)| ehframe::function_ranges(&view, hdr - eboot.base));
-        match ranges {
-            Ok(ranges) => gpu::native_observe::upper::prepare_callers(eboot.base, image, &ranges),
-            Err(e) => {
-                error!("native caller diagnosis requires the original function index: {e}");
-                fatal_exit(EXIT_START, "native caller index unavailable");
-            }
-        }
-    }
     for m in &modules {
         match loader::finalize(m) {
             Ok(s) => loader::report_patch(m, &s),

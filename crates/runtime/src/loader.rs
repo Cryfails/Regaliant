@@ -437,6 +437,9 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         }
         None => Vec::new(),
     };
+    if m.is_main && crate::gpu::native_observe::caller_boot() && !ranges.is_empty() {
+        crate::gpu::native_observe::upper::prepare_callers(m.base, img, &ranges);
+    }
     let mut p = Patcher {
         image: img,
         base: m.base,

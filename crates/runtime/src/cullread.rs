@@ -727,37 +727,15 @@ pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
     }
 }
 
-fn observe_draw(regs: *const u64, set: u64, ctx: u64, draw: u64, cull: u64, draw_fields: (u64, u64), view_fields: (u64, u64)) {
-    use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
-    let site = code::upper::DRAW_WALK;
-    let id = upper::invocation(site, unsafe { *regs.add(4) }, true, ctx, U, false);
-    if id == 0 {
-        return;
-    }
-    let (draw_kind, draw_index) = draw_fields;
-    let (view_kind, view_index) = view_fields;
-    obs::emit(Tag::Identity, id, [set, U, U, U, U, draw, U, U]);
-    obs::words(id, code::words::SITE, &[draw_kind, draw_index, cull, view_kind, view_index]);
-    upper::missing(id, site, &[draw_kind, draw_index, cull]);
-    if cull != 0 {
-        upper::missing(id, site, &[view_kind, view_index]);
-    }
-    upper::gap(id, site, code::upper::NO_CURSOR, 1);
-}
-
 /// The title's draws of one object set's pass (eboot+0xa1f290, its entry: rdi the set, rsi the
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.
 pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
-    let upper = obs::capture(obs::group::UPPER);
     let mut walk = WalkObservation::entry(vis::VIEW_DRAW);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
     let fields = (rd32(draw + 0x20), rd32(draw + 0x24));
     let (Some(kind), Some(idx)) = fields else {
-        if upper {
-            observe_draw(regs, set, ctx, draw, U, (fields.0.map_or(U, u64::from), fields.1.map_or(U, u64::from)), (U, U));
-        }
         walk.inputs(set, ctx, draw, None);
         walk.gap(vis::DESCRIPTOR_UNKNOWN);
         walk.extents(&[]);
@@ -767,10 +745,6 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
     let cull = cull_read.unwrap_or(0);
     let view = if cull != 0 { rd32(cull + 0x44).zip(rd32(cull + 0x48)) } else { None };
     let cull_slot = view.and_then(|(k, i)| mask_slot(k, i as i32));
-    if upper {
-        observe_draw(regs, set, ctx, draw, cull_read.unwrap_or(U), (kind.into(), idx.into()),
-            view.map_or((U, U), |(k, i)| (k.into(), i.into())));
-    }
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32), cull_slot]);
     walk.inputs(set, ctx, draw, count);
     walk.extents(&masks);
@@ -829,6 +803,10 @@ const HELD: i32 = std::mem::offset_of!(DepthObservation, held) as i32;
 pub(crate) struct VectorState {
     mask: u32,
     bytes: i32,
+}
+
+impl VectorState {
+    pub(crate) fn mask(self) -> u32 { self.mask }
 }
 
 pub(crate) fn vector_state() -> Option<VectorState> {

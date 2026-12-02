@@ -97,6 +97,12 @@ pub struct Patcher<'a> {
     pub tramp_used: usize,
 }
 
+#[derive(Clone, Copy)]
+enum HookGate {
+    Groups(u32),
+    Word { address: u64, mask: u32 },
+}
+
 impl<'a> Patcher<'a> {
     fn emit_trampoline(&mut self, code: &[u8]) -> Option<u64> {
         if self.tramp_used + code.len() > self.tramp.len() {
@@ -272,10 +278,16 @@ impl<'a> Patcher<'a> {
     /// Observer-only hook. The zero path skips the callback and shares the
     /// original displaced instructions with the active path.
     pub(crate) fn hook_native_observe(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, group: u32) -> Result<u64, String> {
-        self.hook_inner(rel, ranges, handler, arg, Some(group), true)
+        self.hook_inner(rel, ranges, handler, arg, Some(HookGate::Groups(group)), true)
     }
 
-    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u32>, observe: bool) -> Result<u64, String> {
+    pub(crate) fn hook_entry_probe(&mut self, rel: u64, ranges: &[(u64, u64)], slot: u32) -> Result<u64, String> {
+        use crate::gpu::native_observe::probe;
+        let gate = HookGate::Word { address: probe::entry_word(), mask: probe::ENTRY_ACTIVE };
+        self.hook_inner(rel, ranges, probe::entry as *const () as u64, slot, Some(gate), true)
+    }
+
+    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<u64, String> {
         use iced_x86::code_asm::*;
         let len = self.displaced_len(rel, ranges)?;
         let at = self.base + rel;
@@ -286,26 +298,33 @@ impl<'a> Patcher<'a> {
             a.lea(rsp, ptr(rsp - 0x80))?; // System V red zone
             let mut disabled = a.create_label();
             let mut replay = a.create_label();
-            if let Some(group) = gate {
+            if let Some(gate) = gate {
                 use crate::gpu::native_observe as obs;
                 a.pushfq()?;
                 a.push(rax)?;
-                a.mov(rax, obs::group_word())?;
-                a.mov(eax, dword_ptr(rax))?;
-                a.test(eax, group)?;
-                a.jz(disabled)?;
-                if group & (obs::group::HISTORY | obs::group::RESOURCES) != 0 {
-                    let mut ready = a.create_label();
-                    a.test(eax, obs::ISOLATED)?;
-                    a.jz(ready)?;
-                    a.mov(rax, obs::capture_word())?;
-                    a.cmp(dword_ptr(rax), 0)?;
+                if let HookGate::Word { address, mask } = gate {
+                    a.mov(rax, address)?;
+                    a.test(dword_ptr(rax), mask)?;
                     a.jz(disabled)?;
-                    a.set_label(&mut ready)?;
-                } else {
-                    a.mov(rax, obs::capture_word())?;
-                    a.cmp(dword_ptr(rax), 0)?;
+                }
+                if let HookGate::Groups(group) = gate {
+                    a.mov(rax, obs::group_word())?;
+                    a.mov(eax, dword_ptr(rax))?;
+                    a.test(eax, group)?;
                     a.jz(disabled)?;
+                    if group & (obs::group::HISTORY | obs::group::RESOURCES) != 0 {
+                        let mut ready = a.create_label();
+                        a.test(eax, obs::ISOLATED)?;
+                        a.jz(ready)?;
+                        a.mov(rax, obs::capture_word())?;
+                        a.cmp(dword_ptr(rax), 0)?;
+                        a.jz(disabled)?;
+                        a.set_label(&mut ready)?;
+                    } else {
+                        a.mov(rax, obs::capture_word())?;
+                        a.cmp(dword_ptr(rax), 0)?;
+                        a.jz(disabled)?;
+                    }
                 }
                 a.pop(rax)?;
                 a.popfq()?;
@@ -534,4 +553,130 @@ pub fn dump_around(base: u64, range: (u64, u64), site: u64) {
         }
     }
     crate::info!("function {:#x}..{:#x} around {:#x}:\n{}", range.0, range.1, site, out);
+}
+
+
+pub(crate) fn entry_calibration() -> Result<String, String> {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::FlushInstructionCache,
+        Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect},
+        Performance::QueryPerformanceFrequency,
+        Threading::GetCurrentProcess,
+    };
+
+    const NAMES: [&str; 6] = [
+        "original", "bypass", "empty", "increment", "shared_empty", "shared_increment",
+    ];
+    const SIZE: usize = 8192;
+    const ITERATIONS: u64 = 16_384;
+    const PAIRS: usize = 21;
+    const DISPLACED: [u8; 6] = [0xb8, 0x23, 0, 0, 0, 0xc3]; // mov eax, 35; ret
+    static DISABLED: AtomicU32 = AtomicU32::new(0);
+    static ENABLED: AtomicU32 = AtomicU32::new(1);
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static LEGACY: AtomicU64 = AtomicU64::new(0);
+
+    extern "sysv64" fn empty(_: *const u64, _: u32) {}
+    extern "sysv64" fn increment(_: *const u64, _: u32) {
+        HITS.store(HITS.load(Relaxed) + 1, Relaxed);
+    }
+    extern "sysv64" fn shared(regs: *const u64, active: u32) {
+        LEGACY.store(LEGACY.load(Relaxed) + 1, Relaxed);
+        if active != 0 {
+            increment(regs, 0);
+        }
+    }
+
+    struct Code(*mut core::ffi::c_void);
+    impl Drop for Code {
+        fn drop(&mut self) {
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    let address = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    if address.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let code = Code(address);
+    let base = address as u64;
+    let (image, tramp) = unsafe { std::slice::from_raw_parts_mut(address.cast::<u8>(), SIZE) }.split_at_mut(SIZE / 2);
+    let mut patcher = Patcher { image, base, tls_slot_disp: 0, tramp_base: base + (SIZE / 2) as u64, tramp, tramp_used: 0 };
+    let ranges: [(u64, u64); NAMES.len()] = std::array::from_fn(|i| (i as u64 * 16, i as u64 * 16 + 6));
+    for &(lo, hi) in &ranges {
+        patcher.image[lo as usize..hi as usize].copy_from_slice(&DISPLACED);
+    }
+    let gate = |word: &AtomicU32| Some(HookGate::Word { address: word.as_ptr() as u64, mask: 1 });
+    for (i, (handler, gate, arg)) in [
+        (empty as *const (), gate(&DISABLED), 0),
+        (empty as *const (), gate(&ENABLED), 0),
+        (increment as *const (), gate(&ENABLED), 0),
+        (shared as *const (), None, 0),
+        (shared as *const (), None, 1),
+    ].into_iter().enumerate() {
+        patcher.hook_inner(ranges[i + 1].0, &ranges, handler as u64, arg, gate, true)?;
+    }
+    let mut old = 0;
+    if unsafe { VirtualProtect(address, SIZE, PAGE_EXECUTE_READ, &mut old) } == 0
+        || unsafe { FlushInstructionCache(GetCurrentProcess(), address, SIZE) } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+
+    let mut frequency = 0;
+    if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 || frequency <= 0 {
+        return Err("native entry calibration clock unavailable".into());
+    }
+    let mut ticks = [[0_u64; PAIRS]; NAMES.len()];
+    let mut deltas = [[0_i64; PAIRS]; NAMES.len()];
+    let mut checksum = 0;
+    fn batch(lo: u64, iterations: u64) -> (u64, u64) {
+        use crate::gpu::native_observe::now;
+        let call: unsafe extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute(lo as usize) };
+        let mut result = 0;
+        let start = now();
+        for _ in 0..iterations {
+            result = unsafe { call() };
+        }
+        (now().saturating_sub(start), result)
+    }
+    for (i, &(lo, _)) in ranges.iter().enumerate() {
+        let baseline = if i == 5 { ranges[4].0 } else { ranges[0].0 };
+        for pair in 0..PAIRS {
+            let (measured, control) = if pair % 2 == 0 {
+                let control = batch(base + baseline, ITERATIONS);
+                (batch(base + lo, ITERATIONS), control)
+            } else {
+                let measured = batch(base + lo, ITERATIONS);
+                (measured, batch(base + baseline, ITERATIONS))
+            };
+            checksum += measured.1 + control.1;
+            ticks[i][pair] = measured.0;
+            deltas[i][pair] = measured.0 as i64 - control.0 as i64;
+        }
+    }
+    if checksum != 35 * 2 * PAIRS as u64 * NAMES.len() as u64
+        || HITS.load(Relaxed) != 2 * ITERATIONS * PAIRS as u64
+        || LEGACY.load(Relaxed) != 3 * ITERATIONS * PAIRS as u64
+    {
+        return Err("native entry calibration checksum failed".into());
+    }
+    drop(code);
+    let scale = 1e9 / (frequency as f64 * ITERATIONS as f64);
+    let state = crate::cullread::vector_state().map_or(3, |x| x.mask());
+    let mut out = String::new();
+    for i in 0..NAMES.len() {
+        let t = &mut ticks[i];
+        let d = &mut deltas[i];
+        t.sort_unstable();
+        d.sort_unstable();
+        let baseline = if i == 5 { NAMES[4] } else { NAMES[0] };
+        let _ = writeln!(out, "OBS ENTRY_CAL stub={} baseline={baseline} pairs={PAIRS} iterations={ITERATIONS} hz={frequency} state={state:#x} median_ns={:.3} min_ns={:.3} max_ns={:.3} paired_delta_ns={:.3} paired_delta_min_ns={:.3} paired_delta_max_ns={:.3}",
+            NAMES[i], t[PAIRS / 2] as f64 * scale, t[0] as f64 * scale, t[PAIRS - 1] as f64 * scale,
+            d[PAIRS / 2] as f64 * scale, d[0] as f64 * scale, d[PAIRS - 1] as f64 * scale);
+    }
+    Ok(out)
 }

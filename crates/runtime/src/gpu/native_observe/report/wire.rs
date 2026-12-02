@@ -195,7 +195,7 @@ impl Metadata {
             let [series, mask, producers, quiet, counters, slots, desc_bytes, lost, overhead] = words(&mut src)?;
             let [writers, source_slots] = words(&mut src)?;
             let series = obs::Series::decode(series).ok_or("invalid capture series")?;
-            if !obs::group::valid(mask) || producers != u64::from(obs::group::effective(level, mask)) || quiet > 1
+            if mask & !0xff != 0 || producers != u64::from(obs::v3_producer_selection(level, mask)) || quiet > 1
                 || detail_budget != (obs::DETAIL_ROWS * obs::ROW_BYTES) as u64
                 || history_budget != (obs::HISTORY_ROWS * obs::ROW_BYTES) as u64
                 || ref_budget != 4 * 1024 * 1024
@@ -208,7 +208,7 @@ impl Metadata {
             let callers = (0..writers).map(|_| words(&mut src)).collect::<Result<Vec<[u64; 12]>, _>>()?;
             (series, mask, producers as u32, quiet == 1, [counters, slots, desc_bytes, lost, overhead], source_slots, callers)
         } else {
-            (obs::Series::Normal, 0, obs::group::effective(level, 0), false, [0; 5], 0, Vec::new())
+            (obs::Series::Normal, 0, obs::v3_producer_selection(level, 0), false, [0; 5], 0, Vec::new())
         };
         if src.position() != src.get_ref().len() as u64 {
             return Err("trailing metadata bytes".into());

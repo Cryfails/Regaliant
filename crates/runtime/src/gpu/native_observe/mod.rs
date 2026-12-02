@@ -22,26 +22,37 @@ pub(super) mod timing;
 pub(super) mod sync;
 pub(super) mod signature;
 pub(crate) mod upper;
+pub(crate) mod probe;
 
 pub(crate) mod group {
     pub(crate) const UPPER: u32 = 1;
     pub(crate) const CALLERS: u32 = 2;
-    pub(crate) const PACKETS: u32 = 4;
+    pub(crate) const TRANSLATION: u32 = 4;
     pub(crate) const VISIBILITY: u32 = 8;
     pub(crate) const RESOURCES: u32 = 16;
     pub(crate) const HISTORY: u32 = 32;
     pub(crate) const LOWER: u32 = 64;
     pub(crate) const BURST: u32 = 128;
-    pub(crate) const PRODUCERS: u32 = UPPER | CALLERS | PACKETS | VISIBILITY | RESOURCES | HISTORY | LOWER;
-    pub(crate) const ALL: u32 = PRODUCERS | BURST;
+    pub(crate) const ENTRY_PROBE: u32 = 256;
+    pub(crate) const PACKET_PROBE: u32 = 512;
+    pub(crate) const PRODUCERS: u32 = UPPER | CALLERS | TRANSLATION | VISIBILITY | RESOURCES | HISTORY | LOWER;
+    const NORMAL: u32 = (PRODUCERS & !CALLERS) | BURST;
+    pub(crate) const ALL: u32 = PRODUCERS | BURST | ENTRY_PROBE | PACKET_PROBE;
 
     pub(crate) const fn valid(mask: u64) -> bool {
         mask & !(ALL as u64) == 0
     }
 
     pub(crate) const fn effective(level: u64, mask: u64) -> u32 {
-        if level == 0 { 0 } else if mask == 0 { PRODUCERS } else { mask as u32 & PRODUCERS }
+        if level == 0 || !valid(mask) {
+            0
+        } else if mask == 0 {
+            NORMAL
+        } else {
+            mask as u32
+        }
     }
+
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +87,7 @@ pub(crate) enum Series {
     Undecided = 0,
     Normal = 1,
     Diagnostic = 2,
+    EntryCoverage = 3,
 }
 
 impl Series {
@@ -84,6 +96,7 @@ impl Series {
             Self::Undecided => &FIRST_ARM,
             Self::Normal => &NORMAL_SERIES,
             Self::Diagnostic => &DIAGNOSTIC_SERIES,
+            Self::EntryCoverage => &ENTRY_SERIES,
         }
     }
 
@@ -96,9 +109,14 @@ impl Series {
             0 => Some(Self::Undecided),
             1 => Some(Self::Normal),
             2 => Some(Self::Diagnostic),
+            3 => Some(Self::EntryCoverage),
             _ => None,
         }
     }
+}
+
+pub(crate) const fn v3_producer_selection(level: u64, mask: u64) -> u32 {
+    if level == 0 { 0 } else if mask == 0 { group::PRODUCERS } else { mask as u32 & group::PRODUCERS }
 }
 
 pub(crate) const fn has_accepted_edges(version: u32) -> bool {
@@ -114,10 +132,14 @@ const NORMAL_SERIES: [Condition; 5] = [
     Condition::off("A"), Condition::normal("O", 1), Condition::off("A2"),
     Condition::normal("S", 2), Condition::off("A3"),
 ];
+const ENTRY_SERIES: [Condition; 7] = [
+    Condition::off("X"), Condition::probe("E", group::ENTRY_PROBE),
+    NORMAL_SERIES[0], NORMAL_SERIES[1], NORMAL_SERIES[2], NORMAL_SERIES[3], NORMAL_SERIES[4],
+];
 const DIAGNOSTIC_SERIES: [Condition; 18] = [
     Condition::off("A"), Condition::probe("C", group::CALLERS),
     Condition::off("A2"), Condition::probe("U", group::UPPER),
-    Condition::off("A3"), Condition::probe("P", group::PACKETS),
+    Condition::off("A3"), Condition::probe("P", group::TRANSLATION),
     Condition::off("A4"), Condition::probe("V", group::VISIBILITY),
     Condition::off("A5"), Condition::probe("R", group::RESOURCES),
     Condition::off("A6"), Condition::probe("H", group::HISTORY),
@@ -126,14 +148,22 @@ const DIAGNOSTIC_SERIES: [Condition; 18] = [
     Condition::probe("B", group::BURST), Condition::quiet("Q1"),
 ];
 
-const SIGNATURE_INPUTS: u32 = 1 << 8;
-pub(crate) const ISOLATED: u32 = 1 << 9;
+const SIGNATURE_INPUTS: u32 = 1 << 10;
+pub(crate) const ISOLATED: u32 = 1 << 11;
 static EFFECTIVE: AtomicU32 = AtomicU32::new(0);
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
+static CALLER_BOOT: AtomicBool = AtomicBool::new(false);
+static ENTRY_BOOT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn initialize(boot_level: u64) {
     let mask = super::tune::native_observe_mask();
     BOOT_LEVEL.store(boot_level, Relaxed);
+    CALLER_BOOT.store(boot_level != 0 && mask & u64::from(group::CALLERS) != 0, Relaxed);
+    let entry = boot_level != 0 && std::env::var("DS_NATIVE_ENTRY_PROBE").ok().as_deref() == Some("1");
+    ENTRY_BOOT.store(entry, Relaxed);
+    if entry {
+        probe::init();
+    }
     update_groups(boot_level, mask);
     if boot_level != 0 {
         start_boot(boot_level);
@@ -144,6 +174,19 @@ pub(crate) fn boot_level() -> u64 {
     BOOT_LEVEL.load(Relaxed)
 }
 
+pub(crate) fn entry_boot() -> bool {
+    ENTRY_BOOT.load(Relaxed)
+}
+
+pub(crate) fn caller_boot() -> bool {
+    CALLER_BOOT.load(Relaxed)
+}
+
+#[inline(always)]
+pub(crate) fn diagnosing_callers() -> bool {
+    enabled(group::CALLERS) && detail()
+}
+
 #[inline(always)]
 pub(crate) fn level() -> u64 {
     // The loader initializes this word before starting the title.
@@ -151,10 +194,14 @@ pub(crate) fn level() -> u64 {
 }
 
 fn update_groups(level: u64, mask: u64) {
-    let effective = if boot_level() == 0 { 0 } else { group::effective(level, mask) };
+    let mut effective = if boot_level() == 0 { 0 } else { group::effective(level, mask) };
+    if !caller_boot() {
+        effective &= !group::CALLERS;
+    }
     let signatures = if level == 2 && effective & group::LOWER != 0 { SIGNATURE_INPUTS } else { 0 };
     let isolated = if effective != 0 && mask != 0 { ISOLATED } else { 0 };
     EFFECTIVE.store(effective | signatures | isolated, Relaxed);
+    probe::callers_enabled(effective & group::CALLERS != 0);
 }
 
 #[inline(always)]
@@ -194,13 +241,13 @@ pub(crate) fn capture_word() -> u64 {
 }
 
 pub(super) fn set_mask(value: u64) -> bool {
-    if !group::valid(value) {
+    if !group::valid(value) || (value & u64::from(group::CALLERS) != 0 && boot_level() != 0 && !caller_boot()) {
         return false;
     }
     if let Some(control) = CONTROL.get() {
         let mut c = control.lock().unwrap();
         if value != super::tune::native_observe_mask() {
-            if let Some(win) = c.window.as_mut().filter(|w| w.reset_tick != 0 && w.stop_tick == 0) {
+            if let Some(win) = c.window.as_mut().filter(|w| w.stop_tick == 0) {
                 win.invalid_level = true;
             }
             super::tune::store_native_observe_mask(value);
@@ -1302,6 +1349,7 @@ struct Window {
     pre_status: Option<StatusSample>,
     post_status: Option<StatusSample>,
     invalid_level: bool,
+    preflight: Option<probe::Kind>,
 }
 
 struct Control {
@@ -1419,6 +1467,7 @@ fn record_level(value: u64) -> bool {
 pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
     let mut c = test_boot()?;
     let series = match (c.series, c.epoch, label) {
+        (Series::Undecided, 0, "X") if entry_boot() => Series::EntryCoverage,
         (Series::Undecided, 1, "O") => Series::Normal,
         (Series::Undecided, 1, "C") => Series::Diagnostic,
         (series, _, _) => series,
@@ -1447,9 +1496,39 @@ pub(crate) fn arm(label: &str, flips: u32) -> Result<(), String> {
         queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
         submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false,
         pre_status: None, post_status: None,
-        invalid_level: false,
+        invalid_level: false, preflight: None,
     });
     Ok(())
+}
+
+pub(crate) fn preflight(kind: &str) -> Result<(), String> {
+    let mut c = test_boot()?;
+    let series = c.series;
+    let expected = match (series, c.window.as_ref().map(|w| w.label)) {
+        (Series::Normal, Some("O")) => probe::Kind::Hits,
+        (Series::Normal | Series::EntryCoverage, Some("S")) => probe::Kind::Packets,
+        _ => return Err("native preflight is unexpected for this window".into()),
+    };
+    let win = c.window.as_mut().unwrap();
+    if probe::Kind::parse(kind) != Some(expected) || win.preflight.is_some()
+        || win.reset_tick != 0 || win.stop_tick != 0 || win.pre_status.is_some()
+        || win.level != level() || win.mask != super::tune::native_observe_mask()
+        || !entry_boot() || !super::flightrec::measurement_on()
+    {
+        return Err("native preflight does not match the armed settle".into());
+    }
+    win.preflight = Some(expected);
+    let raw = super::flightrec::accepted_clock();
+    if raw & 1 != 0 || !probe::start(expected, raw / 2) {
+        return Err("native preflight could not establish a stable origin".into());
+    }
+    Ok(())
+}
+
+fn cancel_preflight(win: &Window) {
+    if let Some(kind) = win.preflight {
+        probe::stop(kind);
+    }
 }
 
 pub(crate) fn profile_reset() -> bool {
@@ -1457,11 +1536,12 @@ pub(crate) fn profile_reset() -> bool {
     let frequency = c.frequency;
     let sampler = c.sampler.as_ref().map(|h| h.thread().clone());
     let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return false };
+    cancel_preflight(win);
     if enabled(group::LOWER) {
         win.queues_at_reset = observe_queue_marks();
         win.submission_drops_at_reset = lower::submission_footprint()[2];
     }
-    win.invalid_level = win.level != level() || win.mask != super::tune::native_observe_mask();
+    win.invalid_level |= win.level != level() || win.mask != super::tune::native_observe_mask();
     let origin = super::flightrec::measurement_origin();
     win.reset_tick = origin.map_or_else(now, |(_, tick)| tick);
     win.reset_sequence = origin.map(|(sequence, _)| sequence);
@@ -1485,7 +1565,10 @@ pub(crate) fn profile_reset() -> bool {
         sampler.unpark();
     }
 
-    if group::effective(win.level, win.mask) != 0 && !win.invalid_level {
+    if win.label == "E" && !win.invalid_level {
+        win.invalid_level = !win.reset_sequence.is_some_and(|seq| probe::start(probe::Kind::Entry, seq));
+    }
+    if group::effective(win.level, win.mask) & group::PRODUCERS != 0 && !win.invalid_level {
         FLIP_COUNT.store(0, Relaxed);
         REQUESTED.store(win.flips, Relaxed);
         DETAIL_FROM.store(win.reset_sequence.unwrap_or(U), Relaxed);
@@ -1515,6 +1598,9 @@ pub(crate) fn status_before() -> Option<impl FnOnce(&str)> {
     let c = control.lock().unwrap();
     let win = c.window.as_ref()?;
     let epoch = win.epoch;
+    if win.reset_tick == 0 {
+        cancel_preflight(win);
+    }
     let before = Sample::read();
     if enabled(group::LOWER) && win.stop_tick == 0 {
         execution::prepare_status();
@@ -1549,6 +1635,7 @@ pub(crate) fn flip_with_ticket(n: u64, submit: u64, ticket: u64) {
 }
 
 pub(crate) fn accepted_flip(accepted: super::flightrec::AcceptedFlip) {
+    probe::accepted(accepted.sequence);
     let receipt = accepted.receipt;
     record_flip(
         accepted.sequence, accepted.submission, receipt.ticket.unwrap_or(U),
@@ -1606,6 +1693,10 @@ fn record_flip(n: u64, _submit: u64, _ticket: u64, _display: u64, _generation: u
 pub(crate) fn stop() {
     let Ok(mut c) = test_boot() else { return };
     let Some(win) = c.window.as_mut().filter(|win| win.stop_tick == 0) else { return };
+    cancel_preflight(win);
+    if win.label == "E" {
+        probe::stop(probe::Kind::Entry);
+    }
     // Only the control thread closes admission. No queue or device wait.
     DETAIL_EPOCH.store(0, SeqCst);
     DETAIL_RECORD.store(0, Relaxed);
@@ -2072,7 +2163,7 @@ fn metadata(
         + (DETAIL_PAGES + HISTORY_PAGES) * std::mem::size_of::<Page>()
         + std::mem::size_of::<Control>() + control.changes.capacity() * std::mem::size_of::<LevelChange>()) as u64;
     write_words(&mut data, &[
-        control.series as u64, win.mask, group::effective(win.level, win.mask).into(), win.quiet as u64,
+        control.series as u64, win.mask, v3_producer_selection(win.level, win.mask).into(), win.quiet as u64,
         counter_bytes, submission_slots, submission_bytes, win.submission_drops, storage_control,
     ])?;
     write_words(&mut data, &[WRITERS as u64, execution::SOURCE_SLOTS as u64])?;
@@ -2244,7 +2335,7 @@ mod control_tests {
             label: "A", epoch, level: 0, mask: 0, quiet: false, flips: 8, reset_tick: 2, reset_sequence: Some(0), report_tick: 15,
             stop_tick: 20, queues_at_reset: Vec::new(), queues_at_stop: Vec::new(),
             submission_drops_at_reset: 0, submission_drops: 0, queue_marks_full: false, pre_status: None,
-            post_status: None, invalid_level: false,
+            post_status: None, invalid_level: false, preflight: None,
         }
     }
 

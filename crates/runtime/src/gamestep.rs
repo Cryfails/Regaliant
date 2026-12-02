@@ -321,20 +321,6 @@ fn own_flip(ring: i32) -> u64 {
     flip + if ahead == 0 { 8 } else { ahead as u64 }
 }
 
-pub(crate) extern "sysv64" fn observe_frame_submit(regs: *const u64, _arg: u32) {
-    use crate::gpu::native_observe::{self as obs, U, code, upper};
-    if !obs::capture(obs::group::UPPER) {
-        return;
-    }
-    let r = |i: usize| unsafe { *regs.add(i) };
-    let site = code::upper::FRAME_SUBMIT;
-    let id = upper::invocation(site, r(4), true, r(7), u64::from(r(6) as u32), false);
-    if id != 0 {
-        obs::words(id, code::words::SITE, &[u64::from(r(2) as u32), r(3)]);
-        upper::gap(id, site, code::upper::NO_FLIP_LINK, 1);
-    }
-}
-
 /// Diagnosis hook at CRenderContext::SubmitAndFlip's entry (rdi the context, esi the frame's
 /// number, edx the display buffer, rbx the caller's submit object).
 pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {

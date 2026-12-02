@@ -31,6 +31,7 @@ enum Change {
     Observe { at: usize, group: u32, handler: HookHandler, legacy: Option<LegacyHook> },
     /// The legacy callback gates its own observation and shares the decoded data.
     ObserveShared { at: usize, group: u32, handler: HookHandler, legacy: Option<LegacyHook> },
+    EntryProbe { legacy: Option<LegacyHook> },
 }
 
 struct Fix {
@@ -646,15 +647,12 @@ const FIXES: &[Fix] = &[
         name: "static meshes on the CPU draw path",
         offset: 0xa21e6c,
         from: (11, 0xd65451942f7c6b6b),
-        change: Change::Observe {
-            at: 0,
-            group: group::HISTORY,
-            handler: crate::cpudraw::observe_handoff,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::cpudraw::handoff_hook, only_with: Some("DS_CPU_DRAW_PATH|DS_CPUDRAW_CENSUS") }),
         },
         kind: "rendering path (diagnosis)",
         why: "the census of the title's static mesh hand-off, or its items on the CPU draw path (DS_CPU_DRAW_PATH=1)",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     // The same function's epilogue (`add rsp,68h; pop rbx`): `DS_CPU_DRAW_PATH` 3 and 4 give
     // an item it handed off to the CPU draw path too (`cpudraw::epilogue_hook`; 4 loses
@@ -663,15 +661,12 @@ const FIXES: &[Fix] = &[
         name: "static meshes on both draw paths",
         offset: 0xa222a8,
         from: (5, 0xf107f2dab9ac2fc1),
-        change: Change::Observe {
-            at: 0,
-            group: group::HISTORY,
-            handler: crate::cpudraw::observe_collector,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::cpudraw::epilogue_hook, only_with: Some("DS_CPU_DRAW_PATH") }),
         },
         kind: "rendering path (diagnosis)",
         why: "static mesh items the title hands to its GPU-driven batches are given to its CPU draw path too",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     // The end of the Agc library's command-buffer init (eboot+0x1d0a4fb,
     // `mov dword ptr [rax+30h],0`: rax the buffer object, rsi its begin, rdx
@@ -698,57 +693,45 @@ const FIXES: &[Fix] = &[
         name: "cpu draw census (LOD items)",
         offset: 0xab4210,
         from: (6, 0x82d75a35aabe38aa),
-        change: Change::Observe {
-            at: 0,
-            group: group::UPPER,
-            handler: crate::cpudraw::observe_lod,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::cpudraw::lod_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
         kind: "diagnosis (read only)",
         why: "the port lists the models the CPU draw path walks by LOD",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     Fix {
         name: "cpu draw census (items added)",
         offset: 0xabac10,
         from: (6, 0x82d75b35aabe3a5d),
-        change: Change::Observe {
-            at: 0,
-            group: group::UPPER,
-            handler: crate::cpudraw::observe_added,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::cpudraw::added_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
         kind: "diagnosis (read only)",
         why: "the port lists the items the CPU draw path puts in its draw lists",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     Fix {
         name: "cpu draw census (listed models)",
         offset: 0xab4e7d,
         from: (8, 0xf726edfbb3111c5b),
-        change: Change::Observe {
-            at: 0,
-            group: group::UPPER,
-            handler: crate::cpudraw::observe_listed,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::cpudraw::listed_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
         kind: "diagnosis (read only)",
         why: "the port lists the models of the CPU draw path's per-pass lists",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     Fix {
         name: "cpu draw census (whole models)",
         offset: 0xab4040,
         from: (6, 0x82d75a35aabe38aa),
-        change: Change::Observe {
-            at: 0,
-            group: group::UPPER,
-            handler: crate::cpudraw::observe_whole,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::cpudraw::whole_hook, only_with: Some("DS_CPUDRAW_CENSUS") }),
         },
         kind: "diagnosis (read only)",
         why: "the port lists the models the CPU draw path takes whole",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     // A per-frame simulation stepped by 1/the display's refresh rate whatever the frame took
     // (eboot+0xe6f180: `vdivss xmm0,xmm0,[rax+28h]` at +0xe6f1f4, then `mov rax,[rbx+0F8h]`):
@@ -771,15 +754,12 @@ const FIXES: &[Fix] = &[
         name: "frame submits (diagnosis)",
         offset: 0x911d60,
         from: (6, 0x82d75b35aabe3a5d),
-        change: Change::Observe {
-            at: 0,
-            group: group::UPPER,
-            handler: crate::gamestep::observe_frame_submit,
+        change: Change::EntryProbe {
             legacy: Some(LegacyHook { handler: crate::gamestep::submit_hook, only_with: Some("DS_PACE_PAIR|DS_FLIGHTREC") }),
         },
         kind: "diagnosis",
         why: "logs each frame's submit beside the frame steps",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application
@@ -919,6 +899,10 @@ fn selected(predicate: Option<&str>) -> bool {
     }))
 }
 
+fn entry_slot(rva: u64) -> Option<u32> {
+    obs::probe::SITES.iter().position(|s| s.0 == rva).map(|i| i as u32)
+}
+
 fn native_site(p: &crate::patch::Patcher, f: &Fix, at: usize, legacy_selected: bool) -> NativeSite {
     NativeSite {
         rva: (f.offset + at) as u64,
@@ -927,6 +911,32 @@ fn native_site(p: &crate::patch::Patcher, f: &Fix, at: usize, legacy_selected: b
         checked_bytes: f.from.0,
         installed: false,
         legacy_selected,
+    }
+}
+
+extern "sysv64" fn entry_and_legacy(regs: *const u64, arg: u32) {
+    let fixed_arg = arg & 0xffff;
+    let fix = &FIXES[fixed_arg as usize];
+    obs::probe::hit(arg >> 16);
+    match &fix.change {
+        Change::Hook { handler, .. } => handler(regs, fixed_arg),
+        Change::EntryProbe { legacy: Some(legacy) } => (legacy.handler)(regs, fixed_arg),
+        _ => {}
+    }
+}
+
+fn install_coarse_probes(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], sites: &mut Vec<NativeSite>, enabled: bool) {
+    for (slot, &(rva, checked_bytes, expected_hash)) in obs::probe::SITES.iter().enumerate().skip(8) {
+        let at = rva as usize;
+        let actual_hash = p.image.get(at..at + checked_bytes).map(fnv1a);
+        let installed = enabled && actual_hash == Some(expected_hash) && match p.hook_entry_probe(rva, ranges, slot as u32) {
+            Ok(_) => true,
+            Err(e) => {
+                crate::warn!("native entry probe at {rva:#x}: {e}");
+                false
+            }
+        };
+        sites.push(NativeSite { rva, checked_bytes, expected_hash, actual_hash, installed, legacy_selected: false });
     }
 }
 
@@ -971,17 +981,22 @@ mod observe_tests {
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_observe::visibility as vis;
 
-    let observe_boot = crate::gpu::native_observe::boot_level() != 0;
+    let observe_boot = obs::boot_level() != 0;
+    let entry_boot = obs::entry_boot();
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
         if observe_boot {
-            let sites = FIXES.iter().filter_map(|f| match &f.change {
+            let mut sites = FIXES.iter().filter_map(|f| match &f.change {
                 Change::Observe { at, .. } | Change::ObserveShared { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
                 Change::Hook { at, .. } if vis::walk_site(f.offset as u64) => Some(native_site(p, f, *at, false)),
+                Change::EntryProbe { .. } if entry_boot => Some(native_site(p, f, 0, false)),
                 _ => None,
             }).collect();
+            if entry_boot {
+                install_coarse_probes(p, ranges, &mut sites, false);
+            }
             let _ = NATIVE_SITES.set(sites);
         }
         crate::info!("title fixes off (DS_TITLEFIX=0)");
@@ -991,12 +1006,15 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
     crate::jobidle::set_image(p.base, p.image.len());
-    if observe_boot {
-        crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
-    }
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
+        let entry = entry_boot.then(|| entry_slot(f.offset as u64)).flatten();
         let (observe, legacy, mut site) = match &f.change {
+            Change::EntryProbe { legacy } => {
+                let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));
+                let site = entry.map(|_| native_site(p, f, 0, legacy));
+                (entry.is_some(), legacy, site)
+            }
             Change::ObserveDepth { at } => {
                 let legacy = selected(f.only_with);
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
@@ -1053,8 +1071,20 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 }
             }
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
+            Change::Hook { at, .. } if entry.is_some() && observe => p.hook_native_shared(
+                (f.offset + at) as u64, ranges, entry_and_legacy as *const () as u64, i as u32 | (entry.unwrap() << 16),
+            ).map(|_| ()),
             Change::Hook { at, handler } if observe => p.hook_native_shared((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
+            Change::EntryProbe { legacy: original } => {
+                let rva = f.offset as u64;
+                match (entry, original.as_ref().filter(|_| legacy)) {
+                    (Some(slot), Some(_)) => p.hook_native_shared(rva, ranges, entry_and_legacy as *const () as u64, i as u32 | (slot << 16)),
+                    (Some(slot), None) => p.hook_entry_probe(rva, ranges, slot),
+                    (None, Some(original)) => p.hook(rva, ranges, original.handler as usize as u64, i as u32),
+                    (None, None) => unreachable!(),
+                }.map(|_| ())
+            }
             Change::Observe { at, group, handler, legacy: original }
             | Change::ObserveShared { at, group, handler, legacy: original } => {
                 let rva = (f.offset + at) as u64;
@@ -1081,6 +1111,9 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Ok(()) => {}
             Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
         }
+    }
+    if entry_boot {
+        install_coarse_probes(p, ranges, &mut sites, true);
     }
     if observe_boot {
         let _ = NATIVE_SITES.set(sites);

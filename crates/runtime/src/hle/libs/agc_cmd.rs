@@ -19,7 +19,7 @@
 //! public sources, see docs/PROVENANCE.md); every writer here emits exactly that
 //! many bytes, and returns the address of its first packet (0 on failure).
 
-use super::agc::{alloc_dw, alloc_dw_observed, cb as cb_field, pm4_hdr};
+use super::agc::{alloc_dw, pm4_hdr};
 use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
@@ -130,12 +130,14 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     if emit_census() {
         EMITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if obs::capture(obs::group::CALLERS | obs::group::PACKETS) {
-        return emit_observed(cb, dw);
-    }
+    let gate = obs::probe::emit_gate();
+    let probe = if gate == 0 { None } else { probe_writer(gate, dw) };
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+    }
+    if let Some(probe) = probe {
+        probe.finish(p != 0);
     }
     p
 }
@@ -162,59 +164,18 @@ fn writer_kind(dw: &[u32]) -> (u64, Option<u64>) {
 }
 
 #[inline(never)]
-fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
-    let (kind, target) = writer_kind(dw);
-    let collect = obs::isolated(obs::group::CALLERS);
-    let counter = obs::CallerProbe::begin(collect);
-    let packets = obs::capture(obs::group::PACKETS);
-    let witness = if collect {
-        let witness = upper::callers(target);
-        if let Some(counter) = counter {
-            counter.finish(kind, witness.totals());
+fn probe_writer(gate: u32, dw: &[u32]) -> Option<obs::probe::Packet> {
+    if gate & obs::probe::CALLERS != 0 {
+        if let Some(counter) = obs::CallerProbe::begin(obs::diagnosing_callers()) {
+            let (kind, target) = writer_kind(dw);
+            counter.finish(kind, upper::callers(target).totals());
         }
-        witness
+    }
+    if gate & obs::probe::PACKETS != 0 {
+        obs::probe::Packet::begin(writer_kind(dw).0 as usize)
     } else {
-        upper::CallerWitness::unknown()
-    };
-    let (p, grew) = if packets { alloc_dw_observed(cb, dw.len() as u32) }
-        else { (alloc_dw(cb, dw.len() as u32), false) };
-    if p != 0 {
-        unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+        None
     }
-    if !packets {
-        return p;
-    }
-    let width = (dw.len() as u64).checked_mul(4).unwrap_or(U);
-    let (begin, end) = if p != 0 { (p, p.checked_add(width).unwrap_or(U)) } else { (U, U) };
-    let (parent, fields) = witness.span(cb, begin, end, kind, p != 0);
-    let id = obs::emit(Tag::Span, parent, fields);
-    if id == 0 && !obs::isolated(obs::group::PACKETS) {
-        return p;
-    }
-    witness.record(id);
-    let mut args = [U; 11];
-    args[0] = width;
-    let n = dw.len().min(args.len() - 1);
-    for (arg, &dword) in args[1..n + 1].iter_mut().zip(&dw[..n]) {
-        *arg = u64::from(dword);
-    }
-    obs::words(id, code::words::ARGUMENTS, &args[..n + 1]);
-    if !grew && p == 0 {
-        return p;
-    }
-    let (bottom, top) = upper::pair64(cb, cb_field::BOTTOM as i64);
-    upper::missing(id, witness.writer_rva, &[bottom, top]);
-    if grew {
-        let cursor = if p == 0 { upper::read64(cb, cb_field::CURSOR_UP as i64) } else { p };
-        obs::emit(Tag::Buffer, id, [cb, bottom, top, cursor, U, code::buffer::POST_GROW, witness.stack.token(), U]);
-    }
-    if p != 0 {
-        obs::emit(Tag::Buffer, id, [cb, bottom, top, end, U, code::buffer::ALLOC, witness.stack.token(), U]);
-        if kind == code::kind::DRAW || kind == code::kind::DISPATCH {
-            obs::emit(Tag::Gap, id, [code::upper::NO_ACTIVATION, witness.writer_rva, kind, U, U, begin, width, 1]);
-        }
-    }
-    p
 }
 
 fn private(cb: u64, compute: bool, operation: u32, args: &[u32]) -> u64 {
@@ -560,7 +521,7 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     if cmd == 0 {
         return ERR_INVALID;
     }
-    let observe = obs::capture(obs::group::PACKETS);
+    let observe = obs::capture(obs::group::TRANSLATION);
     let before = if observe { upper::pair32(cmd, 4) } else { (U, U) };
     let (low, high) = (lo(regs), hi(regs));
     unsafe {
@@ -578,7 +539,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
     if cmd == 0 {
         return ERR_INVALID;
     }
-    let observe = obs::capture(obs::group::PACKETS);
+    let observe = obs::capture(obs::group::TRANSLATION);
     if add {
         let p = unsafe { dw(cmd, 3) };
         let before = unsafe { *p };
@@ -855,12 +816,12 @@ sysv! {
     }
     fn sceAgcSetPacketPredication(packet: u64, predicate: u32) -> i32 {
         if packet == 0 { return ERR_INVALID; }
-        write_predication(packet, predicate, obs::capture(obs::group::PACKETS));
+        write_predication(packet, predicate, obs::capture(obs::group::TRANSLATION));
         OK
     }
     fn sceAgcSetRangePredication(start: u64, end: u64, predicate: u32) -> i32 {
         if start == 0 || end < start { return ERR_INVALID; }
-        let observe = obs::capture(obs::group::PACKETS);
+        let observe = obs::capture(obs::group::TRANSLATION);
         let mut p = start;
         while p < end {
             let h = write_predication(p, predicate, observe);
@@ -968,7 +929,7 @@ sysv! {
             *range = cmd + 4;
             *range.add(1) = count4 + 4;
         }
-        if obs::capture(obs::group::PACKETS) {
+        if obs::capture(obs::group::TRANSLATION) {
             if kind != 0 {
                 payload_query(cmd.checked_add(8).unwrap_or(U), count4);
             } else if (h >> 16) & 0x3fff != 0x3fff {
@@ -984,7 +945,7 @@ sysv! {
         if out.is_null() || cmd == 0 { return ERR_INVALID; }
         let addr = if kind != 0 { cmd + 8 } else { cmd + 4 };
         *out = addr;
-        if obs::capture(obs::group::PACKETS) {
+        if obs::capture(obs::group::TRANSLATION) {
             payload_query(addr, U);
         }
         OK

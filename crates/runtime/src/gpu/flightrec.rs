@@ -893,7 +893,12 @@ pub(crate) fn measurement_on() -> bool {
 
 #[inline]
 pub(crate) fn accepted_sequence() -> u64 {
-    MEASUREMENT.get().map_or(0, |m| m.acceptance_clock.load(Ordering::Acquire) / 2)
+    accepted_clock() / 2
+}
+
+#[inline]
+pub(crate) fn accepted_clock() -> u64 {
+    MEASUREMENT.get().map_or(0, |m| m.acceptance_clock.load(Ordering::Acquire))
 }
 
 pub(crate) fn accepted(sequence: u64) -> Option<AcceptedFlip> {

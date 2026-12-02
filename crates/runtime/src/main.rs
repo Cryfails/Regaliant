@@ -1084,7 +1084,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 }
             }
             "native" => {
-                const USAGE: &str = "usage: native reference on|off, native arm <label> 8, native stop, or native dump";
+                const USAGE: &str = "usage: native reference on|off, native arm <label> 8, native preflight hits|packets 8, native stop, or native dump";
                 match parts.next() {
                     Some("reference") => match (parts.next(), parts.next()) {
                         (Some("on"), None) => obs::reference(true),
@@ -1093,6 +1093,10 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     },
                     Some("arm") => match (parts.next(), parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next()) {
                         (Some(label), Some(flips), None) => obs::arm(label, flips),
+                        _ => Err(USAGE.into()),
+                    },
+                    Some("preflight") => match (parts.next(), parts.next(), parts.next()) {
+                        (Some(kind), Some("8"), None) => obs::preflight(kind),
                         _ => Err(USAGE.into()),
                     },
                     Some("stop") if parts.next().is_none() && obs::boot_level() != 0 => {
@@ -2499,6 +2503,21 @@ fn main() {
             }
             return;
         }
+        if first.as_deref() == Some(std::ffi::OsStr::new("--native-entry-calibrate")) {
+            let result = if args.next().is_none() {
+                patch::entry_calibration()
+            } else {
+                Err("usage: --native-entry-calibrate".into())
+            };
+            match result {
+                Ok(text) => print!("{text}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         // Separate Streamline loader check with no log, window or error popups.
         if first.as_deref() == Some(std::ffi::OsStr::new("--probe-streamline")) {
             unsafe {
@@ -2902,6 +2921,20 @@ This happens when other software takes that range. Restart the PC and try again.
             Err(e) => {
                 error!("relocating {} failed: {e}", m.name);
                 fatal_exit(EXIT_START, "link failure");
+            }
+        }
+    }
+    if gpu::native_observe::caller_boot() {
+        let image = unsafe { std::slice::from_raw_parts(eboot.base as *const u8, eboot.image_size as usize) };
+        let view = ehframe::Image { base: eboot.base, bytes: image };
+        let ranges = eboot.eh_frame_hdr
+            .ok_or_else(|| "the title has no function index".to_owned())
+            .and_then(|(hdr, _)| ehframe::function_ranges(&view, hdr - eboot.base));
+        match ranges {
+            Ok(ranges) => gpu::native_observe::upper::prepare_callers(eboot.base, image, &ranges),
+            Err(e) => {
+                error!("native caller diagnosis requires the original function index: {e}");
+                fatal_exit(EXIT_START, "native caller index unavailable");
             }
         }
     }

@@ -20,6 +20,7 @@ pub mod scout;
 pub mod slotcensus;
 pub mod hitch;
 pub(crate) mod native_observe;
+pub(crate) mod native_pass;
 use native_observe as obs;
 pub mod runprobe;
 pub mod runcensus;
@@ -40,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 313] = [
+    static ALL: [Tunable; 314] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -354,6 +355,7 @@ pub mod tune {
     Tunable { name: "core2_rcs", env: "DS_CORE2_RCS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_observe", env: "DS_NATIVE_OBSERVE", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_observe_mask", env: "DS_NATIVE_OBSERVE_MASK", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "native_pass", env: "DS_NATIVE_PASS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -389,6 +391,10 @@ pub mod tune {
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
+        if t.name == "native_pass" {
+            let value = super::native_pass::initial_value();
+            return t.value.compare_exchange(UNSET, value, Ordering::Relaxed, Ordering::Relaxed).err().unwrap_or(value);
+        }
         let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse::<u64>().ok())
             .filter(|&v| observer_value_valid(t.name, v)).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
@@ -770,6 +776,15 @@ pub mod tune {
     #[inline]
     pub fn native_observe_mask() -> u64 {
         get(312)
+    }
+
+    #[inline(always)]
+    pub fn native_pass() -> u64 {
+        get(313)
+    }
+
+    pub(super) fn store_native_pass(value: u64) {
+        ALL[313].value.store(value, Ordering::Relaxed);
     }
 
     pub(super) fn store_native_observe_mask(value: u64) {
@@ -3420,6 +3435,7 @@ pub mod tune {
     /// Sets a switch by name; false if unknown.
     pub fn set(name: &str, v: u64) -> bool {
         match name {
+            "native_pass" => return super::native_pass::set_level(v).is_ok(),
             "native_observe" => return super::native_observe::set_level(v),
             "native_observe_mask" => return super::native_observe::set_mask(v),
             _ => {}
@@ -3438,6 +3454,10 @@ pub mod tune {
     /// mode's own defaults, which A/Bs can still override). False: no such
     /// switch.
     pub fn set_default(name: &str, v: u64) -> bool {
+        if name == "native_pass" {
+            return super::native_pass::valid_level(v)
+                && set(name, super::native_pass::default_value(v));
+        }
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
                 if matches!(name, "native_observe" | "native_observe_mask") {

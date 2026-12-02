@@ -8349,6 +8349,9 @@ impl Cp {
             return false;
         }
         let Some(mut e) = self.exec.take() else { return false };
+        if self.rcs_cls {
+            super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+        }
         let taken = e.dispatch_gpu_indirect(self, args, initiator);
         self.exec = Some(e);
         taken
@@ -8375,6 +8378,9 @@ impl Cp {
         }
         let mut e = self.exec.take().unwrap();
         super::xwait::note_command(&self.name);
+        if self.rcs_cls {
+            super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+        }
         e.dispatch(self, groups, initiator);
         self.exec = Some(e);
         self.split_if_due();
@@ -8608,6 +8614,9 @@ impl Cp {
         e.draw_same = same;
         e.draw_same_ctx = same_ctx;
         e.ps_epoch = self.ps_epoch;
+        if self.rcs_cls {
+            super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+        }
         self.last_draw = e.draw(self, args);
         self.exec = Some(e);
         self.split_if_due();
@@ -8683,6 +8692,9 @@ impl Cp {
                     let _ = self.take_ahead();
                     self.repeat_ok = true;
                     self.split_if_due();
+                    if self.rcs_cls {
+                        super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                    }
                     idraw_part(2, laps);
                     return std::borrow::Cow::Borrowed("drawn (repeating the draw before)");
                 }
@@ -8695,9 +8707,15 @@ impl Cp {
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
             self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, card: None });
+            if self.rcs_cls {
+                super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+            }
             return std::mem::take(&mut self.last_draw);
         }
         self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
+        if self.rcs_cls {
+            super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+        }
         std::mem::take(&mut self.last_draw)
     }
 
@@ -9684,6 +9702,9 @@ impl Cp {
             self.repeat_ok = false;
             REPEAT_ENDS[(opcode & 0xFF) as usize].fetch_add(1, Ordering::Relaxed);
         }
+        if self.rcs_cls {
+            super::core2::rcsc::lap(super::core2::rcsc::C_LOOP);
+        }
         match opcode {
             op::NOP => {
                 if n >= 2 && p(0) == DS_MAGIC {
@@ -9750,7 +9771,19 @@ impl Cp {
                 let mut multi: Option<std::borrow::Cow<'static, str>> = None;
                 let mut indirect: Option<String> = None;
                 // (Core2, `tune core2_ind`: the card reads the record; nothing is read here.)
-                let (card_single, card_drawn) = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { self.ind_card_single(opcode, p) } else { (None, None) };
+                let (card_single, card_drawn) = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
+                    // (Lane RCS2: the arm's front closes before the indirect arguments begin.)
+                    if self.rcs_cls {
+                        super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+                    }
+                    let r = self.ind_card_single(opcode, p);
+                    if self.rcs_cls {
+                        super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                    }
+                    r
+                } else {
+                    (None, None)
+                };
                 let was_card = card_single.is_some();
                 if card_drawn.is_some() {
                     multi = card_drawn;
@@ -9785,6 +9818,9 @@ impl Cp {
                             super::core2::ind::count(super::core2::ind::I_CPU_READS);
                         }
                         self.sync_reads_ind(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })], IAS_SINGLE);
+                        if self.rcs_cls {
+                            super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                        }
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
                         // The CP hands the base vertex and start instance to the
@@ -9821,6 +9857,9 @@ impl Cp {
                             }
                             let sz = self.index_size();
                             let ok = sz.is_some() && self.cpu_args_base_ok(vtx_loc, inst_loc);
+                            if self.rcs_cls {
+                                super::core2::rcsc::lap(super::core2::rcsc::C_IND);
+                            }
                             idraw_part(1, laps);
                             if let Some(s) = sz {
                                 ia_index(w[0], self.index_count, s);

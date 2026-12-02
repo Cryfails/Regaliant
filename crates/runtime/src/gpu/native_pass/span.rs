@@ -1562,6 +1562,21 @@ pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
     CLOSED_PENDING.load(Acquire) != 0
 }
 
+pub(super) fn accepted_extents(buffers: &[(u64, u32)], entries: &[SubmitEntry]) -> Vec<(usize, u32, Range<u64>)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let i = entry.accepted? as usize;
+            let &(base, dw) = buffers.get(i)?;
+            if entry.address != base || entry.words != dw {
+                return None;
+            }
+            let end = base.checked_add(u64::from(dw) * 4)?;
+            (end > base).then_some((i, entry.original, base..end))
+        })
+        .collect()
+}
+
 pub(in crate::gpu) fn seal_submission(
     queue: u32,
     buffers: &[(u64, u32)],
@@ -1576,18 +1591,7 @@ pub(in crate::gpu) fn seal_submission(
     let _cost = TickPair::start(Group::SealSubmit);
     let reset = OPEN_RESET.load(Acquire);
     let mapping = MAP_GEN.load(Acquire);
-    let accepted: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            let i = entry.accepted? as usize;
-            let &(base, dw) = buffers.get(i)?;
-            if entry.address != base || entry.words != dw {
-                return None;
-            }
-            let end = base.checked_add(u64::from(dw) * 4)?;
-            (end > base).then_some((i, entry.original, base..end))
-        })
-        .collect();
+    let accepted = accepted_extents(buffers, entries);
     let mut spans = Vec::new();
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
@@ -1685,24 +1689,7 @@ pub(in crate::gpu) fn seal_submission(
         return Vec::new();
     }
     spans.sort_unstable_by_key(|span| (span.accepted_ordinal, span.walk.bytes.start));
-    let mut start = 0;
-    let mut exclusive = vec![true; spans.len()];
-    while start < spans.len() {
-        let first = &spans[start];
-        let mut top = first.walk.bytes.end;
-        let mut end = start + 1;
-        while let Some(next) = spans.get(end).filter(|next| {
-            next.accepted_ordinal == first.accepted_ordinal && next.walk.bytes.start < top
-        }) {
-            top = top.max(next.walk.bytes.end);
-            end += 1;
-        }
-        if end > start + 1 {
-            exclusive[start..end].fill(false);
-        }
-        start = end;
-    }
-    let mut flags = exclusive.into_iter();
+    let mut flags = exclusive_spans(&spans).into_iter();
     spans.retain(|span| {
         let keep = flags.next().unwrap_or(false);
         if !keep {
@@ -1723,6 +1710,43 @@ pub(in crate::gpu) fn seal_submission(
     book.count(SEALED, spans.iter().filter(|span| span.walk.construction.is_none()).count() as u64);
     book.count(FIELD_SCOPES, field_scopes as u64);
     spans
+}
+
+pub(super) fn exclusive_spans(spans: &[Sealed]) -> Vec<bool> {
+    let mut start = 0;
+    let mut exclusive = vec![true; spans.len()];
+    while start < spans.len() {
+        let first = &spans[start];
+        let mut top = first.walk.bytes.end;
+        let mut end = start + 1;
+        while let Some(next) = spans.get(end).filter(|next| {
+            next.accepted_ordinal == first.accepted_ordinal && next.walk.bytes.start < top
+        }) {
+            top = top.max(next.walk.bytes.end);
+            end += 1;
+        }
+        if end > start + 1 {
+            exclusive[start..end].fill(false);
+        }
+        start = end;
+    }
+    exclusive
+}
+
+#[cfg(test)]
+pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, bytes: Range<u64>,
+    digest: handover::Digest, attempt: Option<handover::Attempt>,
+) -> Sealed {
+    Sealed {
+        original_ordinal: original, accepted_ordinal: ordinal, accepted, edited: false, writer_end: 0,
+        digest: Some(digest),
+        walk: Closed {
+            id: WalkId { epoch: 0, producer: 2, activation: serial() }, attempt, bytes,
+            construction: None, predicted: None, sample: None, issues: Vec::new(),
+            issues_full: false, members: 0, edited: false, data: DataRanges::default(),
+            writer_start: 0, mapping: 0, reset: 0,
+        },
+    }
 }
 
 pub(in crate::gpu) fn finalize_submission(spans: &mut Vec<Sealed>) {

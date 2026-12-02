@@ -561,6 +561,14 @@ impl Occurrence {
     }
 
     pub(in crate::gpu) fn resolve_at_entry<'a>(&mut self, queue: u32, sequence: u64, expected: impl FnOnce(Range<u64>) -> Result<Option<&'a [u32]>, HashError>) {
+        self.resolve_with(queue, sequence, |digest, range, counts| {
+            expected(range.clone()).and_then(|image| digest.compare(range, image, counts))
+        });
+    }
+
+    fn resolve_with(&mut self, queue: u32, sequence: u64,
+        compare: impl FnOnce(&Digest, Range<u64>, Option<&HashCounts>) -> Result<bool, HashError>,
+    ) {
         if !self.known || self.submission.queue != queue || self.submission.sequence != sequence || self.invocation == 0 {
             self.refuse(Refusal::UnknownReplay);
             return;
@@ -568,7 +576,7 @@ impl Occurrence {
         let span = &self.submission.spans[self.next];
         let range = span.walk.bytes.clone();
         let counts = self.disposition.as_ref().map(|attempt| &attempt.score.marker_hash);
-        let result = expected(range.clone()).and_then(|image| span.digest.as_ref().unwrap().compare(range, image, counts));
+        let result = compare(span.digest.as_ref().unwrap(), range, counts);
         let _split = self.split_time();
         match result {
             Ok(true) => {
@@ -591,5 +599,286 @@ impl Drop for Occurrence {
         for span in &self.submission.spans[self.next..self.end] {
             if let Some(attempt) = &span.walk.attempt { attempt.ack(); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::span::{SubmitEntry, accepted_extents, exclusive_spans, fixture_marker};
+    use crate::gpu::{GFX, cp::planner_packet_fits};
+
+    const BASE: u64 = 0x1000;
+    const NOP: u32 = 0x80000000;
+    const STATE: u32 = 0xc0016900;
+    const DRAW: u32 = 0xc0012d00;
+    const DISPATCH: u32 = 0xc0031500;
+
+    fn construction(generation: u64) -> Construction {
+        Construction { object: 0x8000, begin: BASE, end: BASE + 0x1000,
+            construction: generation, backing: generation, capture: 1, mapping: 1, invalidated: 0 }
+    }
+
+    fn hash_words(words: &[u32], range: Range<u64>, image: Option<&[u32]>) -> Result<u64, HashError> {
+        hash(range, image, |at, out| {
+            let from = ((at - BASE) / 4) as usize;
+            let values = words.get(from..from + out.len() / 4).ok_or(HashError::Unreadable)?;
+            for (dst, word) in out.chunks_exact_mut(4).zip(values) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            Ok(())
+        })
+    }
+
+    fn marker(words: &[u32], range: Range<u64>, score: &Arc<Score>) -> super::super::span::Sealed {
+        let digest = Digest {
+            value: hash_words(words, range.clone(), None).unwrap(),
+            bytes: range.end - range.start, mapping: 1, construction: construction(1),
+            _published: Published::new(),
+        };
+        fixture_marker(2, 0, BASE..BASE + words.len() as u64 * 4, range, digest,
+            Some(Attempt::with_score(score.clone())))
+    }
+
+    fn submit(spans: Vec<super::super::span::Sealed>) -> Arc<Submitted> {
+        Arc::new(Submitted { queue: GFX, sequence: 7, entries: Box::new([]), spans: spans.into_boxed_slice() })
+    }
+
+    fn test_score() -> Arc<Score> {
+        Arc::new(Score { epoch: 1, ..Score::default() })
+    }
+
+    fn compare_fixture(occurrence: &mut Occurrence, words: &[u32], image: Option<&[u32]>) {
+        occurrence.reached();
+        occurrence.resolve_with(GFX, 7, |digest, range, _| {
+            hash_words(words, range, image).map(|value| value == digest.value)
+        });
+    }
+
+    #[test]
+    fn completed_hle_storage_operations_carry_the_exact_range() {
+        let mut book = ConstructionBook::new();
+        let id = construction(1);
+        book.intent(id);
+        let mut bytes = [0, 0, 0, 0, NOP];
+        bytes[1..3].copy_from_slice(&[123, 456]);
+        book.complete_write(None, BASE + 4, 8, WriteOp::Address, 0);
+        bytes[3] = 10;
+        book.complete_write(None, BASE + 12, 4, WriteOp::CountSet, 0);
+        bytes[3] += 5;
+        book.complete_write(None, BASE + 12, 4, WriteOp::CountAdd, 0);
+        bytes[4] = 0xc0000000;
+        book.complete_write(Some(id.object), BASE + 16, 4, WriteOp::PacketCopy, 0);
+        book.complete_write(Some(id.object + 1), BASE + 16, 4, WriteOp::PacketCopy, 0);
+        book.complete_write(None, BASE + 16, 0, WriteOp::Address, 0);
+        let receipts: Vec<_> = book.receipts.iter().map(|r| (r.id, r.start, r.end, r.op)).collect();
+        assert_eq!(receipts, [
+            (id, BASE + 4, BASE + 12, WriteOp::Address),
+            (id, BASE + 12, BASE + 16, WriteOp::CountSet),
+            (id, BASE + 12, BASE + 16, WriteOp::CountAdd),
+            (id, BASE + 16, BASE + 20, WriteOp::PacketCopy),
+        ]);
+        assert!(book.receipts.iter().zip(book.receipts.iter().skip(1)).all(|(a, b)| a.sequence < b.sequence));
+        assert_eq!(book.confirm(id.object, id.begin..id.end, 1, 0), Some(id));
+        let score = test_score();
+        let submission = submit(vec![marker(&bytes, BASE..BASE + 20, &score)]);
+        let mut occurrence = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        compare_fixture(&mut occurrence, &bytes, None);
+        occurrence.finish();
+        assert_eq!(score.handed_over.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn hard_boundaries_survive_same_address_reuse_and_filtered_submit() {
+        let mut book = ConstructionBook::new();
+        let first = construction(2);
+        let second = construction(3);
+        book.intent(first);
+        assert_eq!(book.confirm(first.object, first.begin..first.end, 1, 0), Some(first));
+        book.intent(second);
+        assert!(!book.contains(first));
+        assert_eq!(book.confirm(first.object, first.begin..first.end, 2, 0), None);
+        assert_eq!(book.confirm(first.object, first.begin..first.end, 1, 0), Some(second));
+        book.retire(second.object);
+        assert!(!book.contains(second));
+        let entries = [
+            SubmitEntry { address: 0, words: 0, original: 0, accepted: None },
+            SubmitEntry { address: 0, words: 4, original: 1, accepted: None },
+            SubmitEntry { address: BASE, words: 8, original: 2, accepted: Some(0) },
+        ];
+        assert_eq!(accepted_extents(&[(BASE, 8)], &entries), [(0, 2, BASE..BASE + 32)]);
+        let words = [NOP; 8];
+        let score = test_score();
+        let mut spans = vec![marker(&words, BASE..BASE + 8, &score), marker(&words, BASE + 8..BASE + 16, &score)];
+        assert_eq!(exclusive_spans(&spans), [true, true]);
+        spans.insert(0, marker(&words, BASE..BASE + 12, &score));
+        assert_eq!(exclusive_spans(&spans), [false, false, false]);
+    }
+
+    #[test]
+    fn retained_pointer_and_preseal_fill_need_no_write_receipt() {
+        for filled in [false, true] {
+            let score = test_score();
+            let mut words = [STATE, 0, 4];
+            if filled { words[2] = 9; }
+            let submission = submit(vec![marker(&words, BASE..BASE + 12, &score)]);
+            let mut occurrence = Occurrence::new(&submission, 0, BASE, true).unwrap();
+            compare_fixture(&mut occurrence, &words, None);
+            assert_eq!(occurrence.boundary(), Some(BASE + 12));
+            occurrence.finish();
+            assert_eq!(score.hash_equal.load(Relaxed), 1);
+            assert_eq!(score.handed_over.load(Relaxed), 1);
+            assert_eq!(score.reasons[Refusal::LateFill as usize].load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn changed_header_payload_and_execution_image_refuse_at_the_entry() {
+        for change in [0, 2, 3, 4] {
+            let sealed = [STATE, 0, 4, NOP, NOP];
+            let score = test_score();
+            let submission = submit(vec![marker(&sealed, BASE..BASE + 12, &score)]);
+            let mut live = sealed;
+            let mut fetched = sealed;
+            if change == 4 { fetched[2] ^= 1; }
+            else { live[change] ^= 1 << 16; }
+            let mut occurrence = Occurrence::new(&submission, 0, BASE, true).unwrap();
+            let image = (change == 4).then_some(&fetched[..3]);
+            compare_fixture(&mut occurrence, &live, image);
+            assert_eq!(score.sealed.load(Relaxed), 1);
+            if change == 3 {
+                assert_eq!(occurrence.boundary(), Some(BASE + 12));
+                occurrence.finish();
+                assert_eq!(score.handed_over.load(Relaxed), 1);
+            } else {
+                assert_eq!(occurrence.boundary(), None);
+                assert_eq!(score.handed_over.load(Relaxed), 0);
+                assert_eq!(score.reasons[Refusal::ChangedAfterSeal as usize].load(Relaxed), 1);
+                assert_eq!(live[0], if change == 0 { STATE ^ (1 << 16) } else { STATE });
+            }
+        }
+        assert_eq!(hash_words(&[STATE], BASE..BASE + 12, None), Err(HashError::Unreadable));
+        assert_eq!(hash_words(&[STATE], BASE + 1..BASE + 4, None), Err(HashError::InvalidRange));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Header(u64),
+        PrefixSettled,
+        Decide(u64),
+        ExitSettled(u64),
+        Draw(u32),
+        Dispatch(u32),
+    }
+
+    fn fake_record(words: &[u32], submission: Option<&Arc<Submitted>>) -> Vec<Event> {
+        let mut log = Vec::new();
+        let mut occurrence = submission.and_then(|submission| Occurrence::new(submission, 0, BASE, true));
+        let end = BASE + words.len() as u64 * 4;
+        let mut at = BASE;
+        let mut state = 0;
+        let mut prefix = true;
+        while at <= end {
+            if let Some(marker) = &mut occurrence {
+                marker.advance_past(at);
+                if marker.boundary() == Some(at) && marker.inside() {
+                    log.push(Event::ExitSettled(at));
+                    marker.finish();
+                }
+                if marker.boundary() == Some(at) {
+                    if prefix {
+                        log.push(Event::PrefixSettled);
+                        prefix = false;
+                    }
+                    log.push(Event::Decide(at));
+                    compare_fixture(marker, words, None);
+                }
+            }
+            if at == end { break; }
+            log.push(Event::Header(at));
+            let i = ((at - BASE) / 4) as usize;
+            let header = words[i];
+            match header {
+                STATE => state = words[i + 2],
+                DRAW => log.push(Event::Draw(state)),
+                DISPATCH => log.push(Event::Dispatch(state)),
+                _ => {}
+            }
+            at += if header == NOP { 4 } else { 4 * (u64::from((header >> 16) & 0x3fff) + 2) };
+        }
+        log
+    }
+
+    #[test]
+    fn recorder_settles_touching_and_buffer_end_markers_in_legacy_order() {
+        let words = [NOP, STATE, 0, 42, DRAW, 0, 0, DISPATCH, 0, 0, 0, 0];
+        let entry = BASE + 4;
+        let end = BASE + 48;
+        let score = test_score();
+        let submission = submit(vec![
+            marker(&words, entry..BASE + 16, &score),
+            marker(&words, BASE + 16..BASE + 28, &score),
+            marker(&words, BASE + 28..end, &score),
+        ]);
+        assert!(planner_packet_fits(entry, end, STATE));
+        assert!(!planner_packet_fits(entry, entry, STATE));
+        assert!(!planner_packet_fits(entry, BASE + 12, STATE));
+        assert!(!planner_packet_fits(entry, end, 0xc0003800)); // Short multi-draw payload.
+        let marked = fake_record(&words, Some(&submission));
+        assert_eq!(marked, [
+            Event::Header(BASE), Event::PrefixSettled, Event::Decide(entry),
+            Event::Header(entry), Event::ExitSettled(BASE + 16), Event::Decide(BASE + 16),
+            Event::Header(BASE + 16), Event::Draw(42), Event::ExitSettled(BASE + 28),
+            Event::Decide(BASE + 28), Event::Header(BASE + 28), Event::Dispatch(42), Event::ExitSettled(end),
+        ]);
+        let ordinary = fake_record(&words, None);
+        let effects: Vec<_> = marked.into_iter().filter(|event| matches!(event, Event::Header(_) | Event::Draw(_) | Event::Dispatch(_))).collect();
+        assert_eq!(effects, ordinary);
+        assert_eq!(score.handed_over.load(Relaxed), 3);
+        assert_eq!(score.pending.load(Acquire), 0);
+    }
+
+    #[test]
+    fn replay_and_helper_overlap_receipts_settle_once() {
+        let words = [NOP; 3];
+        let score = test_score();
+        let range = BASE + 4..BASE + 12;
+        let submission = submit(vec![marker(&words, range.clone(), &score)]);
+        let mut interior = Occurrence::new(&submission, 0, range.start + 4, false).unwrap();
+        assert!(interior.boundary().is_none());
+        interior.invalidate();
+        let mut overlap = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        overlap.reached();
+        overlap.refuse(Refusal::OverlappingHelper);
+        let mut first = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        // Settle returned to an earlier cursor, then back to entry.
+        first.advance_past(BASE);
+        assert_eq!(first.boundary(), Some(range.start));
+        compare_fixture(&mut first, &words, None);
+        assert!(first.matches(&submission, 0));
+        first.advance_past(range.start + 4);
+        assert_eq!(first.boundary(), Some(range.end));
+        first.finish();
+        let mut replay = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        assert_ne!(first.invocation, replay.invocation);
+        compare_fixture(&mut replay, &words, None);
+        replay.finish();
+        assert_eq!(score.sealed.load(Relaxed), 3);
+        assert_eq!(score.handed_over.load(Relaxed), 2);
+        assert_eq!(score.reasons[Refusal::OverlappingHelper as usize].load(Relaxed), 1);
+        assert_eq!(score.pending.load(Acquire), 0);
+    }
+
+    #[test]
+    fn report_exact_fields_and_unavailable_denominators() {
+        let score = test_score();
+        let mut result = String::new();
+        score.render(&mut result, 0, 10_000_000);
+        for tag in ["HANDOVER", "SPLIT", "HASH"] {
+            assert_eq!(result.lines().filter(|row| row.starts_with(&format!("NPASS {tag} label=S epoch=1 "))).count(), 1);
+        }
+        assert!(result.contains("late_fill=0 nesting=0 unknown_replay=0 changed_after_seal=0 pending=0"));
+        assert!(result.contains("split_us_per_flip=unavailable split_us_per_handover=unavailable"));
+        assert!(result.contains("seal_us_per_flip=unavailable marker_us_per_flip=unavailable hash_us_per_flip=unavailable"));
     }
 }

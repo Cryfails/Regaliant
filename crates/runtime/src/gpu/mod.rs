@@ -4766,10 +4766,10 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     let scout_bufs = (queue_id == GFX && (tune::ingest_scout() != 0 || tune::core2() != 0)).then(|| buffers.clone());
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
-    let mut native = native.map(|entries| {
+    let mut native = native.and_then(|entries| {
         let spans = native_pass::span::seal_submission(queue_id, &buffers, &entries);
-        Arc::new(native_pass::span::Submitted { queue: queue_id, sequence: 0,
-            entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice() })
+        (!spans.is_empty()).then(|| Arc::new(native_pass::span::Submitted { queue: queue_id, sequence: 0,
+            entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice() }))
     });
     let mut g = q.pending.lock();
     if throttle() {

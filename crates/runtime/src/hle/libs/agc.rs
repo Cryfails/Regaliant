@@ -60,7 +60,6 @@ fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
             a.saturating_sub(rd32(b + cb::RESERVED_DW) as u64)
         };
         if (n as u64) > avail(buf) {
-            crate::gpu::native_pass::grow_attempt(buf);
             let callback = rd64(buf + cb::CALLBACK);
             if callback == 0 {
                 crate::error!("agc: command buffer {buf:#x} full ({} dwords requested) and no grow callback", n);

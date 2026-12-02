@@ -573,6 +573,9 @@ impl Window {
                 &mut out, self.label, self.epoch, self.intervals as u64,
                 |field| delta(FIXED_CUT + super::span::FAM2_BASE + field), delta(0),
             );
+            for table in super::tables::table_sizes() {
+                let _ = writeln!(&mut out, "{}", table.line());
+            }
         }
         out
     }

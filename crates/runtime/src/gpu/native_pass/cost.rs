@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::report::timing_armed;
+use super::report::{scored_epoch, timing_armed};
 use crate::gpu::flightrec::{frequency_hz, now};
 
 #[derive(Clone, Copy)]
@@ -20,6 +20,8 @@ pub(crate) enum Group {
     BindingReceipt,
     BatchReceipt,
     Comparison,
+    Predict,
+    WitnessSeal,
     FamilyDecode,
     FlipAccept,
     FlipCut,
@@ -30,23 +32,44 @@ pub(crate) enum Group {
 const NAMES: [&str; Group::FlipShown as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "binding_receipt", "batch_receipt",
-    "comparison", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
+    "comparison", "predict", "witness_seal", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 6;
 const DATA_BASE: usize = EXIT_BASE + 4;
-pub(super) const FIELDS: usize = DATA_BASE + 3;
+const PREDICT_MEMBERS: usize = DATA_BASE + 3;
+pub(super) const FIELDS: usize = PREDICT_MEMBERS + 1;
 static TOTALS: [AtomicU64; FIELDS] = [const { AtomicU64::new(0) }; FIELDS];
+
+// The high word identifies the scored window, the low word holds its maximum.
+static MAXIMA: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+pub(super) fn arm(epoch: u64) {
+    for maximum in &MAXIMA {
+        maximum.store(epoch << 32, Relaxed);
+    }
+}
+
+fn update_max(prior: u64, epoch: u64, ticks: u64) -> Option<u64> {
+    let ticks = ticks.min(u64::from(u32::MAX));
+    (epoch != 0 && prior >> 32 == epoch && u64::from(prior as u32) < ticks)
+        .then_some((epoch << 32) | ticks)
+}
 
 pub(crate) struct TickPair {
     group: Group,
     start: u64,
+    epoch: u64,
 }
 
 impl TickPair {
     #[inline]
     pub(crate) fn start(group: Group) -> Option<Self> {
-        timing_armed().then(|| Self { group, start: now() })
+        timing_armed().then(|| Self {
+            group,
+            epoch: scored_epoch().unwrap_or(0),
+            start: now(),
+        })
     }
 }
 
@@ -56,6 +79,14 @@ impl Drop for TickPair {
         let field = 2 * self.group as usize;
         TOTALS[field].fetch_add(1, Relaxed);
         TOTALS[field + 1].fetch_add(elapsed, Relaxed);
+        let maximum = &MAXIMA[self.group as usize];
+        if update_max(maximum.load(Relaxed), self.epoch, elapsed).is_some()
+            && scored_epoch() == Some(self.epoch)
+        {
+            let _ = maximum.fetch_update(Relaxed, Relaxed, |prior| {
+                update_max(prior, self.epoch, elapsed)
+            });
+        }
     }
 }
 
@@ -147,21 +178,61 @@ pub(super) fn pair_ticks_per_hit() -> f64 {
     now().saturating_sub(start).saturating_sub(empty) as f64 / f64::from(PAIRS)
 }
 
+pub(super) fn note_predict_members(members: u64) {
+    TOTALS[PREDICT_MEMBERS].fetch_add(members, Relaxed);
+}
+
+fn sample_means(
+    hz: u64, sampled: u64, predict_ticks: u64, witness_ticks: u64, members: u64,
+) -> (f64, f64, f64) {
+    if sampled == 0 || hz == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let each = sampled as f64;
+    let us_per_tick = 1_000_000.0 / hz as f64;
+    (
+        predict_ticks as f64 / each * us_per_tick,
+        witness_ticks as f64 / each * us_per_tick,
+        members as f64 / each,
+    )
+}
+
+pub(super) struct WindowCost {
+    pub(super) epoch: u64,
+    pub(super) flips: usize,
+    pub(super) sampled: u64,
+    pub(super) pair_ticks: f64,
+    pub(super) report_ticks: u64,
+}
+
 pub(super) fn render(
-    out: &mut String, label: &str, flips: usize, pair_ticks: f64,
-    delta: impl Fn(usize) -> Option<u64>,
+    out: &mut String, label: &str, window: WindowCost, delta: impl Fn(usize) -> Option<u64>,
 ) {
+    let WindowCost { epoch, flips, sampled, pair_ticks, report_ticks } = window;
+    let hz = frequency_hz();
+    let group_ticks = |group| delta(2 * group as usize + 1).unwrap_or(0);
+    let predict_ticks = group_ticks(Group::Predict);
+    let witness_ticks = [
+        Group::WitnessSeal, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
+        Group::BindingReceipt, Group::BatchReceipt, Group::Comparison,
+    ].into_iter().map(group_ticks).sum::<u64>();
+    let (predict_us, witness_us, members) = sample_means(
+        hz, sampled, predict_ticks, witness_ticks + report_ticks,
+        delta(PREDICT_MEMBERS).unwrap_or(0),
+    );
     for (i, name) in NAMES.iter().enumerate() {
         let pair = delta(2 * i).zip(delta(2 * i + 1)).filter(|_| flips != 0);
         let (hits, ticks) = pair.unwrap_or_default();
         let per_flip = if flips != 0 {
-            ticks as f64 * 1_000_000.0 / frequency_hz() as f64 / flips as f64
+            ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64
         } else {
             0.0
         };
         let cut = u8::from(pair.is_some());
+        let max = MAXIMA[i].load(Relaxed);
+        let max_ticks = if max >> 32 == epoch { max as u32 } else { 0 };
         let _ = write!(out,
-            "NPASS COST label={label} group={name} hits={hits} ticks={ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
+            "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
         if i <= Group::WalkExit as usize {
             let reads = delta(READ_BASE + 2 * i).unwrap_or(0);
             let read_ticks = delta(READ_BASE + 2 * i + 1).unwrap_or(0);
@@ -176,10 +247,30 @@ pub(super) fn render(
             let _ = write!(out, " reads={reads} read_ticks={read_ticks} class2_bytes={bytes} class2_ranges={ranges} class2_skipped={skipped}");
         }
         if i == Group::WalkExit as usize {
+            let _ = write!(out, " predict_us={predict_us:.3} witness_us={witness_us:.3} members={members:.3} predict_ticks={predict_ticks} witness_ticks={witness_ticks} report_ticks={report_ticks}");
             for (j, key) in ["match_ticks", "input_ticks", "writer_ticks", "publish_ticks"].iter().enumerate() {
                 let _ = write!(out, " {key}={}", delta(EXIT_BASE + j).unwrap_or(0));
             }
         }
         out.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_costs_use_sampled_walks_and_raw_tick_frequency() {
+        assert_eq!(sample_means(10_000_000, 4, 400, 800, 60), (10.0, 20.0, 15.0));
+        assert_eq!(sample_means(10_000_000, 0, 400, 800, 60), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_maximum_cannot_cross_epochs_or_go_backwards() {
+        let value = (2 << 32) | 12;
+        assert_eq!(update_max(value, 2, 17), Some((2 << 32) | 17));
+        assert_eq!(update_max(value, 2, 10), None);
+        assert_eq!(update_max(value, 1, 17), None);
     }
 }

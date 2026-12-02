@@ -1022,8 +1022,10 @@ fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
 #[unsafe(naked)]
 unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u64 {
     std::arch::naked_asm!(
-        "test dword ptr [rip + {gate}], {witnesses}",
-        "jz 2f",
+        "mov eax, dword ptr [rip + {gate}]",
+        "and eax, {witnesses}",
+        "cmp eax, {witnesses}",
+        "jne 2f",
         "mov rax, qword ptr [rip + {caller}]",
         "cmp [rsp], rax",
         "jne 2f",
@@ -1032,7 +1034,7 @@ unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u
         "2:",
         "jmp {original}",
         gate = sym crate::gpu::native_pass::GATE,
-        witnesses = const crate::gpu::native_pass::WITNESSES,
+        witnesses = const { crate::gpu::native_pass::WITNESSES | crate::gpu::native_pass::ADMISSION },
         caller = sym crate::gpu::native_pass::INDEXED_ISSUE_RETURN,
         identified = sym draw_index_indirect_identified,
         original = sym sceAgcDcbDrawIndexIndirect,

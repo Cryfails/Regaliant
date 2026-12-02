@@ -365,8 +365,10 @@ fn stronger(a: Outcome, b: Outcome) -> Outcome {
     }
 }
 
-pub(super) fn render(epoch: u64, rows: &mut String) {
+pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
+    let start = crate::gpu::flightrec::now();
     let counts = drain(epoch);
+    let report_ticks = crate::gpu::flightrec::now().saturating_sub(start);
     let _ = write!(
         rows,
         "NPASS LOWER epoch={epoch} issued={} zero_record={} executed={} with_issued={} upper_unmatched={} lower_unmatched={} incomplete={} pending={} drops={} discarded={} failed={} report_full={} extra_invocations={}",
@@ -437,6 +439,7 @@ pub(super) fn render(epoch: u64, rows: &mut String) {
             );
         }
     }
+    report_ticks
 }
 
 #[cfg(test)]

@@ -71,6 +71,30 @@ pub(in crate::gpu) struct IndirectOperands {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum PixelFallback {
+    None,
+    Fired,
+    Inherited,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct PipelineEvidence {
+    pub(in crate::gpu) key: crate::gpu::exec::draw::GfxKey,
+    pub(in crate::gpu) blend: [u32; 8],
+    pub(in crate::gpu) write_masks: u32,
+    pub(in crate::gpu) fallback: PixelFallback,
+}
+
+impl PipelineEvidence {
+    pub(in crate::gpu) fn inherited(mut self) -> Self {
+        if self.fallback == PixelFallback::Fired {
+            self.fallback = PixelFallback::Inherited;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) index: Option<(u64, u32)>,
     pub(in crate::gpu) vertex: Option<u64>,
@@ -81,6 +105,7 @@ pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) pixel_translation: Option<u64>,
     pub(in crate::gpu) target0: Option<u64>,
     pub(in crate::gpu) clear_substitution: bool,
+    pub(in crate::gpu) pipeline: Option<PipelineEvidence>,
 }
 
 impl DrawEvidence {
@@ -93,6 +118,7 @@ impl DrawEvidence {
             pixel_translation: None,
             target0: None,
             clear_substitution: false,
+            pipeline: None,
         }
     }
 }

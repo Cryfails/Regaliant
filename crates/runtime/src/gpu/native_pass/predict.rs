@@ -1,7 +1,8 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
-use super::game::{GameField, IndexCache, TraceId, WalkInputs};
+use super::game::{BlendInputs, BlendRun, GameField, IndexCache, TraceId, WalkInputs};
+use crate::gpu::exec::draw::{GfxKey, GfxStageKey, GfxState, target_write_mask};
 
 const INDEXED_INDIRECT_BYTES: u32 = 20;
 
@@ -135,17 +136,160 @@ impl PredictedMember {
     }
 }
 
+pub(super) const PIPELINE_INPUTS: usize = 8;
+pub(super) const TOPOLOGY_TRACE: TraceId = TraceId { reason: "command_word", next_rva: 0xad8f03 };
+pub(super) const DEPTH_CLAMP_TRACE: TraceId = TraceId { reason: "command_word", next_rva: 0xa84ed9 };
+pub(super) const VS_TRANSLATION_TRACE: TraceId = TraceId {
+    reason: "vertex_stage_and_spec", next_rva: 0xa84e18,
+};
+pub(super) const PS_TRANSLATION_TRACE: TraceId = TraceId {
+    reason: "pixel_stage_spec_and_lod_selection", next_rva: 0xa84e1b,
+};
+const NO_BLEND: TraceId = TraceId { reason: "blend_source_unavailable", next_rva: 0xa84e2f };
+const BLEND_TAIL: TraceId = TraceId { reason: "inherited_blend_controls", next_rva: 0x91182d };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PixelTranslation {
+    // The host selection must resolve the LOD fallback before this is readable.
+    pub(super) stage: Option<GfxStageKey>,
+    // The shader setter's mask is independent of the material's target mask.
+    pub(super) shader_write_masks: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PipelineInputs {
+    pub(super) blend_runs: GameField<Vec<BlendRun>>,
+    // Lane 3 supplies formats. Key construction needs the effective formats
+    // after target use, exports, and duplicate views have been resolved.
+    pub(super) color_formats: GameField<[i32; 8]>,
+    pub(super) depth_format: GameField<i32>,
+    pub(super) topology: GameField<(u8, bool)>, // topology class and rectangle flag
+    pub(super) depth_clamp: GameField<bool>,
+    pub(super) vertex_translation: GameField<GfxStageKey>,
+    pub(super) pixel_translation: GameField<PixelTranslation>,
+}
+
+impl PipelineInputs {
+    fn unreadable() -> Self {
+        Self {
+            blend_runs: GameField::Unreadable(NO_BLEND),
+            color_formats: GameField::Unreadable(TraceId {
+                reason: "effective_color_formats", next_rva: 0x912080,
+            }),
+            depth_format: GameField::Unreadable(TraceId {
+                reason: "effective_depth_format", next_rva: 0x912080,
+            }),
+            topology: GameField::Unreadable(TOPOLOGY_TRACE),
+            depth_clamp: GameField::Unreadable(DEPTH_CLAMP_TRACE),
+            vertex_translation: GameField::Unreadable(VS_TRANSLATION_TRACE),
+            pixel_translation: GameField::Unreadable(PS_TRANSLATION_TRACE),
+        }
+    }
+
+    pub(super) fn readable(&self, blend: BlendInputs) -> usize {
+        [
+            blend.record.get().is_ok(),
+            blend.write_masks.get().is_ok(),
+            self.color_formats.get().is_ok(),
+            self.depth_format.get().is_ok(),
+            self.topology.get().is_ok(),
+            self.depth_clamp.get().is_ok(),
+            self.vertex_translation.get().is_ok(),
+            self.pixel_translation.get().is_ok(),
+        ]
+        .into_iter()
+        .filter(|&readable| readable)
+        .count()
+    }
+
+    pub(super) fn key(&self, inputs: BlendInputs) -> Result<GfxKey, TraceId> {
+        let record = *inputs.record.get()?;
+        let target_mask = *inputs.write_masks.get()?;
+        let colors = *self.color_formats.get()?;
+        let depth = *self.depth_format.get()?;
+        let (topology_class, rect) = *self.topology.get()?;
+        let depth_clamp = *self.depth_clamp.get()?;
+        let vertex = *self.vertex_translation.get()?;
+        let pixel = *self.pixel_translation.get()?;
+        let mut blend = [0; 8];
+        let mut masks = [0; 8];
+        for (target, &format) in colors.iter().enumerate() {
+            if format != ash::vk::Format::UNDEFINED.as_raw() {
+                blend[target] = record.control(target).ok_or(BLEND_TAIL)?;
+                masks[target] = target_write_mask(target_mask & pixel.shader_write_masks, target);
+            }
+        }
+        Ok(GfxKey::from_state(vertex, pixel.stage, &GfxState {
+            rect,
+            colors,
+            blend,
+            masks,
+            depth,
+            topology_class,
+            depth_clamp,
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PredictedWalk {
     section: u64,
     draw_index: i32,
     members: GameField<Vec<PredictedMember>>,
     exit: GameField<Exit>,
+    pipeline: PipelineInputs,
 }
 
 impl PredictedWalk {
     pub(super) fn members(&self) -> &GameField<Vec<PredictedMember>> {
         &self.members
+    }
+
+    pub(super) fn with_blend_runs(mut self, runs: Option<GameField<Vec<BlendRun>>>) -> Self {
+        if let Some(runs) = runs {
+            self.pipeline.blend_runs = runs;
+        }
+        self
+    }
+
+    pub(super) fn pipeline(&self) -> &PipelineInputs {
+        &self.pipeline
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::game::BlendRecord;
+
+    #[test]
+    fn complete_inputs_use_the_renderer_key_mapping() {
+        let mut pipeline = PipelineInputs::unreadable();
+        let mut colors = [0; 8];
+        colors[2] = ash::vk::Format::R8G8B8A8_UNORM.as_raw();
+        pipeline.color_formats = GameField::Read(colors);
+        pipeline.depth_format = GameField::Read(0);
+        pipeline.topology = GameField::Read((2, true));
+        pipeline.depth_clamp = GameField::Read(true);
+        let vertex = GfxStageKey { translation: 3, io_mask: 0xf };
+        let pixel = GfxStageKey { translation: 7, io_mask: 3 };
+        pipeline.vertex_translation = GameField::Read(vertex);
+        pipeline.pixel_translation = GameField::Read(PixelTranslation {
+            stage: Some(pixel), shader_write_masks: 0x500,
+        });
+        let game = BlendInputs {
+            record: GameField::Read(BlendRecord::Broadcast(0x20000100)),
+            write_masks: GameField::Read(0xb00),
+        };
+        let mut blend = [0; 8];
+        blend[2] = 0x20000100;
+        let mut masks = [0; 8];
+        masks[2] = 1;
+        let witness = GfxKey::from_state(vertex, Some(pixel), &GfxState {
+            rect: true, colors, blend, masks, depth: 0, topology_class: 2, depth_clamp: true,
+        });
+        assert_eq!(pipeline.readable(game), 8);
+        assert_eq!(pipeline.key(game), Ok(witness));
     }
 }
 
@@ -248,5 +392,6 @@ pub(super) fn predict_with_cache(
         draw_index: input.draw_index,
         members,
         exit,
+        pipeline: PipelineInputs::unreadable(),
     }
 }

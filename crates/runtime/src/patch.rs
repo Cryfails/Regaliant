@@ -405,7 +405,7 @@ impl<'a> Patcher<'a> {
                 a.mov(r12d, dword_ptr(rbx + 17 * 8))?;
             }
             let state = if observe { crate::cullread::vector_state() } else { None };
-            if let Some((epoch, _)) = timing {
+            if let Some((epoch, totals)) = timing {
                 // Guest GPRs and flags are already saved. The handler
                 // preserves r13 and r14 under the System V ABI.
                 let mut inactive = a.create_label();
@@ -418,6 +418,10 @@ impl<'a> Patcher<'a> {
                 a.mov(r13, qword_ptr(rax))?;
                 a.test(r13, r13)?;
                 a.jle(inactive)?;
+                if arguments.is_some() {
+                    a.mov(r11, totals)?;
+                    a.lock().inc(qword_ptr(r11 + 24))?;
+                }
                 a.lfence()?;
                 a.rdtsc()?;
                 a.lfence()?;
@@ -452,6 +456,7 @@ impl<'a> Patcher<'a> {
             if let Some((epoch, totals)) = timing {
                 let mut inactive = a.create_label();
                 let mut maximum = a.create_label();
+                let mut recorded = a.create_label();
                 a.test(r13, r13)?;
                 a.jle(inactive)?;
                 a.lfence()?;
@@ -465,15 +470,21 @@ impl<'a> Patcher<'a> {
                 a.cmp(r13, qword_ptr(r10))?;
                 a.jne(inactive)?;
                 a.mov(r11, totals)?;
-                a.lock().inc(qword_ptr(r11))?;
+                if arguments.is_none() {
+                    a.lock().inc(qword_ptr(r11))?;
+                }
                 a.lock().add(qword_ptr(r11 + 8), rax)?;
                 a.mov(rdx, rax)?;
                 a.mov(rax, qword_ptr(r11 + 16))?;
                 a.set_label(&mut maximum)?;
                 a.cmp(rdx, rax)?;
-                a.jbe(inactive)?;
+                a.jbe(recorded)?;
                 a.lock().cmpxchg(qword_ptr(r11 + 16), rdx)?;
                 a.jne(maximum)?;
+                a.set_label(&mut recorded)?;
+                if arguments.is_some() {
+                    a.lock().inc(qword_ptr(r11))?;
+                }
                 a.set_label(&mut inactive)?;
             }
             a.mov(rsp, rbx)?;

@@ -2,7 +2,9 @@ mod sites;
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites};
-pub(super) use sites::{arm, end, stop, MAX_EPOCH};
+pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES};
+pub(super) use state::Loss;
+use super::cost::reader::{self as metrics, Phase, PhaseTimer};
 
 use sites::{Abi, Fingerprint, HookArgs, Site, Sites};
 
@@ -88,8 +90,8 @@ fn site_groups() -> impl Iterator<Item = Sites> {
     std::iter::once(lifetime_sites()).chain(GROUPS.iter().map(|group| (group.sites)()))
 }
 
-fn encoder_generation(args: &HookArgs<'_>) {
-    let _ = state::begin_generation(args.gpr(7), args.epoch);
+fn encoder_generation(args: &HookArgs<'_>) -> Result<(), Loss> {
+    state::begin_generation(args.gpr(7), args.epoch)
 }
 
 pub(super) type MemberState = Result<state::Snapshot<GroupStates>, TraceId>;
@@ -111,19 +113,21 @@ impl WalkVersions {
         if sites::epoch() != epoch || epoch == 0 {
             return None;
         }
-        let _cost = super::cost::TickPair::start(super::cost::Group::ReaderEntrySnapshot);
-        let entry = snapshot(epoch, title.encoder, title.cb, mapping, producer);
+        let _cost = PhaseTimer::start(Phase::EntrySnapshot);
+        let entry = snapshot(epoch, title.encoder, title.cb, mapping, producer, 0xad8bc0);
         Some(Self { title, entry, members: Vec::new() })
     }
 
     pub(super) fn issue(&mut self, epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64, bit: u16) {
-        let _cost = super::cost::TickPair::start(super::cost::Group::ReaderMemberVersion);
+        let _cost = PhaseTimer::start(Phase::MemberVersion);
         let result = if !state::verify_cb(encoder, cb, mapping) {
+            metrics::note_loss(epoch, Loss::Encoder, 0xad8f11);
             Err(unavailable(state::Loss::Encoder))
         } else {
             self.entry.as_ref().map_err(|trace| *trace).and_then(|entry| {
-                let reaching = snapshot(epoch, encoder, cb, mapping, producer)?;
+                let reaching = snapshot(epoch, encoder, cb, mapping, producer, 0xad8f11)?;
                 if reaching.generation != entry.generation {
+                    metrics::note_loss(epoch, Loss::Generation, 0xad8f11);
                     return Err(unavailable(state::Loss::Generation));
                 }
                 Ok(reaching)
@@ -133,15 +137,22 @@ impl WalkVersions {
     }
 }
 
-fn snapshot(epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64) -> MemberState {
+fn snapshot(epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64, site: u64) -> MemberState {
     let result = if sites::registry().is_some_and(|registry| !registry.group_installed(LIFETIME_GROUP)) {
         Err(state::Loss::Generation)
     } else {
         state::snapshot(encoder, cb, mapping, producer, epoch)
     };
-    result.map_err(unavailable)
+    result.map_err(|why| {
+        metrics::note_loss(epoch, why, site);
+        unavailable(why)
+    })
 }
 
+
+pub(super) fn all_groups_registered() -> bool {
+    GROUPS.len() == 7
+}
 
 pub(super) fn fields() -> impl Iterator<Item = &'static Field> {
     GROUPS.iter().flat_map(|group| group.fields)
@@ -166,7 +177,7 @@ struct Deferred {
 impl Projection {
     pub(super) fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
         let Some(deferred) = self.deferred.take() else { return };
-        let _cost = super::cost::TickPair::start(super::cost::Group::ReaderSubmission);
+        let _cost = PhaseTimer::start(Phase::Submission);
         let member = FrozenMember {
             walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry,
         };
@@ -182,7 +193,7 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState
     if GROUPS.is_empty() {
         return None;
     }
-    let _cost = super::cost::TickPair::start(super::cost::Group::ReaderProjection);
+    let _cost = PhaseTimer::start(Phase::Projection);
     let frozen = match (member, &walk.entry) {
         (Some(Ok(state)), Ok(entry)) => Ok(FrozenMember { walk: walk.title, bit, state, entry }),
         (Some(Err(trace)), _) | (_, Err(trace)) => Err(*trace),
@@ -191,20 +202,23 @@ pub(super) fn project(walk: &WalkVersions, bit: u16, member: Option<&MemberState
     let mut deferred = Vec::new();
     let mut values = Vec::new();
     for group in GROUPS {
-        let installed = sites::registry().is_some_and(|registry| registry.group_installed(group.name));
+        let group_error = match sites::registry() {
+            Some(registry) if registry.group_installed(group.name) => {
+                (!registry.group_enabled(group.name)).then_some("required_site_disabled")
+            }
+            _ => Some("reader_group_refused"),
+        };
         for field in group.fields {
-            let value = match &frozen {
-                _ if !installed => GameField::Unreadable(TraceId {
-                    reason: "reader_group_refused", next_rva: field.next_rva,
-                }),
-                Ok(member) => {
+            let value = match (group_error, &frozen) {
+                (Some(reason), _) => GameField::Unreadable(TraceId { reason, next_rva: field.next_rva }),
+                (_, Ok(member)) => {
                     let result = (group.project)(field, member);
                     if matches!(result, types::FieldState::AtSubmission) && field.resolve.is_some() {
                         deferred.push(values.len());
                     }
                     member.value(field, result)
                 }
-                Err(trace) => GameField::Unreadable(*trace),
+                (_, Err(trace)) => GameField::Unreadable(*trace),
             };
             values.push(value);
         }

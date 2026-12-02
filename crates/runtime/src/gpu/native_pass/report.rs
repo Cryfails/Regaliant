@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 
 use crate::gpu::{cp, exec, flightrec, tune};
 
-use super::cost::{self, Group, TickPair};
+use super::cost::{self, Group, TickPair, reader as reader_cost};
 use super::members::{self, Sample};
 use super::{price, readers};
 use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
@@ -127,6 +127,8 @@ struct Window {
     rcs: u64,
     sample: u64,
     reader_capture: bool,
+    reader_disables: &'static [u64],
+    tsc_pair_ticks: f64,
     intervals: usize,
     pair_ticks: f64,
     price: Option<&'static price::Bank>,
@@ -152,6 +154,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     cost::stop_diversions();
     super::statefn::stop();
     readers::stop();
+    reader_cost::stop();
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
@@ -160,19 +163,19 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool)> {
+fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'static [u64])> {
     Some(match label {
-        "X" => ("X", 0, 0, 8, false),
-        "A" => ("A", 0, 0, 8, false),
-        "H" => ("H", 1, 0, 0, false),
-        "A2" => ("A2", 0, 0, 8, false),
-        "L" => ("L", 1, 0, 8, true),
-        "A3" => ("A3", 0, 0, 8, false),
-        "P" => ("P", 1, 2, 8, false),
-        "A4" => ("A4", 0, 0, 8, false),
-        "O1" => ("O1", 0, 0, 8, false),
-        "O2" => ("O2", 0, 0, 8, false),
-        "O3" => ("O3", 0, 0, 8, false),
+        "X" => ("X", 0, 0, 8, false, &[]),
+        "A" => ("A", 0, 0, 8, false, &[]),
+        "H" => ("H", 1, 0, 0, false, &[]),
+        "A2" => ("A2", 0, 0, 8, false, &[]),
+        "L" => ("L", 1, 0, 8, true, &[]),
+        "A3" => ("A3", 0, 0, 8, false, &[]),
+        "P" => ("P", 1, 2, 8, false, &[]),
+        "A4" => ("A4", 0, 0, 8, false, &[]),
+        "O1" => ("O1", 0, 0, 8, false, &[]),
+        "O2" => ("O2", 0, 0, 8, false, &[]),
+        "O3" => ("O3", 0, 0, 8, false, &[]),
         _ => return None,
     })
 }
@@ -188,7 +191,7 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
-    let (label, level, rcs, sample, reader_capture) = arm_settings(label).ok_or(USAGE)?;
+    let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
     let mut control = CONTROL.lock();
     if [
         tune::native_pass(),
@@ -218,6 +221,12 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     }
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
+    let tsc_pair_ticks = if reader_capture && level >= 1 {
+        reader_cost::prepare(epoch, CUT_SLOTS);
+        reader_cost::tsc_pair_ticks()
+    } else {
+        0.0
+    };
     control.active = Some(Window {
         label,
         epoch,
@@ -225,6 +234,8 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         rcs,
         sample,
         reader_capture,
+        reader_disables,
+        tsc_pair_ticks,
         intervals,
         pair_ticks: cost::pair_ticks_per_hit(),
         price: if rcs == 2 { price::arm(epoch) } else { None },
@@ -234,7 +245,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     LAST.store(0, Ordering::Relaxed);
     EPOCH.store(epoch, Ordering::Release);
     super::statefn::arm(epoch, level);
-    readers::arm(epoch, reader_capture && level >= 1, level != 0, &[]);
+    readers::arm(epoch, reader_capture && level >= 1, level != 0, reader_disables);
     Ok(())
 }
 
@@ -374,6 +385,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
     fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled));
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
+    reader_cost::capture_cut(epoch, sequence);
     if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
         cost::start_diversions(EPOCH.load(Ordering::Relaxed));
     }
@@ -397,6 +409,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let entered = tally & WALK_COUNT_MASK;
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
         let result = window.render(eligible, entered, closed);
+        reader_cost::stop();
         crate::info!("{result}");
         control.result = Some(result);
     } else if explicit {
@@ -549,14 +562,25 @@ impl Window {
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
-        let report_ticks = super::compare::render(self.epoch, self.label, self.level != 0, self.reader_capture, &mut comparison);
-        cost::render(&mut out, self.label, cost::WindowCost {
+        let comparison_cost = super::compare::render(
+            self.epoch, self.label, self.level != 0, self.reader_capture, &mut comparison,
+        );
+        let reader_full_ms = cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,
             flips: self.intervals,
             fam2_enabled: self.level != 0,
             sampled,
             pair_ticks: self.pair_ticks,
-            report_ticks: if sampled == 0 { 0 } else { report_ticks },
+            report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
+            reader: self.reader_capture.then_some(reader_cost::Window {
+                edges: cuts.as_ref().map(|_| (first, last)),
+                complete: complete && entered == closed,
+                eligible,
+                sampled,
+                disables: self.reader_disables,
+                tsc_pair_ticks: self.tsc_pair_ticks,
+                native_gaps: comparison_cost.reader_gaps,
+            }),
         }, |i| cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i])));
         let delta = |index: usize| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
         let (predict_ticks, sample_members) = cost::prediction_totals(|field| delta(COST_CUT + field));
@@ -565,9 +589,13 @@ impl Window {
         let visible = delta(FIXED_CUT + super::span::VISIBLE)
             .filter(|_| self.level != 0).map(|n| n as f64 / scored);
         let full_members = scale.map(|scale| sample_members as f64 * scale / scored);
-        let predict_full_ms = scale.map(|scale| {
-            predict_ticks as f64 * scale * 1000.0 / flightrec::frequency_hz() as f64 / scored
-        });
+        let predict_full_ms = if self.reader_capture {
+            reader_full_ms
+        } else {
+            scale.map(|scale| {
+                predict_ticks as f64 * scale * 1000.0 / flightrec::frequency_hz() as f64 / scored
+            })
+        };
         let share = full_members.zip(delta(0)).filter(|(_, decoded)| *decoded != 0)
             .map(|(members, decoded)| members * scored / decoded as f64);
         let price_scale = scale.filter(|_| intervals == self.intervals && left_guard && right_guard);
@@ -664,13 +692,13 @@ mod tests {
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {
-        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false)));
-        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false)));
-        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false)));
-        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8, true)));
-        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8, false)));
+        assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false, &[][..])));
+        assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false, &[][..])));
+        assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false, &[][..])));
+        assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8, true, &[][..])));
+        assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8, false, &[][..])));
         for label in ["X", "O1", "A", "A2", "A3", "A4", "O2", "O3"] {
-            assert_eq!(arm_settings(label), Some((label, 0, 0, 8, false)));
+            assert_eq!(arm_settings(label), Some((label, 0, 0, 8, false, &[][..])));
             assert!(USAGE.contains(label));
         }
         assert!(arm_settings("A5").is_none());

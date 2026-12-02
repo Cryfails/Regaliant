@@ -1,3 +1,5 @@
+pub(super) mod reader;
+
 use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -33,17 +35,13 @@ pub(crate) enum Group {
     Fam2Entry,
     Fam2Exit,
     Fam2Join,
-    ReaderEntrySnapshot,
-    ReaderMemberVersion,
-    ReaderProjection,
-    ReaderSubmission,
 }
 
-const NAMES: [&str; Group::ReaderSubmission as usize + 1] = [
+const NAMES: [&str; Group::Fam2Join as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "instance_bind", "instance_issue", "binding_receipt", "batch_receipt",
     "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
-    "fam2_entry", "fam2_exit", "fam2_join", "reader_entry_snapshot", "reader_member_version", "reader_projection", "reader_submission",
+    "fam2_entry", "fam2_exit", "fam2_join",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 10;
@@ -55,12 +53,6 @@ pub(super) const FIELDS: usize = DIVERSION_BASE + 4;
 static DIVERSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 // In each inline meter: hits, cycles, maximum. The patches use these offsets.
 static DIVERSION: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
-
-static READER_DIVERSION: [[AtomicU64; 3]; 64] = [const { [const { AtomicU64::new(0) }; 3] }; 64];
-
-pub(super) fn reader_diversion_addresses(site: usize) -> (u64, u64) {
-    (DIVERSION_EPOCH.as_ptr() as u64, READER_DIVERSION[site][0].as_ptr() as u64)
-}
 
 /// The word that is nonzero from arm to the last cut of a level 1 window.
 /// The second family's entry hook is gated on its low half.
@@ -306,21 +298,27 @@ pub(super) struct WindowCost {
     pub(super) sampled: u64,
     pub(super) pair_ticks: f64,
     pub(super) report_ticks: u64,
+    pub(super) reader: Option<reader::Window>,
 }
 
 pub(super) fn render(
     out: &mut String, label: &str, window: WindowCost, delta: impl Fn(usize) -> Option<u64>,
-) {
-    let WindowCost { epoch, flips, fam2_enabled, sampled, pair_ticks, report_ticks } = window;
+) -> Option<f64> {
+    let WindowCost { epoch, flips, fam2_enabled, sampled, pair_ticks, report_ticks, reader } = window;
     let hz = frequency_hz();
     let group_ticks = |group| delta(2 * group as usize + 1).unwrap_or(0);
     let predict_ticks = group_ticks(Group::Predict);
+    let mut reader_rows = String::new();
+    let reader_cost = reader.as_ref().map(|window| reader::render(
+        &mut reader_rows, label, window, flips, pair_ticks, delta(2 * Group::Predict as usize + 1),
+    ));
     let witness_ticks = [
         Group::WitnessSeal, Group::WitnessExit, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
         Group::BindingReceipt, Group::BatchReceipt, Group::Comparison,
     ].into_iter().map(group_ticks).sum::<u64>()
         // The issue receipt also encloses the title's per-issue reader.
-        .saturating_sub(group_ticks(Group::InstanceIssue));
+        .saturating_sub(group_ticks(Group::InstanceIssue))
+        .saturating_sub(reader_cost.as_ref().map_or(0, |cost| cost.member_ticks));
     let (predict_us, witness_us, members) = sample_means(
         hz, sampled, predict_ticks, witness_ticks + report_ticks,
         delta(PREDICT_MEMBERS).unwrap_or(0),
@@ -378,6 +376,8 @@ pub(super) fn render(
         let _ = writeln!(out,
             "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us={per_flip:.3} cut={cut} clock=tsc hz={tsc_hz:.0} coverage=vector_save_to_restore");
     }
+    out.push_str(&reader_rows);
+    reader_cost.and_then(|cost| cost.full_ms)
 }
 
 #[cfg(test)]

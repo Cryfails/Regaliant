@@ -93,6 +93,12 @@ impl Rows {
         }
     }
 
+    pub(super) fn unresolved(&self) -> bool {
+        self.rows.iter().any(|row| row.members.required() == 0
+            || row.members.not_readable != 0 || row.members.unknown_since_enable != 0
+            || row.members.different != 0)
+    }
+
     pub(super) fn render(self, out: &mut String) {
         for row in self.rows {
             let Field { name, source, slot, face, next_rva, .. } = *row.field;

@@ -22,6 +22,7 @@ pub(super) const NO_SETTER: TraceId = TraceId {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 pub(in crate::gpu::native_pass) enum Loss {
     Busy,
     Full,
@@ -32,10 +33,10 @@ pub(in crate::gpu::native_pass) enum Loss {
 }
 
 impl Loss {
-    pub(super) const ALL: [Self; 6] = [
+    pub(in crate::gpu::native_pass) const ALL: [Self; 6] = [
         Self::Busy, Self::Full, Self::Mapping, Self::Encoder, Self::Writer, Self::Generation,
     ];
-    pub(super) fn name(self) -> &'static str {
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
         match self {
             Self::Busy => "observation_busy",
             Self::Full => "reader_capacity",
@@ -250,6 +251,7 @@ pub(super) fn read(address: u64, bytes: &mut [u8], mapping: u64) -> Option<()> {
     if address == 0 || bytes.len() > 2 * 1024 * 1024 {
         return None;
     }
+    super::metrics::note_read(bytes.len());
     copy_checked_walk(address, bytes, mapping).ok()
 }
 

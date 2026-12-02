@@ -59,6 +59,7 @@ impl HeaderCounts {
 pub(super) struct Rows {
     rows: Vec<Row>,
     header: HeaderCounts,
+    a10: readers::A10Comparison,
 }
 
 impl Rows {
@@ -85,6 +86,8 @@ impl Rows {
         &mut self, rollup: &mut [Option<Outcome>], walk: WalkId,
         expected: &PredictedMember<Option<Projection>>, actual: Option<&Member>,
     ) {
+        let a10_failure = expected.reader.as_ref().and_then(|projection| projection.indirect)
+            .and_then(|copy| self.a10.compare(copy, expected.bit(), actual));
         for (i, row) in self.rows.iter_mut().enumerate() {
             let next_rva = row.field.next_rva;
             let first = First {
@@ -104,6 +107,9 @@ impl Rows {
                 }
                 Err(trace) if trace.reason == "unknown_since_enable" => (Outcome::UnknownSinceEnable, Some(trace)),
                 Err(trace) => (Outcome::NotReadable, Some(trace)),
+                Ok(_) if matches!(row.field.lower, LowerLeaf::RawArgument(_)) && a10_failure.is_some() => {
+                    (Outcome::Gap, Some(TraceId { reason: a10_failure.unwrap().name(), next_rva }))
+                }
                 Ok(game) => match lower_value(row.field.lower, actual) {
                     Err(reason) => (Outcome::Gap, Some(TraceId { reason, next_rva })),
                     Ok(witness) if witness == *game => (Outcome::Equal, None),
@@ -142,8 +148,9 @@ impl Rows {
             || row.members.different != 0)
     }
 
-    pub(super) fn render(self, label: &str, out: &mut String) {
+    pub(super) fn render(self, label: &str, epoch: u64, flips: usize, complete: bool, out: &mut String) {
         if !self.rows.is_empty() {
+            readers::render_a10(out, label, epoch, flips, complete, self.a10);
             let registers = readers::HEADER_PAIR_REGISTERS.map(|register| format!("{register:#x}")).join(",");
             let HeaderCounts { members, same_origin, other_origin, unreadable } = self.header;
             let fields = readers::HEADER_PAIR_GROUPS;

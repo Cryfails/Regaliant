@@ -630,7 +630,9 @@ pub(super) struct ReportCost {
     pub(super) reader_gaps: bool,
 }
 
-pub(super) fn render(epoch: u64, label: &str, enabled: bool, reader_capture: bool, rows: &mut String) -> ReportCost {
+pub(super) fn render(
+    epoch: u64, label: &str, enabled: bool, reader_capture: bool, flips: usize, complete: bool, rows: &mut String,
+) -> ReportCost {
     let start = crate::gpu::flightrec::now();
     let mut witness_counts = enabled.then(|| (super::rank::Ranking::new(), super::runs::Runs::default()));
     let counts = drain(epoch, witness_counts.as_mut(), reader_capture);
@@ -732,7 +734,7 @@ pub(super) fn render(epoch: u64, label: &str, enabled: bool, reader_capture: boo
         }
     }
     let reader_gaps = counts.readers.unresolved();
-    counts.readers.render(label, rows);
+    counts.readers.render(label, epoch, flips, complete, rows);
     ReportCost { ticks: report_ticks, reader_gaps }
 }
 

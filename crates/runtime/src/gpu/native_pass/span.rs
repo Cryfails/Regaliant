@@ -1267,6 +1267,24 @@ pub(crate) extern "sysv64" fn instance_bind_hook(regs: *const u64, _: u32) {
     }
 }
 
+pub(super) fn note_indirect_range(epoch: u64, section: u64, draw: super::readers::DrawRange) {
+    let Some(book) = BOOK.get() else { return; };
+    let Some(producer) = producer() else { return; };
+    for slot in book.open_slots(producer) {
+        if slot.mailbox.update(|open| {
+            if open.id.epoch != epoch || open.id.producer != producer || open.section.address != section {
+                return false;
+            }
+            if let Some(readers) = &mut open.reader_versions {
+                readers.indirect_range(draw);
+            }
+            true
+        }) {
+            break;
+        }
+    }
+}
+
 /// Called by the existing indexed-indirect import only for the selected
 /// child. The title's r12 identifies the bit without using the draw operand.
 pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {

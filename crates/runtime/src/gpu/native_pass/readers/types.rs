@@ -230,6 +230,7 @@ pub(in crate::gpu::native_pass) struct FrozenMember<'a> {
     pub(in crate::gpu::native_pass) state: &'a Snapshot<GroupStates>,
     pub(in crate::gpu::native_pass) entry: &'a Snapshot<GroupStates>,
     pub(in crate::gpu::native_pass) shader_modifier: Option<u64>,
+    pub(in crate::gpu::native_pass) indirect: Result<super::indirect::RecordCopy, super::indirect::Failure>,
 }
 
 impl FrozenMember<'_> {

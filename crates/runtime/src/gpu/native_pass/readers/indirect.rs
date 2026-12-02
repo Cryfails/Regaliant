@@ -1,6 +1,9 @@
 //! Capture the title's section argument array at publication.
 
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::gpu::flightrec;
+use super::super::cost::reader as cost;
 use std::sync::{LazyLock, OnceLock};
 
 use super::super::game::{INDEXED_INDIRECT_BYTES, TraceId};
@@ -11,12 +14,19 @@ use super::types::{
     Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value,
 };
 
-const PUBLICATION_RVA: u64 = 0xa237b0;
+const PUBLICATION_RVA: u64 = 0xa237ee;
+const RANGE_RVA: u64 = 0xad8c77;
+const RETIRE_RVA: u64 = 0xade6cf;
+const CULL_RVA: u64 = 0xa0d6e7;
+const ALLOC_RVA: u64 = 0xa23ed9;
 const RETURN_RVA: u64 = 0xadbefa;
 const RECORD_BYTES: usize = INDEXED_INDIRECT_BYTES as usize;
 const ADDRESS_MASK: u64 = (1 << 48) - 1;
 const PUBLICATION_SLOTS: usize = 4096;
-const COPY_BUDGET: usize = 16 * 1024 * 1024;
+// 16 MiB of payload, reserved at install. A section larger than one
+// slot is refused before its source is read.
+const COPY_CAPACITY: usize = 4096;
+const CULL_BYTES: u64 = 0x493e0;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct State;
@@ -27,25 +37,31 @@ const SCALAR_ABI: Abi = Abi {
 };
 
 pub(super) fn install() {
+    PUBLICATIONS.get_or_init(Publications::new);
     let _ = &*SITES;
-    let _ = &*diagnostic::SITE;
 }
 
-pub(super) static SITES: LazyLock<[ReaderSite<State>; 2]> = LazyLock::new(|| {
-    // Site planning happens before callbacks can run. Capture only uses get().
-    PUBLICATIONS.get_or_init(Publications::new);
-    [ReaderSite {
-        code: Fingerprint {
-            rva: PUBLICATION_RVA,
-            len: 9,
-            hash: 0xf781f166d20bb8da,
-        },
-        abi: SCALAR_ABI,
-        handler: capture_publication,
-    }, *diagnostic::SITE]
-});
+const fn site(
+    rva: u64, len: usize, hash: u64, abi: Abi,
+    handler: fn(&HookArgs<'_>, &Capture<State>) -> Result<(), CaptureFailure>,
+) -> ReaderSite<State> {
+    ReaderSite { code: Fingerprint { rva, len, hash }, abi, handler }
+}
+
+pub(super) static SITES: LazyLock<[ReaderSite<State>; 6]> = LazyLock::new(|| [
+    site(ALLOC_RVA, 8, 0xf1181f72802e1c01, SCALAR_ABI, capture_allocation),
+    // +adb2f5 completes the writer before +adbef8 calls the publisher.
+    // Both section stores (+a237e4 and +a237e9) precede this hook.
+    site(PUBLICATION_RVA, 9, 0x67353f4b4cbeeab5, SCALAR_ABI, capture_publication),
+    site(RANGE_RVA, 8, 0x3300918c9b9a0590, SCALAR_ABI, capture_range),
+    site(RETIRE_RVA, 7, 0x02dcf1349269e843, SCALAR_ABI, capture_retirement),
+    site(CULL_RVA, 9, 0x0e5e8ade3f90793d, Abi { xmm: 1, ..SCALAR_ABI }, capture_cull),
+    *diagnostic::SITE,
+]);
 
 pub(super) const CALLERS: &[Fingerprint] = &[
+    Fingerprint { rva: RETIRE_RVA, len: 20, hash: 0xd2d257aa694418ea },
+    Fingerprint { rva: 0xa0d6df, len: 17, hash: 0x5d5c4c446764f457 },
     // The writer stores its allocation in scratch+0x48 before filling it.
     Fingerprint {
         rva: 0xa23eb5,
@@ -194,32 +210,17 @@ pub(super) mod diagnostic {
     }
 }
 
-const REACHING_RECORD: TraceId = TraceId {
-    reason: "reaching_device_record",
-    next_rva: 0xada53d,
-};
-
 const fn raw(name: &'static str, word: u8) -> Field {
     Field {
-        name,
-        source: Source::CardData,
-        slot: None,
-        face: None,
-        next_rva: REACHING_RECORD.next_rva,
-        lower: LowerLeaf::RawArgument(word),
-        resolve: None,
+        name, source: Source::CardData, slot: None, face: None,
+        next_rva: RANGE_RVA as u32, lower: LowerLeaf::RawArgument(word), resolve: None,
     }
 }
 
 pub(super) const FIELDS: &[Field] = &[
     Field {
-        name: "argument.offset",
-        source: Source::Title,
-        slot: None,
-        face: None,
-        next_rva: 0xad8ef4,
-        lower: LowerLeaf::ArgumentOffset,
-        resolve: None,
+        name: "argument.offset", source: Source::Title, slot: None, face: None,
+        next_rva: 0xad8ef4, lower: LowerLeaf::ArgumentOffset, resolve: None,
     },
     raw("argument.index_count", 0),
     raw("argument.instance_count", 1),
@@ -236,137 +237,257 @@ pub(super) fn capture(
     (site.handler)(args, reader)
 }
 
-pub(super) fn project(
-    field: &Field,
-    _: Option<&State>,
-    member: &FrozenMember<'_>,
-) -> FieldState<Value> {
-    indirect_field(field.lower, member.bit)
-}
 
-fn indirect_field(leaf: LowerLeaf, bit: u16) -> FieldState<Value> {
-    if matches!(leaf, LowerLeaf::ArgumentOffset) {
-        return FieldState::Read(Value::U32(u32::from(bit) * INDEXED_INDIRECT_BYTES));
-    }
-    // At +ada53d the cull reads the section's records via [T+0x10]. Its
-    // writes go through [T+8]+0x60, with a separate index output at +0x70.
-    // Need both destinations' backing and lifetime, plus committed writer
-    // order to this +ad8f11 occurrence. CPU publication alone proves neither.
-    FieldState::Unreadable(REACHING_RECORD)
-}
-
-static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-struct RecordBytes(Vec<u8>);
-
-impl RecordBytes {
-    fn new(size: usize) -> Result<Self, Loss> {
-        let available = COPY_BUDGET.checked_sub(size).ok_or(Loss::Full)?;
-        if RETAINED_BYTES.fetch_add(size, Ordering::Relaxed) > available {
-            RETAINED_BYTES.fetch_sub(size, Ordering::Relaxed);
-            return Err(Loss::Full);
-        }
-        let mut bytes = Self(Vec::new());
-        if bytes.0.try_reserve_exact(size).is_err() {
-            RETAINED_BYTES.fetch_sub(size, Ordering::Relaxed);
-            return Err(Loss::Full);
-        }
-        bytes.0.resize(size, 0);
-        Ok(bytes)
-    }
-}
-
-impl Drop for RecordBytes {
-    fn drop(&mut self) {
-        RETAINED_BYTES.fetch_sub(self.0.len(), Ordering::Relaxed);
-    }
-}
-
-// Only publication identity. Allocation identity and a reaching writer
-// still have to be proved at seal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SampleId {
-    section: u64,
+pub(in crate::gpu::native_pass) enum Failure {
+    Read,
+    Bounds,
+    Generation,
+    Busy,
+    Capacity,
+    NoAllocation,
+    NoPublication,
+    Retired,
+    NoRange,
+    NoWitness,
+    OtherRange,
+}
+
+impl Failure {
+    const ALL: [Self; 11] = [
+        Self::Read, Self::Bounds, Self::Generation, Self::Busy, Self::Capacity,
+        Self::NoAllocation, Self::NoPublication, Self::Retired, Self::NoRange,
+        Self::NoWitness, Self::OtherRange,
+    ];
+
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        match self {
+            Self::Read => "checked_read_failed",
+            Self::Bounds => "record_range_invalid",
+            Self::Generation => "generation_changed",
+            Self::Busy => "receipt_busy",
+            Self::Capacity => "copy_capacity",
+            Self::NoAllocation => "allocation_unobserved",
+            Self::NoPublication => "publication_unobserved",
+            Self::Retired => "retired_before_draw",
+            Self::NoRange => "draw_range_unobserved",
+            Self::NoWitness => "joined_raw_words_unavailable",
+            Self::OtherRange => "joined_record_address_changed",
+        }
+    }
+
+    fn trace(self) -> TraceId {
+        TraceId { reason: self.name(), next_rva: RANGE_RVA as u32 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Allocation {
+    scratch: u64,
     base: u64,
     epoch: u64,
     mapping: u64,
-    serial: u64,
+    generation: u64,
 }
 
-struct SectionCopy {
-    id: SampleId,
-    bytes: RecordBytes,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct Publication {
+    section: u64,
+    allocation: Allocation,
+    generation: u64,
+    count: u16,
+}
+
+pub(in crate::gpu::native_pass) type DrawRange = Result<Publication, Failure>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct RecordCopy {
+    pub(in crate::gpu::native_pass) base: u64,
+    pub(in crate::gpu::native_pass) words: [u32; 5],
+    reaching: Publication,
+}
+
+struct Slot {
+    current: Option<Publication>,
+    retired: Option<(u64, u64, u64)>,
+    bytes: [u8; COPY_CAPACITY],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Range {
+    base: u64,
+    end: u64,
+}
+
+impl Range {
+    fn new(base: u64, bytes: u64) -> Option<Self> {
+        let end = base.checked_add(bytes)?;
+        (base != 0 && end <= ADDRESS_MASK + 1 && bytes != 0).then_some(Self { base, end })
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.base < other.end && other.base < self.end
+    }
+}
+
+struct RangeLog<T>(Box<[Mailbox<Option<(u64, T)>>]>);
+
+impl<T: Copy + PartialEq> RangeLog<T> {
+    fn new(capacity: usize) -> Self {
+        Self((0..capacity).map(|_| occupied_slot(None)).collect())
+    }
+
+    fn note(&self, key: u64, epoch: u64, value: T) -> Option<()> {
+        let first = hash(key, self.0.len());
+        for step in 0..4 {
+            if self.0[(first + step) % self.0.len()].try_update(|slot| {
+                if slot.is_some_and(|(tag, prior)| tag >= epoch && (tag != epoch || prior != value)) {
+                    return false;
+                }
+                *slot = Some((epoch, value));
+                true
+            }) == Some(true) {
+                return Some(());
+            }
+        }
+        None
+    }
+
+    fn values(&self, epoch: u64) -> Option<Vec<T>> {
+        let mut values = Vec::new();
+        for slot in &self.0 {
+            if let Some((tag, value)) = slot.try_update(|slot| *slot)? && tag == epoch {
+                values.push(value);
+            }
+        }
+        Some(values)
+    }
 }
 
 struct Publications {
-    slots: Box<[Mailbox<Option<SectionCopy>>]>,
+    allocations: Box<[Mailbox<Option<Allocation>>]>,
+    slots: Box<[Mailbox<Slot>]>,
+    sections: RangeLog<(u64, Range)>,
+    culls: RangeLog<Range>,
     serial: AtomicU64,
+    lost_epoch: AtomicU64,
 }
 
 static PUBLICATIONS: OnceLock<Publications> = OnceLock::new();
 
+fn hash(key: u64, slots: usize) -> usize {
+    let hash = (key >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (hash >> (64 - slots.ilog2())) as usize
+}
+
 impl Publications {
     fn new() -> Self {
         Self {
-            slots: (0..PUBLICATION_SLOTS)
-                .map(|_| occupied_slot(None))
-                .collect(),
+            allocations: (0..PUBLICATION_SLOTS).map(|_| occupied_slot(None)).collect(),
+            slots: (0..PUBLICATION_SLOTS).map(|_| occupied_slot(Slot {
+                current: None, retired: None, bytes: [0; COPY_CAPACITY],
+            })).collect(),
+            sections: RangeLog::new(PUBLICATION_SLOTS),
+            culls: RangeLog::new(32),
             serial: AtomicU64::new(1),
+            lost_epoch: AtomicU64::new(0),
         }
     }
 
-    fn slot(&self, section: u64) -> &Mailbox<Option<SectionCopy>> {
-        &self.slots[((section >> 3) ^ (section >> 15)) as usize % self.slots.len()]
+    fn slot(&self, section: u64) -> &Mailbox<Slot> {
+        &self.slots[hash(section, self.slots.len())]
+    }
+
+    fn allocation(&self, scratch: u64) -> &Mailbox<Option<Allocation>> {
+        &self.allocations[hash(scratch, self.allocations.len())]
+    }
+
+    fn generation(&self) -> u64 {
+        self.serial.fetch_add(1, Ordering::Relaxed)
     }
 
     fn store(
-        &self,
-        section: u64,
-        epoch: u64,
-        mapping: u64,
-        copy: impl FnOnce() -> Result<(u64, RecordBytes), Loss>,
-    ) -> Result<SampleId, Loss> {
-        self.slot(section)
-            .try_update(|slot| {
-                if let Some(old) = slot {
-                    if old.id.epoch > epoch {
-                        return Err(Loss::Generation);
-                    }
-                    if old.id.epoch == epoch && old.id.section != section {
-                        return Err(Loss::Full);
-                    }
-                }
-                // Discard the prior receipt even if this publication's copy fails.
-                *slot = None;
-                let (base, bytes) = copy()?;
-                let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-                let id = SampleId {
-                    section,
-                    base,
-                    epoch,
-                    mapping,
-                    serial,
-                };
-                *slot = Some(SectionCopy { id, bytes });
-                Ok(id)
-            })
-            .ok_or(Loss::Busy)?
+        &self, section: u64, epoch: u64,
+        capture: impl FnOnce(&mut [u8]) -> Result<Publication, Failure>,
+    ) -> Result<Publication, Failure> {
+        self.slot(section).try_update(|slot| {
+            if slot.current.is_some_and(|prior| prior.allocation.epoch > epoch) {
+                return Err(Failure::Generation);
+            }
+            if slot.current.is_some_and(|prior| prior.allocation.epoch == epoch && prior.section != section) {
+                return Err(Failure::Capacity);
+            }
+            // A failed replacement cannot reuse the previous data.
+            slot.current = None;
+            let publication = capture(&mut slot.bytes)?;
+            slot.current = Some(publication);
+            slot.retired = None;
+            Ok(publication)
+        }).unwrap_or_else(|| {
+            self.lost_epoch.fetch_max(epoch, Ordering::Release);
+            Err(Failure::Busy)
+        })
     }
 
-    // The shared seal path needs to supply the frozen publication identity
-    // before using these bytes, even for a diagnostic comparison.
-    #[allow(dead_code)]
-    fn copied_record(&self, id: SampleId, bit: u16) -> Option<[u32; 5]> {
-        self.slot(id.section)
-            .try_update(|slot| {
-                let sample = slot.as_ref().filter(|sample| sample.id == id)?;
-                let offset = usize::from(bit) * RECORD_BYTES;
-                let record = sample.bytes.0.get(offset..offset + RECORD_BYTES)?;
-                Some(std::array::from_fn(|word| {
-                    u32::from_le_bytes(record[word * 4..][..4].try_into().unwrap())
-                }))
-            })
-            .flatten()
+    fn draw_range(&self, epoch: u64, mapping: u64, section: u64, base: u64, count: u16) -> DrawRange {
+        if self.lost_epoch.load(Ordering::Acquire) == epoch {
+            return Err(Failure::Generation);
+        }
+        self.slot(section).try_update(|slot| {
+            if slot.retired == Some((epoch, section, base)) {
+                return Err(Failure::Retired);
+            }
+            let id = slot.current.ok_or(Failure::NoPublication)?;
+            if id.section != section || id.allocation.epoch != epoch {
+                return Err(Failure::NoPublication);
+            }
+            if id.allocation.base != base || id.allocation.mapping != mapping || id.count != count {
+                return Err(Failure::Generation);
+            }
+            Ok(id)
+        }).ok_or(Failure::Busy)?
+    }
+
+    fn retire(&self, epoch: u64, section: u64, base: u64) -> Result<bool, Failure> {
+        self.slot(section).try_update(|slot| {
+            if slot.current.is_some_and(|p| p.allocation.epoch > epoch) {
+                return Err(Failure::Generation);
+            }
+            let retired = slot.current.is_some_and(|p| {
+                p.section == section && p.allocation.epoch == epoch && p.allocation.base == base
+            });
+            if retired {
+                slot.current = None;
+            }
+            if retired || slot.current.is_none_or(|p| p.allocation.epoch < epoch || p.section == section) {
+                slot.retired = Some((epoch, section, base));
+            }
+            Ok(retired)
+        }).unwrap_or_else(|| {
+            self.lost_epoch.fetch_max(epoch, Ordering::Release);
+            Err(Failure::Busy)
+        })
+    }
+
+    fn record(&self, id: Publication, bit: u16) -> Result<RecordCopy, Failure> {
+        if self.lost_epoch.load(Ordering::Acquire) == id.allocation.epoch {
+            return Err(Failure::Generation);
+        }
+        self.slot(id.section).try_update(|slot| {
+            if slot.retired == Some((id.allocation.epoch, id.section, id.allocation.base)) {
+                return Err(Failure::Retired);
+            }
+            if slot.current != Some(id) {
+                return Err(Failure::Generation);
+            }
+            if bit >= id.count {
+                return Err(Failure::Bounds);
+            }
+            let start = usize::from(bit) * RECORD_BYTES;
+            let bytes = &slot.bytes[start..start + RECORD_BYTES];
+            let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..][..4].try_into().unwrap()));
+            Ok(RecordCopy { base: id.allocation.base, words, reaching: id })
+        }).ok_or(Failure::Busy)?
     }
 }
 
@@ -380,159 +501,321 @@ fn item_count(list: [u8; 16]) -> Option<u16> {
     u16::try_from(bytes / 8).ok()
 }
 
-fn checked_address(base: u64, offset: u64) -> Result<u64, Loss> {
-    base.checked_add(offset)
-        .filter(|_| base != 0)
-        .ok_or(Loss::Mapping)
+fn checked_address(base: u64, offset: u64) -> Option<u64> {
+    base.checked_add(offset).filter(|_| base != 0)
 }
 
-fn copy_section(
-    base: u64,
-    count: u16,
-    allocated: u16,
-    copy: impl FnOnce(u64, &mut [u8]) -> Option<()>,
-) -> Result<(u64, RecordBytes), Loss> {
-    let size = usize::from(count) * RECORD_BYTES;
-    if count > allocated || (count != 0 && (base == 0 || base > (ADDRESS_MASK + 1) - size as u64)) {
-        return Err(Loss::Mapping);
+fn capture_allocation(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
+    let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
+    let scratch = args.gpr(15);
+    let base = args.gpr(0) & ADDRESS_MASK;
+    let epoch = args.epoch;
+    let allocation = Allocation { scratch, base, epoch, mapping: reader.mapping(), generation: book.generation() };
+    if book.allocation(scratch).try_update(|slot| {
+        if slot.is_none_or(|previous| previous.epoch <= epoch) {
+            *slot = Some(allocation);
+        }
+    }).is_none() {
+        book.lost_epoch.fetch_max(epoch, Ordering::Release);
     }
-    let mut bytes = RecordBytes::new(size)?;
-    if size != 0 {
-        copy(base, &mut bytes.0).ok_or(Loss::Mapping)?;
-    }
-    Ok((base, bytes))
+    Ok(())
 }
 
 fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
-    let section = args.gpr(6);
-    let builder = args.gpr(7);
-    let items = args.gpr(14);
+    let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
     let epoch = args.epoch;
-    let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
-    let book = PUBLICATIONS.get().ok_or(Loss::Generation)?;
-    if section == 0 {
-        return Err(Loss::Mapping.into());
+    let caller = args.entry_rsp().and_then(|at| reader.read(at)).map(u64::from_le_bytes);
+    let image = crate::jobidle::image_base();
+    if caller.is_none() {
+        failed(&PUBLICATION_FAILURES, epoch, Failure::Read);
+        return Ok(());
     }
-    book.store(section, epoch, mapping, || {
-        let image_base = crate::jobidle::image_base();
-        let rsp = args.entry_rsp().ok_or(Loss::Mapping)?;
-        let caller = u64::from_le_bytes(reader.read(rsp).ok_or(Loss::Mapping)?);
-        if image_base == 0 || caller.checked_sub(image_base) != Some(RETURN_RVA) {
-            return Err(Loss::Generation);
+    if image == 0 || caller.and_then(|at| at.checked_sub(image)) != Some(RETURN_RVA) {
+        return Ok(());
+    }
+    let section = args.gpr(6);
+    let publication = book.store(section, epoch, |target| {
+        let read = |address, offset| -> Result<u64, Failure> {
+            checked_address(address, offset).and_then(|at| reader.read::<8>(at))
+                .map(u64::from_le_bytes).ok_or(Failure::Read)
+        };
+        let count = |address, offset| -> Result<u16, Failure> {
+            checked_address(address, offset).and_then(|at| reader.read(at))
+                .and_then(item_count).ok_or(Failure::Read)
+        };
+        let builder = args.gpr(7);
+        let scratch = read(builder, 8)?;
+        let base = read(section, 0x40)? & ADDRESS_MASK;
+        let allocation = book.allocation(scratch).try_update(|slot| {
+            let allocation = slot.filter(|p| p.scratch == scratch && p.epoch == epoch
+                && p.base == base && p.mapping == reader.mapping())?;
+            *slot = None;
+            Some(allocation)
+        }).ok_or(Failure::Busy)?.ok_or(Failure::NoAllocation)?;
+        let count_now = count(args.gpr(14), 0x50)?;
+        let allocated = count(read(builder, 0)?, 0x80)?;
+        let size = usize::from(count_now) * RECORD_BYTES;
+        if count_now > allocated || Range::new(base, size as u64).is_none() {
+            return Err(Failure::Bounds);
         }
-
-        let owner = reader.read::<16>(builder).ok_or(Loss::Mapping)?;
-        let source = u64::from_le_bytes(owner[..8].try_into().unwrap());
-        let scratch = u64::from_le_bytes(owner[8..].try_into().unwrap());
-        let base = u64::from_le_bytes(
-            reader
-                .read(checked_address(scratch, 0x48)?)
-                .ok_or(Loss::Mapping)?,
-        ) & ADDRESS_MASK;
-        // The caller assigns section+0x64 only after this callback. R14
-        // still points to the list whose length it will use at +adbf2f.
-        let count = item_count(
-            reader
-                .read(checked_address(items, 0x50)?)
-                .ok_or(Loss::Mapping)?,
-        )
-        .ok_or(Loss::Mapping)?;
-        let allocated = item_count(
-            reader
-                .read(checked_address(source, 0x80)?)
-                .ok_or(Loss::Mapping)?,
-        )
-        .ok_or(Loss::Mapping)?;
-        let copied = copy_section(base, count, allocated, |base, bytes| {
-            reader.copy(base, bytes)
-        })?;
-        if sites::epoch() != epoch || crate::mem::MAP_GEN.load(Ordering::Acquire) != mapping {
-            return Err(Loss::Generation);
+        let target = target.get_mut(..size).ok_or(Failure::Capacity)?;
+        let timed = cost::timed_site(epoch);
+        let started = timed.then(flightrec::now);
+        reader.copy(base, target).ok_or(Failure::Read)?;
+        let ticks = started.map(|start| flightrec::now().saturating_sub(start));
+        if sites::epoch() != epoch || crate::mem::MAP_GEN.load(Ordering::Acquire) != reader.mapping() {
+            return Err(Failure::Generation);
         }
-        Ok(copied)
-    })?;
+        if let Some(ticks) = ticks {
+            COPY_HITS.add(epoch, 1);
+            COPY_BYTES.add(epoch, size as u64);
+            COPY_TICKS.add(epoch, ticks);
+        }
+        Ok(Publication { section, allocation, generation: book.generation(), count: count_now })
+    });
+    if let Err(reason) = publication {
+        failed(&PUBLICATION_FAILURES, epoch, reason);
+    }
     Ok(())
+}
+
+fn capture_range(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
+    let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
+    let epoch = args.epoch;
+    let section = args.gpr(15);
+    let draw = (|| {
+        let [base_at, count_at] = [checked_address(section, 0x40), checked_address(section, 0x64)];
+        let base = base_at.and_then(|at| reader.read(at)).map(u64::from_le_bytes).ok_or(Failure::Read)? & ADDRESS_MASK;
+        let count = count_at.and_then(|at| reader.read(at)).map(u16::from_le_bytes).ok_or(Failure::Read)?;
+        if cost::timed_site(epoch) {
+            let range = Range::new(base, u64::from(count) * RECORD_BYTES as u64);
+            if count != 0 && range.and_then(|range| book.sections.note(section ^ base, epoch, (section, range))).is_none() {
+                OVERLAP_LOSS.add(epoch, 1);
+            }
+        }
+        book.draw_range(epoch, reader.mapping(), section, base, count)
+    })();
+    if draw == Err(Failure::Read) && cost::timed_site(epoch) {
+        OVERLAP_LOSS.add(epoch, 1);
+    }
+    super::super::span::note_indirect_range(epoch, section, draw);
+    Ok(())
+}
+
+fn capture_retirement(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
+    let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
+    let epoch = args.epoch;
+    let section = args.gpr(3);
+    let base = checked_address(section, 0x40).and_then(|at| reader.read(at))
+        .map(u64::from_le_bytes).map(|address| address & ADDRESS_MASK);
+    match base.map(|base| book.retire(epoch, section, base)) {
+        Some(Ok(true)) if cost::timed_site(epoch) => RETIRED.add(epoch, 1),
+        None | Some(Err(_)) => { book.lost_epoch.fetch_max(epoch, Ordering::Release); }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn capture_cull(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
+    if cost::timed_site(args.epoch) {
+        let seen = (|| {
+            let bytes = args.xmm(0)?;
+            let base = u64::from_le_bytes(bytes[..8].try_into().unwrap()) & ADDRESS_MASK;
+            let range = Range::new(base, CULL_BYTES)?;
+            PUBLICATIONS.get()?.culls.note(base, args.epoch, range)
+        })();
+        if seen.is_none() {
+            OVERLAP_LOSS.add(args.epoch, 1);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn freeze(epoch: u64, draw: Option<DrawRange>, bit: u16) -> Result<RecordCopy, Failure> {
+    let value = draw.ok_or(Failure::NoRange).and_then(|range| {
+        let id = range?;
+        PUBLICATIONS.get().ok_or(Failure::NoPublication)?.record(id, bit)
+    });
+    if let Err(reason) = value {
+        failed(&SUBMISSION_FAILURES, epoch, reason);
+        if reason == Failure::Retired && cost::timed_site(epoch) {
+            RETIRED_BEFORE_DRAW.add(epoch, 1);
+        }
+    }
+    value
+}
+
+pub(super) fn project(field: &Field, _: Option<&State>, member: &FrozenMember<'_>) -> FieldState<Value> {
+    match field.lower {
+        LowerLeaf::ArgumentOffset => FieldState::Read(Value::U32(u32::from(member.bit) * INDEXED_INDIRECT_BYTES)),
+        LowerLeaf::RawArgument(index) => match member.indirect {
+            Ok(copy) => {
+                let word = copy.words[index as usize];
+                FieldState::Read(if index == 3 { Value::I32(word as i32) } else { Value::U32(word) })
+            }
+            Err(reason) => FieldState::Unreadable(reason.trace()),
+        },
+        _ => FieldState::Unreadable(Failure::NoRange.trace()),
+    }
+}
+
+struct Count(AtomicU64);
+
+impl Count {
+    const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    fn add(&self, epoch: u64, count: u64) {
+        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+            let prior = word >> 32;
+            if prior > epoch { return None; }
+            let total = if prior == epoch { u64::from(word as u32) } else { 0 };
+            Some((epoch << 32) | total.saturating_add(count).min(u64::from(u32::MAX)))
+        });
+    }
+
+    fn get(&self, epoch: u64) -> u64 {
+        let word = self.0.load(Ordering::Relaxed);
+        if word >> 32 == epoch { u64::from(word as u32) } else { 0 }
+    }
+}
+
+static COPY_HITS: Count = Count::new();
+static COPY_BYTES: Count = Count::new();
+static COPY_TICKS: Count = Count::new();
+static RETIRED: Count = Count::new();
+static RETIRED_BEFORE_DRAW: Count = Count::new();
+static OVERLAP_LOSS: Count = Count::new();
+static PUBLICATION_FAILURES: [Count; Failure::ALL.len()] = [const { Count::new() }; Failure::ALL.len()];
+static SUBMISSION_FAILURES: [Count; Failure::ALL.len()] = [const { Count::new() }; Failure::ALL.len()];
+
+fn failed(counters: &[Count; Failure::ALL.len()], epoch: u64, reason: Failure) {
+    if cost::timed_site(epoch) {
+        counters[reason as usize].add(epoch, 1);
+    }
+}
+
+#[derive(Default)]
+pub(in crate::gpu::native_pass) struct Comparison {
+    members: u64,
+    equal: u64,
+    mismatch: u64,
+    failures: [u64; Failure::ALL.len()],
+}
+
+impl Comparison {
+    pub(in crate::gpu::native_pass) fn compare(
+        &mut self, copy: RecordCopy, bit: u16, actual: Option<&super::super::witness::Member>,
+    ) -> Option<Failure> {
+        let failure = match actual {
+            Some(member) if member.operands.base != copy.base ||
+                member.operands.offset != u32::from(bit) * INDEXED_INDIRECT_BYTES => Some(Failure::OtherRange),
+            Some(member) if member.operands.words.is_some() => {
+                self.compare_words(copy.words, member.operands.words.unwrap());
+                None
+            }
+            _ => Some(Failure::NoWitness),
+        };
+        if let Some(reason) = failure {
+            self.failures[reason as usize] += 1;
+        }
+        failure
+    }
+
+    fn compare_words(&mut self, copied: [u32; 5], actual: [u32; 5]) {
+        self.members += 1;
+        for (copied, actual) in copied.into_iter().zip(actual) {
+            if copied == actual { self.equal += 1; } else { self.mismatch += 1; }
+        }
+    }
+}
+
+fn intersections(sections: &[(u64, Range)], culls: &[Range]) -> usize {
+    sections.iter().map(|(_, section)| culls.iter().filter(|cull| section.intersects(**cull)).count()).sum()
+}
+
+fn reasons(counters: &[Count; Failure::ALL.len()], epoch: u64, report: &[u64; Failure::ALL.len()]) -> String {
+    let reasons = Failure::ALL.iter().filter_map(|&reason| {
+        let count = counters[reason as usize].get(epoch) + report[reason as usize];
+        (count != 0).then(|| format!("{}:{count}", reason.name()))
+    }).collect::<Vec<_>>();
+    if reasons.is_empty() { "none".into() } else { reasons.join(",") }
+}
+
+pub(in crate::gpu::native_pass) fn render(
+    out: &mut String, label: &str, epoch: u64, flips: usize, complete: bool, comparison: Comparison,
+) {
+    let copies = COPY_HITS.get(epoch);
+    let copy_bytes = COPY_BYTES.get(epoch);
+    let ticks = COPY_TICKS.get(epoch);
+    let hz = flightrec::frequency_hz();
+    let copy_ns = if hz == 0 || ticks == u64::from(u32::MAX) || !complete { "unavailable".into() }
+        else { ((u128::from(ticks) * 1_000_000_000) / u128::from(hz)).to_string() };
+    let copies_per_flip = if flips == 0 || !complete { "unavailable".into() }
+        else { format!("{:.6}", copies as f64 / flips as f64) };
+    let fail_publication = reasons(&PUBLICATION_FAILURES, epoch, &[0; Failure::ALL.len()]);
+    let fail_submission = reasons(&SUBMISSION_FAILURES, epoch, &comparison.failures);
+    let retired = RETIRED.get(epoch);
+    let retired_before_draw = RETIRED_BEFORE_DRAW.get(epoch);
+    let Comparison { members, equal, mismatch, .. } = comparison;
+    let _ = writeln!(out, "NPASS A10 label={label} copies={copies} copies_per_flip={copies_per_flip} copy_bytes={copy_bytes} copy_ns={copy_ns} members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication={fail_publication} fail_submission={fail_submission} retired={retired} retired_before_draw={retired_before_draw}");
+
+    let ranges = PUBLICATIONS.get().and_then(|book| book.sections.values(epoch).zip(book.culls.values(epoch)));
+    let (sections, cull_bases, intersections) = match ranges {
+        Some((sections, culls)) => {
+            let count = if complete && OVERLAP_LOSS.get(epoch) == 0 && !sections.is_empty() && !culls.is_empty() {
+                intersections(&sections, &culls).to_string()
+            } else {
+                "unavailable".into()
+            };
+            (sections.len().to_string(), culls.len().to_string(), count)
+        }
+        None => ("unavailable".into(), "unavailable".into(), "unavailable".into()),
+    };
+    let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections={sections} cull_bases={cull_bases} intersections={intersections}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn store_records(
-        book: &Publications,
-        base: u64,
-        records: &[[u32; 5]],
-    ) -> Result<SampleId, Loss> {
-        let count = u16::try_from(records.len()).unwrap();
-        book.store(0x1000, 1, 7, || {
-            copy_section(base, count, count, |address, dest| {
-                assert_eq!(address, base);
-                assert_eq!(dest.len(), records.len() * RECORD_BYTES);
-                for (word, bytes) in records.iter().flatten().zip(dest.chunks_exact_mut(4)) {
-                    bytes.copy_from_slice(&word.to_le_bytes());
-                }
-                Some(())
-            })
-        })
-    }
-
     #[test]
-    fn sparse_bits_take_their_own_published_records() {
+    fn copy_freezes_sparse_records_and_refuses_retirement_or_reuse() {
         let book = Publications::new();
-        let ordinary = [37, 1, 10, 0, 55];
-        // The alternate-slice branch replaces both the count and first index.
-        let alternate_empty = [0, 1, 42, (-8i32) as u32, 55];
-        let mut records = [[0; 5]; 71];
-        records[2] = ordinary;
-        records[70] = alternate_empty;
-        let id = store_records(&book, 0x4000, &records).unwrap();
-        assert_eq!(book.copied_record(id, 2), Some(ordinary));
-        let actual = book.copied_record(id, 70).unwrap();
-        assert_eq!(actual, alternate_empty);
-        assert_eq!(actual[3] as i32, -8);
-        assert_eq!(book.copied_record(id, 71), None);
-        assert_eq!(
-            indirect_field(LowerLeaf::ArgumentOffset, 70),
-            FieldState::Read(Value::U32(1400))
-        );
+        let allocation = Allocation { scratch: 2, base: 0x4000, epoch: 1, mapping: 7, generation: 1 };
+        let publication = Publication { section: 0x1000, allocation, generation: 2, count: 71 };
+        book.store(publication.section, 1, |bytes| {
+            for (word, output) in [37u32, 1, 10, (-8i32) as u32, 55].into_iter()
+                .zip(bytes[70 * RECORD_BYTES..].chunks_exact_mut(4)) {
+                output.copy_from_slice(&word.to_le_bytes());
+            }
+            Ok(publication)
+        }).unwrap();
+        let reaching = book.draw_range(1, 7, publication.section, 0x4000, 71).unwrap();
+        assert_eq!(reaching, publication);
+        let frozen = book.record(reaching, 70).unwrap();
+        assert_eq!(frozen.words, [37, 1, 10, (-8i32) as u32, 55]);
+        assert_eq!(book.record(reaching, 71), Err(Failure::Bounds));
+        assert_eq!(book.retire(1, publication.section, 0x4000), Ok(true));
+        assert_eq!(book.record(reaching, 70), Err(Failure::Retired));
+        book.store(publication.section, 1, |_| Ok(Publication { generation: 3, ..publication })).unwrap();
+        assert_eq!(book.record(reaching, 70), Err(Failure::Generation));
+        assert_eq!(frozen.words[3] as i32, -8);
     }
 
     #[test]
-    fn overlapping_and_reused_ranges_cannot_supply_a_reaching_record() {
-        let book = Publications::new();
-        let first = store_records(&book, 0x4000, &[[3, 1, 0, 0, 7]]).unwrap();
-        let overlap = store_records(&book, 0x4008, &[[6, 1, 5, 0, 9]]).unwrap();
-        assert_eq!(book.copied_record(first, 0), None);
-        assert_eq!(book.copied_record(overlap, 0), Some([6, 1, 5, 0, 9]));
-        let reused = store_records(&book, overlap.base, &[[0; 5]]).unwrap();
-        assert_ne!(reused.serial, overlap.serial);
-        assert_eq!(book.copied_record(overlap, 0), None);
-        assert_eq!(book.copied_record(reused, 0), Some([0; 5]));
-        for word in 0..5 {
-            assert_eq!(
-                indirect_field(LowerLeaf::RawArgument(word), 0),
-                FieldState::Unreadable(REACHING_RECORD)
-            );
-        }
-        assert_eq!(
-            book.store(reused.section, reused.epoch, reused.mapping, || Err(
-                Loss::Mapping
-            )),
-            Err(Loss::Mapping)
-        );
-        assert_eq!(book.copied_record(reused, 0), None);
+    fn comparison_counts_one_mismatch_and_range_intersection() {
+        let mut comparison = Comparison::default();
+        comparison.compare_words([3, 1, 0, 0, 7], [3, 1, 0, 0, 8]);
+        assert_eq!((comparison.members, comparison.equal, comparison.mismatch), (1, 4, 1));
+        let cull = Range::new(0x1000, CULL_BYTES).unwrap();
+        let touching = Range::new(cull.end, 20).unwrap();
+        let overlapping = Range::new(cull.end - 1, 20).unwrap();
+        assert_eq!(intersections(&[(1, touching), (2, overlapping)], &[cull]), 1);
+        assert_eq!(intersections(&[(1, touching)], &[cull]), 0);
     }
 
     #[test]
-    fn bounds_precede_the_bulk_copy() {
-        assert!(copy_section(0, 0, 0, |_, _| panic!("empty section")).is_ok());
-        assert!(copy_section(0x4000, 3, 2, |_, _| panic!("outside allocation")).is_err());
-        assert!(
-            copy_section(ADDRESS_MASK - 7, 1, 1, |_, _| panic!(
-                "outside address domain"
-            ))
-            .is_err()
-        );
+    fn list_count_checks_alignment() {
         let mut list = [0; 16];
         list[..8].copy_from_slice(&0x2000u64.to_le_bytes());
         list[8..].copy_from_slice(&(0x2000u64 + 8 * 70).to_le_bytes());

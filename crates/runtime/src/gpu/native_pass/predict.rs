@@ -243,6 +243,9 @@ impl<R> PredictedWalk<R> {
         if let GameField::Read(members) = &mut self.members {
             for member in members {
                 member.reader.resolve(memory);
+                if member.reader.reads_indirect() {
+                    continue;
+                }
                 let argument = &mut member.argument;
                 // The walk captured section+0x40 and selected the bit. The
                 // record contents can change between that walk and submission.
@@ -298,6 +301,7 @@ fn argument(input: &GameField<Option<u64>>, maps: &GameMaps, bit: u16) -> Argume
 }
 
 pub(super) trait SubmissionInput {
+    fn reads_indirect(&self) -> bool { false }
     fn resolve(&mut self, memory: &GameMemory<'_>);
 }
 

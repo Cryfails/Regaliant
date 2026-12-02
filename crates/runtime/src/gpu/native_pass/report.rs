@@ -226,12 +226,12 @@ pub(super) fn note_walk(epoch: u64, closed: bool) {
     add_walk_balance(&WALK_BALANCE, epoch, closed);
 }
 
-pub(super) fn select_walk(epoch: u64) -> Option<Sample> {
-    let index = next_walk(&WALK_ORDER, epoch)?;
+pub(super) fn select_walk(epoch: u64) -> (bool, Option<Sample>) {
+    let Some(index) = next_walk(&WALK_ORDER, epoch) else { return (false, None) };
     if !super::span::witnesses_active() {
-        return None;
+        return (false, None);
     }
-    Sample::start(epoch, index)
+    (true, Sample::start(epoch, index))
 }
 
 /// The CP publishes four diagnostic counters and the current settings at the

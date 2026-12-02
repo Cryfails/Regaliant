@@ -664,10 +664,14 @@ const FIXES: &[Fix] = &[
         name: "engine map (command buffers)",
         offset: 0x1d0a4fb,
         from: (7, 0xea3ec3f71d77b206),
-        change: Change::Hook { at: 0, handler: crate::engine::cb_init_hook },
+        change: Change::Observe {
+            at: 0,
+            handler: crate::engine::observe_cb_init,
+            legacy: Some(LegacyHook { handler: crate::engine::cb_init_hook, only_with: Some("DS_KCO") }),
+        },
         kind: "engine map (read only)",
         why: "the port learns the command buffers' extents (the GPU arena's coherence census)",
-        only_with: Some("DS_KCO"),
+        only_with: Some("@native_observe"),
     },
     // The CPU draw path's per-model adders (eboot+0xab4210 a chosen LOD's items, eboot+0xab4040
     // a model whole; both `push rbp; mov rbp,rsp; push r15`) and its loop over a pass's model
@@ -934,6 +938,9 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
     crate::jobidle::set_image(p.base, p.image.len());
+    if observe_boot {
+        crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
+    }
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
         let (observe, legacy, mut site) = match &f.change {

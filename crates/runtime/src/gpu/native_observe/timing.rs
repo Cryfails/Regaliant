@@ -7,6 +7,7 @@ const UNATTRIBUTED: u8 = u8::MAX;
 
 #[derive(Clone, Copy)]
 struct Population {
+    epoch: u32,
     key: population::Key,
     counts: [u64; population::DISPOSITIONS],
 }
@@ -110,8 +111,8 @@ pub(in crate::gpu) struct Timer {
 impl Timer {
     pub(in crate::gpu) fn begin(packet: u64, kind: u64, ordinal: u64, shared: bool) -> Option<Self> {
         let population = ACTIVE.with(|slot| {
-            let key = slot.borrow().as_ref()?.population?.key;
-            Some(Population { key, counts: [0; population::DISPOSITIONS] })
+            let parent = slot.borrow().as_ref()?.population?;
+            Some(Population { counts: [0; population::DISPOSITIONS], ..parent })
         });
         Self::begin_inner(packet, kind, ordinal, shared, population)
     }
@@ -120,26 +121,22 @@ impl Timer {
         if !matches!(kind, code::kind::DRAW | code::kind::DISPATCH | code::kind::SIDE_EFFECT) {
             return None;
         }
-        if packet == 0 && !super::detail() {
+        use super::lower::Origin;
+        let origin = Origin::current();
+        let (_, queue, flip, epoch) = origin.map_or_else(Origin::missing_source, Origin::member_source);
+        if packet == 0 && epoch == 0 {
             return None;
         }
-        let origin = super::lower::Origin::current();
-        let queue = origin.map_or(U, |o| o.queue());
-        let flip = if let Some(origin) = origin {
-            origin.execution_flip()
-        } else {
-            let raw = super::super::flightrec::accepted_clock();
-            if raw & 1 == 0 { raw / 2 } else { U }
-        };
+        let queue = if queue == U - 1 { U } else { queue };
         let (family, reason) = origin.map_or((0, population::CARRY_IN_UNKNOWN), |o| o.resolve_member(va, bytes));
         let mut counts = [0; population::DISPOSITIONS];
         counts[population::PACKETS] = 1;
-        let state = Population { key: population::Key { flip, queue, family, reason, kind }, counts };
+        let state = Population { epoch, key: population::Key { flip, queue, family, reason, kind }, counts };
         Self::begin_inner(packet, kind, if shared { U } else { 0 }, shared, Some(state))
     }
 
     fn begin_inner(packet: u64, kind: u64, ordinal: u64, shared: bool, evidence: Option<Population>) -> Option<Self> {
-        let population = evidence.and_then(|_| population::Scope::begin());
+        let population = evidence.and_then(|e| population::Scope::begin(e.epoch));
         if population.is_none() && packet == 0 {
             return None;
         }
@@ -228,7 +225,7 @@ pub(in crate::gpu) fn mark(class: u8) {
 }
 
 pub(in crate::gpu) fn mark_if_enabled(class: u8) {
-    if super::history(super::group::LOWER) {
+    if super::execution::member_gate() {
         mark(class);
     }
 }

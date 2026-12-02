@@ -4027,7 +4027,7 @@ impl Cp {
     }
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
-        let _origin = if obs::enabled(obs::group::LOWER) {
+        let _origin = if run.observe_member_pin.is_some() || obs::enabled(obs::group::LOWER) {
             run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {
             None
@@ -4049,7 +4049,7 @@ impl Cp {
                 // (`tune chunk_steal`: the next share of its split when no idle recorder took it.)
                 match split.as_mut().and_then(|s| s.extend()) {
                     Some(t) if t > cur => {
-                        if obs::history(obs::group::LOWER) {
+                        if obs::execution::member_gate() {
                             drop(extended.take());
                             extended = split.as_ref().and_then(|s| s.observe_share(cur, t));
                         }
@@ -6453,6 +6453,7 @@ impl Cp {
         if obs::enabled(obs::group::LOWER) {
             run.observe_origin = obs::lower::Origin::current().map(obs::lower::Origin::for_share);
             run.observe_lease = run.observe_origin.and_then(obs::lower::Origin::pin);
+            run.observe_member_pin = run.observe_origin.and_then(obs::execution::HelperMemberPin::new);
         }
         run.timed = true;
         run.expect = expect.into_boxed_slice();
@@ -9862,7 +9863,7 @@ impl Cp {
     }
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
-        if !obs::history(obs::group::LOWER) {
+        if !obs::execution::member_gate() {
             return self.packet_body(opcode, h, at, n, p);
         }
         let kind = Self::observe_kind(opcode);

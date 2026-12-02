@@ -225,7 +225,12 @@ impl Object {
             lost(ep);
             return None;
         }
-        let mut data = self.data(rev).expect("committed command object");
+        let Some(mut data) = self.data(rev) else {
+            self.revision.store(rev, Release);
+            lost(ep);
+            return None;
+        };
+        let before = (data.epoch, data.key, data.bottom, data.top, data.live);
         if data.epoch > ep {
             self.revision.store(rev, Release);
             return None;
@@ -242,6 +247,9 @@ impl Object {
         }
         let value = f(&mut data);
         self.state.put_data(rev + 2, data);
+        if before != (data.epoch, data.key, data.bottom, data.top, data.live) {
+            STORE.get()?.map_version.fetch_add(1, Release);
+        }
         self.revision.store(rev + 2, Release);
         Some(value)
     }
@@ -319,6 +327,7 @@ struct Store {
     wild: Pool<2>,
     scratch: Box<[ScratchSlot]>,
     lost: AtomicU64,
+    map_version: AtomicU64,
     bad_epoch: AtomicU64,
 }
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -332,6 +341,7 @@ pub(crate) fn initialize() {
         wild: Pool::new(1024),
         scratch: (0..32).map(|_| ScratchSlot::new()).collect(),
         lost: AtomicU64::new(0),
+        map_version: AtomicU64::new(0),
         bad_epoch: AtomicU64::new(0),
     });
 }
@@ -1053,11 +1063,25 @@ fn ancestor(rows: &[Extent], possible: u64, mut child: u64) -> bool {
     false
 }
 fn choose(rows: &[Extent], start: u64, end: u64) -> Resolution {
+    // A copy assigns the destination from the frozen source witness. A
+    // competing copy without an ordered final value cannot inherit the pass.
+    let covers = |r: &&Extent| r.start <= start && end <= r.end;
+    if let Some(edit) = rows.iter().filter(covers).find(|r| r.kind == EDIT) {
+        return Resolution::missing(edit.reason);
+    }
+    let mut copies = rows.iter().filter(covers).filter(|r| r.kind == COPY);
+    if let Some(r) = copies.next() {
+        if copies.next().is_some() {
+            return Resolution::missing(TRANSLATION);
+        }
+        return Resolution {
+            activation: r.activation,
+            family: r.family,
+            reason: r.reason,
+        };
+    }
     let mut best: Option<Extent> = None;
     for r in rows.iter().filter(|r| r.start <= start && end <= r.end) {
-        if r.kind == EDIT {
-            return Resolution::missing(r.reason);
-        }
         if let Some(b) = best {
             if r.activation == b.activation {
                 if r.reason != 0 {
@@ -1117,6 +1141,10 @@ pub(crate) fn seal_submission(begin: u64, bytes: u64) -> Option<Lease> {
     }
     let s = STORE.get()?;
     let fail = |why| Some(Lease::failed(ep, begin, end, why));
+    if !super::enabled(group::TRANSLATION) {
+        return fail(TRANSLATION);
+    }
+    let map_version = s.map_version.load(Acquire);
     if s.bad_epoch.load(Acquire) == u64::from(ep) {
         return fail(UNSEALED);
     }
@@ -1220,7 +1248,8 @@ pub(crate) fn seal_submission(begin: u64, bytes: u64) -> Option<Lease> {
     if s.wild.next.load(Acquire) != wild_watermark {
         return fail(UNSEALED);
     }
-    if o.revision.load(Acquire) != rev
+    if s.map_version.load(Acquire) != map_version
+        || o.revision.load(Acquire) != rev
         || epoch() != ep
         || s.bad_epoch.load(Acquire) == u64::from(ep)
     {
@@ -1281,20 +1310,37 @@ pub(crate) extern "sysv64" fn copy_hook(regs: *const u64, phase: u32) {
     }
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
     if phase == 0 {
-        let fields = upper::read::<24>(r[5], -0x468);
-        let intent = fields.and_then(|fields| {
-            let source = word(&fields);
-            let end = word(&fields[16..]);
-            let bytes = end.checked_sub(source)? & !3;
-            let lease = seal_submission(source, bytes);
-            let sd = containing(ep, source, source.checked_add(bytes)?);
+        // r13 was built from rbp-0x468 at +1d18c9b and passed to the
+        // initializer with rbp-0x430 and 0x400 bytes. Consult this exact
+        // object before attempting a range seal.
+        let intent = r[5].checked_sub(0x468).and_then(|source_cb| {
+            let raw = raw_cursor(source_cb)?;
+            let source = raw.bottom;
+            let bytes = raw.up.checked_sub(source)?;
+            let sd = lookup_object(ep, source_cb, false)
+                .and_then(|o| o.snapshot(ep).map(|d| (o, d)))
+                .filter(|(_, d)| d.live && d.bottom == source && d.top == raw.top);
+            let rev = sd.map_or(0, |(o, _)| o.revision.load(Acquire));
+            let lease = if sd.is_some_and(|(_, d)| d.head != 0) {
+                seal_submission(source, bytes)
+            } else {
+                None
+            };
+            let key = sd.map_or_else(
+                || CbKey {
+                    object: source_cb,
+                    construction: upper::serial(),
+                    backing: upper::serial(),
+                },
+                |(_, d)| d.key,
+            );
             Some(CopyIntent {
                 source,
                 bytes,
                 cb: r[3],
                 lease,
-                source_key: sd.map_or(CbKey::default(), |(_, d)| d.key),
-                source_rev: sd.map_or(0, |(o, _)| o.revision.load(Acquire)),
+                source_key: key,
+                source_rev: rev,
             })
         });
         with_actor(ep, |stack, _, _| {
@@ -1327,7 +1373,7 @@ fn note_copy(ep: u32, intent: CopyIntent, dst: u64) {
     let Some(obj) = object(ep, intent.cb) else {
         return;
     };
-    let current = object(ep, intent.source_key.object)
+    let current = lookup_object(ep, intent.source_key.object, false)
         .and_then(|o| o.snapshot(ep).map(|d| (o.revision.load(Acquire), d.key)));
     let verified =
         intent.source_rev != 0 && current == Some((intent.source_rev, intent.source_key));
@@ -1337,7 +1383,7 @@ fn note_copy(ep: u32, intent: CopyIntent, dst: u64) {
             return;
         }
         let mut w = [0; 12];
-        w[0] = packed(EDIT, 0, TRANSLATION);
+        w[0] = packed(COPY, 0, TRANSLATION);
         w[5] = d.key.object;
         w[6] = d.key.construction;
         w[7] = d.key.backing;
@@ -1358,16 +1404,8 @@ fn note_copy(ep: u32, intent: CopyIntent, dst: u64) {
                 lost(ep);
                 return;
             };
-            let Some(start) = s[0]
-                .checked_sub(intent.source)
-                .and_then(|n| dst.checked_add(n))
-            else {
-                lost(ep);
-                return;
-            };
-            let Some(end) = s[1]
-                .checked_sub(intent.source)
-                .and_then(|n| dst.checked_add(n))
+            let Some((start, end)) =
+                upper::translate_interval(dst, intent.source, intent.bytes, s[0], s[1])
             else {
                 lost(ep);
                 return;
@@ -1384,7 +1422,7 @@ fn note_copy(ep: u32, intent: CopyIntent, dst: u64) {
             piece[8] = start;
             piece[9] = end;
             if s[2] == 0 {
-                piece[0] = packed(EDIT, 0, TRANSLATION);
+                piece[0] = packed(COPY, 0, TRANSLATION);
             }
             publish(d, piece);
             covered = end;
@@ -1405,10 +1443,14 @@ pub(crate) fn snapshot(ep: u32) -> Vec<[u64; 12]> {
         return Vec::new();
     }
     (1..=high as u32)
-        .filter_map(|i| {
-            s.events
-                .read(ticket(ep, i))
-                .map(|w| w[..12].try_into().unwrap())
+        .map(|i| {
+            let Some(full) = s.events.read(ticket(ep, i)) else {
+                // Keep ticket -> row position exact even when admission failed.
+                let mut gap = [0; 12];
+                gap[0] = packed(CLOSED, 0, UNSEALED);
+                return gap;
+            };
+            full[..12].try_into().unwrap()
         })
         .collect()
 }

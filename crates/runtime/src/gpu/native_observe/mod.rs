@@ -209,6 +209,7 @@ fn update_groups(level: u64, mask: u64) {
     }
     let signatures = if level == 2 && effective & group::LOWER != 0 { SIGNATURE_INPUTS } else { 0 };
     let isolated = if effective != 0 && mask != 0 { ISOLATED } else { 0 };
+    execution::set_member_gate(effective & group::LOWER != 0, isolated != 0);
     EFFECTIVE.store(effective | signatures | isolated, Relaxed);
     probe::callers_enabled(effective & group::CALLERS != 0);
 }

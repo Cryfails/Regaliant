@@ -23,6 +23,7 @@ pub(super) const CLOCK_UNVERIFIED: u64 = 11;
 pub(super) const NO_EXECUTION: u64 = 12;
 pub(super) const CARRY_IN_UNKNOWN: u64 = 13;
 pub(super) const SHARED: u64 = 14;
+pub(super) const IB_EXTENT_UNVERIFIED: u64 = 15;
 
 pub(super) const WIDTH: usize = 5 + DISPOSITIONS + 5 * CLASS_COUNT;
 
@@ -113,9 +114,8 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    pub(super) fn begin() -> Option<Self> {
-        let epoch = super::DETAIL_RECORD.load(Relaxed);
-        if epoch == 0 || !super::enabled(super::group::LOWER) {
+    pub(super) fn begin(epoch: u32) -> Option<Self> {
+        if epoch == 0 || super::DETAIL_EPOCH.load(Relaxed) != epoch {
             return None;
         }
         let Some(pin) = super::pin_detail(epoch) else {

@@ -2330,7 +2330,7 @@ impl Exec {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         }
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             self.observe_execution(obs::code::kind::HOST_HELPER, obs::code::implementation::HELP, 1, &[], None, obs::U);
         }
         restore(bounds, &swapped);
@@ -2389,7 +2389,7 @@ impl Exec {
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
         let transaction = obs::execution::transaction(0);
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
             let member = self.observe_execution(obs::code::kind::DRAW, implementation, 1, &args, None, r.observed.member);
@@ -2526,7 +2526,7 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
-            if obs::history(obs::group::LOWER) {
+            if obs::execution::member_gate() {
                 let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
                 let implementation = obs::code::implementation::INDIRECT;
                 let member = self.observe_draw(&args, 0, implementation, 1, r.observed.member);
@@ -4140,7 +4140,7 @@ impl Exec {
                     };
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
-                        if obs::history(obs::group::LOWER) {
+                        if obs::execution::member_gate() {
                             let implementation = obs::code::implementation::CLEAR;
                             let member = self.observe_draw(a, a.base_vertex.unwrap_or(0), implementation, 0, obs::U);
                             if let Some(target) = &depth {
@@ -4448,7 +4448,7 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
-            if obs::history(obs::group::LOWER) {
+            if obs::execution::member_gate() {
                 let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
                     else if a.card.is_some() { obs::code::implementation::INDIRECT }
                     else if fixed.observe_lod_fallback { obs::code::implementation::FALLBACK }
@@ -5166,7 +5166,7 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        if obs::history(obs::group::LOWER) {
+        if obs::execution::member_gate() {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_draw(a, base_vertex, implementation, 0, r.observe_first.member);
             if obs::signatures() {

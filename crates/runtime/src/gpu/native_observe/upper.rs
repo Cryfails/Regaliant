@@ -444,12 +444,15 @@ pub(crate) fn copy_origin(row: &Row, epoch: u64, begin: u64, end: u64) -> Option
     {
         return None;
     }
-    let source_end = source.checked_add(bytes)?;
-    let destination_end = destination.checked_add(bytes)?;
-    if source_end == U || destination_end == U || begin < destination || end > destination_end {
-        return None;
-    }
-    Some((from_epoch, source.checked_add(begin - destination)?, source.checked_add(end - destination)?))
+    let (start, finish) = translate_interval(source, destination, bytes, begin, end)?;
+    Some((from_epoch, start, finish))
+}
+
+pub(crate) fn translate_interval(to:u64,from:u64,bytes:u64,begin:u64,end:u64)->Option<(u64,u64)> {
+    if begin>=end || [to,from,bytes,begin,end].contains(&U) {return None;}
+    let limit=from.checked_add(bytes)?;
+    if to.checked_add(bytes)?==U || limit==U || begin<from || end>limit {return None;}
+    Some((to.checked_add(begin-from)?,to.checked_add(end-from)?))
 }
 
 #[cfg(test)]

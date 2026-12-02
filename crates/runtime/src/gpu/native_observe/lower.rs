@@ -120,6 +120,7 @@ pub(in crate::gpu) struct Origin {
     invocation: u64,
     effective_bytes: u64,
     effective_start: u64,
+    indirect: bool,
     base: u64,
     root: u64,
     parent_packet: u64,
@@ -152,12 +153,11 @@ impl Origin {
         ORIGIN.with(Cell::get)
     }
 
-    pub(super) fn execution_flip(self) -> u64 {
-        self.shared_packet_sequence.unwrap_or_else(Self::live_sequence)
-    }
-
     pub(super) fn resolve_member(self, va: u64, bytes: u64) -> (u64, u64) {
-        use super::population::{CARRY_IN_UNKNOWN, OPERANDS_UNVERIFIED};
+        use super::population::{CARRY_IN_UNKNOWN, IB_EXTENT_UNVERIFIED, OPERANDS_UNVERIFIED};
+        if self.indirect {
+            return (0, IB_EXTENT_UNVERIFIED);
+        }
         let Some(incoming) = self.incoming else { return (0, CARRY_IN_UNKNOWN); };
         let Some((end, extent)) = va.checked_add(bytes).zip(self.base.checked_add(self.effective_bytes)) else {
             return (0, 6);
@@ -175,6 +175,8 @@ impl Origin {
     }
 
     pub(in crate::gpu) fn pin(self) -> Option<SubmissionLease> { SubmissionLease::from_owned_origin(self.demand) }
+
+    pub(in crate::gpu) fn has_cohort(self) -> bool { self.shared_epoch != 0 }
 
     pub(in crate::gpu) fn member_source(self) -> (usize, u64, u64, u32) {
         let sequence = self.shared_packet_sequence.unwrap_or_else(Self::live_sequence);
@@ -198,11 +200,12 @@ impl Origin {
             ordinal: incoming.map_or(U, |d| d.accepted_ordinal),
             graphics_sequence: incoming.map_or(U, |d| d.graphics_sequence),
             shared_packet_sequence: None, shared_epoch: 0, incoming, invocation: U, effective_bytes: 0,
-            effective_start: start, base, root: 0, parent_packet: 0,
+            effective_start: start, indirect: false, base, root: 0, parent_packet: 0,
         }.invoke(base, u64::from(dwords) * 4, start, 0, 0)
     }
 
-    pub(in crate::gpu) fn indirect(self, base: u64, dwords: u32, packet: u64) -> Invocation {
+    pub(in crate::gpu) fn indirect(mut self, base: u64, dwords: u32, packet: u64) -> Invocation {
+        self.indirect = true;
         self.invoke(base, u64::from(dwords) * 4, base, packet, packet)
     }
 
@@ -254,34 +257,25 @@ impl Origin {
 }
 
 pub(in crate::gpu) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
-    let epoch = super::DETAIL_RECORD.load(Relaxed);
-    if epoch != 0 {
-        ORIGIN.with(|cell| {
-            if let Some(mut origin) = cell.get() {
-                if origin.seen_epoch != epoch {
-                    origin.seen_epoch = epoch;
-                    cell.set(Some(origin));
-                    if origin.enqueue_epoch != epoch { packet_event(origin.queue as u32, if origin.incoming.is_some() { 6 } else { 7 }); }
-                }
+    let Some(origin) = ORIGIN.with(|cell| {
+        let mut origin = cell.get()?;
+        let epoch = super::DETAIL_RECORD.load(Relaxed);
+        if epoch != 0 && origin.seen_epoch != epoch {
+            origin.seen_epoch = epoch;
+            cell.set(Some(origin));
+            if origin.enqueue_epoch != epoch {
+                packet_event(origin.queue as u32, if origin.incoming.is_some() { 6 } else { 7 });
             }
-        });
-    }
-    if !detail() && super::current() == 0 {
-        return 0;
-    }
-    let origin = Origin::current();
-    let (root, offset) = origin.map_or((0, U), |o| (o.root, va.checked_sub(o.base).unwrap_or(U)));
+        }
+        Some(origin).filter(|origin| origin.root != 0)
+    }) else { return 0; };
+    let offset = va.checked_sub(origin.base).unwrap_or(U);
     let sequence = SEQUENCE.with(|s| {
         let next = s.get().saturating_add(1);
         s.set(next);
         next
     });
-    let packet_sequence = origin.map_or(U, Origin::packet_sequence);
-    let packet = emit(Tag::Packet, root, [va, offset, dw, header, U, packet_sequence, kind, sequence]);
-    if root == 0 && packet != 0 {
-        emit(Tag::Gap, packet, [code::gap::ROOT, va, kind, U, U, va, dw.saturating_mul(4), U]);
-    }
-    packet
+    emit(Tag::Packet, origin.root, [va, offset, dw, header, U, origin.packet_sequence(), kind, sequence])
 }
 
 pub(in crate::gpu) fn packet_disposition(parent: u64, kind: u64, disposition: u64) {

@@ -301,7 +301,8 @@ impl CounterSections {
             if rows.iter().any(|r| {
                 let (kind, family, reason) = (r[0] & 0xff, (r[0] >> 8) & 0xff, r[0] >> 16);
                 !(1..=6).contains(&kind) || family > 4 || reason > 9
-                    || (matches!(kind, 1 | 3 | 5) && (r[8] > r[9] || r[8] & 3 != 0 || r[9] & 3 != 0))
+                    || (matches!(kind, 1 | 2 | 3 | 5) && r[8] > r[9])
+                    || (matches!(kind, 1 | 3 | 5) && (r[8] & 3 != 0 || r[9] & 3 != 0))
                     || (matches!(kind, 4 | 6) && (r[3] == 0 || family == 0))
             }) {
                 return Err("invalid coarse span, list or translation counters".into());
@@ -324,7 +325,7 @@ impl CounterSections {
             if rows.windows(2).any(|pair| pair[0][..5] >= pair[1][..5]) || rows.iter().any(|row| {
                 use obs::population as p;
                 let members = row[5 + p::MEMBERS];
-                (row[1] != U && row[1] > u64::from(u32::MAX)) || row[2] > 4 || row[3] > p::SHARED
+                (row[1] != U && row[1] > u64::from(u32::MAX)) || row[2] > 4 || row[3] > p::IB_EXTENT_UNVERIFIED
                     || row[4] > obs::code::kind::SIDE_EFFECT
                     || [p::UNKNOWN_CARDINALITY, p::SUBSTITUTIONS, p::GROUPED].into_iter().any(|i| row[5 + i] > members)
                     || row[5 + p::DISPOSITIONS..].chunks_exact(5).any(|c| c[0] > members || c[2] > c[1] || c[4] > c[3])
@@ -1050,6 +1051,66 @@ mod counter_section_tests {
         assert!(sections.valid_selection(obs::Series::PacketDiagnostic, "K", mask, 20));
         assert!(!sections.valid_selection(obs::Series::PacketDiagnostic, "K", mask, 21));
         assert!(!sections.valid_selection(obs::Series::Normal, "S", 0, 30));
+    }
+
+    #[test]
+    fn version_four_round_trips_populated_observation_sections() {
+        let mut win = obs::control_tests::closed_window(2);
+        win.label = "O";
+        win.level = 1;
+        win.effective = obs::group::effective(win.level, win.mask);
+        win.reset_sequence = Some(20);
+        let mut observed = [0; obs::population::WIDTH];
+        observed[..5].copy_from_slice(&[21, u64::from(crate::gpu::GFX), 1, 3, obs::code::kind::DRAW]);
+        observed[5..8].copy_from_slice(&[2, 1, 1]);
+        let class_start = 5 + obs::population::DISPOSITIONS;
+        observed[class_start..class_start + 5].copy_from_slice(&[2, 40, 10, 2, 0]);
+        let mut watches = (0..84).map(|i| {
+            let mut row = [0; 12];
+            let id = if i < 80 { [0, (i / 8) as u64, (i % 8) as u64, 1024] }
+                else { [1, 0, (i - 80) as u64, 4096] };
+            row[..4].copy_from_slice(&id);
+            row
+        }).collect::<Vec<_>>();
+        watches[80][4..].copy_from_slice(&[1, 0, 1, 1, 0, 0, 8, 8]);
+        watches.push([2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let queue = u64::from(crate::gpu::GFX);
+        let mut cohorts = vec![
+            [0, queue, 1, 0, 0, 1, 1, 0], [1, queue, 0, 0, 0, 0, 0, 0],
+            [4, queue, 8, 8, 9, 9, 0, 0],
+        ];
+        for role in 0..12 {
+            let n = u64::from(role == 1);
+            cohorts.push([2, queue, role, 2 * n, n, 0, 2 * n, 0]);
+            cohorts.push([3, queue, role, 0, n, 2 * n, n, 0]);
+        }
+        let payload = obs::CounterPayload {
+            spans: Some((0, vec![[0x030101, 1, 7, 22, 0, 0x5100, 19, 20, 0x8000, 0x8020, 38, 21]])),
+            capacity: Some((0, vec![
+                [0, 0, 15, 256, 2048, 18, 4096, 0], [0, 1, 20, 128, 16_384, 23, 4096, 0],
+                [1, 0, 0, 0, 0, 0, 0, 0], [3, 16_384, 4096, 8192, 64, 8, 2_902_016, 0],
+            ])),
+            queues: Some((0, cohorts)),
+            population: Some((0, vec![observed])),
+            repeats: None,
+            watches: Some((0, watches)),
+        };
+        let mut encoded = Vec::new();
+        obs::write_counter_sections(&mut encoded, &win, obs::Series::Normal, false, 0, &payload).unwrap();
+        let mut bytes = Cursor::new(encoded);
+        let audit = std::array::from_fn(|_| Audit::default());
+        let sections = CounterSections::read(&mut bytes, V3_SOURCE_SLOTS, &[[0; 19]; 2], &audit, win.effective, win.level).unwrap();
+        assert_eq!(bytes.position(), bytes.get_ref().len() as u64);
+        assert_eq!(sections.missing, 0);
+        assert_eq!(sections.payload.spans, payload.spans);
+        assert_eq!(sections.payload.capacity, payload.capacity);
+        assert_eq!(sections.payload.queues, payload.queues);
+        assert_eq!(sections.payload.population, payload.population);
+        assert_eq!(sections.payload.watches, payload.watches);
+        let (_, mut cohorts) = sections.payload.queues.unwrap();
+        assert_eq!(obs::queue_cuts(&cohorts), 0);
+        cohorts.iter_mut().find(|r| r[0] == 3 && r[2] == 1).unwrap()[4] = 0;
+        assert_eq!(obs::queue_cuts(&cohorts), obs::incomplete::BATCH);
     }
 
     #[test]

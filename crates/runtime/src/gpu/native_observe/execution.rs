@@ -42,6 +42,41 @@ impl Record {
     }
 }
 
+// The low two bits mirror the ordinary lower producer gate. The upper bits
+// pin measured helper runs across mask changes. A normal off process makes
+// one relaxed load at a member site and never consults a thread local.
+static MEMBER_GATE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn set_member_gate(enabled: bool, isolated: bool) {
+    let mode = if enabled { 1 + usize::from(isolated) } else { 0 };
+    let _ = MEMBER_GATE.fetch_update(Relaxed, Relaxed, |v| Some((v & !3) | mode));
+}
+
+pub(in crate::gpu) struct HelperMemberPin;
+
+impl HelperMemberPin {
+    pub(in crate::gpu) fn new(origin: super::lower::Origin) -> Option<Self> {
+        if !origin.has_cohort() { return None; }
+        MEMBER_GATE.fetch_add(4, Relaxed);
+        Some(Self)
+    }
+}
+
+impl Drop for HelperMemberPin {
+    fn drop(&mut self) { MEMBER_GATE.fetch_sub(4, Relaxed); }
+}
+
+#[inline]
+pub(in crate::gpu) fn member_gate() -> bool {
+    let gate = MEMBER_GATE.load(Relaxed);
+    match gate & 3 {
+        1 => true,
+        2 if super::detail() => true,
+        _ if gate >= 4 => super::lower::Origin::current().is_some_and(super::lower::Origin::has_cohort),
+        _ => false,
+    }
+}
+
 static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]

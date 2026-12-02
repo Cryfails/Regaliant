@@ -169,7 +169,7 @@ fn counter_summary(cap: &Capture, rows: &[[u64; super::population::WIDTH]], out:
             "unique", "no_span", "ambiguous", "late_fill_unwitnessed", "stale_construction",
             "unsealed_writer", "translation_unproven", "list_unproven", "late_edit",
             "span_capacity", "operands_unverified", "clock_unverified", "no_execution",
-            "carry_in_unknown", "shared",
+            "carry_in_unknown", "shared", "ib_extent_unverified",
         ][reason as usize];
         detail(out, view, &cap.meta.label, "population", &format!(
             "flip={},queue={},family={family},kind={},resolution={why},members={members},calls={calls},packets={packets},unknown_cardinality={unknown},substitutions={substitute},grouped={grouped},rejects={rejected}",

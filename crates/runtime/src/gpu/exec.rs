@@ -20198,17 +20198,17 @@ impl Exec {
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
     pub(super) fn observe_execution(&mut self, kind: u64, implementation: u64, calls: u64, args: &[u64], override_record: Option<obs::execution::Record>, group: u64) -> u64 {
+        let _excluded = obs::timing::exclude();
         obs::execution::logical(kind, implementation, calls);
         let record = override_record.unwrap_or_else(obs::execution::Record::current);
         obs::timing::executed(kind, implementation, calls, record.cardinality);
-        if obs::capture(obs::group::LOWER) {
-            let source = obs::lower::Origin::current().map_or_else(obs::lower::Origin::missing_source, obs::lower::Origin::member_source);
+        let source = obs::lower::Origin::current().map_or_else(obs::lower::Origin::missing_source, obs::lower::Origin::member_source);
+        if source.3 != 0 {
             let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(source.1));
             batch.logical_member(source);
         }
         let parent = obs::current();
         let Some(origin) = obs::lower::Origin::current().filter(|_| parent != 0) else { return 0 };
-        let _excluded = obs::timing::exclude();
         let batch = self.observe_batch.get_or_insert_with(|| obs::execution::BatchEvidence::new(origin.queue()));
         let disposition = match implementation {
             obs::code::implementation::FILL | obs::code::implementation::CLEAR => obs::code::disposition::SUBSTITUTE,

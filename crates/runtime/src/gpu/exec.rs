@@ -9806,6 +9806,8 @@ fn x3s_walk_in(cpu: &super::ranges::Ranges, cpu_ns: &super::ranges::Ranges, s0: 
     let mut ents: Vec<(u64, Who, bool, Vec<(u64, u64)>)> = Vec::new();
     {
         let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+        // (Lane HFM, levels 3 and 4: the marks read again with the lock held.)
+        let marked = if hfm_on() { hfm_marks(&g, 0, cpu, s0, marked, &|w: Who, _: bool, _: bool| !skip.is_some_and(|id| w == Who::Piece(id))) } else { marked };
         for e in g.iter() {
             if e.seq < s0 || !(marked || !e.gpu) || skip.is_some_and(|id| e.who == Who::Piece(id)) {
                 continue;
@@ -9953,7 +9955,7 @@ pub(super) fn hist_stat_report() -> String {
 }
 
 pub(super) fn hist_stat_reset() {
-    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()).chain(C3B.iter()).chain(RCK_N.iter()) {
+    for x in HIST_STAT.iter().chain(HIST_WALKS.iter()).chain(C3B.iter()).chain(RCK_N.iter()).chain(HFM.iter()) {
         x.store(0, Ordering::Relaxed);
     }
 }
@@ -10098,6 +10100,61 @@ fn hist_check_set(g: &std::collections::VecDeque<HistEntry>, from: usize, set: &
     differ
 }
 
+// Lane HFM (`tune core2_hist` 3 and 4): a pusher marks the write logs before it takes the history lock to push its
+// entry, so marks read before a walk takes the lock may miss an entry the walk then sees, and its unmarked set would
+// pass that GPU entry over. At 3 and 4 the walkers read the marks again with the lock held (as `hist_pre` does) and
+// walk with that read; the read before the lock is kept only to count the window. At 0, 1 and 2 nothing changes.
+
+/// Whether the walkers read the write log marks with the history lock held (`tune core2_hist` 3 and 4).
+#[inline]
+fn hfm_on() -> bool {
+    matches!(super::tune::core2_hist(), 3 | 4)
+}
+
+/// The level the C3b checks run at: 3 runs as 1 and 4 as 2 (the marks aside).
+pub(super) fn hist_level() -> u64 {
+    match super::tune::core2_hist() {
+        3 => 1,
+        4 => 2,
+        l => l,
+    }
+}
+
+/// Lane HFM counters (`c3b_report`, levels 3 and 4): sets whose marks were read under the lock, sets whose read
+/// under the lock differed from the read just before it, the entries that difference would have skipped, level 4's
+/// audits (sets unmarked under the lock) and the walk misses they found.
+const F_SETS: usize = 0;
+const F_RACED: usize = 1;
+const F_SKIP: usize = 2;
+const F_AUDITS: usize = 3;
+const F_MISS: usize = 4;
+const F_N: usize = 5;
+static HFM: [AtomicU64; F_N] = [const { AtomicU64::new(0) }; F_N];
+
+/// The GPU entries of `g` from position `from` on that lie at or after `s0`, that `kind` accepts and that overlap
+/// `reads`: what an unmarked set passes over.
+fn hfm_gpu_over(g: &std::collections::VecDeque<HistEntry>, from: usize, reads: &super::ranges::Ranges, s0: u64, kind: &impl Fn(Who, bool, bool) -> bool) -> u64 {
+    g.range(from..).filter(|e| e.gpu && e.seq >= s0 && kind(e.who, e.gpu, e.oq) && e.ranges.iter().any(|(a, n)| reads.overlaps(a, n))).count() as u64
+}
+
+/// Lane HFM, with the history lock held (`g`): the marks of a set over `reads` from `s0` read again, counted against
+/// `pre` (the read just before the lock), and at level 4 the set audited when it is still unmarked. The read to walk with.
+fn hfm_marks(g: &std::collections::VecDeque<HistEntry>, from: usize, reads: &super::ranges::Ranges, s0: u64, pre: bool, kind: &impl Fn(Who, bool, bool) -> bool) -> bool {
+    let now = hist_marked(reads, s0);
+    HFM[F_SETS].fetch_add(1, Ordering::Relaxed);
+    if now != pre {
+        HFM[F_RACED].fetch_add(1, Ordering::Relaxed);
+        if now {
+            HFM[F_SKIP].fetch_add(hfm_gpu_over(g, from, reads, s0, kind), Ordering::Relaxed);
+        }
+    }
+    if !now && super::tune::core2_hist() == 4 {
+        HFM[F_AUDITS].fetch_add(1, Ordering::Relaxed);
+        HFM[F_MISS].fetch_add(hfm_gpu_over(g, from, reads, s0, kind), Ordering::Relaxed);
+    }
+    now
+}
+
 /// `hist_find_q` that starts at `start` when it is still good (C3b): the walk looks only at entries pushed
 /// after the recorder's walk of the same ranges ended. None: from the front, as always.
 fn hist_find_from(reads: &super::ranges::Ranges, s0: u64, start: Option<HistStart>, kind: impl Fn(Who, bool, bool) -> bool) -> Option<HistHit> {
@@ -10110,6 +10167,8 @@ fn hist_find_from(reads: &super::ranges::Ranges, s0: u64, start: Option<HistStar
         Some(s) if s.epoch == HIST_EPOCH.load(Ordering::Relaxed) => Some((s.count.saturating_sub(HIST_POPPED.load(Ordering::Relaxed)) as usize).min(g.len())),
         _ => None,
     };
+    // (Lane HFM, levels 3 and 4: the marks read again with the lock held.)
+    let marked = if hfm_on() { hfm_marks(&g, from.unwrap_or(0), reads, s0, marked, &kind) } else { marked };
     // (Y.4, counting: the entries the walk went through.)
     let (found, walked) = hist_scan(&g, from.unwrap_or(0), reads, s0, marked, &kind);
     drop(g);
@@ -10525,8 +10584,22 @@ pub(super) fn c3b_report(flips: f64) -> String {
     let mean = |a: u64, n: u64| if n == 0 { 0.0 } else { a as f64 / n as f64 };
     let (w, e) = (HIST_WALKS[0].load(Ordering::Relaxed), HIST_WALKS[1].load(Ordering::Relaxed));
     let (sw, se) = (c(B_START_WALKS), c(B_START_ENTRIES));
+    // (Lane HFM: only at levels 3 and 4.)
+    let hfm = if hfm_on() {
+        let f = |i: usize| HFM[i].load(Ordering::Relaxed);
+        format!(
+            "; level 3 (marks under the lock): sets a flip {:.1}, race window seen {}, entries it would have skipped {}, level 4 audits a flip {:.1}, walk misses {}",
+            f(F_SETS) as f64 / flips,
+            f(F_RACED),
+            f(F_SKIP),
+            f(F_AUDITS) as f64 / flips,
+            f(F_MISS)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "write history checks in recorders (tune core2_hist {}, core2_prune {}): recorder pre-checks a flip {:.1} (hits 4g {:.2}, 4h {:.2}), entries walked per pre-check {:.1}, history lock waits by recorders a flip {:.2} ({:.3} ms a flip); committer used the pre-check a flip {:.1}, ignored it {:.2}; committer walks a flip {:.1}, of them from a start {:.1}, entries walked per committer walk from a start {:.1}, from the front {:.1}; level 2: compared a flip {:.1}, disagreements a flip 4g {:.2}, 4h {:.2}",
+        "write history checks in recorders (tune core2_hist {}, core2_prune {}): recorder pre-checks a flip {:.1} (hits 4g {:.2}, 4h {:.2}), entries walked per pre-check {:.1}, history lock waits by recorders a flip {:.2} ({:.3} ms a flip); committer used the pre-check a flip {:.1}, ignored it {:.2}; committer walks a flip {:.1}, of them from a start {:.1}, entries walked per committer walk from a start {:.1}, from the front {:.1}; level 2: compared a flip {:.1}, disagreements a flip 4g {:.2}, 4h {:.2}{}",
         super::tune::core2_hist(),
         super::tune::core2_prune(),
         per(B_PRE),
@@ -10543,7 +10616,8 @@ pub(super) fn c3b_report(flips: f64) -> String {
         mean(e.saturating_sub(se), w.saturating_sub(sw)),
         per(B_CMP),
         per(B_DIS_G),
-        per(B_DIS_H)
+        per(B_DIS_H),
+        hfm
     )
 }
 
@@ -10570,6 +10644,9 @@ pub(super) fn hist_ended(reads: &[(&super::ranges::Ranges, u64)]) -> Option<usiz
         })
         .collect();
     let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    // (Lane HFM, levels 3 and 4: the marks read again with the lock held. `hist_marked` from `seq + 1` reads them
+    // above `seq`, as above, and the entries above `seq` are those at or after `seq + 1`.)
+    let marked: Vec<bool> = if hfm_on() { reads.iter().zip(marked).map(|((r, seq), m)| hfm_marks(&g, 0, r, seq + 1, m, &|_: Who, _: bool, _: bool| true)).collect() } else { marked };
     let mut found = None;
     let mut passed = 0u64;
     'scan: for e in g.iter() {
@@ -10603,6 +10680,8 @@ pub(super) fn hist_hit_stat(reads: &super::ranges::Ranges, s0: u64) -> (Option<H
     }
     let marked = hist_marked(reads, s0);
     let g = super::flightrec::lock_c2_k(&CORE2_HIST, super::flightrec::L_HIST);
+    // (Lane HFM, levels 3 and 4: the marks read again with the lock held.)
+    let marked = if hfm_on() { hfm_marks(&g, 0, reads, s0, marked, &|_: Who, _: bool, _: bool| true) } else { marked };
     let mut walked = 0u64;
     let mut after = 0u64;
     let mut found = None;

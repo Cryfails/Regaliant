@@ -108,3 +108,26 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
     super::tune::store_native_pass(level);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LevelError, parse_level, set_level};
+    use crate::gpu::tune;
+
+    #[test]
+    fn startup_parser_accepts_only_zero_and_one() {
+        assert_eq!(parse_level("0"), Some(0));
+        assert_eq!(parse_level(" 1 "), Some(1));
+        for invalid in ["2", "3", "-1", "on", "", "18446744073709551615"] {
+            assert_eq!(parse_level(invalid), None);
+        }
+    }
+
+    #[test]
+    fn all_live_control_paths_reject_reserved_level() {
+        assert_eq!(set_level(2), Err(LevelError::Reserved));
+        assert!(!tune::set("native_pass", 2));
+        assert!(!tune::set_default("native_pass", 2));
+        assert_eq!(tune::native_pass(), 0);
+    }
+}

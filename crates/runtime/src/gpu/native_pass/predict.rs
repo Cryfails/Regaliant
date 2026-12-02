@@ -1,9 +1,10 @@
 //! Map captured title inputs without accessing the executing renderer.
 
 use super::desc;
-use super::game::{GameField, IndexCache, TraceId, WalkInputs};
-
-const INDEXED_INDIRECT_BYTES: u32 = 20;
+use super::game::{
+    ARGUMENT_RECORD, GameField, GameMemory, INDEXED_INDIRECT_BYTES, IndexCache, TraceId, WalkInputs,
+    read_argument_record,
+};
 
 pub(super) struct GameMaps;
 
@@ -24,6 +25,7 @@ pub(super) struct Argument {
     byte_offset: u32,
     record_bytes: u32,
     address_range: GameField<(u64, u64)>,
+    record: GameField<[u32; 5]>,
 }
 
 impl Argument {
@@ -37,6 +39,10 @@ impl Argument {
 
     pub(super) fn address_range(&self) -> &GameField<(u64, u64)> {
         &self.address_range
+    }
+
+    pub(super) fn record(&self) -> &GameField<[u32; 5]> {
+        &self.record
     }
 }
 
@@ -147,6 +153,19 @@ impl PredictedWalk {
     pub(super) fn members(&self) -> &GameField<Vec<PredictedMember>> {
         &self.members
     }
+
+    pub(super) fn read_submitted_arguments(&mut self, memory: &GameMemory<'_>) {
+        if let GameField::Read(members) = &mut self.members {
+            for member in members {
+                let argument = &mut member.argument;
+                // The walk captured section+0x40 and selected the bit. The
+                // record contents can change between that walk and submission.
+                if let Ok(&(start, _)) = argument.address_range().get() {
+                    argument.record = read_argument_record(memory, start);
+                }
+            }
+        }
+    }
 }
 
 const MISSING_ARGUMENT: TraceId = TraceId {
@@ -177,6 +196,7 @@ fn argument(input: &GameField<Option<u64>>, maps: &GameMaps, bit: u16) -> Argume
         byte_offset,
         record_bytes: INDEXED_INDIRECT_BYTES,
         address_range,
+        record: GameField::Unreadable(ARGUMENT_RECORD),
     }
 }
 

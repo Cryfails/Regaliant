@@ -45,6 +45,8 @@ const ROOT: TraceId = TraceId::new("packed_root_address", 0xad8e19);
 const ROOT_MASK: TraceId = TraceId::new("material_root_mask", 0xa23340);
 const ROOT_WORDS: TraceId = TraceId::new("packed_root_words", 0xad8e33);
 const ARGUMENT: TraceId = TraceId::new("indirect_descriptor_base", 0xad8c77);
+pub(super) const ARGUMENT_RECORD: TraceId = TraceId::new("reaching_device_record", 0xad8f11);
+pub(super) const INDEXED_INDIRECT_BYTES: u32 = 20;
 const TECHNIQUE: TraceId = TraceId::new("technique", 0xa84dea);
 
 pub(super) struct GameMemory<'a> {
@@ -102,6 +104,14 @@ impl<'a> GameMemory<'a> {
                 .collect(),
         )
     }
+}
+
+// Preserve the bits of the signed vertex offset in word 3 for comparison.
+pub(super) fn read_argument_record(memory: &GameMemory<'_>, start: u64) -> GameField<[u32; 5]> {
+    let words = memory.scalar::<{ INDEXED_INDIRECT_BYTES as usize }>(start, 0).map(|bytes| {
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    });
+    GameField::sampled(words, ARGUMENT_RECORD)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

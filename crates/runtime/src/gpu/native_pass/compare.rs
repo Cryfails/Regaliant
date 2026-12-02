@@ -12,6 +12,7 @@ use super::witness::{self, JoinGap, Member, SettledWalk, WitnessField, WitnessGa
 const COMPLETIONS: usize = 4096;
 const COMPLETION_PROBES: usize = 16;
 const PARTIAL_CAP: usize = 4096;
+const ARGUMENT_RECORD_FIELDS: std::ops::Range<usize> = 3..8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -294,6 +295,9 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     let mut rollup = [None; FIELDS.len()];
     // Fields without a reader contribute the same outcome for every member.
     for i in 2..20 {
+        if ARGUMENT_RECORD_FIELDS.contains(&i) {
+            continue;
+        }
         out.leaves[i].not_readable += members.len() as u64;
         if !members.is_empty() {
             rollup[i] = Some(Outcome::NotReadable);
@@ -311,6 +315,16 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
         let gap = WitnessField::Missing(WitnessGap::NoMember);
         let index_input = member.index();
         let actual = |value: Option<u64>| value.map_or_else(|| gap.clone(), WitnessField::Resolved);
+        let game_record = arg.record().get();
+        let lower_record = paired.map_or(WitnessField::Missing(WitnessGap::NoMember), Member::raw_words);
+        let argument_fields = ARGUMENT_RECORD_FIELDS.enumerate().map(|(word, field)| {
+            let game = game_record.map(|words| u64::from(words[word]));
+            let witness = match lower_record {
+                WitnessField::Resolved(words) => WitnessField::Resolved(u64::from(words[word])),
+                WitnessField::Missing(gap) => WitnessField::Missing(gap),
+            };
+            (field, game, witness)
+        });
         // Only the independently matched position selects a lower record.
         for (index, game, witness) in [
             (0, base, actual(paired.map(|m| m.operands.base))),
@@ -334,7 +348,10 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
                 index_input.width.get().map(|&v| u64::from(v)),
                 actual(paired.and_then(|m| m.operands.index_width.map(u64::from))),
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(argument_fields)
+        {
             let result = match (game, witness) {
                 (Err(trace), _) => {
                     out.trace[index].get_or_insert(trace);
@@ -589,6 +606,74 @@ mod tests {
         assert_eq!(counts.leaves[1].equal, 1);
         assert_eq!(FIELDS[3].class, SourceClass::CardData);
         assert_eq!(counts.leaves[3].not_readable, 1);
+    }
+
+    #[test]
+    fn submitted_arguments_compare_each_word_at_the_title_record_address() {
+        use std::cell::RefCell;
+
+        let mut predicted = prediction_with_members(true, 2);
+        let first_words = [9, 1, 0, (-2i32) as u32, 5];
+        let second_words = [12, 4, 3, (-7i32) as u32, 22];
+        let reads = RefCell::new(Vec::new());
+        let read = |address, dest: &mut [u8]| {
+            reads.borrow_mut().push((address, dest.len()));
+            let words = match address {
+                0x70000 => first_words,
+                0x70014 => second_words,
+                _ => panic!("unexpected argument address {address:#x}"),
+            };
+            for (bytes, word) in dest.chunks_exact_mut(4).zip(words) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            Some(())
+        };
+        let mut second = lower(20);
+        second.occurrence.packet_offset = 20;
+        second.operands.words = Some(second_words);
+        let settled = SettledWalk::fixture(true, vec![lower(0), second]);
+
+        predicted.read_submitted_arguments(&GameMemory::new(&read));
+        assert_eq!(*reads.borrow(), [(0x70000, 20), (0x70014, 20)]);
+        let mut counts = Counts::new();
+        compare(&predicted, &settled, &mut counts);
+        for field in ARGUMENT_RECORD_FIELDS {
+            assert_eq!(FIELDS[field].class, SourceClass::CardData);
+            assert_eq!(counts.leaves[field].required(), 2);
+            assert_eq!(counts.leaves[field].equal, 2);
+            assert_eq!(counts.walks[field].equal, 1);
+        }
+
+        second.operands.words.as_mut().unwrap()[3] = (-8i32) as u32;
+        compare(&predicted, &SettledWalk::fixture(true, vec![lower(0), second]), &mut counts);
+        assert_eq!(counts.leaves[6].different, 1);
+        assert_eq!(counts.walks[6].different, 1);
+    }
+
+    #[test]
+    fn argument_record_stays_unreadable_without_a_title_address_or_successful_copy() {
+        use std::cell::Cell;
+
+        for base_available in [false, true] {
+            let reads = Cell::new(0);
+            let read = |address, dest: &mut [u8]| {
+                assert_eq!((address, dest.len()), (0x70000, 20));
+                reads.set(reads.get() + 1);
+                None
+            };
+            let mut predicted = prediction(base_available);
+            predicted.read_submitted_arguments(&GameMemory::new(&read));
+            assert_eq!(reads.get(), base_available as usize);
+
+            let mut counts = Counts::new();
+            compare(&predicted, &SettledWalk::fixture(true, vec![lower(0)]), &mut counts);
+            for field in ARGUMENT_RECORD_FIELDS {
+                assert_eq!(counts.trace[field], Some(super::super::game::ARGUMENT_RECORD));
+                assert_eq!(counts.leaves[field].not_readable, 1);
+                assert_eq!(counts.leaves[field].required(), 1);
+                assert_eq!(counts.walks[field].not_readable, 1);
+            }
+        }
     }
 
     #[test]

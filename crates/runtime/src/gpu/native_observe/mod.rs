@@ -1391,6 +1391,7 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
     let mut accepted = BTreeSet::new();
     let mut roots = BTreeSet::new();
     let mut open = BTreeSet::new();
+    let mut member_attempts = BTreeSet::new();
     let mut settled = BTreeSet::new();
     let mut saw_flip = false;
     for row in detail.rows() {
@@ -1405,13 +1406,14 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
         } else if row.tag == Tag::Root as u16 {
             *flags.entry(row.w[0]).or_insert(0) |= 8;
             roots.insert((row.w[0], row.w[1], row.w[2]));
-            if before_end {
-                if row.w[6] == U {
-                    incomplete |= incomplete::BATCH;
-                } else {
-                    open.insert((row.w[0], row.w[6]));
-                }
+            if before_end && row.w[6] != U {
+                open.insert((row.w[0], row.w[6]));
             }
+        } else if before_end && row.tag == Tag::Outcome as u16 && row.w[7] != U {
+            // Attempt IDs are process-wide. A root may feed several batches.
+            member_attempts.insert(row.w[7]);
+        } else if before_end && row.tag == Tag::Sync as u16 && row.w[7] == code::sync::WRITE {
+            open.insert((row.w[0], row.w[6]));
         } else if row.tag == Tag::Batch as u16 {
             *flags.entry(row.w[2]).or_insert(0) |= 16;
             let key = (row.w[2], row.w[0]);
@@ -1424,7 +1426,8 @@ fn queue_evidence(win: &Window, detail: &Prefixes<'_>, bounds: &Bounds) -> Queue
             saw_flip = true;
         }
     }
-    if !open.is_subset(&settled) {
+    let settled_ids = settled.iter().map(|&(_, attempt)| attempt).collect();
+    if !open.is_subset(&settled) || !member_attempts.is_subset(&settled_ids) {
         incomplete |= incomplete::BATCH;
     }
     if win.level != 0 && (!saw_flip || roots.is_empty() || !accepted.is_subset(&roots) || flags.contains_key(&U)) {

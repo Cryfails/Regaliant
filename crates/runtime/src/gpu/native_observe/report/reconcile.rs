@@ -697,7 +697,13 @@ pub(super) fn lower(cap: &Capture) -> Lower {
     for (key, rows) in &queues.attempts {
         for row in rows {
             let [_, _, _, _, _, first, count, _] = row.w;
-            if row.parent != first || members.get(key).is_none_or(|ids| !ids.contains(&first) || ids.len() as u64 != count) {
+            // A write can be the first evidence, even in a batch with no commands.
+            let write_parent = cap.get(row.parent).is_some_and(|p| p.tag == Tag::Sync as u16
+                && p.w[7] == code::sync::WRITE && (p.w[0], p.w[6]) == *key);
+            let ids = members.get(key);
+            let member_count = ids.map_or(0, |ids| ids.len() as u64);
+            let first_valid = if count == 0 { first == U } else { ids.is_some_and(|ids| ids.contains(&first)) };
+            if (!write_parent && (count == 0 || row.parent != first)) || member_count != count || !first_valid {
                 out.faults.insert("batch_member_manifest");
             }
         }

@@ -7,6 +7,22 @@ fn bits(v: u32, lo: u32, n: u32) -> u32 {
     (v >> lo) & ((1u32 << n) - 1)
 }
 
+/// Address encoded in the low 48 bits of two descriptor words.
+#[inline(always)]
+pub(crate) const fn buffer_address(low: u32, high: u32) -> u64 {
+    low as u64 | ((high as u64 & 0xffff) << 32)
+}
+
+/// Width selected by VGT_INDEX_TYPE for the supported index formats.
+#[inline(always)]
+pub(crate) const fn index_element_width(index_type: u32) -> Option<u32> {
+    match index_type & 3 {
+        0 => Some(2),
+        1 => Some(4),
+        _ => None,
+    }
+}
+
 /// Buffer descriptor (4 dwords).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vsharp {
@@ -28,7 +44,7 @@ pub struct Vsharp {
 impl Vsharp {
     pub fn decode(w: &[u32]) -> Vsharp {
         Vsharp {
-            base: w[0] as u64 | ((bits(w[1], 0, 16) as u64) << 32),
+            base: buffer_address(w[0], w[1]),
             stride: bits(w[1], 16, 14),
             num_records: w[2],
             dst_sel: bits(w[3], 0, 12) as u16,

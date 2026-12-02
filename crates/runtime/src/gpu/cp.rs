@@ -9109,11 +9109,7 @@ impl Cp {
 
     /// Index size in bytes (VGT_INDEX_TYPE), None for 8-bit indices.
     fn index_size(&self) -> Option<u32> {
-        match self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE) & 3 {
-            0 => Some(2),
-            1 => Some(4),
-            _ => None,
-        }
+        super::desc::index_element_width(self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE))
     }
 
     fn note(&mut self, what: &'static str) {

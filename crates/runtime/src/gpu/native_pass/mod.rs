@@ -3,6 +3,10 @@
 use std::fmt;
 use std::sync::OnceLock;
 
+use super::desc;
+mod game;
+mod predict;
+
 struct BootRequest {
     level: Option<u64>,
     prepare: bool,
@@ -55,7 +59,7 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
 
 pub(crate) fn preflight_complete() {
     if boot_request().level == Some(1) {
-        crate::warn!("native_pass: {}", LevelError::CheckUnavailable);
+        crate::warn!("{}", LevelError::CheckUnavailable);
     }
 }
 

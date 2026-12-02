@@ -1,0 +1,474 @@
+//! Read the static single-mask list from title memory.
+
+use std::cell::RefCell;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TraceId {
+    pub(super) reason: &'static str,
+    pub(super) next_rva: u32,
+}
+
+impl TraceId {
+    const fn new(reason: &'static str, next_rva: u32) -> Self {
+        Self { reason, next_rva }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GameField<T> {
+    Read(T),
+    Unreadable(TraceId),
+}
+
+impl<T> GameField<T> {
+    fn sampled(value: Option<T>, trace: TraceId) -> Self {
+        match value {
+            Some(value) => Self::Read(value),
+            None => Self::Unreadable(trace),
+        }
+    }
+
+    pub(super) fn get(&self) -> Result<&T, TraceId> {
+        match self {
+            Self::Read(value) => Ok(value),
+            Self::Unreadable(trace) => Err(*trace),
+        }
+    }
+}
+
+const COUNT: TraceId = TraceId::new("section_count", 0xad8be2);
+const MASK: TraceId = TraceId::new("visible_mask", 0xad8c20);
+const PASS: TraceId = TraceId::new("pass_words", 0xad8cfe);
+const MATERIAL: TraceId = TraceId::new("material_run_or_pointer", 0xad8dd3);
+const STATE: TraceId = TraceId::new("state_run_or_record", 0xad8e0a);
+const ROOT: TraceId = TraceId::new("packed_root_address", 0xad8e19);
+const ROOT_MASK: TraceId = TraceId::new("material_root_mask", 0xa23340);
+const ROOT_WORDS: TraceId = TraceId::new("packed_root_words", 0xad8e33);
+const ARGUMENT: TraceId = TraceId::new("indirect_descriptor_base", 0xad8c77);
+const TECHNIQUE: TraceId = TraceId::new("technique", 0xa84dea);
+
+pub(super) struct GameMemory<'a> {
+    read_bytes: &'a dyn Fn(u64, &mut [u8]) -> Option<()>,
+    scratch: RefCell<Vec<u8>>,
+}
+
+impl<'a> GameMemory<'a> {
+    pub(super) fn new(read_bytes: &'a dyn Fn(u64, &mut [u8]) -> Option<()>) -> Self {
+        Self {
+            read_bytes,
+            scratch: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn read(&self, start: u64, bytes: &mut [u8]) -> Option<()> {
+        if start == 0 || start.checked_add(bytes.len() as u64).is_none() {
+            return None;
+        }
+        (self.read_bytes)(start, bytes)
+    }
+
+    fn scalar<const N: usize>(&self, base: u64, offset: u64) -> Option<[u8; N]> {
+        if base == 0 {
+            return None;
+        }
+        let mut bytes = [0; N];
+        self.read(base.checked_add(offset)?, &mut bytes)?;
+        Some(bytes)
+    }
+
+    fn array<const N: usize, T>(
+        &self,
+        base: u64,
+        count: usize,
+        convert: impl Fn([u8; N]) -> T,
+    ) -> Option<Vec<T>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let size = count.checked_mul(N)?;
+        if size > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.len() < size {
+            scratch.resize(size, 0);
+        }
+        let bytes = &mut scratch[..size];
+        self.read(base, bytes)?;
+        Some(
+            bytes
+                .chunks_exact(N)
+                .map(|bytes| convert(bytes.try_into().unwrap()))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GameScope {
+    section: u64,
+    mask: u64,
+    ctx: u64,
+    draw_index: i32,
+}
+
+impl GameScope {
+    pub(super) fn single_mask_kind_zero(
+        section: u64,
+        mask: u64,
+        draw: u64,
+        ctx: u64,
+        memory: &GameMemory<'_>,
+    ) -> Option<Self> {
+        let draw = memory.scalar::<8>(draw, 0x20)?;
+        let kind = i32::from_le_bytes(draw[..4].try_into().unwrap());
+        let draw_index = i32::from_le_bytes(draw[4..].try_into().unwrap());
+        (kind == 0).then_some(Self {
+            section,
+            mask,
+            ctx,
+            draw_index,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Visible {
+    pub(super) bit: u16,
+    pub(super) ordinal: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PassWord {
+    pub(super) visible: Visible,
+    pub(super) word: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MaterialRun {
+    pub(super) ordinal: u16,
+    pub(super) pointer: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StateRun {
+    pub(super) ordinal: u16,
+    pub(super) address: u64,
+    pub(super) record: [u8; 32],
+}
+
+impl StateRun {
+    pub(super) fn dword(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(self.record[offset..offset + 4].try_into().unwrap())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PackedRoot {
+    pub(super) address: GameField<u64>,
+    pub(super) selected: GameField<u32>,
+    pub(super) unmodeled_bits: GameField<u32>,
+    pub(super) low_words: GameField<[Option<u64>; 10]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Member {
+    pub(super) visible: Visible,
+    pub(super) qualified: u16,
+    pub(super) run: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RunInputs {
+    pub(super) material: GameField<MaterialRun>,
+    pub(super) state: GameField<StateRun>,
+    pub(super) root: PackedRoot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WalkInputs {
+    pub(super) section: u64,
+    pub(super) draw_index: i32,
+    pub(super) count: GameField<u16>,
+    pub(super) mask_words: GameField<Vec<u64>>,
+    pub(super) pass_words: GameField<Vec<PassWord>>,
+    pub(super) indirect_base: GameField<Option<u64>>,
+    pub(super) technique: GameField<Option<i32>>,
+    pub(super) members: GameField<Vec<Member>>,
+    pub(super) runs: Vec<RunInputs>,
+}
+
+fn material_run(
+    starts: &Result<Vec<u16>, TraceId>,
+    pointers: &Result<Vec<u64>, TraceId>,
+    index: &mut usize,
+    bit: u16,
+) -> GameField<MaterialRun> {
+    let run = (|| {
+        let ordinal = advance_run(starts.as_ref().ok()?, index, bit)?;
+        let pointer = *pointers.as_ref().ok()?.get(ordinal)?;
+        (pointer != 0).then_some(MaterialRun {
+            ordinal: ordinal as u16,
+            pointer,
+        })
+    })();
+    GameField::sampled(run, MATERIAL)
+}
+
+fn state_run(
+    starts: &Result<Vec<u16>, TraceId>,
+    records: &Result<Vec<[u8; 32]>, TraceId>,
+    base: Option<u64>,
+    index: &mut usize,
+    bit: u16,
+) -> GameField<StateRun> {
+    let run = (|| {
+        let ordinal = advance_run(starts.as_ref().ok()?, index, bit)?;
+        let record = *records.as_ref().ok()?.get(ordinal)?;
+        let address = base?.checked_add(32 * ordinal as u64)?;
+        Some(StateRun {
+            ordinal: ordinal as u16,
+            address,
+            record,
+        })
+    })();
+    GameField::sampled(run, STATE)
+}
+
+fn advance_run(starts: &[u16], next: &mut usize, bit: u16) -> Option<usize> {
+    while starts.get(*next).is_some_and(|&start| start <= bit) {
+        *next += 1;
+    }
+    next.checked_sub(1)
+}
+
+fn read_starts(
+    memory: &GameMemory<'_>,
+    table: Option<u64>,
+    len: Option<u16>,
+    trace: TraceId,
+) -> Result<Vec<u16>, TraceId> {
+    let starts = memory
+        .array(
+            table.ok_or(trace)?,
+            usize::from(len.ok_or(trace)?),
+            u16::from_le_bytes,
+        )
+        .ok_or(trace)?;
+    starts
+        .windows(2)
+        .all(|pair| pair[0] <= pair[1])
+        .then_some(starts)
+        .ok_or(trace)
+}
+
+fn read_packed_root(
+    memory: &GameMemory<'_>,
+    base: Option<u64>,
+    material: &GameField<MaterialRun>,
+    state: &GameField<StateRun>,
+) -> PackedRoot {
+    let address = state
+        .get()
+        .ok()
+        .and_then(|run| base?.checked_add(u64::from((run.dword(0x18) << 2) & 0x03ff_fffc)));
+    let selected = material
+        .get()
+        .ok()
+        .and_then(|run| memory.scalar(run.pointer, 0x3f4))
+        .map(u32::from_le_bytes);
+    let low_words = (|| {
+        let low = selected? & 0x3ff;
+        let words = memory.array(address?, low.count_ones() as usize, u64::from_le_bytes)?;
+        Some(std::array::from_fn(|bit| {
+            (low & (1 << bit) != 0).then(|| words[(low & ((1 << bit) - 1)).count_ones() as usize])
+        }))
+    })();
+    PackedRoot {
+        address: GameField::sampled(address, ROOT),
+        selected: GameField::sampled(selected, ROOT_MASK),
+        unmodeled_bits: GameField::sampled(selected.map(|mask| mask & !0x3ff), ROOT_MASK),
+        low_words: GameField::sampled(low_words, ROOT_WORDS),
+    }
+}
+
+/// The two run cursors follow the title's ascending accepted bits independently.
+fn resolve_runs(
+    input: &GameScope,
+    memory: &GameMemory<'_>,
+    metadata: &[u8; 40],
+    passes: &[PassWord],
+) -> (Vec<Member>, Vec<RunInputs>) {
+    let pointer = |offset| u64::from_le_bytes(metadata[offset..offset + 8].try_into().unwrap());
+    let root_base = memory.scalar(input.section, 0x38).map(u64::from_le_bytes);
+    let counts = memory.scalar::<4>(input.section, 0x60);
+    let material_count = counts.map(|bytes| u16::from_le_bytes(bytes[..2].try_into().unwrap()));
+    let state_count = counts.map(|bytes| u16::from_le_bytes(bytes[2..].try_into().unwrap()));
+    let material_starts = read_starts(memory, Some(pointer(0)), material_count, MATERIAL);
+    let state_starts = read_starts(memory, Some(pointer(8)), state_count, STATE);
+    let materials = material_starts
+        .as_ref()
+        .map_err(|&trace| trace)
+        .and_then(|starts| {
+            memory
+                .array(pointer(0x10), starts.len(), u64::from_le_bytes)
+                .ok_or(MATERIAL)
+        });
+    let states = state_starts
+        .as_ref()
+        .map_err(|&trace| trace)
+        .and_then(|starts| {
+            memory
+                .array(pointer(0x18), starts.len(), |record: [u8; 32]| record)
+                .ok_or(STATE)
+        });
+    let (mut material_index, mut state_index) = (0, 0);
+    let mut members = Vec::new();
+    let mut runs: Vec<RunInputs> = Vec::new();
+    for pass in passes.iter().filter(|pass| pass.word & 1 != 0) {
+        let material = material_run(
+            &material_starts,
+            &materials,
+            &mut material_index,
+            pass.visible.bit,
+        );
+        let state = state_run(
+            &state_starts,
+            &states,
+            Some(pointer(0x18)),
+            &mut state_index,
+            pass.visible.bit,
+        );
+        if runs
+            .last()
+            .is_none_or(|last| last.material != material || last.state != state)
+        {
+            let root = read_packed_root(
+                memory,
+                root_base.filter(|base| *base != 0),
+                &material,
+                &state,
+            );
+            runs.push(RunInputs {
+                material,
+                state,
+                root,
+            });
+        }
+        members.push(Member {
+            visible: pass.visible,
+            qualified: members.len() as u16,
+            run: runs.len() - 1,
+        });
+    }
+    (members, runs)
+}
+
+fn visible_bits(words: &[u64]) -> Vec<Visible> {
+    let mut visible = Vec::new();
+    for (ordinal, &word) in words.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            let bit = (ordinal * 64 + word.trailing_zeros() as usize) as u16;
+            visible.push(Visible {
+                bit,
+                ordinal: visible.len() as u16,
+            });
+            word &= word - 1;
+        }
+    }
+    visible
+}
+
+pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInputs {
+    let count = GameField::sampled(
+        memory.scalar(input.section, 0x64).map(u16::from_le_bytes),
+        COUNT,
+    );
+    let sampled_mask = count.get().and_then(|&count| {
+        let mut words = memory
+            .array(
+                input.mask,
+                usize::from(count).div_ceil(64),
+                u64::from_le_bytes,
+            )
+            .ok_or(MASK)?;
+        let tail = count % 64;
+        if tail != 0 {
+            *words.last_mut().ok_or(MASK)? &= u64::MAX >> (64 - tail);
+        }
+        Ok((visible_bits(&words), words))
+    });
+    let (visible, mask) = match sampled_mask {
+        Ok((bits, words)) => (Ok(bits), GameField::Read(words)),
+        Err(trace) => (Err(trace), GameField::Unreadable(trace)),
+    };
+    let indirect = match &visible {
+        Ok(bits) if bits.is_empty() => GameField::Read(None),
+        Ok(_) => GameField::sampled(
+            memory
+                .scalar(input.section, 0x40)
+                .map(u64::from_le_bytes)
+                .map(Some),
+            ARGUMENT,
+        ),
+        Err(trace) => GameField::Unreadable(*trace),
+    };
+    let metadata = visible
+        .as_ref()
+        .ok()
+        .filter(|bits| !bits.is_empty())
+        .and_then(|_| {
+            let pointer = memory.scalar(input.section, 0x50).map(u64::from_le_bytes)?;
+            memory.scalar::<40>(pointer, 0)
+        });
+    let passes = visible.and_then(|visible| {
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pointer = u64::from_le_bytes(metadata.ok_or(PASS)?[32..40].try_into().unwrap());
+        let words = memory
+            .array(pointer, usize::from(*count.get()?), u32::from_le_bytes)
+            .ok_or(PASS)?;
+        Ok(visible
+            .into_iter()
+            .map(|bit| PassWord {
+                visible: bit,
+                word: words[usize::from(bit.bit)],
+            })
+            .collect::<Vec<_>>())
+    });
+    let (members, runs) = match &passes {
+        Ok(passes) if passes.iter().any(|pass| pass.word & 1 != 0) => match &metadata {
+            Some(metadata) => {
+                let (members, runs) = resolve_runs(input, memory, metadata, passes);
+                (GameField::Read(members), runs)
+            }
+            None => (GameField::Unreadable(PASS), Vec::new()),
+        },
+        Ok(_) => (GameField::Read(Vec::new()), Vec::new()),
+        Err(trace) => (GameField::Unreadable(*trace), Vec::new()),
+    };
+    let technique = match &members {
+        GameField::Read(members) if members.is_empty() => GameField::Read(None),
+        GameField::Read(_) => GameField::sampled(
+            memory
+                .scalar(input.ctx, 0x138)
+                .map(i32::from_le_bytes)
+                .map(Some),
+            TECHNIQUE,
+        ),
+        GameField::Unreadable(trace) => GameField::Unreadable(*trace),
+    };
+    WalkInputs {
+        section: input.section,
+        draw_index: input.draw_index,
+        count,
+        mask_words: mask,
+        pass_words: passes.map_or_else(GameField::Unreadable, GameField::Read),
+        indirect_base: indirect,
+        technique,
+        members,
+        runs,
+    }
+}

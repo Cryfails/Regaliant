@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
 use super::cost::{self, ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
 use super::game::{
-    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_live_walk, visible_at_entry,
+    AttachmentInputs, GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates,
+    read_attachments, read_index_cache, read_live_walk, visible_at_entry,
 };
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
@@ -459,6 +460,7 @@ struct Open {
     mapping: u64,
     writer_start: u64,
     inputs: Option<WalkInputs>,
+    attachments: AttachmentInputs,
     stamp: TitleStamp,
     issues: Vec<Issue>,
     issues_full: bool,
@@ -1100,7 +1102,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         producer,
         activation: serial(),
     };
-    let (inputs, index_cache, stamp) = if sampled {
+    let (inputs, index_cache, stamp, attachments) = if sampled {
         let _predict = TickPair::start(Group::Predict);
         let index_cache = read_index_cache(&memory, cursor.encoder).get().ok().copied();
         let stamp = RefCell::new(TitleStamp { complete: true, ..TitleStamp::default() });
@@ -1114,9 +1116,14 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             result
         };
         let inputs = live_inputs(&game, &GameMemory::new(&record), section);
-        (Some(inputs), index_cache, stamp.into_inner())
+        let attachments = if inputs.members.get().is_ok_and(|members| !members.is_empty()) {
+            read_attachments(&memory, super::ATTACHMENT_TITLE_BASE.load(Acquire), rsp, saved(regs, 5))
+        } else {
+            AttachmentInputs::UNREADABLE
+        };
+        (Some(inputs), index_cache, stamp.into_inner(), attachments)
     } else {
-        (None, None, TitleStamp::default())
+        (None, None, TitleStamp::default(), AttachmentInputs::UNREADABLE)
     };
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
@@ -1133,6 +1140,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         mapping,
         writer_start,
         inputs,
+        attachments,
         stamp,
         issues,
         issues_full: false,
@@ -1270,7 +1278,9 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
                 .get()
                 .is_ok_and(|finish| start.force == finish.force)
         });
-        predict_with_cache(inputs, &GameMaps, verified_cache)
+        let mut predicted = predict_with_cache(inputs, &GameMaps, verified_cache);
+        predicted.attachments = open.attachments;
+        predicted
     });
     Ok(Some(Closed {
         id: open.id,

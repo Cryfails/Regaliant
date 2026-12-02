@@ -3972,6 +3972,7 @@ impl Cp {
         if let Some(e) = self.exec.as_mut() {
             // (`tune turn_commit`: what the pushes of its parked batches left; at once when none.)
             e.apply_parked();
+            e.rdw_start();
             e.stopped = false;
             e.stop_why = "";
         }

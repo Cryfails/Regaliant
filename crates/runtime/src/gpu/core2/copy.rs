@@ -202,7 +202,7 @@ pub fn rdw_report(flips: f64) -> String {
     }
     let f = |i: usize| c(i) as f64 / flips;
     let x = f(K_RDW_ENDED_UNF) + f(K_RDW_ENDED_UNF + 1) + f(K_RDW_ENDED_UNF + 2);
-    format!(
+    let mut head = format!(
         "core2 rdw: ended with an unfinished write over it a flip {:.2} (held {:.2}, dead {:.2}, refused {:.2}); read-wait give-backs over an ended destination {:.2} (latest writer later than its batch {:.2}, at or before {:.2}); kept live {:.2}; tune core2_rdw {}",
         x,
         f(K_RDW_ENDED_UNF),
@@ -213,7 +213,31 @@ pub fn rdw_report(flips: f64) -> String {
         f(K_RDW_WAIT_SAME_OR_EARLIER),
         f(K_RDW_KEPT),
         t
-    )
+    );
+    if t >= 3 {
+        let sp = c(K_RDW_START_PARKED).max(1) as f64;
+        let ex = c(K_RDW_START_PARKED).saturating_sub(c(K_RDW_UNTRACKED)).max(1) as f64;
+        head.push_str(&format!(
+            "; read-wait give-backs by cause a flip: open batch {:.2}, closed batch {:.2}, earlier piece not pushed {:.2}, own pushed not done {:.2}, another not done {:.2}, earlier piece pushed (stale) {:.2}, parked not tracked {:.2}, no writer {:.2}; piece starts on recorders a flip {:.1}, with batches parked {:.1} (mean batches {:.2}, mean ranges: all parked {:.1}, not pushed only {:.1}), not tracked {:.2}; parked sets emptied a flip {:.1}; parked reads let through (level 4) a flip {:.2}",
+            f(K_RDW_CAUSE),
+            f(K_RDW_CAUSE + 1),
+            f(K_RDW_CAUSE + 2),
+            f(K_RDW_CAUSE + 3),
+            f(K_RDW_CAUSE + 4),
+            f(K_RDW_CAUSE + 5),
+            f(K_RDW_CAUSE + 6),
+            f(K_RDW_CAUSE + 7),
+            f(K_RDW_START),
+            f(K_RDW_START_PARKED),
+            c(K_RDW_PARKED_B) as f64 / sp,
+            c(K_RDW_UNION_R) as f64 / sp,
+            c(K_RDW_EXACT_R) as f64 / ex,
+            f(K_RDW_UNTRACKED),
+            f(K_RDW_CLEAR),
+            f(K_RDW_LET)
+        ));
+    }
+    head
 }
 
 /// A newer copy (a version or a refusal) now covers [a, a + n): what left the live list over it is

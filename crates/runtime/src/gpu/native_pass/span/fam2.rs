@@ -415,7 +415,8 @@ pub(crate) extern "sysv64" fn entry_hook(regs: *const u64, consumer: u32) {
     count(ENTERED, 1);
     let consumer = (consumer & 1) as u8;
     let slot = saved(regs, 1) as u32 as i32;
-    let (owner, ctx, rsp) = (saved(regs, 6), saved(regs, 2), saved(regs, 4));
+    let (owner, ctx) = (saved(regs, 6), saved(regs, 2));
+    let Some(rsp) = saved(regs, 4).checked_add(super::SAVED_RSP_BIAS) else { return };
     let mapping = MAP_GEN.load(Acquire);
     let reset = OPEN_RESET.load(Acquire);
     let list = list_address(owner, slot).and_then(|at| read::<16>(at, mapping));
@@ -467,13 +468,15 @@ pub(crate) extern "sysv64" fn entry_hook(regs: *const u64, consumer: u32) {
 
 /// At +0xab5d0c and +0xab605e. The saved entry context gives the object and
 /// generation again. Nothing is read when no span is open.
-pub(crate) extern "sysv64" fn exit_hook(_regs: *const u64, consumer: u32) {
+pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
     let _cost = TickPair::start(Group::Fam2Exit);
     let (Some(table), Some(book)) = (OPEN.get(), BOOK.get()) else { return };
     let Some(producer) = producer() else { return };
     let consumer = (consumer & 1) as u8;
+    // Both prologues push rbp and set it to rsp. Both exit sites precede the pops.
+    let Some(rsp) = saved(regs, 5).checked_add(8) else { return };
     let Some(open) = open_slots(table, producer)
-        .find_map(|slot| slot.take_if(|open| open.producer == producer && open.consumer == consumer))
+        .find_map(|slot| slot.take_if(|open| open.producer == producer && open.consumer == consumer && open.rsp == rsp))
     else {
         return;
     };

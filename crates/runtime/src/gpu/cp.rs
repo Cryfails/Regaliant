@@ -12032,8 +12032,14 @@ impl Cp {
     /// Core2 (lane PUSH, `tune core2_push` 2 and 4): the pre-resolve of `clears` and its submit, the batch taking its
     /// slot from the committer's executor's side ring. Otherwise exactly the pair `core2_pre_resolve`, `core2_submit`.
     pub(super) fn core2_pre_resolve_submit(&mut self, clears: Vec<super::images::FastClear>) {
-        self.core2_pre_resolve(clears);
-        self.core2_submit();
+        let side = matches!(super::tune::core2_push(), 2 | 4);
+        match self.exec.as_mut() {
+            Some(e) if side => e.core2_pre_resolve_side(clears),
+            _ => {
+                self.core2_pre_resolve(clears);
+                self.core2_submit();
+            }
+        }
     }
 
     /// Whether `core2_submit` would find nothing to submit: no open batch (Y.4).

@@ -391,6 +391,34 @@ struct VView {
     n_skip: u64,
     /// Reads served from a compute queue's version.
     n_foreign: u64,
+    /// Lane RCS (`tune core2_rcs` 1): the calls of `view_overlay` and `view_word` are counted, 1 in 8
+    /// timed. False at level 0: one bool test a call.
+    rcs: bool,
+    rcs_n: u32,
+}
+
+/// Lane RCS: the start of a timed serve call (0: not timed); when it drops, 8 x its ticks go to the part.
+struct ServeTimer(u64);
+
+impl Drop for ServeTimer {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            super::core2::rcs::serve_ticks(8 * super::core2::tsc().wrapping_sub(self.0));
+        }
+    }
+}
+
+impl VView {
+    /// Counts a serve call; every 8th is timed.
+    #[inline]
+    fn rcs_enter(&mut self) -> ServeTimer {
+        if !self.rcs {
+            return ServeTimer(0);
+        }
+        let n = self.rcs_n;
+        self.rcs_n = n.wrapping_add(1);
+        ServeTimer(if n & 7 == 0 { super::core2::tsc() } else { 0 })
+    }
 }
 
 thread_local! {
@@ -451,7 +479,7 @@ pub fn view_begin(start: Arc<[Arc<super::core2::piece::Version>]>, own: &[Arc<su
         v.into()
     };
     VIEW.with(|v| {
-        *v.borrow_mut() = Some(VView { start, own: own.to_vec(), hidden: HashSet::new(), cur: 0, served: Vec::new(), used: HashMap::new(), foreign, fmax, lo, hi, n_in: 0, n_start: 0, n_guard: 0, n_skip: 0, n_foreign: 0 });
+        *v.borrow_mut() = Some(VView { start, own: own.to_vec(), hidden: HashSet::new(), cur: 0, served: Vec::new(), used: HashMap::new(), foreign, fmax, lo, hi, n_in: 0, n_start: 0, n_guard: 0, n_skip: 0, n_foreign: 0, rcs: super::core2::rcs::on(), rcs_n: 0 });
     });
     VIEW_ON.with(|v| v.set(true));
     HOOK.with(|h| h.set(true));
@@ -471,6 +499,9 @@ pub fn view_end() -> Vec<(u64, VUsed)> {
     add(K_SERVED_START, x.n_start);
     add(K_MISS_GUARD, x.n_guard);
     add(K_MISS_SKIP, x.n_skip);
+    if x.rcs {
+        super::core2::rcs::serve_counts(x.rcs_n as u64, (x.rcs_n as u64 + 7) / 8);
+    }
     x.used.into_iter().collect()
 }
 
@@ -602,6 +633,7 @@ fn view_overlay(addr: u64, out: &mut [u32]) {
     VIEW.with(|c| {
         let mut b = c.borrow_mut();
         let Some(x) = b.as_mut() else { return };
+        let _t = x.rcs_enter();
         if end <= x.lo || x.hi <= addr {
             return;
         }
@@ -675,6 +707,7 @@ fn view_word(addr: u64, mem: u32) -> u32 {
     VIEW.with(|c| {
         let mut b = c.borrow_mut();
         let Some(x) = b.as_mut() else { return mem };
+        let _t = x.rcs_enter();
         if addr < x.lo || x.hi <= addr {
             return mem;
         }

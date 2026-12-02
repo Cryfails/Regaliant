@@ -461,6 +461,11 @@ impl Metadata {
                     return Err("queue or terminal deficit missing from manifest".into());
                 }
             }
+            if level != 0 && mask == 0 && flags & obs::incomplete::WATCH == 0
+                && !sections.payload.watches.as_ref().is_some_and(|(_, rows)| obs::watch::required_slots_retained(rows))
+            {
+                return Err("required watched examples missing from capture".into());
+            }
             if level != 0 && mask == 0 && sections.missing != 0 {
                 faults.insert("v4_required_sections_unknown");
             }

@@ -2230,12 +2230,7 @@ fn metadata(
         flags |= incomplete::LEVEL;
     }
     if win.level != 0 && win.mask == 0 {
-        let complete_watches = watch.is_some_and(|w| {
-            (0..4).all(|example| {
-                w.slots.iter().any(|s| s[0] == HISTORY as u64 && s[2] == example && s[7] == 1 && s[8] == 0)
-                    && w.slots.iter().any(|s| s[0] == DETAIL as u64 && s[2] == example && s[7] == 1 && s[8] == 0)
-            })
-        });
+        let complete_watches = watch.is_some_and(|w| watch::required_slots_retained(&w.slots));
         if !complete_watches {
             flags |= incomplete::WATCH;
         }

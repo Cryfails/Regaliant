@@ -668,12 +668,7 @@ pub(crate) extern "sysv64" fn mesh_static_use(regs: *const u64, _: u32) {
     // The callback receives saved registers immediately above saved RFLAGS.
     let (wrapper, selection, flags) = unsafe { (*regs.add(1), *regs, *regs.sub(1)) };
     let quota = &store.history[Example::Static as usize];
-    store.life.first_use.fetch_add(1, Relaxed);
     quota.stats.seen.fetch_add(1, Relaxed);
-    if quota.committed.load(Acquire) != 0 {
-        quota.stats.counted_only.fetch_add(1, Relaxed);
-        return;
-    }
     let Some(entry) = store.meshes.find(wrapper, false) else {
         store.life.missing.fetch_add(1, Relaxed);
         return;
@@ -686,11 +681,18 @@ pub(crate) extern "sysv64" fn mesh_static_use(regs: *const u64, _: u32) {
         store.life.before_ready.fetch_add(1, Relaxed);
         return;
     };
-    if entry.tainted.load(Acquire) || ready.watch.is_some() {
+    if entry.tainted.load(Acquire) {
         quota.stats.counted_only.fetch_add(1, Relaxed);
         return;
     }
-    let first_use = *ready.first_use.get_or_insert_with(now);
+    let first_use = *ready.first_use.get_or_insert_with(|| {
+        store.life.first_use.fetch_add(1, Relaxed);
+        now()
+    });
+    if quota.committed.load(Acquire) != 0 || ready.watch.is_some() {
+        quota.stats.counted_only.fetch_add(1, Relaxed);
+        return;
+    }
     let map = crate::mem::MAP_GEN.load(Acquire);
     let Some(payload) = read_word(wrapper, 0x20).filter(|&p| p == ready.factory.payload) else {
         quota.stats.incomplete.fetch_add(1, Relaxed);
@@ -742,6 +744,14 @@ pub(crate) fn mesh_watch(wrapper: u64, payload: u64, generation: u64) -> Option<
 }
 
 pub(super) const SLOT_FIELDS: usize = 12;
+
+pub(super) fn required_slots_retained(slots: &[[u64; SLOT_FIELDS]]) -> bool {
+    let retained = |bank: usize, example: usize| {
+        slots.iter().any(|r| r[0] == bank as u64 && r[2] == example as u64 && r[7] == 1 && r[8] == 0)
+    };
+    (0..HISTORY_EXAMPLES).all(|example| retained(HISTORY, example))
+        && (0..=Example::MaterialSecond as usize).all(|example| retained(DETAIL, example))
+}
 
 pub(super) struct Snapshot {
     pub(super) details: Vec<Row>,
@@ -827,6 +837,23 @@ mod tests {
             Object { generation: permit.object.generation + 1, ..permit.object }, Tag::Packet));
         assert!(!matching_child(Some(WatchPermit { chain_id: 18, ..permit }), parent,
             Example::Static, permit.object, Tag::Packet));
+    }
+
+    #[test]
+    fn required_material_evidence_includes_the_second_pass() {
+        let retained = |bank: usize, example: usize| {
+            let mut row = [0; SLOT_FIELDS];
+            row[0] = bank as u64;
+            row[2] = example as u64;
+            row[7] = 1;
+            row
+        };
+        let mut rows = (0..HISTORY_EXAMPLES).flat_map(|i| [retained(DETAIL, i), retained(HISTORY, i)]).collect::<Vec<_>>();
+        assert!(!required_slots_retained(&rows));
+        rows.push(retained(DETAIL, Example::MaterialSecond as usize));
+        assert!(required_slots_retained(&rows));
+        rows.last_mut().unwrap()[8] = 1;
+        assert!(!required_slots_retained(&rows));
     }
 
     #[test]

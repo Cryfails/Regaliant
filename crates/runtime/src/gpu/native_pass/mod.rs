@@ -16,7 +16,7 @@ pub(super) mod span;
 
 pub(crate) use span::{
     ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, exposed, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
-    instance_bind_hook, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
+    instance_bind_hook, instance_gate_address, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };
 pub(crate) mod report;

@@ -102,6 +102,29 @@ fn admit() -> bool {
             .is_ok()
 }
 
+// The material-bind diversion is needed only while a sampled activation
+// can collect an instance declaration. The exit diversion has its own gate.
+static INSTANCE_WALKS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn instance_gate_address() -> u64 {
+    INSTANCE_WALKS.as_ptr() as u64
+}
+
+struct InstanceActive;
+
+impl InstanceActive {
+    fn begin() -> Self {
+        INSTANCE_WALKS.fetch_add(1, Relaxed);
+        Self
+    }
+}
+
+impl Drop for InstanceActive {
+    fn drop(&mut self) {
+        INSTANCE_WALKS.fetch_sub(1, Relaxed);
+    }
+}
+
 struct Active;
 impl Drop for Active {
     fn drop(&mut self) {
@@ -491,6 +514,7 @@ struct Open {
     stamp: TitleStamp,
     blend_runs: Option<GameField<Vec<BlendRun>>>,
     issues: Vec<Issue>,
+    _instance_active: Option<InstanceActive>,
     instance_binding: InstanceBinding,
     instance_locations: Vec<(u16, GameField<u32>)>,
     issues_full: bool,
@@ -1247,6 +1271,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         stamp,
         blend_runs,
         issues,
+        _instance_active: sampled.then(InstanceActive::begin),
         instance_binding: InstanceBinding::new(),
         instance_locations,
         issues_full: false,

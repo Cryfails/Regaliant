@@ -33,11 +33,14 @@ impl Owner {
         address: u64, read: &impl Fn(u64) -> Option<[u8; 5]>, view: &impl Fn(u64) -> ViewAtBind,
     ) -> Self {
         let bytes = address.checked_add(0x60).filter(|_| address != 0).and_then(read);
-        let view = if address == 0 { ViewAtBind::Unknown } else { view(address) };
+        let view = match bytes {
+            None => ViewAtBind::Unknown,
+            Some(bytes) => view(address).verify_owner(bytes),
+        };
         Self { address, bytes, view }
     }
 
-    fn accepted_color(self) -> Result<bool, TraceId> {
+    fn accepted_color(&self) -> Result<bool, TraceId> {
         if self.address == 0 {
             return Ok(false);
         }
@@ -90,10 +93,10 @@ impl Binding {
         Self { colors, depth, flags: word(set, 0x48), extent: outcome(extent) }
     }
 
-    fn owner(&self, slot: Option<u8>) -> Owner {
+    fn owner(&self, slot: Option<u8>) -> &Owner {
         match slot {
-            Some(slot) => self.colors[slot as usize],
-            None => self.depth,
+            Some(slot) => &self.colors[slot as usize],
+            None => &self.depth,
         }
     }
 }
@@ -166,7 +169,7 @@ pub(super) const SITES: &[ReaderSite<State>] = &[
     ReaderSite { code: fingerprint(RETURN_VIEW, 7, 0xe655872d0f248cdf), abi: GPRS, handler: return_view },
     ReaderSite { code: fingerprint(COLOR_INIT, 7, 0x064a4437715e4b22), abi: GPRS, handler: publish_color },
     ReaderSite { code: fingerprint(DEPTH_INIT, 7, 0x064a4437715e4b22), abi: GPRS, handler: publish_depth },
-    ReaderSite { code: fingerprint(RETIRE, 6, 0x83070935aae6d2c9), abi: GPRS, handler: retire_view },
+    ReaderSite { code: fingerprint(RETIRE, 5, 0x0c3a1f7669bc43c3), abi: GPRS, handler: retire_view },
 ];
 
 pub(super) const CALLERS: &[Fingerprint] = &[
@@ -271,6 +274,7 @@ impl NormalizedView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct View {
+    owner: [u8; 5],
     format: ViewFormat,
     derived: Option<NormalizedView>,
 }
@@ -283,6 +287,15 @@ enum ViewAtBind {
 }
 
 impl ViewAtBind {
+    fn verify_owner(self, owner: [u8; 5]) -> Self {
+        if let Self::Read(view) = self
+            && (view.owner[..4] != owner[..4] || (view.owner[4] ^ owner[4]) & 2 != 0)
+        {
+            return Self::Unreadable(trace("attachment_owner_republished", BIND));
+        }
+        self
+    }
+
     fn read(self) -> Result<View, TraceId> {
         match self {
             Self::Unknown => Err(trace("unknown_since_enable", DERIVE)),
@@ -511,6 +524,8 @@ fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capt
         }
         let bytes = frame.checked_sub(0x50)
             .and_then(|at| capture.read::<32>(at)).ok_or(Loss::Mapping)?;
+        let address = args.gpr(3);
+        let owner = read_owner(capture, address)?;
         let normalized = NormalizedView {
             parent: pending.parent,
             words: std::array::from_fn(|i| word(&bytes, i * 4)),
@@ -520,8 +535,8 @@ fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capt
             Err(why) => ViewFormat::Unreadable(why),
             _ => ViewFormat::Unreadable(trace("derived_view_parent_generation", DERIVE)),
         };
-        book.publish(args.gpr(3), args.epoch, map, View {
-            format: normalized.format(parent_format), derived: Some(normalized),
+        book.publish(address, args.epoch, map, View {
+            owner, format: normalized.format(parent_format), derived: Some(normalized),
         })
     })
 }
@@ -532,14 +547,14 @@ fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         if args.gpr(0) as u32 != 0 {
             return Ok(());
         }
-        let owner = args.gpr(3);
-        let [format, _, _, _, flags] = owner.checked_add(0x60)
-            .and_then(|at| capture.read(at)).ok_or(Loss::Mapping)?;
+        let address = args.gpr(3);
+        let owner = read_owner(capture, address)?;
+        let [format, _, _, _, flags] = owner;
         let format = match primary_inputs(format, flags & 2 != 0) {
             Ok(inputs) => ViewFormat::Color(inputs),
             Err(why) => ViewFormat::Unreadable(why),
         };
-        views()?.publish(owner, args.epoch, map, View { format, derived: None })
+        views()?.publish(address, args.epoch, map, View { owner, format, derived: None })
     })
 }
 
@@ -553,12 +568,14 @@ fn publish_depth(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         let bytes = args.gpr(5).checked_sub(0x58)
             .and_then(|at| capture.read::<8>(at)).ok_or(Loss::Mapping)?;
         let (z, stencil) = (word(&bytes, 0), word(&bytes, 4));
-        let format = if stencil <= 1 {
+        let format = if z <= 3 && stencil <= 1 {
             ViewFormat::Depth(DepthInputs { z, stencil: stencil == 1 })
         } else {
             ViewFormat::Unreadable(trace("depth_stencil_format_selector", DEPTH_INIT))
         };
-        views()?.publish(args.gpr(3), args.epoch, map, View { format, derived: None })
+        let address = args.gpr(3);
+        let owner = read_owner(capture, address)?;
+        views()?.publish(address, args.epoch, map, View { owner, format, derived: None })
     })
 }
 
@@ -566,6 +583,11 @@ fn retire_view(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFai
     view_observation(args, || {
         views()?.retire(args.gpr(7), args.epoch, mapping())
     })
+}
+
+fn read_owner(capture: &Capture<State>, address: u64) -> Result<[u8; 5], Loss> {
+    address.checked_add(0x60).filter(|_| address != 0)
+        .and_then(|at| capture.read(at)).ok_or(Loss::Mapping)
 }
 
 const CONFIGURED: &str = "pass.attachments.configured";
@@ -786,11 +808,11 @@ fn project_binding(field: &Field, binding: &Binding) -> FieldState<Value> {
         COLOR_FORMATS => outcome((|| {
             let mut formats = [None; 8];
             for (value, owner) in formats.iter_mut().zip(&binding.colors) {
-                *value = owner_format(*owner)?;
+                *value = owner_format(owner)?;
             }
             Ok(Value::Formats(formats))
         })()),
-        DEPTH_FORMAT => outcome(owner_format(binding.depth).map(Value::Format)),
+        DEPTH_FORMAT => outcome(owner_format(&binding.depth).map(Value::Format)),
         EFFECTIVE_COLORS => outcome(effective_colors(binding)),
         COLOR_INPUTS | COLOR_NUMBER_CLASS | CONFIGURED_COLOR_FORMAT => outcome((|| {
             let owner = binding.owner(field.slot);
@@ -818,16 +840,16 @@ fn project_binding(field: &Field, binding: &Binding) -> FieldState<Value> {
             }
         })()),
         EFFECTIVE_DEPTH if binding.depth.address == 0 => FieldState::Read(Value::Format(None)),
-        EFFECTIVE_DEPTH => outcome(depth_inputs(binding.depth).and_then(|_| {
+        EFFECTIVE_DEPTH => outcome(depth_inputs(&binding.depth).and_then(|_| {
             Err(trace("reaching_depth_aspects_tests_and_clears", 0x911ab0))
         })),
         CONFIGURED_DEPTH_FORMAT if binding.depth.address == 0 => FieldState::Read(Value::Format(None)),
-        CONFIGURED_DEPTH_FORMAT => outcome(depth_inputs(binding.depth).and_then(|inputs| {
+        CONFIGURED_DEPTH_FORMAT => outcome(depth_inputs(&binding.depth).and_then(|inputs| {
             tables::depth_format(inputs.z, inputs.stencil).map(|format| Value::Format(Some(format.as_raw())))
                 .map_err(|_| trace("owner_depth_selector_not_in_a5", DEPTH_INIT))
         })),
         CONFIGURED_DEPTH_ASPECTS if binding.depth.address == 0 => FieldState::Read(Value::U32(0)),
-        CONFIGURED_DEPTH_ASPECTS => outcome(depth_inputs(binding.depth).map(|inputs| {
+        CONFIGURED_DEPTH_ASPECTS => outcome(depth_inputs(&binding.depth).map(|inputs| {
             let mut aspects = ash::vk::ImageAspectFlags::empty();
             if inputs.z != 0 {
                 aspects |= ash::vk::ImageAspectFlags::DEPTH;
@@ -850,7 +872,7 @@ fn project_binding(field: &Field, binding: &Binding) -> FieldState<Value> {
     }
 }
 
-fn owner_format(owner: Owner) -> Result<Option<i32>, TraceId> {
+fn owner_format(owner: &Owner) -> Result<Option<i32>, TraceId> {
     if owner.address == 0 {
         return Ok(None);
     }
@@ -875,7 +897,7 @@ fn effective_colors(binding: &Binding) -> Result<Value, TraceId> {
     }
 }
 
-fn depth_inputs(owner: Owner) -> Result<DepthInputs, TraceId> {
+fn depth_inputs(owner: &Owner) -> Result<DepthInputs, TraceId> {
     owner.bytes.ok_or(OWNER_UNREADABLE)?;
     match owner.view.read()?.format {
         ViewFormat::Depth(inputs) => Ok(inputs),
@@ -1008,11 +1030,12 @@ mod tests {
     fn two_derived_views_share_a_parent_but_keep_their_own_ranges_and_lifetimes() {
         let book = ViewBook::new();
         let parent = 0x100;
+        let owner = [8, 0, 2, 0, 0];
         let depth = ViewFormat::Depth(DepthInputs { z: 3, stencil: false });
-        book.publish(parent, 1, 2, View { format: depth, derived: None }).unwrap();
+        book.publish(parent, 1, 2, View { owner, format: depth, derived: None }).unwrap();
         let make = |layer| {
             let normalized = NormalizedView { parent, words: [2, layer, layer, 0, 0, 1, 0, 8] };
-            View { format: normalized.format(depth), derived: Some(normalized) }
+            View { owner, format: normalized.format(depth), derived: Some(normalized) }
         };
         book.publish(0x200, 1, 2, make(3)).unwrap();
         book.publish(0x300, 1, 2, make(4)).unwrap();
@@ -1031,6 +1054,8 @@ mod tests {
         assert_eq!(book.bound(0x300, 2, 2), ViewAtBind::Unknown);
         book.publish(0x200, 1, 2, make(5)).unwrap();
         assert_eq!(book.bound(0x200, 1, 2), ViewAtBind::Read(make(5)));
+        assert_eq!(book.bound(0x200, 1, 2).verify_owner([9, 0, 2, 0, 0]), ViewAtBind::Unreadable(
+            trace("attachment_owner_republished", BIND)));
     }
 
     #[test]
@@ -1040,7 +1065,9 @@ mod tests {
             let owner = &mut binding.colors[slot];
             owner.bytes = Some([28, 0, 1, 0, 0]);
             owner.view = ViewAtBind::Read(View {
-                format: ViewFormat::Color(primary_inputs(28, false).unwrap()), derived: None,
+                owner: owner.bytes.unwrap(),
+                format: ViewFormat::Color(primary_inputs(28, false).unwrap()),
+                derived: None,
             });
         }
         assert_eq!(leaf(COLOR_NUMBER_CLASS, Some(2), &binding), FieldState::Read(Value::U32(2)));

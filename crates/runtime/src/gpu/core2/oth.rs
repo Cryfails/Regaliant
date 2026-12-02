@@ -135,6 +135,18 @@ pub(super) fn retire_out(lvl: u64, out: super::recorder::RecOut, state: super::s
     po_add(PO_DROP_OUT, t);
 }
 
+/// The segment loop is done with a mixed piece's result (its segments pushed, the rest handed on): counted as
+/// `retire_out` counts, in the same parts. The drop itself stays where it was (at the end of the loop).
+pub(super) fn note_seg_out(lvl: u64, out: &super::recorder::RecOut) {
+    if lvl == 0 {
+        return;
+    }
+    add(O_OUT_DROPS, 1);
+    add(O_OUT_CPU, out.reads.cpu.len() as u64);
+    add(O_OUT_VERS, out.reads.versions.len() as u64);
+    add(O_OUT_TAGS, out.reads.cpu_tags.len() as u64);
+}
+
 /// What the committer hands to the reaper: only memory is freed (no type here has a `Drop` with effects).
 #[allow(dead_code)]
 enum Grave {

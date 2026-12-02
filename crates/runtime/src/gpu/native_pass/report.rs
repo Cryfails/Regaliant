@@ -8,6 +8,7 @@ use crate::gpu::{cp, exec, flightrec, tune};
 
 use super::cost::{self, Group, TickPair};
 use super::members::{self, Sample};
+use super::price;
 use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
 
 const INTERVALS: usize = 8;
@@ -125,6 +126,7 @@ struct Window {
     rcs: u64,
     sample: u64,
     pair_ticks: f64,
+    price: Option<&'static price::Bank>,
     origin: Option<(u64, u64)>,
 }
 
@@ -143,6 +145,7 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
 pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
+    price::stop();
     cost::score_diversions(0);
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
@@ -211,6 +214,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         rcs,
         sample,
         pair_ticks: cost::pair_ticks_per_hit(),
+        price: if rcs == 2 { price::arm(epoch) } else { None },
         origin: None,
     });
     FIRST.store(0, Ordering::Relaxed);
@@ -357,8 +361,9 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
+        price::stop();
         cost::score_diversions(0);
-    EPOCH.store(0, Ordering::Release);
+        EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
         let entered = tally & WALK_COUNT_MASK;
@@ -374,6 +379,14 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn scale_sample(eligible: u64, sampled: u64) -> Option<f64> {
+    (sampled != 0 && sampled <= eligible).then(|| eligible as f64 / sampled as f64)
+}
+
+fn share_value(value: Option<f64>) -> String {
+    value.map_or_else(|| "unavailable".to_owned(), |n| format!("{n:.6}"))
 }
 
 impl Window {
@@ -495,6 +508,26 @@ impl Window {
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { report_ticks },
         }, |i| cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i])));
+        let delta = |index| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
+        let (predict_ticks, sample_members) = cost::prediction_totals(|field| delta(COST_CUT + field));
+        let scale = cuts.and_then(|_| scale_sample(eligible, sampled));
+        let scored = INTERVALS as f64;
+        let visible = delta(FIXED_CUT + super::span::VISIBLE)
+            .filter(|_| self.level != 0).map(|n| n as f64 / scored);
+        let full_members = scale.map(|scale| sample_members as f64 * scale / scored);
+        let predict_full_ms = scale.map(|scale| {
+            predict_ticks as f64 * scale * 1000.0 / flightrec::frequency_hz() as f64 / scored
+        });
+        let share = full_members.zip(delta(0)).filter(|(_, decoded)| *decoded != 0)
+            .map(|(members, decoded)| members * scored / decoded as f64);
+        let price = price::render(self.price, &mut out, self.label, scale, INTERVALS);
+        let price_status = if self.rcs == 2 && self.price.is_none() { "bank_full" } else { price.status };
+        let class = |i: u8| share_value((price_status == "ok").then_some(price.classes[i as usize]));
+        use super::super::core2::rcsc::*;
+        let _ = writeln!(out, "NPASS SHARE label={} visible_walks_per_flip={} sampled_walks={sampled} eligible_walks={eligible} sampled_members={sample_members} members_per_flip={} decoded_draws_per_flip={decoded_draws} family_draws_per_flip={family_draws} draw_share={} predict_full_ms={} shader_ms={} desc_ms={} sync_ms={} indirect_ms={} loop_ms={} state_ms={} front_ms={} price_status={price_status}",
+            self.label, share_value(visible), share_value(full_members), share_value(share),
+            share_value(predict_full_ms), class(C_SHADER), class(C_DESC), class(C_MEM), class(C_IND),
+            class(C_LOOP), class(C_STATE), class(C_FRONT));
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
         out
@@ -545,6 +578,14 @@ fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_expands_by_actual_eligible_walks_and_sample_size() {
+        assert_eq!(scale_sample(184, 23).map(|weight| 450.0 * weight / 8.0), Some(450.0));
+        assert_eq!(scale_sample(246, 31).map(|weight| 989.0 * weight / 8.0), Some(989.0 * (246.0 / 31.0) / 8.0));
+        assert_eq!(scale_sample(246, 0), None);
+        assert_eq!(scale_sample(1, 2), None);
+    }
 
     #[test]
     fn late_split_keeps_site_source_and_epoch_separate() {

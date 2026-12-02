@@ -77,12 +77,13 @@ fn update_max(prior: u64, epoch: u64, ticks: u64) -> Option<u64> {
 pub(crate) struct TickPair {
     group: Group,
     start: u64,
+    _price_pause: Option<super::price::Pause>,
 }
 
 impl TickPair {
     #[inline]
     pub(crate) fn start(group: Group) -> Option<Self> {
-        timing_armed().then(|| Self { group, start: now() })
+        timing_armed().then(|| Self { group, _price_pause: super::price::Pause::begin(), start: now() })
     }
 }
 

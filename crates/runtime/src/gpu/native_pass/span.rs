@@ -585,7 +585,8 @@ const READ_FAILURES: [&str; 4] = [
     "hosted_page_armed",
     "copy_fault_or_unavailable",
 ];
-pub(super) const COUNTERS: usize = READ_FAILURE_BASE + READ_FAILURES.len();
+pub(super) const VISIBLE: usize = READ_FAILURE_BASE + READ_FAILURES.len();
+pub(super) const COUNTERS: usize = VISIBLE + 1;
 
 struct Book {
     sections: Versions<4>,
@@ -1279,7 +1280,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let game =
         GameScope::single_mask_kind_zero(address, open.mask, open.draw, open.ctx, &memory)
             .ok_or(Reject::ReadChanged)?;
-    let (members, empty) = match &open.inputs {
+    let (members, empty, visible) = match &open.inputs {
         Some(inputs) => {
             let unchanged = reader.prediction(true, || {
                 game.draw_index == inputs.draw_index && open.stamp.complete && open.stamp.unchanged(&read)
@@ -1292,12 +1293,16 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             (
                 inputs.members.get().map_or(0, |items| items.len() as u64),
                 matches!(inputs.indirect_base, GameField::Read(None)),
+                inputs.mask_words.get().is_ok_and(|words| words.iter().any(|&word| word != 0)),
             )
         }
         None => count_candidates(&game, &memory, (section.counts >> 32) as u16, section.metadata)
-            .unwrap_or((0, false)),
+            .map_or((0, false, false), |(members, empty)| (members, empty, !empty)),
     };
     book.count(CANDIDATES, members);
+    if visible {
+        book.count(VISIBLE, 1);
+    }
     drop(inputs_meter);
     if bytes.is_empty() {
         if empty {

@@ -15860,6 +15860,7 @@ impl Laps {
     fn rc_on(rc: bool) -> bool {
         if rc && super::core2::rcsc::sampled() {
             super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
+            super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
             true
         } else {
             false
@@ -15883,6 +15884,7 @@ impl Laps {
         }
         if let Some(&c) = self.rc.and_then(|m| m.get(k)) {
             super::core2::rcsc::lap(c);
+            super::native_pass::price::lap(c);
         }
     }
     /// A command that took 150 us (`slow_limits`) or more in its steps,
@@ -19672,7 +19674,9 @@ impl Exec {
         let t0 = profiling().then(std::time::Instant::now);
         // (Lane RCS2, `tune core2_rcs` 2: the batch begin is a nest, timed apart on a timed command.)
         let m = super::core2::rcsc::nest_mark();
+        let price = super::native_pass::price::Nest::begin(super::core2::rcsc::C_BATCH);
         self.begin_batch();
+        drop(price);
         super::core2::rcsc::nest_close(super::core2::rcsc::C_BATCH, m);
         if let Some(t) = t0 {
             BEGIN_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -23136,7 +23140,9 @@ impl Exec {
     fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
         let _excluded = obs::timing::exclude_if_enabled();
         let m = super::core2::rcsc::nest_mark();
+        let price = super::native_pass::price::Nest::begin(super::core2::rcsc::C_UPLOAD);
         let r = self.fe2_upload_in(mbuf, a, b, up);
+        drop(price);
         super::core2::rcsc::nest_close(super::core2::rcsc::C_UPLOAD, m);
         r
     }

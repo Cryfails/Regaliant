@@ -4014,6 +4014,12 @@ struct Graph {
     order: Vec<usize>,
 }
 
+/// `RDNA_NEST_TRACE=1` (diagnosis): `emit_tree`'s decisions printed to stderr.
+fn nest_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDNA_NEST_TRACE").ok().as_deref() == Some("1"))
+}
+
 /// Nesting depth of guarded regions beyond which a block's dominated
 /// blocks follow its region instead of nesting in it (a long chain of
 /// joins would nest as deep as it is long).
@@ -4154,6 +4160,11 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
                 out.extend(g.succ[m].iter().copied());
             }
             out.retain(|t| !members.contains(t));
+        }
+        if nest_trace() {
+            let pad = "  ".repeat(depth as usize);
+            let kind = if node.header.is_some() { "loop" } else if certain { "certain" } else { "guarded" };
+            eprintln!("nest: {pad}{:#06x} {kind} (dominated {:?}, succ {:?}, exits {})", node.start, g.kids[k].iter().map(|&c| g.nodes[c].start).collect::<Vec<_>>(), g.succ[k].iter().map(|&c| g.nodes[c].start).collect::<Vec<_>>(), g.exits[k]);
         }
         if let Some(h) = node.header {
             emit_loop(tr, code, starts, loops, node.lo, node.hi, h)?;

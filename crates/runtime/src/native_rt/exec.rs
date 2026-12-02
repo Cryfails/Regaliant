@@ -3422,10 +3422,11 @@ fn mix64(mut x: u64) -> u64 {
 }
 
 /// `classes` with the command's variant's entries (program `prog`, record `rec` by writer `w`,
-/// typed buffers' words `fmts`): `LOD_OFF` when it needs no LOD statistics, and its typed
-/// buffers' formats (`FMT_TAG`) where its program decodes them at run time.
-fn variant_entries(prog: &Prog, w: &Writer, rec: &[u32], fmts: &[(u32, u32)], classes: &mut Vec<(usize, rdna::translate::NumClass)>) {
-    if prog.spec.lod_stats && lod_variants_on() && w.lod_counted(rec) == 0 {
+/// typed buffers' words `fmts`, the counted textures `lod` as the walk counted them, else counted
+/// here): `LOD_OFF` when it needs no LOD statistics, and its typed buffers' formats (`FMT_TAG`)
+/// where its program decodes them at run time.
+fn variant_entries(prog: &Prog, w: &Writer, rec: &[u32], fmts: &[(u32, u32)], lod: Option<u64>, classes: &mut Vec<(usize, rdna::translate::NumClass)>) {
+    if prog.spec.lod_stats && lod_variants_on() && lod.unwrap_or_else(|| w.lod_counted(rec)) == 0 {
         classes.push((LOD_OFF, rdna::translate::NumClass::Uint));
     }
     if fmt_variants_on() {
@@ -3720,6 +3721,8 @@ struct Disp {
     images: Vec<(u32, u64, u8)>,
     /// Its typed buffers' V# word 3 by resource (`Sources::formats`; `variant_entries`).
     fmts: Vec<(u32, u32)>,
+    /// Its counted textures as the walk counted them (`Sources::lod_counted`).
+    lod: Option<u64>,
     /// A traced program's written ranges (`DS_NATIVE_EXEC_TRACE`), for the
     /// executor's order report.
     note: Option<Vec<(u64, u64)>>,
@@ -3752,6 +3755,8 @@ struct DrawOp {
     /// The stages' typed buffers' V# word 3 by resource (`Sources::formats`; `variant_entries`).
     vs_fmts: Vec<(u32, u32)>,
     ps_fmts: Vec<(u32, u32)>,
+    vs_lod: Option<u64>,
+    ps_lod: Option<u64>,
     /// (`DS_NATIVE_EXEC_TRACE_DEPTH`: the draw's number and its input ranges,
     /// read from the mirror right before it runs, to the run folder.)
     xdump: Option<(u64, Vec<(String, u64, u64)>)>,
@@ -5807,7 +5812,7 @@ impl Front {
         let t_o = Tick::now();
         let own_loads = self.own_loads(&srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), fmts: srcs.formats.clone(), note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), fmts: srcs.formats.clone(), lod: srcs.lod_counted, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         // (The fill kernel, `FILL_KERNEL`: the element it stores at each index, its user data
@@ -6452,6 +6457,7 @@ impl Front {
         let ps_images = ps.map_or(Vec::new(), |i| stages[i].sources().images.clone());
         let vs_fmts = stages[vs.unwrap()].sources().formats.clone();
         let ps_fmts = ps.map_or(Vec::new(), |i| stages[i].sources().formats.clone());
+        let (vs_lod, ps_lod) = (stages[vs.unwrap()].sources().lod_counted, ps.and_then(|i| stages[i].sources().lod_counted));
         // (The stages' records and user data moved into the op, not copied: ~3% of the walk in
         // heavy views, run -005705. Their sources are read by then.)
         let mut take = |i: usize| (stages[i].prog, stages[i].w, std::mem::take(&mut stages[i].rec), (std::mem::take(&mut stages[i].user), stages[i].code));
@@ -6460,7 +6466,7 @@ impl Front {
             Some((p, w, rec, src)) => (Some((p, w, rec)), Some(src)),
             None => (None, None),
         };
-        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, h: self.load_h, vs_images, ps_images, vs_fmts, ps_fmts, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join };
+        let op = DrawOp { vs: (vp, vw, vrec), ps, plan, cond: self.cond, vs_src, ps_src, vs_own_loads, ps_own_loads, snap, vs_loads, ps_loads, h: self.load_h, vs_images, ps_images, vs_fmts, ps_fmts, vs_lod, ps_lod, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join };
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -7812,7 +7818,7 @@ impl Run {
                         continue;
                     }
                     let mut classes = self.image_classes(&d.prog.layout, &d.rec);
-                    variant_entries(d.prog, d.w, &d.rec, &d.fmts, &mut classes);
+                    variant_entries(d.prog, d.w, &d.rec, &d.fmts, d.lod, &mut classes);
                     let pkey = (pid, d.wave64, d.local, d.rsrc2, class_key(&classes));
                     let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
                     let batched = small && runs_on() && self.batchable.contains(&pkey);
@@ -10761,10 +10767,10 @@ impl Run {
     #[allow(clippy::type_complexity)]
     fn stage_classes(&self, d: &DrawOp) -> (Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
         let mut vclasses = self.image_classes(&d.vs.0.layout, &d.vs.2);
-        variant_entries(d.vs.0, d.vs.1, &d.vs.2, &d.vs_fmts, &mut vclasses);
+        variant_entries(d.vs.0, d.vs.1, &d.vs.2, &d.vs_fmts, d.vs_lod, &mut vclasses);
         let pclasses = d.ps.as_ref().map(|x| {
             let mut c = self.image_classes(&x.0.layout, &x.2);
-            variant_entries(x.0, x.1, &x.2, &d.ps_fmts, &mut c);
+            variant_entries(x.0, x.1, &x.2, &d.ps_fmts, d.ps_lod, &mut c);
             c
         });
         (vclasses, pclasses.unwrap_or_default())
@@ -11248,7 +11254,7 @@ impl Run {
         // (The classes its images' views have, the T#s' own: the module typed by them, a
         // pipeline per signature.)
         let mut classes = self.image_classes(&d.prog.layout, &d.rec);
-        variant_entries(d.prog, d.w, &d.rec, &d.fmts, &mut classes);
+        variant_entries(d.prog, d.w, &d.rec, &d.fmts, d.lod, &mut classes);
         let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes));
         // (Small direct dispatches of a program seen `STREAK_BATCH` times in a row: its batched
         // pipeline, their runs one dispatch each, `Exec::dispatch`; `DS_NATIVE_EXEC_RUNS=0`: none.)
@@ -12401,7 +12407,7 @@ fn run(rx: Receiver<Msg>) {
             return;
         }
     };
-    crate::info!("native exec: the records' ring in {}", ex.ring_place());
+    crate::info!("native exec: the records' ring in {}; compute modules declare maximal reconvergence: {}", ex.ring_place(), ex.gpu.max_reconv);
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     ex.serial_dispatches = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("dispatches");

@@ -755,10 +755,13 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
         if (only.is_empty() && n % every != 0) || (!only.is_empty() && !only.contains(&h)) || tried >= max {
             continue;
         }
-        let Ok(pp) = crate::compile::prepare(p) else {
+        let Ok(mut pp) = crate::compile::prepare(p) else {
             skip("prepare");
             continue;
         };
+        // (`NATIVE_CHECK_DOM_NEST=1`: the translation with each block nested in its dominator's
+        // region, `Spec::dom_nest`, as the runtime's programs have it.)
+        pp.spec.dom_nest = std::env::var("NATIVE_CHECK_DOM_NEST").ok().as_deref() == Some("1");
         if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global | ResKind::Image | ResKind::Sampler)) {
             skip("image tables or plan errors");
             continue;

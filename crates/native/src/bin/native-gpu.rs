@@ -46,6 +46,9 @@ fn main() {
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),
+        "host-mirror-test" => host_mirror_test(),
+        "translate-prog" => translate_prog(args.collect()),
+        "cross-lane-census" => cross_lane_census(args.collect()),
         "queue-overlap" => queue_overlap(args.next().and_then(|v| v.parse().ok()).unwrap_or(16)),
         "mark-time" => mark_time(args.collect(), &cwd),
         _ => {
@@ -316,6 +319,158 @@ fn mirror_test() {
     println!("pages bound: {} ({} KiB of device memory blocks)", m.pages, (m.pages * m.page) >> 10);
     m.free(&gpu);
     println!("mirror test: {}", if ok { "passed" } else { "FAILED" });
+}
+
+/// The mirror's pages bound to host memory in place (`Mirror::bind_host`): the GPU reads what the
+/// CPU wrote with no upload, the CPU sees what the GPU wrote, and the GPU's copy rate from it
+/// against device-local pages.
+fn host_mirror_test() {
+    use ash::vk;
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut m = match gpu.mirror(0x10_0000_0000, 32 << 30) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("mirror: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("mirror on {}: sparse pages of {} KiB, import alignment {} KiB", gpu.name, m.page >> 10, gpu.import_align >> 10);
+    const LEN: usize = 16 << 20;
+    let layout = std::alloc::Layout::from_size_align(LEN, 1 << 16).unwrap();
+    let host = unsafe { std::alloc::alloc_zeroed(layout) };
+    let hs = unsafe { std::slice::from_raw_parts_mut(host, LEN) };
+    let pat = |k: u32, n: usize| -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(k * 77) >> 13) as u8).collect() };
+    hs[..LEN].copy_from_slice(&pat(1, LEN));
+    let guest = 0x10_0040_0000u64;
+    let mut ok = true;
+    let mem = match m.bind_host(&gpu, guest, host as u64, LEN as u64) {
+        Ok(mem) => mem,
+        Err(e) => {
+            println!("bind_host: {e}");
+            println!("host mirror test: FAILED");
+            std::process::exit(1);
+        }
+    };
+    println!("bound {} MiB of host memory over the mirror at {guest:#x}", LEN >> 20);
+    let mut back = vec![0u8; 65536];
+    let at = guest + (1 << 20);
+    match m.read(&gpu, at, &mut back) {
+        Ok(()) if back[..] == hs[1 << 20..(1 << 20) + 65536] => println!("the GPU read the CPU's first bytes through the mirror"),
+        r => {
+            println!("first read: {r:?}, equal {}", back[..] == hs[1 << 20..(1 << 20) + 65536]);
+            ok = false;
+        }
+    }
+    let b = pat(2, 65536);
+    hs[1 << 20..(1 << 20) + 65536].copy_from_slice(&b);
+    match m.read(&gpu, at, &mut back) {
+        Ok(()) if back == b => println!("the CPU's later write read by the GPU with no upload"),
+        r => {
+            println!("second read: {r:?}, equal {}", back == b);
+            ok = false;
+        }
+    }
+    let c = pat(3, 65536);
+    match m.upload(&gpu, guest + (2 << 20), &c) {
+        Ok(()) if hs[2 << 20..(2 << 20) + 65536] == c[..] => println!("the GPU's write seen by the CPU in host memory"),
+        r => {
+            println!("GPU write: {r:?}, equal {}", hs[2 << 20..(2 << 20) + 65536] == c[..]);
+            ok = false;
+        }
+    }
+    // (The GPU's copy rate: 16 MiB from the host-bound pages and from device-local ones into a
+    // device-local buffer, timed with the fence.)
+    let dl = guest + (64 << 20);
+    let _ = m.claim(&gpu, dl, LEN as u64).and_then(|_| m.bind(&gpu));
+    let dst = gpu.buffer_usage(LEN as u64, false, vk::BufferUsageFlags::empty()).expect("buffer");
+    for (what, src) in [("host-bound", guest), ("device-local", dl)] {
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let (mb, off) = (m.buffer, src - m.base);
+            let r = gpu.run(|d, cb| unsafe { d.cmd_copy_buffer(cb, mb, dst.buffer, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size: LEN as u64 }]) });
+            if r.is_err() {
+                ok = false;
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!("{what}: 16 MiB copied in {:.2} ms at best ({:.1} GB/s, the submission's round trip included)", best * 1e3, LEN as f64 / best / 1e9);
+    }
+    gpu.free_buffer(dst);
+    // (Unbound before the import is freed.)
+    let binds = [vk::SparseMemoryBind { resource_offset: guest - m.base, size: LEN as u64, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() }];
+    let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(m.buffer).binds(&binds)];
+    let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
+    unsafe {
+        let _ = gpu.device.queue_bind_sparse(gpu.queue, &info, vk::Fence::null());
+        let _ = gpu.device.device_wait_idle();
+        gpu.device.free_memory(mem, None);
+    }
+    m.free(&gpu);
+    unsafe { std::alloc::dealloc(host, layout) };
+    println!("host mirror test: {}", if ok { "passed" } else { "FAILED" });
+}
+
+/// A kept program (local-data/native-prep/programs/<id>.prog: the game's code, local-data only)
+/// translated as the runtime's specs have it before main's per-program modes, flat and with
+/// nested blocks (`Spec::dom_nest`): both modules written to `<out dir>` (flat.spv, nested.spv),
+/// validated, with their sizes. `NATIVE_TP_FMT=<res>:<word3>[,...]` gives typed buffers' formats
+/// as the executor's format variants do.
+fn translate_prog(args: Vec<String>) {
+    use spirv_tools::val::Validator;
+    let (Some(file), Some(out)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: native-gpu translate-prog <file.prog> <out dir>");
+        std::process::exit(2);
+    };
+    let b = std::fs::read(file).expect("read the program");
+    let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (kind, user_sgprs, n) = (w[1] as u8, w[2] as u16, w[3] as usize);
+    let words = &w[4..4 + n];
+    let insts = rdna::decode_program(words).expect("decode");
+    let (stage, base) = match kind {
+        0 => (rdna::translate::Stage::Compute, 0),
+        1 => (rdna::translate::Stage::Fragment, 0),
+        _ => (rdna::translate::Stage::Vertex, 8),
+    };
+    let plan = rdna::analysis::analyze(&insts, user_sgprs, base);
+    let mut spec = native::compile::native_spec_plain(stage);
+    spec.user_sgprs = user_sgprs;
+    spec.user_base = base;
+    spec.wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
+    spec.resources = native::compile::resources_for(&insts, &plan);
+    spec.lod_stats = native::compile::lod_stats_on() && insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample")));
+    for e in std::env::var("NATIVE_TP_FMT").unwrap_or_default().split(',').filter(|x| !x.is_empty()) {
+        let Some((r, w3)) = e.split_once(':') else { continue };
+        let (Ok(r), Ok(w3)) = (r.parse::<usize>(), u32::from_str_radix(w3.trim_start_matches("0x"), 16)) else { continue };
+        if let Some(rdna::translate::ResSpec::Buffer { format, dst_sel, .. }) = spec.resources.get_mut(r) {
+            *format = ((w3 >> 12) & 0x7F) as u8;
+            *dst_sel = (w3 & 0xFFF) as u16;
+        }
+    }
+    println!("{} instructions, kind {kind}, {user_sgprs} user SGPRs, wave64 {}, {} resources", insts.len(), spec.wave64, spec.resources.len());
+    std::fs::create_dir_all(out).expect("out dir");
+    let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
+    for (name, dom) in [("flat", false), ("nested", true)] {
+        spec.dom_nest = dom;
+        match rdna::translate::native::translate_native(&insts, &plan, &spec) {
+            Ok((o, _)) => {
+                let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(out).join(format!("{name}.spv")), &bytes).expect("write");
+                let v = val.validate(&o.spirv, None).map_or_else(|e| format!("invalid: {e}"), |_| "valid".to_string());
+                println!("{name}: {} words, {} warnings, {v} (lockstep {}, wave masks {}, masked skips {}, known active {})", o.spirv.len(), o.warnings.len(), o.lockstep, o.wave_masks, o.masked_skips, o.known_active);
+                for w in &o.warnings {
+                    println!("  warning: {w}");
+                }
+            }
+            Err(e) => println!("{name}: not translated: {e:?}"),
+        }
+    }
 }
 
 fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
@@ -597,5 +752,34 @@ fn mark_time(args: Vec<String>, cwd: &std::path::Path) {
     unsafe {
         gpu.device.destroy_pipeline_layout(layout, None);
         gpu.device.destroy_descriptor_set_layout(set0, None);
+    }
+}
+
+/// `cross-lane-census <programs dir>` (diagnosis): of the kept programs (`.prog`, the preparation's),
+/// those with cross-lane instructions (DPP, lane reads, permutes, `rdna::cross_lane`) by stage.
+fn cross_lane_census(args: Vec<String>) {
+    let Some(dir) = args.first() else {
+        eprintln!("usage: native-gpu cross-lane-census <programs dir>");
+        std::process::exit(2);
+    };
+    let mut by: std::collections::BTreeMap<u8, (u32, u32, u32)> = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).expect("read the programs folder").flatten() {
+        let Ok(b) = std::fs::read(e.path()) else { continue };
+        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if w.len() < 4 || w.len() < 4 + w[3] as usize {
+            continue;
+        }
+        let (kind, n) = (w[1] as u8, w[3] as usize);
+        let Ok(insts) = rdna::decode_program(&w[4..4 + n]) else { continue };
+        let lanes = insts.iter().filter(|i| rdna::cross_lane(i)).count() as u32;
+        let x = by.entry(kind).or_insert((0, 0, 0));
+        x.0 += 1;
+        if lanes > 0 {
+            x.1 += 1;
+            x.2 += lanes;
+        }
+    }
+    for (kind, (all, with, n)) in by {
+        println!("kind {kind}: {all} programs, {with} with cross-lane instructions ({n} instructions)");
     }
 }

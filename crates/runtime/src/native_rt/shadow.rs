@@ -592,6 +592,41 @@ pub(super) fn gpu_loads_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_DOM_NEST=1`: each translated block nested in its dominator's guarded region and
+/// joins unguarded (`rdna::translate::Spec::dom_nest`, main's `tune block_chain` 3 default: its
+/// swamp's GPU time a frame -18%) instead of a flat chain of guarded blocks (`make_prog`). Off by
+/// default: standing at Sec01's start it took the GPU 34.4 -> 30.4 ms a flip, but the level load's
+/// fog fault (the fog volume of 0e79003bb1da88ac computed NaN and below zero, kept by its history)
+/// came in 4 of 5 runs with it against about 1 in 5 without, maximal reconvergence
+/// (`DS_NATIVE_MAX_RECONV=1`) or not (NATIVE-FINDINGS.md 2026-12-02). For a search (diagnosis):
+/// `DS_NATIVE_DOM_NEST_KINDS` the stages nested (`c`, `p`, `v`; all by default),
+/// `DS_NATIVE_DOM_NEST_SKIP=<hash>[,<hash>...]` programs left flat, and
+/// `DS_NATIVE_DOM_NEST_HALF=<bit>:<0|1>` only programs whose hash has that bit so.
+pub(super) fn dom_nest_for(kind: u8, hash: u64) -> bool {
+    struct Sel {
+        on: bool,
+        kinds: String,
+        skip: Vec<u64>,
+        half: Option<(u32, u64)>,
+    }
+    static SEL: std::sync::OnceLock<Sel> = std::sync::OnceLock::new();
+    let s = SEL.get_or_init(|| Sel {
+        on: std::env::var("DS_NATIVE_DOM_NEST").ok().as_deref() == Some("1"),
+        kinds: std::env::var("DS_NATIVE_DOM_NEST_KINDS").unwrap_or_else(|_| "cpv".to_string()),
+        skip: std::env::var("DS_NATIVE_DOM_NEST_SKIP").unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
+        half: std::env::var("DS_NATIVE_DOM_NEST_HALF").ok().and_then(|v| {
+            let (b, x) = v.split_once(':')?;
+            Some((b.trim().parse().ok()?, x.trim().parse().ok()?))
+        }),
+    });
+    let k = match kind {
+        0 => 'c',
+        1 => 'p',
+        _ => 'v',
+    };
+    s.on && s.kinds.contains(k) && !s.skip.contains(&hash) && s.half.is_none_or(|(b, x)| (hash >> (b & 63)) & 1 == x)
+}
+
 /// A program's identity across runs: its code's hash, its stage and its user SGPRs (the code's
 /// address is the run's own). Two programs of one identity are made alike (`make_prog`).
 pub(super) fn prog_id(hash: u64, kind: u8, user_sgprs: u16) -> u64 {
@@ -619,6 +654,7 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
     let mut spec = ::native::compile::native_spec_plain(stage);
     spec.user_sgprs = user_sgprs;
     spec.user_base = base;
+    spec.dom_nest = dom_nest_for(kind, hash);
     spec.wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
     spec.resources = ::native::compile::resources_for(&insts, &plan);
     // (The texture-streaming statistics measured where the program samples,

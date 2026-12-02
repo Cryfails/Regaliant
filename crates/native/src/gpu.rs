@@ -46,6 +46,9 @@ pub struct Gpu {
     /// in the GPU's order, `import_host`), and its pointers' and sizes' alignment.
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
     pub import_align: u64,
+    /// Compute modules declare maximal reconvergence (`declare_max_reconvergence`,
+    /// `DS_NATIVE_MAX_RECONV=1` where the device offers it).
+    pub max_reconv: bool,
     mem: vk::PhysicalDeviceMemoryProperties,
     pub heap_layout: vk::DescriptorSetLayout,
     heap_pool: vk::DescriptorPool,
@@ -275,6 +278,54 @@ impl Mirror {
         r
     }
 
+    /// Binds the mirror's pages over [guest, guest + len) to host memory [ptr, ptr + len) imported
+    /// in place (VK_EXT_external_memory_host): the GPU then reads and writes that host memory
+    /// through the mirror's addresses, the CPU's writes seen at the GPU's execution and the GPU's
+    /// in host memory once it has passed them, with no copies. `guest`, `len` and `ptr` aligned to
+    /// the sparse page and the import alignment; the pages must not be bound yet. Waits for the
+    /// bind. Returns the import's memory, freed by the owner after unbinding it.
+    pub fn bind_host(&mut self, gpu: &Gpu, guest: u64, ptr: u64, len: u64) -> Result<vk::DeviceMemory, String> {
+        let ext = gpu.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
+        let align = self.page.max(gpu.import_align);
+        if !self.contains(guest, len) || (guest - self.base) % align != 0 || len % align != 0 || ptr % gpu.import_align != 0 || len == 0 {
+            return Err(format!("host bind of {guest:#x}+{len:#x} from {ptr:#x} not aligned to {align:#x} or outside the mirror"));
+        }
+        let (first, last) = ((guest - self.base) / self.page, (guest - self.base + len - 1) / self.page);
+        if (first..=last).any(|p| self.bound[(p / 64) as usize] >> (p % 64) & 1 != 0) {
+            return Err(format!("host bind of {guest:#x}+{len:#x}: pages bound already"));
+        }
+        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+        let r = unsafe { (ext.fp().get_memory_host_pointer_properties_ext)(gpu.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props) };
+        if r != vk::Result::SUCCESS {
+            return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+        }
+        let req = unsafe { gpu.device.get_buffer_memory_requirements(self.buffer) };
+        let bits = req.memory_type_bits & props.memory_type_bits;
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let Some(mt) = gpu.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| gpu.memory_type(bits, hv)).or_else(|| gpu.memory_type(bits, vk::MemoryPropertyFlags::empty())) else {
+            return Err(format!("no memory type both the mirror (bits {:#x}) and the host pointer (bits {:#x}) take", req.memory_type_bits, props.memory_type_bits));
+        };
+        let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
+        let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(len).memory_type_index(mt).push_next(&mut imp).push_next(&mut fl);
+        let memory = vkr(unsafe { gpu.device.allocate_memory(&ai, None) }, "host import for the mirror")?;
+        let binds = [vk::SparseMemoryBind { resource_offset: guest - self.base, size: len, memory, memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() }];
+        let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
+        let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
+        let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
+        let r = unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }.and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
+        unsafe { gpu.device.destroy_fence(fence, None) };
+        if let Err(e) = r {
+            unsafe { gpu.device.free_memory(memory, None) };
+            return Err(format!("bind sparse (host): {e}"));
+        }
+        for p in first..=last {
+            self.bound[(p / 64) as usize] |= 1 << (p % 64);
+        }
+        Ok(memory)
+    }
+
     /// Reads the mirror's bytes at guest address `guest` (bound pages only).
     pub fn read(&self, gpu: &Gpu, guest: u64, out: &mut [u8]) -> Result<(), String> {
         if !self.contains(guest, out.len() as u64) {
@@ -474,6 +525,29 @@ impl Gpu {
         if want_host {
             ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        // Maximal reconvergence (VK_KHR_shader_maximal_reconvergence, with the subgroup uniform
+        // control flow extension it needs): the translation's cross-lane code (lockstep votes,
+        // lane reads, DPP) assumes a subgroup's invocations come back together at each structured
+        // merge, which Vulkan promises only to a module declaring `MaximallyReconvergesKHR`.
+        // `DS_NATIVE_MAX_RECONV=1`: compute modules declare it where the device offers it. (Off:
+        // with the nested blocks on, the fog fault came in 1 of 2 runs with it, NATIVE-FINDINGS.md
+        // 2026-12-02; NVIDIA's compiler brings the subgroup together at the merges without it.)
+        let want_mr = std::env::var("DS_NATIVE_MAX_RECONV").ok().as_deref() == Some("1")
+            && has_ext(ash::khr::shader_maximal_reconvergence::NAME)
+            && has_ext(ash::khr::shader_subgroup_uniform_control_flow::NAME)
+            && {
+                let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+                let mut ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mr).push_next(&mut ucf);
+                unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+                mr.shader_maximal_reconvergence == vk::TRUE && ucf.shader_subgroup_uniform_control_flow == vk::TRUE
+            };
+        if want_mr {
+            ext_names.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
+            ext_names.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
+        }
+        let mut mr_f = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
+        let mut ucf_f = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
         let import_align = {
             let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
@@ -506,6 +580,9 @@ impl Gpu {
         if want_fault {
             dinfo = dinfo.push_next(&mut faultf);
         }
+        if want_mr {
+            dinfo = dinfo.push_next(&mut mr_f).push_next(&mut ucf_f);
+        }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
@@ -537,10 +614,10 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
-    fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+    pub(crate) fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
     }
 
@@ -675,7 +752,8 @@ impl Gpu {
 
     /// A compute pipeline from a native module, and the driver's time to make it.
     pub fn compute_pipeline(&self, spirv: &[u32], layout: vk::PipelineLayout) -> Result<(vk::Pipeline, std::time::Duration), String> {
-        let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }, "shader module")?;
+        let spirv = compute_code(self.max_reconv, spirv);
+        let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let t = std::time::Instant::now();
@@ -1081,4 +1159,88 @@ pub fn module_layout_on(device: &ash::Device, heap_layout: vk::DescriptorSetLayo
         }
     };
     Ok((set0, layout))
+}
+
+/// A compute module as the device takes it: declaring maximal reconvergence with `max_reconv`
+/// (`Gpu::max_reconv`), else as translated.
+pub fn compute_code(max_reconv: bool, spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    match max_reconv.then(|| declare_max_reconvergence(spirv)).flatten() {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(spirv),
+    }
+}
+
+/// `spirv` with the SPV_KHR_maximal_reconvergence extension and every entry point declaring
+/// `MaximallyReconvergesKHR`; None when the module does not read as expected or declares it
+/// already.
+pub fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
+    const EXT: &str = "SPV_KHR_maximal_reconvergence";
+    const MODE: u32 = 6023;
+    const OP_EXTENSION: u32 = 10;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_EXECUTION_MODE_ID: u32 = 331;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return None;
+    }
+    // The extension goes after the capabilities and extensions, the modes after the entry
+    // points and the modes declared already (the debug and type sections follow those).
+    let (mut ext_at, mut mode_at) = (None, None);
+    let mut entries = Vec::new();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return None;
+        }
+        match op {
+            OP_CAPABILITY => ext_at = Some(i + wc),
+            OP_EXTENSION => {
+                let name: Vec<u8> = spirv[i + 1..i + wc].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
+                if name == EXT.as_bytes() {
+                    return None;
+                }
+                ext_at = Some(i + wc);
+            }
+            OP_MEMORY_MODEL => mode_at = Some(i + wc),
+            OP_ENTRY_POINT => {
+                if wc < 3 {
+                    return None;
+                }
+                entries.push(spirv[i + 2]);
+                mode_at = Some(i + wc);
+            }
+            OP_EXECUTION_MODE | OP_EXECUTION_MODE_ID => {
+                if wc >= 3 && spirv[i + 2] == MODE {
+                    return None;
+                }
+                mode_at = Some(i + wc);
+            }
+            _ if mode_at.is_some() => break,
+            _ => {}
+        }
+        i += wc;
+    }
+    let (ext_at, mode_at) = (ext_at?, mode_at?);
+    if entries.is_empty() || ext_at > mode_at {
+        return None;
+    }
+    let mut name = EXT.as_bytes().to_vec();
+    name.push(0);
+    while name.len() % 4 != 0 {
+        name.push(0);
+    }
+    let words: Vec<u32> = name.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut out = Vec::with_capacity(spirv.len() + 1 + words.len() + 3 * entries.len());
+    out.extend_from_slice(&spirv[..ext_at]);
+    out.push(((1 + words.len() as u32) << 16) | OP_EXTENSION);
+    out.extend_from_slice(&words);
+    out.extend_from_slice(&spirv[ext_at..mode_at]);
+    for f in entries {
+        out.extend_from_slice(&[(3 << 16) | OP_EXECUTION_MODE, f, MODE]);
+    }
+    out.extend_from_slice(&spirv[mode_at..]);
+    Some(out)
 }

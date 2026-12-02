@@ -219,6 +219,8 @@ pub struct PipeFactory {
     device: ash::Device,
     pcache: vk::PipelineCache,
     heap_layout: vk::DescriptorSetLayout,
+    /// `Gpu::max_reconv`.
+    max_reconv: bool,
 }
 
 /// A compute pipeline made off the executor's thread, its descriptor set not yet made
@@ -278,7 +280,8 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
         }
     };
     let made = (|| {
-        let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.spirv), None) }, "shader module")?;
+        let code = crate::gpu::compute_code(f.max_reconv, &out.spirv);
+        let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let r = unsafe { d.create_compute_pipelines(f.pcache, &info, None) };
@@ -965,7 +968,7 @@ impl Exec {
 
     /// The device's part of pipeline making for other threads (`build_compute`).
     pub fn pipe_factory(&self) -> PipeFactory {
-        PipeFactory { device: self.gpu.device.clone(), pcache: self.gpu.pcache, heap_layout: self.gpu.heap_layout }
+        PipeFactory { device: self.gpu.device.clone(), pcache: self.gpu.pcache, heap_layout: self.gpu.heap_layout, max_reconv: self.gpu.max_reconv }
     }
 
     /// A pipeline built by `build_compute` made usable: its set 0 bound to the executor's record

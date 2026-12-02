@@ -122,6 +122,9 @@ pub struct Sources {
     /// or writes formatted (`Resource::formatted`): the executor's pipelines take them as the
     /// translation's formats instead of decoding them in the shader (`FORMAT_RT`).
     pub formats: Vec<(u32, u32)>,
+    /// The textures the record binds whose T# enables the LOD statistics' counting
+    /// (`Writer::lod_counted`), counted as the record was written; None where not counted.
+    pub lod_counted: Option<u64>,
 }
 
 /// One record's working state: the command's words, memory, the pointer
@@ -320,7 +323,7 @@ impl<'a> Writer<'a> {
     /// (~15% of the walk with the pointer chase, run -005705).
     pub fn sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Sources {
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
-        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c), formats: Vec::new() }
+        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c), formats: Vec::new(), lod_counted: None }
     }
 
     /// Whether the program reads load `i` on the GPU (`Spec::gpu_loads`), or the walk's data-only
@@ -447,10 +450,13 @@ impl<'a> Writer<'a> {
         if out.len() < self.dwords() {
             return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
         }
-        let r = self.write_inner(user, code_base, mem, reg, out, srcs);
+        let r = self.write_inner(user, code_base, mem, reg, out, srcs.as_deref_mut());
         if self.spec.lod_stats {
             use std::sync::atomic::Ordering::Relaxed;
             let counted = self.lod_counted(out);
+            if let Some(s) = srcs {
+                s.lod_counted = Some(counted);
+            }
             LOD_RECORDS[0].fetch_add(1, Relaxed);
             if counted > 0 {
                 LOD_RECORDS[1].fetch_add(1, Relaxed);
@@ -485,7 +491,7 @@ impl<'a> Writer<'a> {
 
     fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
         if let Some(s) = srcs.as_deref_mut() {
-            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::new(), formats: Vec::new() };
+            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::new(), formats: Vec::new(), lod_counted: None };
         }
         let mut c = Ctx { user, code_base, mem, o: Outcome::default(), memo: Memo::new() };
         let c = &mut c;

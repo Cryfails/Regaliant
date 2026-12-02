@@ -385,6 +385,16 @@ fn program_local(addr: u64) -> Result<(Arc<Local<Vec<rdna::Inst>>>, u64), String
     Ok((insts, hash))
 }
 
+/// Registration already checked by this thread for these selected instruction objects.
+pub(super) fn observed_registration(p: &Prepared) -> Option<u64> {
+    LOCAL_PROGRAMS.with(|cache| {
+        let cache = cache.try_borrow().ok()?;
+        let (generation, registration, insts, hash) = cache.get(&p.addr)?;
+        (Arc::ptr_eq(insts, &p.insts) && *hash == p.code_hash
+            && *generation == crate::hle::libs::agc::shader_registrations()).then_some(*registration)
+    })
+}
+
 /// The program at `addr`, decoded (cached and checked by hashing its code).
 fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;

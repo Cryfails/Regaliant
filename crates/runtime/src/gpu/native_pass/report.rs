@@ -46,6 +46,9 @@ const COST_CUT: usize = FIXED_CUT + super::span::COUNTERS;
 const CUT_FIELDS: usize = COST_CUT + cost::FIELDS;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+const HANDOVER_WINDOW: u64 = 1 << 63;
+const NO_LEGACY_TIMING: u64 = 1 << 62;
+const EPOCH_NUMBER: u64 = u32::MAX as u64;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -158,6 +161,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
 fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64)> {
     Some(match label {
         "X" => ("X", 0, 0, 8),
+        "S" => ("S", 3, 0, 0),
         "A" => ("A", 0, 0, 8),
         "H" => ("H", 1, 0, 0),
         "A2" => ("A2", 0, 0, 8),
@@ -193,7 +197,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         return Err("npass arm requires the previous window to be reported or reset");
     }
     CUTS.get_or_init(|| std::array::from_fn(|_| flightrec::MeasurementSlot::new()));
-    if level != 0 && sample != 0 {
+    if level == 1 && sample != 0 {
         members::prepare();
         super::compare::prepare();
     }
@@ -201,7 +205,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if epoch > u64::from(u32::MAX) {
         return Err("npass window epoch exhausted");
     }
-    cost::arm(epoch, level != 0);
+    cost::arm(epoch, level == 1);
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
     }
@@ -219,12 +223,13 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     });
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
-    EPOCH.store(epoch, Ordering::Release);
+    let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
+    EPOCH.store(epoch | mode, Ordering::Release);
     Ok(())
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3> 8 | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> 8 | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -256,8 +261,16 @@ pub(crate) fn profile_reset() -> bool {
 /// The admitting epoch for work after b0 and before b8. A caller keeps this
 /// value on the attempt when it settles after the admission window closes.
 pub(super) fn scored_epoch() -> Option<u64> {
+    scored_epoch_for(false)
+}
+
+pub(super) fn handover_epoch() -> Option<u64> {
+    scored_epoch_for(true)
+}
+
+fn scored_epoch_for(handover: bool) -> Option<u64> {
     let epoch = EPOCH.load(Ordering::Acquire);
-    if epoch == 0 {
+    if epoch & EPOCH_NUMBER == 0 || (epoch & HANDOVER_WINDOW != 0) != handover {
         return None;
     }
     let last = LAST.load(Ordering::Acquire);
@@ -266,7 +279,7 @@ pub(super) fn scored_epoch() -> Option<u64> {
         && completed >= FIRST.load(Ordering::Relaxed)
         && completed < last
         && EPOCH.load(Ordering::Acquire) == epoch)
-        .then_some(epoch)
+        .then_some(epoch & EPOCH_NUMBER)
 }
 
 fn sampled(ordinal: u64, rate: u64) -> bool {
@@ -312,11 +325,17 @@ pub(super) fn select_walk(epoch: u64, eligible: bool) -> (bool, Option<Sample>) 
 /// The CP publishes four diagnostic counters and the current settings at the
 /// acceptance cut. These relaxed samples carry no async settlement guarantee.
 pub(super) fn timing_armed() -> bool {
-    EPOCH.load(Ordering::Relaxed) != 0
+    let epoch = EPOCH.load(Ordering::Relaxed);
+    epoch & EPOCH_NUMBER != 0 && epoch & NO_LEGACY_TIMING == 0
+}
+
+pub(super) fn stop_legacy_timing() {
+    EPOCH.fetch_or(NO_LEGACY_TIMING, Ordering::Relaxed);
 }
 
 pub(in crate::gpu) fn capture_cut(sequence: u64) {
-    if EPOCH.load(Ordering::Acquire) == 0 {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    if epoch & EPOCH_NUMBER == 0 {
         return;
     }
     let last = LAST.load(Ordering::Acquire);
@@ -348,8 +367,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
     fields[COST_CUT..].copy_from_slice(&cost::capture());
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
-    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
-        cost::start_diversions(EPOCH.load(Ordering::Relaxed));
+    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
+        cost::start_diversions(epoch);
     }
 }
 
@@ -605,6 +624,7 @@ mod tests {
 
     #[test]
     fn arm_labels_choose_hooks_only_and_bracketing_off() {
+        assert_eq!(arm_settings("S"), Some(("S", 3, 0, 0)));
         assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8)));
         assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0)));
         assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8)));

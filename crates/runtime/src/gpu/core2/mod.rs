@@ -379,6 +379,7 @@ pub fn reset() {
     cplan::reset();
     rr3::reset();
     segment::seg_reset();
+    rcs::reset();
 }
 
 /// The reason core2 cannot run with the current switches, or None. Diagnostic and test modes,
@@ -645,6 +646,11 @@ pub fn report() -> String {
     let rdw = copy::rdw_report(flips);
     if !rdw.is_empty() {
         extra.push_str(&format!("; {rdw}"));
+    }
+    // (Lane RCS: only while `tune core2_rcs` is 1 or a counter is not 0.)
+    let rcs_line = rcs::report(flips, hz, c(C_REC_PIECES), c(C_REC_CMDS), c(C_REC_NS));
+    if !rcs_line.is_empty() {
+        extra.push_str(&format!("; {rcs_line}"));
     }
     format!(
         "    core2 ({}, {:.0} flips): pieces a flip {:.1} (horizon {:.2}), commands in pieces a flip {:.0}; committer recorded {} of {} commands in pieces ({:.1}%), pieces {} of {}, horizon runs {}, {}; walk misses a flip {:.2} (state {}, hash {}, chain {}, reads {}, order {}, planner lost {}; first state diffs logged); walk re-reads on unmapped memory a flip {:.2}; walk re-read passes a flip: from the table {:.1}, by the system query {:.1}; label reads a flip: from the table {:.1}, by the system query {:.1}; waits a flip W1 {:.1} W2 {:.1} W3 {:.1} W4 {:.2} W5 {:.2}; title timestamps by the planner a flip {:.1}; epochs ended by the planner a flip: submissions {:.1}, W2 {:.1}; ms a flip: committer {:.2} (waiting for the planner {:.2}), planner busy {:.2}; committer ms a flip by phase: take {:.2}, state check {:.2}, result check {:.2}, push {:.2}, run {:.2}, other {:.2}{}; planner at the cap {}; restarts {}; most pieces waiting {}{}\n",

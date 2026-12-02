@@ -32,7 +32,8 @@ const NAMES: [&str; Group::FlipShown as usize + 1] = [
     "comparison", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
-pub(super) const FIELDS: usize = READ_BASE + 4;
+const EXIT_BASE: usize = READ_BASE + 4;
+pub(super) const FIELDS: usize = EXIT_BASE + 4;
 static TOTALS: [AtomicU64; FIELDS] = [const { AtomicU64::new(0) }; FIELDS];
 
 pub(crate) struct TickPair {
@@ -92,6 +93,29 @@ impl Drop for ReadMeter {
     }
 }
 
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(super) enum ExitPhase {
+    Match,
+    Inputs,
+    Writers,
+    Publish,
+}
+
+pub(super) struct ExitMeter(ExitPhase, u64);
+
+impl ExitMeter {
+    pub(super) fn start(phase: ExitPhase, timed: bool) -> Option<Self> {
+        timed.then(|| Self(phase, now()))
+    }
+}
+
+impl Drop for ExitMeter {
+    fn drop(&mut self) {
+        TOTALS[EXIT_BASE + self.0 as usize].fetch_add(now().saturating_sub(self.1), Relaxed);
+    }
+}
+
 pub(super) fn capture() -> [u64; FIELDS] {
     std::array::from_fn(|i| TOTALS[i].load(Relaxed))
 }
@@ -131,6 +155,11 @@ pub(super) fn render(
             let reads = delta(READ_BASE + 2 * i).unwrap_or(0);
             let read_ticks = delta(READ_BASE + 2 * i + 1).unwrap_or(0);
             let _ = write!(out, " reads={reads} read_ticks={read_ticks}");
+        }
+        if i == Group::WalkExit as usize {
+            for (j, key) in ["match_ticks", "input_ticks", "writer_ticks", "publish_ticks"].iter().enumerate() {
+                let _ = write!(out, " {key}={}", delta(EXIT_BASE + j).unwrap_or(0));
+            }
         }
         out.push('\n');
     }

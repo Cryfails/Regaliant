@@ -11,6 +11,7 @@ mod game;
 mod members;
 pub(super) mod witness;
 mod predict;
+pub(crate) mod readers;
 mod tables;
 pub(super) mod price;
 pub(super) mod rank;
@@ -139,13 +140,15 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
         super::tune::store_native_pass(1);
         span::admission(true);
     } else {
-        if INSTALLED.load(Ordering::Relaxed) {
-            span::admission(false);
-            price::stop();
-            cost::stop_diversions();
-            statefn::stop();
-        }
-        super::tune::store_native_pass(0);
+        report::readers_off(|| {
+            if INSTALLED.load(Ordering::Relaxed) {
+                span::admission(false);
+                price::stop();
+                cost::stop_diversions();
+                statefn::stop();
+            }
+            super::tune::store_native_pass(0);
+        });
     }
     Ok(())
 }

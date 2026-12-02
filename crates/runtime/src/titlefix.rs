@@ -868,7 +868,7 @@ const FIXES: &[Fix] = &[
 
 /// Whether the fix of this name was applied.
 /// FNV-1a (64-bit) of `b`: how a fix's expected instructions are recognized.
-fn fnv1a(b: &[u8]) -> u64 {
+pub(crate) fn fnv1a(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -982,7 +982,7 @@ const NATIVE_PASS_ATTACHMENT_PATH: [(usize, usize, u64); 5] = [
 
 fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_pass as np;
-    use crate::patch::GatedHook;
+    use crate::patch::{GatedHandler, GatedHook};
 
     if !np::requested_at_boot() {
         return;
@@ -1014,14 +1014,19 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let hooks: [GatedHook; 2] = std::array::from_fn(|i| {
         let (rva, len, _) = NATIVE_PASS_SITES[i];
         GatedHook {
-            rva, len, handler: handlers[i], arg: 0, gate: Some((address, masks[i])),
+            rva, len, handler: GatedHandler::Registers(handlers[i]), arg: 0, gate: Some((address, masks[i])),
             timing: Some(np::cost::diversion_addresses(i)),
         }
     });
+    let attachments = NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
+        p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
+    });
+    let counters = native_state_functions_match(p.image_view());
+    let read_plan = np::readers::plan_sites(p.image_view(), &reader_reserved_sites());
     match p.hook_group(ranges, &hooks) {
         Ok(()) => {
             // A reader-specific mismatch leaves the existing walk hooks usable.
-            if [
+            let instance = if [
                 (0xa84de0, 79, 0xc0ba30eccd8c0ff6),
                 (0x914200, 72, 0x9188b5248397f560),
                 (0x1d10b70, 43, 0x533e5cf584083f6e),
@@ -1031,18 +1036,18 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             ].into_iter().all(|(rva, len, expected)| {
                 p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
             }) {
-                let _ = p.hook_group(ranges, &[GatedHook {
-                    rva: 0xa84e1f, len: 5, handler: np::instance_bind_hook, arg: 0,
+                p.hook_group(ranges, &[GatedHook {
+                    rva: 0xa84e1f, len: 5, handler: GatedHandler::Registers(np::instance_bind_hook), arg: 0,
                     gate: Some((np::instance_gate_address(), u32::MAX)),
                     timing: None,
-                }]);
-            }
-            if NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
-                p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
-            }) {
+                }])
+            } else {
+                Err((0xa84e1f, "instance input fingerprint mismatch".into()))
+            };
+            np::readers::install_sites(p, ranges, read_plan, counters, instance);
+            if attachments {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
-            install_native_state_functions(p, ranges);
             install_native_pass_fam2(p, ranges);
             np::install_ready(p.base.checked_add(0xad8f16));
         }
@@ -1050,38 +1055,33 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     }
 }
 
-fn install_native_state_functions(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
-    use crate::gpu::native_pass::statefn;
-    use crate::patch::GatedHook;
+fn reader_reserved_sites() -> Vec<(u64, usize)> {
+    use crate::gpu::native_pass as np;
+    // Existing callbacks and title fixes retain ownership of their spans.
+    // The four STATEFN sites are installed as subscribers by the reader layer.
+    NATIVE_PASS_SITES.iter().map(|&(rva, len, _)| (rva, len))
+        .chain([(0xa84e1f, 5)])
+        .chain(np::FAM2_SITES.iter().map(|site| (site.rva, site.len)))
+        .chain(FIXES.iter().map(|fix| (fix.offset as u64, fix.from.0)))
+        .collect()
+}
 
-    // Fingerprint the first 24 bytes. The patch displaces the same
-    // six-byte prologue used by the sampled walk entry at +0xad8bc0.
+fn native_state_functions_match(image: &[u8]) -> bool {
+    use crate::gpu::native_pass::statefn;
+
+    // Retain the existing STATEFN installation checks.
     let expected = [0x94cd0e085e354e36, 0xbd418ed370c09542, 0xcf4dd43b8ab5ca09];
-    let offsets = statefn::OFFSETS;
-    for (&rva, &hash) in offsets.iter().zip(&expected) {
-        let at = rva as usize;
-        if p.image.get(at..at + 24).map(fnv1a) != Some(hash) {
-            return;
-        }
-    }
+    let checked = statefn::OFFSETS.iter().copied().zip(expected)
+        .all(|(rva, hash)| image.get(rva as usize..rva as usize + 24).map(fnv1a) == Some(hash));
     let (at, len, hash) = NATIVE_PASS_ATTACHMENT_PATH[4];
-    if p.image.get(at..at + len).map(fnv1a) != Some(hash) {
-        return;
-    }
-    let hooks: [GatedHook; statefn::OFFSETS.len()] = std::array::from_fn(|i| GatedHook {
-        rva: offsets[i], len: 6, handler: statefn::hit, arg: i as u32,
-        gate: Some((statefn::gate_address(), u32::MAX)), timing: None,
-    });
-    if p.hook_group(ranges, &hooks).is_ok() {
-        statefn::installed();
-    }
+    checked && image.get(at..at + len).map(fnv1a) == Some(hash)
 }
 
 // The CPU model consumers. A failed fingerprint or patch refuses only this
 // family. It never turns off the first family's hooks.
 fn install_native_pass_fam2(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_pass as np;
-    use crate::patch::GatedHook;
+    use crate::patch::{GatedHandler, GatedHook};
 
     let image: &[u8] = &*p.image;
     let admitted = np::fam2_admit(|rva, len| {
@@ -1092,7 +1092,7 @@ fn install_native_pass_fam2(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]
         let handler: HookHandler = if site.exit { np::fam2_exit_hook } else { np::fam2_entry_hook };
         let address = if site.exit { np::fam2_exit_gate() } else { np::fam2_entry_gate() };
         GatedHook {
-            rva: site.rva, len: site.len, handler, arg: site.consumer, gate: Some((address, u32::MAX)), timing: None,
+            rva: site.rva, len: site.len, handler: GatedHandler::Registers(handler), arg: site.consumer, gate: Some((address, u32::MAX)), timing: None,
         }
     }).collect();
     if hooks.is_empty() {

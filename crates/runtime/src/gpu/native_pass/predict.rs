@@ -117,7 +117,7 @@ pub(super) enum Exit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PredictedMember {
+pub(super) struct PredictedMember<R = ()> {
     bit: u16,
     visible_ordinal: u16,
     qualified_ordinal: u16,
@@ -126,9 +126,10 @@ pub(super) struct PredictedMember {
     source_index: GameField<IndexSource>,
     index: Index,
     instance_location: GameField<u32>,
+    pub(super) reader: R,
 }
 
-impl PredictedMember {
+impl<R> PredictedMember<R> {
     pub(super) fn bit(&self) -> u16 {
         self.bit
     }
@@ -221,23 +222,27 @@ impl PipelineInputs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PredictedWalk {
+pub(super) struct PredictedWalk<R = ()> {
     section: u64,
     draw_index: i32,
-    members: GameField<Vec<PredictedMember>>,
+    members: GameField<Vec<PredictedMember<R>>>,
     exit: GameField<Exit>,
     pipeline: PipelineInputs,
     pub(super) attachments: AttachmentInputs,
 }
 
-impl PredictedWalk {
-    pub(super) fn members(&self) -> &GameField<Vec<PredictedMember>> {
+impl<R> PredictedWalk<R> {
+    pub(super) fn members(&self) -> &GameField<Vec<PredictedMember<R>>> {
         &self.members
     }
 
-    pub(super) fn read_submitted_arguments(&mut self, memory: &GameMemory<'_>) {
+    pub(super) fn read_submitted_arguments(&mut self, memory: &GameMemory<'_>)
+    where
+        R: SubmissionInput,
+    {
         if let GameField::Read(members) = &mut self.members {
             for member in members {
+                member.reader.resolve(memory);
                 let argument = &mut member.argument;
                 // The walk captured section+0x40 and selected the bit. The
                 // record contents can change between that walk and submission.
@@ -292,6 +297,14 @@ fn argument(input: &GameField<Option<u64>>, maps: &GameMaps, bit: u16) -> Argume
     }
 }
 
+pub(super) trait SubmissionInput {
+    fn resolve(&mut self, memory: &GameMemory<'_>);
+}
+
+impl SubmissionInput for () {
+    fn resolve(&mut self, _: &GameMemory<'_>) {}
+}
+
 pub(super) fn predict(input: &WalkInputs, maps: &GameMaps) -> PredictedWalk {
     predict_with_cache(input, maps, None, &[])
 }
@@ -302,6 +315,16 @@ pub(super) fn predict_with_cache(
     cache: Option<IndexCache>,
     instance_locations: &[(u16, GameField<u32>)],
 ) -> PredictedWalk {
+    predict_with_projection(input, maps, cache, instance_locations, |_| ())
+}
+
+pub(super) fn predict_with_projection<R>(
+    input: &WalkInputs,
+    maps: &GameMaps,
+    cache: Option<IndexCache>,
+    instance_locations: &[(u16, GameField<u32>)],
+    mut project: impl FnMut(u16) -> R,
+) -> PredictedWalk<R> {
     let mut instance_locations = instance_locations.iter().peekable();
     let mut index_history = IndexHistory {
         cache,
@@ -346,6 +369,7 @@ pub(super) fn predict_with_cache(
                         source_index,
                         index,
                         instance_location,
+                        reader: project(bit),
                     }
                 })
                 .collect::<Vec<_>>(),

@@ -2040,6 +2040,10 @@ struct Open {
     cpk: u32,
     runs: Vec<(u64, u64, u8)>,
     in_run: bool,
+    /// Lane SCK2 (`Piece::walk_runs`, `walk_vals`): the words the walk read as runs, built while the piece's
+    /// `wrun` is 1 or 2.
+    wruns: Vec<(u64, u32, u32)>,
+    wvals: Vec<u32>,
 }
 
 /// One level of indirect buffer nesting: where its buffer ends, and where the parent goes on
@@ -2104,6 +2108,9 @@ struct Planner {
     pcount: bool,
     /// Lane SCK2: `tune core2_scheck` 4 to 6, read once a submission: the words the walk read are counted.
     wcount: bool,
+    /// Lane SCK2: how the walk reads are kept (`Piece::wrun`), from `tune core2_scheck` read once a
+    /// submission: 5 gives 1, 6 gives 2, else 0.
+    wrun: u8,
     sh: [Sh; 2],
     frame: u64,
     /// Stalled at the cap (counted once per stall).
@@ -2261,6 +2268,7 @@ impl Planner {
             cut_after: false,
             pcount: false,
             wcount: false,
+            wrun: 0,
             sh: [Sh::default(); 2],
             frame: 0,
             stalled: false,
@@ -2302,6 +2310,11 @@ impl Planner {
         }
         self.pcount = super::super::tune::core2_pcount() != 0;
         self.wcount = (4..=6).contains(&super::super::tune::core2_scheck());
+        self.wrun = match super::super::tune::core2_scheck() {
+            5 => 1,
+            6 => 2,
+            _ => 0,
+        };
         self.sh = [Sh::default(); 2];
         // A title submission starts an epoch: the title wrote before it submitted (8.3).
         super::super::precache::end_scope(0);
@@ -2447,7 +2460,7 @@ impl Planner {
             ws.flip = None;
             let (svers, smin) = self.snapshot();
             let fvers = if super::cplan::wanted() { self.foreign_snap() } else { Arc::from(Vec::new()) };
-            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin, fvers, cpk: 0, runs: Vec::new(), in_run: false });
+            self.open = Some(Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers, smin, fvers, cpk: 0, runs: Vec::new(), in_run: false, wruns: Vec::new(), wvals: Vec::new() });
         }
     }
 
@@ -2712,6 +2725,9 @@ impl Planner {
             kind,
             cost: o.cmds,
             walk_reads: o.reads,
+            wrun: self.wrun,
+            walk_runs: o.wruns,
+            walk_vals: o.wvals,
             part,
             barrier: o.barrier && self.pass == 0,
             pass: self.pass,
@@ -3037,7 +3053,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()), cpk: 0, runs: Vec::new(), in_run: false };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()), cpk: 0, runs: Vec::new(), in_run: false, wruns: Vec::new(), wvals: Vec::new() };
         let p = self.piece(o, at, PieceKind::Record, end);
         // (A marker is not a piece of commands.)
         super::CNT[C_PIECES].fetch_sub(1, Ordering::Relaxed);
@@ -3053,7 +3069,7 @@ impl Planner {
         let mut ws = w.clone();
         ws.labels.clear();
         ws.flip = None;
-        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()), cpk: 0, runs: Vec::new(), in_run: false };
+        let o = Open { from: at, start: PieceStart { walk: ws, fence_pending: false, unknown: Vec::new() }, cmds: 0, waits: Vec::new(), reads: Vec::new(), sync: false, barrier: false, block: false, block_kind: BK_NONE, hard: false, versions: Vec::new(), svers: Arc::from(Vec::new()), smin: u64::MAX, fvers: Arc::from(Vec::new()), cpk: 0, runs: Vec::new(), in_run: false, wruns: Vec::new(), wvals: Vec::new() };
         let p = self.piece(o, at, PieceKind::Horizon, PieceEnd::None);
         self.push_out(p);
     }
@@ -3290,8 +3306,24 @@ impl WalkSink for Planner {
         if self.wcount && !reads.is_empty() {
             super::committer::sw_plan(Cp::core2_walk_read_kind(pkt.opcode), reads.len());
         }
+        let wrun = self.wrun;
         if let Some(o) = self.open.as_mut() {
-            o.reads.extend(reads.into_iter().map(|(addr, value)| WalkRead { addr, value }));
+            if wrun >= 1 {
+                // (Lane SCK2: every pair in order; a run grows only by the exact next-word address.)
+                for &(a, v) in &reads {
+                    if o.wruns.last().is_some_and(|r| r.0 + 4 * r.2 as u64 == a) {
+                        if let Some(r) = o.wruns.last_mut() {
+                            r.2 += 1;
+                        }
+                    } else {
+                        o.wruns.push((a, o.wvals.len() as u32, 1));
+                    }
+                    o.wvals.push(v);
+                }
+            }
+            if wrun != 1 {
+                o.reads.extend(reads.into_iter().map(|(addr, value)| WalkRead { addr, value }));
+            }
             if cp::is_command(pkt.opcode) {
                 o.cmds += 1;
             }

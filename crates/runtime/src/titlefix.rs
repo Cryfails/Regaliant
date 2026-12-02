@@ -966,11 +966,41 @@ mod observe_tests {
     }
 }
 
+const NATIVE_PASS_SITES: [(u64, usize, u64); 5] = [
+    (0xad8bc0, 6, 0x82d75a35aabe38aa),
+    (0xad8fc0, 7, 0xc6a2811b419823ca),
+    (0xa1edcb, 8, 0x2f5dda6f0679465f),
+    (0xa1eba0, 6, 0x82d75a35aabe38aa),
+    (0x1d0a4fb, 7, 0xea3ec3f71d77b206),
+];
+
+fn preflight_native_pass(p: &crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    use crate::gpu::native_pass;
+
+    if !native_pass::requested_at_boot() {
+        return;
+    }
+    for (rva, len, expected) in NATIVE_PASS_SITES {
+        let rel = rva as usize;
+        let actual = p.image.get(rel..rel + len).map(fnv1a);
+        if actual != Some(expected) {
+            native_pass::reject_site(rva, "fingerprint mismatch");
+            return;
+        }
+        if let Err(reason) = p.preflight_hook_span(rva, len, ranges) {
+            native_pass::reject_site(rva, &reason);
+            return;
+        }
+    }
+    native_pass::preflight_complete();
+}
+
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_observe::visibility as vis;
 
+    preflight_native_pass(p, ranges);
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);

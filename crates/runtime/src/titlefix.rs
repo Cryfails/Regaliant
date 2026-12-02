@@ -212,14 +212,10 @@ const FIXES: &[Fix] = &[
         name: "view masks walked after the GPU's writes (draws)",
         offset: 0xa1f290,
         from: (6, 0x7658a7ca3bc5a22c),
-        change: Change::Observe {
-            at: 0,
-            handler: crate::cullread::observe_draw,
-            legacy: Some(LegacyHook { handler: crate::cullread::mask_wait_draw, only_with: None }),
-        },
+        change: Change::Hook { at: 0, handler: crate::cullread::mask_wait_draw },
         kind: "title timing",
         why: "the draws walked the GPU's frustum culling masks before our GPU's writes landed",
-        only_with: Some("@native_observe"),
+        only_with: None,
     },
     // ... and the static sections' decal draws (eboot+0xa20cae, `mov eax,[rdi+198h]`, past the
     // walk's early out) wait for the GPU's writes of the section's decal mask (`cullread::
@@ -1021,6 +1017,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 }
             }
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
+            Change::Hook { at, handler } if observe => p.hook_native_shared((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
             Change::Observe { at, handler, legacy: original }
             | Change::ObserveShared { at, handler, legacy: original } => {
@@ -1028,9 +1025,9 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 match (observe, original.as_ref().filter(|_| legacy)) {
                     (true, None) => p.hook_native_observe(rva, ranges, *handler as usize as u64, i as u32),
                     (true, Some(original)) if matches!(&f.change, Change::ObserveShared { .. }) => {
-                        p.hook(rva, ranges, original.handler as usize as u64, i as u32)
+                        p.hook_native_shared(rva, ranges, original.handler as usize as u64, i as u32)
                     }
-                    (true, Some(_)) => p.hook(rva, ranges, native_and_legacy as *const () as u64, i as u32),
+                    (true, Some(_)) => p.hook_native_shared(rva, ranges, native_and_legacy as *const () as u64, i as u32),
                     (false, Some(original)) => p.hook(rva, ranges, original.handler as usize as u64, i as u32),
                     (false, None) => unreachable!(),
                 }.map(|_| ())

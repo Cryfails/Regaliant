@@ -262,17 +262,21 @@ impl<'a> Patcher<'a> {
     /// RIP-relative or branches, and no branch in the function may target their
     /// interior.
     pub fn hook(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
-        self.hook_inner(rel, ranges, handler, arg, None)
+        self.hook_inner(rel, ranges, handler, arg, None, false)
+    }
+
+    pub(crate) fn hook_native_shared(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
+        self.hook_inner(rel, ranges, handler, arg, None, true)
     }
 
     /// Observer-only hook. The zero path skips the callback and shares the
     /// original displaced instructions with the active path.
     pub(crate) fn hook_native_observe(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
         let word = crate::gpu::tune::native_observe_word() as u64;
-        self.hook_inner(rel, ranges, handler, arg, Some(word))
+        self.hook_inner(rel, ranges, handler, arg, Some(word), true)
     }
 
-    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u64>) -> Result<u64, String> {
+    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u64>, observe: bool) -> Result<u64, String> {
         use iced_x86::code_asm::*;
         let len = self.displaced_len(rel, ranges)?;
         let at = self.base + rel;
@@ -298,14 +302,13 @@ impl<'a> Patcher<'a> {
             }
             a.pushfq()?;
             a.mov(rbx, rsp)?;
-            a.and(rsp, -16)?;
-            a.sub(rsp, 512)?;
-            a.fxsave64(ptr(rsp))?;
+            let state = if observe { crate::cullread::vector_state() } else { None };
+            crate::cullread::save_vector(&mut a, state)?;
             a.lea(rdi, ptr(rbx + 8))?;
             a.mov(esi, arg)?;
             a.mov(rax, handler)?;
             a.call(rax)?;
-            a.fxrstor64(ptr(rsp))?;
+            crate::cullread::restore_vector(&mut a, state)?;
             a.mov(rsp, rbx)?;
             a.popfq()?;
             for r in [rax, rcx, rdx, rbx] {

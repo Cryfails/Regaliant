@@ -398,7 +398,7 @@ const SHARE_MERGED: u8 = 2;
 
 /// The front end 2 part of share `b` of chunk `i` (`Exec::fe2_share`: main's own part 0; chunk i
 /// part i + 1, or with `tune chunk_steal` i * PART_STRIDE + 1 + b).
-fn part_of(run: &Run, i: usize, b: usize) -> usize {
+pub(super) fn part_of(run: &Run, i: usize, b: usize) -> usize {
     if run.steal != 0 { i * PART_STRIDE + 1 + b } else { i + 1 }
 }
 
@@ -1694,7 +1694,7 @@ fn take_chunks(w: &Worker, run: &Arc<Run>, name: &str, k: usize, census: bool, s
         lap(1, &mut t);
         let fr = if k == 0 && super::flightrec::on() { super::flightrec::now() } else { 0 };
         let c0 = if steal { tsc() } else { 0 };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_observed_share(from, to, run, part_of(run, i, 0))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_observed_share(from, to, run, i, 0)));
         if run.guard == 2 && cp.run_guard_would() {
             run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
         }
@@ -2168,7 +2168,7 @@ fn record_share(w: &Worker, run: &Arc<Run>, i: usize, s: Arc<Steal>, b: usize) {
     cp.chunk_split = Some(Box::new(Splitter::share(run.clone(), i, s.clone(), b)));
     let fr = if super::flightrec::on() { super::flightrec::now() } else { 0 };
     let c0 = tsc();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_observed_share(from, to, run, part_of(run, i, b))));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_observed_share(from, to, run, i, b)));
     if run.guard == 2 && cp.run_guard_would() {
         run.guard_would.fetch_or(1 << i.min(63), Ordering::Release);
     }

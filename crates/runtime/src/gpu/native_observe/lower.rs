@@ -15,7 +15,7 @@ pub(crate) struct SubmitInfo<'a> {
     pub(crate) entries: &'a [SubmitEntry],
 }
 
-pub(super) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>) {
+pub(in crate::gpu) fn submit_rows(queue: u32, index: u64, info: SubmitInfo<'_>) {
     for (original, entry) in info.entries.iter().enumerate() {
         let disposition = if entry.accepted == U { code::disposition::REJECTED } else { code::disposition::ACCEPTED };
         emit(Tag::Submit, 0, [queue.into(), index, original as u64, entry.accepted, entry.base, entry.dw.into(), info.api, disposition]);
@@ -29,7 +29,7 @@ pub(crate) fn rejected_submit(queue: u32, api: u64) {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Origin {
+pub(in crate::gpu) struct Origin {
     queue: u64,
     submit: u64,
     ordinal: u64,
@@ -46,7 +46,7 @@ thread_local! {
 
 static INVOCATIONS: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct Invocation {
+pub(in crate::gpu) struct Invocation {
     previous: Option<Origin>,
     sequence: u64,
     _scope: Scope,
@@ -60,20 +60,22 @@ impl Drop for Invocation {
 }
 
 impl Origin {
-    pub(super) fn current() -> Option<Self> {
+    pub(in crate::gpu) fn queue(self) -> u64 { self.queue }
+
+    pub(in crate::gpu) fn current() -> Option<Self> {
         ORIGIN.with(Cell::get)
     }
 
-    pub(super) fn submission(queue: u32, submit: u64, ordinal: usize, base: u64, dwords: u32, start: u64) -> Invocation {
+    pub(in crate::gpu) fn submission(queue: u32, submit: u64, ordinal: usize, base: u64, dwords: u32, start: u64) -> Invocation {
         Self { queue: queue.into(), submit, ordinal: ordinal as u64, original: base, base, root: 0, parent_packet: 0 }
             .invoke(base, u64::from(dwords) * 4, start, 0, 0)
     }
 
-    pub(super) fn indirect(self, base: u64, dwords: u32, packet: u64) -> Invocation {
+    pub(in crate::gpu) fn indirect(self, base: u64, dwords: u32, packet: u64) -> Invocation {
         self.invoke(base, u64::from(dwords) * 4, base, packet, packet)
     }
 
-    pub(super) fn share(self, from: u64, to: u64, run: u64, part: usize) -> Invocation {
+    pub(in crate::gpu) fn share(self, from: u64, to: u64, run: u64, part: usize) -> Invocation {
         let invocation = self.invoke(from, to.saturating_sub(from), from, self.root, self.parent_packet);
         let derived = Self::current().unwrap();
         if derived.root != 0 {
@@ -101,7 +103,7 @@ impl Origin {
     }
 }
 
-pub(super) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
+pub(in crate::gpu) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
     if !detail() && super::current() == 0 {
         return 0;
     }
@@ -119,7 +121,7 @@ pub(super) fn packet(va: u64, dw: u64, header: u64, kind: u64) -> u64 {
     packet
 }
 
-pub(super) fn packet_disposition(parent: u64, kind: u64, disposition: u64) {
+pub(in crate::gpu) fn packet_disposition(parent: u64, kind: u64, disposition: u64) {
     if parent != 0 {
         emit(Tag::Outcome, parent, [kind, disposition, U, U, U, U, U, U]);
     }
@@ -127,7 +129,7 @@ pub(super) fn packet_disposition(parent: u64, kind: u64, disposition: u64) {
 
 /// Store the operands actually requested by the decoder, in read order.
 /// The packet and index are kept even when the same operand is read twice.
-pub(super) struct Operands {
+pub(in crate::gpu) struct Operands {
     parent: u64,
     pending: Cell<[u64; 5]>,
     used: Cell<usize>,
@@ -136,11 +138,11 @@ pub(super) struct Operands {
 }
 
 impl Operands {
-    pub(super) fn new(parent: u64) -> Self {
+    pub(in crate::gpu) fn new(parent: u64) -> Self {
         Self { parent, pending: Cell::new([U; 5]), used: Cell::new(0), first: Cell::new(0), definition: Cell::new(0) }
     }
 
-    pub(super) fn read(&self, index: u64, value: u32) -> u32 {
+    pub(in crate::gpu) fn read(&self, index: u64, value: u32) -> u32 {
         if self.parent != 0 {
             let mut pending = self.pending.get();
             let used = self.used.get();

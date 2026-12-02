@@ -1658,6 +1658,8 @@ struct Planner {
     hb_id: u64,
     hb_kind: u8,
     hb_cmdp: u16,
+    /// `tune core2_cpw` 4 and 5 (lane CPX2): command pieces left in the window behind a liftable hold.
+    win: u8,
     /// 0 normal; 2 the next command piece is the first behind a liftable hold; 1 the second.
     after_hold: u8,
     /// `tune core2_pcount`, read once a submission; the shadow pieces at `SH_LIMIT` (K1).
@@ -1713,6 +1715,7 @@ pub fn cycle() -> bool {
             pl.hb_id = u64::MAX;
             pl.hb_kind = BK_NONE;
             pl.hb_cmdp = 0;
+            pl.win = 0;
             pl.fdirty = true;
             FOREIGN_MIN_P0.store(u64::MAX, Ordering::Relaxed);
             pl.stalled = false;
@@ -1808,6 +1811,7 @@ impl Planner {
             hb_id: u64::MAX,
             hb_kind: BK_NONE,
             hb_cmdp: 0,
+            win: 0,
             after_hold: 0,
             pcount: false,
             sh: [Sh::default(); 2],
@@ -1838,6 +1842,9 @@ impl Planner {
         self.piece_size = super::super::tune::core2_piece().clamp(1, 1 << 16) as u32;
         self.lvl = super::super::tune::core2_cpw();
         self.cpx = self.lvl == 2;
+        if !matches!(self.lvl, 4 | 5) {
+            self.win = 0;
+        }
         if !self.cpx {
             self.after_hold = 0;
         }
@@ -2101,6 +2108,15 @@ impl Planner {
         }
         let id = self.next_id;
         self.next_id += 1;
+        if matches!(self.lvl, 4 | 5) {
+            // (Lane CPX2, levels 4 and 5: the window of 8 command pieces behind a liftable hold. Hard blocks leave it as it is.)
+            if o.cmds > 0 && !o.barrier && kind == PieceKind::Record {
+                self.win = self.win.saturating_sub(1);
+            }
+            if o.block && !o.hard && kind == PieceKind::Record {
+                self.win = 8;
+            }
+        }
         // (`tune core2_cpw` 3 and up, lane CPX2, counting only: tag the piece with the nearest blocking piece
         // before it, and count the command pieces behind blocking pieces.)
         let (mut t_id, mut t_kind, mut t_pos) = (u64::MAX, BK_NONE, 0u16);
@@ -2744,10 +2760,18 @@ impl WalkSink for Planner {
             self.own.insert(a, (v, n));
         }
         let piece_size = self.piece_size;
-        let cap = match (self.cpx, self.after_hold) {
-            (true, 2) => piece_size >> 3,
-            (true, 1) => piece_size >> 2,
-            _ => piece_size,
+        // (Lane CPX2, levels 4 and 5: a cap of piece_size/4 for the command pieces in the window behind a liftable hold.)
+        let win_on = matches!(self.lvl, 4 | 5);
+        let cap_l = if win_on && self.win > 0 { piece_size >> 2 } else { piece_size };
+        let cap_h = piece_size;
+        let cap = if win_on {
+            cap_l.min(cap_h)
+        } else {
+            match (self.cpx, self.after_hold) {
+                (true, 2) => piece_size >> 3,
+                (true, 1) => piece_size >> 2,
+                _ => piece_size,
+            }
         }
         .max(1);
         let mut cut = false;
@@ -2759,7 +2783,15 @@ impl WalkSink for Planner {
             cut = o.cmds >= cap;
         }
         if cut {
-            if self.cpx && self.after_hold > 0 && cap < piece_size {
+            if win_on {
+                if cap < piece_size {
+                    if cap_l <= cap_h {
+                        CAP_L.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        CAP_H.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else if self.cpx && self.after_hold > 0 && cap < piece_size {
                 CPX_CUT[(2 - self.after_hold) as usize].fetch_add(1, Ordering::Relaxed);
             }
             self.close_open(pkt.next);

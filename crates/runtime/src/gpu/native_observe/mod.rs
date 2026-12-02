@@ -1,5 +1,7 @@
 //! Native recorder shared by the observation lanes.
 
+pub(crate) mod visibility;
+
 use std::cell::{Cell, UnsafeCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -14,7 +16,6 @@ use std::time::Duration;
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) mod report;
-pub(crate) mod visibility;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 

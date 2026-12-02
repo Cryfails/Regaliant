@@ -8,6 +8,7 @@
 use super::committer::{pu_segs, C42_REST, C42_RERECORD, C42_SEG_PUSH, C42_SEG_RUN, Committer, c42_add, c42_mark};
 use super::piece::{Piece, WaitTag};
 use super::planner;
+use super::rcs;
 use super::recorder::{RecOut, to_ranges};
 use super::sets::{Actions, ReadSet, Rerecord, VRead, WriteSet, X3sSnap};
 use super::versions::WLog;
@@ -223,14 +224,18 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
         // Where this segment ends the piece when it does: None, the committer goes on to the next run.
         let mut seg_stop: Option<u64> = None;
         if end > from {
+            let rm = rcs::mark();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, end)));
+            rcs::close(rcs::P_REC, rm);
+            let pm = rcs::mark();
             cp.chunk_finish();
             let Ok(s) = r else {
-                cp.worker_discard();
+                rcs::discard(cp, pm);
                 release_segs(segs);
                 return RecOut::nothing(p.from, "panic");
             };
             cmds = cp.chunk_cmds;
+            rcs::record_done(cmds);
             if s.is_some() {
                 why = cp.worker_stop_why();
                 if why.is_empty() {
@@ -239,7 +244,7 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
             }
             if s == Some(from) || (cmds == 0 && s.is_some()) {
                 // (Nothing worth keeping in this segment: the piece ends before it.)
-                cp.worker_discard();
+                rcs::discard(cp, pm);
                 cmds = 0;
                 seg_stop = Some(from);
             } else {
@@ -247,6 +252,7 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
                 if cmds > 0 {
                     match cp.worker_pack() {
                         Some(pk) => {
+                            rcs::close(rcs::P_PACK, pm);
                             if pk.has_batches() {
                                 writes = pk.writes();
                                 packed = Some(pk);
@@ -254,7 +260,7 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
                             seg_stop = s;
                         }
                         None => {
-                            cp.worker_discard();
+                            rcs::discard(cp, pm);
                             why = "CPU effect, or an executor that cannot be packed";
                             cmds = 0;
                             state = None;
@@ -262,7 +268,7 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
                         }
                     }
                 } else {
-                    cp.worker_discard();
+                    rcs::discard(cp, pm);
                 }
             }
         }
@@ -282,6 +288,7 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
         if j < m {
             // The cut: where the lists stand, the version view's delta, the forward view (a new one begins),
             // and the batches recorded from here carry no seamless part (a run lies before them).
+            let cm = rcs::mark();
             let (surfaces, stores) = images::rec_mark();
             seg.cut = Some(Cut { exec: cp.core2_rec_mark(), surfaces, stores, lod: lodstats::rec_mark(), vused: forward::view_take_used() });
             if end > from {
@@ -289,6 +296,7 @@ pub(super) fn record(cp: &mut Cp, p: &Piece) -> RecOut {
                 forward::hold_begin();
             }
             cp.core2_part_off();
+            rcs::close(rcs::P_SET, cm);
         }
         segs.push(seg);
         from = pre_next(&p.runs, j, end);

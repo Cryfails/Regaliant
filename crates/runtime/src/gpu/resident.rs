@@ -2483,6 +2483,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
         c.device.free_memory(smem, None);
     }
     STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
+    if r.is_ok() { super::native_pass::report::note_uploads(1); }
     r
 }
 

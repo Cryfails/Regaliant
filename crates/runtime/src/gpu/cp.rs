@@ -12623,8 +12623,9 @@ impl Cp {
     /// mapping differs (counted, `WALK_UNMAPPED`); a readable run is compared to the stored words as one
     /// slice, read as `core2_hash_range` reads. A run at an address that is not 4-aligned is compared word by
     /// word (counted, expected 0). `tm` gets the cycles to the end of `guest_pass` in slot 0 and those of the
-    /// compare in slot 1.
-    pub(super) fn core2_runs_differ(runs: &[(u64, u32, u32)], vals: &[u32], tm: &mut [u64; 2]) -> Option<u64> {
+    /// compare in slot 1. `plant` (the check mode, `tune core2_scheck` 6): the index of a stored word to take
+    /// as its value xor 1, so that the compare must find it (nothing is written anywhere).
+    pub(super) fn core2_runs_differ(runs: &[(u64, u32, u32)], vals: &[u32], plant: Option<usize>, tm: &mut [u64; 2]) -> Option<u64> {
         if runs.is_empty() {
             return None;
         }
@@ -12648,7 +12649,8 @@ impl Cp {
                 break;
             }
             let want = &vals[first as usize..(first + n) as usize];
-            if a & 3 == 0 {
+            let planted = plant.is_some_and(|k| k >= first as usize && k < (first + n) as usize);
+            if a & 3 == 0 && !planted {
                 let now = unsafe { std::slice::from_raw_parts(a as *const u32, n as usize) };
                 if now != want {
                     let i = now.iter().zip(want).position(|(x, y)| x != y).unwrap_or(0);
@@ -12656,9 +12658,12 @@ impl Cp {
                     break;
                 }
             } else {
-                super::core2::committer::sw_unaligned();
+                if a & 3 != 0 {
+                    super::core2::committer::sw_unaligned();
+                }
                 for (i, &w) in want.iter().enumerate() {
                     let wa = a + 4 * i as u64;
+                    let w = if plant == Some(first as usize + i) { w ^ 1 } else { w };
                     if unsafe { std::ptr::read_unaligned(wa as *const u32) } != w {
                         found = Some(wa);
                         break;

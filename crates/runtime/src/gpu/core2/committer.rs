@@ -411,7 +411,8 @@ impl Committer {
                         } else if {
                             let tk = tsc();
                             // (`tune core2_scheck` 2: the state check is for a piece with a result to push.)
-                            let push = out.as_ref().is_some_and(|o| o.state.is_some() && o.packed.is_some());
+                            // (Lane PASS: a piece recorded in segments has a result to push too.)
+                            let push = out.as_ref().is_some_and(|o| (o.state.is_some() && o.packed.is_some()) || !o.segs.is_empty());
                             let miss = self.check(cp, &p, push);
                             ph_add(PH_CHECK, tk);
                             miss

@@ -52,6 +52,10 @@ const ORDINAL_BITS: u32 = 25;
 const ORDINAL_MASK: u64 = (1 << ORDINAL_BITS) - 1;
 const RATE_MASK: u64 = 0x7f;
 static WALK_ORDER: AtomicU64 = AtomicU64::new(0);
+// Count matched exits against their entry epoch, including exits after b8.
+const WALK_COUNT_BITS: u32 = 16;
+const WALK_COUNT_MASK: u64 = (1 << WALK_COUNT_BITS) - 1;
+static WALK_BALANCE: AtomicU64 = AtomicU64::new(0);
 static CUTS: OnceLock<[flightrec::MeasurementSlot<CUT_FIELDS>; CUT_SLOTS]> = OnceLock::new();
 
 struct Window {
@@ -81,6 +85,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
+    WALK_BALANCE.store(0, Ordering::Relaxed);
     control.active = None;
     super::span::reset();
     Ok(())
@@ -126,6 +131,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         return Err("npass window epoch exhausted");
     }
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
+    WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
     control.active = Some(Window {
         label,
         epoch,
@@ -203,6 +209,18 @@ fn next_walk(order: &AtomicU64, epoch: u64) -> bool {
         .is_ok_and(|word| sampled(word & ORDINAL_MASK, (word >> ORDINAL_BITS) & RATE_MASK))
 }
 
+fn add_walk_balance(tally: &AtomicU64, epoch: u64, closed: bool) {
+    let shift = if closed { WALK_COUNT_BITS } else { 0 };
+    let _ = tally.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+        let count = (word >> shift) & WALK_COUNT_MASK;
+        (word >> 32 == epoch && count < WALK_COUNT_MASK).then(|| word + (1 << shift))
+    });
+}
+
+pub(super) fn note_walk(epoch: u64, closed: bool) {
+    add_walk_balance(&WALK_BALANCE, epoch, closed);
+}
+
 pub(super) fn select_walk(epoch: u64) -> bool {
     epoch != 0 && next_walk(&WALK_ORDER, epoch)
 }
@@ -255,7 +273,10 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     if let Some(window) = control.active.take() {
         EPOCH.store(0, Ordering::Release);
         let walks = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
-        let result = window.render(walks);
+        let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
+        let entered = tally & WALK_COUNT_MASK;
+        let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
+        let result = window.render(walks, entered, closed);
         crate::info!("{result}");
         control.result = Some(result);
     } else if explicit {
@@ -269,7 +290,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
 }
 
 impl Window {
-    fn render(&self, walks: u64) -> String {
+    fn render(&self, walks: u64, entered: u64, closed: u64) -> String {
         let mut rows = String::new();
         let (after, origin_tick) = self.origin.unwrap_or((0, 0));
         let first = after + 2;
@@ -375,7 +396,7 @@ impl Window {
             shown.iter().flatten().count()
         );
         out.push_str(&rows);
-        self.render_upper(first, last, &mut out);
+        self.render_upper(first, last, entered, closed, &mut out);
         cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
             cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
         });
@@ -383,7 +404,7 @@ impl Window {
         out
     }
 
-    fn render_upper(&self, first: u64, last: u64, out: &mut String) {
+    fn render_upper(&self, first: u64, last: u64, entered: u64, closed: u64, out: &mut String) {
         use super::span as s;
         let cut = self.origin.and_then(|_| cut(first).zip(cut(last)));
         let delta = |i: usize| {
@@ -396,8 +417,8 @@ impl Window {
             delta(s::HITS),
             delta(s::EXITS),
             delta(s::WRONG_KIND),
-            delta(s::ENTERED),
-            delta(s::CLOSED),
+            entered,
+            closed,
             delta(s::EMPTY),
             delta(s::CANDIDATES),
             delta(s::SEALED),
@@ -432,6 +453,16 @@ mod tests {
         assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8)));
         assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8)));
         assert!(arm_settings("A5").is_none());
+    }
+
+    #[test]
+    fn walk_balance_follows_entry_epoch() {
+        let tally = AtomicU64::new(9 << 32);
+        add_walk_balance(&tally, 9, false);
+        add_walk_balance(&tally, 8, true);
+        assert_eq!(tally.load(Ordering::Relaxed), (9 << 32) | 1);
+        add_walk_balance(&tally, 9, true);
+        assert_eq!(tally.load(Ordering::Relaxed), (9 << 32) | (1 << WALK_COUNT_BITS) | 1);
     }
 
     #[test]

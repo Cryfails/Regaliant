@@ -135,11 +135,14 @@ impl<T> Mailbox<T> {
     }
 
     fn take_if(&self, predicate: impl FnOnce(&T) -> bool) -> Option<T> {
-        self.take_with(predicate, || {})
+        self.take_with(predicate, || {}, || {})
     }
 
-    fn take_with(&self, predicate: impl FnOnce(&T) -> bool, unpublish: impl FnOnce()) -> Option<T> {
-        if self.state.compare_exchange(2, 1, Acquire, Relaxed).is_err() {
+    fn take_with(
+        &self, predicate: impl FnOnce(&T) -> bool, unpublish: impl FnOnce(), busy: impl FnOnce(),
+    ) -> Option<T> {
+        if let Err(state) = self.state.compare_exchange(2, 1, Acquire, Relaxed) {
+            if state == 1 { busy(); }
             return None;
         }
         // The claim excludes other readers and writers until release.
@@ -417,14 +420,13 @@ const WRITER_EXPOSE: u64 = 1;
 
 pub(super) const HITS: usize = 0;
 pub(super) const EXITS: usize = 1;
-pub(super) const ENTERED: usize = 2;
-pub(super) const CLOSED: usize = 3;
-pub(super) const EMPTY: usize = 4;
-pub(super) const CANDIDATES: usize = 5;
-pub(super) const LIFECYCLE: usize = 6;
-pub(super) const WRONG_KIND: usize = 7;
-pub(super) const SEALED: usize = 8;
-pub(super) const COUNTERS: usize = 9 + 3 * Reject::ALL.len();
+pub(super) const EMPTY: usize = 2;
+pub(super) const CANDIDATES: usize = 3;
+pub(super) const LIFECYCLE: usize = 4;
+pub(super) const WRONG_KIND: usize = 5;
+pub(super) const SEALED: usize = 6;
+const REJECT_BASE: usize = 7;
+pub(super) const COUNTERS: usize = REJECT_BASE + 3 * Reject::ALL.len();
 
 struct Book {
     sections: Versions<4>,
@@ -458,7 +460,7 @@ impl Book {
     }
 
     fn reject(&self, reason: Reject, members: u64, bytes: u64) {
-        let i = 9 + 3 * reason as usize;
+        let i = REJECT_BASE + 3 * reason as usize;
         self.count(i, 1);
         self.count(i + 1, members);
         self.count(i + 2, bytes);
@@ -545,12 +547,14 @@ impl Book {
         Err(if prior.is_some() { Reject::SectionChanged } else { Reject::Section })
     }
 
-    fn take_closed(&self, slot: usize, predicate: impl FnOnce(&Closed) -> bool) -> Option<Closed> {
+    fn take_closed(
+        &self, slot: usize, predicate: impl FnOnce(&Closed) -> bool, busy: impl FnOnce(),
+    ) -> Option<Closed> {
         let mask = 1u64 << (slot % 64);
         self.closed[slot].take_with(predicate, || {
             self.closed_bits[slot / 64].fetch_and(!mask, Relaxed);
             CLOSED_PENDING.fetch_sub(1, Relaxed);
-        })
+        }, busy)
     }
 
     fn put_closed(&self, slot: usize, closed: Closed) -> Result<(), Closed> {
@@ -644,9 +648,8 @@ pub(crate) fn cancel_fiber(producer: u64) {
 }
 
 pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
-    if GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0
-        && CLOSED_PENDING.load(Relaxed) == 0
-    {
+    let gate = GATE.load(Relaxed);
+    if gate == 0 || (gate & (ADMISSION | ACTIVE_WALKS) == 0 && CLOSED_PENDING.load(Relaxed) == 0) {
         return;
     }
     let Some(book) = BOOK.get() else { return };
@@ -732,7 +735,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     for slot in book.open_slots(producer) {
         match slot.put(opening) {
             Ok(()) => {
-                book.count(ENTERED, 1);
+                report::note_walk(epoch, false);
                 return;
             }
             Err(returned) => opening = returned,
@@ -753,14 +756,14 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .open_slots(producer)
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     let Some(open) = open else { return };
-    book.count(CLOSED, 1);
+    report::note_walk(open.id.epoch, true);
     match close_walk(book, &open) {
         Ok(None) => {}
         Ok(Some(mut closed)) => {
             let first = book.closed_next.fetch_add(1, Relaxed) as usize;
             for step in 0..PROBES {
                 let slot = (first + step) & (CLOSED_CAP - 1);
-                book.take_closed(slot, |item| item.reset < closed.reset);
+                book.take_closed(slot, |item| item.reset < closed.reset, || {});
                 match book.put_closed(slot, closed) {
                     Ok(()) => return,
                     Err(value) => closed = value,
@@ -803,7 +806,8 @@ fn close_walk(book: &Book, open: &Open) -> Result<Option<Closed>, Reject> {
             inputs.members.get().map_or(0, |items| items.len() as u64),
             matches!(inputs.indirect_base, GameField::Read(None)),
         ),
-        None => count_candidates(&game, &memory).unwrap_or((0, false)),
+        None => count_candidates(&game, &memory, (section.counts >> 32) as u16, section.metadata)
+            .unwrap_or((0, false)),
     };
     book.count(CANDIDATES, members);
     if bytes.is_empty() {
@@ -839,7 +843,10 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 
 #[inline(always)]
 pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
-    if queue != crate::gpu::GFX || CLOSED_PENDING.load(Acquire) == 0 {
+    if queue != crate::gpu::GFX
+        || CLOSED_PENDING.load(Acquire) == 0
+        || GATE.load(Relaxed) & (ADMISSION | ACTIVE_WALKS) == 0
+    {
         return false;
     }
     if entries > MAX_SUBMIT_ENTRIES {
@@ -880,13 +887,14 @@ pub(in crate::gpu) fn seal_submission(
         })
         .collect();
     let mut spans = Vec::new();
+    let mut contention = false;
     for slot in book.occupied_slots() {
         let Some(walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
                 || (closed.reset == reset && accepted
                     .iter()
                     .any(|(_, _, range)| intersects(range, &closed.bytes)))
-        }) else {
+        }, || contention = true) else {
             continue;
         };
         let members = walk.members;
@@ -922,6 +930,18 @@ pub(in crate::gpu) fn seal_submission(
             accepted: range.clone(),
             walk,
         });
+    }
+    // An occupied slot may have overlapped this submit while another thread
+    // held it. Invalidate the generation before any address can be reused.
+    if contention {
+        let _ = OPEN_RESET.compare_exchange(reset, reset + 1, AcqRel, Relaxed);
+        book.reject(Reject::WriterGap, 0, 0);
+    }
+    if reset != OPEN_RESET.load(Acquire) {
+        for span in spans {
+            book.reject(Reject::Cancelled, span.walk.members, span.walk.bytes.end - span.walk.bytes.start);
+        }
+        return Vec::new();
     }
     spans.sort_unstable_by_key(|span| (span.accepted_ordinal, span.walk.bytes.start));
     let mut start = 0;
@@ -975,7 +995,7 @@ pub(super) fn capture_counts() -> [u64; COUNTERS] {
 pub(super) fn rejected_rows() -> impl Iterator<Item = (&'static str, usize)> {
     Reject::ALL
         .into_iter()
-        .map(|reason| (reason.name(), 9 + 3 * reason as usize))
+        .map(|reason| (reason.name(), REJECT_BASE + 3 * reason as usize))
 }
 
 #[derive(Clone)]
@@ -1178,6 +1198,17 @@ mod tests {
         assert_eq!(counts.agrees(counts), Ok(()));
         assert_eq!(book.section_seen(counts, 1), Err(Reject::SectionChanged));
         assert_eq!(book.section_seen(counts, 1), Ok(()));
+    }
+
+    #[test]
+    fn mailbox_exposes_contention_before_publication() {
+        let slot = Mailbox::new();
+        let mut busy = false;
+        assert_eq!(slot.put_with(7, || {
+            assert_eq!(slot.take_with(|_| true, || {}, || busy = true), None);
+        }), Ok(()));
+        assert!(busy);
+        assert_eq!(slot.take_if(|_| true), Some(7));
     }
 
     #[test]

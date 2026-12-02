@@ -407,11 +407,10 @@ struct Membership {
     passes: Result<Vec<PassWord>, TraceId>,
 }
 
-fn read_membership(input: &GameScope, memory: &GameMemory<'_>) -> Membership {
-    let count = GameField::sampled(
-        memory.scalar(input.section, 0x64).map(u16::from_le_bytes),
-        COUNT,
-    );
+fn read_membership(
+    input: &GameScope, memory: &GameMemory<'_>, count: GameField<u16>,
+    metadata_pointer: impl FnOnce() -> Option<u64>,
+) -> Membership {
     let sampled_mask = count.get().and_then(|&count| {
         let mut words = memory
             .array(
@@ -435,8 +434,7 @@ fn read_membership(input: &GameScope, memory: &GameMemory<'_>) -> Membership {
         .ok()
         .filter(|bits| !bits.is_empty())
         .and_then(|_| {
-            let pointer = memory.scalar(input.section, 0x50).map(u64::from_le_bytes)?;
-            memory.scalar::<40>(pointer, 0)
+            memory.scalar::<40>(metadata_pointer()?, 0)
         });
     let passes = visible.and_then(|visible| {
         if visible.is_empty() {
@@ -457,15 +455,23 @@ fn read_membership(input: &GameScope, memory: &GameMemory<'_>) -> Membership {
     Membership { count, mask, metadata, passes }
 }
 
-pub(super) fn count_candidates(input: &GameScope, memory: &GameMemory<'_>) -> Option<(u64, bool)> {
-    let list = read_membership(input, memory);
+pub(super) fn count_candidates(
+    input: &GameScope, memory: &GameMemory<'_>, count: u16, metadata: u64,
+) -> Option<(u64, bool)> {
+    let list = read_membership(input, memory, GameField::Read(count), || Some(metadata));
     let count = list.passes.ok()?.iter().filter(|entry| entry.word & 1 != 0).count();
     let empty = list.mask.get().ok()?.iter().all(|&word| word == 0);
     Some((count as u64, empty))
 }
 
 pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInputs {
-    let Membership { count, mask, metadata, passes } = read_membership(input, memory);
+    let count = GameField::sampled(
+        memory.scalar(input.section, 0x64).map(u16::from_le_bytes),
+        COUNT,
+    );
+    let Membership { count, mask, metadata, passes } = read_membership(input, memory, count, || {
+        memory.scalar(input.section, 0x50).map(u64::from_le_bytes)
+    });
     let indirect = match mask.get() {
         Ok(words) if words.iter().all(|&word| word == 0) => GameField::Read(None),
         Ok(_) => GameField::sampled(
